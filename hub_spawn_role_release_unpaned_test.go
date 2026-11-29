@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/mgh3326/panewire/internal/fleet"
 )
 
@@ -111,4 +113,79 @@ func TestRoleReleaseOfFailedHolderWithoutPane(t *testing.T) {
 		}
 		assertRoleHeldBy(t, hub, held.Request.RequestID)
 	})
+}
+
+func TestRoleReleaseOfTerminalHolderWithoutUsablePane(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pane    string
+		rows    []nodeAgentRow
+		connect bool
+		panesOK bool
+		nodeErr bool
+		want    int
+		branch  string
+		probe   string
+		reason  string
+	}{
+		{name: "label absent releases", connect: true, panesOK: true, rows: []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, want: http.StatusAccepted},
+		{name: "label listed keeps reservation", connect: true, panesOK: true, rows: []nodeAgentRow{{PaneID: "w3:p1", Name: "test-job"}}, want: http.StatusConflict, branch: "agent_label_listed", probe: "present", reason: "agent_label_listed"},
+		{name: "invalid pane falls back to label", pane: "not-a-pane", connect: true, panesOK: true, rows: []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, want: http.StatusAccepted},
+		{name: "incomplete list cause is traced", connect: true, want: http.StatusConflict, branch: "panes_ok_false", probe: "unknown", reason: "panes_ok_false"},
+		{name: "node error cause is traced", connect: true, nodeErr: true, want: http.StatusConflict, branch: "node_error", probe: "unknown", reason: "node_error"},
+		{name: "unreachable cause is traced", want: http.StatusConflict, branch: "node_unreachable", probe: "unknown", reason: "node_unreachable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outcome := roleUnpanedOutcome()
+			outcome.Pane = tc.pane
+			hub, server, _, _ := roleHolderHub(t, outcome, "lost", "failed")
+			sink := captureHubLog(hub)
+			var node *websocket.Conn
+			if tc.connect {
+				node = t14Node(t, hub, server, true)
+			}
+			response := t14HTTPAsync(t, http.MethodPost, server.URL+"/v1/spawns", t14OperatorToken, roleSecondRequest())
+			if node != nil {
+				probe := nodeCommandRead(t, node)
+				if tc.nodeErr {
+					nodeCommandReplyTo(t, node, probe, map[string]any{"error": "herdr_failed"})
+				} else {
+					roleReplyPanes(t, node, probe, tc.rows, tc.panesOK)
+				}
+			}
+			result := t14Result(t, response)
+			if result.status != tc.want {
+				t.Fatalf("status=%d body=%s, want %d", result.status, result.body, tc.want)
+			}
+			if tc.want == http.StatusConflict {
+				assertHeldLine(t, sink, tc.branch, "lost", tc.probe, tc.reason)
+			} else if lines := heldRoleLines(t, sink); len(lines) != 0 {
+				t.Fatalf("released role logged %v", lines)
+			}
+		})
+	}
+}
+
+func TestRoleReleaseRetriesFailedReservationWrite(t *testing.T) {
+	hub, server, _, held := roleHolderHub(t, roleUnpanedOutcome(), "lost", "failed")
+	if _, err := hub.inbox.store.db.Exec(`CREATE TRIGGER fail_role_release BEFORE UPDATE OF task_role ON spawn_reservations WHEN NEW.task_role IS NULL BEGIN SELECT RAISE(ABORT, 'injected release failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	node := t14Node(t, hub, server, true)
+	first := t14HTTPAsync(t, http.MethodPost, server.URL+"/v1/spawns", t14OperatorToken, roleSecondRequest())
+	roleReplyPanes(t, node, nodeCommandRead(t, node), []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, true)
+	if result := t14Result(t, first); result.status != http.StatusConflict {
+		t.Fatalf("first status=%d body=%s, want release write refusal", result.status, result.body)
+	}
+	if _, err := hub.inbox.store.db.Exec(`DROP TRIGGER fail_role_release`); err != nil {
+		t.Fatal(err)
+	}
+	second := t14HTTPAsync(t, http.MethodPost, server.URL+"/v1/spawns", t14OperatorToken, roleSecondRequest())
+	roleReplyPanes(t, node, nodeCommandRead(t, node), []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, true)
+	if result := t14Result(t, second); result.status != http.StatusAccepted {
+		t.Fatalf("retry status=%d body=%s, want reservation released", result.status, result.body)
+	}
+	if owner, _, _, err := hub.inbox.store.spawnRoleOwner(t.Context(), "42:implementer"); err == nil && owner == held.Request.RequestID {
+		t.Fatalf("reservation still belongs to failed holder %s", owner)
+	}
 }

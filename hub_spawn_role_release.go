@@ -63,9 +63,41 @@ func (h *HubServer) probeHeldPane(ctx context.Context, machine, pane, agent stri
 	return h.probeNodePanes(ctx, machine, pane, agent)
 }
 
+// probeSpawnHolder falls back to the request's agent label when the recorded
+// pane id cannot identify a pane. It also lets a later submission retry a
+// reservation release after the hk job became terminal but the release write
+// failed earlier.
+func (h *HubServer) probeSpawnHolder(ctx context.Context, holder hubSpawnTask, record map[string]any) heldProbe {
+	labels := []string{heldAgentName(holder, record), hubSpawnArg(holder.Request.Args, "-l")}
+	labels = compactStrings(labels)
+	if !nodeCommandPaneIDPattern.MatchString(holder.Outcome.Pane) {
+		if len(labels) == 0 {
+			return heldProbe{reason: "no_pane_id"}
+		}
+		return h.probeNodePanes(ctx, spawnHolderHost(holder), "", labels...)
+	}
+	return h.probeNodePanes(ctx, spawnHolderHost(holder), holder.Outcome.Pane, labels...)
+}
+
+func compactStrings(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+	return result
+}
+
 // probeNodePanes reads machine's agents.list and finds the row with pane id
 // pane (when non-empty) or agent name agent (when non-empty).
-func (h *HubServer) probeNodePanes(ctx context.Context, machine, pane, agent string) heldProbe {
+func (h *HubServer) probeNodePanes(ctx context.Context, machine, pane string, agents ...string) heldProbe {
 	ctx, cancel := context.WithTimeout(ctx, spawnHeldPaneProbeWait)
 	defer cancel()
 	pending, id, _, sent := h.sendNodeCommandWithContext(ctx, machine, nodeCommandAgentsList, json.RawMessage("{}"))
@@ -88,8 +120,14 @@ func (h *HubServer) probeNodePanes(ctx context.Context, machine, pane, agent str
 		// status, so it is read last and wins.
 		found, byLabel := nodeAgentRow{}, false
 		for _, row := range append(append([]nodeAgentRow(nil), list.Panes...), list.Agents...) {
-			if pane != "" && row.PaneID == pane || agent != "" && row.Name == agent {
-				found, byLabel = row, row.PaneID != pane
+			if pane != "" && row.PaneID == pane {
+				found, byLabel = row, false
+				continue
+			}
+			for _, agent := range agents {
+				if agent != "" && row.Name == agent {
+					found, byLabel = row, true
+				}
 			}
 		}
 		switch {
@@ -112,12 +150,7 @@ func (h *HubServer) probeNodePanes(ctx context.Context, machine, pane, agent str
 // that recorded no pane id is probed by its job label instead: probeHeldPane
 // needs a pane id, so without this such a holder would hold for good (hk 4620).
 func (h *HubServer) releaseFailedSpawnRole(ctx context.Context, app *fleet.App, holder hubSpawnTask, record map[string]any, roleKey string) (released bool, probe heldProbe) {
-	host, label := spawnHolderHost(holder), heldAgentName(holder, record)
-	if holder.Outcome.Pane == "" && label != "" {
-		probe = h.probeLabelledPane(ctx, host, label)
-	} else {
-		probe = h.probeHeldPane(ctx, host, holder.Outcome.Pane, "")
-	}
+	probe = h.probeSpawnHolder(ctx, holder, record)
 	if probe.state == heldPanePresent {
 		released, markReason := h.releaseUnworkedSpawn(ctx, app, holder, record, probe.row)
 		if markReason != "" {
@@ -292,7 +325,7 @@ func (h *HubServer) releaseFinishedSpawnRole(ctx context.Context, app *fleet.App
 		return false, heldProbe{reason: "job_owner_changed"}
 	}
 	label := heldAgentName(holder, record)
-	probe = h.probeHeldPane(ctx, spawnHolderHost(holder), holder.Outcome.Pane, label)
+	probe = h.probeSpawnHolder(ctx, holder, record)
 	if probe.state != heldPaneAbsent {
 		return false, probe
 	}
@@ -311,7 +344,7 @@ func (h *HubServer) releaseFinishedSpawnRole(ctx context.Context, app *fleet.App
 // that listed every pane and lacks both the recorded pane id and the request's
 // -l label. There is no record to mark lost, so it only drops the reservation.
 func (h *HubServer) releaseRecordlessSpawnRole(ctx context.Context, holder hubSpawnTask, roleKey string) (released bool, probe heldProbe) {
-	probe = h.probeHeldPane(ctx, spawnHolderHost(holder), holder.Outcome.Pane, heldAgentName(holder, nil))
+	probe = h.probeSpawnHolder(ctx, holder, nil)
 	if probe.state != heldPaneAbsent {
 		return false, probe
 	}
@@ -333,7 +366,7 @@ func (h *HubServer) releaseTerminalSpawnRole(ctx context.Context, holder hubSpaw
 	if moved {
 		return false, heldProbe{reason: "job_owner_changed"}
 	}
-	probe := h.probeHeldPane(ctx, spawnHolderHost(holder), holder.Outcome.Pane, heldAgentName(holder, record))
+	probe := h.probeSpawnHolder(ctx, holder, record)
 	if probe.state != heldPaneAbsent {
 		return false, probe
 	}
@@ -523,7 +556,11 @@ func (h *HubServer) reclaimSpawnRole(ctx context.Context, app *fleet.App, reques
 		case hkTerminalState(state):
 			trace.hk = state
 			released, probe = h.releaseTerminalSpawnRole(ctx, holder, record, roleKey)
-			trace.branch = "release_write_failed"
+			if probe.state == heldPaneAbsent {
+				trace.branch = "release_write_failed"
+			} else {
+				trace.branch = probe.reason
+			}
 		case priorStatus == "failed":
 			trace.hk, trace.branch = state, "failed_pane_held"
 			released, probe = h.releaseFailedSpawnRole(ctx, app, holder, record, roleKey)
