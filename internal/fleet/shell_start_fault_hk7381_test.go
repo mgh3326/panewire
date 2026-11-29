@@ -35,3 +35,16 @@ func TestCleanedShellStartFaultWritesLostForEligibleSuccessor_hk7381(t *testing.
 		}
 	}
 }
+
+func TestParentJobReviewerSuccessorAcceptsAuthorMetadata_hk7381(t *testing.T) {
+	a, s, _, _ := cmdFixture(t)
+	putEvent(t, a, "review-parent", "job.claim", map[string]any{"owner_lane": "parent", "task_id": "42", "t_level": "T1", "role": "reviewer", "profile": "cmd-dsflash41"})
+	s.Job, s.Label = "review-successor", "review-successor"
+	s.Role, s.Task, s.ParentJob = "reviewer", "", "review-parent"
+	s.AuthorFamily, s.BuilderJob = "anthropic", "builder-42"
+	s.ReportRelative = "review-successor/report.md"
+	s.DryRun = true
+	if err := a.Spawn(t.Context(), s); err != nil {
+		t.Fatalf("parent-job reviewer successor: %v", err)
+	}
+}

@@ -44,6 +44,9 @@ func launchFaultSuccessorEligible(task hubSpawnTask) bool {
 	if launchFaultRequestPinned(task) {
 		return false
 	}
+	if hubSpawnArg(task.Request.Args, "--author-family") != "" && firstNonEmptyString(hubSpawnArg(task.Request.Args, "--role"), "implementer") != "reviewer" {
+		return false
+	}
 	_, _, ok := quotaReplacementJob(task.Job)
 	return ok
 }
@@ -62,12 +65,18 @@ func launchFaultSuccessorRequest(task hubSpawnTask, host string) (fleet.Submissi
 		return fleet.Submission{}, "", err
 	}
 	next.RequestID = launchFaultSuccessorRequestID(task.Request.RequestID)
+	// This attempt never started the requested work. Keep its original brief;
+	// quotaReplacementRequest's continuation note is only valid after quota work.
+	next.Brief = task.Request.Brief
 	for _, flag := range []string{"--task", "--parent-job"} {
 		for i := slices.Index(next.Args, flag); i >= 0 && i+1 < len(next.Args); i = slices.Index(next.Args, flag) {
 			next.Args = slices.Delete(next.Args, i, i+2)
 		}
 	}
 	next.Args = append(next.Args, "--parent-job", task.Job)
+	if hubSpawnArg(next.Args, "--report") == "" && hubSpawnArg(next.Args, "--report-relative") == "" {
+		next.Args = append(next.Args, "--report-relative", job+"/report.md")
+	}
 	next.Args = excludeHostArg(next.Args, host)
 	next.ParentJobExplicit = false
 	if _, err := fleet.ValidateSubmission(next); err != nil {

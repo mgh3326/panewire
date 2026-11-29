@@ -15,7 +15,7 @@ import (
 // accepted row's park columns. The rest stay unemitted until their parts,
 // and every state the hub emits is one the clients know.
 func TestHubSpawnExternalStatesUnchanged(t *testing.T) {
-	want := []string{"accepted", "cancelled", "deadline_exceeded", "dispatching", "failed", "given_up", "lost", "parked", "reconciling", "refused", "retryable", "succeeded", "waiting"}
+	want := []string{"accepted", "cancelled", "deadline_exceeded", "dispatching", "failed", "given_up", "lost", "parked", "reconciling", "refused", "replaced", "retryable", "succeeded", "waiting"}
 	// Every status a spawn_operations row can hold today, each also in its
 	// grant-required stored form (hub_spawn_grant.go). A read maps the stored
 	// value back (spawnLogicalStatus) and the API shows spawnPublicStatus.
@@ -27,6 +27,9 @@ func TestHubSpawnExternalStatesUnchanged(t *testing.T) {
 	for _, status := range stored {
 		seen[spawnPublicStatus(spawnLogicalStatus(status))] = true
 	}
+	// A lost predecessor with a successor is projected as replaced by the
+	// operation-status endpoint; it is not a stored operation status.
+	seen["replaced"] = true
 	// parked is no stored status: the status read shows an accepted, unbound
 	// row whose next check is ahead as parked (hk 4661).
 	if spawnParked(hubSpawnTask{Status: "accepted", ParkReason: spawnParkQuota, NextCheck: time.Now().Add(time.Minute)}, time.Now()) {

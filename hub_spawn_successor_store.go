@@ -87,7 +87,7 @@ func (s *laneInboxStore) replaceSpawnLaunchFaultWithSuccessor(parent context.Con
 	if old.Node != nil {
 		nodeID = old.Node.RequestID
 	}
-	changed, err := tx.ExecContext(ctx, s.q(`UPDATE spawn_operations SET status='lost',result=?,terminal_ms=?,placed_account_key='',placed_attempt=0 WHERE request_id=? AND attempt=? AND status IN ('dispatching','reconciling','dispatching_grant','reconciling_grant') AND node_id=?`), string(resultRaw), now.UnixMilli(), old.Request.RequestID, old.Attempt, nodeID)
+	changed, err := tx.ExecContext(ctx, s.q(`UPDATE spawn_operations SET status='lost',result=?,terminal_ms=?,placed_account_key='',placed_attempt=0 WHERE request_id=? AND attempt=? AND status IN ('dispatching','reconciling','deadline_exceeded','dispatching_grant','reconciling_grant','deadline_exceeded_grant') AND node_id=?`), string(resultRaw), now.UnixMilli(), old.Request.RequestID, old.Attempt, nodeID)
 	if err != nil {
 		return hubSpawnTask{}, false, err
 	}
@@ -102,4 +102,14 @@ func (s *laneInboxStore) replaceSpawnLaunchFaultWithSuccessor(parent context.Con
 		return hubSpawnTask{}, false, err
 	}
 	return accepted, true, nil
+}
+
+func (s *laneInboxStore) spawnSuccessorByJob(parent context.Context, job string) (requestID, successorJob string, found bool, err error) {
+	ctx, done := s.op(parent)
+	defer done()
+	err = s.db.QueryRowContext(ctx, s.q(`SELECT request_id,job FROM spawn_operations WHERE replaced_from=? AND replaced_reason='claim' ORDER BY created_ms DESC LIMIT 1`), job).Scan(&requestID, &successorJob)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", false, nil
+	}
+	return requestID, successorJob, err == nil, err
 }

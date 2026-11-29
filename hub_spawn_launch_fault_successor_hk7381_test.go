@@ -1,8 +1,12 @@
 package panewire
 
 import (
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,10 +32,26 @@ func TestCleanedLaunchFaultQueuesOneSuccessorAndOnlySuccessNotice_hk7381(t *test
 	if err != nil || oldSaved.Status != "lost" || oldSaved.Outcome.Reason != "launch_fault(shell_start_fault)" {
 		t.Fatalf("predecessor = status %q outcome %+v err %v, want terminal lost launch_fault", oldSaved.Status, oldSaved.Outcome, err)
 	}
+	statusRequest := httptest.NewRequest(http.MethodGet, "/v1/spawns/"+old.Request.RequestID, nil)
+	statusRequest.Header.Set("Authorization", "Bearer "+t14OperatorToken)
+	statusRequest.SetPathValue("request_id", old.Request.RequestID)
+	statusResponse := httptest.NewRecorder()
+	h.handleSpawnOperation(statusResponse, statusRequest)
+	var publicStatus struct {
+		Status            string `json:"status"`
+		ReplacedByRequest string `json:"replaced_by_request_id"`
+		ReplacedByJob     string `json:"replaced_by_job_id"`
+	}
+	if err := json.Unmarshal(statusResponse.Body.Bytes(), &publicStatus); err != nil || statusResponse.Code != http.StatusOK || publicStatus.Status != "replaced" {
+		t.Fatalf("predecessor status code=%d value=%+v err=%v", statusResponse.Code, publicStatus, err)
+	}
 	nextID := launchFaultSuccessorRequestID(old.Request.RequestID)
 	next, err := h.inbox.store.spawnTask(t.Context(), nextID)
 	if err != nil || next.Job == old.Job || next.Status != "accepted" {
 		t.Fatalf("successor = job %q status %q err %v", next.Job, next.Status, err)
+	}
+	if publicStatus.ReplacedByRequest != nextID || publicStatus.ReplacedByJob != next.Job {
+		t.Fatalf("predecessor replacement link = %+v, want request %s job %s", publicStatus, nextID, next.Job)
 	}
 	if hubSpawnArg(next.Request.Args, "--parent-job") != old.Job || hubSpawnArg(next.Request.Args, "--exclude-host") != "machine-a" || hubSpawnArg(next.Request.Args, "--task") != "" {
 		t.Fatalf("successor args = %v, want parent lineage, host exclusion and inherited task", next.Request.Args)
@@ -51,6 +71,58 @@ func TestCleanedLaunchFaultQueuesOneSuccessorAndOnlySuccessNotice_hk7381(t *test
 	if err = h.inbox.store.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM spawn_notifications WHERE request_id=? AND owner='parent'`, nextID).Scan(&successorNotices); err != nil || successorNotices != 1 {
 		t.Fatalf("successor notices = %d err %v, want one SPAWNED", successorNotices, err)
 	}
+}
+
+func TestLaunchFaultSuccessorKeepsReviewerMetadataAndAddsReport_hk7381(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "", "parent")
+	task := launchFaultTask(t, h, 34, "")
+	for i, arg := range task.Request.Args {
+		if arg == "--role" {
+			task.Request.Args[i+1] = "reviewer"
+		}
+	}
+	task.Request.Args = append(task.Request.Args, "--author-family", "anthropic", "--builder-job", "builder-34")
+	task.Request.Args = removeHubArgPair(task.Request.Args, "--report")
+	task.Request.Args = removeHubArgPair(task.Request.Args, "--report-relative")
+	task.Request.Brief = "Review the submitted implementation."
+	next, _, err := launchFaultSuccessorRequest(task, "machine-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hubSpawnArg(next.Args, "--parent-job") != task.Job || hubSpawnArg(next.Args, "--task") != "" || hubSpawnArg(next.Args, "--author-family") != "anthropic" || hubSpawnArg(next.Args, "--builder-job") != "builder-34" {
+		t.Fatalf("review successor args = %v", next.Args)
+	}
+	if hubSpawnArg(next.Args, "--report-relative") == "" || next.Brief != task.Request.Brief || strings.Contains(next.Brief, "quota limit") {
+		t.Fatalf("review successor report=%q brief=%q", hubSpawnArg(next.Args, "--report-relative"), next.Brief)
+	}
+	if _, err := fleet.ValidateSubmission(next); err != nil {
+		t.Fatalf("review successor submission validation: %v", err)
+	}
+}
+
+func TestLaunchFaultSuccessorOmitsQuotaContinuationAndAddsReport_hk7381(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "", "parent")
+	task := launchFaultTask(t, h, 44, "")
+	task.Request.Brief = "The failed attempt never started this work."
+	next, job, err := launchFaultSuccessorRequest(task, "machine-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Brief != task.Request.Brief || strings.Contains(next.Brief, "quota limit") || strings.Contains(next.Brief, "Continue the earlier job") {
+		t.Fatalf("successor brief carries a false quota continuation: %q", next.Brief)
+	}
+	if report := hubSpawnArg(next.Args, "--report-relative"); report != job+"/report.md" {
+		t.Fatalf("successor report=%q, want %s/report.md", report, job)
+	}
+}
+
+func removeHubArgPair(args []string, flag string) []string {
+	for i := len(args) - 2; i >= 0; i-- {
+		if args[i] == flag {
+			args = append(args[:i], args[i+2:]...)
+		}
+	}
+	return args
 }
 
 func TestCleanedLaunchFaultSuccessorTransactionSurvivesRestart_hk7381(t *testing.T) {
@@ -122,6 +194,52 @@ func TestCleanedLaunchFaultSuccessorLimitEndsWithOneFailure_hk7381(t *testing.T)
 	}
 	if successors != 0 || notices != 1 {
 		t.Fatalf("successors=%d failure notices=%d, want no successor and one final SPAWN_FAILED", successors, notices)
+	}
+}
+
+func TestLaunchFaultSuccessorSettlesAfterDeadlineFence_hk7381(t *testing.T) {
+	for i, storedStatus := range []string{"deadline_exceeded", "deadline_exceeded_grant"} {
+		t.Run(storedStatus, func(t *testing.T) {
+			h, _, _ := spawnNotifyHubLanes(t, "", "parent")
+			old := launchFaultTask(t, h, 40+i, "")
+			node := *old.Node
+			node.SuccessorCapable, node.SuccessorEligible = true, true
+			old.Node = &node
+			if _, err := h.inbox.store.db.ExecContext(t.Context(), `UPDATE spawn_operations SET status=? WHERE request_id=?`, storedStatus, old.Request.RequestID); err != nil {
+				t.Fatal(err)
+			}
+			transport := directSpawnTransport{h: h, task: old}
+			result := shellStartFaultResult()
+			result.RequestID, result.CompletedAt, result.SuccessorLost = node.RequestID, timeRef(h.now()), true
+			_, err := transport.settleNodeResult(t.Context(), node, result, true)
+			var hubErr *fleet.HubError
+			if !errors.As(err, &hubErr) || hubErr.Kind != "hub_spawn_pending" {
+				t.Fatalf("settle deadline-fenced result: %v, want pending successor", err)
+			}
+			saved, err := h.inbox.store.spawnTask(t.Context(), old.Request.RequestID)
+			if err != nil || saved.Status != "lost" {
+				t.Fatalf("predecessor status=%q err=%v, want lost", saved.Status, err)
+			}
+			if _, err := h.inbox.store.spawnTask(t.Context(), launchFaultSuccessorRequestID(old.Request.RequestID)); err != nil {
+				t.Fatalf("successor missing after deadline fence: %v", err)
+			}
+		})
+	}
+}
+
+func TestSubmitWindowAtSuccessorLimitStillMovesToNextHost_hk7381(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "", "parent")
+	task := launchFaultTaskWithJob(t, h, 43, "", "launch-fault-43-q1-q2")
+	node := *task.Node
+	node.SuccessorCapable = true
+	transport := directSpawnTransport{h: h, task: task}
+	result := hubSpawnResult{RC: 70, Error: "submit_window", Stage: "launch", Retryable: true, RequestID: node.RequestID, CompletedAt: timeRef(h.now())}
+	if _, err := transport.settleNodeResult(t.Context(), node, result, false); err != nil {
+		t.Fatalf("settle submit window: %v", err)
+	}
+	saved, err := h.inbox.store.spawnTask(t.Context(), task.Request.RequestID)
+	if err != nil || saved.Status == "failed" || saved.Status == "lost" {
+		t.Fatalf("submit-window status=%q err=%v, want nonterminal retry behavior", saved.Status, err)
 	}
 }
 

@@ -306,6 +306,18 @@ func (h *HubServer) handleSpawnOperation(w http.ResponseWriter, r *http.Request)
 	// A parked row is an accepted one no candidate can take before its next
 	// check (hk 4661): it reads parked, with the reason and the check.
 	status, reason, nextCheckAt, parkClass := spawnPublicStatus(task.Status), "", "", ""
+	replacedByRequest, replacedByJob := "", ""
+	if task.Status == "lost" {
+		var found bool
+		replacedByRequest, replacedByJob, found, err = h.inbox.store.spawnSuccessorByJob(r.Context(), task.Job)
+		if err != nil {
+			writeJSON(w, 503, map[string]string{"error": "store_unavailable"})
+			return
+		}
+		if found {
+			status = "replaced"
+		}
+	}
 	if now := h.now(); spawnParked(task, now) {
 		status, reason, nextCheckAt = "parked", spawnParkPrimary(task.ParkReason), task.NextCheck.UTC().Format(time.RFC3339)
 		parkClass = spawnParkClass(task, now)
@@ -317,16 +329,18 @@ func (h *HubServer) handleSpawnOperation(w http.ResponseWriter, r *http.Request)
 		startCondition = &task.ConditionResult
 	}
 	writeJSON(w, 200, struct {
-		Job            string                      `json:"job_id"`
-		Request        string                      `json:"request_id"`
-		Status         string                      `json:"status"`
-		Reason         string                      `json:"reason,omitempty"`
-		NextCheckAt    string                      `json:"next_check_at,omitempty"`
-		ParkClass      string                      `json:"park_class,omitempty"`
-		ExpiresAt      string                      `json:"expires_at,omitempty"`
-		Result         hubSpawnOutcome             `json:"result"`
-		StartCondition *fleet.StartConditionResult `json:"start_condition,omitempty"`
-	}{task.Job, task.Request.RequestID, status, reason, nextCheckAt, parkClass, spawnExpiresAt(task), task.Outcome, startCondition})
+		Job               string                      `json:"job_id"`
+		Request           string                      `json:"request_id"`
+		Status            string                      `json:"status"`
+		ReplacedByRequest string                      `json:"replaced_by_request_id,omitempty"`
+		ReplacedByJob     string                      `json:"replaced_by_job_id,omitempty"`
+		Reason            string                      `json:"reason,omitempty"`
+		NextCheckAt       string                      `json:"next_check_at,omitempty"`
+		ParkClass         string                      `json:"park_class,omitempty"`
+		ExpiresAt         string                      `json:"expires_at,omitempty"`
+		Result            hubSpawnOutcome             `json:"result"`
+		StartCondition    *fleet.StartConditionResult `json:"start_condition,omitempty"`
+	}{task.Job, task.Request.RequestID, status, replacedByRequest, replacedByJob, reason, nextCheckAt, parkClass, spawnExpiresAt(task), task.Outcome, startCondition})
 }
 
 // hubSpawnWorkerCount bounds placement work. Node I/O runs in a separate slot
@@ -1990,7 +2004,7 @@ func (t *directSpawnTransport) settleNodeResult(ctx context.Context, node hubSpa
 	outcome := spawnNodeOutcome(t.task, node, result)
 	h.emitLaunchFault(ctx, t.task, node, result)
 	launchFaultReason, launchFaultRetryable := spawnLaunchFaultRetryable(result)
-	successorLimitReached := launchFaultRetryable && node.SuccessorCapable && !launchFaultRequestPinned(t.task) && !launchFaultSuccessorEligible(t.task)
+	successorLimitReached := launchFaultRetryable && launchFaultReason == "shell_start_fault" && node.SuccessorCapable && !launchFaultRequestPinned(t.task) && !launchFaultSuccessorEligible(t.task)
 	if result.SuccessorLost && node.SuccessorEligible && launchFaultRetryable {
 		outcome.Reason = parkreason.LaunchFaultCode(launchFaultReason)
 		outcome.Retryable = false
