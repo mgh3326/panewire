@@ -721,6 +721,26 @@ func (a *App) StallAttemptState(job string) (string, bool, error) {
 	return attempt, workerEscalated(j) || a.paneEmittedMatching(j.Pane, since, laneTerminalMarker) || a.paneEmittedMatching(j.Pane, since, laneDecisionMarker), nil
 }
 
+// StallLastDelivery is when the job ledger last recorded a prompt delivered to
+// the job's pane: its spawn, reclaim or reprompt. ok is false when it has none.
+func (a *App) StallLastDelivery(job string) (time.Time, bool, error) {
+	j, err := a.job(job)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	var last time.Time
+	found := false
+	for _, ev := range j.Events {
+		switch ev.Kind {
+		case "job.spawned", "job.reclaim", "job.reprompted":
+			if !found || ev.when.After(last) {
+				last, found = ev.when, true
+			}
+		}
+	}
+	return last, found, nil
+}
+
 func (a *App) paneEmittedMatching(pane string, since time.Time, marker *regexp.Regexp) bool {
 	if pane == "" {
 		return false

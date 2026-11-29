@@ -189,11 +189,13 @@ func TestStallSafetyPastActiveWindowNeedsHK(t *testing.T) {
 				}
 			}
 
-			want := 0
+			// An examined stall notifies twice: the design lane's blocked event and
+			// the owner's info line (stallNoticesByLane).
+			want, events := 0, 0
 			if tc.examined {
-				want = 1
+				want, events = 1, 2
 			}
-			if reads != want || len(notes) != want || len(rig.owner) != want {
+			if reads != want || len(notes) != want || len(rig.owner) != events {
 				t.Fatalf("examined=%t: reads=%d notes=%v owner=%+v", tc.examined, reads, notes, rig.owner)
 			}
 			if tc.examined && !strings.Contains(notes[0], "job-active") {

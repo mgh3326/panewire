@@ -44,6 +44,21 @@ func (s *Store) RecordRelayDelivered(ctx context.Context, lane string, eventID i
 	return tx.Commit()
 }
 
+// RelayDeliveredLastAt is when the newest relay delivery to pane was recorded;
+// ok is false when the ledger holds none for it.
+func (s *Store) RelayDeliveredLastAt(ctx context.Context, pane string) (time.Time, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var last sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(delivered_at) FROM relay_delivered WHERE pane=?`, pane).Scan(&last); err != nil {
+		return time.Time{}, false, err
+	}
+	if !last.Valid {
+		return time.Time{}, false, nil
+	}
+	return time.UnixMilli(last.Int64), true, nil
+}
+
 func (s *Store) RelayDeliveredByKey(ctx context.Context, lane string, eventID int64) (relayDelivered, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

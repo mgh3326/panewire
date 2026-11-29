@@ -408,6 +408,7 @@ func newDaemonForCLI(args []string, deps daemonCLIDeps) (*Daemon, int, error) {
 	quotaPoolReconcile := fs.Bool("quota-pool-reconcile", false, "reconcile local quota_pool ledger against Herdr agents (opt-in)")
 	idleWakeSettle := fs.Duration("idle-wake-settle", defaultIdleWakeSettle, "stable idle/done interval before owner notification")
 	stallSafetyLimit := fs.Duration("stall-safety-limit", 30*time.Minute, "inactive time before examining an active job")
+	stallDesignLane := fs.String("stall-design-lane", defaultStallDesignLane, "lane an unrecognised stall is sent to; see docs/config.md")
 	failoverWakeOn := fs.String("failover-wake-on", "", "fixed failover machine ID that may receive one Wake-on-LAN packet")
 	failoverWakeMAC := fs.String("failover-wake-mac", "", "fixed Wake-on-LAN MAC address for --failover-wake-on")
 	statePublish := fs.Bool("state-publish", false, "publish this host's fleet state (quota for --state-quota-pools) to the hub; see docs/fleet-state.md")
@@ -425,6 +426,9 @@ func newDaemonForCLI(args []string, deps daemonCLIDeps) (*Daemon, int, error) {
 	}
 	if *stallSafetyLimit <= 0 {
 		return nil, ExitConditionInvalid, fmt.Errorf("stall safety limit must be positive")
+	}
+	if !LaneNamePattern.MatchString(*stallDesignLane) {
+		return nil, ExitConditionInvalid, fmt.Errorf("stall design lane %q is not a lane name", *stallDesignLane)
 	}
 	wakeOnSet, wakeMACSet := false, false
 	fs.Visit(func(item *flag.Flag) {
@@ -446,6 +450,7 @@ func newDaemonForCLI(args []string, deps daemonCLIDeps) (*Daemon, int, error) {
 		StorePromptBody:  *storeBody,
 		IdleWakeSettle:   *idleWakeSettle,
 		StallSafetyLimit: *stallSafetyLimit,
+		StallDesignLane:  *stallDesignLane,
 		QuotaStopAct:     *quotaStopAct,
 		Logging:          LoggingConfig{StorePromptBody: *storeBody},
 		SchemaCommand:    deps.SchemaCommand,

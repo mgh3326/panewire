@@ -30,6 +30,7 @@ type Config struct {
 	StorePromptBody                            bool
 	IdleWakeSettle                             time.Duration
 	StallSafetyLimit                           time.Duration
+	StallDesignLane                            string
 	QuotaStopAct                               bool
 	Logging                                    LoggingConfig
 	Hub                                        HubDaemonConfig

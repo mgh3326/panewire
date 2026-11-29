@@ -19,12 +19,19 @@ import (
 	"github.com/mgh3326/panewire/internal/quotastop"
 )
 
+// defaultStallDesignLane is the lane an unrecognised stall goes to when the
+// daemon names none (--stall-design-lane; docs/config.md).
+const defaultStallDesignLane = "panewire-design"
+
 type stallSafetyDetails struct {
 	Job     HubActiveJob    `json:"job"`
 	Agent   HerdrAgentState `json:"agent"`
 	Stop    quotastop.Stop  `json:"stop"`
 	Quota   bool            `json:"quota"`
 	Attempt string          `json:"attempt"`
+	// Observed is when the scan examined the pane. The idle minutes a notice
+	// names come from it, so a retried delivery writes the same text.
+	Observed time.Time `json:"observed"`
 }
 
 type stallSafetyExamination struct {
@@ -71,6 +78,13 @@ type stallSafetyManager struct {
 	detect    func(context.Context, string, HerdrAgentState, string, string, time.Time) (quotastop.Stop, bool)
 	record    func(context.Context, string, string, string) error
 	act       func(context.Context, stallSafetyExamination, stallSafetyDetails, string, time.Time) (string, error)
+	// lastAsk is the newest lane event the pane sent its owner lane that asks
+	// for something; lastDelivery is the newest prompt or order delivered to the
+	// job's pane. A worker that asked after its last delivery is waiting.
+	lastAsk      func(context.Context, string, string) (time.Time, bool, error)
+	lastDelivery func(context.Context, HubActiveJob, string) (time.Time, error)
+	// designLane receives every unrecognised stall (--stall-design-lane).
+	designLane string
 	// confirmMu guards the per-job hk verdicts and the pass's hk read budget.
 	confirmMu   sync.Mutex
 	confirmed   map[string]stallSafetyConfirmation
@@ -80,6 +94,9 @@ type stallSafetyManager struct {
 func (d *Daemon) initStallSafety() error {
 	manager, err := newStallSafetyManager(d.idleWake.quota, d.idleWake, d.cfg.StallSafetyLimit)
 	if err == nil {
+		if d.cfg.StallDesignLane != "" {
+			manager.designLane = d.cfg.StallDesignLane
+		}
 		d.stallSafety = manager
 	}
 	return err
@@ -125,8 +142,26 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 	if limit <= 0 {
 		limit = 30 * time.Minute
 	}
-	m := &stallSafetyManager{state: state, root: q.root, limit: limit, now: time.Now, logger: q.logger, confirmed: map[string]stallSafetyConfirmation{}}
+	m := &stallSafetyManager{state: state, root: q.root, limit: limit, now: time.Now, logger: q.logger, confirmed: map[string]stallSafetyConfirmation{}, designLane: defaultStallDesignLane}
 	m.lookup = q.jobForPane
+	m.lastAsk = func(_ context.Context, pane, owner string) (time.Time, bool, error) {
+		return laneOwnerAskAt(q.root, pane, owner)
+	}
+	m.lastDelivery = func(ctx context.Context, job HubActiveJob, pane string) (time.Time, error) {
+		a := &fleet.App{Jobs: filepath.Join(q.root, "jobs")}
+		last, _, err := a.StallLastDelivery(job.JobID)
+		if err != nil {
+			return time.Time{}, err
+		}
+		relayed, ok, err := q.store.RelayDeliveredLastAt(ctx, pane)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if ok && relayed.After(last) {
+			last = relayed
+		}
+		return last, nil
+	}
 	m.oldJobs = q.oldJobsByPane
 	m.hkJob = q.hk.job
 	m.hkTask = q.hk.task
@@ -196,6 +231,15 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 		if attempt != detail.Attempt {
 			return "job attempt changed", nil
 		}
+		// A worker that asked its owner after its last delivery is waiting on
+		// its own lane, not stalled: the owner already holds the question.
+		asked, err := m.askedOwner(ctx, current, r.pane)
+		if err != nil {
+			return "", err
+		}
+		if asked {
+			return "worker waiting on its own lane", nil
+		}
 		seq, status, err := m.sequence(ctx, r.pane)
 		if err != nil {
 			return "", err
@@ -226,18 +270,62 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 			}
 			return "quota stop submitted to policy", q.actOnQuotaStop(ctx, candidate, job, inherited, taskID, detail.Stop, "stall-examination", now)
 		}
-		text := stallNotificationText(r.job, r.pane, r.screen)
-		id := "stall:" + key
-		record := emitRecord{Type: "lane.event", Epoch: 1, CreatedAt: time.UnixMilli(r.since).UTC().Format(time.RFC3339Nano), OwnerLane: detail.Job.OwnerLane, EventID: id, Text: text, PaneID: r.pane, NotifyType: "blocked"}
-		if _, err := ensureLaneEmitRecord(q.root, record); err != nil {
+		// An unrecognised stall is the design lane's to act on: it gets the
+		// blocked event. The owner gets one info line naming it, unless the owner
+		// is the design lane itself, which holds the one event already.
+		owner := detail.Job.OwnerLane
+		at := time.UnixMilli(r.since).UTC()
+		idle := m.idleMinutes(detail, r.since)
+		if err := stallLaneEvent(q.root, q.enqueue, m.designLane, "stall:"+key, "blocked", stallDesignText(r.job, r.pane, owner, idle, key, r.screen), r.pane, at); err != nil {
 			return "", err
 		}
-		if q.enqueue != nil {
-			q.enqueue(hubScannedRelayEvent{Kind: "lane.event", NotifyType: "blocked", HubActiveJob: HubActiveJob{JobID: laneEventTransportID(record.OwnerLane, id), Epoch: 1, OwnerLane: record.OwnerLane}, PaneID: r.pane, EventID: id, Text: text})
+		if owner != m.designLane {
+			info := fmt.Sprintf("[stall] %s pane %s: idle %d min, not recognised; %s has it (examination %s)", r.job, r.pane, idle, m.designLane, key)
+			if err := stallLaneEvent(q.root, q.enqueue, owner, "stall-info:"+key, "info", info, r.pane, at); err != nil {
+				return "", err
+			}
 		}
-		return "blocked event recorded for owner", nil
+		return "blocked event recorded for " + m.designLane, nil
 	}
 	return m, nil
+}
+
+// askedOwner reports whether the worker on pane asked its owner lane something
+// after the last order or prompt its job's pane received. An ask with no
+// delivery before it counts. Nothing is sent for an asked stall.
+func (m *stallSafetyManager) askedOwner(ctx context.Context, job HubActiveJob, pane string) (bool, error) {
+	asked, ok, err := m.lastAsk(ctx, pane, job.OwnerLane)
+	if err != nil || !ok {
+		return false, err
+	}
+	delivered, err := m.lastDelivery(ctx, job, pane)
+	if err != nil {
+		return false, err
+	}
+	return asked.After(delivered), nil
+}
+
+// idleMinutes is the whole minutes the pane had been idle when the examination
+// observed it. A detail with no observation time falls back to the limit.
+func (m *stallSafetyManager) idleMinutes(detail stallSafetyDetails, since int64) int {
+	if detail.Observed.IsZero() {
+		return int(m.limit / time.Minute)
+	}
+	return int(detail.Observed.Sub(time.UnixMilli(since)) / time.Minute)
+}
+
+// stallLaneEvent records one stall notice for lane under root and hands it to
+// the relay. The record is keyed by lane and event id, so a retried delivery
+// finds the same record again.
+func stallLaneEvent(root string, enqueue func(hubScannedRelayEvent) bool, lane, eventID, notify, text, pane string, at time.Time) error {
+	record := emitRecord{Type: "lane.event", Epoch: 1, CreatedAt: at.Format(time.RFC3339Nano), OwnerLane: lane, EventID: eventID, Text: text, PaneID: pane, NotifyType: notify}
+	if _, err := ensureLaneEmitRecord(root, record); err != nil {
+		return err
+	}
+	if enqueue != nil {
+		enqueue(hubScannedRelayEvent{Kind: "lane.event", NotifyType: notify, HubActiveJob: HubActiveJob{JobID: laneEventTransportID(lane, eventID), Epoch: 1, OwnerLane: lane}, PaneID: pane, EventID: eventID, Text: text})
+	}
+	return nil
 }
 
 func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState, now time.Time) error {
@@ -319,7 +407,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		}
 		stop, quota := m.detect(readCtx, job.JobID, agent, screen, explanation, now)
 		cancel()
-		details, err := json.Marshal(stallSafetyDetails{Job: job, Agent: agent, Stop: stop, Quota: quota, Attempt: attempt})
+		details, err := json.Marshal(stallSafetyDetails{Job: job, Agent: agent, Stop: stop, Quota: quota, Attempt: attempt, Observed: now})
 		if err != nil {
 			return err
 		}
