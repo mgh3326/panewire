@@ -2,6 +2,8 @@ package panewire
 
 import (
 	"fmt"
+	"io"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -152,6 +154,88 @@ func TestPinnedLaunchFaultParksUntilRequestLimit_hk7321(t *testing.T) {
 	}
 }
 
+func TestPinnedLateLaunchFaultParksUntilRequestLimit_hk7321(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "", "parent")
+	task := launchFaultTask(t, h, 9, "machine-a")
+	task.Deadline = h.now().Add(-time.Second)
+	transport := directSpawnTransport{h: h, task: task}
+	completed := h.now()
+	result := shellStartFaultResult()
+	result.RequestID, result.CompletedAt = task.Node.RequestID, &completed
+	reply, err := transport.settleNodeResult(t.Context(), *task.Node, result, true)
+	if err != nil || !reply.NextHost {
+		t.Fatalf("late settleNodeResult = %+v, %v; want pinned request parked", reply, err)
+	}
+	saved, err := h.inbox.store.spawnTask(t.Context(), task.Request.RequestID)
+	if err != nil || saved.Node != nil || saved.ParkReason != parkreason.LaunchFaultCode("shell_start_fault") || !saved.NextCheck.Equal(saved.Expires) || saved.ClaimedHost != "machine-a" || saved.ClaimResult == nil || saved.ClaimResult.Reason == "" {
+		t.Fatalf("late pinned launch fault = task %+v err=%v; want parked through request expiry", saved, err)
+	}
+	h.flushSpawnNotifications(t.Context())
+	if items := t4270Items(t, h, "parent"); len(items) != 0 {
+		t.Fatalf("requester heard a launch failure before request expiry: %+v", items)
+	}
+}
+
+func TestLaunchFaultNoticeRetriesPersistenceFailure_hk7321(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "", defaultLaunchFaultLane)
+	task := launchFaultTask(t, h, 10, "")
+	if _, err := h.inbox.store.db.ExecContext(t.Context(), `CREATE TRIGGER fail_launch_fault BEFORE INSERT ON lane_inbox WHEN NEW.payload LIKE '%HOST_LAUNCH_FAULT%' BEGIN SELECT RAISE(ABORT, 'injected failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	h.emitLaunchFault(t.Context(), task, *task.Node, shellStartFaultResult())
+	if items := t4270Items(t, h, defaultLaunchFaultLane); len(items) != 0 {
+		t.Fatalf("fault event persisted through injected store failure: %+v", items)
+	}
+	if _, err := h.inbox.store.db.ExecContext(t.Context(), `DROP TRIGGER fail_launch_fault`); err != nil {
+		t.Fatal(err)
+	}
+	second := launchFaultTask(t, h, 12, "")
+	h.emitLaunchFault(t.Context(), second, *second.Node, shellStartFaultResult())
+	items := t4270Items(t, h, defaultLaunchFaultLane)
+	if len(items) != 1 || items[0].Event.EventID == "" || !strings.Contains(items[0].Event.Text, "request="+task.Request.RequestID) {
+		t.Fatalf("fault event was not retried with its first episode identity after relay recovery: %+v", items)
+	}
+}
+
+func TestLaunchFaultEpisodeIdentitySurvivesHubRestart_hk7321(t *testing.T) {
+	_, client, stop := newFakeHandoffkeep(t)
+	defer stop()
+	storePath := filepath.Join(t.TempDir(), "inbox.sqlite3")
+	newHub := func() *HubServer {
+		h, err := NewHubServer(HubServerConfig{
+			Tokens:          map[string]string{"operator": t14OperatorToken, "machine-a": "node-token", "machine-b": "desk-token"},
+			InboxStorePath:  storePath,
+			ReportRelayPath: r20LanesFile(t, `{"lanes":{"panewire-design":{"machine":"machine-b","pane":"w1:p1"}}}`),
+			Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+			LaunchFaultLane: defaultLaunchFaultLane,
+			handoffkeep:     client,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	firstHub := newHub()
+	first := launchFaultTask(t, firstHub, 13, "")
+	firstHub.emitLaunchFault(t.Context(), first, *first.Node, shellStartFaultResult())
+	items := t4270Items(t, firstHub, defaultLaunchFaultLane)
+	if len(items) != 1 {
+		t.Fatalf("first host fault event = %+v", items)
+	}
+	eventID := items[0].Event.EventID
+	if err := firstHub.Close(); err != nil {
+		t.Fatal(err)
+	}
+	secondHub := newHub()
+	t.Cleanup(func() { _ = secondHub.Close() })
+	second := launchFaultTask(t, secondHub, 14, "")
+	secondHub.emitLaunchFault(t.Context(), second, *second.Node, shellStartFaultResult())
+	items = t4270Items(t, secondHub, defaultLaunchFaultLane)
+	if len(items) != 1 || items[0].Event.EventID != eventID {
+		t.Fatalf("host episode changed or duplicated across hub restart: first=%s rows=%+v", eventID, items)
+	}
+}
+
 func TestLaunchFaultOnClaimedHostStaysPinned_hk7321(t *testing.T) {
 	h := asyncSpawnHub(t)
 	task := launchFaultTask(t, h, 3, "")
@@ -214,7 +298,7 @@ func TestLaunchFaultEventIsOnePerHostReasonEpisode_hk7321(t *testing.T) {
 	if bench == nil || bench.failures != 2 || bench.until.IsZero() {
 		t.Fatalf("launch backoff changed by fault replacement: %+v", bench)
 	}
-	h.recordLaunchOutcome("machine-a", "sonnet", 0, "", h.now(), false)
+	h.observeLaunchResult("machine-a", "sonnet", hubSpawnResult{RC: 0}, "", h.now())
 	third := launchFaultTask(t, h, 8, "")
 	transport := directSpawnTransport{h: h, task: third}
 	if _, err := transport.settleNodeResult(t.Context(), *third.Node, result, false); err != nil {
@@ -222,6 +306,85 @@ func TestLaunchFaultEventIsOnePerHostReasonEpisode_hk7321(t *testing.T) {
 	}
 	if got := t4270Items(t, h, defaultLaunchFaultLane); len(got) != 2 {
 		t.Fatalf("recovered host did not start a new fault episode: %+v", got)
+	}
+}
+
+func TestLaunchFaultNoticeRedactsTailBeforeBounding_hk7321(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "", defaultLaunchFaultLane)
+	task := launchFaultTask(t, h, 11, "")
+	secret := "shortCredentialValue"
+	result := shellStartFaultResult()
+	result.StdoutTail += strings.Repeat("x", 900) + "password=" + secret
+	h.emitLaunchFault(t.Context(), task, *task.Node, result)
+	items := t4270Items(t, h, defaultLaunchFaultLane)
+	if len(items) != 1 || strings.Contains(items[0].Event.Text, secret) {
+		t.Fatalf("launch-fault event did not redact credential before tail bounding: %+v", items)
+	}
+}
+
+func TestLaunchFaultEpisodeKeepsPendingIdentityAndAdvancesAfterRecovery_hk7321(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "", defaultLaunchFaultLane)
+	store := h.inbox.store
+	makeEvent := func(id string) hubJobEventPayload { return hubJobEventPayload{EventID: id, Text: "first fault"} }
+	first, delivered, err := store.launchFaultEpisode(t.Context(), "machine-a", "shell_start_fault", makeEvent)
+	if err != nil || delivered {
+		t.Fatalf("open episode = %+v delivered=%v err=%v", first, delivered, err)
+	}
+	var dbPath string
+	if err := store.db.QueryRowContext(t.Context(), `PRAGMA database_list`).Scan(new(int), new(string), &dbPath); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := openLaneInboxStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restarted.close() })
+	if err := restarted.ensureSpawnTasks(); err != nil {
+		t.Fatal(err)
+	}
+	second, delivered, err := restarted.launchFaultEpisode(t.Context(), "machine-a", "shell_start_fault", func(id string) hubJobEventPayload {
+		return hubJobEventPayload{EventID: id, Text: "different request"}
+	})
+	if err != nil || delivered || second.EventID != first.EventID || second.Text != first.Text {
+		t.Fatalf("pending episode changed identity or payload: first=%+v second=%+v delivered=%v err=%v", first, second, delivered, err)
+	}
+	if err := restarted.acknowledgeLaunchFaultEpisode(t.Context(), "machine-a", "shell_start_fault", first.EventID); err != nil {
+		t.Fatal(err)
+	}
+	second, delivered, err = restarted.launchFaultEpisode(t.Context(), "machine-a", "shell_start_fault", makeEvent)
+	if err != nil || !delivered || second.EventID != first.EventID {
+		t.Fatalf("acknowledged episode = %+v delivered=%v err=%v", second, delivered, err)
+	}
+	if err := restarted.closeLaunchFaultEpisodes(t.Context(), "machine-a"); err != nil {
+		t.Fatal(err)
+	}
+	third, delivered, err := restarted.launchFaultEpisode(t.Context(), "machine-a", "shell_start_fault", makeEvent)
+	if err != nil || delivered || third.EventID == first.EventID {
+		t.Fatalf("recovered host reused episode identity: first=%+v third=%+v delivered=%v err=%v", first, third, delivered, err)
+	}
+	pendingOld, _, err := restarted.launchFaultEpisode(t.Context(), "machine-b", "shell_start_fault", makeEvent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.closeLaunchFaultEpisodes(t.Context(), "machine-b"); err != nil {
+		t.Fatal(err)
+	}
+	pendingNew, _, err := restarted.launchFaultEpisode(t.Context(), "machine-b", "shell_start_fault", makeEvent)
+	if err != nil || pendingOld.EventID == pendingNew.EventID {
+		t.Fatalf("unacknowledged generations reused an identity: old=%+v new=%+v err=%v", pendingOld, pendingNew, err)
+	}
+	outbox, err := restarted.pendingLaunchFaultEpisodes(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var machineB int
+	for _, item := range outbox {
+		if item.machine == "machine-b" {
+			machineB++
+		}
+	}
+	if machineB != 2 {
+		t.Fatalf("new generation overwrote the earlier pending notice: outbox=%+v", outbox)
 	}
 }
 

@@ -855,11 +855,8 @@ type HubServer struct {
 	fleetStatusPlanFn   func(context.Context) []fleet.StatusPlan
 	// launchBackoffs counts consecutive launch failures per (machine, kind),
 	// guarded by mu (hub_readiness.go).
-	launchBackoffs map[launchKey]*launchBackoff
-	// launchFaultEpisodes suppresses duplicate host-fault notices until a
-	// successful launch on that host closes the episode; guarded by mu.
-	launchFaultEpisodes map[launchFaultKey]struct{}
-	launchFaultLane     string
+	launchBackoffs  map[launchKey]*launchBackoff
+	launchFaultLane string
 	// placementCounts are the jobs decided onto a host and not yet claimed by
 	// it, guarded by mu (placement_count.go).
 	placementCounts map[string]placementCount
@@ -2971,6 +2968,9 @@ func (h *HubServer) RunMaintenance(ctx context.Context) {
 	go h.runReviewerEnd(ctx)
 	go h.runEagerRoleRelease(ctx)
 	go h.runPoolTriggers(ctx)
+	if h.inbox != nil && h.inbox.store != nil {
+		go h.runLaunchFaultOutbox(ctx)
+	}
 	h.startPoolActions(ctx)
 	go h.runFleetStatus(ctx)
 	h.startSpawnCoordinator(ctx)

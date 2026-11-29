@@ -1603,11 +1603,12 @@ func (t *directSpawnTransport) nextHostAfterRefusal(ctx context.Context, node hu
 	// refusal: the requester asked for that seat.
 	launchFaultReason, launchFaultReplaceable := spawnLaunchFaultReplaceable(result)
 	pinned := spawnPinnedHost(t.task) != "" || firstNonEmptyString(hubSpawnArg(t.task.Request.Args, "--host"), "auto") != "auto"
-	if launchFaultReplaceable && pinned && t.h.now().Before(t.task.Deadline) {
+	if launchFaultReplaceable && pinned && !t.task.Expires.IsZero() && t.h.now().Before(t.task.Expires) {
 		reason := parkreason.LaunchFaultCode(launchFaultReason)
 		exclusion := hubSpawnExclusion{Machine: node.Machine, Profile: hubSpawnArg(node.Args, "-m"), Reason: launchFaultReason, RC: result.RC, ExpiresMS: t.h.now().Add(t.h.hostRefusalBackoff()).UnixMilli()}
 		park := &spawnUnbindPark{reason: reason, until: t.task.Expires}
-		task, err := t.h.inbox.store.unbindRefusedSpawnParked(ctx, t.task, exclusion, nil, park, t.h.now().UTC())
+		outcome := spawnNodeOutcome(t.task, node, result)
+		task, err := t.h.inbox.store.unbindRefusedSpawnParked(ctx, t.task, exclusion, &outcome, park, t.h.now().UTC())
 		if err != nil {
 			return true, err
 		}
@@ -1996,7 +1997,9 @@ func (t *directSpawnTransport) settleNodeResult(ctx context.Context, node hubSpa
 	h.noteOneTimeActionRefusal(node.Machine, hubSpawnArg(node.Args, "-m"), result)
 	outcome := spawnNodeOutcome(t.task, node, result)
 	h.emitLaunchFault(ctx, t.task, node, result)
-	if !afterDeadline || !spawnNotStarted(result) {
+	_, lateLaunchFault := spawnLaunchFaultReplaceable(result)
+	lateLaunchFault = lateLaunchFault && !t.task.Expires.IsZero() && h.now().Before(t.task.Expires)
+	if !afterDeadline || !spawnNotStarted(result) || lateLaunchFault {
 		if handled, err := t.retryHarnessAfterClaim(ctx, node, result, outcome); handled {
 			if err != nil {
 				return fleet.HubSpawnReply{}, &fleet.HubError{Kind: "hub_spawn_pending"}

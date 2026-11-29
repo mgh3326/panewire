@@ -6,11 +6,6 @@ import (
 	"strings"
 )
 
-type launchFaultKey struct {
-	machine string
-	reason  string
-}
-
 // spawnLaunchFaultReason returns the stable fault code for a launch-stage host
 // fault. The screen detail stays in the event tail, not the episode key.
 func spawnLaunchFaultReason(result hubSpawnResult) (string, bool) {
@@ -41,33 +36,29 @@ func spawnLaunchFaultReplaceable(result hubSpawnResult) (string, bool) {
 
 // emitLaunchFault sends one blocked event for the first request in each
 // (machine, reason) episode. A successful launch clears that host's episodes.
-func (h *HubServer) emitLaunchFault(ctx context.Context, task hubSpawnTask, node hubSpawnRequest, result hubSpawnResult) {
+func (h *HubServer) emitLaunchFault(_ context.Context, task hubSpawnTask, node hubSpawnRequest, result hubSpawnResult) {
 	reason, ok := spawnLaunchFaultReason(result)
 	if !ok || node.Machine == "" {
 		return
 	}
-	key := launchFaultKey{machine: node.Machine, reason: reason}
-	h.mu.Lock()
-	if h.launchFaultEpisodes == nil {
-		h.launchFaultEpisodes = make(map[launchFaultKey]struct{})
-	}
-	if _, seen := h.launchFaultEpisodes[key]; seen {
-		h.mu.Unlock()
-		return
-	}
-	h.launchFaultEpisodes[key] = struct{}{}
 	lane := h.launchFaultLane
-	h.mu.Unlock()
 	if lane == "" {
 		lane = defaultLaunchFaultLane
 	}
-	eventID := "launch-fault-" + task.Request.RequestID + "-" + node.Machine
 	text := fmt.Sprintf("[panewire] HOST_LAUNCH_FAULT host=%s stage=launch reason=%s job=%s request=%s tail=%s",
-		node.Machine, reason, task.Job, task.Request.RequestID, launchFaultScreenTail(result.StdoutTail))
-	if relayed := h.relayLaneEventContext(ctx, hubJobEventPayload{
-		EventID: eventID, JobID: laneEventTransportID(lane, eventID), OwnerLane: lane,
-		NotifyType: "blocked", Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1,
-	}, nil); relayed.ID == 0 {
-		h.logger.Warn("host launch fault event not persisted", "host", node.Machine, "reason", reason, "request_id", task.Request.RequestID)
+		node.Machine, reason, task.Job, task.Request.RequestID, launchFaultScreenTail(fleetEventRedact(result.StdoutTail)))
+	event, delivered, err := h.inbox.store.launchFaultEpisode(h.closeCtx, node.Machine, reason, func(eventID string) hubJobEventPayload {
+		return hubJobEventPayload{
+			EventID: eventID, JobID: laneEventTransportID(lane, eventID), OwnerLane: lane,
+			NotifyType: "blocked", Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1,
+		}
+	})
+	if err != nil {
+		h.logger.Warn("host launch fault episode not recorded", "host", node.Machine, "reason", reason, "request_id", task.Request.RequestID)
+		return
 	}
+	if delivered {
+		return
+	}
+	h.deliverLaunchFaultEvent(launchFaultOutboxItem{machine: node.Machine, reason: reason, event: event})
 }
