@@ -2,6 +2,7 @@ package panewire
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -37,5 +38,44 @@ func TestRelayDeliveredLastAtSurvivesPrune(t *testing.T) {
 	}
 	if _, ok, err := store.RelayDeliveredLastAt(ctx, "pane-never"); err != nil || ok {
 		t.Fatalf("unknown pane: ok=%t err=%v", ok, err)
+	}
+}
+
+// TestRelayPaneLastDeliverySeededOnOpen: a store upgraded from before the
+// per-pane table existed has its surviving replay rows seeded into it, so each
+// pane's newest surviving delivery is still its last delivery.
+func TestRelayPaneLastDeliverySeededOnOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	store, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	// Pre-upgrade state: replay rows exist, the per-pane table is empty.
+	for i, at := range []time.Time{base, base.Add(time.Hour)} {
+		if _, err := store.db.Exec(`INSERT INTO relay_delivered(lane,event_id,pane,payload_sha,delivered_at) VALUES(?,?,?,?,?)`, "lane-a", i+1, "pane-a", "sha", at.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.db.Exec(`INSERT INTO relay_delivered(lane,event_id,pane,payload_sha,delivered_at) VALUES(?,?,?,?,?)`, "lane-b", 9, "pane-b", "sha", base.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`DELETE FROM relay_pane_last_delivery`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.db.Close()
+	got, ok, err := reopened.RelayDeliveredLastAt(context.Background(), "pane-a")
+	if err != nil || !ok || got.UnixMilli() != base.Add(time.Hour).UnixMilli() {
+		t.Fatalf("pane-a seeded last delivery = %v ok=%t err=%v, want %v", got, ok, err, base.Add(time.Hour))
+	}
+	if got, ok, err := reopened.RelayDeliveredLastAt(context.Background(), "pane-b"); err != nil || !ok || got.UnixMilli() != base.UnixMilli() {
+		t.Fatalf("pane-b seeded last delivery = %v ok=%t err=%v", got, ok, err)
 	}
 }

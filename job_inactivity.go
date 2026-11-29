@@ -240,20 +240,6 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 		if attempt != detail.Attempt {
 			return "job attempt changed", nil
 		}
-		// A worker that asked its owner after its last delivery is waiting on
-		// its own lane, not stalled: the owner already holds the question. The
-		// examination stays pending rather than done, so a later delivery lets
-		// the retry route the stall (a done examination would close the episode).
-		// A quota stop is never held back by this.
-		if !detail.Quota {
-			asked, err := m.askedOwner(ctx, current, r.pane)
-			if err != nil {
-				return "", err
-			}
-			if asked {
-				return "", errStallWaitingOwnLane
-			}
-		}
 		seq, status, err := m.sequence(ctx, r.pane)
 		if err != nil {
 			return "", err
@@ -270,6 +256,20 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 		}
 		if seq != episodeSeq {
 			return "", fmt.Errorf("waiting for current pane observation")
+		}
+		// Only a still-current idle episode is held. A worker that resumed work
+		// or whose episode ended closes its examination above. A worker still
+		// waiting on its owner lane keeps the examination pending, so a later
+		// delivery lets the retry route the stall (a done examination would close
+		// the episode). A quota stop is never held back by this.
+		if !detail.Quota {
+			asked, err := m.askedOwner(ctx, current, r.pane)
+			if err != nil {
+				return "", err
+			}
+			if asked {
+				return "", errStallWaitingOwnLane
+			}
 		}
 		if detail.Quota {
 			job := current

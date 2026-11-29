@@ -49,23 +49,20 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_last_delivery.delive
 }
 
 // RelayDeliveredLastAt is when the newest relay delivery to pane was recorded;
-// ok is false when none was. It reads the per-pane row, which pruning never
-// removes, and the replay ledger for a pane recorded before that row existed.
+// ok is false when none was. It reads relay_pane_last_delivery, which pruning
+// never removes and OpenStore seeds from the replay ledger on open.
 func (s *Store) RelayDeliveredLastAt(ctx context.Context, pane string) (time.Time, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var last sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(at) FROM (
-  SELECT delivered_at AS at FROM relay_pane_last_delivery WHERE pane = ?
-  UNION ALL
-  SELECT MAX(delivered_at) FROM relay_delivered WHERE pane = ?
- )`, pane, pane).Scan(&last); err != nil {
-		return time.Time{}, false, err
-	}
-	if !last.Valid {
+	var last int64
+	err := s.db.QueryRowContext(ctx, `SELECT delivered_at FROM relay_pane_last_delivery WHERE pane = ?`, pane).Scan(&last)
+	if err == sql.ErrNoRows {
 		return time.Time{}, false, nil
 	}
-	return time.UnixMilli(last.Int64), true, nil
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return time.UnixMilli(last), true, nil
 }
 
 func (s *Store) RelayDeliveredByKey(ctx context.Context, lane string, eventID int64) (relayDelivered, bool, error) {

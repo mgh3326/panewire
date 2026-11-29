@@ -343,3 +343,53 @@ func TestStallWaitingDoesNotHoldQuotaStop(t *testing.T) {
 		t.Fatalf("quota stop after an ask did not reach policy: decision=%q reason=%q", decision, reason)
 	}
 }
+
+// TestStallWaitingClosesWhenWorkerResumes: a worker that asked, waited, and then
+// went back to work must close its pending examination on the next pass. A
+// pending row that keeps retrying after the worker resumed is the churn the
+// gate's position prevents.
+func TestStallWaitingClosesWhenWorkerResumes(t *testing.T) {
+	rig := newRoleStopRig(t, "implementer", time.Hour, `{"tasks":[{"priority":1,"expected":"4h","refs":{"job_id":"job-active"}}]}`)
+	stallSafetyWatcherJournal(t, rig)
+	ctx := context.Background()
+	if _, err := writeLaneEmitRecord(rig.q.root, emitRecord{Type: "lane.event", NotifyType: "decision", OwnerLane: "owner", PaneID: "workspace:pane-1", EventID: "emit-question", Text: "which branch should I use?", Epoch: 1, CreatedAt: rig.now.Add(-20 * time.Minute).UTC().Format(time.RFC3339)}); err != nil {
+		t.Fatal(err)
+	}
+	rig.observe("idle", 1, rig.now)
+	rig.q.hk.note = func(context.Context, string, string, string) error { return nil }
+	m, err := newStallSafetyManager(rig.q, rig.manager, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.busy = func(context.Context, HubActiveJob, HerdrAgentState) (bool, error) { return false, nil }
+	m.read = func(context.Context, string) (string, error) { return "idle screen\nlast screen lines", nil }
+	m.explain = func(context.Context, string) (string, error) { return `{"agent":"codex"}`, nil }
+	idle := HerdrAgentState{PaneID: "workspace:pane-1", WorkspaceID: "workspace", Label: "worker-synthetic", Status: "idle", Harness: "codex"}
+	for _, at := range []time.Time{rig.now, rig.now.Add(31 * time.Minute)} {
+		if err := m.scan(ctx, []HerdrAgentState{idle}, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var done int
+	var result string
+	query := func() {
+		if err := rig.store.db.QueryRowContext(ctx, `SELECT action_done,action_result FROM stall_safety_examinations`).Scan(&done, &result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	query()
+	if done != 0 {
+		t.Fatalf("waiting examination should stay pending: action_done=%d result=%q", done, result)
+	}
+	// The worker resumes work: its pane is observed working, which ends the episode.
+	rig.observe("working", 2, rig.now.Add(32*time.Minute))
+	working := idle
+	working.Status = "working"
+	if err := m.scan(ctx, []HerdrAgentState{working}, rig.now.Add(32*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	query()
+	if done != 1 || len(rig.owner) != 0 {
+		t.Fatalf("resumed worker's examination did not close: action_done=%d result=%q events=%+v", done, result, rig.owner)
+	}
+}
