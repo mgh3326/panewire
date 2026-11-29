@@ -199,13 +199,15 @@ func TestAnnouncedStopResendFindsItsOutcomeBeforeProbing_t5780(t *testing.T) {
 	if lines := ownerLines(t, f.hub, "pool-exhausted:"); len(lines) != 1 {
 		t.Fatalf("owner decisions=%q, want still one", lines)
 	}
-	// Another stop (new producer event) is decided afresh, and the clean branch now hands over.
-	deliver(t, f, stopEvent(job, "ev-2"), func() { answerHandoverCheck(t, f, handoverReadReply(job)) })
+	// A new producer event with a new stop sequence is decided afresh, and the clean branch now hands over.
+	nextStop := stopEvent(job, "ev-2")
+	nextStop.Reason = "quota_stop pool=claude seq=8"
+	deliver(t, f, nextStop, func() { answerHandoverCheck(t, f, handoverReadReply(job)) })
 	if rows := handoverRowsOf(t, f, job); len(rows) != 1 {
 		t.Fatalf("a later stop was not handed over: %+v", rows)
 	}
 	// And a resend of that one finds the row that owns the job, with no command and no new row.
-	if settled, _ := deliver(t, f, stopEvent(job, "ev-2"), nil); settled != 1 {
+	if settled, _ := deliver(t, f, nextStop, nil); settled != 1 {
 		t.Fatalf("a resend while the row owns the job was not acknowledged: settled=%d", settled)
 	}
 }
