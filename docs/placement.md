@@ -940,15 +940,38 @@ UPS counts as `battery`.
 
 | Host | Report | Result |
 |---|---|---|
-| Listed | `battery` | Refused: `not_accepting(on_battery)` |
+| Listed | `battery`, switch off | Refused: `not_accepting(on_battery)` |
+| Listed | `battery`, switch on | Eligible |
 | Listed | `ac` | Eligible |
-| Listed | None for more than 3 minutes since the later of its last report and its connect | Refused: `not_accepting(power_unknown)` |
+| Listed | None for more than 3 minutes since the later of its last report and its connect | Refused: `not_accepting(power_unknown)`, switch or not |
 | Not listed | Any, or none | Unaffected |
 
 A refused host is not `usable`. The reason appears in `GET /v1/placement` and in
 the `load` value of `GET /v1/state`. panewire refuses on the text `not_accepting`.
 A forced spawn (`panewire spawn --host local`, or a named host) does not go through
 placement, so it is not refused.
+
+### Battery spawn switch
+
+The operator can let one listed laptop take spawns on battery. Send
+`POST /v1/nodes/<machine>/battery-spawn` with an operator bearer token and body
+`{"allow": true}` or `{"allow": false}`. The switch is per machine id, off by
+default, and applies at once: turning it on wakes the spawns parked for no
+eligible host. It lifts only `on_battery`. `power_unknown`, an accepting override
+of `off`, the memory floor, task slots and the lane cap still refuse the host.
+The hub persists the switches to `--battery-spawn-switches`, and they survive a
+restart only when that flag is set.
+
+Each node entry in `GET /v1/nodes` and each host's `load` value in `GET /v1/state`
+carries `laptop`, `power_source` (`ac`, `battery` or `unknown`), `power_reported_at`
+(omitted when the node never reported), `allow_on_battery` and `power_refusal`
+(what placement applies now: `on_battery`, `power_unknown`, or empty).
+
+A spawn that names its host with `--host` and no `--profile` still runs the
+client's account selection, which reads the hub's per-host reason. A listed
+laptop on battery with the switch off is excluded there, and the spawn waits as
+`no_eligible_host` until the switch is on or the laptop reports AC. A spawn with
+both `--profile` and `--host` does not run selection.
 
 ### Rollout
 

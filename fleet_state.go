@@ -134,6 +134,13 @@ type FleetStateLoad struct {
 	Reason     string            `json:"reason"`
 	Source     string            `json:"source"`
 	Signals    *PlacementSignals `json:"signals,omitempty"`
+	// The power fields are the operator's view of the host's power (hk 7278,
+	// docs/placement.md "Laptop power"): PowerRefusal is what placement applies.
+	Laptop          bool       `json:"laptop"`
+	PowerSource     string     `json:"power_source"`
+	PowerReportedAt *time.Time `json:"power_reported_at,omitempty"`
+	AllowOnBattery  bool       `json:"allow_on_battery"`
+	PowerRefusal    string     `json:"power_refusal"`
 }
 
 // FleetStateSpawn is what an old node still publishes. It is decoded so the
@@ -572,16 +579,21 @@ func (h *HubServer) publishFleetLoad(ctx context.Context, now time.Time) {
 	for _, candidate := range h.placementCandidates(policy, metrics, source, now) {
 		reason := candidate.Reason
 		load := FleetStateLoad{
-			LoadRatio:  candidate.LoadRatio,
-			Score:      math.Round(candidate.Score*1000) / 1000,
-			Connected:  candidate.Connected,
-			Accepting:  candidate.accepting,
-			Usable:     placementUsable(candidate, policy, source),
-			SlotFull:   candidate.slotFull,
-			ActiveJobs: candidate.ActiveJobs,
-			Reason:     reason,
-			Source:     source,
-			Signals:    candidate.Signals,
+			LoadRatio:       candidate.LoadRatio,
+			Score:           math.Round(candidate.Score*1000) / 1000,
+			Connected:       candidate.Connected,
+			Accepting:       candidate.accepting,
+			Usable:          placementUsable(candidate, policy, source),
+			SlotFull:        candidate.slotFull,
+			ActiveJobs:      candidate.ActiveJobs,
+			Reason:          reason,
+			Source:          source,
+			Signals:         candidate.Signals,
+			Laptop:          candidate.power.Laptop,
+			PowerSource:     candidate.power.PowerSource,
+			PowerReportedAt: powerReportedAt(candidate.power.ReportedAt),
+			AllowOnBattery:  candidate.power.AllowOnBattery,
+			PowerRefusal:    candidate.power.Refusal,
 		}
 		h.stateStore().publish(FleetStateMessage{Host: candidate.Machine, Kind: fleetStateKindLoad, MeasuredAt: now, ReceivedAt: now, Load: &load}, fleetStateLoadRepublish)
 	}
