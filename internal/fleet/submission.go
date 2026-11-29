@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -216,13 +215,6 @@ func conflictMessage(raw []byte) string {
 
 func (a *App) SubmitSpawn(ctx context.Context, s Spawn) error {
 	defer a.reportHubRetries()
-	wait := s.Wait
-	if wait {
-		if _, err := a.waitDeadline(s); err != nil {
-			return err
-		}
-		s.Wait = false
-	}
 	request, err := a.PrepareSubmission(ctx, s)
 	if err != nil {
 		return err
@@ -244,28 +236,6 @@ func (a *App) SubmitSpawn(ctx context.Context, s Spawn) error {
 		return fail(ErrorCode(err), "spawn response is uncertain or refused; replay this same command and receipt request=%s: %v", request.RequestID, err)
 	}
 	fmt.Fprintf(a.Out, "ACCEPTED job=%s request=%s\n", accepted.Job, accepted.Request)
-	if wait {
-		waiter, ok := submitter.(interface {
-			WaitSpawn(context.Context, string, SpawnWaitOptions) (SpawnAttempt, error)
-		})
-		if !ok {
-			return fail(exitConfig, "hub transport cannot wait for spawn status; upgrade the configured transport")
-		}
-		timeout, err := a.waitDeadline(s)
-		if err != nil {
-			return err
-		}
-		attempt, err := waiter.WaitSpawn(ctx, accepted.Request, SpawnWaitOptions{Timeout: timeout, Notice: a.Err})
-		if err != nil {
-			return err
-		}
-		job := firstNonempty(attempt.Job, accepted.Job)
-		attempt.print(a.Out, job)
-		s.Job = job
-		s.Wait = true
-		s.laneUnregistered = attempt.LaneUnregistered
-		return a.waitJob(ctx, s, true)
-	}
 	return nil
 }
 
@@ -491,7 +461,7 @@ func ValidateSubmission(request Submission) (Spawn, error) {
 		s.requestedLocal = true
 	}
 	pinned := request.Repository.Checkout != nil
-	if !regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).MatchString(request.RequestID) || !validID(s.Job) || !validID(s.Label) || s.DryRun || s.Delegated || s.Wait || s.Prompt == "" || s.CWD != "" && !filepath.IsAbs(s.CWD) || s.CWD == "" && !pinned || len(request.Brief) > hubMaxBriefBytes || !utf8.ValidString(request.Brief) || strings.TrimSpace(request.Brief) == "" || request.DeadlineSeconds < 1 || request.DeadlineSeconds > 3600 || !ValidSpawnExpiresSeconds(request.ExpiresSeconds) {
+	if !regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).MatchString(request.RequestID) || !validID(s.Job) || !validID(s.Label) || s.DryRun || s.Delegated || s.Prompt == "" || s.CWD != "" && !filepath.IsAbs(s.CWD) || s.CWD == "" && !pinned || len(request.Brief) > hubMaxBriefBytes || !utf8.ValidString(request.Brief) || strings.TrimSpace(request.Brief) == "" || request.DeadlineSeconds < 1 || request.DeadlineSeconds > 3600 || !ValidSpawnExpiresSeconds(request.ExpiresSeconds) {
 		return s, fail(exitUsage, "invalid spawn request; rebuild it with panewire spawn")
 	}
 	if !isNumeric(s.Task) && s.ParentJob == "" {
@@ -571,41 +541,16 @@ func CoarseSpawnStage(stage string) string {
 	return stage
 }
 
-// spawnStatusFailureLimit bounds how many status reads in a row may fail before
-// WaitSpawn gives up; the operation keeps running on the hub meanwhile.
-const spawnStatusFailureLimit = 15
-
-// SpawnAttempt names where the hub actually ran an operation. The submitter
-// only chose "auto", and its own dry-run can differ from the hub's placement.
-type SpawnAttempt struct {
-	Job     string `json:"job_id,omitempty"`
-	Host    string `json:"host"`
-	Profile string `json:"profile"`
-	Pane    string `json:"pane"`
-	// LaneUnregistered: the pane runs but the hub has no lane for it.
-	LaneUnregistered bool `json:"lane_unregistered,omitempty"`
-}
-
-func (s SpawnAttempt) String() string {
-	return "host=" + firstNonempty(s.Host, "none") + " profile=" + firstNonempty(s.Profile, "none")
-}
-
-func (s SpawnAttempt) print(out io.Writer, job string) {
-	fmt.Fprintf(out, "SPAWNED job=%s %s pane=%s%s\n", job, s, firstNonempty(s.Pane, "none"), laneUnregisteredSuffix(s.LaneUnregistered))
-}
-
 // SpawnStatusRecord is one spawn operation as the client reads it: the
 // fields `spawn status` prints, under the names it prints them.
 type SpawnStatusRecord struct {
 	Request string `json:"request"`
 	// State is the request state of spawn_request_state.go, today's name or
 	// a design name.
-	State             string `json:"state"`
-	Reason            string `json:"reason,omitempty"`
-	NextCheckAt       string `json:"next_check_at,omitempty"`
-	ExpiresAt         string `json:"expires_at,omitempty"`
-	ReplacedByRequest string `json:"replaced_by_request_id,omitempty"`
-	ReplacedByJob     string `json:"replaced_by_job_id,omitempty"`
+	State       string `json:"state"`
+	Reason      string `json:"reason,omitempty"`
+	NextCheckAt string `json:"next_check_at,omitempty"`
+	ExpiresAt   string `json:"expires_at,omitempty"`
 	// RC is the hub's recorded result code; zero means it recorded none.
 	RC    int    `json:"rc,omitempty"`
 	Stage string `json:"stage,omitempty"`
@@ -662,12 +607,6 @@ func (r SpawnStatusRecord) line() string {
 	if r.Job != "" {
 		line += " job=" + r.Job
 	}
-	if r.ReplacedByRequest != "" {
-		line += " replaced_by_request=" + r.ReplacedByRequest
-	}
-	if r.ReplacedByJob != "" {
-		line += " replaced_by_job=" + r.ReplacedByJob
-	}
 	if len(r.Tried) != 0 {
 		parts := make([]string, 0, len(r.Tried))
 		for _, tried := range r.Tried {
@@ -691,14 +630,12 @@ func (c *hubHTTP) ReadSpawnStatus(ctx context.Context, id string) (SpawnStatusRe
 		return SpawnStatusRecord{}, err
 	}
 	var answer struct {
-		Job               string `json:"job_id"`
-		Request           string `json:"request_id"`
-		Status            string `json:"status"`
-		Reason            string `json:"reason"`
-		NextCheckAt       string `json:"next_check_at"`
-		ExpiresAt         string `json:"expires_at"`
-		ReplacedByRequest string `json:"replaced_by_request_id"`
-		ReplacedByJob     string `json:"replaced_by_job_id"`
+		Job         string `json:"job_id"`
+		Request     string `json:"request_id"`
+		Status      string `json:"status"`
+		Reason      string `json:"reason"`
+		NextCheckAt string `json:"next_check_at"`
+		ExpiresAt   string `json:"expires_at"`
 		// Result.RC and Result.Stage alone are read: a reason's refusal text
 		// may name a path on the executing node, and the wait already prints
 		// only these three.
@@ -713,17 +650,15 @@ func (c *hubHTTP) ReadSpawnStatus(ctx context.Context, id string) (SpawnStatusRe
 		return SpawnStatusRecord{}, fail(exitStateConflict, "spawn status unreadable; inspect operation %s", id)
 	}
 	return SpawnStatusRecord{
-		Request:           firstNonempty(answer.Request, id),
-		State:             answer.Status,
-		Reason:            firstNonempty(answer.Reason, answer.Result.Reason),
-		NextCheckAt:       answer.NextCheckAt,
-		ExpiresAt:         answer.ExpiresAt,
-		ReplacedByRequest: answer.ReplacedByRequest,
-		ReplacedByJob:     answer.ReplacedByJob,
-		RC:                answer.Result.RC,
-		Stage:             answer.Result.Stage,
-		Job:               answer.Job,
-		Tried:             answer.Result.Tried,
+		Request:     firstNonempty(answer.Request, id),
+		State:       answer.Status,
+		Reason:      firstNonempty(answer.Reason, answer.Result.Reason),
+		NextCheckAt: answer.NextCheckAt,
+		ExpiresAt:   answer.ExpiresAt,
+		RC:          answer.Result.RC,
+		Stage:       answer.Result.Stage,
+		Job:         answer.Job,
+		Tried:       answer.Result.Tried,
 	}, nil
 }
 
@@ -737,144 +672,6 @@ func (c *hubHTTP) SpawnStatus(ctx context.Context, id string) (string, error) {
 		return "", err
 	}
 	return record.State, nil
-}
-
-// SpawnWaitOptions shapes one WaitSpawn.
-type SpawnWaitOptions struct {
-	// Timeout bounds how long the request may stay short of landed or
-	// terminal. Zero leaves only the context to end the wait.
-	Timeout time.Duration
-	// Notice hears the lines a waiting caller is owed: a parked request's
-	// reason and next check, and a state this client does not know. Nil hears
-	// nothing.
-	Notice io.Writer
-}
-
-const spawnReplacementFollowLimit = 8
-
-// WaitSpawn follows a hub request's state to landed or a terminal state
-// (spawn_request_state.go maps each state), before the job-completion wait
-// takes over. Admission and node refusal codes stay visible to synchronous
-// callers. A non-terminal or unknown state keeps waiting; the wait ends at
-// opts.Timeout with exitWaitParked for a parked request and exitWaitTimeout
-// otherwise. The bound runs on the wall clock: a frozen test clock would
-// never expire it.
-func (c *hubHTTP) WaitSpawn(ctx context.Context, id string, opts SpawnWaitOptions) (SpawnAttempt, error) {
-	poll := c.statusPoll
-	if poll == 0 {
-		poll = 2 * time.Second
-	}
-	var deadline time.Time
-	if opts.Timeout > 0 {
-		deadline = time.Now().Add(opts.Timeout)
-	}
-	failures := 0
-	replacementHops := 0
-	var told spawnWaitNotices
-	// last is the latest request state read; the bound's exit names it.
-	lastKind, lastStatus := spawnActive, ""
-	followedJob := ""
-	expired := func() error {
-		if deadline.IsZero() || time.Now().Before(deadline) {
-			return nil
-		}
-		if lastKind == spawnParked {
-			return fail(exitWaitParked, "spawn request %s is still parked after the wait timeout; it stays queued on the hub (operation %s)", id, id)
-		}
-		return fail(exitWaitTimeout, "wait timeout for spawn request %s in state %s; it stays on the hub (operation %s)", id, firstNonempty(lastStatus, "unknown"), id)
-	}
-	for {
-		// The bound covers the read, its retries, the failure sleeps and the
-		// poll sleep alike: a read starts only inside it and ends at it.
-		if err := expired(); err != nil {
-			return SpawnAttempt{}, err
-		}
-		readCtx, cancel := ctx, context.CancelFunc(func() {})
-		if !deadline.IsZero() {
-			readCtx, cancel = context.WithDeadline(ctx, deadline)
-		}
-		status, raw, err := c.doIdempotent(readCtx, http.MethodGet, "/v1/spawns/"+id, nil, 5*time.Second)
-		cancel()
-		if ctx.Err() != nil {
-			return SpawnAttempt{}, ctx.Err()
-		}
-		if err != nil || status >= http.StatusInternalServerError {
-			if e := expired(); e != nil {
-				return SpawnAttempt{}, e
-			}
-			if failures++; failures > spawnStatusFailureLimit {
-				return SpawnAttempt{}, fail(exitStateConflict, "spawn status unavailable; inspect operation %s and retry its saved request without choosing a new host", id)
-			}
-			if err = c.sleepWithin(ctx, poll, deadline); err != nil {
-				return SpawnAttempt{}, err
-			}
-			continue
-		}
-		failures = 0
-		var result struct {
-			Status      string `json:"status"`
-			Job         string `json:"job_id"`
-			Reason      string `json:"reason"`
-			NextCheckAt string `json:"next_check_at"`
-			// ExpiresAt is the request's time limit (hk 4660); the hub
-			// reports it on every state.
-			ExpiresAt         string `json:"expires_at"`
-			ReplacedByRequest string `json:"replaced_by_request_id"`
-			ReplacedByJob     string `json:"replaced_by_job_id"`
-			Result            struct {
-				SpawnAttempt
-				RC     int    `json:"rc"`
-				Reason string `json:"reason"`
-			} `json:"result"`
-		}
-		if status != 200 || json.Unmarshal(raw, &result) != nil {
-			return SpawnAttempt{}, fail(exitStateConflict, "spawn status unreadable; inspect operation %s", id)
-		}
-		attempt := result.Result.SpawnAttempt
-		kind := classifySpawnState(result.Status)
-		switch kind {
-		case spawnLanded:
-			attempt.Job = firstNonempty(result.Job, followedJob, attempt.Job)
-			return attempt, nil
-		case spawnRefused:
-			return attempt, fail(spawnRefusalRC(result.Result.RC), "spawn refused %s: %s (operation %s)", attempt, result.Result.Reason, id)
-		case spawnEnded:
-			limit := ""
-			if result.ExpiresAt != "" {
-				limit = " expires_at=" + result.ExpiresAt
-			}
-			return attempt, fail(exitWaitLost, "spawn request %s before it landed %s: %s%s (operation %s)", result.Status, attempt, firstNonempty(result.Reason, result.Result.Reason, "no reason recorded"), limit, id)
-		case spawnReplaced:
-			if result.ReplacedByRequest == "" || !validID(result.ReplacedByRequest) || replacementHops >= spawnReplacementFollowLimit {
-				return attempt, fail(exitStateConflict, "spawn replacement lineage is unreadable; inspect operation %s", id)
-			}
-			id = result.ReplacedByRequest
-			followedJob = firstNonempty(result.ReplacedByJob, result.Job, followedJob)
-			lastKind, lastStatus = spawnUnknown, ""
-			told = spawnWaitNotices{}
-			replacementHops++
-			continue
-		case spawnUnresolved:
-			return attempt, fail(exitStateConflict, "spawn ownership is unresolved %s; inspect operation %s and its executing node before any retry", attempt, id)
-		case spawnParked:
-			told.parked(opts.Notice, id, firstNonempty(result.Reason, result.Result.Reason), result.NextCheckAt)
-		case spawnUnknown:
-			told.unknown(opts.Notice, result.Status)
-		}
-		lastKind, lastStatus = kind, result.Status
-		if err = c.sleepWithin(ctx, poll, deadline); err != nil {
-			return attempt, err
-		}
-	}
-}
-
-// sleepWithin sleeps d, or until deadline when that comes first (a zero
-// deadline is none). Only the caller's own context ends it with an error.
-func (c *hubHTTP) sleepWithin(ctx context.Context, d time.Duration, deadline time.Time) error {
-	if !deadline.IsZero() {
-		d = min(d, max(time.Until(deadline), 0))
-	}
-	return sleepContext(ctx, d)
 }
 
 // spawnRefusalRC is the exit code of a refused request: the hub's refusal

@@ -1,10 +1,5 @@
 package fleet
 
-import (
-	"fmt"
-	"io"
-)
-
 // spawnStateKind is how a client treats one request state a hub reports in
 // GET /v1/spawns/<id>. The design (hk design/2026-11-13/hub-owned-spawn-queue
 // §2) names the state set; today's hub reports only the legacy names, and a
@@ -13,11 +8,11 @@ type spawnStateKind int
 
 const (
 	// spawnUnknown is a state this client has no entry for, such as one a
-	// newer hub adds. The wait goes on; it never fails and never succeeds.
+	// newer hub adds. Status reads it as still in flight; it never fails and never succeeds.
 	spawnUnknown spawnStateKind = iota
-	// spawnActive keeps waiting without a word.
+	// spawnActive is a request still in flight.
 	spawnActive
-	// spawnParked keeps waiting and says why, and when the hub looks again.
+	// spawnParked is queued with no host; it says why, and when the hub looks again.
 	spawnParked
 	// spawnLanded ends the request phase: the pane is up.
 	spawnLanded
@@ -63,8 +58,8 @@ func classifySpawnState(state string) spawnStateKind {
 	return spawnRequestStates[state]
 }
 
-// spawnStatusExit is the exit code a one-shot read reports for a record: the
-// classes spawn --wait ends on, without the wait. A request still in flight,
+// spawnStatusExit is the exit code `spawn status` reports for a record. A
+// request still in flight,
 // or in a state this client does not know, exits 85 like the wait's deadline.
 func spawnStatusExit(record SpawnStatusRecord) int {
 	switch classifySpawnState(record.State) {
@@ -94,33 +89,6 @@ func spawnNeverLanded(state string) bool {
 		return true
 	}
 	return false
-}
-
-// spawnWaitNotices keeps WaitSpawn from repeating itself: a parked line only
-// when the reason or next check changes, an unknown state once per name.
-type spawnWaitNotices struct {
-	parkedLine string
-	unknownSet map[string]bool
-}
-
-func (n *spawnWaitNotices) parked(out io.Writer, request, reason, nextCheckAt string) {
-	line := fmt.Sprintf("wait request=%s state=parked reason=%s next_check_at=%s", request, firstNonempty(reason, "none"), firstNonempty(nextCheckAt, "none"))
-	if out == nil || line == n.parkedLine {
-		return
-	}
-	n.parkedLine = line
-	fmt.Fprintln(out, line)
-}
-
-func (n *spawnWaitNotices) unknown(out io.Writer, state string) {
-	if out == nil || n.unknownSet[state] {
-		return
-	}
-	if n.unknownSet == nil {
-		n.unknownSet = map[string]bool{}
-	}
-	n.unknownSet[state] = true
-	fmt.Fprintf(out, "unknown state %s: still waiting\n", state)
 }
 
 // SpawnRequestStateKnown reports whether the clients have an entry for state;

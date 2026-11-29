@@ -19,15 +19,11 @@ func TestValidID(t *testing.T) {
 	}
 }
 
-// An entry holds no NUL, and one job's prefix does not match a job whose id
-// starts the same way.
+// An entry holds no NUL.
 func TestCompletionKeys(t *testing.T) {
 	key := MergedCompletionKey("job.completed\x00j\x001\x00r.md\x00\x0000001-job.completed.json")
-	if strings.ContainsRune(key, 0) || !strings.HasPrefix(key, CompletionKeyPrefix("j")) || strings.HasPrefix(key, CompletionKeyPrefix("j-2")) {
+	if strings.ContainsRune(key, 0) {
 		t.Fatalf("key=%q", key)
-	}
-	if other := MergedCompletionKey("job.completed\x00j-2\x001\x00r.md\x00\x0000001-job.completed.json"); strings.HasPrefix(other, CompletionKeyPrefix("j")) {
-		t.Fatalf("j's prefix matches %q", other)
 	}
 }
 

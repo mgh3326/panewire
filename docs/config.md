@@ -1144,20 +1144,15 @@ report by hashing it and reading the content-addressed key, then the legacy key
 
 `--parent-job` resolves the local job directory first, then `GET
 /v1/jobs/<job>` on any host — waiting up to 30 s for a lagging record before
-refusing with exit 75. `spawn --wait` on a delegated job also watches the hk
-record: `completed` exits 0 (the result is read from the record by the
-caller), `escalated` exits 83, `lost` exits 84, and a record still pending,
-absent or unreadable leaves the local signals and the usual deadline to
-decide (the unreadable case warns once with reason `hk-unavailable`).
+refusing with exit 75.
 
-`spawn --wait` reads the owner lane's inbox through the local node daemon, the
+`panewire inbox list` reads the owner lane's inbox through the local node daemon, the
 route `panewire inbox list` takes by default ([quiet-delivery.md](quiet-delivery.md)),
 so a session whose own config carries no usable hub token still sees the
 lane's `READY` and `escalate` signals. A session that carries its own lane
 credential (`session_lanes_token_envs`) reads with that credential instead, as
 lane registration does. Only when no daemon answers does the wait fall back to
-reading `inbox list` with the `[hub]` connection this config names; it then
-warns once per wait, not once per poll.
+reading `inbox list` with the `[hub]` connection this config names.
 
 After the brief lands, a failed task claim leaves the pane running and the spawn
 landed. The `job.task_link` event records `status: failed` and a bounded reason;
@@ -2389,7 +2384,7 @@ panewire hub executors use the node-owned `hub-directed` override reason. These
 executors return final launch metadata in the `placement=` part of their `OK`
 receipt. They do not create a second decision. For an older executor, panewire
 resolves the shared hk job record before posting and freezes that payload for
-retries. A successful placement stays `placed` if a later `--wait` fails.
+retries. A successful placement stays `placed` if a later step of the spawn fails.
 
 Hub queue-core spawns are the one exception: placement and dispatch are
 separated, so the placing App is gone before the bound node answers. At bind
@@ -2509,15 +2504,14 @@ HTTP 409 warns and drops the conflicting file. Local attempt markers under
 | 80 | Local spawning disabled/unavailable without a remote fallback. |
 | 81 | `NO_ELIGIBLE_HOST`, wake/capacity placement failure, the remote worktree for a linked-worktree job could not be prepared (also a `via = "hub"` checkout refusal), or the hub is unavailable for a forced `via = "hub"` host. |
 | 82 | Pane committed but lane unregistered under strict lane reporting (`PANEWIRE_LANE_STRICT=1`). |
-| 83 | `spawn --wait`: the job escalated. |
-| 84 | `spawn --wait`: the job was lost or revoked, or its hub request ended before it landed (`cancelled`, `given_up`; nothing was spawned). `spawn status` reports the same states. |
-| 85 | `spawn --wait`: the wait deadline expired; the job, or a hub request still queued, is retained. `spawn status` uses it for a request still in flight or in a state this client does not know. |
+| 84 | `spawn status`: the hub request ended before it landed (`cancelled`, `given_up`; nothing was spawned). |
+| 85 | `spawn status`: the hub request is still in flight, or in a state this client does not know; the request is retained on the hub. |
 | 86 | `QUOTA_EXHAUSTED`: every eligible account is measured exhausted and the role waits, including an exhausted downgrade retry. |
 | 87 | `QUOTA_EXHAUSTED`: every eligible account is measured exhausted and the role escalates to the parent lane. |
 | 88 | `AUTH_UNAVAILABLE`: no usable current account binding on eligible hosts. |
 | 89 | `QUOTA_UNKNOWN`: quota remains unknown after one bounded account refresh. |
 | 90 | `WORKSPACE_TRUST_REQUIRED`: Codex is waiting at its directory trust prompt; initial brief is withheld. Or `HOOKS_REVIEW_REQUIRED`: Codex is waiting at its "Hooks need review" screen; initial brief is withheld. |
-| 91 | `spawn --wait`: the hub request is `parked` (no host can take it now) and the wait deadline expired; the request stays queued on the hub. `spawn status` reports it for a `parked` request. |
+| 91 | `spawn status`: the hub request is `parked` (no host can take it now); the request stays queued on the hub. |
 | 124 | A time-bounded CLI call reached its context deadline. |
 | 255 | SSH could not reach a remote host (repository check, clone or spawn leg). Never returned for a `via = "hub"` host. |
 
@@ -2778,9 +2772,8 @@ too, the pane is already running, so the spawn still commits, but it says so:
 - A `LANE_UNREGISTERED` lane event (type `blocked`, event id
   `<job>-lane-unregistered`) goes to the parent lane: the owner of the job. Findings and escalations from this pane have no hub
   route until the lane is added by hand (the event text names the command).
-- The `OK` line, the `--wait` output (`wait job=… lane=UNREGISTERED`), the
-  `SPAWNED job=…` line of a hub-submitted spawn and the hub's `[panewire] SPAWNED`
-  notice (type `automation-failed`) name the problem.
+- The `OK` line and the hub's `[panewire] SPAWNED` notice (type
+  `automation-failed`) name the problem.
 - The exit status is 0, unless `PANEWIRE_LANE_STRICT=1` is set: then it is 82.
   A success receipt (`landed=yes`) is authoritative even with exit 82; do not
   spawn again.

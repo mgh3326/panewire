@@ -196,7 +196,7 @@ func TestOverlapKeyReadsLauncherIdentity_t6367(t *testing.T) {
 		{[]string{"-job", "a", "-l", "b"}, "a"},
 		{[]string{"--job=a", "-l", "b"}, "a"},
 		{[]string{"--purpose", "--job", "--l", "b"}, "b"},
-		{[]string{"--keep", "--wait", "--job", "a"}, "a"},
+		{[]string{"--keep", "--dry-run", "--job", "a"}, "a"},
 	} {
 		identity, err := fleet.ParseSpawnIdentity(tc.args)
 		if err != nil || identity.Job != tc.job {

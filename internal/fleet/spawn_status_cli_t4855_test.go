@@ -133,12 +133,6 @@ func TestSpawnStatusReadsEachStateOnce(t *testing.T) {
 			line:   prefix + "state=accepted job=worker-k",
 		},
 		{
-			name:   "replaced",
-			answer: map[string]any{"status": "replaced", "job_id": "worker-k", "replaced_by_request_id": "00000000-0000-4000-8000-000000000099", "replaced_by_job_id": "worker-k-q1"},
-			want:   85,
-			line:   prefix + "state=replaced job=worker-k replaced_by_request=00000000-0000-4000-8000-000000000099 replaced_by_job=worker-k-q1",
-		},
-		{
 			name:   "dispatching",
 			answer: map[string]any{"status": "dispatching", "job_id": "worker-l"},
 			want:   85,

@@ -144,7 +144,6 @@ func (e *HubError) Unwrap() error { return e.transport }
 type hubHTTP struct {
 	base, token, cfID, cfSecret string
 	client                      *http.Client
-	statusPoll                  time.Duration // 0 means the WaitSpawn default
 	// retry bounds doIdempotent; the zero value is the production policy.
 	retry hubretry.Policy
 	// onRetry hears each idempotent call that was sent again. Nil hears nothing.

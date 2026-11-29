@@ -1,8 +1,7 @@
 package fleet
 
 // hk 6822 (hk 4289 T5): `panewire done --ready-event` names the READY the
-// completion concludes, and `spawn --wait` reads a completion that the hub
-// merged into that READY.
+// completion concludes, and the hub merges a completion into that READY.
 
 import (
 	"context"
@@ -77,35 +76,5 @@ func TestReadyEventRefusedBeforeAnyStep(t *testing.T) {
 		if code(e) != exitUsage || !strings.Contains(e.Error(), "--ready-event") {
 			t.Fatalf("%s: %v", kind, e)
 		}
-	}
-}
-
-// A completion merged into a READY has no inbox item of its own, so the wait
-// reads it from the READY's merged_completions, even when the READY text does
-// not name the job. Mutant: ignore the set.
-func TestWaitCompletedFromMergedReady(t *testing.T) {
-	item := func(job string) string {
-		return `[{"kind":"lane.event","event":{"job_id":"lane-event-x","text":"READY | https://pr.invalid/1","report_path":"hk:doc/reports/j/r.md","merged_completions":["job.completed\n` + job + `\n1\nr.md\n\n00001-job.completed.json"]}}]`
-	}
-	for _, tc := range []struct {
-		name, job string
-		completed bool
-	}{{"this job's", "j", true}, {"another job's", "j-2", false}} {
-		t.Run(tc.name, func(t *testing.T) {
-			a, s := waitApp(t)
-			a.Config.Hub = map[string]any{"hub_url": "https://hub.invalid"}
-			a.Runner = &fakeRunner{Do: func(c Command) Result {
-				if c.Name == "panewire" {
-					return Result{Out: item(tc.job)}
-				}
-				return Result{}
-			}}
-			warned := false
-			route := waitInboxViaHub
-			got := a.waitOutcome(context.Background(), s, "lane-a", &warned, &warned, &route, false)
-			if tc.completed && (got.name != "completed" || got.report != "hk:doc/reports/j/r.md") || !tc.completed && got.name != "" {
-				t.Fatalf("outcome=%+v", got)
-			}
-		})
 	}
 }

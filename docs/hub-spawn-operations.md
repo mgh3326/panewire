@@ -32,8 +32,8 @@ reason; an unreachable or failing hub is an error, not a silent fallback.
 The CLI prints `ACCEPTED job=… request=…` after the hub commits a reservation.
 That confirms ownership of the operation, not a pane or brief delivery. Wait for
 `SPAWNED` or `SPAWN_FAILED` and perform the usual read-only landing check.
-`--wait` observes the request state first, preserving admission/node refusal codes,
-then uses the existing job-completion wait and timeout behavior. See
+`spawn` has no wait: `--wait` and `--wait-timeout` are refused with exit 2
+(hk 7328). Read the request with `panewire spawn status`, whose exit codes follow
 [Request states a client reads](#request-states-a-client-reads). Delegate panes
 use the same submission path.
 
@@ -87,7 +87,7 @@ refresh behavior. See [Quota service boundary](placement.md#quota-service-bounda
 
 ## Request states a client reads
 
-`GET /v1/spawns/<request>` returns `status`. Every client (`spawn --wait`, the
+`GET /v1/spawns/<request>` returns `status`. Every client (`spawn status`, the
 job-directory TTL pass) knows the design's state set
 (hk design/2026-11-13/hub-owned-spawn-queue §2) before the hub emits any of it
 (hk 4659). The hub emits `accepted`, `dispatching`, `reconciling`, `succeeded`,
@@ -100,20 +100,18 @@ job-directory TTL pass) knows the design's state set
 is one the clients know. An answer also carries `expires_at` (RFC 3339,
 the request's time limit) for a request that has one.
 
-| State | `spawn --wait` |
+| State | `spawn status` |
 |---|---|
-| `accepted`, `waiting`, `pending`, `bound`, `dispatching`, `launching`, `reconciling` | keeps waiting, silently |
-| `parked` | keeps waiting and prints `wait request=<id> state=parked reason=<r> next_check_at=<t>` on stderr when either changes. The client reads `reason` and `next_check_at` from the top level of the answer (`result.reason` as a fallback) and tolerates their absence. |
-| `succeeded`, `landed` | the request phase ends; the job-completion wait follows |
+| `accepted`, `waiting`, `pending`, `bound`, `dispatching`, `launching`, `reconciling` | in flight: exits 85 |
+| `parked` | exits 91, with the top-level `reason` and `next_check_at` when the answer carries them (`result.reason` as a fallback) |
+| `succeeded`, `landed` | exits 0 |
 | `failed`, `retryable`, `refused` | exits with the hub's recorded `result.rc` (81 when none) |
-| `cancelled`, `given_up` | exits 84; nothing was spawned. The message names the state, the hub's reason and `expires_at`. |
+| `cancelled`, `given_up` | exits 84; nothing was spawned. The output names the state, the hub's reason and `expires_at`. |
 | `deadline_exceeded` | exits 75, ownership unresolved |
-| any other name | keeps waiting and prints `unknown state <x>: still waiting` once on stderr; never success, never failure |
+| any other name | exits 85, as in flight; never success |
 
-`--wait-timeout` (default one hour) bounds the request phase, and then bounds
-the job-completion wait again. A request still in flight at the bound exits 85,
-and one still `parked` exits 91 (see [exit codes](config.md)); the request stays
-queued on the hub either way. The bound uses the wall clock.
+A request still in flight exits 85, and one still `parked` exits 91 (see
+[exit codes](config.md)); the request stays queued on the hub either way.
 
 Observe an accepted request with `panewire spawn status <request_id>` (`--json`
 for the record), never by rerunning `spawn`: a replay of a `retryable` request
@@ -122,7 +120,7 @@ starts a new attempt and restarts its time limit
 `GET /v1/spawns/<request_id>`, writes no saved submission and does not wait.
 It prints one line — `request=`, `state=` and,
 when the answer carries them, `reason=`, `next_check_at=`, `expires_at=`,
-`rc=`, `stage=` and `job=` — and exits by the same mapping as `spawn --wait`:
+`rc=`, `stage=` and `job=` — and exits by the mapping in the table above:
 0 for `succeeded`/`landed`, the hub's `result.rc` (81 when none) for `failed`,
 `retryable` and `refused`, 84 for `cancelled`/`given_up`, 75 for
 `deadline_exceeded`, 91 for `parked`, and 85 for any other in-flight or unknown
@@ -319,7 +317,7 @@ by default), the hub sends `operator-desk` one line, regardless of urgency:
 `[panewire] SPAWN_NEEDS_PERSON <job> task=<hk id or -> host=<host> reason=<code> since=<UTC> clears=<action> owner=<lane> request=<id>`
 
 The stored marker is `spawn_operations.park_desk_notice_reason` (postgres
-0050, mysql 0047). The notice uses `blocked` for an explicit urgent request or hk task priority 1
+0050, mysql 0049). The notice uses `blocked` for an explicit urgent request or hk task priority 1
 or 2; otherwise it uses `info`. `clears` comes from the closed
 `internal/parkreason` vocabulary. A durable marker on the operation and stable
 lane-event ID key delivery by request and reason set, so a hub restart cannot
@@ -598,7 +596,7 @@ older hub (checked against the code of e00bb952) lists it in no status query:
 | Outcome write, `status IN ('accepted','bound','dispatching','reconciling','deadline_exceeded', …_grant)` | matches no row: never mis-terminal |
 | Placement recovery and live view (`bound`, `dispatching`, `reconciling`, `succeeded`, `accepted`) | not listed: no pool slot or placement count |
 | Role release, `status IN ('succeeded','failed')` | not applied; the reservation was already freed |
-| `GET /v1/spawns/<request>` | passes `status` through (`given_up`); a `spawn --wait` from before hk 4659 (#584) does not know the state and exits with the state-conflict code ("unknown spawn state; inspect operation"), never as success; the request is over on the hub. Upgrade clients before the hub, as #584 was ordered |
+| `GET /v1/spawns/<request>` | passes `status` through (`given_up`); a client from before hk 4659 (#584) does not know the state and exits with the state-conflict code ("unknown spawn state; inspect operation"), never as success; the request is over on the hub. Upgrade clients before the hub, as #584 was ordered |
 
 So a rollback strands nothing: `given_up` rows are terminal and ignored. One
 thing differs from a newer hub, and it is safe (nothing starts twice): a
@@ -1438,7 +1436,7 @@ A grant-required attempt is stored under its own status values from the
 moment it is bound: `bound_grant`, `dispatching_grant`, `reconciling_grant`
 and `deadline_exceeded_grant` refine `bound`, `dispatching`, `reconciling`
 and `deadline_exceeded`. Every read maps them
-back, so code, `GET /v1/spawns/<id>`, `spawn --wait`, spawn notices and every
+back, so code, `GET /v1/spawns/<id>`, `spawn status`, spawn notices and every
 other external surface show only the existing value. Clients learn no new
 state here (hk 4659 is where they would).
 

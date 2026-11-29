@@ -80,32 +80,6 @@ func TestSpawnIsSentOnceThroughAnUnavailableAnswer(t *testing.T) {
 	}
 }
 
-// A spawn --wait keeps following its one operation through an outage: reads
-// that meet 503s are repeated, and the wait's own failure limit is not used up
-// by them. Acceptance: spawn --wait keeps following the same request across a
-// hub restart.
-func TestWaitSpawnFollowsTheOperationThroughAnOutage(t *testing.T) {
-	const outageReads = 20 // more than spawnStatusFailureLimit, so a read-count limit would give up
-	var sends atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if sends.Add(1) <= outageReads {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"status": "succeeded", "result": map[string]any{"rc": 0, "host": "node-b"}})
-	}))
-	defer server.Close()
-	var retried hubretry.Stats
-	c := hubHTTP{base: server.URL, token: "fixture", client: server.Client(), statusPoll: 1, retry: fastRetry(), onRetry: retried.Add}
-	attempt, err := c.WaitSpawn(context.Background(), statusTestOperation, SpawnWaitOptions{})
-	if err != nil || attempt.Host != "node-b" {
-		t.Fatalf("attempt=%+v err=%v", attempt, err)
-	}
-	if retried.Retries != outageReads || sends.Load() != outageReads+1 {
-		t.Fatalf("retried=%+v sends=%d", retried, sends.Load())
-	}
-}
-
 // The command prints one stderr line for all the retries it made, then clears
 // its tally so a second report says nothing.
 func TestReportHubRetriesPrintsOneLinePerCommand(t *testing.T) {
