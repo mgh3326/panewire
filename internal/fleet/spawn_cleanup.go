@@ -38,6 +38,15 @@ func (a *App) recordCleanupRefused(ctx context.Context, s Spawn, pane, kind stri
 	}
 }
 
+// createdTabID is the tab id in herdr's tab create answer, which nests the tab
+// as result.tab.tab_id beside result.root_pane (the flat tab_id key is absent
+// there, so reading it gave "" for every create). Empty when the answer has no
+// tab object.
+func createdTabID(created map[string]any) string {
+	tab, _ := created["tab"].(map[string]any)
+	return str(tab, "tab_id")
+}
+
 // closeUnstartedSpawn closes the tab a launch created before any harness
 // started. Such a pane has no agent record, so closeFailedSpawn cannot prove it;
 // the tab is closed by the id the create returned, and only after

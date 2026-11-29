@@ -1588,7 +1588,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	pane = str(root, "pane_id")
 	s.placement.execution.PaneID = pane
 	s.placement.execution.Kind = seat.Kind
-	tab = str(created, "tab_id")
+	tab = createdTabID(created)
 	if pane == "" {
 		retrySafe = false
 		return fail(exitConfig, "tab create omitted pane_id")

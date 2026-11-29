@@ -336,7 +336,7 @@ func TestSpawnReportsLateComposer(t *testing.T) {
 		args := strings.Join(c.Args, " ")
 		switch {
 		case strings.HasPrefix(args, "tab create"):
-			return Result{Out: `{"result":{"root_pane":{"pane_id":"w:p1"},"tab_id":"w:t1"}}`}
+			return Result{Out: `{"result":{"type":"tab_created","tab":{"tab_id":"w:t1"},"root_pane":{"pane_id":"w:p1"}}}`}
 		case strings.HasPrefix(args, "pane process-info"):
 			if !launched {
 				return Result{Out: `{"result":{"process_info":{"shell_pid":1,"foreground_processes":[{"pid":1,"argv0":"zsh"}]}}}`}
