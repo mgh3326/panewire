@@ -314,9 +314,7 @@ func (s *TaskPaneSweeper) finishReport(ctx context.Context, a *App, id string, r
 	}
 	receipts := readDoneReceipts(current.Events)
 	if publishedDocument(current.Events, rep.sha) == "" {
-		// rep.path may be a -rN snapshot, whose mtime is the copy's time, so
-		// the write time is not recorded here (hk 7214).
-		if err := a.event(ctx, id, eventReportPublished, publishedReceiptPayload(rep.sha, doc, "")); err != nil {
+		if err := a.event(ctx, id, eventReportPublished, map[string]any{"report_sha256": rep.sha, "document": doc}); err != nil {
 			s.reportKept(id, rep.sha, rep.path, "receipt_failed")
 			return 0
 		}

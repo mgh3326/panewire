@@ -85,17 +85,7 @@ hk confirms an artifact when:
   the local bytes', else at the legacy key `reports/<job>/<basename>` (a
   report published before keys were content-addressed). The job record's pin
   and the job's events play no part, so a report published but never pinned
-  is confirmed. A `report.draft.md` is not checked when it is superseded
-  (hk 7214): the job's ledger holds a `job.report_published` receipt whose
-  `written_at` (the report file's mtime, recorded only when the file still
-  held the published bytes) is after the draft's last write, and hk holds
-  that report at its content-addressed key. A receipt without `written_at`,
-  from before the field existed, supersedes nothing; the receipt's own time
-  is when the upload landed and is not used. The report need not be on disk, since `done`
-  removes a pinned report. A draft the job named anywhere (a completion or
-  escalation `report`, a spawn or submission report, or a receipt for its
-  bytes) is always confirmed, and so is a draft with no such receipt or whose
-  published report hk does not hold. A recorded path outside the directory (a
+  is confirmed. A recorded path outside the directory (a
   parent job's) is not this pass's to delete and is skipped. A recorded
   path is judged by the file it really names: one that is not a string,
   not absolute, or not clean (`filepath.Clean` would change it: `..`, `.`,

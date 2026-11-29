@@ -37,9 +37,6 @@ type doneInput struct {
 	// readyEvent is --ready-event: the event id of the READY this completion
 	// concludes, announced as the completion's result_id.
 	readyEvent string
-	// writtenAt is the source report's write time (reportWrittenAt), read
-	// before any round copy; "" when it could not be shown (hk 7214).
-	writtenAt string
 }
 
 // settledReceipt is a job.record_settled receipt: the hk record is terminal
@@ -203,7 +200,7 @@ func (a *App) doneReport(ctx context.Context, j Job, in doneInput) error {
 		key, e := a.publishReport(ctx, j, in.report, in.body, in.digest)
 		if e != nil {
 			a.warn("report upload failed; local report retained")
-		} else if e = a.event(ctx, id, eventReportPublished, publishedReceiptPayload(in.digest, key, in.writtenAt)); e != nil {
+		} else if e = a.event(ctx, id, eventReportPublished, map[string]any{"report_sha256": in.digest, "document": key}); e != nil {
 			return e
 		} else {
 			doc = key

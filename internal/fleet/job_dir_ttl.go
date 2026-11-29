@@ -136,7 +136,6 @@ func (s jobDirShape) same(o jobDirShape) bool {
 // cannot decide is kept.
 func (p *JobDirTTL) Pass(ctx context.Context, a *App) (JobDirTTLSummary, error) {
 	sum := JobDirTTLSummary{Reasons: map[string]int{}}
-	keepReasons := map[string]int{}
 	if p.TTL < MinJobDirTTL {
 		return sum, fail(exitConfig, "job dir TTL %s is under the %s floor", p.TTL, MinJobDirTTL)
 	}
@@ -161,6 +160,7 @@ func (p *JobDirTTL) Pass(ctx context.Context, a *App) (JobDirTTLSummary, error) 
 		out = io.Discard
 	}
 	panes := jobDirPanes{}
+	keepReasons := map[string]int{}
 	for _, entry := range entries {
 		if !entry.IsDir() && entry.Type()&fs.ModeSymlink == 0 {
 			continue
@@ -723,9 +723,6 @@ func (a *App) jobDirArtifacts(ctx context.Context, root, dir string, j Job, rec 
 	if reason != "" {
 		return reason
 	}
-	if draft := filepath.Join(root, j.ID, jobDirDraftReport); supersededDraft(ctx, filepath.Join(root, j.ID), j.ID, j.Events, recorded) {
-		reports = slices.DeleteFunc(reports, func(p string) bool { return p == draft })
-	}
 	if reason = jobDirReports(ctx, reports, j.ID); reason != "" {
 		return reason
 	}
@@ -735,68 +732,6 @@ func (a *App) jobDirArtifacts(ctx context.Context, root, dir string, j Job, rec 
 		}
 	}
 	return a.jobDirEvidence(ctx, dir, j)
-}
-
-// jobDirDraftReport is the draft a job writes beside its report. It matches
-// report*.md like any report, so jobDirReportFiles lists it; hk holds it only
-// when done published it.
-const jobDirDraftReport = "report.draft.md"
-
-// supersededDraft reports whether the job's report.draft.md is superseded
-// (hk 7214). The job's ledger holds a job.report_published receipt whose
-// recorded write time is after the draft's last write, and hk holds that
-// report at its content-addressed key. The receipt's own time is when the
-// upload landed, so it cannot stand in for the report's write. The published report needs no file on disk: done
-// removes a pinned report, so the receipt and hk are the proof. A draft the job
-// named anywhere (a completion, escalation, spawn or submission report, or a
-// receipt for its bytes) is never superseded: it may be the only copy of an
-// announced report, and hk's answer for it is what the gate asks.
-func supersededDraft(ctx context.Context, real, id string, events []Event, recorded []any) bool {
-	draft := filepath.Join(real, jobDirDraftReport)
-	info, err := os.Lstat(draft)
-	if err != nil {
-		return false
-	}
-	_, sum, err := hashFile(draft)
-	if err != nil || jobDirNamesFile(events, recorded, draft, sum) {
-		return false
-	}
-	for _, ev := range events {
-		written, ok := receiptWrittenAt(ev)
-		if ev.Kind != eventReportPublished || !ok || !info.ModTime().Before(written) {
-			continue
-		}
-		published := str(ev.Payload, "report_sha256")
-		if published == "" || strings.EqualFold(published, sum) || str(ev.Payload, "document") != reportDocumentKey(id, published) {
-			continue
-		}
-		if got, reason := hkDocumentSHA(ctx, reportDocumentKey(id, published), "report-unconfirmed"); reason == "" && strings.EqualFold(got, published) {
-			return true
-		}
-	}
-	return false
-}
-
-// jobDirNamesFile reports whether the ledger or a recorded report path names
-// the draft: by its path, its file name, or its sha256.
-func jobDirNamesFile(events []Event, recorded []any, draft, sum string) bool {
-	named := func(v any) bool {
-		s, ok := v.(string)
-		return ok && (s == draft || filepath.Base(s) == jobDirDraftReport || strings.EqualFold(s, sum))
-	}
-	for _, ev := range events {
-		for _, v := range ev.Payload {
-			if named(v) {
-				return true
-			}
-		}
-	}
-	for _, v := range recorded {
-		if named(v) {
-			return true
-		}
-	}
-	return false
 }
 
 // jobDirReportFiles lists the report files in dir (named id, under the real
