@@ -589,7 +589,8 @@ func hubCloseOpenRead(a *App, id string) (open, readable bool) {
 
 // PendingHubCloseJobs lists the jobs under the jobs root whose ledger holds an
 // open hub-close intent, or whose ledger cannot be read: the node's startup
-// and retry pass settles them, and the rollback drain waits on them.
+// and retry pass settles them, and the rollback drain waits on them. The
+// daemon's periodic pass uses HubCloseScanner, which answers the same.
 func PendingHubCloseJobs(jobs string) ([]string, error) {
 	entries, err := os.ReadDir(jobs)
 	if err != nil {
@@ -601,30 +602,44 @@ func PendingHubCloseJobs(jobs string) ([]string, error) {
 		if !entry.IsDir() || !validID(entry.Name()) {
 			continue
 		}
-		// An unreadable ledger blocks the rollback even if no readable file
-		// happens to name an intent.
-		evs, err := a.events(entry.Name())
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			out = append(out, entry.Name())
-			continue
-		}
-		if hubPlacementOnly(evs) {
-			continue
-		}
-		// Reaped is folded in ledger sequence order, as settlement folds it.
-		j, err := foldJob(entry.Name(), ledgerOrder(evs))
-		if err != nil {
-			out = append(out, entry.Name())
-			continue
-		}
-		if _, open := pendingHubCloseIntent(j); open {
+		if hubCloseLedgerRead(a, entry.Name()).pending {
 			out = append(out, entry.Name())
 		}
 	}
 	return out, nil
+}
+
+// hubCloseLedger is one job's answer to the pending question. pending: its
+// ledger holds an open intent or cannot be read. clean: it was read and holds
+// no open intent. folded: the ledger was folded to decide.
+type hubCloseLedger struct {
+	pending, clean, folded bool
+}
+
+// hubCloseLedgerRead decides one job's ledger. A job with no events directory
+// is neither pending nor clean: there is nothing to remember.
+func hubCloseLedgerRead(a *App, id string) hubCloseLedger {
+	evs, err := a.events(id)
+	if errors.Is(err, fs.ErrNotExist) {
+		return hubCloseLedger{}
+	}
+	// An unreadable ledger blocks the rollback even if no readable file
+	// happens to name an intent.
+	if err != nil {
+		return hubCloseLedger{pending: true}
+	}
+	if hubPlacementOnly(evs) {
+		return hubCloseLedger{clean: true}
+	}
+	// Reaped is folded in ledger sequence order, as settlement folds it.
+	j, err := foldJob(id, ledgerOrder(evs))
+	if err != nil {
+		return hubCloseLedger{pending: true, folded: true}
+	}
+	if _, open := pendingHubCloseIntent(j); open {
+		return hubCloseLedger{pending: true, folded: true}
+	}
+	return hubCloseLedger{clean: true, folded: true}
 }
 
 // hubClosePanePresent asks whether the job's pane is still in the receipt's

@@ -1069,12 +1069,89 @@ func (client *HubClient) runHubCloseSettle(ctx context.Context) {
 	// fence is reconciled for them, and for every fenced job, on every
 	// short tick, so an aware watcher that exits mid-close is replaced by
 	// the fence within hubCloseFenceInterval.
+	//
+	// The loop never waits on a settle step: a step runs on its own goroutine
+	// and the loop only starts it. A slow lock or herdr call therefore cannot
+	// hold back the next pass's liveness tick, which is what the hub's stale
+	// rule reads. Pass pacing is wall-clock, so the number of fence ticks
+	// between passes does not depend on how long those steps take.
+	scan := fleet.NewHubCloseScanner(jobsRoot)
 	var open []string
+	var mu sync.Mutex
+	// hubCloseFlight is the one goroutine a job holds: settleQueued is set
+	// when a full-pass settle asks for the job while the goroutine runs.
+	type hubCloseFlight struct{ settleQueued bool }
+	flight := map[string]*hubCloseFlight{}
+	slots := make(chan struct{}, hubCloseSettleConcurrency)
+	var running sync.WaitGroup
+	defer running.Wait()
+	// runStep is one bounded step: a settle, or a fence reconcile.
+	runStep := func(ctx context.Context, job string, settle bool) {
+		step, cancel := context.WithTimeout(ctx, hubCloseSettleBudget)
+		defer cancel()
+		if !settle {
+			client.reconcileWatcherFence(step, job)
+			return
+		}
+		// A done edge needs a terminal state: HubClosePending with a nil
+		// error is still open, and counting it would balance made and done
+		// for a stuck close.
+		if hubCloseStateIsTerminal(client.settleHubClose(step, job)) {
+			client.nodeLoopNoteDone(nodeHubCloseSettle, job)
+		}
+	}
+	// start gives the job its goroutine unless it has one. A settle is never
+	// dropped behind a fence: it is queued on the goroutine and runs once the
+	// fence step ends, so a queued fence cannot starve settlement. A fence
+	// asked for behind a settle is dropped, since that settle reconciles the
+	// fence too. The loop never waits here.
+	start := func(job string, settle bool) {
+		mu.Lock()
+		if f, ok := flight[job]; ok {
+			if settle {
+				f.settleQueued = true
+			}
+			mu.Unlock()
+			return
+		}
+		f := &hubCloseFlight{}
+		flight[job] = f
+		mu.Unlock()
+		running.Add(1)
+		go func() {
+			defer running.Done()
+			kind := settle
+			for {
+				select {
+				case slots <- struct{}{}:
+				case <-ctx.Done():
+					mu.Lock()
+					delete(flight, job)
+					mu.Unlock()
+					return
+				}
+				runStep(ctx, job, kind)
+				<-slots
+				mu.Lock()
+				if f.settleQueued {
+					f.settleQueued = false
+					mu.Unlock()
+					kind = true
+					continue
+				}
+				delete(flight, job)
+				mu.Unlock()
+				return
+			}
+		}()
+	}
+	var lastPass time.Time
 	pass := func() {
+		lastPass = time.Now()
 		// The ledger ticks at the top of every full pass, not on the fence
 		// ticks between them: the tick is the settlement liveness signal.
 		client.nodeLoopTick(nodeHubCloseSettle)
-		jobs, err := fleet.PendingHubCloseJobs(jobsRoot)
+		jobs, _, err := scan.Pending()
 		if err != nil {
 			client.nodeLoopNoteSilentError(nodeHubCloseSettle, "node_pane_close_op.go:pendingHubCloseJobs", err)
 			return
@@ -1090,52 +1167,42 @@ func (client *HubClient) runHubCloseSettle(ctx context.Context) {
 		// Each step is bounded and runs outside the node's acting lock: the
 		// job's end lock alone serializes it with that job's close ops. A
 		// fenced job whose intent went stale is visited too, to release it.
-		var running sync.WaitGroup
-		defer running.Wait()
-		slots := make(chan struct{}, hubCloseSettleConcurrency)
 		for _, job := range visited {
-			select {
-			case slots <- struct{}{}:
-			case <-ctx.Done():
-				return
-			}
-			running.Add(1)
-			go func(job string) {
-				defer running.Done()
-				defer func() { <-slots }()
-				step, cancel := context.WithTimeout(ctx, hubCloseSettleBudget)
-				defer cancel()
-				// A done edge needs a terminal state: HubClosePending with a
-				// nil error is still open, and counting it would balance made
-				// and done for a stuck close.
-				if hubCloseStateIsTerminal(client.settleHubClose(step, job)) {
-					client.nodeLoopNoteDone(nodeHubCloseSettle, job)
-				}
-			}(job)
+			start(job, true)
 		}
 	}
 	fence := func() {
 		for _, job := range unionJobs(open, client.fencedJobs()) {
-			step, cancel := context.WithTimeout(ctx, hubCloseSettleBudget)
-			client.reconcileWatcherFence(step, job)
-			cancel()
+			start(job, false)
 		}
 	}
+	fenceTick, passPace := client.hubCloseTicks()
 	pass()
-	ticker := time.NewTicker(hubCloseFenceInterval)
+	ticker := time.NewTicker(fenceTick)
 	defer ticker.Stop()
-	for tick := 1; ; tick++ {
+	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if tick%int(hubCloseSettleInterval/hubCloseFenceInterval) == 0 {
+			if time.Since(lastPass) >= passPace {
 				pass()
 			} else {
 				fence()
 			}
 		}
 	}
+}
+
+// hubCloseTicks returns the fence tick and the wall-clock gap between full
+// settlement passes. The fixture seam sets the pass gap and ticks ten times
+// within it, so a test need not wait out the production cadence and still sees
+// fences between passes.
+func (client *HubClient) hubCloseTicks() (fence, pass time.Duration) {
+	if client.hubCloseSettleEvery > 0 {
+		return client.hubCloseSettleEvery / 10, client.hubCloseSettleEvery
+	}
+	return hubCloseFenceInterval, hubCloseSettleInterval
 }
 
 // hubCloseFenceInterval paces the fence reconciliation of jobs with an open
