@@ -462,8 +462,14 @@ func (a *App) jobRecordOutcome(ctx context.Context, id string, warned *bool) wai
 
 // A live/unverified pane is not a lost job. Keep its immutable claim while the
 // hub reconciles the attempt; no completion watcher is started before landing.
-func (a *App) markSpawnUncertain(ctx context.Context, id string) {
-	_ = a.event(ctx, id, "job.cleanup_pending", map[string]any{"reason": "pane_or_resources_unverified"})
+// pane is the pane the failed cleanup left open ("" when none), so the sweep
+// and reap find it by id (hk 7409).
+func (a *App) markSpawnUncertain(ctx context.Context, id, pane string) {
+	payload := map[string]any{"reason": "pane_or_resources_unverified"}
+	if pane != "" {
+		payload["pane_id"] = pane
+	}
+	_ = a.event(ctx, id, "job.cleanup_pending", payload)
 }
 
 // MarkJobLost records a claimed job as lost. The hub calls it once the pane

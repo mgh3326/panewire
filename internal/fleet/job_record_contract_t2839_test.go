@@ -77,7 +77,7 @@ func TestSpawnCleanupMarkersWriteNothingHKRefuses(t *testing.T) {
 		event string
 	}{
 		"retryable": {(*App).markSpawnRetryable, "job.spawn_retryable"},
-		"uncertain": {(*App).markSpawnUncertain, "job.cleanup_pending"},
+		"uncertain": {func(a *App, ctx context.Context, id string) { a.markSpawnUncertain(ctx, id, "") }, "job.cleanup_pending"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := testApp(t)
