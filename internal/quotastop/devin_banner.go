@@ -5,10 +5,22 @@ import (
 	"strings"
 )
 
-// devinFooter is Devin's model footer under the composer ("SWE-2 Medium",
+// devinFooter is Devin's SWE-2 model footer under the composer ("SWE-2 Medium",
 // "SWE-2 Flash High · bypass …"). Only capitalised model words match, so prose
 // that begins "SWE-2 is …" stays output.
 var devinFooter = regexp.MustCompile(`^SWE-2 [A-Z][a-z]+`)
+
+// devinModelFooter is the model footer of any model Devin runs on a session
+// (hk 7346): "<Model name> · <mode>" followed by the context gauge, for example
+// "DeepSeek V4.1 Flash High · bypass … Context: 76k / 1.0M tokens (7%)". The
+// gauge is required, so a row of prose that happens to contain a middle dot is
+// output, not chrome.
+var devinModelFooter = regexp.MustCompile(`^[A-Z][\w.-]*(?:\s+[\w.-]+)*\s+·\s+[a-z]+\b.*\bContext:\s+\d`)
+
+// devinFooterRow reports a trimmed row that is Devin's model footer, of any model.
+func devinFooterRow(trimmed string) bool {
+	return devinFooter.MatchString(trimmed) || devinModelFooter.MatchString(trimmed)
+}
 
 // devinBannerHead reports a row that opens a Devin error banner. Devin indents
 // the banner by one space, so the head is matched after any leading blanks.
@@ -29,7 +41,7 @@ func devinLimitText(text string) bool {
 // another block.
 func devinChromeRow(trimmed string) bool {
 	return trimmed == "" || ruleLine(trimmed) || composerLabelRule(trimmed) ||
-		promptChrome(trimmed) || devinCwdRow(trimmed) || devinFooter.MatchString(trimmed)
+		promptChrome(trimmed) || devinCwdRow(trimmed) || devinFooterRow(trimmed)
 }
 
 // indentedDevinBlock finds the last Devin limit banner in screen that is
