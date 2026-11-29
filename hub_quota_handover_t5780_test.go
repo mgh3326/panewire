@@ -253,7 +253,13 @@ func TestAnnouncedStopWithAnUnreadableTaskBindingIsRetried_t5780(t *testing.T) {
 	}
 	// A confirmed rebind is still refused, with one decision.
 	f.hub.handoverInputs = func(context.Context, string) handoverInputs { return handoverInputs{bound: "another-job"} }
-	if settled, _ := deliver(t, f, stopEvent(job, "ev-1"), nil); settled != 1 {
+	if settled, _ := deliver(t, f, stopEvent(job, "ev-1"), func() {
+		command := nodeCommandRead(t, f.node)
+		if string(command["op"]) != `"pane.close_status"` {
+			t.Fatalf("command %s, want pane.close_status", command["op"])
+		}
+		nodeCommandReplyTo(t, f.node, command, map[string]any{"result": announcedCloseStatus})
+	}); settled != 1 {
 		t.Fatalf("a confirmed rebind was not settled: %d", settled)
 	}
 	if lines := ownerLines(t, f.hub, "pool-exhausted:"); len(lines) != 1 || !strings.Contains(lines[0], "task_rebound") {
