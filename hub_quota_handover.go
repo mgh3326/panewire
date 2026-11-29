@@ -102,6 +102,10 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 		// rebind is refused.
 		return quotaStopRetry
 	}
+	if in.bound == "" {
+		// An empty binding does not prove the task moved to another job.
+		return quotaStopRetry
+	}
 	// Read the attempt before any final refusal as well as before preparing a
 	// hand-over: it is part of the durable stop identity (hk 7367).
 	requestID, err := fleet.NewRequestID()
@@ -115,12 +119,18 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 			return quotaStopRetry
 		}
 		// The task is confirmed rebound, so there is no hand-over to attempt.
-		// Even if close status cannot supply an attempt token, persist and tell
-		// the owner the final refusal instead of retrying this stop forever.
+		// Recover its attempt from the node ledger so a later announcement of a
+		// new attempt remains distinct and a resend of this stop is idempotent.
 		why := "close_status_unavailable"
 		if statusOK {
 			why = "attempt_unavailable"
 		}
+		var jobResult nodeJobResult
+		if h.nodeCall(ctx, machine, nodeCommandJobResult, nodeJobResultArgs{Job: holder.Job}, spawnHeldPaneProbeWait, &jobResult) {
+			status.Attempt = jobResult.Attempt
+		}
+		exhaustion.StopAttempt = status.Attempt
+		exhaustion.AttemptUnavailable = status.Attempt == ""
 		result := h.refuseAnnouncedHandover(ctx, exhaustion, holder, role, why)
 		if result.acted() || result.why == handedOverStopWhy {
 			return quotaStopSettled

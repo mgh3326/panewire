@@ -42,6 +42,9 @@ type poolExhaustion struct {
 	// StopAttempt is the job attempt in effect when the hub admitted the stop
 	// (hk 5780): the row's close is released if the job's attempt moved on.
 	StopAttempt string
+	// AttemptUnavailable marks a refusal whose attempt could not be read from
+	// either close status or the node's job ledger.
+	AttemptUnavailable bool
 }
 
 // poolCauseRetired: every catalog row of the pool is retired (hk 4625).
