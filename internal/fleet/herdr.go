@@ -175,6 +175,7 @@ func ParseAgents(data []byte) ([]Agent, error) {
 // name.
 type Pane struct {
 	Pane  string `json:"pane_id"`
+	Tab   string `json:"tab_id"`
 	Label string `json:"label"`
 	Name  string `json:"name"`
 	// CWD is the pane's shell directory and ForegroundCWD its foreground
@@ -407,8 +408,11 @@ func (a *App) pinfo(ctx context.Context, pane string) (processInfo, error) {
 	}
 	return p, nil
 }
-func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane string, argv []string) error {
-	timeout := time.Duration(integer(a.Config.Local, "shell_ready_timeout_ms", 120000)) * time.Millisecond
+
+// proveShellReady waits until the pane's shell is its only foreground process
+// and runs a nonce line the shell echoes back. Until it passes, no harness has
+// been started in the pane.
+func (a *App) proveShellReady(ctx context.Context, seat Seat, pane string, timeout time.Duration) error {
 	deadline := a.Now().Add(timeout)
 	ready := false
 	shell := ""
@@ -472,6 +476,22 @@ func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane stri
 	}
 	if !ready {
 		return shellStartFault(screen)
+	}
+	return nil
+}
+
+// unstartedError marks a launch that failed before any harness was started in
+// its pane: the pane is still the bare shell the tab create made. Only the
+// attempt that created the tab may close it, by id (spawn_cleanup.go).
+type unstartedError struct{ err error }
+
+func (e unstartedError) Error() string { return e.err.Error() }
+func (e unstartedError) Unwrap() error { return e.err }
+
+func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane string, argv []string) error {
+	timeout := time.Duration(integer(a.Config.Local, "shell_ready_timeout_ms", 120000)) * time.Millisecond
+	if e := a.proveShellReady(ctx, seat, pane, timeout); e != nil {
+		return unstartedError{e}
 	}
 	var args []string
 	if seat.Kind == "devin" || seat.Kind == "cmd" {

@@ -1393,7 +1393,11 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 		}
 	}
 	pane := ""
+	tab := ""
 	pool := ""
+	// unstarted: the launch failed before a harness started in pane, so the
+	// pane has no agent record and its cleanup closes the tab this attempt made.
+	unstarted := false
 	// The row records the grant this attempt starts under, so its release
 	// finds the row whatever grant the job holds by then (hk 5294).
 	quotaEpoch, e := jobowner.Epoch(a.Jobs, s.Job)
@@ -1406,7 +1410,13 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 			defer cancel()
 			if pane != "" {
 				a.captureFailure(cleanup, s.Job, pane)
-				if closeErr := a.closeFailedSpawn(cleanup, s, pane, seat.Kind); closeErr != nil {
+				var closeErr error
+				if unstarted {
+					closeErr = a.closeUnstartedSpawn(cleanup, s, tab, pane, seat.Kind)
+				} else {
+					closeErr = a.closeFailedSpawn(cleanup, s, pane, seat.Kind)
+				}
+				if closeErr != nil {
 					retrySafe = false
 					a.warn("pane cleanup failed; inspect with panewire find %s before retry: %v", s.Label, closeErr)
 				}
@@ -1580,7 +1590,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	pane = str(root, "pane_id")
 	s.placement.execution.PaneID = pane
 	s.placement.execution.Kind = seat.Kind
-	tab := str(created, "tab_id")
+	tab = createdTabID(created)
 	if pane == "" {
 		retrySafe = false
 		return fail(exitConfig, "tab create omitted pane_id")
@@ -1600,6 +1610,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 		return e
 	}
 	if e = a.start(launchCtx, s, seat, launch, pane, argv); e != nil {
+		_, unstarted = e.(unstartedError)
 		return a.launchBudgetSpent(launchCtx, ctx, e)
 	}
 	a.stage("launch", startedLaunch)
