@@ -20,6 +20,9 @@ const (
 
 	powerSourceAC      = "ac"
 	powerSourceBattery = "battery"
+	// powerSourceUnknown is what the operator views show for a node with no
+	// report inside placementPowerReportMaxAge (docs/placement.md "Laptop power").
+	powerSourceUnknown = "unknown"
 
 	// placementReasonOnBattery and placementReasonPowerUnknown are wrapped in
 	// not_accepting(...), the text placement consumers refuse a host on.
@@ -102,23 +105,68 @@ func parsePmsetPowerSource(output string) string {
 
 // placementPowerRefusal names why a connected listed laptop may not take new
 // work, or answers "". A host not in policy.Laptops is never refused for power,
-// whatever it reports. The grace from connect covers the first report, which
-// takes a heartbeat to ask for and another to carry.
-func placementPowerRefusal(policy PlacementPolicy, machine string, record *hubNodeRecord, now time.Time) string {
+// whatever it reports. allowOnBattery is the operator's battery spawn switch
+// (battery_spawn.go): it lifts on_battery and nothing else.
+func placementPowerRefusal(policy PlacementPolicy, machine string, record *hubNodeRecord, now time.Time, allowOnBattery bool) string {
 	if record == nil || !slices.Contains(policy.Laptops, machine) {
 		return ""
 	}
+	switch {
+	case powerReportStale(record, now):
+		return placementReasonPowerUnknown
+	case record.powerSource == powerSourceBattery && !allowOnBattery:
+		return placementReasonOnBattery
+	}
+	return ""
+}
+
+// powerReportStale reports whether a node has gone placementPowerReportMaxAge
+// without a power report, counted from the later of its last report and its
+// connect. The connect covers the first report, which takes a heartbeat to ask
+// for and another to carry.
+func powerReportStale(record *hubNodeRecord, now time.Time) bool {
 	last := record.powerAt
 	if record.connectedSince.After(last) {
 		last = record.connectedSince
 	}
-	switch {
-	case now.Sub(last) > placementPowerReportMaxAge:
-		return placementReasonPowerUnknown
-	case record.powerSource == powerSourceBattery:
-		return placementReasonOnBattery
+	return now.Sub(last) > placementPowerReportMaxAge
+}
+
+// hubPowerView is one node's power as the operator views show it: what the node
+// reports, the battery spawn switch, and the refusal placement applies now.
+type hubPowerView struct {
+	Laptop         bool
+	PowerSource    string    // ac, battery or unknown
+	ReportedAt     time.Time // zero when the node never reported
+	AllowOnBattery bool
+	Refusal        string // "" when placement does not refuse for power
+}
+
+// powerReportedAt is a node's last power report for a view: nil when the node
+// never reported, so the field is omitted.
+func powerReportedAt(at time.Time) *time.Time {
+	if at.IsZero() {
+		return nil
 	}
-	return ""
+	utc := at.UTC()
+	return &utc
+}
+
+// powerViewLocked reads a node's power view. The caller holds h.mu. Placement
+// applies a refusal only to a connected node, so the view does too.
+func (h *HubServer) powerViewLocked(policy PlacementPolicy, machine string, record *hubNodeRecord, now time.Time) hubPowerView {
+	view := hubPowerView{Laptop: slices.Contains(policy.Laptops, machine), PowerSource: powerSourceUnknown, AllowOnBattery: h.batterySpawnAllowedLocked(machine)}
+	if record == nil {
+		return view
+	}
+	view.ReportedAt = record.powerAt
+	if record.powerSource != "" && !powerReportStale(record, now) {
+		view.PowerSource = record.powerSource
+	}
+	if record.agent != nil && record.state == "connected" {
+		view.Refusal = placementPowerRefusal(policy, machine, record, now, view.AllowOnBattery)
+	}
+	return view
 }
 
 // observeHostSignalsLocked records a heartbeat's signals. A changed power source,

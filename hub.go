@@ -150,6 +150,9 @@ type HubServerConfig struct {
 	ConsultTimeout time.Duration
 	// AcceptingOverridesPath optionally makes operator acceptance choices durable.
 	AcceptingOverridesPath string
+	// BatterySpawnPath optionally makes the operator's battery spawn switches
+	// durable (battery_spawn.go). Empty holds them in memory only.
+	BatterySpawnPath string
 	// PaneSweepInterval is how often the hub asks each node to close the panes of
 	// jobs that ended at least PaneSweepAge ago (docs/pane-sweep.md). Zero keeps the
 	// sweep off, so a config built without it never ticks.
@@ -184,21 +187,28 @@ type HubServerConfig struct {
 // HubNode is the deliberately small presence view returned to authenticated
 // operators. RemoteMeta records only protocol metadata, never credentials.
 type HubNode struct {
-	MachineID           string              `json:"machine_id"`
-	AlertClass          string              `json:"alert_class"`
-	Accepting           bool                `json:"accepting"`
-	AcceptingEffective  bool                `json:"accepting_effective"`
-	AcceptingOverride   string              `json:"accepting_override"`
-	Containment         string              `json:"containment,omitempty"`
-	ContainmentVerified bool                `json:"containment_verified"`
-	ConnectedSince      time.Time           `json:"connected_since"`
-	LastPingMS          int64               `json:"last_ping_ms"`
-	LastNote            *HubLastNote        `json:"last_note,omitempty"`
-	Load                *HubNodeLoad        `json:"load"`
-	Memory              *HubHostMemory      `json:"memory"`
-	RemoteMeta          map[string]string   `json:"remote_meta"`
-	State               string              `json:"state"`
-	SessionSnapshot     *HubSessionSnapshot `json:"session_snapshot,omitempty"`
+	MachineID           string `json:"machine_id"`
+	AlertClass          string `json:"alert_class"`
+	Accepting           bool   `json:"accepting"`
+	AcceptingEffective  bool   `json:"accepting_effective"`
+	AcceptingOverride   string `json:"accepting_override"`
+	Containment         string `json:"containment,omitempty"`
+	ContainmentVerified bool   `json:"containment_verified"`
+	// The power fields are the operator's view of the node's power (hk 7278,
+	// docs/placement.md "Laptop power"). PowerRefusal is what placement applies.
+	Laptop          bool                `json:"laptop"`
+	PowerSource     string              `json:"power_source"`
+	PowerReportedAt *time.Time          `json:"power_reported_at,omitempty"`
+	AllowOnBattery  bool                `json:"allow_on_battery"`
+	PowerRefusal    string              `json:"power_refusal"`
+	ConnectedSince  time.Time           `json:"connected_since"`
+	LastPingMS      int64               `json:"last_ping_ms"`
+	LastNote        *HubLastNote        `json:"last_note,omitempty"`
+	Load            *HubNodeLoad        `json:"load"`
+	Memory          *HubHostMemory      `json:"memory"`
+	RemoteMeta      map[string]string   `json:"remote_meta"`
+	State           string              `json:"state"`
+	SessionSnapshot *HubSessionSnapshot `json:"session_snapshot,omitempty"`
 	// Checkouts is each allow-listed git checkout's revision from the last
 	// heartbeat (node_checkout_pull.go); nil when the node reported none.
 	Checkouts map[string]HubCheckoutRev `json:"checkouts,omitempty"`
@@ -687,8 +697,12 @@ type HubServer struct {
 	accountCreditDelete     func(context.Context, string, time.Time) error
 	// accountCreditPending holds lifted marks whose durable delete failed; it
 	// is retried without making the mark active again (hk 5138 review).
-	accountCreditPending             []accountCreditMark
-	relayControl                     hubRelayControlState
+	accountCreditPending []accountCreditMark
+	relayControl         hubRelayControlState
+	// batterySpawn holds the machines whose battery spawn switch is on, and
+	// batterySpawnPath is the file they persist to (battery_spawn.go).
+	batterySpawn                     map[string]bool
+	batterySpawnPath                 string
 	reportRelayPath                  string
 	lanesNodeRowCap                  int
 	prStatusHost                     string
@@ -971,6 +985,10 @@ func NewHubServer(config HubServerConfig) (*HubServer, error) {
 		return nil, errors.New("hub accepting overrides are invalid")
 	}
 	configkeys.Warn(config.Logger, config.AcceptingOverridesPath, ignoredOverrideKeys)
+	batterySpawn, err := loadBatterySpawnSwitches(config.BatterySpawnPath)
+	if err != nil {
+		return nil, errors.New("hub battery spawn switches are invalid")
+	}
 	if config.LanesNodeRowCap < 0 {
 		return nil, errors.New("hub lanes node row cap is invalid")
 	}
@@ -1057,7 +1075,7 @@ func NewHubServer(config HubServerConfig) (*HubServer, error) {
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 	hub := &HubServer{
 		inbox: inbox, supersedeKick: make(chan struct{}, 1), spawnKick: make(chan struct{}, 1), placementKick: make(chan struct{}, 1),
-		authPath: config.AuthPath, alertNodes: alertNodes, relayControl: newHubRelayControlState(config, overrides), now: config.Now, consultTimeout: config.ConsultTimeout, staleAfter: config.StaleAfter, keepaliveInterval: config.KeepaliveInterval,
+		authPath: config.AuthPath, alertNodes: alertNodes, relayControl: newHubRelayControlState(config, overrides), batterySpawn: batterySpawn, batterySpawnPath: config.BatterySpawnPath, now: config.Now, consultTimeout: config.ConsultTimeout, staleAfter: config.StaleAfter, keepaliveInterval: config.KeepaliveInterval,
 		gracePeriod: config.GracePeriod, orphanGrace: config.OrphanGrace, unworkedLandingGrace: config.UnworkedLandingGrace, spawnStartBy: config.SpawnStartBy, spawnStartByMargin: config.SpawnStartByMargin, spawnGrantDrain: config.SpawnGrantDrain, spawnRollbackDrain: config.SpawnRollbackDrain, supersedeClose: config.SupersedeClose, alertObservations: defaultHubAlertObservations, logger: config.Logger,
 		paneSweepInterval: config.PaneSweepInterval, paneSweepAge: config.PaneSweepAge,
 		poolTriggerInterval: defaultPoolTriggerInterval,
@@ -1203,6 +1221,7 @@ func (h *HubServer) Handler() http.Handler {
 	mux.HandleFunc("PUT /v1/lanes/{lane}", h.handlePutLane)
 	mux.HandleFunc("DELETE /v1/lanes/{lane}", h.handleDeleteLane)
 	mux.HandleFunc("POST /v1/nodes/{machine}/accepting", h.handleAcceptingOverride)
+	mux.HandleFunc("POST /v1/nodes/{machine}/battery-spawn", h.handleBatterySpawn)
 	mux.HandleFunc("GET /v1/placement", h.handlePlacement)
 	mux.HandleFunc("GET /v1/state", h.handleFleetStateSnapshot)
 	mux.HandleFunc("GET /v1/state/account-credit", h.handleAccountCreditMarks)
@@ -2825,6 +2844,8 @@ func (h *HubServer) Nodes() []HubNode {
 	now := h.now().UTC()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.reloadPlacementPolicyLocked()
+	policy := h.placementPolicy
 	nodes := make([]HubNode, 0, len(h.nodes))
 	for _, record := range h.nodes {
 		age := now.Sub(record.lastPing)
@@ -2840,8 +2861,9 @@ func (h *HubServer) Nodes() []HubNode {
 			lastNote = &HubLastNote{Text: note.Text, ReceivedAt: note.ReceivedAt}
 		}
 		effective := h.acceptingEffectiveLocked(record.machineID, record.accepting)
+		power := h.powerViewLocked(policy, record.machineID, record, now)
 		nodes = append(nodes, HubNode{
-			MachineID: record.machineID, AlertClass: h.alertClass(record.machineID), Accepting: effective, AcceptingEffective: effective, AcceptingOverride: h.acceptingOverrideLocked(record.machineID), Containment: h.relayControl.acceptingOverride[record.machineID].Containment, ContainmentVerified: h.relayControl.acceptingOverride[record.machineID].ContainmentVerified, ConnectedSince: record.connectedSince, LastPingMS: age.Milliseconds(), LastNote: lastNote, Load: hubNodeLoadFromHostLoad(record.hostLoad), Memory: cloneHubHostMemory(record.hostMemory), RemoteMeta: remoteMeta, State: record.state,
+			MachineID: record.machineID, AlertClass: h.alertClass(record.machineID), Accepting: effective, AcceptingEffective: effective, AcceptingOverride: h.acceptingOverrideLocked(record.machineID), Containment: h.relayControl.acceptingOverride[record.machineID].Containment, ContainmentVerified: h.relayControl.acceptingOverride[record.machineID].ContainmentVerified, Laptop: power.Laptop, PowerSource: power.PowerSource, PowerReportedAt: powerReportedAt(power.ReportedAt), AllowOnBattery: power.AllowOnBattery, PowerRefusal: power.Refusal, ConnectedSince: record.connectedSince, LastPingMS: age.Milliseconds(), LastNote: lastNote, Load: hubNodeLoadFromHostLoad(record.hostLoad), Memory: cloneHubHostMemory(record.hostMemory), RemoteMeta: remoteMeta, State: record.state,
 			SessionSnapshot: hubSessionSnapshotView(record.sessionSnapshot, record.state == "stale" || record.state == "disconnected"),
 			Checkouts:       cloneHubCheckoutRevs(record.checkouts),
 		})

@@ -286,6 +286,9 @@ type PlacementCandidate struct {
 	// accepting is the effective acceptance placement derived (connected,
 	// accepting after overrides, above the memory floor); wire-internal too.
 	accepting bool
+	// power is the node's power view (host_signals.go), published with the
+	// load value; wire-internal too.
+	power hubPowerView
 }
 
 // PlacementSignals explains one candidate's score. A nil measurement is one
@@ -735,10 +738,8 @@ func (h *HubServer) placementCandidates(policy PlacementPolicy, metrics placemen
 		} else if !memoryKnown {
 			reasons = append(reasons, "memory_unknown")
 		}
-		powerRefusal := ""
-		if connected {
-			powerRefusal = placementPowerRefusal(policy, machine, record, now)
-		}
+		powerView := h.powerViewLocked(policy, machine, record, now)
+		powerRefusal := powerView.Refusal
 		if powerRefusal != "" {
 			reasons = append(reasons, "not_accepting("+powerRefusal+")")
 		}
@@ -781,7 +782,7 @@ func (h *HubServer) placementCandidates(policy PlacementPolicy, metrics placemen
 			tasksField = new(int)
 			*tasksField = tasks
 		}
-		candidates = append(candidates, PlacementCandidate{Machine: machine, Score: score, LoadRatio: load, Throttled: throttled, ActiveJobs: jobs, Tasks: tasksField, TaskSlots: taskSlots, Connected: connected, MetricsKnown: metricsKnown || source == "hub-only", MemoryFreePct: freePct, SwapUsedMB: swapUsedMB, SwapInPerS: swapInPerS, Pressure: pressure, MemoryKnown: memoryKnown, Reason: strings.Join(reasons, ","), Signals: &signals, slotFull: slotFull, lanesFull: lanesFull, accepting: connected && accepting && !memoryPressure && powerRefusal == ""})
+		candidates = append(candidates, PlacementCandidate{Machine: machine, Score: score, LoadRatio: load, Throttled: throttled, ActiveJobs: jobs, Tasks: tasksField, TaskSlots: taskSlots, Connected: connected, MetricsKnown: metricsKnown || source == "hub-only", MemoryFreePct: freePct, SwapUsedMB: swapUsedMB, SwapInPerS: swapInPerS, Pressure: pressure, MemoryKnown: memoryKnown, Reason: strings.Join(reasons, ","), Signals: &signals, slotFull: slotFull, lanesFull: lanesFull, accepting: connected && accepting && !memoryPressure && powerRefusal == "", power: powerView})
 	}
 	h.mu.Unlock()
 	return candidates

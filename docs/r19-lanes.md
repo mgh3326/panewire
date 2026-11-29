@@ -59,6 +59,15 @@ Overrides disappear at restart unless `--accepting-overrides /path/overrides.jso
 is set. The hub reads that file at startup and atomically updates it on each
 successful POST. The mode map remains readable by older hub versions; after a rollback, those versions ignore containment metadata.
 
+A listed laptop on battery is refused for power unless its battery spawn switch
+is on. Send `POST /v1/nodes/<machine>/battery-spawn` with an operator bearer
+token and `{"allow":true}` or `{"allow":false}`; the reply is
+`{"machine_id":…,"allow_on_battery":…,"changed":…}`. The switch is off for every
+machine by default, applies at once, and lifts only `not_accepting(on_battery)`
+(docs/placement.md, "Laptop power"). Unknown fields and a missing `allow` return
+`400`. It survives a restart only with `--battery-spawn-switches /path/battery-spawn.json`;
+without that flag the switch is held in memory.
+
 ```json
 {"overrides":{"host-a":"off"},"containments":{"host-a":{"containment":"hk:12","containment_verified":true}}}
 ```
