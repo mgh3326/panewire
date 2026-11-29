@@ -438,12 +438,19 @@ func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane stri
 		return e
 	}
 	token := "panewire-ready-" + hex.EncodeToString(nonce[:])
+	// A y/n question already on the screen would read the typed echo as its
+	// answer. Refuse before typing: nothing is typed or answered (hk 7307).
+	if screen, _ := a.visible(ctx, pane); shellPromptWaiting(screen) {
+		return shellStartPromptFault(screen)
+	}
 	if e := a.must(ctx, "herdr", "pane", "run", pane, prefix, token); e != nil {
 		return e
 	}
 	ready = false
+	screen := ""
 	for a.Now().Before(deadline) {
 		r := a.call(ctx, "herdr", "pane", "read", pane, "--source", "visible", "--lines", "40")
+		screen = r.Out
 		for _, line := range cleanScreen(r.Out) {
 			if line == token {
 				ready = true
@@ -452,12 +459,14 @@ func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane stri
 		if ready {
 			break
 		}
+		// The launch deadline ending the wait is still a token that never
+		// printed, so it is named as a shell-start fault, not a spent budget.
 		if e := a.Sleep(ctx, time.Second); e != nil {
-			return e
+			return shellStartFault(screen)
 		}
 	}
 	if !ready {
-		return fail(exitConfig, "shell command execution not proven")
+		return shellStartFault(screen)
 	}
 	var args []string
 	if seat.Kind == "devin" || seat.Kind == "cmd" {

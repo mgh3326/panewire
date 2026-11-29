@@ -1477,6 +1477,8 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	if seat.Kind == "claude" && s.Purpose != "director" {
 		env = append(env, "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false")
 	}
+	// The shell's start-up must not hold the launch on a y/n question (hk 7307).
+	env = append(env, shellStartEnv)
 	// The trust grant resolves s.CWD by path and stays after a refusal: check
 	// before it, so a directory already swapped gets no grant, and again after
 	// it, since it resolved whatever was there then (hk 6431).
