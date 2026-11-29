@@ -22,6 +22,7 @@ import (
 var BuildVersion, BuildCommit = "dev", "unknown"
 
 type App struct {
+	hubSpawnLost bool
 	EnforceTrust bool
 	Runner       Runner
 	Quota        QuotaGate

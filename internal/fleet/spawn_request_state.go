@@ -53,6 +53,7 @@ var spawnRequestStates = map[string]spawnStateKind{
 	"refused":   spawnRefused,
 	"given_up":  spawnEnded,
 	"cancelled": spawnEnded,
+	"lost":      spawnEnded,
 }
 
 func classifySpawnState(state string) spawnStateKind {

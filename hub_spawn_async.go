@@ -1544,6 +1544,8 @@ func (t *directSpawnTransport) Spawn(ctx context.Context, req fleet.HubSpawnRequ
 	if err = json.Unmarshal(raw, &node); err != nil {
 		return fleet.HubSpawnReply{}, err
 	}
+	node.SuccessorCapable = record != nil && record.capabilities[hubFeatureLaunchFaultSuccessor]
+	node.SuccessorEligible = node.SuccessorCapable && launchFaultSuccessorEligible(t.task)
 	if !t.started.IsZero() {
 		node.PlacementMS = time.Since(t.started).Milliseconds()
 	}
@@ -1847,6 +1849,7 @@ func (t *directSpawnTransport) dispatch(ctx context.Context, node hubSpawnReques
 	releaseAdmission()
 	message := struct {
 		OperatorAuthorized bool              `json:"operator_authorized"`
+		SuccessorEligible  bool              `json:"successor_eligible,omitempty"`
 		Type               string            `json:"type"`
 		RequestID          string            `json:"request_id"`
 		CWDKey             string            `json:"cwd_key"`
@@ -1857,7 +1860,7 @@ func (t *directSpawnTransport) dispatch(ctx context.Context, node hubSpawnReques
 		DeadlineMS         int64             `json:"deadline_ms,omitempty"`
 		ExpiresMS          int64             `json:"expires_ms,omitempty"`
 		StartByMS          int64             `json:"start_by_ms,omitempty"`
-	}{true, "job.spawn", node.RequestID, node.CWDKey, node.Brief, node.Checkout, node.Args, node.WaitSeconds, node.DeadlineMS, expiresMS, 0}
+	}{true, node.SuccessorEligible && record.capabilities[hubFeatureLaunchFaultSuccessor], "job.spawn", node.RequestID, node.CWDKey, node.Brief, node.Checkout, node.Args, node.WaitSeconds, node.DeadlineMS, expiresMS, 0}
 	// Every send of a grant-required attempt, a replay after a hub restart
 	// included, gives the node a fresh start_by and arms the fence after it.
 	// start_by only bounds the node's wait; the grant/fence row is the proof.
@@ -1986,9 +1989,33 @@ func (t *directSpawnTransport) settleNodeResult(ctx context.Context, node hubSpa
 	h.noteOneTimeActionRefusal(node.Machine, hubSpawnArg(node.Args, "-m"), result)
 	outcome := spawnNodeOutcome(t.task, node, result)
 	h.emitLaunchFault(ctx, t.task, node, result)
+	launchFaultReason, launchFaultRetryable := spawnLaunchFaultRetryable(result)
+	successorLimitReached := launchFaultRetryable && node.SuccessorCapable && !launchFaultRequestPinned(t.task) && !launchFaultSuccessorEligible(t.task)
+	if result.SuccessorLost && node.SuccessorEligible && launchFaultRetryable {
+		outcome.Reason = parkreason.LaunchFaultCode(launchFaultReason)
+		outcome.Retryable = false
+		if launchFaultSuccessorEligible(t.task) {
+			next, newJob, buildErr := launchFaultSuccessorRequest(t.task, node.Machine)
+			if buildErr != nil {
+				return fleet.HubSpawnReply{}, &fleet.HubError{Kind: "hub_spawn_pending"}
+			}
+			successor, _, replaceErr := h.inbox.store.replaceSpawnLaunchFaultWithSuccessor(ctx, t.task, next, newJob, outcome, h.now().UTC())
+			if replaceErr != nil {
+				return fleet.HubSpawnReply{}, &fleet.HubError{Kind: "hub_spawn_pending"}
+			}
+			h.releasePlacementCount(t.task.Job)
+			h.logger.Warn("hub spawn launch fault replaced by successor", "request_id", t.task.Request.RequestID, "successor_request_id", successor.Request.RequestID, "job", t.task.Job, "successor", successor.Job, "host", node.Machine, "reason", launchFaultReason)
+			h.kickSpawnPlacement()
+			return fleet.HubSpawnReply{}, &fleet.HubError{Kind: "hub_spawn_pending"}
+		}
+	}
+	if successorLimitReached {
+		outcome.Reason = parkreason.LaunchFaultCode(launchFaultReason)
+		outcome.Retryable = false
+	}
 	_, lateLaunchFault := spawnLaunchFaultRetryable(result)
 	lateLaunchFault = lateLaunchFault && !t.task.Expires.IsZero() && h.now().Before(t.task.Expires)
-	if !afterDeadline || !spawnNotStarted(result) || lateLaunchFault {
+	if !successorLimitReached && (!afterDeadline || !spawnNotStarted(result) || lateLaunchFault) {
 		if handled, err := t.retryHarnessAfterClaim(ctx, node, result, outcome); handled {
 			if err != nil {
 				return fleet.HubSpawnReply{}, &fleet.HubError{Kind: "hub_spawn_pending"}

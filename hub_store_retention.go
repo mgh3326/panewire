@@ -32,12 +32,12 @@ const (
 // spawnTerminalStatuses is the SQL list of spawn statuses nothing moves again.
 // 'retryable' is not in it: the expiry sweep returns it to accepted or gives
 // it up. spawnPending is the complement for the live statuses.
-const spawnTerminalStatuses = `'succeeded','failed','refused','given_up','cancelled'`
+const spawnTerminalStatuses = `'succeeded','failed','refused','given_up','cancelled','lost'`
 
 // spawnTerminalStatus reports whether status is one of spawnTerminalStatuses.
 func spawnTerminalStatus(status string) bool {
 	switch status {
-	case "succeeded", "failed", "refused", "given_up", "cancelled":
+	case "succeeded", "failed", "refused", "given_up", "cancelled", "lost":
 		return true
 	}
 	return false

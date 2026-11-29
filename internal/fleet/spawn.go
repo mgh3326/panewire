@@ -22,6 +22,9 @@ import (
 )
 
 type Spawn struct {
+	// hubSuccessorEligible is supplied only by the hub for an unpinned
+	// request within its bounded successor budget.
+	hubSuccessorEligible bool
 	// hubRetryHost is the host the hub's own verified-cleanup retry pinned,
 	// copied from Submission.RetryHost by ValidateSubmission. Nothing parses
 	// into it; validateContainment accepts exactly this host without an
@@ -895,6 +898,7 @@ func (a *App) taskLink(ctx context.Context, s Spawn, task client.Task, bypassed 
 	return nil
 }
 func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
+	a.hubSpawnLost = false
 	startedAdmission := time.Now()
 	admissionRecorded := false
 	defer func() {
@@ -1341,7 +1345,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 						a.warn("claim cleanup failed: %v", e)
 					}
 				}
-				if retrySafe {
+				if retrySafe && !a.hubSpawnLost {
 					a.markSpawnRetryable(context.WithoutCancel(ctx), s.Job)
 				}
 			}
@@ -1425,6 +1429,16 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 				if _, e := a.ledger().ReleaseQuotaPoolEpoch(cleanup, s.Job, pool, quotaEpoch, nil); e != nil {
 					retrySafe = false
 					a.warn("quota cleanup failed: %v", e)
+				}
+			}
+			if retrySafe && s.hubSuccessorEligible && SpawnRefusalCode(err.Error(), ErrorCode(err)) == "shell_start_fault" {
+				reason := "launch_fault(shell_start_fault)"
+				if e := a.MarkJobLostBecause(cleanup, s.Job, reason); e != nil {
+					retrySafe = false
+					a.jobRecordFailed(cleanup, s.Job, "launch_fault", e)
+				} else {
+					a.hubSpawnLost = true
+					_ = RecordJobEnded(cleanup, a.Jobs, s.Job, pane, reason)
 				}
 			}
 		}

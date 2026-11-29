@@ -89,15 +89,17 @@ type hubSpawnCheckout struct {
 }
 
 type hubSpawnRequest struct {
-	DeadlineMS  int64             `json:"deadline_ms,omitempty"`
-	PlacementMS int64             `json:"hub_placement_ms,omitempty"`
-	RequestID   string            `json:"request_id"`
-	Machine     string            `json:"machine"`
-	CWDKey      string            `json:"cwd_key"`
-	Brief       hubSpawnBrief     `json:"brief"`
-	Checkout    *hubSpawnCheckout `json:"checkout,omitempty"`
-	Args        []string          `json:"args"`
-	WaitSeconds int               `json:"wait_seconds"`
+	SuccessorEligible bool              `json:"successor_eligible,omitempty"`
+	SuccessorCapable  bool              `json:"successor_capable,omitempty"`
+	DeadlineMS        int64             `json:"deadline_ms,omitempty"`
+	PlacementMS       int64             `json:"hub_placement_ms,omitempty"`
+	RequestID         string            `json:"request_id"`
+	Machine           string            `json:"machine"`
+	CWDKey            string            `json:"cwd_key"`
+	Brief             hubSpawnBrief     `json:"brief"`
+	Checkout          *hubSpawnCheckout `json:"checkout,omitempty"`
+	Args              []string          `json:"args"`
+	WaitSeconds       int               `json:"wait_seconds"`
 	// GrantRequired is fixed at bind: the attempt goes only to a node that
 	// starts it after the hub's durable grant, and only such an attempt may
 	// be fenced on silence (hub_spawn_grant.go).
@@ -105,18 +107,19 @@ type hubSpawnRequest struct {
 }
 
 type hubSpawnResult struct {
-	Receipt     *fleet.ExecutionReceipt `json:"receipt,omitempty"`
-	Stage       string                  `json:"stage,omitempty"`
-	StageMS     map[string]int64        `json:"stage_ms,omitempty"`
-	Retryable   bool                    `json:"retryable,omitempty"`
-	RequestID   string                  `json:"request_id"`
-	Machine     string                  `json:"machine"`
-	RC          int                     `json:"rc"`
-	JobID       string                  `json:"job_id"`
-	Pane        string                  `json:"pane"`
-	StdoutTail  string                  `json:"stdout_tail"`
-	CompletedAt *time.Time              `json:"completed_at,omitempty"`
-	Error       string                  `json:"error,omitempty"`
+	SuccessorLost bool                    `json:"successor_lost,omitempty"`
+	Receipt       *fleet.ExecutionReceipt `json:"receipt,omitempty"`
+	Stage         string                  `json:"stage,omitempty"`
+	StageMS       map[string]int64        `json:"stage_ms,omitempty"`
+	Retryable     bool                    `json:"retryable,omitempty"`
+	RequestID     string                  `json:"request_id"`
+	Machine       string                  `json:"machine"`
+	RC            int                     `json:"rc"`
+	JobID         string                  `json:"job_id"`
+	Pane          string                  `json:"pane"`
+	StdoutTail    string                  `json:"stdout_tail"`
+	CompletedAt   *time.Time              `json:"completed_at,omitempty"`
+	Error         string                  `json:"error,omitempty"`
 	// CheckoutMode is the node's answer for a checkout spec: "sparse" or
 	// "full" (hk 5098), or "branch" for a successor checkout (hk 5118).
 	// Empty for a spawn that names no spec.
@@ -231,12 +234,12 @@ func withoutSpawnFlag(args []string, flag string) []string {
 // result is a node-to-hub control response, not an event envelope.
 func parseHubSpawnResult(raw []byte) (hubSpawnResult, bool) {
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(raw, &fields) != nil || fields == nil || (len(fields) < 6 || len(fields) > 12) {
+	if json.Unmarshal(raw, &fields) != nil || fields == nil || (len(fields) < 6 || len(fields) > 13) {
 		return hubSpawnResult{}, false
 	}
 	for key := range fields {
 		switch key {
-		case "type", "request_id", "rc", "job_id", "pane", "stdout_tail", "error", "stage", "stage_ms", "retryable", "receipt", "checkout_mode":
+		case "type", "request_id", "rc", "job_id", "pane", "stdout_tail", "error", "stage", "stage_ms", "retryable", "receipt", "checkout_mode", "successor_lost":
 		default:
 			return hubSpawnResult{}, false
 		}
@@ -268,6 +271,11 @@ func parseHubSpawnResult(raw []byte) (hubSpawnResult, bool) {
 	}
 	if raw, ok := fields["retryable"]; ok {
 		if json.Unmarshal(raw, &result.Retryable) != nil {
+			return hubSpawnResult{}, false
+		}
+	}
+	if raw, ok := fields["successor_lost"]; ok {
+		if json.Unmarshal(raw, &result.SuccessorLost) != nil {
 			return hubSpawnResult{}, false
 		}
 	}

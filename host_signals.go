@@ -15,8 +15,9 @@ import (
 // and with it the node's liveness and job state.
 
 const (
-	hubFeatureHostSignals = "host_signals"
-	hubFeatureLaunchProof = "launch_proof_reason"
+	hubFeatureHostSignals          = "host_signals"
+	hubFeatureLaunchProof          = "launch_proof_reason"
+	hubFeatureLaunchFaultSuccessor = "launch_fault_successor_v1"
 
 	powerSourceAC      = "ac"
 	powerSourceBattery = "battery"
@@ -203,7 +204,7 @@ func (agent *hubAgent) queueFeatures() {
 
 // hubFeaturesFrame is the hub.features frame this hub sends.
 func hubFeaturesFrame() hubFeaturesEvent {
-	return hubFeaturesEvent{Type: "hub.features", Features: []string{hubFeatureHostSignals, hubFeatureReadiness, hubFeatureLaneEventPane, hubFeatureLaneEventPriority, hubFeatureLaneEventLong, hubFeaturePaneCaptureDoc, hubFeatureHostActivity, hubFeatureCheckoutPull, hubFeatureLaunchProof, hubFeatureEndedPanes, hubFeatureCheckoutSparse, hubFeatureCheckoutBranch, hubFeatureNodeLoops, hubFeatureFinalLost, hubFeatureSpawnStageSubmit, hubFeatureSpawnStageCheckout, hubFeatureWorktreeListDetail, hubFeatureRelayUncertainBatch, hubFeatureResultID}}
+	return hubFeaturesEvent{Type: "hub.features", Features: []string{hubFeatureHostSignals, hubFeatureReadiness, hubFeatureLaneEventPane, hubFeatureLaneEventPriority, hubFeatureLaneEventLong, hubFeaturePaneCaptureDoc, hubFeatureHostActivity, hubFeatureCheckoutPull, hubFeatureLaunchProof, hubFeatureLaunchFaultSuccessor, hubFeatureEndedPanes, hubFeatureCheckoutSparse, hubFeatureCheckoutBranch, hubFeatureNodeLoops, hubFeatureFinalLost, hubFeatureSpawnStageSubmit, hubFeatureSpawnStageCheckout, hubFeatureWorktreeListDetail, hubFeatureRelayUncertainBatch, hubFeatureResultID}}
 }
 
 // hostSignalsForHeartbeat collects the signals when this connection's hub

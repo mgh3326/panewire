@@ -15,6 +15,10 @@ import (
 )
 
 func launchFaultTask(t *testing.T, h *HubServer, id int, pinned string) hubSpawnTask {
+	return launchFaultTaskWithJob(t, h, id, pinned, fmt.Sprintf("launch-fault-%d", id))
+}
+
+func launchFaultTaskWithJob(t *testing.T, h *HubServer, id int, pinned, job string) hubSpawnTask {
 	t.Helper()
 	request := durableSpawnRequest()
 	request.RequestID = t14RequestID(732100 + id)
@@ -32,7 +36,6 @@ func launchFaultTask(t *testing.T, h *HubServer, id int, pinned string) hubSpawn
 		}
 		request.Args = append(request.Args, "--containment", "hk:1")
 	}
-	job := fmt.Sprintf("launch-fault-%d", id)
 	task, _, err := h.inbox.store.claimSpawn(t.Context(), request, job, "parent", h.now())
 	if err != nil {
 		t.Fatal(err)
