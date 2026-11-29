@@ -89,3 +89,19 @@ func shellStartFaultCaused(screen string, cause error) error {
 func shellStartPromptFault(screen string) error {
 	return &shellStartErr{err: fail(exitConfig, "SHELL_START_FAULT: the pane's shell is waiting on a start-up prompt, so panewire did not type the readiness echo into it and did not answer it; no brief was sent; the pane's screen ends: %s", shellScreenTail(screen))}
 }
+
+// shellStartPromptAfterTypeFault names a y/n prompt that appeared once the
+// readiness echo was typed. The echo was taken by the prompt, the prompt is left
+// unanswered, and the launch is refused on the sample that shows it.
+func shellStartPromptAfterTypeFault(screen string) error {
+	return &shellStartErr{err: fail(exitConfig, "SHELL_START_FAULT: the pane's shell is waiting on a start-up prompt that appeared after the readiness echo was typed, so panewire did not answer it; no brief was sent; the pane's screen ends: %s", shellScreenTail(screen))}
+}
+
+// shellStartReadFault names a pre-type read of the pane that failed. Nothing is
+// typed on a screen panewire could not read, and the shell-start classification
+// is kept so the refusal is the same kind as the other pre-agent faults. ctxErr
+// is the context's error when the context ended the read (nil otherwise), so
+// launchBudgetSpent can return the node's own error as it does for the wait.
+func shellStartReadFault(readErr, ctxErr error) error {
+	return &shellStartErr{cause: ctxErr, err: fail(exitConfig, "SHELL_START_FAULT: panewire could not read the pane's screen before the readiness echo, so it did not type the echo and did not check for a start-up prompt; no brief was sent; the read failed: %v", readErr)}
+}
