@@ -722,7 +722,9 @@ func (a *App) StallAttemptState(job string) (string, bool, error) {
 }
 
 // StallLastDelivery is when the job ledger last recorded a prompt delivered to
-// the job's pane: its spawn, reclaim or reprompt. ok is false when it has none.
+// the job's pane: its spawn, reclaim, reprompt, or the decision a worker's
+// question got back (the same attempt boundaries StallAttemptState uses).
+// ok is false when it has none.
 func (a *App) StallLastDelivery(job string) (time.Time, bool, error) {
 	j, err := a.job(job)
 	if err != nil {
@@ -732,7 +734,7 @@ func (a *App) StallLastDelivery(job string) (time.Time, bool, error) {
 	found := false
 	for _, ev := range j.Events {
 		switch ev.Kind {
-		case "job.spawned", "job.reclaim", "job.reprompted":
+		case "job.spawned", "job.reclaim", "job.reprompted", "job.decision_resumed":
 			if !found || ev.when.After(last) {
 				last, found = ev.when, true
 			}

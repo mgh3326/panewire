@@ -153,12 +153,17 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 		if err != nil {
 			return time.Time{}, err
 		}
-		relayed, ok, err := q.store.RelayDeliveredLastAt(ctx, pane)
-		if err != nil {
-			return time.Time{}, err
-		}
-		if ok && relayed.After(last) {
-			last = relayed
+		// The pane's last delivery is the newest of the job's own prompts, the
+		// proven prompt submissions to the pane (an owner's answer included) and
+		// the relay deliveries to it.
+		for _, source := range []func(context.Context, string) (time.Time, bool, error){q.store.ProvenDeliveryLastAt, q.store.RelayDeliveredLastAt} {
+			at, ok, err := source(ctx, pane)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if ok && at.After(last) {
+				last = at
+			}
 		}
 		return last, nil
 	}

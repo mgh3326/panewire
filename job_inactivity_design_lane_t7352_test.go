@@ -2,6 +2,8 @@ package panewire
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -185,5 +187,76 @@ func TestStallDesignTextIsBounded(t *testing.T) {
 	}
 	if !strings.HasPrefix(text, "[stall] job job-x pane w:p owner owner idle 45 min examination stall-examination/"+key+": ") {
 		t.Fatalf("prefix lost: %.200q", text)
+	}
+}
+
+// TestStallWorkerAnsweredAfterAsk: the owner answered the worker's question and
+// the worker then stalled in a state the net does not recognise. The answer is
+// the pane's last delivery, so the old question no longer means the worker is
+// waiting: the stall still goes to the design lane. An ESC-prefixed question
+// keeps the attempt signalled until the watcher records the answer as
+// job.decision_resumed, so that case answers through the job ledger; a plain
+// decision emit answers through a proven prompt submission (panewire prompt).
+func TestStallWorkerAnsweredAfterAsk(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		askText string
+		answer  func(t *testing.T, rig *roleStopRig, at time.Time)
+	}{
+		{name: "answer delivered by panewire prompt", askText: "which branch should I use?", answer: func(t *testing.T, rig *roleStopRig, at time.Time) {
+			ms := at.UnixMilli()
+			if _, err := rig.store.InsertDelivery(context.Background(), Delivery{DeliveryID: "answer-1", RequestedAtMS: ms, CompletedAtMS: ms, ResolvedPaneID: "workspace:pane-1", SubmissionResult: "submitted"}, ""); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "ESC answered, job.decision_resumed recorded", askText: "ESC: which branch?", answer: func(t *testing.T, rig *roleStopRig, at time.Time) {
+			body := `{"kind":"job.decision_resumed","type":"job.decision_resumed","created_at":"` + at.UTC().Format(time.RFC3339) + `","job_id":"job-active"}`
+			if err := os.WriteFile(filepath.Join(rig.q.root, "jobs", "job-active", "events", "00003-job.decision_resumed.json"), []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newRoleStopRig(t, "implementer", time.Hour, `{"tasks":[{"priority":1,"expected":"4h","refs":{"job_id":"job-active"}}]}`)
+			stallSafetyWatcherJournal(t, rig)
+			asked := rig.now.Add(-40 * time.Minute)
+			path, err := writeLaneEmitRecord(rig.q.root, emitRecord{Type: "lane.event", NotifyType: "decision", OwnerLane: "owner", PaneID: "workspace:pane-1", EventID: "emit-question", Text: tc.askText, Epoch: 1, CreatedAt: asked.UTC().Format(time.RFC3339)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The watcher orders events by file time, so the question's file is
+			// stamped when it was asked, not when the test wrote it.
+			if err := os.Chtimes(path, asked, asked); err != nil {
+				t.Fatal(err)
+			}
+			tc.answer(t, rig, rig.now.Add(-20*time.Minute))
+			runStallDesignScan(t, rig, nil)
+			design, info, blockedToOwner := stallNoticesByLane(rig.owner, "panewire-design", "owner")
+			if len(design) != 1 || len(info) != 1 || blockedToOwner {
+				t.Fatalf("answered worker's stall was not reported to the design lane: events=%+v", rig.owner)
+			}
+		})
+	}
+}
+
+// TestProvenDeliveryLastAt: only a proven submission to the pane counts; an
+// unproven or composer-residue submission is not an answer the worker received.
+func TestProvenDeliveryLastAt(t *testing.T) {
+	store := NewMemoryStore(t)
+	ctx := context.Background()
+	base := time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC)
+	for id, result := range map[string]string{"proven": "submitted", "unproven": "unproven", "residue": "composer_residue"} {
+		ms := base.Add(time.Duration(len(id)) * time.Minute).UnixMilli()
+		if _, err := store.InsertDelivery(ctx, Delivery{DeliveryID: id, RequestedAtMS: ms, CompletedAtMS: ms, ResolvedPaneID: "p1", SubmissionResult: result}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, ok, err := store.ProvenDeliveryLastAt(ctx, "p1")
+	if err != nil || !ok || !got.Equal(time.UnixMilli(base.Add(6*time.Minute).UnixMilli())) {
+		// "proven" is 6 characters; the later unproven rows must not win.
+		t.Fatalf("last proven=%v ok=%t err=%v", got, ok, err)
+	}
+	if _, ok, err := store.ProvenDeliveryLastAt(ctx, "p2"); err != nil || ok {
+		t.Fatalf("other pane: ok=%t err=%v", ok, err)
 	}
 }
