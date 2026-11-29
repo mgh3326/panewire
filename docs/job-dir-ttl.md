@@ -86,9 +86,12 @@ hk confirms an artifact when:
   report published before keys were content-addressed). The job record's pin
   and the job's events play no part, so a report published but never pinned
   is confirmed. A `report.draft.md` is not checked when it is superseded
-  (hk 7214): the job's ledger holds a `job.report_published` receipt for a
-  report written after the draft's last write, and hk holds that report at
-  its content-addressed key. The report need not be on disk, since `done`
+  (hk 7214): the job's ledger holds a `job.report_published` receipt whose
+  `written_at` (the report file's mtime, recorded only when the file still
+  held the published bytes) is after the draft's last write, and hk holds
+  that report at its content-addressed key. A receipt without `written_at`,
+  from before the field existed, supersedes nothing; the receipt's own time
+  is when the upload landed and is not used. The report need not be on disk, since `done`
   removes a pinned report. A draft the job named anywhere (a completion or
   escalation `report`, a spawn or submission report, or a receipt for its
   bytes) is always confirmed, and so is a draft with no such receipt or whose

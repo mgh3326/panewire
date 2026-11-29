@@ -743,9 +743,10 @@ func (a *App) jobDirArtifacts(ctx context.Context, root, dir string, j Job, rec 
 const jobDirDraftReport = "report.draft.md"
 
 // supersededDraft reports whether the job's report.draft.md is superseded
-// (hk 7214). The job's ledger holds a job.report_published receipt for a report
-// written after the draft's last write, and hk holds that report at its
-// content-addressed key. The published report needs no file on disk: done
+// (hk 7214). The job's ledger holds a job.report_published receipt whose
+// recorded write time is after the draft's last write, and hk holds that
+// report at its content-addressed key. The receipt's own time is when the
+// upload landed, so it cannot stand in for the report's write. The published report needs no file on disk: done
 // removes a pinned report, so the receipt and hk are the proof. A draft the job
 // named anywhere (a completion, escalation, spawn or submission report, or a
 // receipt for its bytes) is never superseded: it may be the only copy of an
@@ -761,7 +762,8 @@ func supersededDraft(ctx context.Context, real, id string, events []Event, recor
 		return false
 	}
 	for _, ev := range events {
-		if ev.Kind != eventReportPublished || !ev.when.After(info.ModTime()) {
+		written, ok := receiptWrittenAt(ev)
+		if ev.Kind != eventReportPublished || !ok || !info.ModTime().Before(written) {
 			continue
 		}
 		published := str(ev.Payload, "report_sha256")

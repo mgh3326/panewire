@@ -6,7 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/mgh3326/handoffkeep/client"
 )
@@ -58,6 +61,46 @@ func reportDocumentKey(job, digest string) string {
 // path overwrote an earlier one.
 func legacyReportDocumentKey(job, reportPath string) string {
 	return "reports/" + job + "/" + filepath.Base(reportPath)
+}
+
+// reportWrittenAtKey is the publish receipt's field holding when the published
+// report's bytes were last written (hk 7214). The receipt's own time is when
+// the upload landed, which says nothing about the report's write.
+const reportWrittenAtKey = "written_at"
+
+// reportWrittenAt is the mtime of the report at path, RFC3339Nano, when the
+// file still holds the digest's bytes before and after the hash, so the time
+// belongs to those bytes. It is "" when that cannot be shown.
+func reportWrittenAt(path, digest string) string {
+	before, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	if _, sum, err := hashFile(path); err != nil || !strings.EqualFold(sum, digest) {
+		return ""
+	}
+	after, err := os.Stat(path)
+	if err != nil || !after.ModTime().Equal(before.ModTime()) {
+		return ""
+	}
+	return before.ModTime().UTC().Format(time.RFC3339Nano)
+}
+
+// publishedReceiptPayload is the job.report_published payload for the report
+// with sha256 digest at document, written at writtenAt when that is known.
+func publishedReceiptPayload(digest, document, writtenAt string) map[string]any {
+	p := map[string]any{"report_sha256": digest, "document": document}
+	if writtenAt != "" {
+		p[reportWrittenAtKey] = writtenAt
+	}
+	return p
+}
+
+// receiptWrittenAt is the report write time a publish receipt records, and
+// whether it records one. A receipt from before the field existed records none.
+func receiptWrittenAt(ev Event) (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339Nano, str(ev.Payload, reportWrittenAtKey))
+	return t, err == nil
 }
 
 // publishedDocument is the document the job.report_published receipt names

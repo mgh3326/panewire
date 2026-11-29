@@ -314,7 +314,7 @@ func (s *TaskPaneSweeper) finishReport(ctx context.Context, a *App, id string, r
 	}
 	receipts := readDoneReceipts(current.Events)
 	if publishedDocument(current.Events, rep.sha) == "" {
-		if err := a.event(ctx, id, eventReportPublished, map[string]any{"report_sha256": rep.sha, "document": doc}); err != nil {
+		if err := a.event(ctx, id, eventReportPublished, publishedReceiptPayload(rep.sha, doc, reportWrittenAt(rep.path, rep.sha))); err != nil {
 			s.reportKept(id, rep.sha, rep.path, "receipt_failed")
 			return 0
 		}
