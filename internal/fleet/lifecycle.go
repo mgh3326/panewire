@@ -190,6 +190,9 @@ func (a *App) lifecycleWithOptions(ctx context.Context, kind string, args []stri
 		fmt.Fprintf(a.Out, "OK job=%s report=%s duplicate=yes\n", id, *report)
 		return nil
 	}
+	// The report's write time is the source's mtime, read before the round
+	// copy below: the -rN snapshot is created at done time (hk 7214).
+	writtenAt := reportWrittenAt(*report, digest)
 	if usedPath && !announced && *report != "" {
 		ext := filepath.Ext(*report)
 		stem := strings.TrimSuffix(*report, ext)
@@ -225,7 +228,7 @@ func (a *App) lifecycleWithOptions(ctx context.Context, kind string, args []stri
 		return a.doneReport(ctx, j, doneInput{
 			report: *report, body: body, digest: digest, question: *question, result: result,
 			strict: strictResult, watcher: watchResult, late: late, recovered: recovered,
-			readyEvent: ready,
+			readyEvent: ready, writtenAt: writtenAt,
 		})
 	}
 	return a.escalateReport(ctx, j, *report, *question, body, digest, late)
