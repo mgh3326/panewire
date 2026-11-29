@@ -226,7 +226,7 @@ not the inbox-immediate rule and not a worker-directive route.
 They are ordinary unread inbox items (a `ready` one stays unacked until
 `panewire inbox ack`): readable through `panewire inbox list --lane LANE`, never
 digested or escalated, and never replayed into the pane after a hub restart. The
-job's own state, its hk record and `spawn --wait` are unchanged.
+job's own state and its hk record are unchanged.
 
 A `lane.event` is a worker's when the hub can attribute it to a live worker job
 on the node that sent it. The node names the emitting pane in the wire payload's
@@ -372,8 +372,7 @@ the completion as before: it can cost a second item, never the completion.
   completion would have woken the lane, and restarts the lane's
   [re-wake](#the-re-wake) count.
 - The READY item is the merge's receipt: no handoffkeep row is written.
-- `panewire spawn --wait` reads a merged completion from the item's
-  `merged_completions`.
+- The item's `merged_completions` lists each completion folded into it.
 
 **Rollout.** The hub lists `result-id-v1` in `hub.features`. A node holds a
 completion that has a `result_id` until it knows the connected hub's features,
@@ -906,10 +905,8 @@ The normal relay persistence/retry requirements still apply during an hk outage.
 ## Inbox commands and API
 
 By default, inbox commands use the local node daemon and its hub connection.
-`panewire spawn --wait` reads the owner lane's inbox the same way, so a session
-whose config carries no usable hub token still sees the lane's signals; only a
-daemon that does not answer sends it to the configured `[hub]` connection, which
-it reports once per wait ([config.md](config.md)).
+Only a daemon that does not answer sends them to the configured `[hub]`
+connection ([config.md](config.md)).
 For direct access, set `PANEWIRE_HUB_URL`, `PANEWIRE_HUB_TOKEN_ENV` (path to the existing private
 `HUB_MACHINE_ID`/`HUB_TOKEN` env file), optional `PANEWIRE_HUB_CF_ENV`, and
 `PANEWIRE_LANE`, or pass the corresponding flags shown by `panewire inbox --help`.

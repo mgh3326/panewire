@@ -32,7 +32,7 @@ type Spawn struct {
 	registeredLane                                                                                                                                                                         *Job
 	requestedLocal                                                                                                                                                                         bool
 	CWD, Profile, Prompt, Workspace, Label, T, Job, Owner, Effort, Role, Lane, Parent, Task, ParentJob, Host, Report, ExecutionLane, OperatorRequest, RequestedBy, Purpose, ReportRelative string
-	OwnerNotify, OverrideReason, Containment, WaitTimeout, Urgency                                                                                                                         string
+	OwnerNotify, OverrideReason, Containment, Urgency                                                                                                                                      string
 	// Expires is --expires: the request's time limit (hk 4660). It travels as
 	// Submission.ExpiresSeconds, never in the node's args.
 	Expires string `json:"-"`
@@ -66,10 +66,10 @@ type Spawn struct {
 	// names the pass in the operation and in RoleKey; a reviewer holds no
 	// reservation (hk 4737), so it widens no slot. panewire never parses it out
 	// of a label.
-	ReviewPass                                         string   `json:"review_pass,omitempty"`
-	After                                              []string `json:"-"`
-	Keep, DupOK, Bypass, DryRun, Wait, AllowEscalation bool
-	Inherited, ParentFamily                            string
+	ReviewPass                                   string   `json:"review_pass,omitempty"`
+	After                                        []string `json:"-"`
+	Keep, DupOK, Bypass, DryRun, AllowEscalation bool
+	Inherited, ParentFamily                      string
 	// Tags lists the capability tags a host must carry and ExcludeHosts the
 	// hosts placement must not pick. Delegated marks a spawn delivered by
 	// another initiator. Sel carries the selection decision record; all four
@@ -101,7 +101,7 @@ type Spawn struct {
 	// only for an explicit request (hk 5195, docs/config.md).
 	parentJobExplicit bool
 	// laneUnregistered is set once hub lane registration failed after its
-	// retry; --wait output and the execution receipt name it.
+	// retry; the execution receipt names it.
 	laneUnregistered bool
 	// laneError is the bounded, redacted reason of the last failed lane
 	// registration, kept in the receipt and the LANE_UNREGISTERED notice.
@@ -222,6 +222,31 @@ func parseSpawn(args []string) (Spawn, error) {
 	return parseSpawnIgnoring(args, nil)
 }
 
+// retiredWaitRule is the refusal for --wait and --wait-timeout (hk 7328): spawn
+// submits and returns; the caller reads the request or waits for its notice.
+const retiredWaitRule = "spawn submits and returns; end the turn on ACCEPTED; read `panewire spawn status REQUEST_ID` or wait for the SPAWNED / SPAWN_FAILED notice"
+
+// refuseRetiredWaitFlags refuses --wait and --wait-timeout by name before any
+// other argument is read, so `work` refuses before it asks hk for the task and
+// no spawn receipt or hub call happens. It stops at "--". A value that is
+// exactly "-wait" or "--wait" is refused too; no brief path or prompt has that
+// shape.
+func refuseRetiredWaitFlags(args []string) error {
+	for _, arg := range args {
+		if arg == "--" {
+			return nil
+		}
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		if name == "wait" || name == "wait-timeout" {
+			return fail(exitUsage, "%s", retiredWaitRule)
+		}
+	}
+	return nil
+}
+
 // readSpawnFlags is the spawn flag grammar: it reads args into a Spawn that
 // holds the pre-parse defaults and returns it before any value is checked.
 // parseSpawnIgnoring checks the values afterwards and ParseSpawnIdentity reads
@@ -229,6 +254,9 @@ func parseSpawn(args []string) (Spawn, error) {
 // says which flags were passed and what was left over; consultStamp is the raw
 // --consult-stamp value.
 func readSpawnFlags(args, ignored []string) (Spawn, string, *flag.FlagSet, error) {
+	if err := refuseRetiredWaitFlags(args); err != nil {
+		return Spawn{}, "", nil, err
+	}
 	s := Spawn{Role: "implementer", Host: "auto"}
 	var consultStamp string
 	f := flags("spawn")
@@ -240,7 +268,7 @@ func readSpawnFlags(args, ignored []string) (Spawn, string, *flag.FlagSet, error
 	for _, p := range []struct {
 		k string
 		v *string
-	}{{"c", &s.CWD}, {"m", &s.Profile}, {"profile", &s.Profile}, {"p", &s.Prompt}, {"w", &s.Workspace}, {"l", &s.Label}, {"t", &s.T}, {"job", &s.Job}, {"owner", &s.Owner}, {"effort", &s.Effort}, {"role", &s.Role}, {"lane", &s.Lane}, {"parent", &s.Parent}, {"task", &s.Task}, {"parent-job", &s.ParentJob}, {"host", &s.Host}, {"report", &s.Report}, {"L", &s.ExecutionLane}, {"operator-request", &s.OperatorRequest}, {"requested-by", &s.RequestedBy}, {"purpose", &s.Purpose}, {"report-relative", &s.ReportRelative}, {"tags", &s.Tags}, {"exclude-host", &s.ExcludeHosts}, {"exclude-pool", &s.ExcludePools}, {"override-reason", &s.OverrideReason}, {"containment", &s.Containment}, {"wait-timeout", &s.WaitTimeout}, {"expires", &s.Expires}, {"urgency", &s.Urgency}, {"owner-notify", &s.OwnerNotify}, {"author-family", &s.AuthorFamily}, {"builder-job", &s.BuilderJob}, {"e6-arm", &s.E6Arm}, {"checkout-origin", &s.CheckoutOrigin}, {"checkout-commit", &s.CheckoutCommit}, {"checkout-ref", &s.CheckoutRef}} {
+	}{{"c", &s.CWD}, {"m", &s.Profile}, {"profile", &s.Profile}, {"p", &s.Prompt}, {"w", &s.Workspace}, {"l", &s.Label}, {"t", &s.T}, {"job", &s.Job}, {"owner", &s.Owner}, {"effort", &s.Effort}, {"role", &s.Role}, {"lane", &s.Lane}, {"parent", &s.Parent}, {"task", &s.Task}, {"parent-job", &s.ParentJob}, {"host", &s.Host}, {"report", &s.Report}, {"L", &s.ExecutionLane}, {"operator-request", &s.OperatorRequest}, {"requested-by", &s.RequestedBy}, {"purpose", &s.Purpose}, {"report-relative", &s.ReportRelative}, {"tags", &s.Tags}, {"exclude-host", &s.ExcludeHosts}, {"exclude-pool", &s.ExcludePools}, {"override-reason", &s.OverrideReason}, {"containment", &s.Containment}, {"expires", &s.Expires}, {"urgency", &s.Urgency}, {"owner-notify", &s.OwnerNotify}, {"author-family", &s.AuthorFamily}, {"builder-job", &s.BuilderJob}, {"e6-arm", &s.E6Arm}, {"checkout-origin", &s.CheckoutOrigin}, {"checkout-commit", &s.CheckoutCommit}, {"checkout-ref", &s.CheckoutRef}} {
 		f.StringVar(p.v, p.k, *p.v, "")
 	}
 	f.StringVar(&s.Grade, "grade", "", "task grade (implementer or consult)")
@@ -251,7 +279,6 @@ func readSpawnFlags(args, ignored []string) (Spawn, string, *flag.FlagSet, error
 	f.BoolVar(&s.DupOK, "job-dup-ok", false, "")
 	f.BoolVar(&s.Bypass, "task-hk-bypass", false, "")
 	f.BoolVar(&s.DryRun, "dry-run", false, "")
-	f.BoolVar(&s.Wait, "wait", false, "")
 	f.BoolVar(&s.AllowEscalation, "allow-escalation", false, "")
 	// A flag the set already defines keeps its meaning: an ignored name is one
 	// the set no longer has.
@@ -995,17 +1022,6 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	if !ValidOwnerNotify(s.OwnerNotify) {
 		return fail(exitUsage, "--owner-notify must be final or never")
 	}
-	if s.Wait && s.DryRun {
-		return fail(exitUsage, "--wait needs a real spawn")
-	}
-	if s.WaitTimeout != "" && !s.Wait {
-		return fail(exitUsage, "--wait-timeout requires --wait")
-	}
-	if s.Wait {
-		if _, e := a.waitDeadline(s); e != nil {
-			return e
-		}
-	}
 	if s.AuthorFamily != "" || s.BuilderJob != "" {
 		switch {
 		case consultNamesAuthor(s):
@@ -1140,7 +1156,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 		}
 		if handled {
 			a.finishPlacement(ctx, s, nil)
-			return a.afterSpawn(ctx, s, true)
+			return nil
 		}
 		placementRec = rec
 	}
@@ -1313,7 +1329,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	// until the spawn is published and its watcher started, or its failure
 	// cleanup has recorded the attempt's end. A fast pane's `done` waits here and
 	// then sees the spawn's own job.spawned, never a half-finished attempt
-	// (hk 5174). It is released before any --wait.
+	// (hk 5174).
 	unlockOperation, e := a.holdJobOperation(ctx, s.Job)
 	if e != nil {
 		return e
@@ -1768,7 +1784,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 		return fail(exitLaneUnregistered, "%s pane exists but lane is UNREGISTERED", s.Role)
 	}
 	unlockOperation()
-	return a.afterSpawn(ctx, s, false)
+	return nil
 }
 
 // gateRequestedBy is the requested-by a spawn's gate requests may carry: the

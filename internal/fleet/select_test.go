@@ -643,22 +643,6 @@ func TestSpawnAutoSkipsDefaultRung(t *testing.T) {
 	_ = f
 }
 
-func TestSpawnWaitValidatesTimeoutBeforePane(t *testing.T) {
-	a, s, f, _ := cmdFixture(t)
-	s.Wait = true
-	s.WaitTimeout = "nonsense"
-	if code(a.Spawn(context.Background(), s)) != 2 {
-		t.Fatal("an unparseable --wait-timeout must refuse before spawning")
-	}
-	joined := ""
-	for _, c := range f.Calls {
-		joined += c.Name + " " + strings.Join(c.Args, " ") + "\n"
-	}
-	if strings.Contains(joined, "tab create") || strings.Contains(joined, "pane ") {
-		t.Fatalf("no pane may launch after a timeout usage error: %s", joined)
-	}
-}
-
 // withAgyGates adds every agy profile to a gatePools map as its own gate name:
 // no agy profile is gated under another profile's name any more (hk 3859).
 func withAgyGates(pools map[string]string) map[string]string {

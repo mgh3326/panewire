@@ -425,41 +425,6 @@ func jobFromRecord(id string, rec map[string]any) Job {
 	return Job{ID: id, Task: scalar(rec["task_id"]), Family: str(rec, "family"), Profile: str(rec, "profile"), Owner: str(rec, "owner_lane"), Label: str(rec, "label")}
 }
 
-// jobRecordOutcome maps a delegated job's hk record to a wait outcome — the
-// W4 rule in the design: a terminal record state answers the wait; a pending
-// or missing record and an unreadable hk answer nothing, and the caller's
-// bound and local signals decide. warned is dedicated to the hk-unavailable
-// message so an earlier unrelated wait warning cannot suppress it.
-func (a *App) jobRecordOutcome(ctx context.Context, id string, warned *bool) waitOutcome {
-	hkWarn := func() {
-		if !*warned {
-			*warned = true
-			a.warn("job record unreadable; watching local signals (reason hk-unavailable)")
-		}
-	}
-	store, e := a.jobStore()
-	if e != nil {
-		hkWarn()
-		return waitOutcome{}
-	}
-	rec, e := store.Get(ctx, id)
-	if e != nil {
-		if !errors.Is(e, errJobNotFound) {
-			hkWarn()
-		}
-		return waitOutcome{}
-	}
-	switch str(rec, "state") {
-	case "completed":
-		return waitOutcome{name: "completed", report: str(rec, "report_doc")}
-	case "escalated":
-		return waitOutcome{name: "escalate", detail: "hk job record escalated"}
-	case "lost":
-		return waitOutcome{name: "lost"}
-	}
-	return waitOutcome{}
-}
-
 // A live/unverified pane is not a lost job. Keep its immutable claim while the
 // hub reconciles the attempt; no completion watcher is started before landing.
 // pane is the pane the failed cleanup left open ("" when none), so the sweep

@@ -41,12 +41,6 @@ func MergedCompletionKey(dedupeKey string) string {
 	return strings.ReplaceAll(dedupeKey, "\x00", "\n")
 }
 
-// CompletionKeyPrefix starts every entry for one job's job.completed events;
-// `spawn --wait` matches it.
-func CompletionKeyPrefix(job string) string {
-	return MergedCompletionKey("job.completed\x00" + job + "\x00")
-}
-
 // ReadyEventFile is the job-dir file that records the producer event id of
 // the READY a worker last emitted inside the job (hk 7014). `panewire emit
 // --type ready` writes it when the emit resolves a job dir; `panewire done`

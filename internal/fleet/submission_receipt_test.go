@@ -1,10 +1,7 @@
 package fleet
 
 import (
-	"encoding/json"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,25 +28,6 @@ func TestSubmissionReceiptReusesKeyAfterLostHTTPResponse(t *testing.T) {
 	info, err := os.Stat(path)
 	if err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("receipt permissions: %v %v", info, err)
-	}
-}
-
-func TestWaitSpawnPreservesRefusalAndUnknownOwnership(t *testing.T) {
-	for _, test := range []struct {
-		status   string
-		rc, want int
-	}{{"succeeded", 0, 0}, {"failed", 77, 77}, {"retryable", 70, 70}, {"deadline_exceeded", 124, exitStateConflict}} {
-		t.Run(test.status, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				json.NewEncoder(w).Encode(map[string]any{"status": test.status, "result": map[string]any{"rc": test.rc, "reason": "fixture"}})
-			}))
-			defer server.Close()
-			c := hubHTTP{base: server.URL, token: "fixture", client: server.Client()}
-			_, err := c.WaitSpawn(t.Context(), "00000000-0000-4000-8000-000000000001", SpawnWaitOptions{})
-			if got := ErrorCode(err); got != test.want {
-				t.Fatalf("rc=%d want=%d", got, test.want)
-			}
-		})
 	}
 }
 

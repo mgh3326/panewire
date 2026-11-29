@@ -23,7 +23,6 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/mgh3326/panewire/internal/fleet"
-	"github.com/mgh3326/panewire/internal/laneevent"
 )
 
 // t6822OldHubCompletionFields is the job.completed vocabulary of a hub before
@@ -374,14 +373,5 @@ func TestResultIDRefusedWhereItNamesNothing(t *testing.T) {
 		if err := daemon.emitRelayEvent(request); ExitCode(err) != tc.code {
 			t.Fatalf("%s %q: %v, want code %d", tc.kind, tc.id, err, tc.code)
 		}
-	}
-}
-
-// spawn --wait matches a merged completion by the start of its entry.
-func TestCompletionKeyPrefixMatchesTheHubKey(t *testing.T) {
-	c := t6822Completion(t3426Design, "ready-1", "00001-job.completed.json")
-	key := t6822Merged(c)[0]
-	if !strings.HasPrefix(key, laneevent.CompletionKeyPrefix(c.JobID)) || strings.HasPrefix(key, laneevent.CompletionKeyPrefix(c.JobID+"-2")) {
-		t.Fatalf("key=%q", key)
 	}
 }

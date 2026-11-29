@@ -77,15 +77,14 @@ const (
 	exitLocalDisabled       = 80  // local spawning disabled without a remote fallback
 	exitPlacement           = 81  // wake/capacity placement failure
 	exitLaneUnregistered    = 82  // builder pane committed but lane unregistered
-	exitWaitEscalated       = 83  // spawn --wait: the job escalated
-	exitWaitLost            = 84  // spawn --wait: the job was lost or revoked
-	exitWaitTimeout         = 85  // spawn --wait: the wait deadline expired
+	exitWaitLost            = 84  // spawn status: the request ended before it landed (cancelled, given_up)
+	exitWaitTimeout         = 85  // spawn status: the request is still in flight, or in a state this client does not know
 	exitRoleWait            = 86  // role routing: every role profile exhausted, wait for a reset
 	exitRoleEscalate        = 87  // role routing: every role profile exhausted, ask the parent lane
 	exitAuthUnavailable     = 88  // no usable login/account binding
 	exitQuotaUnknown        = 89  // quota still unknown after one bounded refresh
 	exitTrustPrompt         = 90  // harness is waiting for workspace trust
-	exitWaitParked          = 91  // spawn --wait: the request is parked (no host can take it now) and the wait deadline expired
+	exitWaitParked          = 91  // spawn status: the request is parked (no host can take it now)
 	exitTimeout             = 124 // a time-bounded CLI call hit its deadline
 	exitUnreachable         = 255 // SSH could not reach the host (ssh's own status)
 )

@@ -13,6 +13,10 @@ import (
 )
 
 func (a *App) workPreset(ctx context.Context, args []string) (Spawn, error) {
+	// Refuse before the task is read from hk, so a retired flag costs no hk call.
+	if err := refuseRetiredWaitFlags(args); err != nil {
+		return Spawn{}, err
+	}
 	if len(args) == 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(args[0]) {
 		return Spawn{}, fail(exitUsage, "use panewire work TASK_ID followed by optional spawn flags")
 	}

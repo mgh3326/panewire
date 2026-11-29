@@ -59,7 +59,7 @@ func (a *App) refusalEvent(kind, job string, err error) {
 	}
 	outcome := "refused"
 	switch code {
-	case exitWaitEscalated, exitWaitLost, exitWaitTimeout, exitSubmitUnconfirmed, exitLaneUnregistered:
+	case exitWaitLost, exitWaitTimeout, exitSubmitUnconfirmed, exitLaneUnregistered:
 		// The job got past admission; these are failures after the fact.
 		outcome = "failed"
 	}
@@ -106,8 +106,6 @@ func exitReason(code int) string {
 		return "placement"
 	case exitLaneUnregistered:
 		return "lane_unregistered"
-	case exitWaitEscalated:
-		return "wait_escalated"
 	case exitWaitLost:
 		return "wait_lost"
 	case exitWaitTimeout:
