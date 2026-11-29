@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -64,6 +65,16 @@ func (a *App) reserveSubmitWindow(ctx context.Context) (context.Context, context
 // launchBudgetSpent turns a launch failure into the refusal that names the
 // cause when the reserved launch deadline, not the node budget, ended it.
 func (a *App) launchBudgetSpent(launch, node context.Context, e error) error {
+	// A shell that never proved ready keeps its own classification when the
+	// reserved launch deadline ended the wait (hk 7307). When the node budget
+	// ended it, the wait's own error is returned, as before the shell check.
+	var fault *shellStartErr
+	if errors.As(e, &fault) {
+		if node.Err() != nil && fault.cause != nil {
+			return fault.cause
+		}
+		return e
+	}
 	if e != nil && launch.Err() != nil && node.Err() == nil {
 		return fail(exitConfig, "SUBMIT_WINDOW_UNAVAILABLE: launch used the node budget up to the %ds submit window and the %ds reserve; no brief was sent; the node budget is "+submitBudgetSource+" (launch error: %v)", int(a.submitFloor()/time.Second), int(briefSubmitReserve/time.Second), e)
 	}

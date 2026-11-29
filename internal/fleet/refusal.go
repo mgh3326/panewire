@@ -125,6 +125,11 @@ var spawnRefusals = []spawnRefusal{
 	// the job claim, so spawnStageBeforeJobClaim already keeps a replay on this
 	// host.
 	{match: "SUBMIT_WINDOW_UNAVAILABLE", code: "submit_window", hint: "A submitted spawn's node budget is its attempt deadline (deadline_seconds, capped at expires_at): check expires_at and how long the request waited in the queue, repair a slow checkout or launch on the executing host, then replay the same command for a fresh attempt deadline. A via = \"hub\" host's budget is its hub_wait: raise it in that host's hosts config, then replay. No brief was sent."},
+	// hk 7307: the pane's shell never proved ready, usually a start-up prompt
+	// that held the launch. Its text quotes the pane's screen, which may hold
+	// the words of any row below, so it sits above them all, after the submit
+	// window row that a shell-start fault must never be wrapped into.
+	{match: "SHELL_START_FAULT", code: "shell_start_fault", hint: "The pane's shell did not run the readiness echo: a start-up prompt or file held it before the agent started. Read the screen tail the refusal names, make the executing user's shell start without prompts (on oh-my-zsh, the update check must be off for that user), then replay the same command. No brief was sent."},
 	// A full quota at the node's gate (hk 5358). The hub moves an automatic
 	// request on to its next candidate; the refusal reaches the requester only
 	// when none is left, or for a pinned profile. The text names the gate's own
