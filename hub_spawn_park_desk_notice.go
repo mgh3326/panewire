@@ -133,14 +133,16 @@ func (h *HubServer) parkDeskNoticeType(ctx context.Context, task hubSpawnTask) (
 	return "info", false, false
 }
 
-// readDeskParkedSpawnPriority uses the hub's configured handoffkeep client,
-// counts unavailable reads against the same park stretch, and eventually
-// falls back to non-urgent so an outage cannot defer the desk line forever.
+// readDeskParkedSpawnPriority uses the hub's configured handoffkeep client.
+// A missing or unparsable --task, or no handoffkeep client, is permanent, so
+// it stores non-urgent at once. A real hk request failure counts against the
+// same park stretch and eventually falls back to non-urgent, so an outage
+// cannot defer the desk line forever.
 func (h *HubServer) readDeskParkedSpawnPriority(ctx context.Context, task hubSpawnTask) (priority int, down bool, err error) {
 	priority = 0
-	id, parseErr := strconv.ParseInt(hubSpawnArg(task.Request.Args, "--task"), 10, 64)
+	id, parseErr := strconv.ParseInt(hubSpawnFlagArg(task.Request.Args, "--task"), 10, 64)
 	if parseErr != nil || id < 1 || h.handoffkeep == nil {
-		return h.recordDeskParkPriorityFailure(ctx, task, false, fmt.Errorf("task priority unavailable"))
+		return h.storeDeskParkPriorityZero(ctx, task)
 	}
 	status, payload, readErr := h.handoffkeep.do(ctx, http.MethodGet, h.handoffkeep.endpoint("/v1/tasks/"+strconv.FormatInt(id, 10)), nil)
 	switch {
@@ -182,6 +184,13 @@ func (h *HubServer) recordDeskParkPriorityFailure(ctx context.Context, task hubS
 		return -1, outage, nil
 	}
 	h.logger.Warn("hub spawn park desk notice task unreadable; judged not urgent", "request_id", task.Request.RequestID, "passes", count, "error", cause)
+	return h.storeDeskParkPriorityZero(ctx, task)
+}
+
+// storeDeskParkPriorityZero judges the parked row non-urgent for good. It is
+// the answer for a permanent condition and for a failure that outlasted its
+// retries.
+func (h *HubServer) storeDeskParkPriorityZero(ctx context.Context, task hubSpawnTask) (int, bool, error) {
 	changed, err := h.inbox.store.recordSpawnParkPriority(ctx, task, 0)
 	if err != nil || !changed {
 		return -1, false, err
