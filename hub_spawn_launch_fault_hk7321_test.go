@@ -264,7 +264,7 @@ func TestLaunchFaultEventIsOnePerHostReasonEpisode_hk7321(t *testing.T) {
 	}
 }
 
-func TestConcurrentLaunchFaultEpisodeUsesOneEvent_hk7321(t *testing.T) {
+func TestLaneInboxStoreConcurrentLaunchFaultEpisodeUsesOneEvent_hk7321(t *testing.T) {
 	_, databaseURL := hubPostgresTestSchema(t)
 	store, err := openLaneInboxStorePostgres(t.Context(), databaseURL)
 	if err != nil {
