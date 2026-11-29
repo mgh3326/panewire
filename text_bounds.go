@@ -17,6 +17,20 @@ import (
 
 const hubRelayPayloadTextLimit = 240
 
+const launchFaultScreenTailLimit = 1024
+
+// launchFaultScreenTail bounds a host launch-fault screen excerpt to its last
+// 1024 bytes and makes it one line for the blocked lane event.
+func launchFaultScreenTail(value string) string {
+	value = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, strings.ToValidUTF8(value, "?"))
+	return utf8SuffixWithin(strings.Join(strings.Fields(value), " "), launchFaultScreenTailLimit)
+}
+
 // paneMetadataValueLimit bounds one pane.report_metadata token value in bytes.
 // herdr's schema caps token keys but not values; this cut is panewire's own
 // contract with herdr's pane display, so a value is never split inside a rune.

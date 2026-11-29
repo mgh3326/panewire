@@ -285,6 +285,11 @@ func (h *HubServer) boundSpawnReadinessDrop(task hubSpawnTask, node hubSpawnRequ
 // observeLaunchResult is observeLaunchOutcome for a node answer the hub holds
 // whole: a verified login-screen refusal arms the backoff at once.
 func (h *HubServer) observeLaunchResult(machine, profile string, result hubSpawnResult, reason string, now time.Time) {
+	if result.RC == 0 && machine != "" && h.inbox != nil && h.inbox.store != nil {
+		if err := h.inbox.store.closeLaunchFaultEpisodes(h.closeCtx, machine); err != nil {
+			h.logger.Warn("host launch fault recovery state not recorded", "host", machine)
+		}
+	}
 	h.recordLaunchOutcome(machine, profile, result.RC, reason, now, verifiedLoginScreenRefusal(result))
 }
 
