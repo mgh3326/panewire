@@ -318,6 +318,28 @@ func (h *HubServer) releaseRecordlessSpawnRole(ctx context.Context, holder hubSp
 	return h.inbox.store.releaseCompletedSpawnRole(ctx, holder.Request.RequestID, roleKey) == nil, probe
 }
 
+// releaseTerminalSpawnRole frees a completed operation only after its terminal
+// hk record and the holder node's pane list both prove the job has ended.
+func (h *HubServer) releaseTerminalSpawnRole(ctx context.Context, holder hubSpawnTask, record map[string]any, roleKey string) (bool, heldProbe) {
+	unlock, free := h.lockWithoutPoolAction(ctx, holder.Job)
+	if !free {
+		return false, heldProbe{reason: "pool_action_pending"}
+	}
+	defer unlock()
+	h.mu.Lock()
+	job := h.jobs[holder.Job]
+	moved := job != nil && (job.Node != spawnHolderHost(holder) || job.Epoch > 1)
+	h.mu.Unlock()
+	if moved {
+		return false, heldProbe{reason: "job_owner_changed"}
+	}
+	probe := h.probeHeldPane(ctx, spawnHolderHost(holder), holder.Outcome.Pane, heldAgentName(holder, record))
+	if probe.state != heldPaneAbsent {
+		return false, probe
+	}
+	return h.inbox.store.releaseCompletedSpawnRole(ctx, holder.Request.RequestID, roleKey) == nil, probe
+}
+
 // heldAgentName is the herdr agent name the holder's pane carries: the label hk
 // recorded at landing, else the request's -l label.
 func heldAgentName(holder hubSpawnTask, record map[string]any) string {
@@ -500,11 +522,7 @@ func (h *HubServer) reclaimSpawnRole(ctx context.Context, app *fleet.App, reques
 			}
 		case hkTerminalState(state):
 			trace.hk = state
-			unlock, free := h.lockWithoutPoolAction(ctx, priorJob)
-			if free {
-				released = h.inbox.store.releaseCompletedSpawnRole(ctx, priorID, roleKey) == nil
-				unlock()
-			}
+			released, probe = h.releaseTerminalSpawnRole(ctx, holder, record, roleKey)
 			trace.branch = "release_write_failed"
 		case priorStatus == "failed":
 			trace.hk, trace.branch = state, "failed_pane_held"

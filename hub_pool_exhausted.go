@@ -399,21 +399,22 @@ func skippedSummary(skipped map[string]int) string {
 }
 
 // poolExhaustionText is the one owner notice for a job on an exhausted pool.
-// Every notified cause asks the same act: hand the job over or end it and respawn it on
-// another pool; the cause only says what ran out. A free-limit reset inside the
-// pane's wait horizon never reaches this text (waitable_reset, above).
+// Every notified cause asks the same act: end the job, rebind its hk task, and
+// respawn it with the new task/job binding. A free-limit reset inside the pane's
+// wait horizon never reaches this text (waitable_reset, above).
 func poolExhaustionText(exhaustion poolExhaustion, job string) string {
+	respawn := fmt.Sprintf("Close it with `panewire job close %s --lane <lane> --outcome superseded --reason \"pool exhausted\"`, rebind its hk task to a new job id, then run `panewire spawn -c <checkout> -p <brief> -w <workspace> -l <label> --t T1 --task <task-id> --job <new-job-id> -m auto --role implementer --owner <lane>`.", job)
 	switch exhaustion.Cause {
 	case poolCauseRetired:
-		return fmt.Sprintf("Pool %s has no live catalog row left for job %s; hand it over or end it and respawn it on another pool.", exhaustion.Pool, job)
+		return fmt.Sprintf("Pool %s has no live catalog row left for job %s; %s", exhaustion.Pool, job, respawn)
 	case poolCauseCreditExhausted:
 		if exhaustion.Account != "" {
 			// The pool's other accounts still spend their credits (hk 5138).
-			return fmt.Sprintf("Account %s has no provider credit left for job %s; hand it over or end it and respawn it on another account.", exhaustion.Account, job)
+			return fmt.Sprintf("Account %s has no provider credit left for job %s; %s", exhaustion.Account, job, respawn)
 		}
-		return fmt.Sprintf("Pool %s has no provider credit left for job %s; hand it over or end it and respawn it on another pool.", exhaustion.Pool, job)
+		return fmt.Sprintf("Pool %s has no provider credit left for job %s; %s", exhaustion.Pool, job, respawn)
 	}
-	return fmt.Sprintf("Pool %s is exhausted for job %s; hand it over or end it and respawn it on another pool.", exhaustion.Pool, job)
+	return fmt.Sprintf("Pool %s is exhausted for job %s; %s", exhaustion.Pool, job, respawn)
 }
 
 // sweepPoolJob records one notice asking the owner to act on a live job.
