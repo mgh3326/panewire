@@ -948,8 +948,12 @@ UPS counts as `battery`.
 
 A refused host is not `usable`. The reason appears in `GET /v1/placement` and in
 the `load` value of `GET /v1/state`. panewire refuses on the text `not_accepting`.
-A forced spawn (`panewire spawn --host local`, or a named host) does not go through
-placement, so it is not refused.
+A forced spawn is not always exempt. `--host local`, and `--host` naming the machine
+the client runs on, take the local path and are never refused for power. A named
+remote host given with `--host` and no `--profile` still runs client selection, which
+excludes a host whose reason contains `not_accepting`, so it waits as
+`no_eligible_host`, power_unknown included. A spawn with both `--profile` and `--host`
+skips selection and is not refused for its power reason.
 
 ### Battery spawn switch
 
