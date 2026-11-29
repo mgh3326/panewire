@@ -410,6 +410,32 @@ func reasonHasToken(reason, token string) bool {
 	return false
 }
 
+// notAcceptingRefusal is the refusal a hub reason that names a host not
+// accepting reads: not_accepting(<sub>) when the reason carries a sub-reason,
+// else bare not_accepting. The hub's park vocabulary reads the sub-reason from
+// it (hk 7319), so a laptop on battery names on_battery rather than nothing.
+func notAcceptingRefusal(reason string) string {
+	for _, token := range strings.Split(reason, ",") {
+		token = strings.TrimSpace(token)
+		if sub, ok := strings.CutPrefix(token, "not_accepting("); ok {
+			if sub, _, ok := strings.Cut(sub, ")"); ok && sub != "" {
+				return "not_accepting(" + sub + ")"
+			}
+		}
+	}
+	return "not_accepting"
+}
+
+// loginMissingReason is the readiness refusal for a missing login with the pool
+// it concerns: login_missing(<pool>). The hub's park vocabulary reads the pool
+// from it (hk 7319); the harness kind stands in when no pool is known.
+func loginMissingReason(pool, kind string) string {
+	if pool == "" {
+		pool = kind
+	}
+	return ReadyLoginMissing + "(" + pool + ")"
+}
+
 // neededAccounts resolves which shared account keys a quota pool needs:
 // explicitly configured fingerprints, or the keys presence records carry for
 // the pool.
@@ -697,7 +723,7 @@ func (a *App) plan(ctx context.Context, s Spawn, pool string, waited time.Durati
 			switch {
 			case c.excluded != "":
 			case strings.Contains(hv.Reason, "not_accepting"):
-				c.excluded = "not_accepting"
+				c.excluded = notAcceptingRefusal(hv.Reason)
 			case reasonHasToken(hv.Reason, "lanes_full"):
 				c.excluded = "lanes_full"
 			case !hv.Connected:
@@ -757,6 +783,9 @@ func (a *App) plan(ctx context.Context, s Spawn, pool string, waited time.Durati
 			c.outcome = c.roleRefusal
 		case notReady != "":
 			c.outcome = notReady
+			if notReady == ReadyLoginMissing {
+				c.outcome = loginMissingReason(pool, kind)
+			}
 		case !c.eligible:
 			c.outcome = "missing_tags:" + strings.Join(c.missing, ",")
 		case c.awake:
