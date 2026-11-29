@@ -290,12 +290,14 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 		owner := detail.Job.OwnerLane
 		at := time.UnixMilli(r.since).UTC()
 		idle := m.idleMinutes(detail, r.since)
-		if err := stallLaneEvent(q.root, q.enqueue, m.designLane, "stall:"+key, "blocked", stallDesignText(r.job, r.pane, owner, idle, key, r.screen), r.pane, at); err != nil {
+		if err := stallLaneEvent(q.root, q.enqueue, m.designLane, "stall:"+key, "blocked", stallDesignText(r.job, r.pane, owner, idle, key, r.screen), r.pane, at, nil); err != nil {
 			return "", err
 		}
 		if owner != m.designLane {
 			info := fmt.Sprintf("[stall] %s pane %s: idle %d min, not recognised; %s has it (examination %s)", r.job, r.pane, idle, m.designLane, key)
-			if err := stallLaneEvent(q.root, q.enqueue, owner, "stall-info:"+key, "info", info, r.pane, at); err != nil {
+			// The info line is about the job, so it carries the job's notice: the hub
+			// applies the job's --owner-notify mode to it (hk 5454).
+			if err := stallLaneEvent(q.root, q.enqueue, owner, "stall-info:"+key, "info", info, r.pane, at, ownerNoticeFor(r.job, "stall_unrecognised", false)); err != nil {
 				return "", err
 			}
 		}
@@ -331,13 +333,13 @@ func (m *stallSafetyManager) idleMinutes(detail stallSafetyDetails, since int64)
 // stallLaneEvent records one stall notice for lane under root and hands it to
 // the relay. The record is keyed by lane and event id, so a retried delivery
 // finds the same record again.
-func stallLaneEvent(root string, enqueue func(hubScannedRelayEvent) bool, lane, eventID, notify, text, pane string, at time.Time) error {
-	record := emitRecord{Type: "lane.event", Epoch: 1, CreatedAt: at.Format(time.RFC3339Nano), OwnerLane: lane, EventID: eventID, Text: text, PaneID: pane, NotifyType: notify}
+func stallLaneEvent(root string, enqueue func(hubScannedRelayEvent) bool, lane, eventID, notify, text, pane string, at time.Time, notice *ownerInfoNotice) error {
+	record := emitRecord{Type: "lane.event", Epoch: 1, CreatedAt: at.Format(time.RFC3339Nano), OwnerLane: lane, EventID: eventID, Text: text, PaneID: pane, NotifyType: notify, Notice: notice}
 	if _, err := ensureLaneEmitRecord(root, record); err != nil {
 		return err
 	}
 	if enqueue != nil {
-		enqueue(hubScannedRelayEvent{Kind: "lane.event", NotifyType: notify, HubActiveJob: HubActiveJob{JobID: laneEventTransportID(lane, eventID), Epoch: 1, OwnerLane: lane}, PaneID: pane, EventID: eventID, Text: text})
+		enqueue(hubScannedRelayEvent{Kind: "lane.event", NotifyType: notify, Notice: notice, HubActiveJob: HubActiveJob{JobID: laneEventTransportID(lane, eventID), Epoch: 1, OwnerLane: lane}, PaneID: pane, EventID: eventID, Text: text})
 	}
 	return nil
 }
