@@ -319,7 +319,7 @@ by default), the hub sends `operator-desk` one line, regardless of urgency:
 `[panewire] SPAWN_NEEDS_PERSON <job> task=<hk id or -> host=<host> reason=<code> since=<UTC> clears=<action> owner=<lane> request=<id>`
 
 The stored marker is `spawn_operations.park_desk_notice_reason` (postgres
-0050, mysql 0047). The notice uses `blocked` for an explicit urgent request or hk task priority 1
+0050, mysql 0049). The notice uses `blocked` for an explicit urgent request or hk task priority 1
 or 2; otherwise it uses `info`. `clears` comes from the closed
 `internal/parkreason` vocabulary. A durable marker on the operation and stable
 lane-event ID key delivery by request and reason set, so a hub restart cannot
