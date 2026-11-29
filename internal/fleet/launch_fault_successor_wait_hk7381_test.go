@@ -1,10 +1,13 @@
 package fleet
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -70,5 +73,31 @@ func TestWaitSpawnSuccessorOutageDoesNotReportPredecessorParked_hk7381(t *testin
 	_, err := c.WaitSpawn(context.Background(), statusTestOperation, SpawnWaitOptions{Timeout: 250 * time.Millisecond})
 	if ErrorCode(err) != exitWaitTimeout {
 		t.Fatalf("successor status outage error=%v code=%d, want ordinary timeout", err, ErrorCode(err))
+	}
+}
+
+type launchFaultWaitSubmitter struct{ *briefSubmitHub }
+
+func (h *launchFaultWaitSubmitter) WaitSpawn(context.Context, string, SpawnWaitOptions) (SpawnAttempt, error) {
+	return SpawnAttempt{Job: "job-q1", Host: "node-b", Profile: "sonnet", Pane: "w:p2"}, nil
+}
+
+func TestSubmitSpawnWaitUsesSuccessorJob_hk7381(t *testing.T) {
+	a, s, submitter, _ := briefSubmitFixture(t, "")
+	a.Hub = &launchFaultWaitSubmitter{briefSubmitHub: submitter}
+	s.Prompt = filepath.Join(s.CWD, "brief.md")
+	if err := os.WriteFile(s.Prompt, []byte("A focused implementation brief.\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	a.Out = &output
+	s.Wait, s.WaitTimeout = true, "5s"
+	putEvent(t, a, s.Job, "job.lost", map[string]any{"reason": "launch_fault(shell_start_fault)"})
+	putEvent(t, a, "job-q1", "job.completed", map[string]any{"report": "job-q1/report.md", "pane_id": "w:p2"})
+	if err := a.SubmitSpawn(t.Context(), s); err != nil {
+		t.Fatalf("wait for successor job: %v", err)
+	}
+	if !strings.Contains(output.String(), "SPAWNED job=job-q1 ") {
+		t.Fatalf("spawn output=%q, want successor job", output.String())
 	}
 }
