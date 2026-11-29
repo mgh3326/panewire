@@ -625,7 +625,32 @@ func placementSkipReason(reason string) string {
 	if strings.HasPrefix(reason, "repo:") {
 		return "repo_unavailable"
 	}
+	// A park-coded refusal keeps its parentheses: the hub's park vocabulary
+	// reads the sub-reason (not_accepting(on_battery)) or the pool
+	// (login_missing(claude)) from it (hk 7319), and Code would flatten both.
+	if code, ok := structuredSkipReason(reason); ok {
+		return code
+	}
 	return fleetevent.Code(fleetevent.Redact(reason))
+}
+
+// structuredSkipReason normalizes a refusal that carries a parenthesized
+// detail, or reports false for one that does not.
+func structuredSkipReason(reason string) (string, bool) {
+	for _, prefix := range []string{"not_accepting(", "login_missing("} {
+		detail, ok := strings.CutPrefix(reason, prefix)
+		if !ok {
+			continue
+		}
+		detail, _, ok = strings.Cut(detail, ")")
+		if !ok {
+			continue
+		}
+		if detail = fleetevent.Code(fleetevent.Redact(detail)); detail != "" {
+			return prefix + detail + ")", true
+		}
+	}
+	return "", false
 }
 
 func (a *App) placementRepo(ctx context.Context, cwd string) string {

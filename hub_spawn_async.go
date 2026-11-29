@@ -304,9 +304,10 @@ func (h *HubServer) handleSpawnOperation(w http.ResponseWriter, r *http.Request)
 	}
 	// A parked row is an accepted one no candidate can take before its next
 	// check (hk 4661): it reads parked, with the reason and the check.
-	status, reason, nextCheckAt := spawnPublicStatus(task.Status), "", ""
-	if spawnParked(task, h.now()) {
+	status, reason, nextCheckAt, parkClass := spawnPublicStatus(task.Status), "", "", ""
+	if now := h.now(); spawnParked(task, now) {
 		status, reason, nextCheckAt = "parked", spawnParkPrimary(task.ParkReason), task.NextCheck.UTC().Format(time.RFC3339)
+		parkClass = spawnParkClass(task, now)
 	}
 	// Never expose the persisted brief, argv or submitting paths through status
 	// reads. A reason's refusal text may name a path on the executing node.
@@ -320,10 +321,11 @@ func (h *HubServer) handleSpawnOperation(w http.ResponseWriter, r *http.Request)
 		Status         string                      `json:"status"`
 		Reason         string                      `json:"reason,omitempty"`
 		NextCheckAt    string                      `json:"next_check_at,omitempty"`
+		ParkClass      string                      `json:"park_class,omitempty"`
 		ExpiresAt      string                      `json:"expires_at,omitempty"`
 		Result         hubSpawnOutcome             `json:"result"`
 		StartCondition *fleet.StartConditionResult `json:"start_condition,omitempty"`
-	}{task.Job, task.Request.RequestID, status, reason, nextCheckAt, spawnExpiresAt(task), task.Outcome, startCondition})
+	}{task.Job, task.Request.RequestID, status, reason, nextCheckAt, parkClass, spawnExpiresAt(task), task.Outcome, startCondition})
 }
 
 // hubSpawnWorkerCount bounds placement work. Node I/O runs in a separate slot

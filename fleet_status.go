@@ -56,6 +56,9 @@ type fleetStatusDoc struct {
 	Hosts []fleetStatusHost  `json:"hosts"`
 	Quota []fleetStatusQuota `json:"quota"`
 	Plan  []fleetStatusPlan  `json:"plan"`
+	// Parked lists the requests a person must unpark (hk 7319), at the top
+	// level as "parked" and "parked_truncated".
+	fleetParkedList
 }
 
 type fleetStatusHost struct {
@@ -121,7 +124,11 @@ func (h *HubServer) runFleetStatus(ctx context.Context) {
 func (h *HubServer) publishFleetStatus(ctx context.Context) {
 	now := h.now().UTC()
 	h.loopTick(loopFleetStatus)
-	body, err := h.fleetStatusDocument(ctx, now).body()
+	doc, err := h.fleetStatusDocument(ctx, now)
+	var body string
+	if err == nil {
+		body, err = doc.body()
+	}
 	if err == nil {
 		writeCtx, cancel := context.WithTimeout(ctx, fleetStatusWriteTimeout)
 		err = h.fleetStatusWrite(writeCtx, body)
@@ -145,8 +152,10 @@ func (h *HubServer) fleetStatusWrite(ctx context.Context, body string) error {
 
 // fleetStatusDocument assembles the snapshot at now. Nothing here writes state
 // or measures an account: quota and hosts come from the hub's own latest
-// values, and the plan is a read-only dry run.
-func (h *HubServer) fleetStatusDocument(ctx context.Context, now time.Time) fleetStatusDoc {
+// values, the plan is a read-only dry run, and the parked list is read from the
+// store. A failed store read fails the cycle, so the page never reads an empty
+// list as "nothing needs a person".
+func (h *HubServer) fleetStatusDocument(ctx context.Context, now time.Time) (fleetStatusDoc, error) {
 	routes := loadReportRelayRoutes(h.reportRelayPath)
 	app := h.fleetStatusApp()
 	var snap *fleet.FleetSnapshot
@@ -155,14 +164,19 @@ func (h *HubServer) fleetStatusDocument(ctx context.Context, now time.Time) flee
 			snap = &stored
 		}
 	}
-	doc := fleetStatusDoc{
-		V:     fleetStatusVersion,
-		At:    now,
-		Hosts: h.fleetStatusHosts(routes),
-		Quota: h.fleetStatusQuota(now, app, snap),
-		Plan:  h.fleetStatusPlansNow(ctx, app),
+	parked, err := h.fleetParkedRead(ctx, now)
+	if err != nil {
+		return fleetStatusDoc{}, err
 	}
-	return doc
+	doc := fleetStatusDoc{
+		V:               fleetStatusVersion,
+		At:              now,
+		Hosts:           h.fleetStatusHosts(routes),
+		Quota:           h.fleetStatusQuota(now, app, snap),
+		Plan:            h.fleetStatusPlansNow(ctx, app),
+		fleetParkedList: parked,
+	}
+	return doc, nil
 }
 
 // fleetStatusApp builds the one fleet App a cycle shares between the quota
@@ -356,8 +370,9 @@ func fleetStatusUnavailablePlans() []fleetStatusPlan {
 }
 
 // body marshals the document under fleetStatusMaxBytes. It drops trailing
-// quota rows first, then trailing hosts, then trailing plan rows, until the
-// body fits; the caps above make that a last resort.
+// quota rows first, then trailing hosts, then trailing plan rows, then trailing
+// parked rows (which sets parked_truncated), until the body fits; the caps
+// above make that a last resort.
 func (doc fleetStatusDoc) body() (string, error) {
 	for {
 		encoded, err := json.Marshal(doc)
@@ -374,6 +389,9 @@ func (doc fleetStatusDoc) body() (string, error) {
 			doc.Hosts = doc.Hosts[:len(doc.Hosts)-1]
 		case len(doc.Plan) > 0:
 			doc.Plan = doc.Plan[:len(doc.Plan)-1]
+		case len(doc.Parked) > 0:
+			doc.Parked = doc.Parked[:len(doc.Parked)-1]
+			doc.ParkedTruncated = true
 		default:
 			return "", errFleetStatusTooLarge
 		}

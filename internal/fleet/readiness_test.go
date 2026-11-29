@@ -206,7 +206,7 @@ func TestReadinessFilterDropsThePairBeforeRanking(t *testing.T) {
 			h := s.Readiness.Harnesses["claude"]
 			h.Login = ReadinessLoginMissing
 			s.Readiness.Harnesses["claude"] = h
-		}, nil, ReadyLoginMissing},
+		}, nil, ReadyLoginMissing + "(claude)"},
 		{"repo_unmapped", func(s *ReadinessState) { s.Readiness.Repos = []string{"other"} }, nil, ReadyRepoUnmapped},
 		{"brief_unavailable", func(s *ReadinessState) { s.Readiness.Brief.HandoffkeepEnv = false }, nil, ReadyBriefUnavailable},
 		{"toolchain_missing", func(s *ReadinessState) { delete(s.Readiness.Toolchains, "bun") }, func(a *App) {
@@ -239,7 +239,9 @@ func TestReadinessFilterDropsThePairBeforeRanking(t *testing.T) {
 				t.Fatalf("mac-b outcome=%v want %s", row["outcome"], tc.want)
 			}
 			raw, _ := json.Marshal(row["readiness_drops"])
-			if !strings.Contains(string(raw), `"code":"`+tc.want+`"`) {
+			// The drop keeps its bare code; the host row names the pool (hk 7319).
+			dropCode, _, _ := strings.Cut(tc.want, "(")
+			if !strings.Contains(string(raw), `"code":"`+dropCode+`"`) {
 				t.Fatalf("drops=%s", raw)
 			}
 			if other := hostRow(t, sel, "cloud-small"); other["readiness_drops"] != nil || other["outcome"] != "chosen" {
