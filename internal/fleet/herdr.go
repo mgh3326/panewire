@@ -448,10 +448,17 @@ func (a *App) proveShellReady(ctx context.Context, seat Seat, pane string, timeo
 	// panewire could not see (hk 7341).
 	screen, e := a.visible(ctx, pane)
 	if e != nil {
-		if errors.Is(e, context.Canceled) {
-			return e
+		// A read the context ended is not a read fault: check the context, since
+		// the runner's error text never wraps context.Canceled or DeadlineExceeded
+		// (hk 7341 review). A cancel keeps context.Canceled; a deadline keeps the
+		// wait's cause, as the readiness sleep does.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(ctxErr, context.Canceled) {
+				return ctxErr
+			}
+			return shellStartReadFault(e, ctxErr)
 		}
-		return shellStartReadFault(e)
+		return shellStartReadFault(e, nil)
 	}
 	if shellPromptWaiting(screen) {
 		return shellStartPromptFault(screen)

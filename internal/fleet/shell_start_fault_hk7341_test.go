@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -116,5 +117,66 @@ func TestShellStartDeadlineCancelledReadKeepsLastGoodScreen(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "SHELL_START_FAULT:") || !strings.Contains(err.Error(), last) {
 		t.Fatalf("refusal %q, want SHELL_START_FAULT naming the last good screen line %q", err, last)
+	}
+}
+
+// TestShellStartCancelDuringPreTypeReadIsNotAShellFault: an operator cancel that
+// ends the pre-type read is the cancellation, not a read fault. The runner's
+// error text never wraps context.Canceled, so the context is what tells them
+// apart (hk 7341 review). Nothing is typed.
+func TestShellStartCancelDuringPreTypeReadIsNotAShellFault(t *testing.T) {
+	sh := &rcShell{}
+	a, s, fr := rcShellSpawn(t, sh)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	inner := fr.Do
+	fr.Do = func(c Command) Result {
+		if strings.HasPrefix(strings.Join(c.Args, " "), "pane read") {
+			cancel()
+			return Result{Code: 1, Err: "exit: timeout"}
+		}
+		return inner(c)
+	}
+	err := a.Spawn(ctx, s)
+	if err == nil {
+		t.Fatal("Spawn succeeded through a canceled pre-type read")
+	}
+	if strings.Contains(err.Error(), "SHELL_START_FAULT") {
+		t.Fatalf("cancel during the pre-type read reported as a shell-start fault: %q", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel not returned as context.Canceled: %v", err)
+	}
+	if len(sh.typed) != 0 {
+		t.Fatalf("typed %q after a cancel, want nothing", sh.typed)
+	}
+}
+
+// TestShellStartDeadlineDuringPreTypeReadKeepsItsCause: a reserved launch
+// deadline that ends the pre-type read is a shell-start fault whose cause is the
+// deadline, so launchBudgetSpent can return the node's own error when the node
+// budget ended it (hk 7341 review).
+func TestShellStartDeadlineDuringPreTypeReadKeepsItsCause(t *testing.T) {
+	sh := &rcShell{}
+	a, _, fr := rcShellSpawn(t, sh)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	inner := fr.Do
+	fr.Do = func(c Command) Result {
+		if strings.HasPrefix(strings.Join(c.Args, " "), "pane read") {
+			return Result{Code: 1, Err: "exit: timeout"}
+		}
+		return inner(c)
+	}
+	err := a.proveShellReady(ctx, Seat{Kind: "omp"}, "w:p1", time.Minute)
+	var fault *shellStartErr
+	if !errors.As(err, &fault) {
+		t.Fatalf("deadline during the pre-type read returned %v, want a shellStartErr", err)
+	}
+	if !errors.Is(fault.cause, context.DeadlineExceeded) {
+		t.Fatalf("fault cause %v, want context.DeadlineExceeded", fault.cause)
+	}
+	if len(sh.typed) != 0 {
+		t.Fatalf("typed %q after a read the deadline ended, want nothing", sh.typed)
 	}
 }
