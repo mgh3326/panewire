@@ -513,11 +513,14 @@ func TestCmdIdleRedeliveryRetriesUnspentRow_t3411(t *testing.T) {
 		}
 		return false
 	})
+	// The row stays in legacyIdle while wake 1 holds its claim, so wait for
+	// the claim to be released (the failed attempt put the row back): wake 2
+	// skips a claimed row, and only the released row is due at it.
 	eventually(t, 3*time.Second, "the failed re-delivery to put the row back", func() bool {
 		rig.hub.mu.Lock()
 		defer rig.hub.mu.Unlock()
-		_, kept := rig.hub.relayControl.legacyIdle[held[0].EventID]
-		return kept
+		row, kept := rig.hub.relayControl.legacyIdle[held[0].EventID]
+		return kept && row.claim == nil
 	})
 	if got := t3411WorkerRelays(rig); len(got) != 0 {
 		t.Fatalf("a replay whose retire failed queued %+v, want nothing", got)
