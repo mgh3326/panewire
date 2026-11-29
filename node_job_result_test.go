@@ -83,6 +83,31 @@ func TestNodeJobResultFiles(t *testing.T) {
 	}
 }
 
+func TestNodeJobResultReportsCurrentAttempt(t *testing.T) {
+	client, report := nodeReapJobDir(t, "job-a", "report.md")
+	events := filepath.Join(filepath.Dir(report), "events")
+	if err := os.Mkdir(events, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, kind string) {
+		t.Helper()
+		body := `{"kind":"` + kind + `","payload":{}}`
+		if err := os.WriteFile(filepath.Join(events, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("00002-job.spawned.json", "job.spawned")
+	got, code := client.nodeJobResult(nodeJobResultArgs{Job: "job-a"})
+	if code != "" || got.(nodeJobResult).Attempt != "00002-job.spawned.json" {
+		t.Fatalf("result=%+v code=%q, want current spawn attempt", got, code)
+	}
+	write("00009-job.reprompted.json", "job.reprompted")
+	got, code = client.nodeJobResult(nodeJobResultArgs{Job: "job-a"})
+	if code != "" || got.(nodeJobResult).Attempt != "00009-job.reprompted.json" {
+		t.Fatalf("result=%+v code=%q, want current re-prompt attempt", got, code)
+	}
+}
+
 func TestNodeJobResultValidation(t *testing.T) {
 	for _, raw := range []string{`{"job":"../x"}`, `{"job":".x"}`, `{"job":"-x"}`, `{"job":"x/y"}`, `{"job":"x","extra":1}`} {
 		if _, ok := decodeNodeCommandArgs(nodeCommandJobResult, json.RawMessage(raw)); ok {

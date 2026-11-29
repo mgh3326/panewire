@@ -66,6 +66,19 @@ func TestHubStoreCopyOrderAndColumns(t *testing.T) {
 	}
 }
 
+func TestHubStoreCopyLaunchFaultEpisodeOrderKeepsGenerationNumeric(t *testing.T) {
+	table, ok := storeCopyTableNamed("launch_fault_episodes")
+	if !ok {
+		t.Fatal("launch_fault_episodes is not a portable table")
+	}
+	if got, want := storeCopyOrderBy(dialectPostgres, table), `machine COLLATE "C",reason COLLATE "C",generation`; got != want {
+		t.Fatalf("Postgres order by %q, want %q", got, want)
+	}
+	if got, want := storeCopyOrderBy(dialectMySQL, table), "BINARY machine,BINARY reason,generation"; got != want {
+		t.Fatalf("MySQL order by %q, want %q", got, want)
+	}
+}
+
 func TestHubStoreCopyRoundTrips(t *testing.T) {
 	mysqlConfig, mysqlURL := hubMySQLTestDatabase(t)
 	pgConfig, pgURL := hubPostgresTestSchema(t)

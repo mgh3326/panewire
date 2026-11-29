@@ -105,7 +105,7 @@ func TestPoolExhaustedRetiredCatalogNotifiesLiveJobs(t *testing.T) {
 		t.Fatalf("a live pool's job was notified: %+v", events)
 	}
 	for _, event := range events {
-		if !strings.Contains(event.Text, "hand it over or end it") || !strings.Contains(event.Text, "no live catalog row left") {
+		if !strings.Contains(event.Text, "panewire spawn") || !strings.Contains(event.Text, "--task <task-id>") || !strings.Contains(event.Text, "--job <new-job-id>") || !strings.Contains(event.Text, "no live catalog row left") {
 			t.Fatalf("notice does not name the retirement and ask the owner to act: %+v", event)
 		}
 	}

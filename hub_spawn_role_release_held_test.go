@@ -40,8 +40,8 @@ func heldRoleLines(t *testing.T, sink *lockedBuffer) []map[string]any {
 	return lines
 }
 
-// An escalated hk job is terminal (hk never rewrites it), so its holder frees
-// the role at once, with no node probe.
+// A terminal hk record ends the job, but its holder frees the role only after
+// the node confirms the recorded pane is absent.
 func TestRoleReleaseOfEscalatedHolder(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -54,9 +54,10 @@ func TestRoleReleaseOfEscalatedHolder(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			hub, server, jobs, held := roleHolderHub(t, tc.outcome, "escalated", tc.status)
 			sink := captureHubLog(hub)
-			// A connected node is never asked: terminal state alone releases.
-			t14Node(t, hub, server, true)
-			result := t14Result(t, t14HTTPAsync(t, http.MethodPost, server.URL+"/v1/spawns", t14OperatorToken, roleSecondRequest()))
+			node := t14Node(t, hub, server, true)
+			response := t14HTTPAsync(t, http.MethodPost, server.URL+"/v1/spawns", t14OperatorToken, roleSecondRequest())
+			roleReplyPanes(t, node, nodeCommandRead(t, node), []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, true)
+			result := t14Result(t, response)
 			if result.status != http.StatusAccepted || len(jobs.writes()) != 0 {
 				t.Fatalf("status=%d body=%s writes=%v", result.status, result.body, jobs.writes())
 			}

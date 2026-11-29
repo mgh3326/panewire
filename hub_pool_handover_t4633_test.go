@@ -330,7 +330,7 @@ func TestPoolHandoverReportsAWorktreeDirtiedBeforeClose(t *testing.T) {
 		t.Fatalf("successor operations=%v", ids)
 	}
 	lines := ownerLines(t, f.hub, "pool-handover:")
-	if len(lines) != 1 || !strings.Contains(lines[0], handoverDirty) || !strings.Contains(lines[0], "hand it over or end it and respawn") {
+	if len(lines) != 1 || !strings.Contains(lines[0], handoverDirty) || !strings.Contains(lines[0], "panewire spawn") {
 		t.Fatalf("notice=%q", lines)
 	}
 }
@@ -486,7 +486,7 @@ func TestPoolHandoverFailedSuccessorEndsTheRowWithTheFallbackNotice(t *testing.T
 	}
 	finishSettled(t, f)
 	lines := ownerLines(t, f.hub, "pool-handover:")
-	if len(lines) != 1 || !strings.Contains(lines[0], "hand-over of "+job+" failed") || !strings.Contains(lines[0], "hand it over or end it and respawn") || !strings.Contains(lines[0], "no_pool") {
+	if len(lines) != 1 || !strings.Contains(lines[0], "hand-over of "+job+" failed") || !strings.Contains(lines[0], "panewire spawn") || !strings.Contains(lines[0], "no_pool") {
 		t.Fatalf("owner lines=%q", lines)
 	}
 	rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), job)
@@ -574,7 +574,7 @@ func TestPoolHandoverStopsAtTheReplacementLimit(t *testing.T) {
 		t.Fatalf("rows=%+v", rows)
 	}
 	lines := ownerLines(t, f.hub, "pool-exhausted:")
-	if len(lines) != 1 || !strings.Contains(lines[0], "hand it over or end it and respawn") {
+	if len(lines) != 1 || !strings.Contains(lines[0], "panewire spawn") {
 		t.Fatalf("owner lines=%q", lines)
 	}
 }

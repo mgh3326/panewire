@@ -102,21 +102,50 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 		// rebind is refused.
 		return quotaStopRetry
 	}
+	if in.bound == "" {
+		// An empty binding does not prove the task moved to another job.
+		return quotaStopRetry
+	}
+	// Read the attempt before any final refusal as well as before preparing a
+	// hand-over: it is part of the durable stop identity (hk 7367).
+	requestID, err := fleet.NewRequestID()
+	if err != nil {
+		return quotaStopRetry
+	}
+	var status nodeCloseOpStatusResult
+	statusOK := h.nodeCall(ctx, machine, nodeCommandPaneCloseStatus, nodeCloseOpRefArgs{RequestID: requestID, Job: holder.Job}, hubNodeCommandWait, &status)
+	if !statusOK || status.Attempt == "" {
+		if in.bound == holder.Job {
+			return quotaStopRetry
+		}
+		// The task is confirmed rebound, so there is no hand-over to attempt.
+		// Recover its attempt from the node ledger so a later announcement of a
+		// new attempt remains distinct and a resend of this stop is idempotent.
+		why := "close_status_unavailable"
+		if statusOK {
+			why = "attempt_unavailable"
+		}
+		var jobResult nodeJobResult
+		if h.nodeCall(ctx, machine, nodeCommandJobResult, nodeJobResultArgs{Job: holder.Job}, spawnHeldPaneProbeWait, &jobResult) {
+			status.Attempt = jobResult.Attempt
+		}
+		exhaustion.StopAttempt = status.Attempt
+		exhaustion.AttemptUnavailable = status.Attempt == ""
+		result := h.refuseAnnouncedHandover(ctx, exhaustion, holder, role, why)
+		if result.acted() || result.why == handedOverStopWhy {
+			return quotaStopSettled
+		}
+		return quotaStopRetry
+	}
+	exhaustion.StopAttempt = status.Attempt
 	var result poolJobResult
 	if in.bound != holder.Job {
 		// Another job holds the task now; replacing this one would start a second
 		// implementer beside it.
 		result = h.refuseAnnouncedHandover(ctx, exhaustion, holder, role, "task_rebound")
-	} else if requestID, err := fleet.NewRequestID(); err != nil {
-		return quotaStopRetry
 	} else {
 		// The attempt the stop is admitted in binds the row's close: a job
 		// re-prompted since has moved on, and its close is released, not run.
-		var status nodeCloseOpStatusResult
-		if !h.nodeCall(ctx, machine, nodeCommandPaneCloseStatus, nodeCloseOpRefArgs{RequestID: requestID, Job: holder.Job}, hubNodeCommandWait, &status) || status.Attempt == "" {
-			return quotaStopRetry
-		}
-		exhaustion.StopAttempt = status.Attempt
 		result = h.queueImplementerHandover(ctx, exhaustion, holder, prior, app, record, taskID, true)
 	}
 	h.logger.Info("quota-stop implementer hand-over", "job", event.JobID, "node", machine, "action", result.action, "reason", result.why)

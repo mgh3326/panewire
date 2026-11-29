@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/panewire/internal/fleet"
+	"github.com/mgh3326/panewire/internal/parkreason"
 	"github.com/mgh3326/panewire/internal/spawnargs"
 )
 
@@ -1593,6 +1594,24 @@ func (t *directSpawnTransport) nextHostAfterRefusal(ctx context.Context, node hu
 	// A full quota at the node's gate moves an automatic request on to the
 	// next candidate inside the same request (hk 5358). A pinned -m keeps the
 	// refusal: the requester asked for that seat.
+	launchFaultReason, launchFaultRetryable := spawnLaunchFaultRetryable(result)
+	pinned := spawnPinnedHost(t.task) != "" || firstNonEmptyString(hubSpawnArg(t.task.Request.Args, "--host"), "auto") != "auto"
+	if launchFaultRetryable && pinned && !t.task.Expires.IsZero() && t.h.now().Before(t.task.Expires) {
+		reason := parkreason.LaunchFaultCode(launchFaultReason)
+		exclusion := hubSpawnExclusion{Machine: node.Machine, Profile: hubSpawnArg(node.Args, "-m"), Reason: launchFaultReason, RC: result.RC, ExpiresMS: t.h.now().Add(t.h.hostRefusalBackoff()).UnixMilli()}
+		park := &spawnUnbindPark{reason: reason, until: t.task.Expires}
+		outcome := spawnNodeOutcome(t.task, node, result)
+		task, err := t.h.inbox.store.unbindRefusedSpawnParked(ctx, t.task, exclusion, &outcome, park, t.h.now().UTC())
+		if err != nil {
+			return true, err
+		}
+		t.task, t.bound = task, false
+		t.h.releasePlacementCount(task.Job)
+		t.h.observeLaunchResult(node.Machine, hubSpawnArg(node.Args, "-m"), result, spawnResultReason(result), t.h.now().UTC())
+		t.h.logger.Warn("hub spawn launch fault parked on pinned host", "request_id", task.Request.RequestID, "node_request_id", node.RequestID, "job", task.Job, "host", node.Machine, "reason", launchFaultReason)
+		t.h.kickSpawnPlacement()
+		return true, nil
+	}
 	quotaFull, quotaFullOK := spawnQuotaFull(result)
 	quotaFullOK = quotaFullOK && spawnStageBeforeJobClaim(result.Stage) && spawnProfileAuto(t.task.Request.Args)
 	movesOn := spawnRefusalMovesOn(spawnResultReason(result), result.Stage) || spawnNotStarted(result) || quotaFullOK
@@ -1966,7 +1985,10 @@ func (t *directSpawnTransport) settleNodeResult(ctx context.Context, node hubSpa
 	}
 	h.noteOneTimeActionRefusal(node.Machine, hubSpawnArg(node.Args, "-m"), result)
 	outcome := spawnNodeOutcome(t.task, node, result)
-	if !afterDeadline || !spawnNotStarted(result) {
+	h.emitLaunchFault(ctx, t.task, node, result)
+	_, lateLaunchFault := spawnLaunchFaultRetryable(result)
+	lateLaunchFault = lateLaunchFault && !t.task.Expires.IsZero() && h.now().Before(t.task.Expires)
+	if !afterDeadline || !spawnNotStarted(result) || lateLaunchFault {
 		if handled, err := t.retryHarnessAfterClaim(ctx, node, result, outcome); handled {
 			if err != nil {
 				return fleet.HubSpawnReply{}, &fleet.HubError{Kind: "hub_spawn_pending"}

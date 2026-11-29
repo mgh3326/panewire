@@ -312,6 +312,7 @@ func (s *laneInboxStore) ensureSpawnTasks() error {
 		spawnAttemptStartByTable,
 		`CREATE TABLE IF NOT EXISTS spawn_placement_snapshots (request_id TEXT NOT NULL,attempt INTEGER NOT NULL,payload TEXT NOT NULL,recorded INTEGER NOT NULL DEFAULT 0,delivery TEXT NOT NULL DEFAULT '',PRIMARY KEY(request_id,attempt))`,
 		`CREATE TABLE IF NOT EXISTS quota_refresh_attempts (machine TEXT NOT NULL,pool TEXT NOT NULL,outcome TEXT NOT NULL,seen_ms BIGINT NOT NULL,PRIMARY KEY(machine,pool))`,
+		`CREATE TABLE IF NOT EXISTS launch_fault_episodes (machine TEXT NOT NULL,reason TEXT NOT NULL,generation BIGINT NOT NULL,active INTEGER NOT NULL,event_id TEXT NOT NULL,payload TEXT NOT NULL,delivered INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(machine,reason,generation))`,
 		spawnQueueTable,
 		spawnQueueNextCheckIndex,
 		taskFailNoticeOutboxTable,
@@ -1144,14 +1145,14 @@ func (s *laneInboxStore) unbindRefusedSpawnParked(parent context.Context, task h
 	if claimedHost == "" {
 		claimedHost = legacyHost
 	}
-	// A claimed-harness retry is not backed off: hk holds the job claim on
-	// that host, and a park that ran into expires_at would give the request
-	// up with the claim still held. It retries at once as before.
+	// A claimed-harness retry is not backed off unless the caller explicitly
+	// supplies a park: hk holds the claim on that host, and ordinary claimed
+	// retries continue at once as before.
 	parkReason, retryAt := "", int64(0)
 	switch {
-	case claimed != nil:
 	case park != nil && park.reason != "":
 		parkReason, retryAt = park.reason, spawnParkUntil(task, park.until).UnixMilli()
+	case claimed != nil:
 	case park != nil:
 	default:
 		parkReason, retryAt = spawnBackoffPark(s.spawnRetryAt(task, task.FailedAttempts+1, now))

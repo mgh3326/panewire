@@ -48,6 +48,8 @@ var hubVersionPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 // defaultHubConsultTimeout bounds one consult from request to answer.
 const defaultHubConsultTimeout = 2 * time.Hour
 
+const defaultLaunchFaultLane = "panewire-design"
+
 // HubServerConfig contains only local, already-loaded static credentials. The
 // operator credential is the HUB_TOKEN_operator entry; agent credentials use
 // their own stable machine ID entries.
@@ -169,6 +171,9 @@ type HubServerConfig struct {
 	// LoopsNoticeLane is the lane the loop-ledger silent-stop notice goes to
 	// (docs/loops.md). Empty selects defaultLoopsNoticeLane.
 	LoopsNoticeLane string
+	// LaunchFaultLane receives one blocked notice per host/reason fault episode.
+	// Empty selects defaultLaunchFaultLane.
+	LaunchFaultLane string
 	// LoopsDocPublish replaces the daily loops-row hk write in tests; nil
 	// writes with fleet.PutHKDocument under the hub's hk credential.
 	LoopsDocPublish func(context.Context, string, string) error
@@ -851,7 +856,8 @@ type HubServer struct {
 	fleetStatusPlanFn   func(context.Context) []fleet.StatusPlan
 	// launchBackoffs counts consecutive launch failures per (machine, kind),
 	// guarded by mu (hub_readiness.go).
-	launchBackoffs map[launchKey]*launchBackoff
+	launchBackoffs  map[launchKey]*launchBackoff
+	launchFaultLane string
 	// placementCounts are the jobs decided onto a host and not yet claimed by
 	// it, guarded by mu (placement_count.go).
 	placementCounts map[string]placementCount
@@ -913,6 +919,12 @@ func NewHubServer(config HubServerConfig) (*HubServer, error) {
 	}
 	if !validHubToken(tokens[hubOperatorMachineID]) {
 		return nil, errors.New("hub operator token is required")
+	}
+	if config.LaunchFaultLane == "" {
+		config.LaunchFaultLane = defaultLaunchFaultLane
+	}
+	if !LaneNamePattern.MatchString(config.LaunchFaultLane) {
+		return nil, errors.New("hub launch fault lane is invalid")
 	}
 	authSet, err := newHubAuthSet(tokens, config.Scopes)
 	if err != nil {
@@ -1092,6 +1104,7 @@ func NewHubServer(config HubServerConfig) (*HubServer, error) {
 	hub.fleetStatusPlanFn = config.FleetStatusPlans
 	hub.loops = newLoopLedgerState()
 	hub.loopsLane = config.LoopsNoticeLane
+	hub.launchFaultLane = config.LaunchFaultLane
 	hub.loopsDocPublish = config.LoopsDocPublish
 	hub.loopsDocExists = config.LoopsDocExists
 	hub.fleetState = newFleetStateStore()
@@ -2956,6 +2969,9 @@ func (h *HubServer) RunMaintenance(ctx context.Context) {
 	go h.runReviewerEnd(ctx)
 	go h.runEagerRoleRelease(ctx)
 	go h.runPoolTriggers(ctx)
+	if h.inbox != nil && h.inbox.store != nil {
+		go h.runLaunchFaultOutbox(ctx)
+	}
 	h.startPoolActions(ctx)
 	go h.runFleetStatus(ctx)
 	h.startSpawnCoordinator(ctx)
