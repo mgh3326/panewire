@@ -780,8 +780,9 @@ type hubClientConnection struct {
 	acceptsResultID atomic.Bool
 	// acceptsFinalLost is the same for hubFeatureFinalLost (hub_jobs_client.go):
 	// the final field of a job.lost goes only to such a hub.
-	acceptsFinalLost   atomic.Bool
-	acceptsLaunchProof atomic.Bool
+	acceptsFinalLost            atomic.Bool
+	acceptsLaunchProof          atomic.Bool
+	acceptsLaunchFaultSuccessor atomic.Bool
 	// acceptsCheckoutSparse is the same for hubFeatureCheckoutSparse
 	// (checkout_sparse.go): the spawn result may carry checkout_mode.
 	acceptsCheckoutSparse atomic.Bool
@@ -847,6 +848,7 @@ type hubOutboundMessage struct {
 	StartByMS           int64 // grant-required attempt: the node starts only with a hub grant by then
 	Granted             bool  // job.spawn.grant answer
 	OperatorAuthorized  bool
+	SuccessorEligible   bool `json:"successor_eligible,omitempty"`
 	WaitSeconds         int
 	CommandOp           string
 	CommandArgs         json.RawMessage
@@ -2143,7 +2145,7 @@ const hubCapabilityConsultStamp = "consult_stamp_v1"
 // hubSpawnCapabilities is what an upgraded node always advertises in hello;
 // close_ops_v1 is added while the node is ready for it
 // (spawnHelloCapabilities).
-var hubSpawnCapabilities = []string{"spawn_v2", "spawn_ops_v1", hubCapabilitySpawnGrant, hubCapabilityCloseQuestion, hubCapabilityCloseStopSeq, hubCapabilityCloseOpStopSeq, hubCapabilitySpawnExpires, hubCapabilityConsultStamp, hubCapabilityOwnerNotify, hubCapabilityApplied}
+var hubSpawnCapabilities = []string{"spawn_v2", "spawn_ops_v1", hubCapabilitySpawnGrant, hubCapabilityCloseQuestion, hubCapabilityCloseStopSeq, hubCapabilityCloseOpStopSeq, hubCapabilitySpawnExpires, hubCapabilityConsultStamp, hubCapabilityOwnerNotify, hubCapabilityApplied, hubFeatureLaunchFaultSuccessor}
 
 // hubCapabilityOwnerNotify is advertised by a node whose spawn argument rule
 // accepts --owner-notify (hk 5360). The hub strips the flag for any other node;
@@ -2357,6 +2359,7 @@ func (client *HubClient) serveConnection(ctx context.Context, connection *websoc
 				peer.acceptsFinalLost.Store(slices.Contains(message.Features, hubFeatureFinalLost))
 				peer.acceptsResultID.Store(slices.Contains(message.Features, hubFeatureResultID))
 				peer.acceptsLaunchProof.Store(slices.Contains(message.Features, hubFeatureLaunchProof))
+				peer.acceptsLaunchFaultSuccessor.Store(slices.Contains(message.Features, hubFeatureLaunchFaultSuccessor))
 				peer.acceptsCheckoutSparse.Store(slices.Contains(message.Features, hubFeatureCheckoutSparse))
 				peer.acceptsCheckoutBranch.Store(slices.Contains(message.Features, hubFeatureCheckoutBranch))
 				peer.acceptsSpawnStageSubmit.Store(slices.Contains(message.Features, hubFeatureSpawnStageSubmit))
@@ -3427,11 +3430,11 @@ func parseHubOutboundRejection(payload []byte) (hubOutboundMessage, hubOutboundR
 		var brief hubSpawnBrief
 		var briefFields map[string]json.RawMessage
 		for name := range fields {
-			if name != "type" && name != "request_id" && name != "cwd_key" && name != "brief" && name != "checkout" && name != "args" && name != "wait_seconds" && name != "deadline_ms" && name != "expires_ms" && name != "start_by_ms" && name != "operator_authorized" {
+			if name != "type" && name != "request_id" && name != "cwd_key" && name != "brief" && name != "checkout" && name != "args" && name != "wait_seconds" && name != "deadline_ms" && name != "expires_ms" && name != "start_by_ms" && name != "operator_authorized" && name != "successor_eligible" {
 				return hubOutboundMessage{}, reject
 			}
 		}
-		if (len(fields) < 6 || len(fields) > 11) || json.Unmarshal(fields["request_id"], &message.RequestID) != nil || json.Unmarshal(fields["cwd_key"], &message.CWDKey) != nil || json.Unmarshal(fields["brief"], &brief) != nil || json.Unmarshal(fields["brief"], &briefFields) != nil || (len(briefFields) != 1) || json.Unmarshal(fields["args"], &message.Args) != nil || message.Args == nil || json.Unmarshal(fields["wait_seconds"], &message.WaitSeconds) != nil {
+		if (len(fields) < 6 || len(fields) > 12) || json.Unmarshal(fields["request_id"], &message.RequestID) != nil || json.Unmarshal(fields["cwd_key"], &message.CWDKey) != nil || json.Unmarshal(fields["brief"], &brief) != nil || json.Unmarshal(fields["brief"], &briefFields) != nil || (len(briefFields) != 1) || json.Unmarshal(fields["args"], &message.Args) != nil || message.Args == nil || json.Unmarshal(fields["wait_seconds"], &message.WaitSeconds) != nil {
 			return hubOutboundMessage{}, reject
 		}
 		if raw, ok := briefFields["inline"]; ok {
@@ -3469,6 +3472,11 @@ func parseHubOutboundRejection(payload []byte) (hubOutboundMessage, hubOutboundR
 		}
 		if raw, ok := fields["operator_authorized"]; ok {
 			if json.Unmarshal(raw, &message.OperatorAuthorized) != nil || !message.OperatorAuthorized {
+				return hubOutboundMessage{}, reject
+			}
+		}
+		if raw, ok := fields["successor_eligible"]; ok {
+			if (string(raw) != "true" && string(raw) != "false") || json.Unmarshal(raw, &message.SuccessorEligible) != nil {
 				return hubOutboundMessage{}, reject
 			}
 		}

@@ -23,6 +23,8 @@ const (
 	spawnEnded
 	// spawnUnresolved is deadline_exceeded: the node may still run the job.
 	spawnUnresolved
+	// spawnReplaced follows a successor request for the same accepted work.
+	spawnReplaced
 )
 
 // spawnRequestStates is every state name the clients know. Today's hub
@@ -48,6 +50,8 @@ var spawnRequestStates = map[string]spawnStateKind{
 	"refused":   spawnRefused,
 	"given_up":  spawnEnded,
 	"cancelled": spawnEnded,
+	"lost":      spawnEnded,
+	"replaced":  spawnReplaced,
 }
 
 func classifySpawnState(state string) spawnStateKind {
@@ -67,6 +71,8 @@ func spawnStatusExit(record SpawnStatusRecord) int {
 		return exitWaitLost
 	case spawnUnresolved:
 		return exitStateConflict
+	case spawnReplaced:
+		return exitWaitTimeout
 	case spawnParked:
 		return exitWaitParked
 	}
@@ -79,7 +85,7 @@ func spawnStatusExit(record SpawnStatusRecord) int {
 // others are the design's terminal states that end without a pane.
 func spawnNeverLanded(state string) bool {
 	switch state {
-	case "failed", "refused", "given_up", "cancelled":
+	case "failed", "refused", "given_up", "cancelled", "lost", "replaced":
 		return true
 	}
 	return false

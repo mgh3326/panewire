@@ -10,12 +10,21 @@ import (
 )
 
 type Execution struct {
-	Receipt      ExecutionReceipt `json:"receipt"`
-	RC           int              `json:"rc"`
-	Stage        string           `json:"stage"`
-	StageMS      map[string]int64 `json:"stage_ms"`
-	Retryable    bool             `json:"retryable"`
-	FailureClass string           `json:"failure_class,omitempty"`
+	Receipt       ExecutionReceipt `json:"receipt"`
+	RC            int              `json:"rc"`
+	Stage         string           `json:"stage"`
+	StageMS       map[string]int64 `json:"stage_ms"`
+	Retryable     bool             `json:"retryable"`
+	SuccessorLost bool             `json:"successor_lost,omitempty"`
+	FailureClass  string           `json:"failure_class,omitempty"`
+}
+
+type hubSpawnEligibilityKey struct{}
+
+// WithHubLaunchFaultSuccessorEligibility marks a node spawn whose hub has
+// reserved the right to replace a cleaned launch fault with a successor.
+func WithHubLaunchFaultSuccessorEligibility(ctx context.Context, eligible bool) context.Context {
+	return context.WithValue(ctx, hubSpawnEligibilityKey{}, eligible)
 }
 
 func ErrorCode(err error) int {
@@ -58,6 +67,7 @@ func ExecuteNode(ctx context.Context, dir LaunchDir, brief, workspace, session, 
 		return result
 	}
 	s = bindNodeSpawn(s, dir, brief, workspace)
+	s.hubSuccessorEligible, _ = ctx.Value(hubSpawnEligibilityKey{}).(bool)
 	s.checkoutMode = checkoutMode
 	if !expiresAt.IsZero() {
 		s.hubExpiresAt = expiresAt
@@ -73,6 +83,7 @@ func ExecuteNode(ctx context.Context, dir LaunchDir, brief, workspace, session, 
 	a.ObserveRetryable = func(safe bool) { result.Retryable = safe }
 	err = a.Spawn(ctx, s)
 	result.RC = ErrorCode(err)
+	result.SuccessorLost = a.hubSpawnLost
 	var proof interface{ LaunchFailureClass() string }
 	if errors.As(err, &proof) {
 		result.FailureClass = proof.LaunchFailureClass()

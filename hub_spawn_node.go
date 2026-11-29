@@ -540,6 +540,9 @@ func (client *HubClient) sendSpawnStarted(ctx context.Context, peer *hubClientCo
 
 func (client *HubClient) sendSpawnResult(ctx context.Context, peer *hubClientConnection, result hubSpawnResult, extended bool) {
 	result = spawnResultForHub(result, peer.acceptsLaunchProof.Load(), peer.acceptsCheckoutSparse.Load(), peer.acceptsCheckoutBranch.Load())
+	if !peer.acceptsLaunchFaultSuccessor.Load() {
+		result.SuccessorLost = false
+	}
 	result = spawnStageMSForHub(result, peer.acceptsSpawnStageSubmit.Load())
 	result = spawnCheckoutStagesForHub(result, peer.acceptsSpawnStageCheckout.Load())
 	_ = peer.write(ctx, spawnResultWire(result, extended))
@@ -619,21 +622,22 @@ func spawnResultWire(result hubSpawnResult, extended bool) any {
 		}
 	}
 	return struct {
-		Receipt    *fleet.ExecutionReceipt `json:"receipt,omitempty"`
-		Type       string                  `json:"type"`
-		RequestID  string                  `json:"request_id"`
-		RC         int                     `json:"rc"`
-		JobID      string                  `json:"job_id"`
-		Pane       string                  `json:"pane"`
-		StdoutTail string                  `json:"stdout_tail"`
-		Error      string                  `json:"error,omitempty"`
-		StageMS    map[string]int64        `json:"stage_ms,omitempty"`
-		Stage      string                  `json:"stage,omitempty"`
-		Retryable  bool                    `json:"retryable,omitempty"`
+		Receipt       *fleet.ExecutionReceipt `json:"receipt,omitempty"`
+		Type          string                  `json:"type"`
+		RequestID     string                  `json:"request_id"`
+		RC            int                     `json:"rc"`
+		JobID         string                  `json:"job_id"`
+		Pane          string                  `json:"pane"`
+		StdoutTail    string                  `json:"stdout_tail"`
+		Error         string                  `json:"error,omitempty"`
+		StageMS       map[string]int64        `json:"stage_ms,omitempty"`
+		Stage         string                  `json:"stage,omitempty"`
+		Retryable     bool                    `json:"retryable,omitempty"`
+		SuccessorLost bool                    `json:"successor_lost,omitempty"`
 		// CheckoutMode is "sparse", "full" or "branch" for a spec checkout
 		// (hk 5098, hk 5118).
 		CheckoutMode string `json:"checkout_mode,omitempty"`
-	}{result.Receipt, "job.spawn.result", result.RequestID, result.RC, result.JobID, result.Pane, result.StdoutTail, result.Error, result.StageMS, result.Stage, result.Retryable, result.CheckoutMode}
+	}{result.Receipt, "job.spawn.result", result.RequestID, result.RC, result.JobID, result.Pane, result.StdoutTail, result.Error, result.StageMS, result.Stage, result.Retryable, result.SuccessorLost, result.CheckoutMode}
 }
 
 // runHubSpawn is the spawn path for a caller that did not come through
@@ -858,7 +862,8 @@ func (client *HubClient) runSpawnTarget(parent context.Context, message hubOutbo
 	if message.ExpiresMS > 0 {
 		expiresAt = time.UnixMilli(message.ExpiresMS)
 	}
-	output, execution := engine(runContext, launchDir, temporaryName, config.Workspace, config.HERDRSession, result.CheckoutMode, expiresAt, message.Args)
+	spawnCtx := fleet.WithHubLaunchFaultSuccessorEligibility(runContext, message.SuccessorEligible)
+	output, execution := engine(spawnCtx, launchDir, temporaryName, config.Workspace, config.HERDRSession, result.CheckoutMode, expiresAt, message.Args)
 	result.Receipt = &execution.Receipt
 	result.StdoutTail = output.tailString()
 	result.Pane, result.JobID = output.pane, output.jobID
@@ -869,15 +874,8 @@ func (client *HubClient) runSpawnTarget(parent context.Context, message hubOutbo
 		result.JobID = execution.Receipt.Job
 	}
 	result.RC, result.Stage, result.StageMS, result.Retryable = execution.RC, execution.Stage, execution.StageMS, execution.Retryable
-	if execution.RC != 0 && runContext.Err() != nil {
-		result.RC = 124
-		result.Error = "timeout"
-	} else if result.RC != 0 {
-		result.Error = "spawn_failed"
-		if execution.FailureClass == "harness_version" && result.RC == 70 {
-			result.Error = "launch_proof_failed"
-		}
-	}
+	result.SuccessorLost = execution.SuccessorLost
+	result.RC, result.Error = spawnExecutionFailure(execution.RC, runContext.Err(), execution.SuccessorLost, execution.FailureClass)
 	if result.RC == 0 {
 		return result
 	}
@@ -888,6 +886,19 @@ func (client *HubClient) runSpawnTarget(parent context.Context, message hubOutbo
 		detail = fmt.Sprintf("rc=%d stderr: %s", result.RC, utf8SuffixWithin(stderr, fleetEventMaxDetail-32))
 	}
 	return result
+}
+
+func spawnExecutionFailure(rc int, contextErr error, successorLost bool, failureClass string) (int, string) {
+	if rc == 0 {
+		return 0, ""
+	}
+	if contextErr != nil && !successorLost {
+		return 124, "timeout"
+	}
+	if failureClass == "harness_version" && rc == 70 {
+		return rc, "launch_proof_failed"
+	}
+	return rc, "spawn_failed"
 }
 
 // loginScreenAuthMessage is the AUTH_UNAVAILABLE line of a verified login-screen

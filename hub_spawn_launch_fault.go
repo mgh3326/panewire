@@ -2,8 +2,14 @@ package panewire
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
+
+	"github.com/mgh3326/panewire/internal/fleet"
 )
 
 // spawnLaunchFaultReason returns the stable fault code for a launch-stage host
@@ -32,6 +38,67 @@ func spawnLaunchFaultReason(result hubSpawnResult) (string, bool) {
 func spawnLaunchFaultRetryable(result hubSpawnResult) (string, bool) {
 	reason, fault := spawnLaunchFaultReason(result)
 	return reason, fault && result.Retryable
+}
+
+func launchFaultSuccessorEligible(task hubSpawnTask) bool {
+	if launchFaultRequestPinned(task) {
+		return false
+	}
+	if hubSpawnArg(task.Request.Args, "--author-family") != "" && firstNonEmptyString(hubSpawnArg(task.Request.Args, "--role"), "implementer") != "reviewer" {
+		return false
+	}
+	_, _, ok := quotaReplacementJob(task.Job)
+	return ok
+}
+
+func launchFaultRequestPinned(task hubSpawnTask) bool {
+	return spawnPinnedHost(task) != "" || firstNonEmptyString(hubSpawnArg(task.Request.Args, "--host"), "auto") != "auto"
+}
+
+func launchFaultSuccessorRequest(task hubSpawnTask, host string) (fleet.Submission, string, error) {
+	job, _, ok := quotaReplacementJob(task.Job)
+	if !ok {
+		return fleet.Submission{}, "", errors.New("launch fault successor limit reached")
+	}
+	next, err := quotaReplacementRequest(task.Request, task.Job, job, "", "", firstNonEmptyString(hubSpawnArg(task.Request.Args, "--role"), "implementer"))
+	if err != nil {
+		return fleet.Submission{}, "", err
+	}
+	next.RequestID = launchFaultSuccessorRequestID(task.Request.RequestID)
+	// This attempt never started the requested work. Keep its original brief;
+	// quotaReplacementRequest's continuation note is only valid after quota work.
+	next.Brief = task.Request.Brief
+	for _, flag := range []string{"--task", "--parent-job"} {
+		for i := slices.Index(next.Args, flag); i >= 0 && i+1 < len(next.Args); i = slices.Index(next.Args, flag) {
+			next.Args = slices.Delete(next.Args, i, i+2)
+		}
+	}
+	next.Args = append(next.Args, "--parent-job", task.Job)
+	if hubSpawnArg(next.Args, "--builder-job") != "" {
+		for _, flag := range []string{"--report", "--report-relative"} {
+			for i := slices.Index(next.Args, flag); i >= 0 && i+1 < len(next.Args); i = slices.Index(next.Args, flag) {
+				next.Args = slices.Delete(next.Args, i, i+2)
+			}
+		}
+		next.Args = append(next.Args, "--report-relative", job+"/report.md")
+	}
+	if hubSpawnArg(next.Args, "--report") == "" && hubSpawnArg(next.Args, "--report-relative") == "" {
+		next.Args = append(next.Args, "--report-relative", job+"/report.md")
+	}
+	next.Args = excludeHostArg(next.Args, host)
+	next.ParentJobExplicit = false
+	if _, err := fleet.ValidateSubmission(next); err != nil {
+		return fleet.Submission{}, "", err
+	}
+	return next, job, nil
+}
+
+func launchFaultSuccessorRequestID(parent string) string {
+	sum := sha256.Sum256([]byte("launch-fault-successor:" + parent))
+	sum[6] = sum[6]&0x0f | 0x40
+	sum[8] = sum[8]&0x3f | 0x80
+	raw := hex.EncodeToString(sum[:16])
+	return raw[:8] + "-" + raw[8:12] + "-" + raw[12:16] + "-" + raw[16:20] + "-" + raw[20:]
 }
 
 // emitLaunchFault sends one blocked event for the first request in each

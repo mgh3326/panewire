@@ -22,6 +22,9 @@ import (
 )
 
 type Spawn struct {
+	// hubSuccessorEligible is supplied only by the hub for an unpinned
+	// request within its bounded successor budget.
+	hubSuccessorEligible bool
 	// hubRetryHost is the host the hub's own verified-cleanup retry pinned,
 	// copied from Submission.RetryHost by ValidateSubmission. Nothing parses
 	// into it; validateContainment accepts exactly this host without an
@@ -922,6 +925,7 @@ func (a *App) taskLink(ctx context.Context, s Spawn, task client.Task, bypassed 
 	return nil
 }
 func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
+	a.hubSpawnLost = false
 	startedAdmission := time.Now()
 	admissionRecorded := false
 	defer func() {
@@ -1031,17 +1035,20 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 			// and no claim.
 			s.ParentFamily = s.AuthorFamily
 		default:
-			// A reviewer may name only the author's family: the author's job is
-			// not bound to the task (not launched through panewire), so there is
-			// nothing to inherit, and the pass runs as a top-level job.
-			if s.AuthorFamily == "" || (s.BuilderJob == "" && s.Role != "reviewer") || (s.BuilderJob != "" && !validID(s.BuilderJob)) || s.ParentJob != "" || s.Task == "" || s.Role != "reviewer" {
-				return fail(exitUsage, "--author-family and --builder-job go together (--author-family alone only with --role reviewer or consult), with --task, not --parent-job; a consult takes no --builder-job")
+			parentBoundReviewer := s.Role == "reviewer" && s.ParentJob != ""
+			// A top-level reviewer may name the author's family and builder job.
+			// A parent-linked reviewer successor keeps that metadata while its
+			// parent job supplies the predecessor lineage and task binding.
+			if s.AuthorFamily == "" || (s.BuilderJob == "" && s.Role != "reviewer") || (s.BuilderJob != "" && !validID(s.BuilderJob)) || s.ParentJob != "" && !parentBoundReviewer || s.Task == "" && !parentBoundReviewer || s.Role != "reviewer" {
+				return fail(exitUsage, "--author-family and --builder-job go together (--author-family alone only with --role reviewer or consult); a reviewer successor may pair them with --parent-job, otherwise use --task; a consult takes no --builder-job")
 			}
 			if s.BuilderJob != "" && s.Report == "" && s.ReportRelative == "" {
 				return fail(exitUsage, "--builder-job requires --report")
 			}
 			s.ParentFamily = s.AuthorFamily
-			s.Inherited = s.BuilderJob
+			if !parentBoundReviewer {
+				s.Inherited = s.BuilderJob
+			}
 		}
 	}
 	if s.ParentJob == "" && s.Task == "" {
@@ -1063,6 +1070,9 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 		s.Inherited = s.ParentJob
 		s.replacedRung = &j
 		authorFamily = a.jobBuilderFamily(j)
+		if s.Role == "reviewer" && s.AuthorFamily != "" {
+			authorFamily = s.AuthorFamily
+		}
 		if s.Owner == "" && !s.ownerOmitted {
 			s.Owner = j.Owner
 		}
@@ -1360,7 +1370,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 						a.warn("claim cleanup failed: %v", e)
 					}
 				}
-				if retrySafe {
+				if retrySafe && !a.hubSpawnLost {
 					a.markSpawnRetryable(context.WithoutCancel(ctx), s.Job)
 				}
 			}
@@ -1454,6 +1464,16 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 				if _, e := a.ledger().ReleaseQuotaPoolEpoch(cleanup, s.Job, pool, quotaEpoch, nil); e != nil {
 					retrySafe = false
 					a.warn("quota cleanup failed: %v", e)
+				}
+			}
+			if retrySafe && s.hubSuccessorEligible && SpawnRefusalCode(err.Error(), ErrorCode(err)) == "shell_start_fault" {
+				reason := "launch_fault(shell_start_fault)"
+				if e := a.MarkJobLostBecause(cleanup, s.Job, reason); e != nil {
+					retrySafe = false
+					a.jobRecordFailed(cleanup, s.Job, "launch_fault", e)
+				} else {
+					a.hubSpawnLost = true
+					_ = RecordJobEnded(cleanup, a.Jobs, s.Job, pane, reason)
 				}
 			}
 		}
