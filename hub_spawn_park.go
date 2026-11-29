@@ -10,31 +10,46 @@ import (
 	"time"
 
 	"github.com/mgh3326/panewire/internal/fleet"
+	"github.com/mgh3326/panewire/internal/parkreason"
 )
 
 // Parked requests and the re-placement back-off of the spawn queue (hk 4661;
 // hk design/2026-11-13/hub-owned-spawn-queue §2 parked, §3 rules 3 and 4,
 // §9a). See docs/hub-spawn-operations.md#parked.
 
-// The park reasons (design §2). Each names why no candidate can take the
-// request now, and which events wake it before its next_check_at.
+// The park reasons (design §2), the closed vocabulary of
+// internal/parkreason: each names why no candidate can take the request now,
+// which events wake it before its next_check_at, and whether a person must
+// clear it (hk 7319, decision 554 A). The root keeps these short names; the
+// package owns the codes, their classes and the page's filter.
 const (
-	spawnParkQuota            = "quota"
-	spawnParkLaunchBackoff    = "launch_backoff"
-	spawnParkPoolCap          = "pool_cap"
-	spawnParkHostFull         = "host_full"
-	spawnParkNoEligibleHost   = "no_eligible_host"
-	spawnParkNodeDisconnected = "node_disconnected"
+	spawnParkQuota            = parkreason.Quota
+	spawnParkLaunchBackoff    = parkreason.LaunchBackoff
+	spawnParkPoolCap          = parkreason.PoolCap
+	spawnParkHostFull         = parkreason.HostFull
+	spawnParkNoEligibleHost   = parkreason.NoEligibleHost
+	spawnParkNodeDisconnected = parkreason.NodeDisconnected
 	// spawnParkQuotaReset holds a request until a free limit's end time, which
 	// fits inside the request's time limit (hk 5358). Like launch_backoff it is
 	// timer-only: an event that wakes quota parks must not start the request on
 	// another pool before the wait it chose has run.
-	spawnParkQuotaReset = "quota_reset"
+	spawnParkQuotaReset = parkreason.QuotaReset
 	// spawnParkBranchInUse holds a request whose every tried host refused the
 	// successor branch as held by another worktree of its clone (hk 6702). The
 	// holder ends by itself only when it is a finished predecessor's clean
 	// checkout; otherwise a person frees the branch, so it is timer-only.
-	spawnParkBranchInUse = "branch_in_use"
+	spawnParkBranchInUse = parkreason.BranchInUse
+	// spawnParkHostNotAccepting names a host whose acceptance a person must
+	// change (on battery, no power report, the accepting override off), with the
+	// sub-reason in parentheses: host_not_accepting(on_battery).
+	// host_not_accepting(memory_pressure) clears by itself (hk 7319).
+	spawnParkHostNotAccepting = parkreason.HostNotAccepting
+	// spawnParkLoginMissing names a host whose pool agent is not signed in,
+	// with the pool in parentheses: login_missing(claude) (hk 7319).
+	spawnParkLoginMissing = parkreason.LoginMissing
+	// spawnParkLaunchFault names a host-pinned request that failed at launch on
+	// that host. hk 7321 produces it; hk 7319 defines the code and its class.
+	spawnParkLaunchFault = parkreason.LaunchFault
 )
 
 // The hub's spawn-queue defaults (design §9a, unmeasured). placement.json
@@ -140,6 +155,10 @@ func spawnParkReason(rc int, text string) string {
 			{spawnParkQuota, []string{"quota"}},
 			{spawnParkLaunchBackoff, []string{"launch_backoff"}},
 			{spawnParkBranchInUse, []string{"checkout_refused:branch_in_use"}},
+			{parkreason.HostNotAcceptingCode(parkreason.OnBattery), []string{"not_accepting(on_battery)"}},
+			{parkreason.HostNotAcceptingCode(parkreason.PowerUnknown), []string{"not_accepting(power_unknown)"}},
+			{parkreason.HostNotAcceptingCode(parkreason.OverrideOff), []string{"not_accepting(override_off)"}},
+			{parkreason.HostNotAcceptingCode(parkreason.MemoryPressure), []string{"not_accepting(memory_pressure)"}},
 		} {
 			for _, token := range c.tokens {
 				if strings.Contains(text, token) {
@@ -185,16 +204,41 @@ func spawnParkReasonFor(rc int, text string, tried []fleet.PlacementCandidateRec
 // spawnParkRefusalCodes maps the refusal codes a candidate record can carry to
 // the park reason each names. A code is matched by its prefix after the hub's
 // "hub_" mark is dropped, so a worktree path or a retry suffix after the code
-// names nothing.
+// names nothing. code maps a refusal that carries a detail to its park code;
+// nil keeps the row's own reason.
 var spawnParkRefusalCodes = []struct {
 	reason   string
 	prefixes []string
+	code     func(string) string
 }{
-	{spawnParkHostFull, []string{"task_slots_full", "active_jobs_max", "lanes_full"}},
-	{spawnParkNodeDisconnected, []string{"disconnected"}},
-	{spawnParkQuota, []string{"quota"}},
-	{spawnParkLaunchBackoff, []string{"launch_backoff"}},
-	{spawnParkBranchInUse, []string{"checkout_refused:branch_in_use"}},
+	{spawnParkHostFull, []string{"task_slots_full", "active_jobs_max", "lanes_full"}, nil},
+	{spawnParkNodeDisconnected, []string{"disconnected"}, nil},
+	{spawnParkQuota, []string{"quota"}, nil},
+	{spawnParkLaunchBackoff, []string{"launch_backoff"}, nil},
+	{spawnParkBranchInUse, []string{"checkout_refused:branch_in_use"}, nil},
+	{spawnParkHostNotAccepting, []string{"not_accepting("}, parkHostNotAcceptingCode},
+	{spawnParkLoginMissing, []string{"login_missing("}, parkLoginMissingCode},
+}
+
+// parkHostNotAcceptingCode maps a placement refusal not_accepting(<sub>) to the
+// park code host_not_accepting(<sub>). A refusal without a sub-reason names no
+// host change: the node's own acceptance clears by itself.
+func parkHostNotAcceptingCode(code string) string {
+	sub, _, ok := strings.Cut(strings.TrimPrefix(code, "not_accepting("), ")")
+	if !ok || strings.TrimSpace(sub) == "" {
+		return ""
+	}
+	return parkreason.HostNotAcceptingCode(strings.TrimSpace(sub))
+}
+
+// parkLoginMissingCode maps a placement refusal login_missing(<pool>) to the
+// park code of the same shape.
+func parkLoginMissingCode(code string) string {
+	pool, _, ok := strings.Cut(strings.TrimPrefix(code, "login_missing("), ")")
+	if !ok || strings.TrimSpace(pool) == "" {
+		return ""
+	}
+	return parkreason.LoginMissingCode(strings.TrimSpace(pool))
 }
 
 // spawnParkReasonOfRefusals names the park reasons the tried hosts' refusal
@@ -202,7 +246,7 @@ var spawnParkRefusalCodes = []struct {
 // (not_accepting, excluded_host) names nothing, and a mock lane is never
 // parked. With no named refusal the request has no candidate to wait for.
 func spawnParkReasonOfRefusals(tried []fleet.PlacementCandidateRecord) string {
-	named := make([]bool, len(spawnParkRefusalCodes))
+	named := make([]string, len(spawnParkRefusalCodes))
 	for _, candidate := range tried {
 		if candidate.Outcome == "chosen" {
 			continue
@@ -212,17 +256,28 @@ func spawnParkReasonOfRefusals(tried []fleet.PlacementCandidateRecord) string {
 			return ""
 		}
 		for i, row := range spawnParkRefusalCodes {
+			if named[i] != "" {
+				continue
+			}
 			for _, prefix := range row.prefixes {
-				if strings.HasPrefix(code, prefix) {
-					named[i] = true
+				if !strings.HasPrefix(code, prefix) {
+					continue
 				}
+				mapped := row.reason
+				if row.code != nil {
+					if mapped = row.code(code); mapped == "" {
+						continue
+					}
+				}
+				named[i] = mapped
+				break
 			}
 		}
 	}
 	var reasons []string
-	for i, row := range spawnParkRefusalCodes {
-		if named[i] {
-			reasons = append(reasons, row.reason)
+	for _, reason := range named {
+		if reason != "" {
+			reasons = append(reasons, reason)
 		}
 	}
 	if len(reasons) == 0 {
@@ -374,6 +429,9 @@ func (h *HubServer) wakeParkedSpawns(ctx context.Context, ticked bool) {
 // read each other, so next_check_ms goes first and park_reason reads it after:
 // a row that keeps its wake keeps it unchanged, a row that does not has just
 // been set to next, which the same test (next_check_ms>next) fails.
+// park_reason_since_ms goes first of all: it reads the old next_check_ms,
+// park_reason and park_since_ms in both dialects, so it can mirror whether the
+// reason set is kept (hk 7319).
 func (s *laneInboxStore) parkSpawn(parent context.Context, id string, attempt int, reason string, tried []hubSpawnTried, next, now time.Time) (bool, error) {
 	ctx, done := s.op(parent)
 	defer done()
@@ -389,7 +447,12 @@ func (s *laneInboxStore) parkSpawn(parent context.Context, id string, attempt in
 	if err != nil {
 		return false, err
 	}
-	result, err := tx.ExecContext(ctx, s.q(`UPDATE spawn_operations SET next_check_ms=CASE WHEN next_check_ms>? AND park_reason<>'' THEN next_check_ms ELSE ? END,park_reason=CASE WHEN next_check_ms>? AND park_reason<>'' THEN park_reason ELSE ? END,tried=?,park_priority=CASE WHEN park_since_ms=0 THEN -1 ELSE park_priority END,park_priority_failures=CASE WHEN park_since_ms=0 THEN 0 ELSE park_priority_failures END,park_since_ms=CASE WHEN park_since_ms=0 THEN `+s.dialect.castInt("?")+` ELSE park_since_ms END WHERE request_id=? AND attempt=? AND status='accepted' AND node_id IS NULL`), next.UnixMilli(), next.UnixMilli(), next.UnixMilli(), reason, string(rawTried), now.UnixMilli(), id, attempt)
+	result, err := tx.ExecContext(ctx, s.q(`UPDATE spawn_operations SET `+
+		`park_reason_since_ms=CASE WHEN next_check_ms>? AND park_reason<>'' AND park_since_ms>0 THEN park_reason_since_ms WHEN park_since_ms=0 OR park_reason<>? THEN ? ELSE park_reason_since_ms END,`+
+		`next_check_ms=CASE WHEN next_check_ms>? AND park_reason<>'' THEN next_check_ms ELSE ? END,`+
+		`park_reason=CASE WHEN next_check_ms>? AND park_reason<>'' THEN park_reason ELSE ? END,`+
+		`tried=?,park_priority=CASE WHEN park_since_ms=0 THEN -1 ELSE park_priority END,park_priority_failures=CASE WHEN park_since_ms=0 THEN 0 ELSE park_priority_failures END,park_since_ms=CASE WHEN park_since_ms=0 THEN `+s.dialect.castInt("?")+` ELSE park_since_ms END `+
+		`WHERE request_id=? AND attempt=? AND status='accepted' AND node_id IS NULL`), next.UnixMilli(), reason, now.UnixMilli(), next.UnixMilli(), next.UnixMilli(), next.UnixMilli(), reason, string(rawTried), now.UnixMilli(), id, attempt)
 	if err != nil {
 		return false, err
 	}
