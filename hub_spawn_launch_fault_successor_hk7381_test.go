@@ -289,4 +289,28 @@ func TestSuccessorIneligibleConsultDoesNotLookLikeLimitExhaustion_hk7381(t *test
 	}
 }
 
+func TestIneligibleConsultShellStartFaultStillRetriesNextHost_hk7381(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "", "parent")
+	task := launchFaultTask(t, h, 46, "")
+	for i, arg := range task.Request.Args {
+		if arg == "--role" {
+			task.Request.Args[i+1] = "consult"
+		}
+	}
+	task.Request.Args = append(task.Request.Args, "--author-family", "anthropic")
+	node := *task.Node
+	node.Args = append([]string(nil), task.Request.Args...)
+	node.SuccessorCapable = true
+	transport := directSpawnTransport{h: h, task: task}
+	result := shellStartFaultResult()
+	result.RequestID, result.CompletedAt = node.RequestID, timeRef(h.now())
+	if _, err := transport.settleNodeResult(t.Context(), node, result, false); err != nil {
+		t.Fatalf("settle consult shell fault: %v", err)
+	}
+	saved, err := h.inbox.store.spawnTask(t.Context(), task.Request.RequestID)
+	if err != nil || saved.Status == "failed" {
+		t.Fatalf("consult shell-fault status=%q err=%v, want next-host retry", saved.Status, err)
+	}
+}
+
 func timeRef(value time.Time) *time.Time { return &value }
