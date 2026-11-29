@@ -63,7 +63,8 @@ const (
 )
 
 // handoverNoticeID identifies one logical hand-over. Close retries share its
-// successor request id; a later hand-over after a refusal gets a new one.
+// successor request id; a hand-over for another stop gets a new one (the same
+// stop, once refused, gets none: stopHandedOverFailed, hk 7362).
 func handoverNoticeID(action poolAction) string {
 	return "pool-handover:" + action.Job + ":" + action.Data.Handover.Successor.RequestID
 }
@@ -258,6 +259,13 @@ func (h *HubServer) sweepImplementer(ctx context.Context, exhaustion poolExhaust
 // (hub_quota_handover.go, hk 5780), whose decision the node's manager made.
 func (h *HubServer) queueImplementerHandover(ctx context.Context, exhaustion poolExhaustion, task hubSpawnTask, prior fleet.Spawn, app *fleet.App, record map[string]any, taskID string, locked bool) poolJobResult {
 	const role = "implementer"
+	if failed, err := h.stopHandedOverFailed(ctx, task.Job, exhaustion); err != nil {
+		return poolJobSkip(role, "store_unavailable")
+	} else if failed {
+		// The stop's hand-over already failed and its owner was told once: the
+		// same stop gets no second row and no second notice (hk 7362).
+		return poolJobSkip(role, handedOverStopWhy)
+	}
 	notice := func(why string) poolJobResult { return h.refuseAnnouncedHandover(ctx, exhaustion, task, role, why) }
 	newJob, n, ok := quotaReplacementJob(task.Job)
 	if !ok {
@@ -282,6 +290,48 @@ func (h *HubServer) queueImplementerHandover(ctx context.Context, exhaustion poo
 		return poolJobSkip(role, "handover_not_queued")
 	}
 	return poolJobResult{action: poolJobQueued, role: role}
+}
+
+// handedOverStopWhy is the skip reason of a stop whose hand-over already failed
+// (hk 7362): nothing is queued, no owner notice is sent, and an announced stop
+// is settled, so the node stops sending it.
+const handedOverStopWhy = "stop_handed_over_failed"
+
+// stopHandedOverFailed reports whether a hand-over of job for this stop already
+// failed (hk 7362). The stop is its quota window: pool, cause, account and
+// reset. An announced stop also carries the pane state sequence it was seen in:
+// two sequences that differ are two stops, so a stop after the pane resumed is
+// decided afresh. A sweep, or a row made by one, reads no pane state and
+// matches its window. The failed row is stored durably, so a restart does not
+// restart the loop.
+func (h *HubServer) stopHandedOverFailed(ctx context.Context, job string, exhaustion poolExhaustion) (bool, error) {
+	rows, err := h.inbox.store.poolActionsOf(ctx, job)
+	if err != nil {
+		return false, err
+	}
+	reset := exhaustionResetUnix(exhaustion)
+	for _, row := range rows {
+		handover := row.Data.Handover
+		if row.Data.Kind != poolActionKindHandover || handover == nil || handover.Outcome != handoverFailed {
+			continue
+		}
+		if handover.Pool != exhaustion.Pool || handover.Cause != exhaustion.Cause || handover.Account != exhaustion.Account || handover.Reset != reset {
+			continue
+		}
+		if handover.StopSeq == nil || exhaustion.StopSeq == nil || *handover.StopSeq == *exhaustion.StopSeq {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// exhaustionResetUnix is the reset a hand-over row stores: unix seconds, zero
+// when the exhaustion names none.
+func exhaustionResetUnix(exhaustion poolExhaustion) int64 {
+	if exhaustion.Reset.IsZero() {
+		return 0
+	}
+	return exhaustion.Reset.Unix()
 }
 
 // nodeResumes is how many quota-stop resumes host's node recorded for job,
@@ -513,11 +563,7 @@ func (h *HubServer) prepareHandover(ctx context.Context, exhaustion poolExhausti
 	if label := hubSpawnArg(request.Args, "-l"); label != "" && !fleet.ValidAgentName(label) {
 		return nil, "invalid_label", false
 	}
-	reset := int64(0)
-	if !exhaustion.Reset.IsZero() {
-		reset = exhaustion.Reset.Unix()
-	}
-	return &poolHandover{Successor: request, Job: newJob, Pool: exhaustion.Pool, Cause: exhaustion.Cause, Reset: reset, Account: exhaustion.Account,
+	return &poolHandover{Successor: request, Job: newJob, Pool: exhaustion.Pool, Cause: exhaustion.Cause, Reset: exhaustionResetUnix(exhaustion), Account: exhaustion.Account,
 		Task: taskID, Cwd: probe.row.Cwd, Branch: read.Branch, Snapshot: snapshot, StopSeq: exhaustion.StopSeq, StopEvent: exhaustion.StopEvent, Attempt: exhaustion.StopAttempt}, "", false
 }
 

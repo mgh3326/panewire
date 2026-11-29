@@ -523,6 +523,26 @@ func (h *HubServer) withdrawHandover(ctx context.Context, action poolAction) err
 	return h.noticeWithdrawnHandover(ctx, action)
 }
 
+// handoverFailureAdvice tells the owner what a failed hand-over leaves them to
+// do (hk 7362): the rule the node named, what it left open, and that the hub
+// does not retry the same stop.
+func handoverFailureAdvice(reason string) string {
+	const retry = "The hub will not retry this stop: end the job or respawn it."
+	switch reason {
+	case handoverPaneChanged:
+		return "The pane changed state before the close, so it was left open. Look at it first. " + retry
+	case handoverQuestionOpen:
+		return "The job's pane has an open question, so it was left open. Answer the question first. " + retry
+	case handoverDirty, handoverUnpushed:
+		return "The worktree changed before the close, so the pane was left open. Commit and push the work first. " + retry
+	case handoverJobMissing:
+		return "The job's directory is gone, so nothing was closed. Check whether the job needs a respawn."
+	case "stop_seq_unsupported":
+		return "The node was downgraded during the close, so the pane may still be open. " + retry
+	}
+	return "The pane was left open. " + retry
+}
+
 func (h *HubServer) noticeWithdrawnHandover(ctx context.Context, action poolAction) error {
 	handover := action.Data.Handover
 	eventID := handoverNoticeID(action)
@@ -530,7 +550,7 @@ func (h *HubServer) noticeWithdrawnHandover(ctx context.Context, action poolActi
 	if err != nil || owned {
 		return err
 	}
-	text := fmt.Sprintf("[panewire] hand-over of %s failed (%s): %s", action.Job, handover.Reason, action.Data.Text)
+	text := fmt.Sprintf("[panewire] hand-over of %s failed (%s): %s %s", action.Job, handover.Reason, action.Data.Text, handoverFailureAdvice(handover.Reason))
 	result := h.relayLaneEventContext(ctx, hubJobEventPayload{EventID: eventID, JobID: laneEventTransportID(action.Data.Owner, eventID), OwnerLane: action.Data.Owner, NotifyType: "info", Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1, Notice: ownerNoticeFor(action.Job, "hand_over_failed", true)}, nil)
 	if result.ID == 0 || result.PersistFailed {
 		return errors.New("owner notice unavailable")

@@ -120,7 +120,7 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 		result = h.queueImplementerHandover(ctx, exhaustion, holder, prior, app, record, taskID, true)
 	}
 	h.logger.Info("quota-stop implementer hand-over", "job", event.JobID, "node", machine, "action", result.action, "reason", result.why)
-	if result.acted() || result.why == "already_replaced" {
+	if result.acted() || result.why == "already_replaced" || result.why == handedOverStopWhy {
 		return quotaStopSettled
 	}
 	return quotaStopRetry
