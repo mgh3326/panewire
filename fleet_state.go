@@ -354,6 +354,13 @@ func fleetStateBody(message FleetStateMessage) string {
 		// last_seen advances every heartbeat; only connectivity is a change.
 		body.Publisher = &FleetStatePublisher{Connected: message.Publisher.Connected}
 	}
+	if message.Load != nil {
+		// power_reported_at advances on every heartbeat that carries host_signals,
+		// as last_seen does; only the power source and the refusal are changes.
+		load := *message.Load
+		load.PowerReportedAt = nil
+		body.Load = &load
+	}
 	encoded, _ := json.Marshal(body)
 	return string(encoded)
 }

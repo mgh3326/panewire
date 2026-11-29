@@ -2,6 +2,7 @@ package panewire
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -310,5 +311,94 @@ func TestBatterySpawnSwitchShowsPowerOnNodesAndLoad_t7278(t *testing.T) {
 		if _, has := fields[key]; !has {
 			t.Fatalf("nodes entry lacks %s: %s", key, raw)
 		}
+	}
+}
+
+// A switch file the loader would refuse is never written: a change that would
+// exceed batterySpawnMaxBytes is refused with 409 and nothing is stored, so the
+// hub restarts from the file it has. Without the bound, the POST that passes the
+// limit is persisted and the next NewHubServer fails.
+func TestBatterySpawnSwitchFileStaysLoadable_t7278(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "battery-spawn.json")
+	config := HubServerConfig{Tokens: map[string]string{"operator": "op"}, BatterySpawnPath: path}
+	h, err := NewHubServer(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := 0
+	refused := ""
+	for i := range 200 {
+		machine := fmt.Sprintf("m%062d", i) // 63 characters: the longest id the pattern allows
+		req := httptest.NewRequest(http.MethodPost, "/v1/nodes/"+machine+"/battery-spawn", strings.NewReader(`{"allow":true}`))
+		req.Header.Set("Authorization", "Bearer op")
+		w := httptest.NewRecorder()
+		h.Handler().ServeHTTP(w, req)
+		if w.Code == http.StatusConflict {
+			refused = machine
+			break
+		}
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", machine, w.Code, w.Body.String())
+		}
+		accepted++
+	}
+	if refused == "" || accepted == 0 {
+		t.Fatalf("the limit was never reached: accepted=%d refused=%q", accepted, refused)
+	}
+	if h.batterySpawnAllowedLocked(refused) {
+		t.Fatal("a refused switch was stored")
+	}
+	restarted, err := NewHubServer(config)
+	if err != nil {
+		t.Fatalf("the hub would not restart from its own switch file: %v", err)
+	}
+	if len(restarted.batterySpawn) != accepted {
+		t.Fatalf("restarted with %d switches, accepted %d", len(restarted.batterySpawn), accepted)
+	}
+}
+
+// An off switch is not stored: the file and the map list only machines that are on.
+func TestBatterySpawnSwitchOffIsNotKept_t7278(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "battery-spawn.json")
+	h, err := NewHubServer(HubServerConfig{Tokens: map[string]string{"operator": "op"}, BatterySpawnPath: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{`{"allow":true}`, `{"allow":false}`} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/nodes/mac-work/battery-spawn", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer op")
+		w := httptest.NewRecorder()
+		h.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", body, w.Code, w.Body.String())
+		}
+	}
+	if _, kept := h.batterySpawn["mac-work"]; kept {
+		t.Fatal("an off switch is kept in memory")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "mac-work") {
+		t.Fatalf("an off switch is in the file: %s", raw)
+	}
+}
+
+// power_reported_at moves on every heartbeat that carries host_signals, so it is
+// not a change in the load value; the power source and the refusal are.
+func TestFleetStateLoadBodyIgnoresPowerReportTime_t7278(t *testing.T) {
+	at := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	load := func(reported time.Time, source, refusal string) FleetStateMessage {
+		return FleetStateMessage{Host: "mac-work", Kind: fleetStateKindLoad, Load: &FleetStateLoad{PowerSource: source, PowerRefusal: refusal, PowerReportedAt: powerReportedAt(reported)}}
+	}
+	if fleetStateBody(load(at, "battery", "on_battery")) != fleetStateBody(load(at.Add(10*time.Second), "battery", "on_battery")) {
+		t.Fatal("a later report time changed the load body")
+	}
+	if fleetStateBody(load(at, "battery", "on_battery")) == fleetStateBody(load(at, "ac", "")) {
+		t.Fatal("a power source change did not change the load body")
+	}
+	if fleetStateBody(load(at, "battery", "on_battery")) == fleetStateBody(load(at, "battery", "")) {
+		t.Fatal("a refusal change did not change the load body")
 	}
 }

@@ -65,12 +65,11 @@ func (h *HubServer) batterySpawnAllowedLocked(machine string) bool {
 	return h.batterySpawn[machine]
 }
 
-// persistBatterySpawnLocked rewrites the switch file from next. The caller holds
-// h.mu. With no path the switches are held in memory only.
-func (h *HubServer) persistBatterySpawnLocked(next map[string]bool) error {
-	if h.batterySpawnPath == "" {
-		return nil
-	}
+// batterySpawnEncode is the switch file for next: the machines whose switch is
+// on, sorted. The write side measures it against batterySpawnMaxBytes, the
+// bound the loader enforces, so a change the loader would refuse is never
+// written.
+func batterySpawnEncode(next map[string]bool) ([]byte, error) {
 	machines := []string{}
 	for machine, on := range next {
 		if on {
@@ -80,9 +79,18 @@ func (h *HubServer) persistBatterySpawnLocked(next map[string]bool) error {
 	slices.Sort(machines)
 	b, err := json.Marshal(batterySpawnFile{AllowOnBattery: machines})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return replaceFileAtomically(h.batterySpawnPath, ".battery-spawn-*", append(b, '\n'), 0600)
+	return append(b, '\n'), nil
+}
+
+// persistBatterySpawnLocked writes the encoded switch file. The caller holds
+// h.mu. With no path the switches are held in memory only.
+func (h *HubServer) persistBatterySpawnLocked(out []byte) error {
+	if h.batterySpawnPath == "" {
+		return nil
+	}
+	return replaceFileAtomically(h.batterySpawnPath, ".battery-spawn-*", out, 0600)
 }
 
 // handleBatterySpawn sets one machine's battery spawn switch. The body is
@@ -119,8 +127,26 @@ func (h *HubServer) handleBatterySpawn(writer http.ResponseWriter, request *http
 	for key, on := range h.batterySpawn {
 		next[key] = on
 	}
-	next[machine] = allow
-	if err := h.persistBatterySpawnLocked(next); err != nil {
+	if allow {
+		next[machine] = true
+	} else {
+		// An off switch is not kept: the file lists only the machines that are on.
+		delete(next, machine)
+	}
+	out, err := batterySpawnEncode(next)
+	if err != nil {
+		h.mu.Unlock()
+		http.Error(writer, "battery spawn switch unavailable", http.StatusInternalServerError)
+		return
+	}
+	// A file the loader would refuse at the next start is never written, so the
+	// hub always restarts; the change is refused and nothing is stored.
+	if len(out) > batterySpawnMaxBytes {
+		h.mu.Unlock()
+		http.Error(writer, "battery spawn switch limit reached", http.StatusConflict)
+		return
+	}
+	if err := h.persistBatterySpawnLocked(out); err != nil {
 		h.mu.Unlock()
 		http.Error(writer, "battery spawn switch unavailable", http.StatusInternalServerError)
 		return
