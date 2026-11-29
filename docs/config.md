@@ -722,11 +722,12 @@ The hub's spawn-queue numbers are `placement.json` keys too, not
 | `spawn_backoff_max_seconds` | `600` | Cap of that back-off, re-applied after the spread. |
 | `spawn_wake_batch` | `8` | How many parked requests one timer tick wakes on an event. |
 | `spawn_park_notice_seconds` | `1800` | How long a request's wait must last while it is parked before an urgent request (its `--urgency` flag, else hk priority 1 or 2) tells its owner lane once, with the reason, since when, the next check and what would unpark it. A P3 wait is never told. |
+| `spawn_park_desk_notice_seconds` | `120` | How long a needs-person reason set must persist before the hub sends one `SPAWN_NEEDS_PERSON` line to `operator-desk`. Urgent requests use `blocked`; all others use `info`. |
 
 Every value is unmeasured; 0 or absent keeps the default. See
 [hub-spawn-operations.md](hub-spawn-operations.md#parked-notice) for the
-notice's one-per-reason rule, its durable marker and how a hub restart treats
-it.
+notices' one-per-reason rule, durable markers and how a hub restart treats
+them.
 
 `[placement.shadow]` and `[placement.capability.<class>]` tune the placement
 shadow comparison, which records how other rankings would have ordered the

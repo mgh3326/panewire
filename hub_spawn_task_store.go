@@ -200,11 +200,13 @@ type hubSpawnTask struct {
 	// bound task's hk priority read for that wait (-1: not read yet). The
 	// durable owner-notice marker (hk 4662) is ParkJudgedReason — the park
 	// reason set the pass last judged — and ParkNoticeAt, when the owner was
-	// told, so a restart never repeats a notice and never loses one.
-	ParkSince        time.Time
-	ParkPriority     int
-	ParkNoticeAt     time.Time
-	ParkJudgedReason string
+	// told. ParkDeskNoticeReason is the needs-person desk-notice marker (hk
+	// 7320). Both key their durable judgement by reason set across restarts.
+	ParkSince            time.Time
+	ParkPriority         int
+	ParkNoticeAt         time.Time
+	ParkJudgedReason     string
+	ParkDeskNoticeReason string
 	// ParkReasonSince is when the current park reason set started: the wait
 	// start on the first park, then the moment the stored set changed. The
 	// fleet page's "since" reads it (hk 7319).
@@ -330,8 +332,9 @@ func (s *laneInboxStore) ensureSpawnTasks() error {
 	// 0030), and bound_machine and exclusive are hk 6433's (postgres: 0041,
 	// mysql: 0037), open_dispatches and queued_spawns are hk 7125's
 	// (postgres: 0048, mysql: 0045), and park_reason_since_ms is hk 7319's
-	// (postgres: 0049, mysql: 0046).
-	for _, column := range []string{`placed_ms BIGINT NOT NULL DEFAULT 0`, `claimed_ms BIGINT NOT NULL DEFAULT 0`, `exclusions TEXT NOT NULL DEFAULT '[]'`, `claimed_host TEXT NOT NULL DEFAULT ''`, `refresh_waits TEXT NOT NULL DEFAULT '[]'`, `tried TEXT NOT NULL DEFAULT '[]'`, `expires_ms BIGINT NOT NULL DEFAULT 0`, `conditions_met_ms BIGINT NOT NULL DEFAULT 0`, `condition_result TEXT NOT NULL DEFAULT ''`, `park_reason TEXT NOT NULL DEFAULT ''`, `next_check_ms BIGINT NOT NULL DEFAULT 0`, `failed_attempts INTEGER NOT NULL DEFAULT 0`, `claim_result TEXT NOT NULL DEFAULT ''`, `park_since_ms BIGINT NOT NULL DEFAULT 0`, `park_priority INTEGER NOT NULL DEFAULT -1`, `park_notice_ms BIGINT NOT NULL DEFAULT 0`, `park_judged_reason TEXT NOT NULL DEFAULT ''`, `park_priority_failures INTEGER NOT NULL DEFAULT 0`, `placed_account_key TEXT NOT NULL DEFAULT ''`, `placed_attempt INTEGER NOT NULL DEFAULT 0`, `task_fail_notice_ms BIGINT NOT NULL DEFAULT 0`, `task_fail_retry_ms BIGINT NOT NULL DEFAULT 0`, `replaced_from TEXT`, `replaced_reason TEXT NOT NULL DEFAULT ''`, `start_receipt_ms BIGINT NOT NULL DEFAULT 0`, `trace_history TEXT NOT NULL DEFAULT '[]'`, `bound_machine TEXT NOT NULL DEFAULT ''`, `exclusive INTEGER NOT NULL DEFAULT 0`, `open_dispatches INTEGER NOT NULL DEFAULT -1`, `queued_spawns INTEGER NOT NULL DEFAULT -1`, `park_reason_since_ms BIGINT NOT NULL DEFAULT 0`} {
+	// (postgres: 0049, mysql: 0046); park_desk_notice_reason is hk 7320's
+	// (postgres: 0050, mysql: 0047).
+	for _, column := range []string{`placed_ms BIGINT NOT NULL DEFAULT 0`, `claimed_ms BIGINT NOT NULL DEFAULT 0`, `exclusions TEXT NOT NULL DEFAULT '[]'`, `claimed_host TEXT NOT NULL DEFAULT ''`, `refresh_waits TEXT NOT NULL DEFAULT '[]'`, `tried TEXT NOT NULL DEFAULT '[]'`, `expires_ms BIGINT NOT NULL DEFAULT 0`, `conditions_met_ms BIGINT NOT NULL DEFAULT 0`, `condition_result TEXT NOT NULL DEFAULT ''`, `park_reason TEXT NOT NULL DEFAULT ''`, `next_check_ms BIGINT NOT NULL DEFAULT 0`, `failed_attempts INTEGER NOT NULL DEFAULT 0`, `claim_result TEXT NOT NULL DEFAULT ''`, `park_since_ms BIGINT NOT NULL DEFAULT 0`, `park_priority INTEGER NOT NULL DEFAULT -1`, `park_notice_ms BIGINT NOT NULL DEFAULT 0`, `park_judged_reason TEXT NOT NULL DEFAULT ''`, `park_priority_failures INTEGER NOT NULL DEFAULT 0`, `placed_account_key TEXT NOT NULL DEFAULT ''`, `placed_attempt INTEGER NOT NULL DEFAULT 0`, `task_fail_notice_ms BIGINT NOT NULL DEFAULT 0`, `task_fail_retry_ms BIGINT NOT NULL DEFAULT 0`, `replaced_from TEXT`, `replaced_reason TEXT NOT NULL DEFAULT ''`, `start_receipt_ms BIGINT NOT NULL DEFAULT 0`, `trace_history TEXT NOT NULL DEFAULT '[]'`, `bound_machine TEXT NOT NULL DEFAULT ''`, `exclusive INTEGER NOT NULL DEFAULT 0`, `open_dispatches INTEGER NOT NULL DEFAULT -1`, `queued_spawns INTEGER NOT NULL DEFAULT -1`, `park_reason_since_ms BIGINT NOT NULL DEFAULT 0`, `park_desk_notice_reason TEXT NOT NULL DEFAULT ''`} {
 		if _, err := s.db.ExecContext(ctx, `ALTER TABLE spawn_operations ADD COLUMN `+column); err != nil {
 			if err := ignoreDuplicateColumn(err); err != nil {
 				return err
@@ -1005,13 +1008,13 @@ func queueSpawnNoticeRows(ctx context.Context, s *laneInboxStore, tx *sql.Tx, ta
 
 func scanSpawnTask(row interface{ Scan(...any) error }) (hubSpawnTask, error) {
 	var task hubSpawnTask
-	var payload, result, node, exclusions, refreshWaits, conditionResult, claimResult, parkJudgedReason, placedAccountKey, tried string
+	var payload, result, node, exclusions, refreshWaits, conditionResult, claimResult, parkJudgedReason, parkDeskNoticeReason, placedAccountKey, tried string
 	var created, deadline, lastRun, placed, expires, conditionsMet, nextCheck, parkSince, parkNoticeAt, placedAttempt int64
 	var replacedFrom sql.NullString
 	var replacedReason string
 	var openDispatches, queuedSpawns int
 	var parkReasonSince int64
-	err := row.Scan(&task.Job, &task.Owner, &payload, &task.Status, &created, &deadline, &node, &result, &task.Attempt, &lastRun, &placed, &exclusions, &task.ClaimedHost, &refreshWaits, &expires, &conditionsMet, &conditionResult, &task.ParkReason, &nextCheck, &task.FailedAttempts, &claimResult, &parkSince, &task.ParkPriority, &parkNoticeAt, &parkJudgedReason, &task.ParkPriorityFailures, &placedAccountKey, &placedAttempt, &replacedFrom, &tried, &replacedReason, &openDispatches, &queuedSpawns, &parkReasonSince)
+	err := row.Scan(&task.Job, &task.Owner, &payload, &task.Status, &created, &deadline, &node, &result, &task.Attempt, &lastRun, &placed, &exclusions, &task.ClaimedHost, &refreshWaits, &expires, &conditionsMet, &conditionResult, &task.ParkReason, &nextCheck, &task.FailedAttempts, &claimResult, &parkSince, &task.ParkPriority, &parkNoticeAt, &parkJudgedReason, &task.ParkPriorityFailures, &placedAccountKey, &placedAttempt, &replacedFrom, &tried, &replacedReason, &openDispatches, &queuedSpawns, &parkReasonSince, &parkDeskNoticeReason)
 	if err != nil {
 		return task, err
 	}
@@ -1023,6 +1026,7 @@ func scanSpawnTask(row interface{ Scan(...any) error }) (hubSpawnTask, error) {
 		task.PlacedAttempt = int(placedAttempt)
 	}
 	task.ParkJudgedReason = parkJudgedReason
+	task.ParkDeskNoticeReason = parkDeskNoticeReason
 	if tried != "" {
 		if err := json.Unmarshal([]byte(tried), &task.Tried); err != nil {
 			return task, err
@@ -1203,7 +1207,7 @@ func spawnTaskColumnsOf(alias string) string {
 	return strings.Join(columns, ",")
 }
 
-const spawnTaskColumns = `job,owner,payload,status,created_ms,deadline_ms,node_payload,result,attempt,last_run_ms,placed_ms,exclusions,claimed_host,refresh_waits,expires_ms,conditions_met_ms,condition_result,park_reason,next_check_ms,failed_attempts,claim_result,park_since_ms,park_priority,park_notice_ms,park_judged_reason,park_priority_failures,placed_account_key,placed_attempt,replaced_from,tried,replaced_reason,open_dispatches,queued_spawns,park_reason_since_ms`
+const spawnTaskColumns = `job,owner,payload,status,created_ms,deadline_ms,node_payload,result,attempt,last_run_ms,placed_ms,exclusions,claimed_host,refresh_waits,expires_ms,conditions_met_ms,condition_result,park_reason,next_check_ms,failed_attempts,claim_result,park_since_ms,park_priority,park_notice_ms,park_judged_reason,park_priority_failures,placed_account_key,placed_attempt,replaced_from,tried,replaced_reason,open_dispatches,queued_spawns,park_reason_since_ms,park_desk_notice_reason`
 
 func (s *laneInboxStore) spawnTask(parent context.Context, id string) (hubSpawnTask, error) {
 	ctx, done := s.op(parent)

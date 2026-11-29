@@ -99,6 +99,35 @@ func Detail(code string) string {
 	return strings.TrimSpace(detail)
 }
 
+// Clears describes the action or event that clears a needs-person code. The
+// text is a single-line field value for the operator-desk notice.
+func Clears(code string) string {
+	switch Base(code) {
+	case HostNotAccepting:
+		switch Detail(code) {
+		case OnBattery:
+			return "power_connected_or_battery_switch_on"
+		case PowerUnknown:
+			return "node_reports_power"
+		case OverrideOff:
+			return "accepting_override_on"
+		}
+	case LoginMissing:
+		if pool := Detail(code); pool != "" {
+			return "pool_agent_signs_in"
+		}
+	case NodeDisconnected:
+		return "node_reconnects_or_person_unparks"
+	case BranchInUse:
+		return "holding_worktree_ends_or_person_unparks"
+	case LaunchFault:
+		if Detail(code) != "" {
+			return "host_repaired_or_person_unparks"
+		}
+	}
+	return "person_unparks"
+}
+
 // ClassOf answers the class of one code that has held for age (the time since
 // its reason set started). A code outside the closed set, or a known code
 // without the detail its page label needs, is self-clearing: a park the page
