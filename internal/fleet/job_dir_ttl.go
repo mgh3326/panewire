@@ -723,7 +723,9 @@ func (a *App) jobDirArtifacts(ctx context.Context, root, dir string, j Job, rec 
 	if reason != "" {
 		return reason
 	}
-	reports = supersededReportDrafts(reports, j.Events)
+	if draft := filepath.Join(root, j.ID, jobDirDraftReport); supersededDraft(ctx, filepath.Join(root, j.ID), j.ID, j.Events, recorded) {
+		reports = slices.DeleteFunc(reports, func(p string) bool { return p == draft })
+	}
 	if reason = jobDirReports(ctx, reports, j.ID); reason != "" {
 		return reason
 	}
@@ -736,44 +738,63 @@ func (a *App) jobDirArtifacts(ctx context.Context, root, dir string, j Job, rec 
 }
 
 // jobDirDraftReport is the draft a job writes beside its report. It matches
-// report*.md like any report, so jobDirReportFiles lists it, but hk never
-// holds it unless done published it.
+// report*.md like any report, so jobDirReportFiles lists it; hk holds it only
+// when done published it.
 const jobDirDraftReport = "report.draft.md"
 
-// supersededReportDrafts drops a report.draft.md that the job's own ledger
-// shows superseded (hk 7214): a report file newer than the draft whose sha256
-// a job.report_published receipt names. The report that replaced the draft is
-// still confirmed in hk by jobDirReports; only the draft's own check goes. A
-// draft newer than every published report, or with no published report
-// beside it, stays in reports and keeps the dir as report-unconfirmed.
-func supersededReportDrafts(reports []string, events []Event) []string {
-	draft := ""
-	for _, path := range reports {
-		if filepath.Base(path) == jobDirDraftReport {
-			draft = path
-		}
-	}
-	if draft == "" {
-		return reports
-	}
-	draftInfo, err := os.Lstat(draft)
+// supersededDraft reports whether the job's report.draft.md is superseded
+// (hk 7214). The job's ledger holds a job.report_published receipt for a report
+// written after the draft's last write, and hk holds that report at its
+// content-addressed key. The published report needs no file on disk: done
+// removes a pinned report, so the receipt and hk are the proof. A draft the job
+// named anywhere (a completion, escalation, spawn or submission report, or a
+// receipt for its bytes) is never superseded: it may be the only copy of an
+// announced report, and hk's answer for it is what the gate asks.
+func supersededDraft(ctx context.Context, real, id string, events []Event, recorded []any) bool {
+	draft := filepath.Join(real, jobDirDraftReport)
+	info, err := os.Lstat(draft)
 	if err != nil {
-		return reports
+		return false
 	}
-	for _, path := range reports {
-		if path == draft {
-			continue
-		}
-		info, err := os.Lstat(path)
-		if err != nil || !info.ModTime().After(draftInfo.ModTime()) {
-			continue
-		}
-		if _, sum, err := hashFile(path); err != nil || publishedDocument(events, sum) == "" {
-			continue
-		}
-		return slices.DeleteFunc(slices.Clone(reports), func(p string) bool { return p == draft })
+	_, sum, err := hashFile(draft)
+	if err != nil || jobDirNamesFile(events, recorded, draft, sum) {
+		return false
 	}
-	return reports
+	for _, ev := range events {
+		if ev.Kind != eventReportPublished || !ev.when.After(info.ModTime()) {
+			continue
+		}
+		published := str(ev.Payload, "report_sha256")
+		if published == "" || strings.EqualFold(published, sum) || str(ev.Payload, "document") != reportDocumentKey(id, published) {
+			continue
+		}
+		if got, reason := hkDocumentSHA(ctx, reportDocumentKey(id, published), "report-unconfirmed"); reason == "" && strings.EqualFold(got, published) {
+			return true
+		}
+	}
+	return false
+}
+
+// jobDirNamesFile reports whether the ledger or a recorded report path names
+// the draft: by its path, its file name, or its sha256.
+func jobDirNamesFile(events []Event, recorded []any, draft, sum string) bool {
+	named := func(v any) bool {
+		s, ok := v.(string)
+		return ok && (s == draft || filepath.Base(s) == jobDirDraftReport || strings.EqualFold(s, sum))
+	}
+	for _, ev := range events {
+		for _, v := range ev.Payload {
+			if named(v) {
+				return true
+			}
+		}
+	}
+	for _, v := range recorded {
+		if named(v) {
+			return true
+		}
+	}
+	return false
 }
 
 // jobDirReportFiles lists the report files in dir (named id, under the real

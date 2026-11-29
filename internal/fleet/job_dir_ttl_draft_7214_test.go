@@ -10,13 +10,12 @@ import (
 	"time"
 )
 
-// hk 7214: a report.draft.md a job wrote beside the report it published keeps
-// its dir as report-unconfirmed, because hk never held the draft. The draft is
-// superseded when the job's own ledger shows a report it published
-// (job.report_published naming that file's sha256) that is newer than the
-// draft. Only then does the draft stop blocking deletion; the published report
-// is still confirmed in hk, as before. A draft newer than the published report,
-// or with no published receipt beside it, still keeps the dir.
+// hk 7214: a report.draft.md a job wrote and never published keeps its dir as
+// report-unconfirmed. It is superseded when the job's ledger holds a
+// job.report_published receipt for a report written after the draft's last
+// write, and hk holds that report. The report need not be on disk: done removes
+// a pinned report. A draft the job named anywhere (an announced completion, a
+// spawn or submission report) is never superseded.
 
 func (r *ttlRig) publishedReceipt(id string, body []byte) {
 	r.t.Helper()
@@ -36,14 +35,23 @@ func (r *ttlRig) setMtime(id, name string, at time.Time) {
 func TestJobDirTTLSupersededReportDraftDoesNotKeepTheDir(t *testing.T) {
 	report := []byte("work done\nREADY: done\n")
 	cases := []struct {
-		name    string
-		receipt bool
-		draft   time.Duration // draft mtime relative to the rig's base time
-		reason  string        // "" for a delete
+		name      string
+		receipt   bool
+		removeRep bool // done removes the pinned report.md
+		announce  bool // a completion names the draft's path
+		hkMissing bool // hk does not hold the published report
+		copyNewer bool // a report-r2.md copy of the published bytes is newer than the draft
+		draft     time.Duration
+		reason    string // "" for a delete
 	}{
-		{name: "draft older than a published report", receipt: true, draft: -time.Hour},
+		{name: "draft older than the published report", receipt: true, draft: -time.Hour},
+		{name: "normal done flow: published report removed after the pin", receipt: true, removeRep: true, draft: -time.Hour},
 		{name: "draft newer than the published report", receipt: true, draft: time.Minute, reason: "report-unconfirmed"},
-		{name: "older draft with no receipt for the report", receipt: false, draft: -time.Hour, reason: "report-unconfirmed"},
+		{name: "round copy newer than the draft, receipt older", receipt: true, copyNewer: true, draft: 30 * time.Second, reason: "report-unconfirmed"},
+		{name: "older draft with no receipt for the report", draft: -time.Hour, reason: "report-unconfirmed"},
+		{name: "older draft announced by a completion", receipt: true, announce: true, draft: -time.Hour, reason: "report-unconfirmed"},
+		{name: "receipt whose report hk does not hold", receipt: true, hkMissing: true, draft: -time.Hour, reason: "report-unconfirmed"},
+		{name: "receipt whose report hk does not hold, report removed", receipt: true, removeRep: true, hkMissing: true, draft: -time.Hour, reason: "report-unconfirmed"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -52,8 +60,24 @@ func TestJobDirTTLSupersededReportDraftDoesNotKeepTheDir(t *testing.T) {
 			if c.receipt {
 				r.publishedReceipt("j1", report)
 			}
-			r.write("j1", "report.draft.md", []byte("a draft the job never published\n"))
-			r.setMtime("j1", "report.draft.md", r.base.Add(c.draft))
+			if c.announce {
+				putEvent(t, r.a, "j1", "job.completed", map[string]any{"report": filepath.Join(r.dir("j1"), jobDirDraftReport)})
+				r.age("j1")
+			}
+			if c.removeRep {
+				if err := os.Remove(filepath.Join(r.dir("j1"), "report.md")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.hkMissing {
+				r.undoc(reportDocumentKey("j1", sha(report)))
+			}
+			if c.copyNewer {
+				r.write("j1", "report-r2.md", report)
+				r.setMtime("j1", "report-r2.md", r.base.Add(time.Minute))
+			}
+			r.write("j1", jobDirDraftReport, []byte("a draft the job never published\n"))
+			r.setMtime("j1", jobDirDraftReport, r.base.Add(c.draft))
 			out := r.pass(true)
 			if c.reason == "" {
 				wantDelete(t, r, out, "j1", "confirmed")

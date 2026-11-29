@@ -85,13 +85,14 @@ hk confirms an artifact when:
   the local bytes', else at the legacy key `reports/<job>/<basename>` (a
   report published before keys were content-addressed). The job record's pin
   and the job's events play no part, so a report published but never pinned
-  is confirmed. A `report.draft.md` the job's own ledger shows superseded is
-  not checked (hk 7214): a `job.report_published` receipt names the sha256 of
-  a report file in the directory that is newer than the draft. The draft is
-  the job's scratch copy of a report it never published, and the report that
-  replaced it is still confirmed as above. A draft newer than every published
-  report, or with no receipt beside it, is confirmed like any other report
-  and keeps the directory (`report-unconfirmed`). A recorded path outside the directory (a
+  is confirmed. A `report.draft.md` is not checked when it is superseded
+  (hk 7214): the job's ledger holds a `job.report_published` receipt for a
+  report written after the draft's last write, and hk holds that report at
+  its content-addressed key. The report need not be on disk, since `done`
+  removes a pinned report. A draft the job named anywhere (a completion or
+  escalation `report`, a spawn or submission report, or a receipt for its
+  bytes) is always confirmed, and so is a draft with no such receipt or whose
+  published report hk does not hold. A recorded path outside the directory (a
   parent job's) is not this pass's to delete and is skipped. A recorded
   path is judged by the file it really names: one that is not a string,
   not absolute, or not clean (`filepath.Clean` would change it: `..`, `.`,
