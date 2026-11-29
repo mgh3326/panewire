@@ -136,6 +136,7 @@ func (s jobDirShape) same(o jobDirShape) bool {
 // cannot decide is kept.
 func (p *JobDirTTL) Pass(ctx context.Context, a *App) (JobDirTTLSummary, error) {
 	sum := JobDirTTLSummary{Reasons: map[string]int{}}
+	keepReasons := map[string]int{}
 	if p.TTL < MinJobDirTTL {
 		return sum, fail(exitConfig, "job dir TTL %s is under the %s floor", p.TTL, MinJobDirTTL)
 	}
@@ -186,17 +187,26 @@ func (p *JobDirTTL) Pass(ctx context.Context, a *App) (JobDirTTLSummary, error) 
 			sum.Bytes += v.shape.bytes
 		} else {
 			sum.Keep++
+			keepReasons[v.reason]++
 		}
 		sum.Reasons[v.reason]++
 		fmt.Fprintf(out, "job=%s action=%s reason=%s bytes=%d\n", id, action, v.reason, v.shape.bytes)
 	}
-	var reasons []string
-	for _, reason := range slices.Sorted(maps.Keys(sum.Reasons)) {
-		reasons = append(reasons, fmt.Sprintf("%s:%d", reason, sum.Reasons[reason]))
-	}
-	fmt.Fprintf(out, "job-dir-ttl apply=%t ttl=%s delete=%d keep=%d bytes=%d reasons=%s\n", p.Apply, p.TTL, sum.Delete, sum.Keep, sum.Bytes, strings.Join(reasons, ","))
-	slog.Info("job dir ttl pass", "apply", p.Apply, "delete", sum.Delete, "keep", sum.Keep, "bytes", sum.Bytes)
+	fmt.Fprintf(out, "job-dir-ttl apply=%t ttl=%s delete=%d keep=%d bytes=%d reasons=%s\n", p.Apply, p.TTL, sum.Delete, sum.Keep, sum.Bytes, reasonCounts(sum.Reasons))
+	// The node's loop discards out, so the keep reasons go to the log too
+	// (hk 7214): a keep shows on every host without a dry run.
+	slog.Info("job dir ttl pass", "apply", p.Apply, "delete", sum.Delete, "keep", sum.Keep, "bytes", sum.Bytes, "keep_reasons", reasonCounts(keepReasons))
 	return sum, nil
+}
+
+// reasonCounts renders reason counts as reason:n pairs in name order. decide
+// returns only constant reasons, so the rendering is bounded.
+func reasonCounts(counts map[string]int) string {
+	var pairs []string
+	for _, reason := range slices.Sorted(maps.Keys(counts)) {
+		pairs = append(pairs, fmt.Sprintf("%s:%d", reason, counts[reason]))
+	}
+	return strings.Join(pairs, ",")
 }
 
 // decide runs the delete gate for the dir id under root. The first condition
@@ -713,6 +723,7 @@ func (a *App) jobDirArtifacts(ctx context.Context, root, dir string, j Job, rec 
 	if reason != "" {
 		return reason
 	}
+	reports = supersededReportDrafts(reports, j.Events)
 	if reason = jobDirReports(ctx, reports, j.ID); reason != "" {
 		return reason
 	}
@@ -722,6 +733,47 @@ func (a *App) jobDirArtifacts(ctx context.Context, root, dir string, j Job, rec 
 		}
 	}
 	return a.jobDirEvidence(ctx, dir, j)
+}
+
+// jobDirDraftReport is the draft a job writes beside its report. It matches
+// report*.md like any report, so jobDirReportFiles lists it, but hk never
+// holds it unless done published it.
+const jobDirDraftReport = "report.draft.md"
+
+// supersededReportDrafts drops a report.draft.md that the job's own ledger
+// shows superseded (hk 7214): a report file newer than the draft whose sha256
+// a job.report_published receipt names. The report that replaced the draft is
+// still confirmed in hk by jobDirReports; only the draft's own check goes. A
+// draft newer than every published report, or with no published report
+// beside it, stays in reports and keeps the dir as report-unconfirmed.
+func supersededReportDrafts(reports []string, events []Event) []string {
+	draft := ""
+	for _, path := range reports {
+		if filepath.Base(path) == jobDirDraftReport {
+			draft = path
+		}
+	}
+	if draft == "" {
+		return reports
+	}
+	draftInfo, err := os.Lstat(draft)
+	if err != nil {
+		return reports
+	}
+	for _, path := range reports {
+		if path == draft {
+			continue
+		}
+		info, err := os.Lstat(path)
+		if err != nil || !info.ModTime().After(draftInfo.ModTime()) {
+			continue
+		}
+		if _, sum, err := hashFile(path); err != nil || publishedDocument(events, sum) == "" {
+			continue
+		}
+		return slices.DeleteFunc(slices.Clone(reports), func(p string) bool { return p == draft })
+	}
+	return reports
 }
 
 // jobDirReportFiles lists the report files in dir (named id, under the real

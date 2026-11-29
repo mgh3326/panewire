@@ -51,6 +51,15 @@ job-dir-ttl apply=false ttl=72h0m0s delete=1 keep=1 bytes=1503 reasons=confirmed
 free). An apply pass prints the same lines; a directory the locked re-check
 keeps shows the re-check's reason.
 
+The node's loop prints no lines, so its pass logs one `job dir ttl pass` line
+instead, with `keep_reasons` counting the kept dirs per reason (hk 7214):
+
+```text
+level=INFO msg="job dir ttl pass" apply=true delete=0 keep=2 bytes=0 keep_reasons=not-a-job:1,too-young:1
+```
+
+The reasons are the closed set the gate below names, so the field is bounded.
+
 ## The delete gate
 
 Every condition is required; the first that fails names the reason the
@@ -76,7 +85,13 @@ hk confirms an artifact when:
   the local bytes', else at the legacy key `reports/<job>/<basename>` (a
   report published before keys were content-addressed). The job record's pin
   and the job's events play no part, so a report published but never pinned
-  is confirmed. A recorded path outside the directory (a
+  is confirmed. A `report.draft.md` the job's own ledger shows superseded is
+  not checked (hk 7214): a `job.report_published` receipt names the sha256 of
+  a report file in the directory that is newer than the draft. The draft is
+  the job's scratch copy of a report it never published, and the report that
+  replaced it is still confirmed as above. A draft newer than every published
+  report, or with no receipt beside it, is confirmed like any other report
+  and keeps the directory (`report-unconfirmed`). A recorded path outside the directory (a
   parent job's) is not this pass's to delete and is skipped. A recorded
   path is judged by the file it really names: one that is not a string,
   not absolute, or not clean (`filepath.Clean` would change it: `..`, `.`,
