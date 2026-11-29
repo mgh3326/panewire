@@ -297,7 +297,7 @@ func TestPoolExhaustedNotifiesOwnerWithoutEndingJob(t *testing.T) {
 				t.Fatalf("retry result=%+v", result)
 			}
 			events := spawnFailedInjections(f.destination)
-			if len(events) != 1 || events[0].Kind != "lane.event" || !strings.Contains(events[0].Text, job) || !strings.Contains(events[0].Text, "hand it over or end it") {
+			if len(events) != 1 || events[0].Kind != "lane.event" || !strings.Contains(events[0].Text, job) || !strings.Contains(events[0].Text, "panewire job close") || !strings.Contains(events[0].Text, "panewire spawn") || !strings.Contains(events[0].Text, "--task <task-id>") || !strings.Contains(events[0].Text, "--job <new-job-id>") {
 				t.Fatalf("events=%+v", events)
 			}
 		})

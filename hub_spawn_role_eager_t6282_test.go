@@ -227,21 +227,23 @@ func TestEagerRoleReleaseNeverFreesALiveSuccessor_t6282(t *testing.T) {
 	}()
 	done := eagerPass(t, hub)
 	probe := nodeCommandRead(t, node)
-	// While the eager pass waits for this answer, admit the successor.
-	started := time.Now()
-	status, _, body := t14HTTP(t, http.MethodPost, server.URL+"/v1/spawns", t14OperatorToken, roleSecondRequest())
-	if status != http.StatusAccepted {
-		t.Fatalf("successor status=%d body=%s", status, body)
+	// Neither the eager pass nor admission may release a live pane's role.
+	response := t14HTTPAsync(t, http.MethodPost, server.URL+"/v1/spawns", t14OperatorToken, roleSecondRequest())
+	admissionProbe := nodeCommandRead(t, node)
+	roleReplyPanes(t, node, probe, []nodeAgentRow{{PaneID: roleHeldPane, Cwd: "/work/project.test-job"}}, true)
+	roleReplyPanes(t, node, admissionProbe, []nodeAgentRow{{PaneID: roleHeldPane, Cwd: "/work/project.test-job"}}, true)
+	if result := t14Result(t, response); result.status != http.StatusConflict {
+		t.Fatalf("live pane status=%d body=%s", result.status, result.body)
 	}
-	// Nothing may slow the fleet: admission does not wait on the eager probe.
-	if waited := time.Since(started); waited >= spawnHeldPaneProbeWait {
-		t.Fatalf("admission waited %v on the eager pass", waited)
+	response = t14HTTPAsync(t, http.MethodPost, server.URL+"/v1/spawns", t14OperatorToken, roleSecondRequest())
+	roleReplyPanes(t, node, nodeCommandRead(t, node), []nodeAgentRow{}, true)
+	if result := t14Result(t, response); result.status != http.StatusAccepted {
+		t.Fatalf("absent pane status=%d body=%s", result.status, result.body)
 	}
 	successor, _, _, err := hub.inbox.store.spawnRoleOwner(t.Context(), "42:implementer")
 	if err != nil || successor == held.Request.RequestID {
 		t.Fatalf("successor not holding: %s %v", successor, err)
 	}
-	roleReplyPanes(t, node, probe, []nodeAgentRow{}, true)
 	awaitPass(t, done)
 	close(stop)
 	<-sampled
