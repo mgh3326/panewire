@@ -96,6 +96,80 @@ func TestJobDirTTLArchivesAttachmentBackedDraftBeforeExpiry_7229(t *testing.T) {
 	}
 }
 
+func TestJobDirTTLArchivesDraftPastStaleLegacyDocument_7229(t *testing.T) {
+	r := newTTLRig(t)
+	r.seedJob("j1")
+	old := []byte("earlier draft bytes\n")
+	draft := []byte("current draft bytes\n")
+	r.write("j1", "report.draft.md", draft)
+	r.doc(legacyReportDocumentKey("j1", filepath.Join(r.dir("j1"), "report.draft.md")), old, "")
+	r.age("j1")
+
+	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.exists("j1") {
+		t.Fatalf("job directory remains after archiving draft past stale legacy document:\n%s", out)
+	}
+	if doc, ok := storedDoc(r.hk, reportDocumentKey("j1", reportDigest(draft))); !ok || doc["body"] != string(draft) {
+		t.Fatalf("current draft archive = %v, present=%t; want exact bytes", doc, ok)
+	}
+	if doc, ok := storedDoc(r.hk, legacyReportDocumentKey("j1", filepath.Join(r.dir("j1"), "report.draft.md"))); !ok || doc["body"] != string(old) {
+		t.Fatalf("stale legacy document = %v, present=%t; want prior bytes preserved", doc, ok)
+	}
+}
+
+func TestJobDirTTLDoesNotArchivePastContentAddressedMismatch_7229(t *testing.T) {
+	r := newTTLRig(t)
+	r.seedJob("j1")
+	draft := []byte("current draft bytes\n")
+	r.write("j1", "report.draft.md", draft)
+	r.doc(reportDocumentKey("j1", reportDigest(draft)), []byte("different bytes\n"), "")
+	r.age("j1")
+
+	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKeep(t, r, out, "j1", "report-sha-mismatch")
+	if events, err := r.a.events("j1"); err != nil {
+		t.Fatal(err)
+	} else if publishedDocument(events, reportDigest(draft)) != "" {
+		t.Fatal("archive wrote a receipt despite an exact content-addressed key mismatch")
+	}
+}
+
+func TestJobDirTTLConfirmsPublishedAttachmentAboveArchiveLimit_7229(t *testing.T) {
+	r := newTTLRig(t)
+	body := bytes.Repeat([]byte("large report\n"), (maxArchivedDraftBytes+1<<20)/len("large report\n")+1)
+	r.write("j1", "report.md", body)
+	digest := reportDigest(body)
+	manifestBody, err := json.Marshal(reportManifest{
+		Schema:           "panewire.report-manifest.v1",
+		JobID:            "j1",
+		ReportSHA256:     digest,
+		SizeBytes:        int64(len(body)),
+		AttachmentSHA256: digest,
+		MIME:             reportAttachmentMIME,
+		OriginalName:     "report.md",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.doc(reportDocumentKey("j1", digest), manifestBody, "")
+	r.hk.Handle(func(req hkRequest) (int, string, bool) {
+		if req.Method == "GET" && req.Path == "/v1/attachments/"+digest {
+			return 200, string(body), true
+		}
+		return 0, "", false
+	})
+
+	if reason := jobDirReports(context.Background(), []string{filepath.Join(r.dir("j1"), "report.md")}, "j1"); reason != "" {
+		t.Fatalf("published report larger than archive capture limit was rejected: %s", reason)
+	}
+}
+
 func TestJobDirTTLArchiveFailureKeepsDraft_7229(t *testing.T) {
 	r := newTTLRig(t)
 	r.seedJob("j1")
@@ -324,6 +398,7 @@ func TestJobDirTTLUnconfirmedArchiveMarkerRemainsActivity_7229(t *testing.T) {
 	r.seedJob("j1")
 	draft := []byte("must have a confirmed archive document\n")
 	r.write("j1", "report.draft.md", draft)
+	r.age("j1")
 	sha := reportDigest(draft)
 	if err := r.a.event(context.Background(), "j1", eventReportPublished, map[string]any{"report_sha256": sha, "document": reportDocumentKey("j1", sha), "archived": true}); err != nil {
 		t.Fatal(err)
@@ -335,6 +410,11 @@ func TestJobDirTTLUnconfirmedArchiveMarkerRemainsActivity_7229(t *testing.T) {
 	if got := validatedArchiveReportReceipts(context.Background(), r.dir("j1"), "j1", job); len(got) != 0 {
 		t.Fatalf("unconfirmed archive marker was trusted: %v", got)
 	}
+	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKeep(t, r, out, "j1", "too-young")
 }
 
 func TestJobDirTTLArchiveChecksOtherGatesBeforeUpload_7229(t *testing.T) {

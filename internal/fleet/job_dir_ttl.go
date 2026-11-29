@@ -187,7 +187,7 @@ func (p *JobDirTTL) Pass(ctx context.Context, a *App) (JobDirTTLSummary, error) 
 		} else {
 			v = p.decide(ctx, a, root, id, panes)
 		}
-		if p.Apply && p.ArchiveDrafts && v.reason == "report-unconfirmed" {
+		if p.Apply && p.ArchiveDrafts && (v.reason == "report-unconfirmed" || v.reason == "report-sha-mismatch") {
 			if p.archiveUnannouncedDraft(ctx, a, root, id) {
 				v = p.decide(ctx, a, root, id, panes)
 			}
@@ -491,7 +491,8 @@ func (p *JobDirTTL) draftArchiveCandidate(ctx context.Context, a *App, root, id 
 			}
 			continue
 		}
-		if report != path || found || why != "report-unconfirmed" || announcedReportHasSHA(job.Events, sha) || publishedDocument(job.Events, sha) != "" {
+		staleLegacy := report == path && why == "report-sha-mismatch" && staleLegacyReportForArchive(ctx, id, report, sha)
+		if report != path || found || why != "report-unconfirmed" && !staleLegacy || announcedReportHasSHA(job.Events, sha) || publishedDocument(job.Events, sha) != "" {
 			return "", nil, "", false
 		}
 		contents, err := readArchiveDraft(report, sha)
@@ -1075,11 +1076,26 @@ func jobDirReportsWithArchiveCandidate(ctx context.Context, reports []string, id
 		if reason == "report-unconfirmed" && path == archivePath && local == archiveSHA {
 			continue
 		}
+		if reason == "report-sha-mismatch" && path == archivePath && local == archiveSHA && staleLegacyReportForArchive(ctx, id, path, local) {
+			continue
+		}
 		if reason != "" {
 			return reason
 		}
 	}
 	return ""
+}
+
+// staleLegacyReportForArchive allows a new draft to be archived when only its
+// old basename key contains different bytes. The exact digest key must be
+// absent; a mismatch at that key remains an integrity failure.
+func staleLegacyReportForArchive(ctx context.Context, id, path, digest string) bool {
+	confirmed, reason := reportDocumentConfirmed(ctx, reportDocumentKey(id, digest), id, digest)
+	if confirmed || reason != "report-unconfirmed" {
+		return false
+	}
+	confirmed, reason = reportDocumentConfirmed(ctx, legacyReportDocumentKey(id, path), id, digest)
+	return !confirmed && reason == "report-sha-mismatch"
 }
 
 // hkDocumentSHA is the sha256 hk holds for document key; missing is the
