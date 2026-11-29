@@ -197,7 +197,7 @@ func validNodePaneCloseOpArgs(args nodePaneCloseOpArgs) bool {
 
 func validHandoverCloseReason(reason string) bool {
 	switch reason {
-	case "", handoverDirty, handoverUnpushed, handoverBranchMismatch, handoverGitFailed:
+	case "", handoverDirty, handoverUnpushed, handoverBranchMismatch, handoverGitFailed, handoverPaneChanged, handoverQuestionOpen:
 		return true
 	}
 	return false
@@ -491,8 +491,27 @@ func (client *HubClient) runPaneCloseOp(ctx context.Context, args nodePaneCloseO
 	case nodePaneGone:
 		return client.finishCloseOp(job, op, fleet.CloseOpGone)
 	default:
+		// A pane-state refusal names its rule, so the hub's owner notice says
+		// why the pane was left open (hk 7362). Reasons a close hook set on the
+		// journal are kept as they are.
+		if reason := handoverPaneRefusalReason(result.Outcome); reason != "" && args.Handover != nil {
+			op.Reason = reason
+		}
 		return client.finishCloseOp(job, op, fleet.CloseOpRefused)
 	}
+}
+
+// handoverPaneRefusalReason is the reason a guarded close journals when the
+// pane check, not the worktree, refused it: the pane changed under the close,
+// or its job is waiting on an open question. Other outcomes name no reason here.
+func handoverPaneRefusalReason(outcome string) string {
+	switch outcome {
+	case nodePaneChanged:
+		return handoverPaneChanged
+	case nodePaneQuestionOpen:
+		return handoverQuestionOpen
+	}
+	return ""
 }
 
 // nodeCloseTarget is the one proof a close operation acts on, read from the

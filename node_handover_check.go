@@ -18,6 +18,10 @@ const (
 	handoverUnpushed           = "unpushed_commits"
 	handoverBranchMismatch     = "branch_mismatch"
 	handoverGitFailed          = "git_failed"
+	// handoverQuestionOpen: the pane's job holds an open question, so an idle
+	// pane is waiting for an answer and was left open (hk 7362). The pane-state
+	// reason is handoverPaneChanged (node_handover_snapshot.go).
+	handoverQuestionOpen = "question_open"
 )
 
 type nodeHandoverCheckArgs struct {

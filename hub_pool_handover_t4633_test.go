@@ -335,8 +335,11 @@ func TestPoolHandoverReportsAWorktreeDirtiedBeforeClose(t *testing.T) {
 	}
 }
 
-func TestPoolHandoverNotifiesAfterAnEarlierRefusedAttempt(t *testing.T) {
-	const job, next = "retry-notice-job", "retry-notice-job-q1"
+// hk 7362: a refused stop is decided once. Later sweeps of the same quota window
+// create no row and send no notice, and the owner's refusal stands. A new window
+// is a new stop and is decided afresh (see hub_pool_handover_stop_t7362_test.go).
+func TestPoolHandoverRefusedStopIsNotHandedOverAgain_t7362(t *testing.T) {
+	const job = "refused-once-job"
 	f := handoverFixture(t, job, 1, 0)
 	sweepHandover(t, f, window5h(), handoverReadReply(job))
 	if err := runPoolActionStep(t, f.hub, f.node, readOnlyPoolAction(t, f.hub),
@@ -347,16 +350,24 @@ func TestPoolHandoverNotifiesAfterAnEarlierRefusedAttempt(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	if result := sweepHandover(t, f, window5h(), handoverReadReply(job)); result.action != poolJobQueued {
-		t.Fatalf("second sweep=%+v", result)
+	for tick := 0; tick < 3; tick++ {
+		if result := sweepHandover(t, f, window5h(), nil); result.action != poolJobSkipped || result.why != handedOverStopWhy {
+			t.Fatalf("sweep %d after the refusal=%+v, want the stop skipped as handed over", tick, result)
+		}
 	}
-	closeHandover(t, f, readOnlyPoolAction(t, f.hub))
-	finishSettled(t, f)
-	placeSuccessor(t, f, next)
-	finishSettled(t, f)
-	lines := ownerLines(t, f.hub, "pool-handover:")
-	if len(lines) != 2 || !strings.Contains(strings.Join(lines, "\n"), "handed "+job+" over to "+next) {
-		t.Fatalf("owner notices=%q, want the refusal and the later hand-over", lines)
+	if rows := handoverRowsOf(t, f, job); len(rows) != 1 {
+		t.Fatalf("hand-over rows=%d after repeated sweeps, want the one refused row", len(rows))
+	}
+	if lines := ownerLines(t, f.hub, "pool-handover:"); len(lines) != 1 {
+		t.Fatalf("owner notices=%q, want exactly the refusal", lines)
+	}
+	later := window5h()
+	later.Reset = later.Reset.Add(time.Hour)
+	if result := sweepHandover(t, f, later, handoverReadReply(job)); result.action != poolJobQueued {
+		t.Fatalf("a new window sweep=%+v, want the new stop decided afresh", result)
+	}
+	if rows := handoverRowsOf(t, f, job); len(rows) != 2 {
+		t.Fatalf("hand-over rows=%d after a new stop, want two", len(rows))
 	}
 }
 
