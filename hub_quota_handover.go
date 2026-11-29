@@ -109,7 +109,22 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 		return quotaStopRetry
 	}
 	var status nodeCloseOpStatusResult
-	if !h.nodeCall(ctx, machine, nodeCommandPaneCloseStatus, nodeCloseOpRefArgs{RequestID: requestID, Job: holder.Job}, hubNodeCommandWait, &status) || status.Attempt == "" {
+	statusOK := h.nodeCall(ctx, machine, nodeCommandPaneCloseStatus, nodeCloseOpRefArgs{RequestID: requestID, Job: holder.Job}, hubNodeCommandWait, &status)
+	if !statusOK || status.Attempt == "" {
+		if in.bound == holder.Job {
+			return quotaStopRetry
+		}
+		// The task is confirmed rebound, so there is no hand-over to attempt.
+		// Even if close status cannot supply an attempt token, persist and tell
+		// the owner the final refusal instead of retrying this stop forever.
+		why := "close_status_unavailable"
+		if statusOK {
+			why = "attempt_unavailable"
+		}
+		result := h.refuseAnnouncedHandover(ctx, exhaustion, holder, role, why)
+		if result.acted() || result.why == handedOverStopWhy {
+			return quotaStopSettled
+		}
 		return quotaStopRetry
 	}
 	exhaustion.StopAttempt = status.Attempt

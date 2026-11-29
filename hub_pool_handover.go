@@ -313,12 +313,23 @@ func (h *HubServer) stopHandedOverFailed(ctx context.Context, job string, exhaus
 		if handover == nil || handover.Outcome != handoverFailed || row.Data.Kind != poolActionKindHandover && row.Data.Kind != poolActionKindRefusal {
 			continue
 		}
-		if handover.Pool != exhaustion.Pool || handover.Cause != exhaustion.Cause || handover.Account != exhaustion.Account || handover.Reset != reset || handover.Attempt != exhaustion.StopAttempt {
+		if handover.Pool != exhaustion.Pool || handover.Cause != exhaustion.Cause {
 			continue
 		}
-		if handover.StopSeq == nil || exhaustion.StopSeq == nil || *handover.StopSeq == *exhaustion.StopSeq {
-			return true, nil
+		if handover.StopSeq != nil && exhaustion.StopSeq != nil && *handover.StopSeq != *exhaustion.StopSeq {
+			continue
 		}
+		if row.Data.Kind == poolActionKindRefusal {
+			// Refusal rows written before hk 7367 did not carry account, reset
+			// or attempt. A missing value is unspecified; values present on both
+			// rows must agree. Keep the stop sequence as their discriminator.
+			if handover.Account != "" && handover.Account != exhaustion.Account || handover.Reset != 0 && handover.Reset != reset || handover.Attempt != "" && handover.Attempt != exhaustion.StopAttempt {
+				continue
+			}
+		} else if handover.Account != exhaustion.Account || handover.Reset != reset || handover.Attempt != exhaustion.StopAttempt {
+			continue
+		}
+		return true, nil
 	}
 	return false, nil
 }
