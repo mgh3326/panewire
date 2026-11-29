@@ -311,6 +311,7 @@ func (s *laneInboxStore) ensureSpawnTasks() error {
 		`CREATE TABLE IF NOT EXISTS spawn_placement_snapshots (request_id TEXT NOT NULL,attempt INTEGER NOT NULL,payload TEXT NOT NULL,recorded INTEGER NOT NULL DEFAULT 0,delivery TEXT NOT NULL DEFAULT '',PRIMARY KEY(request_id,attempt))`,
 		`CREATE TABLE IF NOT EXISTS quota_refresh_attempts (machine TEXT NOT NULL,pool TEXT NOT NULL,outcome TEXT NOT NULL,seen_ms BIGINT NOT NULL,PRIMARY KEY(machine,pool))`,
 		`CREATE TABLE IF NOT EXISTS launch_fault_episodes (machine TEXT NOT NULL,reason TEXT NOT NULL,generation BIGINT NOT NULL,active INTEGER NOT NULL,event_id TEXT NOT NULL,payload TEXT NOT NULL,delivered INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(machine,reason,generation))`,
+		`CREATE TABLE IF NOT EXISTS launch_fault_episode_locks (machine TEXT PRIMARY KEY)`,
 		spawnQueueTable,
 		spawnQueueNextCheckIndex,
 		taskFailNoticeOutboxTable,

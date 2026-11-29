@@ -33,9 +33,6 @@ type laneInboxStore struct {
 	life  context.Context
 	abort context.CancelFunc
 	mu    sync.Mutex
-	// launchFaultMu serializes episode opens so concurrent refusals reuse the
-	// same active host/reason row instead of starting duplicate generations.
-	launchFaultMu sync.Mutex
 	// notify is closed and replaced when a new unread item lands (an
 	// inbox-class item or a must-ack one), waking every long-poll waiter so
 	// they re-check for unread work.

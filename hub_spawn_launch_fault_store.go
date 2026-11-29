@@ -14,8 +14,6 @@ import (
 // launchFaultEpisode returns the durable event for the current host/reason
 // episode, opening a new generation only after an observed recovery.
 func (s *laneInboxStore) launchFaultEpisode(ctx context.Context, machine, reason string, makeEvent func(string) hubJobEventPayload) (hubJobEventPayload, bool, error) {
-	s.launchFaultMu.Lock()
-	defer s.launchFaultMu.Unlock()
 	ctx, done := s.op(ctx)
 	defer done()
 	tx, err := s.beginTx(ctx)
@@ -23,6 +21,9 @@ func (s *laneInboxStore) launchFaultEpisode(ctx context.Context, machine, reason
 		return hubJobEventPayload{}, false, err
 	}
 	defer tx.Rollback()
+	if err = s.lockLaunchFaultMachine(ctx, tx, machine); err != nil {
+		return hubJobEventPayload{}, false, err
+	}
 	var delivered int
 	var eventID, payload string
 	err = tx.QueryRowContext(ctx, s.q(`SELECT event_id,payload,delivered FROM launch_fault_episodes WHERE machine=? AND reason=? AND active=1 ORDER BY generation DESC LIMIT 1`), machine, reason).Scan(&eventID, &payload, &delivered)
@@ -97,7 +98,28 @@ func (s *laneInboxStore) pendingLaunchFaultEpisodes(ctx context.Context) ([]laun
 func (s *laneInboxStore) closeLaunchFaultEpisodes(ctx context.Context, machine string) error {
 	ctx, done := s.op(ctx)
 	defer done()
-	_, err := s.db.ExecContext(ctx, s.q(`UPDATE launch_fault_episodes SET active=0 WHERE machine=? AND active=1`), machine)
+	tx, err := s.beginTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = s.lockLaunchFaultMachine(ctx, tx, machine); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, s.q(`UPDATE launch_fault_episodes SET active=0 WHERE machine=? AND active=1`), machine); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// lockLaunchFaultMachine serializes episode creation with recovery across
+// store handles. The row is stable for the machine and the no-op update holds
+// the database write lock until the surrounding transaction commits.
+func (s *laneInboxStore) lockLaunchFaultMachine(ctx context.Context, tx *sql.Tx, machine string) error {
+	if _, err := tx.ExecContext(ctx, s.q(s.dialect.insertIgnore(`INSERT INTO launch_fault_episode_locks(machine) VALUES(?)`, "machine")), machine); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, s.q(`UPDATE launch_fault_episode_locks SET machine=machine WHERE machine=?`), machine)
 	return err
 }
 
