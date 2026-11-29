@@ -74,6 +74,14 @@ func launchFaultSuccessorRequest(task hubSpawnTask, host string) (fleet.Submissi
 		}
 	}
 	next.Args = append(next.Args, "--parent-job", task.Job)
+	if hubSpawnArg(next.Args, "--builder-job") != "" {
+		for _, flag := range []string{"--report", "--report-relative"} {
+			for i := slices.Index(next.Args, flag); i >= 0 && i+1 < len(next.Args); i = slices.Index(next.Args, flag) {
+				next.Args = slices.Delete(next.Args, i, i+2)
+			}
+		}
+		next.Args = append(next.Args, "--report-relative", job+"/report.md")
+	}
 	if hubSpawnArg(next.Args, "--report") == "" && hubSpawnArg(next.Args, "--report-relative") == "" {
 		next.Args = append(next.Args, "--report-relative", job+"/report.md")
 	}

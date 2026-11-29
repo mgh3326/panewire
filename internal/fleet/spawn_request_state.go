@@ -90,7 +90,7 @@ func spawnStatusExit(record SpawnStatusRecord) int {
 // others are the design's terminal states that end without a pane.
 func spawnNeverLanded(state string) bool {
 	switch state {
-	case "failed", "refused", "given_up", "cancelled":
+	case "failed", "refused", "given_up", "cancelled", "lost", "replaced":
 		return true
 	}
 	return false

@@ -2004,7 +2004,7 @@ func (t *directSpawnTransport) settleNodeResult(ctx context.Context, node hubSpa
 	outcome := spawnNodeOutcome(t.task, node, result)
 	h.emitLaunchFault(ctx, t.task, node, result)
 	launchFaultReason, launchFaultRetryable := spawnLaunchFaultRetryable(result)
-	successorLimitReached := launchFaultRetryable && launchFaultReason == "shell_start_fault" && node.SuccessorCapable && !launchFaultRequestPinned(t.task) && !launchFaultSuccessorEligible(t.task)
+	successorLimitReached := launchFaultSuccessorLimitReached(t.task, node, result)
 	if result.SuccessorLost && node.SuccessorEligible && launchFaultRetryable {
 		outcome.Reason = parkreason.LaunchFaultCode(launchFaultReason)
 		outcome.Retryable = false
@@ -2057,6 +2057,12 @@ func (t *directSpawnTransport) settleNodeResult(ctx context.Context, node hubSpa
 		h.seedLandedOwner(t.task.Job, node.Machine)
 	}
 	return fleet.HubSpawnReply{RequestID: result.RequestID, RC: result.RC, JobID: result.JobID, Pane: result.Pane, StdoutTail: result.StdoutTail, Error: result.Error, CheckoutMode: result.CheckoutMode}, nil
+}
+
+func launchFaultSuccessorLimitReached(task hubSpawnTask, node hubSpawnRequest, result hubSpawnResult) bool {
+	reason, retryable := spawnLaunchFaultRetryable(result)
+	_, _, successorNameAvailable := quotaReplacementJob(task.Job)
+	return retryable && reason == "shell_start_fault" && node.SuccessorCapable && !launchFaultRequestPinned(task) && !successorNameAvailable
 }
 
 func spawnNodeOutcome(task hubSpawnTask, node hubSpawnRequest, result hubSpawnResult) hubSpawnOutcome {

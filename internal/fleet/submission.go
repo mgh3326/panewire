@@ -259,7 +259,9 @@ func (a *App) SubmitSpawn(ctx context.Context, s Spawn) error {
 		if err != nil {
 			return err
 		}
-		attempt.print(a.Out, accepted.Job)
+		job := firstNonempty(attempt.Job, accepted.Job)
+		attempt.print(a.Out, job)
+		s.Job = job
 		s.Wait = true
 		s.laneUnregistered = attempt.LaneUnregistered
 		return a.waitJob(ctx, s, true)
@@ -576,6 +578,7 @@ const spawnStatusFailureLimit = 15
 // SpawnAttempt names where the hub actually ran an operation. The submitter
 // only chose "auto", and its own dry-run can differ from the hub's placement.
 type SpawnAttempt struct {
+	Job     string `json:"job_id,omitempty"`
 	Host    string `json:"host"`
 	Profile string `json:"profile"`
 	Pane    string `json:"pane"`
@@ -770,6 +773,7 @@ func (c *hubHTTP) WaitSpawn(ctx context.Context, id string, opts SpawnWaitOption
 	var told spawnWaitNotices
 	// last is the latest request state read; the bound's exit names it.
 	lastKind, lastStatus := spawnActive, ""
+	followedJob := ""
 	expired := func() error {
 		if deadline.IsZero() || time.Now().Before(deadline) {
 			return nil
@@ -809,6 +813,7 @@ func (c *hubHTTP) WaitSpawn(ctx context.Context, id string, opts SpawnWaitOption
 		failures = 0
 		var result struct {
 			Status      string `json:"status"`
+			Job         string `json:"job_id"`
 			Reason      string `json:"reason"`
 			NextCheckAt string `json:"next_check_at"`
 			// ExpiresAt is the request's time limit (hk 4660); the hub
@@ -829,6 +834,7 @@ func (c *hubHTTP) WaitSpawn(ctx context.Context, id string, opts SpawnWaitOption
 		kind := classifySpawnState(result.Status)
 		switch kind {
 		case spawnLanded:
+			attempt.Job = firstNonempty(result.Job, followedJob, attempt.Job)
 			return attempt, nil
 		case spawnRefused:
 			return attempt, fail(spawnRefusalRC(result.Result.RC), "spawn refused %s: %s (operation %s)", attempt, result.Result.Reason, id)
@@ -843,6 +849,9 @@ func (c *hubHTTP) WaitSpawn(ctx context.Context, id string, opts SpawnWaitOption
 				return attempt, fail(exitStateConflict, "spawn replacement lineage is unreadable; inspect operation %s", id)
 			}
 			id = result.ReplacedByRequest
+			followedJob = firstNonempty(result.ReplacedByJob, result.Job, followedJob)
+			lastKind, lastStatus = spawnUnknown, ""
+			told = spawnWaitNotices{}
 			replacementHops++
 			continue
 		case spawnUnresolved:

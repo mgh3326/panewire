@@ -875,15 +875,7 @@ func (client *HubClient) runSpawnTarget(parent context.Context, message hubOutbo
 	}
 	result.RC, result.Stage, result.StageMS, result.Retryable = execution.RC, execution.Stage, execution.StageMS, execution.Retryable
 	result.SuccessorLost = execution.SuccessorLost
-	if execution.RC != 0 && runContext.Err() != nil {
-		result.RC = 124
-		result.Error = "timeout"
-	} else if result.RC != 0 {
-		result.Error = "spawn_failed"
-		if execution.FailureClass == "harness_version" && result.RC == 70 {
-			result.Error = "launch_proof_failed"
-		}
-	}
+	result.RC, result.Error = spawnExecutionFailure(execution.RC, runContext.Err(), execution.SuccessorLost, execution.FailureClass)
 	if result.RC == 0 {
 		return result
 	}
@@ -894,6 +886,19 @@ func (client *HubClient) runSpawnTarget(parent context.Context, message hubOutbo
 		detail = fmt.Sprintf("rc=%d stderr: %s", result.RC, utf8SuffixWithin(stderr, fleetEventMaxDetail-32))
 	}
 	return result
+}
+
+func spawnExecutionFailure(rc int, contextErr error, successorLost bool, failureClass string) (int, string) {
+	if rc == 0 {
+		return 0, ""
+	}
+	if contextErr != nil && !successorLost {
+		return 124, "timeout"
+	}
+	if failureClass == "harness_version" && rc == 70 {
+		return rc, "launch_proof_failed"
+	}
+	return rc, "spawn_failed"
 }
 
 // loginScreenAuthMessage is the AUTH_UNAVAILABLE line of a verified login-screen

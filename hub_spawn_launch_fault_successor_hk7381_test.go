@@ -100,6 +100,27 @@ func TestLaunchFaultSuccessorKeepsReviewerMetadataAndAddsReport_hk7381(t *testin
 	}
 }
 
+func TestLaunchFaultReviewerSuccessorMovesBuilderReportToItsDirectory_hk7381(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "", "parent")
+	task := launchFaultTask(t, h, 35, "")
+	for i, arg := range task.Request.Args {
+		if arg == "--role" {
+			task.Request.Args[i+1] = "reviewer"
+		}
+	}
+	task.Request.Args = append(task.Request.Args, "--author-family", "anthropic", "--builder-job", "builder-35", "--report-relative", "builder-35/report.md")
+	next, job, err := launchFaultSuccessorRequest(task, "machine-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hubSpawnArg(next.Args, "--report-relative"); got != job+"/report.md" {
+		t.Fatalf("successor report=%q, want its own directory %s/report.md", got, job)
+	}
+	if _, err := fleet.ValidateSubmission(next); err != nil {
+		t.Fatalf("review successor submission validation: %v", err)
+	}
+}
+
 func TestLaunchFaultSuccessorOmitsQuotaContinuationAndAddsReport_hk7381(t *testing.T) {
 	h, _, _ := spawnNotifyHubLanes(t, "", "parent")
 	task := launchFaultTask(t, h, 44, "")
@@ -240,6 +261,31 @@ func TestSubmitWindowAtSuccessorLimitStillMovesToNextHost_hk7381(t *testing.T) {
 	saved, err := h.inbox.store.spawnTask(t.Context(), task.Request.RequestID)
 	if err != nil || saved.Status == "failed" || saved.Status == "lost" {
 		t.Fatalf("submit-window status=%q err=%v, want nonterminal retry behavior", saved.Status, err)
+	}
+}
+
+func TestSuccessorIneligibleConsultDoesNotLookLikeLimitExhaustion_hk7381(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "", "parent")
+	task := launchFaultTask(t, h, 45, "")
+	for i, arg := range task.Request.Args {
+		if arg == "--role" {
+			task.Request.Args[i+1] = "consult"
+		}
+	}
+	task.Request.Args = append(task.Request.Args, "--author-family", "anthropic")
+	node := *task.Node
+	node.Args = append([]string(nil), task.Request.Args...)
+	node.SuccessorCapable = true
+	if launchFaultSuccessorEligible(task) {
+		t.Fatal("consult unexpectedly eligible for parent-job successor")
+	}
+	if launchFaultSuccessorLimitReached(task, node, shellStartFaultResult()) {
+		t.Fatal("consult ineligibility was treated as exhausted successor limit")
+	}
+	limited := task
+	limited.Job = "launch-fault-limit-q1-q2"
+	if !launchFaultSuccessorLimitReached(limited, node, shellStartFaultResult()) {
+		t.Fatal("exhausted successor name budget did not trigger the limit")
 	}
 }
 

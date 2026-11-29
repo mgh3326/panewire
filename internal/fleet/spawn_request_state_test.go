@@ -140,7 +140,7 @@ func TestWaitSpawnBoundOnlyEndsAnOpenRequest(t *testing.T) {
 // operation failed".
 func TestSpawnNeverLanded(t *testing.T) {
 	for state, want := range map[string]bool{
-		"failed": true, "refused": true, "given_up": true, "cancelled": true,
+		"failed": true, "refused": true, "given_up": true, "cancelled": true, "lost": true, "replaced": true,
 		"succeeded": false, "landed": false, "retryable": false, "deadline_exceeded": false, "reconciling": false,
 		"parked": false, "pending": false, "unknown": false,
 	} {
