@@ -178,7 +178,7 @@ func TestShellStartFaultKeepsItsClassificationWhenLaunchDeadlineEndsIt(t *testin
 	a := &App{}
 	launch, cancelLaunch := context.WithCancel(context.Background())
 	cancelLaunch()
-	err := a.launchBudgetSpent(launch, context.Background(), shellStartFault("$ \n"))
+	err := a.launchBudgetSpent(launch, context.Background(), shellStartFaultCaused("$ \n", context.DeadlineExceeded))
 	if got := SpawnRefusalCode(err.Error(), exitCode(err)); got != "shell_start_fault" {
 		t.Fatalf("classified %q for %q, want shell_start_fault", got, err)
 	}
@@ -203,6 +203,22 @@ func TestShellStartCancelIsNotAShellFault(t *testing.T) {
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancel not returned as context.Canceled: %v", err)
+	}
+}
+
+// TestShellStartNodeDeadlineKeepsTheNodeError: the readiness wait can end with
+// the node's own deadline, because the launch context inherits it. Only the
+// reserved launch deadline (node still live) is a shell-start fault; a node
+// budget that ran out keeps its own error, as it did before this change.
+func TestShellStartNodeDeadlineKeepsTheNodeError(t *testing.T) {
+	a := &App{}
+	node, cancelNode := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelNode()
+	launch, cancelLaunch := context.WithCancel(node)
+	cancelLaunch()
+	err := a.launchBudgetSpent(launch, node, shellStartFaultCaused("$ \n", context.DeadlineExceeded))
+	if !errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "SHELL_START_FAULT") {
+		t.Fatalf("node deadline during the readiness wait reported as %q, want the node's own deadline error", err)
 	}
 }
 

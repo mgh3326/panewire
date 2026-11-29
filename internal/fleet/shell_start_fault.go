@@ -61,8 +61,12 @@ func shellScreenTail(screen string) string {
 // shellStartErr is the refusal for a pane whose shell never proved ready. It
 // wraps the config ExitError, so the exit status is unchanged, and is typed so a
 // launch whose deadline ended the wait is not rewritten as a submit-window
-// refusal (launchBudgetSpent).
-type shellStartErr struct{ err error }
+// refusal (launchBudgetSpent). cause is the wait's own error when the readiness
+// wait ended by a context, else nil.
+type shellStartErr struct {
+	err   error
+	cause error
+}
 
 func (e *shellStartErr) Error() string { return e.err.Error() }
 func (e *shellStartErr) Unwrap() error { return e.err }
@@ -71,12 +75,17 @@ func (e *shellStartErr) Unwrap() error { return e.err }
 // with the pane's screen tail. The text keeps "shell command execution not
 // proven" for the cause the readiness check always named, and the
 // SHELL_START_FAULT prefix classifies it in spawnRefusals. No brief was sent.
-func shellStartFault(screen string) error {
-	return &shellStartErr{fail(exitConfig, "SHELL_START_FAULT: shell command execution not proven: the pane's shell never printed the readiness echo, so its start-up did not run the command; no brief was sent; the pane's screen ends: %s", shellScreenTail(screen))}
+func shellStartFault(screen string) error { return shellStartFaultCaused(screen, nil) }
+
+// shellStartFaultCaused is shellStartFault for a wait a context ended: cause is
+// that context's error, which launchBudgetSpent returns unchanged when the node
+// budget (not the reserved launch deadline) is what ended the wait.
+func shellStartFaultCaused(screen string, cause error) error {
+	return &shellStartErr{cause: cause, err: fail(exitConfig, "SHELL_START_FAULT: shell command execution not proven: the pane's shell never printed the readiness echo, so its start-up did not run the command; no brief was sent; the pane's screen ends: %s", shellScreenTail(screen))}
 }
 
 // shellStartPromptFault names a y/n prompt seen on the pane before the readiness
 // echo was typed. The prompt is left unanswered and nothing is typed into it.
 func shellStartPromptFault(screen string) error {
-	return &shellStartErr{fail(exitConfig, "SHELL_START_FAULT: the pane's shell is waiting on a start-up prompt, so panewire did not type the readiness echo into it and did not answer it; no brief was sent; the pane's screen ends: %s", shellScreenTail(screen))}
+	return &shellStartErr{err: fail(exitConfig, "SHELL_START_FAULT: the pane's shell is waiting on a start-up prompt, so panewire did not type the readiness echo into it and did not answer it; no brief was sent; the pane's screen ends: %s", shellScreenTail(screen))}
 }
