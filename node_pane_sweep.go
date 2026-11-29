@@ -68,7 +68,7 @@ func (client *HubClient) runJobDirTTL(ctx context.Context) {
 	}
 	// The TTL pass keeps a dir while the relay owes a row of its job
 	// (hk 3704), so a relay window longer than the TTL floor cannot outrun it.
-	expiry := &fleet.JobDirTTL{Every: jobDirTTLEvery, RelayOwed: client.jobRelayOwed}
+	expiry := &fleet.JobDirTTL{Every: jobDirTTLEvery, RelayOwed: client.jobRelayOwed, ArchiveDrafts: true}
 	pass := client.jobDirTTLPass
 	if pass == nil {
 		pass = func(ctx context.Context) { client.sweepJobDirs(ctx, expiry) }

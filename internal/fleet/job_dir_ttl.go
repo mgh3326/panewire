@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -38,7 +39,8 @@ const (
 	MinJobDirTTL = 24 * time.Hour
 	// jobDirLock is the job's operation lock, the one `panewire done` holds
 	// (lifecycle.go); the gate is decided again under it before a delete.
-	jobDirLock = ".panewire-operation.lock"
+	jobDirLock    = ".panewire-operation.lock"
+	jobEventsLock = ".wrk-events.lock"
 	// jobDirTombstone starts the name a dir is renamed to right before it is
 	// deleted: <root>/.expiring-<job>-<unixnano>. A leading dot is never a
 	// valid job id, so nothing reads a tombstone as a job.
@@ -71,6 +73,9 @@ type JobDirTTL struct {
 	TTL time.Duration
 	// Apply deletes the dirs the gate lets go; false only lists them.
 	Apply bool
+	// ArchiveDrafts publishes an old, unannounced report.draft.md before the
+	// node TTL pass expires its job. The command's TTL pass leaves this off.
+	ArchiveDrafts bool
 	// Only limits the pass to these job ids; empty means every dir.
 	Only []string
 	// Out receives one line per dir and the summary; nil discards them.
@@ -118,7 +123,8 @@ type jobDirVerdict struct {
 
 // jobDirShape is the inventory a re-check compares to see that a dir did not
 // change between the scan and the delete: its file count, bytes, newest
-// mtime and the relative path of every entry, the operation lock left out.
+// activity mtime and the relative path of every entry, the operation lock
+// left out. Event receipts and lock mtimes are metadata, not job activity.
 type jobDirShape struct {
 	files  int
 	bytes  int64
@@ -176,6 +182,11 @@ func (p *JobDirTTL) Pass(ctx context.Context, a *App) (JobDirTTLSummary, error) 
 			v.reason = "tombstone"
 		} else {
 			v = p.decide(ctx, a, root, id, panes)
+		}
+		if p.Apply && p.ArchiveDrafts && v.reason == "report-unconfirmed" {
+			if p.archiveUnannouncedDraft(ctx, a, root, id) {
+				v = p.decide(ctx, a, root, id, panes)
+			}
 		}
 		if v.remove && p.Apply {
 			v = p.expire(ctx, a, root, id, v)
@@ -249,15 +260,14 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 			}
 			hubSide = true
 		}
+		recorded = append(recorded, ttlRecordedReports(j)...)
 		if _, pending := pendingCreditRejection(j); pending {
 			return keep("credit-publication-pending")
 		}
 		for _, ev := range j.Events {
-			if ev.when.After(newest) {
+			archived := ev.Kind == eventReportPublished && boolean(ev.Payload, "archived", false)
+			if !archived && ev.when.After(newest) {
 				newest = ev.when
-			}
-			if report, ok := ev.Payload["report"]; ok {
-				recorded = append(recorded, report)
 			}
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -383,6 +393,121 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 		}
 	}
 	return v
+}
+
+// archiveUnannouncedDraft publishes the only unconfirmed report when it is
+// the regular top-level report.draft.md, and writes the normal publication
+// receipt only after publishReport has confirmed the content-addressed hk
+// document. The caller's decision has already passed every earlier safety
+// gate, including age, terminal state, pane absence and close-intent checks.
+func (p *JobDirTTL) archiveUnannouncedDraft(ctx context.Context, a *App, root, id string) bool {
+	job, err := a.job(id)
+	if err != nil {
+		return false
+	}
+	path, body, sha, ok := p.draftArchiveCandidate(ctx, a, root, id, job)
+	if !ok {
+		return false
+	}
+	key := reportDocumentKey(id, sha)
+	stored, why := hkDocumentSHA(ctx, key, "report-unconfirmed")
+	if why != "" || !strings.EqualFold(stored, sha) {
+		key, err = a.publishReport(ctx, job, path, body, sha)
+		if err != nil {
+			return false
+		}
+	}
+	unlock, err := TryLockJobOperation(filepath.Join(a.Jobs, id))
+	if err != nil {
+		return false
+	}
+	defer unlock()
+	if current := p.decide(ctx, a, root, id, jobDirPanes{}); current.reason != "report-unconfirmed" {
+		return false
+	}
+	job, err = a.job(id)
+	if err != nil {
+		return false
+	}
+	currentPath, currentBody, currentSHA, ok := p.draftArchiveCandidate(ctx, a, root, id, job)
+	if !ok || currentPath != path || currentSHA != sha || !bytes.Equal(currentBody, body) {
+		return false
+	}
+	stored, why = hkDocumentSHA(ctx, key, "report-unconfirmed")
+	if why != "" || !strings.EqualFold(stored, sha) {
+		return false
+	}
+	if err := a.event(ctx, id, eventReportPublished, map[string]any{"report_sha256": sha, "document": key, "archived": true}); err != nil {
+		return false
+	}
+	return true
+}
+
+func (p *JobDirTTL) draftArchiveCandidate(ctx context.Context, a *App, root, id string, job Job) (string, []byte, string, bool) {
+	path := filepath.Join(root, id, "report.draft.md")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || noSymlinks(path) != nil {
+		return "", nil, "", false
+	}
+	reports, reason := jobDirReportFiles(root, filepath.Join(a.Jobs, id), id, ttlRecordedReports(job))
+	if reason != "" {
+		return "", nil, "", false
+	}
+	var body []byte
+	var digest string
+	found := false
+	for _, report := range reports {
+		contents, err := os.ReadFile(report)
+		if err != nil {
+			return "", nil, "", false
+		}
+		sha := reportDigest(contents)
+		got, why := hkDocumentSHA(ctx, reportDocumentKey(id, sha), "report-unconfirmed")
+		if why == "report-unconfirmed" {
+			got, why = hkDocumentSHA(ctx, legacyReportDocumentKey(id, report), "report-unconfirmed")
+		}
+		if why == "" && strings.EqualFold(got, sha) {
+			if report == path && !announcedReportHasSHA(job.Events, sha) && publishedDocument(job.Events, sha) == "" {
+				body, digest, found = contents, sha, true
+			}
+			continue
+		}
+		if report != path || found || why != "report-unconfirmed" || announcedReportHasSHA(job.Events, sha) || publishedDocument(job.Events, sha) != "" {
+			return "", nil, "", false
+		}
+		body, digest, found = contents, sha, true
+	}
+	if !found {
+		return "", nil, "", false
+	}
+	return path, body, digest, true
+}
+
+func announcedReportHasSHA(events []Event, sha string) bool {
+	for _, report := range announcedReports(events) {
+		if report.sha == sha {
+			return true
+		}
+	}
+	return false
+}
+
+func ttlRecordedReports(job Job) []any {
+	var recorded []any
+	for _, ev := range job.Events {
+		if value, ok := ev.Payload["report"]; ok {
+			path, ok := value.(string)
+			if ok && path != "" && !filepath.IsAbs(path) {
+				if cwd := str(job.Receipt, "cwd"); cwd != "" {
+					path = filepath.Join(cwd, path)
+				}
+				recorded = append(recorded, path)
+			} else {
+				recorded = append(recorded, value)
+			}
+		}
+	}
+	return recorded
 }
 
 // expire takes the job's operation lock, decides the gate again and deletes
@@ -514,7 +639,10 @@ func jobDirShapeOf(dir string) (jobDirShape, error) {
 		if err != nil {
 			return err
 		}
-		if info.ModTime().After(s.newest) {
+		eventsDir := path == filepath.Join(dir, "events") && entry.IsDir()
+		eventsLock := filepath.Dir(path) == dir && entry.Name() == jobEventsLock
+		publicationEvent := filepath.Base(filepath.Dir(path)) == "events" && filepath.Dir(filepath.Dir(path)) == dir && strings.HasSuffix(entry.Name(), "-"+eventReportPublished+".json") && archivedReportPublication(path)
+		if !eventsDir && !eventsLock && !publicationEvent && info.ModTime().After(s.newest) {
 			s.newest = info.ModTime()
 		}
 		if !entry.IsDir() {
@@ -529,6 +657,15 @@ func jobDirShapeOf(dir string) (jobDirShape, error) {
 		return nil
 	})
 	return s, err
+}
+
+func archivedReportPublication(path string) bool {
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var event Event
+	return json.Unmarshal(body, &event) == nil && event.Kind == eventReportPublished && boolean(event.Payload, "archived", false)
 }
 
 // submissionRetiredFlags are spawn flags a stored submission.json may record
@@ -725,6 +862,20 @@ func (a *App) jobDirArtifacts(ctx context.Context, root, dir string, j Job, rec 
 	}
 	if reason = jobDirReports(ctx, reports, j.ID); reason != "" {
 		return reason
+	}
+	for _, report := range reports {
+		if filepath.Base(report) != "report.draft.md" {
+			continue
+		}
+		_, digest, err := hashFile(report)
+		if err != nil {
+			return "report-unconfirmed"
+		}
+		if !announcedReportHasSHA(j.Events, digest) && publishedDocument(j.Events, digest) == "" {
+			// An unannounced draft is archived only after both hk's exact-byte
+			// document and its durable local publication receipt exist.
+			return "report-unconfirmed"
+		}
 	}
 	for _, name := range []string{"findings.json", "result.json"} {
 		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil && !jobRecordHasResult(rec) || err != nil && !errors.Is(err, fs.ErrNotExist) {
