@@ -1009,7 +1009,12 @@ may still finish late; its reservation is retained. Timeout alone cannot close
 a working or unverified pane. Failed-spawn cleanup re-reads id, name, cwd,
 harness and idle/done status before closing; ambiguous cleanup keeps the pane,
 quota and claim, and records a local `job.cleanup_pending` event rather than
-declaring it lost. The hk job record stays `claimed`: hk takes a `result` only
+declaring it lost. A launch that fails before its harness starts (the new shell
+never proves ready, so `herdr agent start` never runs) leaves a bare shell with
+no agent record. Its attempt closes the tab it created, by the id `herdr tab
+create` returned, once the pane still has the label and cwd it was created with
+and no agent runs in it; then the pool and claim are released and the request is
+retryable. Otherwise the pane is kept as above. The hk job record stays `claimed`: hk takes a `result` only
 with `state=completed`, so a fresh request may reuse a job id only when the job's
 newest hub operation is `retryable`.
 

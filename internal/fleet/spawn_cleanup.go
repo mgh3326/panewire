@@ -25,12 +25,67 @@ func (a *App) closeFailedSpawn(ctx context.Context, s Spawn, pane, kind string) 
 		}
 	}
 	if err != nil {
-		// The pane stays open; the receipt lets reap tools find it by id.
-		if e := a.event(ctx, s.Job, "job.cleanup_refused", map[string]any{"pane_id": pane, "label": s.Label, "kind": kind, "reason": err.Error()}); e != nil {
-			a.warn("cleanup receipt for pane %s failed: %v", pane, e)
-		}
+		a.recordCleanupRefused(ctx, s, pane, kind, err)
 	}
 	return err
+}
+
+// recordCleanupRefused writes the receipt for a pane the cleanup kept open; the
+// pane stays open and the receipt lets reap tools find it by id.
+func (a *App) recordCleanupRefused(ctx context.Context, s Spawn, pane, kind string, err error) {
+	if e := a.event(ctx, s.Job, "job.cleanup_refused", map[string]any{"pane_id": pane, "label": s.Label, "kind": kind, "reason": err.Error()}); e != nil {
+		a.warn("cleanup receipt for pane %s failed: %v", pane, e)
+	}
+}
+
+// closeUnstartedSpawn closes the tab a launch created before any harness
+// started. Such a pane has no agent record, so closeFailedSpawn cannot prove it;
+// the tab is closed by the id the create returned, and only after
+// unstartedSpawnPane proves the pane is still the one that create made.
+func (a *App) closeUnstartedSpawn(ctx context.Context, s Spawn, tab, pane, kind string) error {
+	err := a.unstartedSpawnPane(ctx, s, pane)
+	if err == nil {
+		err = a.closeCreatedWorkspace(ctx, &createdWorkspace{workspace: s.Workspace, tab: tab, rootPane: pane})
+	}
+	if err != nil {
+		a.recordCleanupRefused(ctx, s, pane, kind, err)
+	}
+	return err
+}
+
+// unstartedSpawnPane proves a pane a failed launch created before its harness
+// started is still that bare shell: exactly one pane carries the id, with the
+// label and cwd the create gave it, and no agent runs in it. Anything else may
+// belong to someone else, so it is refused.
+func (a *App) unstartedSpawnPane(ctx context.Context, s Spawn, pane string) error {
+	agents, err := a.agents(ctx)
+	if err != nil {
+		return err
+	}
+	for _, agent := range agents {
+		if agent.Pane == pane {
+			return fail(exitStateConflict, "failed spawn pane runs an agent; inspect panewire find %s on the executing host before cleanup", s.Label)
+		}
+	}
+	panes, err := a.panes(ctx)
+	if err != nil {
+		return err
+	}
+	matches := 0
+	var matched Pane
+	for _, p := range panes {
+		if p.Pane == pane {
+			matches++
+			matched = p
+		}
+	}
+	if matches != 1 {
+		return fail(exitStateConflict, "failed spawn pane is not provably the launch's own shell; inspect panewire find %s on the executing host before cleanup", s.Label)
+	}
+	if matched.Label != s.Label || matched.CWD == "" || filepath.Clean(matched.CWD) != filepath.Clean(s.CWD) {
+		return fail(exitStateConflict, "failed spawn pane changed label or cwd; inspect panewire find %s on the executing host before cleanup", s.Label)
+	}
+	return nil
 }
 
 func (a *App) closeFailedSpawnPane(ctx context.Context, s Spawn, pane, kind string) error {
