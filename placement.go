@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/panewire/internal/configkeys"
+	"github.com/mgh3326/panewire/internal/parkreason"
 )
 
 // PlacementPolicy is deliberately small and operator-owned. It selects a
@@ -705,7 +706,14 @@ func (h *HubServer) placementCandidates(policy PlacementPolicy, metrics placemen
 			reasons = append(reasons, "disconnected")
 		}
 		if connected && !accepting {
-			reasons = append(reasons, "not_accepting")
+			// The accepting override turned off is a person's decision, and the
+			// page names it; a node that advertises not accepting clears that
+			// itself (hk 7319).
+			if h.acceptingOverrideLocked(machine) == "off" {
+				reasons = append(reasons, "not_accepting("+parkreason.OverrideOff+")")
+			} else {
+				reasons = append(reasons, "not_accepting")
+			}
 		}
 		if !metricsKnown && source == "prometheus" {
 			reasons = append(reasons, "load_unknown")
