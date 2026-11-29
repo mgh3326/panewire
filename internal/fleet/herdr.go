@@ -444,24 +444,40 @@ func (a *App) proveShellReady(ctx context.Context, seat Seat, pane string, timeo
 	token := "panewire-ready-" + hex.EncodeToString(nonce[:])
 	// A y/n question already on the screen would read the typed echo as its
 	// answer. Refuse before typing: nothing is typed or answered (hk 7307).
-	if screen, _ := a.visible(ctx, pane); shellPromptWaiting(screen) {
+	// A read that fails is not an empty screen: nothing is typed on a screen
+	// panewire could not see (hk 7341).
+	screen, e := a.visible(ctx, pane)
+	if e != nil {
+		if errors.Is(e, context.Canceled) {
+			return e
+		}
+		return shellStartReadFault(e)
+	}
+	if shellPromptWaiting(screen) {
 		return shellStartPromptFault(screen)
 	}
 	if e := a.must(ctx, "herdr", "pane", "run", pane, prefix, token); e != nil {
 		return e
 	}
 	ready = false
-	screen := ""
 	for a.Now().Before(deadline) {
+		// A failed read keeps the last good screen as the reported tail (hk 7341).
 		r := a.call(ctx, "herdr", "pane", "read", pane, "--source", "visible", "--lines", "40")
-		screen = r.Out
-		for _, line := range cleanScreen(r.Out) {
+		if r.Code == 0 {
+			screen = r.Out
+		}
+		for _, line := range cleanScreen(screen) {
 			if line == token {
 				ready = true
 			}
 		}
 		if ready {
 			break
+		}
+		// A y/n question that appears after the echo was typed is refused on this
+		// sample, not at the deadline: the shell is held and nothing answers it.
+		if shellPromptWaiting(screen) {
+			return shellStartPromptAfterTypeFault(screen)
 		}
 		// The reserved launch deadline ending the wait is still a token that never
 		// printed, so it is named as a shell-start fault, not a spent budget. An

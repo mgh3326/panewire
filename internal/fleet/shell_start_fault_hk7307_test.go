@@ -137,8 +137,9 @@ func TestShellStartPromptOnScreenIsRefusedBeforeTyping(t *testing.T) {
 
 // TestShellStartPromptAfterTypeFailsWithScreenTail covers the case the pre-type
 // check cannot see: the question shows only once the echo is typed, the read
-// takes the echo, and the token never prints. The launch fails at the readiness
-// deadline as a shell-start fault whose tail names the question.
+// takes the echo, and the token never prints. The first sample after the echo
+// refuses the launch as a shell-start fault whose tail names the question
+// (hk 7341: the readiness loop checks for the question on every sample).
 func TestShellStartPromptAfterTypeFailsWithScreenTail(t *testing.T) {
 	sh := &rcShell{asks: true, lateAsk: true}
 	a, s, _ := rcShellSpawn(t, sh)
@@ -191,8 +192,19 @@ func TestShellStartFaultKeepsItsClassificationWhenLaunchDeadlineEndsIt(t *testin
 // readiness wait sleeps is the cancellation, not a shell that never started.
 // Before this fix the wait's sleep error was replaced by SHELL_START_FAULT.
 func TestShellStartCancelIsNotAShellFault(t *testing.T) {
-	sh := &rcShell{asks: true, lateAsk: true}
-	a, s, _ := rcShellSpawn(t, sh)
+	// The echo never prints and no question shows, so the wait reaches its sleep,
+	// which is the cancel under test. (hk 7341: a question on a sample is refused
+	// before any sleep, so the old fixture no longer reaches this sleep.)
+	sh := &rcShell{}
+	a, s, fr := rcShellSpawn(t, sh)
+	inner := fr.Do
+	fr.Do = func(c Command) Result {
+		args := strings.Join(c.Args, " ")
+		if strings.HasPrefix(args, "pane read") && len(sh.typed) > 0 {
+			return Result{Out: "$ \n"}
+		}
+		return inner(c)
+	}
 	a.Sleep = func(context.Context, time.Duration) error { return context.Canceled }
 	err := a.Spawn(context.Background(), s)
 	if err == nil {
