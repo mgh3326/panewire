@@ -460,8 +460,12 @@ func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane stri
 			break
 		}
 		// The launch deadline ending the wait is still a token that never
-		// printed, so it is named as a shell-start fault, not a spent budget.
+		// printed, so it is named as a shell-start fault, not a spent budget. An
+		// operator cancel is not a shell fault and keeps its own error.
 		if e := a.Sleep(ctx, time.Second); e != nil {
+			if errors.Is(e, context.Canceled) {
+				return e
+			}
 			return shellStartFault(screen)
 		}
 	}

@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -183,6 +184,25 @@ func TestShellStartFaultKeepsItsClassificationWhenLaunchDeadlineEndsIt(t *testin
 	}
 	if strings.Contains(err.Error(), "SUBMIT_WINDOW_UNAVAILABLE") {
 		t.Fatalf("shell-start fault rewritten as a submit window: %q", err)
+	}
+}
+
+// TestShellStartCancelIsNotAShellFault: an operator cancel that lands while the
+// readiness wait sleeps is the cancellation, not a shell that never started.
+// Before this fix the wait's sleep error was replaced by SHELL_START_FAULT.
+func TestShellStartCancelIsNotAShellFault(t *testing.T) {
+	sh := &rcShell{asks: true, lateAsk: true}
+	a, s, _ := rcShellSpawn(t, sh)
+	a.Sleep = func(context.Context, time.Duration) error { return context.Canceled }
+	err := a.Spawn(context.Background(), s)
+	if err == nil {
+		t.Fatal("Spawn succeeded through a canceled readiness wait")
+	}
+	if strings.Contains(err.Error(), "SHELL_START_FAULT") {
+		t.Fatalf("cancel reported as a shell-start fault: %q", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel not returned as context.Canceled: %v", err)
 	}
 }
 
