@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestJobDirTTLArchivesUnannouncedDraftBeforeExpiry_7229(t *testing.T) {
@@ -186,5 +189,130 @@ func TestJobDirTTLResolvesRelativeReportAgainstRecordedCWD_7229(t *testing.T) {
 	}
 	if _, ok := storedDoc(r.hk, reportDocumentKey("j1", reportDigest(draft))); !ok {
 		t.Fatal("relative report path prevented draft archive")
+	}
+}
+
+func TestJobDirTTLArchiveRejectsUncleanRelativeReportBeforeJoin_7229(t *testing.T) {
+	r := newTTLRig(t)
+	cwd := r.dir("j1")
+	putEvent(t, r.a, "j1", "job.claim", map[string]any{"owner_lane": "owner", "parent_lane": "parent", "task_id": "42", "t_level": "T1", "role": "implementer"})
+	putEvent(t, r.a, "j1", "job.spawned", map[string]any{"pane_id": "w:j1", "tab_id": "w:t1", "herdr_session": "default", "label": "j1", "profile": "cmd-dsflash41", "family": "deepseek", "cwd": cwd})
+	putEvent(t, r.a, "j1", "job.completed", map[string]any{"report": "link/../summary.md", "report_sha256": reportDigest([]byte("nested summary\n"))})
+	putEvent(t, r.a, "j1", "job.reaped", map[string]any{"pane_id": "w:j1"})
+	report := []byte("work done\nREADY: done\n")
+	r.write("j1", "report.md", report)
+	r.write("j1", "brief.md", []byte("the brief\n"))
+	r.store.records["j1"] = map[string]any{"job_id": "j1", "task_id": "42", "state": "completed"}
+	r.pin("j1", "report.md", report)
+	if err := os.MkdirAll(filepath.Join(r.dir("j1"), "sub", "deep"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.dir("j1"), "sub", "summary.md"), []byte("nested summary\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("sub/deep", filepath.Join(r.dir("j1"), "link")); err != nil {
+		t.Fatal(err)
+	}
+	draft := []byte("draft must remain\n")
+	r.write("j1", "report.draft.md", draft)
+	r.age("j1")
+	r.now = time.Now().Add(73 * time.Hour)
+
+	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKeep(t, r, out, "j1", "report-path-unreadable")
+	if !r.exists("j1") {
+		t.Fatal("job directory with an ambiguous relative report path was deleted")
+	}
+	if _, ok := storedDoc(r.hk, reportDocumentKey("j1", reportDigest(draft))); ok {
+		t.Fatal("archived a draft before rejecting the ambiguous relative report path")
+	}
+}
+
+func TestJobDirTTLRelativeReportsUseTheirAttemptCWD_7229(t *testing.T) {
+	first := filepath.Join(t.TempDir(), "first")
+	second := filepath.Join(t.TempDir(), "second")
+	job := Job{Events: []Event{
+		{Kind: "job.spawned", name: "00001-job.spawned.json", Payload: map[string]any{"cwd": first}},
+		{Kind: "job.completed", name: "00002-job.completed.json", Payload: map[string]any{"report": "report.md"}},
+		{Kind: "job.spawned", name: "00003-job.spawned.json", Payload: map[string]any{"cwd": second}},
+		{Kind: "job.completed", name: "00004-job.completed.json", Payload: map[string]any{"report": "report.md"}},
+	}}
+	want := []any{filepath.Join(first, "report.md"), filepath.Join(second, "report.md")}
+	if got := ttlRecordedReports(job); !reflect.DeepEqual(got, want) {
+		t.Fatalf("recorded reports=%v, want per-attempt paths %v", got, want)
+	}
+}
+
+func TestJobDirTTLArchiveDoesNotReadReportFIFO_7229(t *testing.T) {
+	r := newTTLRig(t)
+	r.seedJob("j1")
+	r.write("j1", "report.draft.md", []byte("draft\n"))
+	if err := syscall.Mkfifo(filepath.Join(r.dir("j1"), "report.other.md"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	job, err := r.a.job("j1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, ok := (&JobDirTTL{}).draftArchiveCandidate(context.Background(), r.a, r.a.Jobs, "j1", job); ok {
+		t.Fatal("archive candidate accepted a directory containing a report FIFO")
+	}
+}
+
+func TestJobDirTTLArchiveDoesNotReadEventFIFO_7229(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "events"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "events", "99999-job.report_published.json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if archivedReportPublication(filepath.Join(dir, "events", "99999-job.report_published.json")) {
+		t.Fatal("a FIFO was accepted as an archived publication event")
+	}
+	if validEventFileName(".tmp-job.report_published.json", eventReportPublished) {
+		t.Fatal("temporary event filename passed the published-event filename check")
+	}
+}
+
+func TestJobDirTTLArchiveChecksOtherGatesBeforeUpload_7229(t *testing.T) {
+	r := newTTLRig(t)
+	r.seedJob("j1")
+	draft := []byte("eligible only after result gate\n")
+	r.write("j1", "report.draft.md", draft)
+	r.write("j1", "findings.json", []byte(`{"findings":[]}`))
+	r.age("j1")
+	r.now = time.Now().Add(73 * time.Hour)
+	if got := (&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true}).decideWithArchiveCandidate(context.Background(), r.a, r.a.Jobs, "j1", jobDirPanes{}, filepath.Join(r.dir("j1"), "report.draft.md"), reportDigest(draft)); got.reason != "result-unconfirmed" {
+		t.Fatalf("archive eligibility reason=%q, want result-unconfirmed", got.reason)
+	}
+
+	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKeep(t, r, out, "j1", "report-unconfirmed")
+	if _, ok := storedDoc(r.hk, reportDocumentKey("j1", reportDigest(draft))); ok {
+		t.Fatal("uploaded the draft although another TTL eligibility gate failed")
+	}
+}
+
+func TestJobDirTTLConfirmedNestedDraftNeedsNoArchiveReceipt_7229(t *testing.T) {
+	r := newTTLRig(t)
+	body := []byte("nested report already archived\n")
+	path := filepath.Join(r.dir("j1"), "out", "report.draft.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	r.pin("j1", "report.draft.md", body)
+	job := Job{ID: "j1", Events: []Event{{Kind: "job.spawned", Payload: map[string]any{"report": path}}}}
+	if reason := r.a.jobDirArtifacts(context.Background(), r.a.Jobs, r.dir("j1"), job, nil, []any{path}); reason != "" {
+		t.Fatalf("already-confirmed nested draft with no receipt was refused: %s", reason)
 	}
 }

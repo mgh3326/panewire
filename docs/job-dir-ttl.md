@@ -64,7 +64,8 @@ On the node's apply pass, before expiry, an otherwise eligible job directory
 whose only unconfirmed report is a regular `report.draft.md` is archived to hk
 by its exact bytes. The node uses the normal content-addressed report publish
 path and writes `job.report_published` only after hk confirms the document.
-An upload or receipt error keeps the directory. The CLI TTL pass does not
+Drafts larger than 32 MiB are kept so the sweep has a fixed memory bound. An
+upload or receipt error keeps the directory. The CLI TTL pass does not
 archive reports, and the TTL dry run remains read-only. A draft announced by
 `job.completed`, or a directory with any other unconfirmed report, is left to
 the ordinary report gate. Archive receipts and event-lock mtimes are metadata
@@ -172,8 +173,9 @@ backslash. An empty value records nothing. The locked re-check reads the
 receipt again through the same code.
 
 For a node job's relative report path in `job.completed`, the TTL pass resolves
-it against the `cwd` in the job's `job.spawned` receipt before checking the
-recorded path.
+it against the `cwd` in that attempt's `job.spawned` receipt before checking
+the recorded path. It preserves the path components until validation, so a
+`.` or `..` segment remains ambiguous and keeps the directory.
 
 ### Hub-side dirs
 

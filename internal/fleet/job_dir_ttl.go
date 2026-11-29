@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mgh3326/panewire/internal/fleetevent"
@@ -36,7 +37,9 @@ const (
 	DefaultJobDirTTL = 72 * time.Hour
 	// MinJobDirTTL is the shortest TTL a pass runs with. It stays above the
 	// 24 h relay hold ceiling, so no held relay row outlives its job dir.
-	MinJobDirTTL = 24 * time.Hour
+	MinJobDirTTL          = 24 * time.Hour
+	maxArchivedDraftBytes = 32 << 20
+	maxEventReceiptBytes  = 1 << 20
 	// jobDirLock is the job's operation lock, the one `panewire done` holds
 	// (lifecycle.go); the gate is decided again under it before a delete.
 	jobDirLock    = ".panewire-operation.lock"
@@ -223,6 +226,10 @@ func reasonCounts(counts map[string]int) string {
 // decide runs the delete gate for the dir id under root. The first condition
 // that fails names the reason to keep it.
 func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes jobDirPanes) jobDirVerdict {
+	return p.decideWithArchiveCandidate(ctx, a, root, id, panes, "", "")
+}
+
+func (p *JobDirTTL) decideWithArchiveCandidate(ctx context.Context, a *App, root, id string, panes jobDirPanes, archivePath, archiveSHA string) jobDirVerdict {
 	path := filepath.Join(a.Jobs, id)
 	if reason := confineJobDir(root, path, id); reason != "" {
 		return jobDirVerdict{reason: reason}
@@ -354,7 +361,7 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 			return keep(reason)
 		}
 	}
-	if reason = a.jobDirArtifacts(ctx, root, path, j, rec, recorded); reason != "" {
+	if reason = a.jobDirArtifactsWithArchiveCandidate(ctx, root, path, j, rec, recorded, archivePath, archiveSHA); reason != "" {
 		return keep(reason)
 	}
 	if p.atEnd {
@@ -409,6 +416,9 @@ func (p *JobDirTTL) archiveUnannouncedDraft(ctx context.Context, a *App, root, i
 	if !ok {
 		return false
 	}
+	if v := p.decideWithArchiveCandidate(ctx, a, root, id, jobDirPanes{}, path, sha); !v.remove {
+		return false
+	}
 	key := reportDocumentKey(id, sha)
 	stored, why := hkDocumentSHA(ctx, key, "report-unconfirmed")
 	if why != "" || !strings.EqualFold(stored, sha) {
@@ -422,15 +432,15 @@ func (p *JobDirTTL) archiveUnannouncedDraft(ctx context.Context, a *App, root, i
 		return false
 	}
 	defer unlock()
-	if current := p.decide(ctx, a, root, id, jobDirPanes{}); current.reason != "report-unconfirmed" {
-		return false
-	}
 	job, err = a.job(id)
 	if err != nil {
 		return false
 	}
 	currentPath, currentBody, currentSHA, ok := p.draftArchiveCandidate(ctx, a, root, id, job)
 	if !ok || currentPath != path || currentSHA != sha || !bytes.Equal(currentBody, body) {
+		return false
+	}
+	if current := p.decideWithArchiveCandidate(ctx, a, root, id, jobDirPanes{}, path, sha); !current.remove {
 		return false
 	}
 	stored, why = hkDocumentSHA(ctx, key, "report-unconfirmed")
@@ -457,22 +467,29 @@ func (p *JobDirTTL) draftArchiveCandidate(ctx context.Context, a *App, root, id 
 	var digest string
 	found := false
 	for _, report := range reports {
-		contents, err := os.ReadFile(report)
+		_, sha, err := hashFile(report)
 		if err != nil {
 			return "", nil, "", false
 		}
-		sha := reportDigest(contents)
 		got, why := hkDocumentSHA(ctx, reportDocumentKey(id, sha), "report-unconfirmed")
 		if why == "report-unconfirmed" {
 			got, why = hkDocumentSHA(ctx, legacyReportDocumentKey(id, report), "report-unconfirmed")
 		}
 		if why == "" && strings.EqualFold(got, sha) {
 			if report == path && !announcedReportHasSHA(job.Events, sha) && publishedDocument(job.Events, sha) == "" {
+				contents, err := readArchiveDraft(report, sha)
+				if err != nil {
+					return "", nil, "", false
+				}
 				body, digest, found = contents, sha, true
 			}
 			continue
 		}
 		if report != path || found || why != "report-unconfirmed" || announcedReportHasSHA(job.Events, sha) || publishedDocument(job.Events, sha) != "" {
+			return "", nil, "", false
+		}
+		contents, err := readArchiveDraft(report, sha)
+		if err != nil {
 			return "", nil, "", false
 		}
 		body, digest, found = contents, sha, true
@@ -481,6 +498,23 @@ func (p *JobDirTTL) draftArchiveCandidate(ctx context.Context, a *App, root, id 
 		return "", nil, "", false
 	}
 	return path, body, digest, true
+}
+
+func readArchiveDraft(path, digest string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxArchivedDraftBytes {
+		return nil, errors.New("archive draft is not a bounded regular file")
+	}
+	body, err := io.ReadAll(io.LimitReader(f, maxArchivedDraftBytes+1))
+	if err != nil || int64(len(body)) > maxArchivedDraftBytes || reportDigest(body) != digest {
+		return nil, errors.New("archive draft changed while reading")
+	}
+	return body, nil
 }
 
 func announcedReportHasSHA(events []Event, sha string) bool {
@@ -494,12 +528,23 @@ func announcedReportHasSHA(events []Event, sha string) bool {
 
 func ttlRecordedReports(job Job) []any {
 	var recorded []any
-	for _, ev := range job.Events {
+	cwd := ""
+	for _, ev := range sequenceGroups(job.Events) {
+		if ev.Kind == "job.spawned" {
+			cwd = str(ev.Payload, "cwd")
+		}
 		if value, ok := ev.Payload["report"]; ok {
 			path, ok := value.(string)
 			if ok && path != "" && !filepath.IsAbs(path) {
-				if cwd := str(job.Receipt, "cwd"); cwd != "" {
-					path = filepath.Join(cwd, path)
+				if cwd != "" {
+					// Keep the recorded components intact until jobDirReportFiles
+					// validates them. filepath.Join would erase a .. after a
+					// symlink, changing which file the historical path names.
+					cwd = filepath.Clean(cwd)
+					if cwd != string(filepath.Separator) {
+						cwd += string(filepath.Separator)
+					}
+					path = cwd + path
 				}
 				recorded = append(recorded, path)
 			} else {
@@ -641,7 +686,7 @@ func jobDirShapeOf(dir string) (jobDirShape, error) {
 		}
 		eventsDir := path == filepath.Join(dir, "events") && entry.IsDir()
 		eventsLock := filepath.Dir(path) == dir && entry.Name() == jobEventsLock
-		publicationEvent := filepath.Base(filepath.Dir(path)) == "events" && filepath.Dir(filepath.Dir(path)) == dir && strings.HasSuffix(entry.Name(), "-"+eventReportPublished+".json") && archivedReportPublication(path)
+		publicationEvent := filepath.Base(filepath.Dir(path)) == "events" && filepath.Dir(filepath.Dir(path)) == dir && validEventFileName(entry.Name(), eventReportPublished) && archivedReportPublication(path)
 		if !eventsDir && !eventsLock && !publicationEvent && info.ModTime().After(s.newest) {
 			s.newest = info.ModTime()
 		}
@@ -659,9 +704,27 @@ func jobDirShapeOf(dir string) (jobDirShape, error) {
 	return s, err
 }
 
+func validEventFileName(name, kind string) bool {
+	suffix := "-" + kind + ".json"
+	if !strings.HasSuffix(name, suffix) {
+		return false
+	}
+	sequence := strings.TrimSuffix(name, suffix)
+	return sequence != "" && strings.Trim(sequence, "0123456789") == ""
+}
+
 func archivedReportPublication(path string) bool {
-	body, err := os.ReadFile(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxEventReceiptBytes {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(f, maxEventReceiptBytes+1))
+	if err != nil || int64(len(body)) > maxEventReceiptBytes {
 		return false
 	}
 	var event Event
@@ -856,20 +919,27 @@ func (a *App) spawnStatus(ctx context.Context, request string) (string, error) {
 // confirm; recorded are the report paths the job recorded. A leftover
 // pane-screen.txt is not confirmed here: it is an ordinary file of the dir.
 func (a *App) jobDirArtifacts(ctx context.Context, root, dir string, j Job, rec map[string]any, recorded []any) string {
+	return a.jobDirArtifactsWithArchiveCandidate(ctx, root, dir, j, rec, recorded, "", "")
+}
+
+func (a *App) jobDirArtifactsWithArchiveCandidate(ctx context.Context, root, dir string, j Job, rec map[string]any, recorded []any, archivePath, archiveSHA string) string {
 	reports, reason := jobDirReportFiles(root, dir, j.ID, recorded)
 	if reason != "" {
 		return reason
 	}
-	if reason = jobDirReports(ctx, reports, j.ID); reason != "" {
+	if reason = jobDirReportsWithArchiveCandidate(ctx, reports, j.ID, archivePath, archiveSHA); reason != "" {
 		return reason
 	}
 	for _, report := range reports {
-		if filepath.Base(report) != "report.draft.md" {
+		if report != filepath.Join(root, j.ID, "report.draft.md") || len(j.Events) == 0 {
 			continue
 		}
 		_, digest, err := hashFile(report)
 		if err != nil {
 			return "report-unconfirmed"
+		}
+		if report == archivePath && digest == archiveSHA {
+			continue
 		}
 		if !announcedReportHasSHA(j.Events, digest) && publishedDocument(j.Events, digest) == "" {
 			// An unannounced draft is archived only after both hk's exact-byte
@@ -971,6 +1041,10 @@ func resolveExisting(path string) (string, error) {
 // instead. The job record's pin and the job's events play no part: a report
 // published but never pinned is still in hk.
 func jobDirReports(ctx context.Context, reports []string, id string) string {
+	return jobDirReportsWithArchiveCandidate(ctx, reports, id, "", "")
+}
+
+func jobDirReportsWithArchiveCandidate(ctx context.Context, reports []string, id, archivePath, archiveSHA string) string {
 	for _, path := range reports {
 		_, local, err := hashFile(path)
 		if err != nil {
@@ -978,6 +1052,9 @@ func jobDirReports(ctx context.Context, reports []string, id string) string {
 		}
 		want, reason := hkDocumentSHA(ctx, reportDocumentKey(id, local), "report-unconfirmed")
 		if reason == "report-unconfirmed" {
+			if path == archivePath && local == archiveSHA {
+				continue
+			}
 			want, reason = hkDocumentSHA(ctx, legacyReportDocumentKey(id, path), "report-unconfirmed")
 		}
 		if reason != "" {
