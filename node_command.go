@@ -148,6 +148,7 @@ type nodeWorktreeInspectArgs struct {
 type nodeAgentRow struct {
 	PaneID      string `json:"pane_id"`
 	Name        string `json:"name,omitempty"`
+	Label       string `json:"label,omitempty"`
 	AgentStatus string `json:"agent_status"`
 	Agent       string `json:"agent,omitempty"`
 	Cwd         string `json:"cwd"`
