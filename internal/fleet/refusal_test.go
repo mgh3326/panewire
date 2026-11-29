@@ -202,9 +202,9 @@ func TestSpawnRefusalPrecedenceKeepsEveryHint(t *testing.T) {
 	}
 }
 
-// WaitSpawn quotes the stored reason in the error the submitter's Fix line reads,
-// so a code in that text must not select a different row.
-func TestSpawnRefusalCodeInWaitSpawnTextKeepsItsHint(t *testing.T) {
+// A spawn status refusal quotes the stored reason in the error the submitter's
+// Fix line reads, so a code in that text must not select a different row.
+func TestSpawnRefusalCodeInStatusTextKeepsItsHint(t *testing.T) {
 	for _, test := range spawnRefusalCauses {
 		quoted := fail(test.rc, "spawn refused: spawn_failed:%s: %s (operation op)", test.code, test.text)
 		if got, want := spawnRefusalFix(quoted), spawnRefusalFix(fail(test.rc, "%s", test.text)); got != want {

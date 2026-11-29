@@ -1404,7 +1404,6 @@ func (a *App) spawnRemote(ctx context.Context, s Spawn, brief string, c *placeCa
 	remote.Prompt = ""
 	remote.Tags = ""
 	remote.Delegated = true
-	remote.Wait = false
 	if remote.AccountKey != "" {
 		remote.FreshTTLS = int64(a.sharedFreshTTL(accountPool(remote.AccountKey)) / time.Second)
 	}

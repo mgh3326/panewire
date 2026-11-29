@@ -174,21 +174,3 @@ func TestLaneUnregisteredEventFailureDoesNotFailSpawn(t *testing.T) {
 		t.Fatalf("undelivered event not warned: %s", warn)
 	}
 }
-
-func TestWaitOutputAndSpawnedNoticeNameUnregisteredLane(t *testing.T) {
-	var out bytes.Buffer
-	SpawnAttempt{Host: "node-b", Profile: "sonnet", Pane: "w:p9", LaneUnregistered: true}.print(&out, "job")
-	if got := out.String(); got != "SPAWNED job=job host=node-b profile=sonnet pane=w:p9 lane=UNREGISTERED\n" {
-		t.Fatalf("SPAWNED line: %q", got)
-	}
-
-	a := testApp(t)
-	s := Spawn{Job: "job-w", Owner: "desk", Role: "implementer", WaitTimeout: "1s", laneUnregistered: true}
-	putEvent(t, a, s.Job, "job.completed", map[string]any{"report": "r.md"})
-	if err := a.waitJob(context.Background(), s); err != nil {
-		t.Fatal(err)
-	}
-	if got := a.Out.(*bytes.Buffer).String(); !strings.Contains(got, "wait job=job-w outcome=completed") || !strings.Contains(got, "lane=UNREGISTERED") {
-		t.Fatalf("--wait output: %q", got)
-	}
-}

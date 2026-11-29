@@ -215,7 +215,7 @@ func TestHubSpawnArgs(t *testing.T) {
 	}
 	// Node-side flags are never sent: the node supplies workspace, host and
 	// the override reason itself.
-	for _, bad := range []string{"--host", "-p", "-c", "--wait"} {
+	for _, bad := range []string{"--host", "-p", "-c", "--wait-timeout"} {
 		if slices.Contains(hub.spawns[0].Args, bad) {
 			t.Fatalf("%s must not be sent", bad)
 		}

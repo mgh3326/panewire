@@ -925,40 +925,6 @@ func TestSpawnParentJobResolvedOverHK(t *testing.T) {
 	}
 }
 
-// Acceptance 6: --wait on a delegated job answers from the hk record alone
-// (the W4 rule), each row with no local events and no lane inbox.
-func TestWaitDelegatedHKRows(t *testing.T) {
-	for _, tt := range []struct {
-		name  string
-		state string
-		want  int
-	}{{name: "completed with result", state: "completed", want: 0},
-		{name: "completed no result", state: "completed", want: 0},
-		{name: "escalated", state: "escalated", want: 83},
-		{name: "lost", state: "lost", want: 84},
-		{name: "still spawned", state: "spawned", want: 85},
-		{name: "no record", state: "", want: 85}} {
-		t.Run(tt.name, func(t *testing.T) {
-			a := testApp(t)
-			h := newFakeHK(t)
-			a.JobStore = h.client()
-			if tt.state != "" {
-				h.claimJob("j", float64(42), "test-host")
-				h.records["j"]["state"] = tt.state
-				h.records["j"]["report_doc"] = "reports/j/r.md"
-			}
-			if tt.name == "completed with result" {
-				h.records["j"]["result"] = map[string]any{"findings": []any{}}
-			}
-			s := Spawn{Job: "j", Role: "implementer", WaitTimeout: "5s"}
-			e := a.waitJob(context.Background(), s, true)
-			if code(e) != tt.want {
-				t.Fatalf("state %q: exit %d want %d (%v)", tt.state, code(e), tt.want, e)
-			}
-		})
-	}
-}
-
 // A refused task id never reaches the wire as task_id=0.
 func TestJobClaimRejectsNonNumericTaskBeforePost(t *testing.T) {
 	h := newFakeHK(t)
@@ -970,41 +936,6 @@ func TestJobClaimRejectsNonNumericTaskBeforePost(t *testing.T) {
 		if strings.HasPrefix(c, "POST ") {
 			t.Fatal("a refused claim was still POSTed")
 		}
-	}
-}
-
-// The hk-unavailable warning has its own one-shot flag: a prior unrelated
-// wait warning must not suppress it.
-func TestWaitDelegatedHKWarnSurvivesEarlierWarnings(t *testing.T) {
-	a := testApp(t)
-	a.Config.Hub = map[string]any{"hub_url": "https://hub.invalid"}
-	a.Runner = &fakeRunner{Do: func(c Command) Result {
-		return Result{Code: 1, Err: "inbox down"}
-	}}
-	h := newFakeHK(t)
-	h.down = true
-	a.JobStore = h.client()
-	s := Spawn{Job: "j", Role: "implementer", WaitTimeout: "5s"}
-	if code(a.waitJob(context.Background(), s, true)) != 85 {
-		t.Fatal("unreadable hk must bound and fall back")
-	}
-	errs := a.Err.(interface{ String() string }).String()
-	if !strings.Contains(errs, "hk-unavailable") || !strings.Contains(errs, "lane inbox read failed") {
-		t.Fatalf("warnings=%q", errs)
-	}
-}
-
-func TestWaitDelegatedHKUnavailableWarnsOnce(t *testing.T) {
-	a := testApp(t)
-	h := newFakeHK(t)
-	h.down = true
-	a.JobStore = h.client()
-	s := Spawn{Job: "j", Role: "implementer", WaitTimeout: "5s"}
-	if code(a.waitJob(context.Background(), s, true)) != 85 {
-		t.Fatal("unreadable hk must bound and fall back")
-	}
-	if strings.Count(a.Err.(interface{ String() string }).String(), "hk-unavailable") != 1 {
-		t.Fatalf("warns=%q", a.Err)
 	}
 }
 
