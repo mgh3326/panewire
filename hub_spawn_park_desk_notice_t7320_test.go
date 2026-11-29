@@ -1,20 +1,91 @@
 package panewire
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
+type parkDeskPriorityServer struct {
+	mu         sync.Mutex
+	priorities map[string]int
+	reads      map[string]int
+	fail       bool
+	onRead     func(string)
+	server     *httptest.Server
+}
+
+func newParkDeskPriorityServer(t *testing.T, priorities map[string]int) *parkDeskPriorityServer {
+	t.Helper()
+	p := &parkDeskPriorityServer{priorities: priorities, reads: map[string]int{}}
+	p.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/v1/tasks/")
+		p.mu.Lock()
+		p.reads[id]++
+		priority, known := p.priorities[id]
+		fail, onRead := p.fail, p.onRead
+		p.mu.Unlock()
+		if onRead != nil {
+			onRead(id)
+		}
+		if fail {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if !known {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprintf(w, `{"id":%s,"state":"developing","priority":%d}`, id, priority)
+	}))
+	t.Cleanup(p.server.Close)
+	return p
+}
+
+func (p *parkDeskPriorityServer) client(t *testing.T) *handoffkeepRelayClient {
+	t.Helper()
+	client, err := newHandoffkeepRelayClient(hubHandoffkeepEnv{URL: p.server.URL, Token: "park-desk-test"}, p.server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func (p *parkDeskPriorityServer) setFail(fail bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.fail = fail
+}
+
+func (p *parkDeskPriorityServer) setOnRead(fn func(string)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.onRead = fn
+}
+
+func (p *parkDeskPriorityServer) readCount(id string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.reads[id]
+}
+
 func TestNeedsPersonParkDeskNoticeIsOnceAcrossRestartAndSuppressesOwner_t7320(t *testing.T) {
 	clock := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
-	newParkNoticePriority(t, map[string]int{"466101": 1})
-	_, client, stop := newFakeHandoffkeep(t)
-	t.Cleanup(stop)
+	priorityServer := newParkDeskPriorityServer(t, map[string]int{"466101": 1})
+	client := priorityServer.client(t)
+	// The desk priority lookup must use the hub's configured client, not the
+	// process-wide fleet credential path.
+	t.Setenv("HANDOFFKEEP_URL", "http://127.0.0.1:1")
+	t.Setenv("HANDOFFKEEP_TOKEN_SVC_PANEWIRE", "unused")
 	path := filepath.Join(t.TempDir(), "inbox.sqlite3")
 	h, _ := parkNoticeHub(t, path, client, &clock)
 	request, job := parkRequest(1)
+	request.Args = append(request.Args, "--owner-notify", "never")
 	task, _, err := h.inbox.store.claimSpawn(t.Context(), request, job, "parent", clock)
 	if err != nil {
 		t.Fatal(err)
@@ -49,6 +120,9 @@ func TestNeedsPersonParkDeskNoticeIsOnceAcrossRestartAndSuppressesOwner_t7320(t 
 	}
 	if got := deskItems[0].Event.NotifyType; got != "blocked" {
 		t.Fatalf("urgent desk notify type = %q, want blocked", got)
+	}
+	if priorityServer.readCount("466101") != 1 {
+		t.Fatalf("configured hub client read task priority %d times, want 1", priorityServer.readCount("466101"))
 	}
 	if got := parkedTask(t, h, task.Request.RequestID).ParkDeskNoticeReason; got != spawnParkBranchInUse {
 		t.Fatalf("durable desk marker = %q, want %q", got, spawnParkBranchInUse)
@@ -142,5 +216,137 @@ func TestParkDeskNoticeDelayIsPlacementConfig_t7320(t *testing.T) {
 	}
 	if got := (PlacementPolicy{}).spawnParkDeskNotice(); got != 2*time.Minute {
 		t.Fatalf("default desk notice delay = %s, want 2m", got)
+	}
+}
+
+func TestDeskNoticeCursorContinuesPastUnlistedSQLMatches_t7320(t *testing.T) {
+	clock := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	h, _ := parkNoticeHub(t, filepath.Join(t.TempDir(), "inbox.sqlite3"), nil, &clock)
+	for n := range spawnParkDeskNoticePage {
+		request, job := parkRequest(n + 1)
+		request.Args = append(request.Args, "--urgency", "normal")
+		task, _, err := h.inbox.store.claimSpawn(t.Context(), request, job, "parent", clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := h.parkSpawnTask(t.Context(), task, "login_missing()", "", nil, h.spawnWakeSnapshot()); err != nil || !ok {
+			t.Fatalf("park false-positive row %d: ok=%v err=%v", n, ok, err)
+		}
+	}
+	request, job := parkRequest(spawnParkDeskNoticePage + 1)
+	request.Args = append(request.Args, "--urgency", "normal")
+	task, _, err := h.inbox.store.claimSpawn(t.Context(), request, job, "parent", clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := h.parkSpawnTask(t.Context(), task, spawnParkBranchInUse, "", nil, h.spawnWakeSnapshot()); err != nil || !ok {
+		t.Fatalf("park needs-person row: ok=%v err=%v", ok, err)
+	}
+	clock = clock.Add(2 * time.Minute)
+	checkParkNotices(t, h)
+	if got, err := h.inbox.store.list("operator-desk", false); err != nil || len(got) != 0 {
+		t.Fatalf("false-positive page sent notices: %+v err=%v", got, err)
+	}
+	clock = clock.Add(spawnParkNoticePoll)
+	checkParkNotices(t, h)
+	got, err := h.inbox.store.list("operator-desk", false)
+	if err != nil || len(got) != 1 || !strings.Contains(got[0].Event.Text, "request="+task.Request.RequestID) {
+		t.Fatalf("cursor did not reach the needs-person row after false positives: %+v err=%v", got, err)
+	}
+}
+
+func TestDeskNoticeBoundsPriorityOutagesAndResumesCursor_t7320(t *testing.T) {
+	clock := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	priorityServer := newParkDeskPriorityServer(t, map[string]int{"466101": 1, "466102": 1, "466103": 1})
+	priorityServer.setFail(true)
+	client := priorityServer.client(t)
+	t.Setenv("HANDOFFKEEP_URL", priorityServer.server.URL)
+	t.Setenv("HANDOFFKEEP_TOKEN_SVC_PANEWIRE", "park-desk-test")
+	h, _ := parkNoticeHub(t, filepath.Join(t.TempDir(), "inbox.sqlite3"), client, &clock)
+	for n := 1; n <= 3; n++ {
+		task := claimParkRequest(t, h, n, clock)
+		if !parkNow(t, h, task, spawnParkBranchInUse) {
+			t.Fatalf("park request %d refused", n)
+		}
+	}
+	clock = clock.Add(2 * time.Minute)
+	checkParkNotices(t, h)
+	if got := priorityServer.readCount("466101") + priorityServer.readCount("466102") + priorityServer.readCount("466103"); got != spawnParkNoticeOutages {
+		t.Fatalf("priority reads on one sweep = %d, want cap %d", got, spawnParkNoticeOutages)
+	}
+	if h.parkDeskNoticeCursor.request == "" {
+		t.Fatal("desk cursor reset after abandoning a page on systemic failures")
+	}
+	priorityServer.setFail(false)
+	clock = clock.Add(spawnParkNoticePoll)
+	checkParkNotices(t, h)
+	clock = clock.Add(spawnParkNoticePoll)
+	checkParkNotices(t, h)
+	got, err := h.inbox.store.list("operator-desk", false)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("desk notices after cursor resumed = %d, want 3; err=%v", len(got), err)
+	}
+}
+
+func TestDeskNoticePriorityDeferralIsBounded_t7320(t *testing.T) {
+	clock := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	priorityServer := newParkDeskPriorityServer(t, map[string]int{"466101": 1})
+	priorityServer.setFail(true)
+	client := priorityServer.client(t)
+	t.Setenv("HANDOFFKEEP_URL", priorityServer.server.URL)
+	t.Setenv("HANDOFFKEEP_TOKEN_SVC_PANEWIRE", "park-desk-test")
+	h, _ := parkNoticeHub(t, filepath.Join(t.TempDir(), "inbox.sqlite3"), client, &clock)
+	task := claimParkRequest(t, h, 1, clock)
+	if !parkNow(t, h, task, spawnParkBranchInUse) {
+		t.Fatal("park refused")
+	}
+	for attempt := 1; attempt <= spawnParkPriorityFailures; attempt++ {
+		notifyType, skip, outage := h.parkDeskNoticeType(t.Context(), parkedTask(t, h, task.Request.RequestID))
+		if attempt < spawnParkPriorityFailures && (!outage || skip) {
+			t.Fatalf("failed priority read %d returned type=%q skip=%v outage=%v", attempt, notifyType, skip, outage)
+		}
+		if attempt == spawnParkPriorityFailures && (notifyType != "info" || skip || outage) {
+			t.Fatalf("priority deferral did not fall back to info after %d failures: type=%q skip=%v outage=%v", attempt, notifyType, skip, outage)
+		}
+	}
+}
+
+func TestDeskNoticeRechecksExpiryAfterPriorityRead_t7320(t *testing.T) {
+	clock := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	priorityServer := newParkDeskPriorityServer(t, map[string]int{"466101": 1, "466102": 1})
+	client := priorityServer.client(t)
+	t.Setenv("HANDOFFKEEP_URL", priorityServer.server.URL)
+	t.Setenv("HANDOFFKEEP_TOKEN_SVC_PANEWIRE", "park-desk-test")
+	h, _ := parkNoticeHub(t, filepath.Join(t.TempDir(), "inbox.sqlite3"), client, &clock)
+	expiring := claimParkRequest(t, h, 1, clock)
+	if !parkNow(t, h, expiring, spawnParkBranchInUse) {
+		t.Fatal("park refused")
+	}
+	if _, err := h.inbox.store.db.Exec(`UPDATE spawn_operations SET expires_ms=? WHERE request_id=?`, clock.Add(3*time.Minute).UnixMilli(), expiring.Request.RequestID); err != nil {
+		t.Fatal(err)
+	}
+	alreadyExpired := claimParkRequest(t, h, 2, clock)
+	if !parkNow(t, h, alreadyExpired, spawnParkBranchInUse) {
+		t.Fatal("second park refused")
+	}
+	if _, err := h.inbox.store.db.Exec(`UPDATE spawn_operations SET expires_ms=? WHERE request_id=?`, clock.UnixMilli(), alreadyExpired.Request.RequestID); err != nil {
+		t.Fatal(err)
+	}
+	priorityServer.setOnRead(func(id string) {
+		if id == "466101" {
+			_, _ = h.inbox.store.db.Exec(`UPDATE spawn_operations SET expires_ms=? WHERE request_id=?`, clock.UnixMilli(), expiring.Request.RequestID)
+		}
+	})
+	clock = clock.Add(2 * time.Minute)
+	checkParkNotices(t, h)
+	if got := priorityServer.readCount("466101"); got != 1 {
+		t.Fatalf("expiry-race priority reads = %d, want one", got)
+	}
+	if got := priorityServer.readCount("466102"); got != 0 {
+		t.Fatalf("already-expired row caused %d priority reads, want none", got)
+	}
+	items, err := h.inbox.store.list("operator-desk", false)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("expired parked row sent desk notice: %+v err=%v", items, err)
 	}
 }
