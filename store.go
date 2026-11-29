@@ -228,6 +228,15 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// relay_pane_last_delivery keeps each pane's newest relay delivery. It is
+	// not pruned with relay_delivered, so an old delivery to a quiet pane is
+	// still its last delivery after other panes' rows age out (hk 7352).
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS relay_pane_last_delivery (
+	 pane TEXT PRIMARY KEY, delivered_at INTEGER NOT NULL
+	)`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	// ROB-1353 keeps its observation sequence and settle candidates in the
 	// node journal.  These tables are deliberately separate from relay_sent:
 	// observation is not durable delivery, and only the existing R21 outbox may

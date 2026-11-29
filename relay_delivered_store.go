@@ -38,6 +38,10 @@ func (s *Store) RecordRelayDelivered(ctx context.Context, lane string, eventID i
 		lane, eventID, pane, payloadSHA, at.UnixMilli()); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO relay_pane_last_delivery(pane,delivered_at) VALUES(?,?)
+ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_last_delivery.delivered_at, excluded.delivered_at)`, pane, at.UnixMilli()); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM relay_delivered WHERE delivered_at < ?`, at.Add(-relayDeliveredMaxAge).UnixMilli()); err != nil {
 		return err
 	}
@@ -45,12 +49,17 @@ func (s *Store) RecordRelayDelivered(ctx context.Context, lane string, eventID i
 }
 
 // RelayDeliveredLastAt is when the newest relay delivery to pane was recorded;
-// ok is false when the ledger holds none for it.
+// ok is false when none was. It reads the per-pane row, which pruning never
+// removes, and the replay ledger for a pane recorded before that row existed.
 func (s *Store) RelayDeliveredLastAt(ctx context.Context, pane string) (time.Time, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var last sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(delivered_at) FROM relay_delivered WHERE pane=?`, pane).Scan(&last); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(at) FROM (
+  SELECT delivered_at AS at FROM relay_pane_last_delivery WHERE pane = ?
+  UNION ALL
+  SELECT MAX(delivered_at) FROM relay_delivered WHERE pane = ?
+ )`, pane, pane).Scan(&last); err != nil {
 		return time.Time{}, false, err
 	}
 	if !last.Valid {

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/quotastop"
 )
 
 // runStallDesignScan drives the unrecognised-stall path of an idle job on pane
@@ -141,8 +143,10 @@ func TestStallWorkerWaitingOnOwnLane(t *testing.T) {
 			if len(rig.owner) != 0 {
 				t.Fatalf("waiting worker got events: %+v", rig.owner)
 			}
-			if len(notes) == 0 || !strings.Contains(notes[len(notes)-1], "worker waiting on its own lane") {
-				t.Fatalf("examination did not record the wait: %v", notes)
+			// The examination stays pending (not done) while the worker waits, so
+			// the hk record says so and the retry is what routes it later.
+			if len(notes) == 0 || !strings.Contains(notes[len(notes)-1], "pending; delivery will be retried") {
+				t.Fatalf("waiting examination not pending: %v", notes)
 			}
 		})
 	}
@@ -258,5 +262,84 @@ func TestProvenDeliveryLastAt(t *testing.T) {
 	}
 	if _, ok, err := store.ProvenDeliveryLastAt(ctx, "p2"); err != nil || ok {
 		t.Fatalf("other pane: ok=%t err=%v", ok, err)
+	}
+}
+
+// TestStallWaitingReexaminedAfterDelivery: the worker asked, the examination
+// waited, then the owner's delivery came in and the pane stayed idle. The same
+// episode must still reach the design lane on the retry, not stay silent.
+func TestStallWaitingReexaminedAfterDelivery(t *testing.T) {
+	rig := newRoleStopRig(t, "implementer", time.Hour, `{"tasks":[{"priority":1,"expected":"4h","refs":{"job_id":"job-active"}}]}`)
+	stallSafetyWatcherJournal(t, rig)
+	ctx := context.Background()
+	if _, err := writeLaneEmitRecord(rig.q.root, emitRecord{Type: "lane.event", NotifyType: "decision", OwnerLane: "owner", PaneID: "workspace:pane-1", EventID: "emit-question", Text: "which branch should I use?", Epoch: 1, CreatedAt: rig.now.Add(-20 * time.Minute).UTC().Format(time.RFC3339)}); err != nil {
+		t.Fatal(err)
+	}
+	rig.observe("idle", 1, rig.now)
+	rig.q.hk.note = func(context.Context, string, string, string) error { return nil }
+	m, err := newStallSafetyManager(rig.q, rig.manager, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.busy = func(context.Context, HubActiveJob, HerdrAgentState) (bool, error) { return false, nil }
+	m.read = func(context.Context, string) (string, error) { return "idle screen\nlast screen lines", nil }
+	m.explain = func(context.Context, string) (string, error) { return `{"agent":"codex"}`, nil }
+	agent := HerdrAgentState{PaneID: "workspace:pane-1", WorkspaceID: "workspace", Label: "worker-synthetic", Status: "idle", Harness: "codex"}
+	for _, at := range []time.Time{rig.now, rig.now.Add(31 * time.Minute)} {
+		if err := m.scan(ctx, []HerdrAgentState{agent}, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(rig.owner) != 0 {
+		t.Fatalf("waiting worker got events: %+v", rig.owner)
+	}
+	// The owner answers with panewire prompt between the two passes.
+	ms := rig.now.Add(31 * time.Minute).UnixMilli()
+	if _, err := rig.store.InsertDelivery(ctx, Delivery{DeliveryID: "answer-2", RequestedAtMS: ms, CompletedAtMS: ms, ResolvedPaneID: "workspace:pane-1", SubmissionResult: "submitted"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.scan(ctx, []HerdrAgentState{agent}, rig.now.Add(32*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	design, info, blockedToOwner := stallNoticesByLane(rig.owner, "panewire-design", "owner")
+	if len(design) != 1 || len(info) != 1 || blockedToOwner {
+		t.Fatalf("stall not re-examined after the delivery: events=%+v", rig.owner)
+	}
+}
+
+// TestStallWaitingDoesNotHoldQuotaStop: a quota stop after the worker asked
+// still reaches quota-stop policy, as it does without the ask.
+func TestStallWaitingDoesNotHoldQuotaStop(t *testing.T) {
+	installFakeHerdr(t, t.TempDir(), "#!/bin/sh\nprintf '%s\\n' '{\"agent\":\"codex\"}'\n")
+	rig := newRoleStopRig(t, "implementer", time.Hour, roleStopTask)
+	stallSafetyWatcherJournal(t, rig)
+	ctx := context.Background()
+	if _, err := writeLaneEmitRecord(rig.q.root, emitRecord{Type: "lane.event", NotifyType: "blocked", OwnerLane: "owner", PaneID: "workspace:pane-1", EventID: "emit-ask", Text: "need input", Epoch: 1, CreatedAt: rig.now.Add(-20 * time.Minute).UTC().Format(time.RFC3339)}); err != nil {
+		t.Fatal(err)
+	}
+	rig.observe("idle", 1, rig.now)
+	m, err := newStallSafetyManager(rig.q, rig.manager, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.busy = func(context.Context, HubActiveJob, HerdrAgentState) (bool, error) { return false, nil }
+	m.explain = func(context.Context, string) (string, error) { return `{"agent":"codex"}`, nil }
+	data, err := os.ReadFile("testdata/quota-stop/codex.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.read = func(context.Context, string) (string, error) { return string(data), nil }
+	rig.q.read = m.read
+	m.detect = func(context.Context, string, HerdrAgentState, string, string, time.Time) (quotastop.Stop, bool) {
+		return quotastop.Stop{Pool: "codex", Reset: rig.now.Add(35 * time.Minute)}, true
+	}
+	agent := HerdrAgentState{PaneID: "workspace:pane-1", WorkspaceID: "workspace", Label: "worker-synthetic", Status: "idle", Harness: "codex"}
+	for _, at := range []time.Time{rig.now, rig.now.Add(31 * time.Minute)} {
+		if err := m.scan(ctx, []HerdrAgentState{agent}, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if decision, reason := rig.decision(t); decision != "wait" {
+		t.Fatalf("quota stop after an ask did not reach policy: decision=%q reason=%q", decision, reason)
 	}
 }

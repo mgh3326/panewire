@@ -19,6 +19,10 @@ import (
 	"github.com/mgh3326/panewire/internal/quotastop"
 )
 
+// errStallWaitingOwnLane makes drain retry an examination later instead of
+// marking it done: the worker is waiting on its owner lane (askedOwner).
+var errStallWaitingOwnLane = errors.New("worker waiting on its own lane")
+
 // defaultStallDesignLane is the lane an unrecognised stall goes to when the
 // daemon names none (--stall-design-lane; docs/config.md).
 const defaultStallDesignLane = "panewire-design"
@@ -237,13 +241,18 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 			return "job attempt changed", nil
 		}
 		// A worker that asked its owner after its last delivery is waiting on
-		// its own lane, not stalled: the owner already holds the question.
-		asked, err := m.askedOwner(ctx, current, r.pane)
-		if err != nil {
-			return "", err
-		}
-		if asked {
-			return "worker waiting on its own lane", nil
+		// its own lane, not stalled: the owner already holds the question. The
+		// examination stays pending rather than done, so a later delivery lets
+		// the retry route the stall (a done examination would close the episode).
+		// A quota stop is never held back by this.
+		if !detail.Quota {
+			asked, err := m.askedOwner(ctx, current, r.pane)
+			if err != nil {
+				return "", err
+			}
+			if asked {
+				return "", errStallWaitingOwnLane
+			}
 		}
 		seq, status, err := m.sequence(ctx, r.pane)
 		if err != nil {
