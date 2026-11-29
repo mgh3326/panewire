@@ -1069,12 +1069,53 @@ func (client *HubClient) runHubCloseSettle(ctx context.Context) {
 	// fence is reconciled for them, and for every fenced job, on every
 	// short tick, so an aware watcher that exits mid-close is replaced by
 	// the fence within hubCloseFenceInterval.
+	//
+	// The loop never waits on a settle step: a step runs on its own goroutine
+	// and the loop only starts it. A slow lock or herdr call therefore cannot
+	// hold back the next pass's liveness tick, which is what the hub's stale
+	// rule reads. Pass pacing is wall-clock, so the number of fence ticks
+	// between passes does not depend on how long those steps take.
+	scan := fleet.NewHubCloseScanner(jobsRoot)
 	var open []string
+	var mu sync.Mutex
+	inFlight := map[string]bool{}
+	slots := make(chan struct{}, hubCloseSettleConcurrency)
+	var running sync.WaitGroup
+	defer running.Wait()
+	// start runs step for job unless a step for it is already in flight, so
+	// one job never has two steps at once, and the loop never blocks here.
+	start := func(job string, step func(context.Context)) {
+		mu.Lock()
+		if inFlight[job] {
+			mu.Unlock()
+			return
+		}
+		inFlight[job] = true
+		mu.Unlock()
+		running.Add(1)
+		go func() {
+			defer running.Done()
+			defer func() {
+				mu.Lock()
+				delete(inFlight, job)
+				mu.Unlock()
+			}()
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-slots }()
+			step(ctx)
+		}()
+	}
+	var lastPass time.Time
 	pass := func() {
+		lastPass = time.Now()
 		// The ledger ticks at the top of every full pass, not on the fence
 		// ticks between them: the tick is the settlement liveness signal.
 		client.nodeLoopTick(nodeHubCloseSettle)
-		jobs, err := fleet.PendingHubCloseJobs(jobsRoot)
+		jobs, _, err := scan.Pending()
 		if err != nil {
 			client.nodeLoopNoteSilentError(nodeHubCloseSettle, "node_pane_close_op.go:pendingHubCloseJobs", err)
 			return
@@ -1090,19 +1131,8 @@ func (client *HubClient) runHubCloseSettle(ctx context.Context) {
 		// Each step is bounded and runs outside the node's acting lock: the
 		// job's end lock alone serializes it with that job's close ops. A
 		// fenced job whose intent went stale is visited too, to release it.
-		var running sync.WaitGroup
-		defer running.Wait()
-		slots := make(chan struct{}, hubCloseSettleConcurrency)
 		for _, job := range visited {
-			select {
-			case slots <- struct{}{}:
-			case <-ctx.Done():
-				return
-			}
-			running.Add(1)
-			go func(job string) {
-				defer running.Done()
-				defer func() { <-slots }()
+			start(job, func(ctx context.Context) {
 				step, cancel := context.WithTimeout(ctx, hubCloseSettleBudget)
 				defer cancel()
 				// A done edge needs a terminal state: HubClosePending with a
@@ -1111,31 +1141,44 @@ func (client *HubClient) runHubCloseSettle(ctx context.Context) {
 				if hubCloseStateIsTerminal(client.settleHubClose(step, job)) {
 					client.nodeLoopNoteDone(nodeHubCloseSettle, job)
 				}
-			}(job)
+			})
 		}
 	}
 	fence := func() {
 		for _, job := range unionJobs(open, client.fencedJobs()) {
-			step, cancel := context.WithTimeout(ctx, hubCloseSettleBudget)
-			client.reconcileWatcherFence(step, job)
-			cancel()
+			start(job, func(ctx context.Context) {
+				step, cancel := context.WithTimeout(ctx, hubCloseSettleBudget)
+				defer cancel()
+				client.reconcileWatcherFence(step, job)
+			})
 		}
 	}
+	fenceTick, passPace := client.hubCloseTicks()
 	pass()
-	ticker := time.NewTicker(hubCloseFenceInterval)
+	ticker := time.NewTicker(fenceTick)
 	defer ticker.Stop()
-	for tick := 1; ; tick++ {
+	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if tick%int(hubCloseSettleInterval/hubCloseFenceInterval) == 0 {
+			if time.Since(lastPass) >= passPace {
 				pass()
 			} else {
 				fence()
 			}
 		}
 	}
+}
+
+// hubCloseTicks returns the fence tick and the wall-clock gap between full
+// settlement passes. The fixture seam sets both, so a test need not wait out
+// the production cadence.
+func (client *HubClient) hubCloseTicks() (fence, pass time.Duration) {
+	if client.hubCloseSettleEvery > 0 {
+		return client.hubCloseSettleEvery, client.hubCloseSettleEvery
+	}
+	return hubCloseFenceInterval, hubCloseSettleInterval
 }
 
 // hubCloseFenceInterval paces the fence reconciliation of jobs with an open

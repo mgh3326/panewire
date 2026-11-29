@@ -294,6 +294,10 @@ type HubClient struct {
 	creditPresenceMu  sync.Mutex
 	creditPresence    *creditPresenceSource // the node's credit pool presence publisher; fixtures set it, a missing one builds the default.
 	nodeCloseSettle   time.Duration         // fixture seam; zero is nodePaneCloseSettle.
+
+	// hubCloseSettleEvery is the fixture seam for the settle tick and pass
+	// pace; zero is the production cadence.
+	hubCloseSettleEvery time.Duration
 	// nodeHubClose is the job-ledger side of a hub close (intent, watcher);
 	// nil is nodeFleetHubClose. A fixture seam.
 	nodeHubClose nodeHubCloseLedger
