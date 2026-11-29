@@ -14,6 +14,8 @@ import (
 // launchFaultEpisode returns the durable event for the current host/reason
 // episode, opening a new generation only after an observed recovery.
 func (s *laneInboxStore) launchFaultEpisode(ctx context.Context, machine, reason string, makeEvent func(string) hubJobEventPayload) (hubJobEventPayload, bool, error) {
+	s.launchFaultMu.Lock()
+	defer s.launchFaultMu.Unlock()
 	ctx, done := s.op(ctx)
 	defer done()
 	tx, err := s.beginTx(ctx)

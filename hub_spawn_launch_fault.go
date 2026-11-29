@@ -29,7 +29,7 @@ func spawnLaunchFaultReason(result hubSpawnResult) (string, bool) {
 	return "", false
 }
 
-func spawnLaunchFaultReplaceable(result hubSpawnResult) (string, bool) {
+func spawnLaunchFaultRetryable(result hubSpawnResult) (string, bool) {
 	reason, fault := spawnLaunchFaultReason(result)
 	return reason, fault && result.Retryable
 }

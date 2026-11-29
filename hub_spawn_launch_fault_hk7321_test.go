@@ -5,8 +5,8 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
-	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -55,74 +55,29 @@ func shellStartFaultResult() hubSpawnResult {
 	return hubSpawnResult{RC: 70, Error: "spawn_failed", Stage: "launch", Retryable: true, StdoutTail: "stderr: SHELL_START_FAULT: shell prompt is waiting\nFix: make the shell start without prompts"}
 }
 
-func TestLaunchFaultReplacementRequiresCleanupProof_hk7321(t *testing.T) {
-	h := asyncSpawnHub(t)
+func TestUnpinnedLaunchFaultKeepsCurrentOutcome_hk7321(t *testing.T) {
 	for i, tc := range []struct {
-		name      string
-		retryable bool
-		moves     bool
-	}{{"cleanup proved", true, true}, {"cleanup unconfirmed", false, false}} {
+		name       string
+		retryable  bool
+		wantStatus string
+	}{{"cleanup proved", true, "retryable"}, {"cleanup unconfirmed", false, "failed"}} {
 		t.Run(tc.name, func(t *testing.T) {
+			h := asyncSpawnHub(t)
 			task := launchFaultTask(t, h, i+1, "")
 			transport := directSpawnTransport{h: h, task: task}
+			completed := h.now()
 			result := shellStartFaultResult()
 			result.Retryable = tc.retryable
-			moved, err := transport.nextHostAfterRefusal(t.Context(), *task.Node, result)
-			if err != nil || moved != tc.moves {
-				t.Fatalf("nextHostAfterRefusal = %v, %v; want moved=%v", moved, err, tc.moves)
+			result.RequestID, result.CompletedAt = task.Node.RequestID, &completed
+			reply, err := transport.settleNodeResult(t.Context(), *task.Node, result, false)
+			if err != nil || reply.NextHost {
+				t.Fatalf("settleNodeResult = %+v, %v; want current-host outcome", reply, err)
 			}
 			saved, err := h.inbox.store.spawnTask(t.Context(), task.Request.RequestID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if tc.moves {
-				if saved.Status != "accepted" || saved.Node != nil || saved.ClaimedHost != "" || len(saved.Exclusions) != 1 || saved.Exclusions[0].Machine != "machine-a" {
-					t.Fatalf("cleanup-proved fault did not unbind without a claim: %+v", saved)
-				}
-			} else if saved.Status != "dispatching" || saved.Node == nil || saved.Node.Machine != "machine-a" {
-				t.Fatalf("unconfirmed cleanup released the binding: %+v", saved)
+			if err != nil || saved.Status != tc.wantStatus {
+				t.Fatalf("spawn status=%q err=%v, want %q", saved.Status, err, tc.wantStatus)
 			}
 		})
-	}
-}
-
-func TestUnpinnedLaunchFaultLandsOnNextHostAndNotifiesOnce_hk7321(t *testing.T) {
-	h, _, _ := spawnNotifyHubLanes(t, "", "parent", defaultLaunchFaultLane)
-	task := launchFaultTask(t, h, 7, "")
-	transport := directSpawnTransport{h: h, task: task}
-	completed := h.now()
-	result := shellStartFaultResult()
-	result.RequestID, result.CompletedAt = task.Node.RequestID, &completed
-	reply, err := transport.settleNodeResult(t.Context(), *task.Node, result, false)
-	if err != nil || !reply.NextHost {
-		t.Fatalf("settleNodeResult = %+v, %v; want re-placement", reply, err)
-	}
-	saved, err := h.inbox.store.spawnTask(t.Context(), task.Request.RequestID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nextArgs := withHostRefusalExclusions(saved.Request.Args, liveExclusions(saved.Exclusions, h.now()))
-	if !slices.Contains(nextArgs, "machine-a") {
-		t.Fatalf("next placement args %v do not exclude refused host", nextArgs)
-	}
-	nextNode := hubSpawnRequest{RequestID: t14RequestID(732207), Machine: "machine-b", CWDKey: "project", Args: append([]string(nil), saved.Request.Args...), WaitSeconds: 600}
-	for i, arg := range nextNode.Args {
-		if arg == "-m" {
-			nextNode.Args[i+1] = "sonnet"
-		}
-	}
-	saved, err = h.inbox.store.bindSpawn(t.Context(), saved.Request.RequestID, saved.Attempt, nextNode, h.now().UTC())
-	if err != nil {
-		t.Fatal(err)
-	}
-	saved = sentSpawnFixture(t, h.inbox.store, saved)
-	if changed, err := h.inbox.store.completeSpawn(t.Context(), saved, hubSpawnOutcome{RC: 0, Stage: "landing", Host: "machine-b", Profile: "sonnet", NodeResult: true}, h.now()); err != nil || !changed {
-		t.Fatalf("complete on machine-b: changed=%v err=%v", changed, err)
-	}
-	h.flushSpawnNotifications(t.Context())
-	items := t4270Items(t, h, "parent")
-	if len(items) != 1 || !strings.Contains(items[0].Event.Text, "SPAWNED") || strings.Contains(items[0].Event.Text, "SPAWN_FAILED") || !strings.Contains(items[0].Event.Text, "host=machine-b") {
-		t.Fatalf("requester notifications=%+v, want exactly one SPAWNED from machine-b", items)
 	}
 }
 
@@ -306,6 +261,55 @@ func TestLaunchFaultEventIsOnePerHostReasonEpisode_hk7321(t *testing.T) {
 	}
 	if got := t4270Items(t, h, defaultLaunchFaultLane); len(got) != 2 {
 		t.Fatalf("recovered host did not start a new fault episode: %+v", got)
+	}
+}
+
+func TestConcurrentLaunchFaultEpisodeUsesOneEvent_hk7321(t *testing.T) {
+	_, databaseURL := hubPostgresTestSchema(t)
+	store, err := openLaneInboxStorePostgres(t.Context(), databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.close() })
+	const callers = 8
+	start := make(chan struct{})
+	type result struct {
+		event hubJobEventPayload
+		err   error
+	}
+	results := make(chan result, callers)
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			event, _, err := store.launchFaultEpisode(t.Context(), "machine-a", "shell_start_fault", func(eventID string) hubJobEventPayload {
+				return hubJobEventPayload{EventID: eventID}
+			})
+			results <- result{event: event, err: err}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	var eventID string
+	for got := range results {
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		if eventID == "" {
+			eventID = got.event.EventID
+		} else if got.event.EventID != eventID {
+			t.Fatalf("concurrent episode IDs differ: %q and %q", eventID, got.event.EventID)
+		}
+	}
+	var active, total int
+	if err := store.db.QueryRowContext(t.Context(), `SELECT COUNT(*), SUM(active) FROM launch_fault_episodes`).Scan(&total, &active); err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 || active != 1 {
+		t.Fatalf("launch fault episode rows total=%d active=%d, want one active generation", total, active)
 	}
 }
 

@@ -2,7 +2,7 @@ name: panewire_hub
 desc: |
   Built with MySQL ${MYSQL_VERSION:-8.4} in CI (production is MySQL 26.10.0-cloud, CI is 8.4).
 
-  The hub's MySQL store: 31 tables in eight domains (viewpoints). Each table's comment says why it exists, its role, the store functions that read and write it (file.go:function), and its retention rule as the code has it. MySQL has no foreign keys here (hk 6128); the relations below name each join, lookup or sweep the code walks. Store-to-store copy (hub_store_copy.go) is a migration path and is not listed per table.
+  The hub's MySQL store: 32 tables in eight domains (viewpoints). Each table's comment says why it exists, its role, the store functions that read and write it (file.go:function), and its retention rule as the code has it. MySQL has no foreign keys here (hk 6128); the relations below name each join, lookup or sweep the code walks. Store-to-store copy (hub_store_copy.go) is a migration path and is not listed per table.
 
   Roles (one per table):
   - source of record: the row a fact is read from
@@ -16,7 +16,7 @@ desc: |
   |---|---|
   | Lane inbox and digests | 7 |
   | Spawn operations | 5 |
-  | Spawn notices, outboxes and placement records | 5 |
+  | Spawn notices, outboxes and placement records | 6 |
   | Supersede and pool actions | 4 |
   | Consults and owner notices | 2 |
   | Quota, accounts and operator notices | 3 |
@@ -295,6 +295,13 @@ comments:
       Read: hub_spawn_task_store.go:spawnTask, queryPendingSpawns, pendingSpawnPage, retryableSpawns, latestSpawnForJob, spawnStartReceipt, spawnRoleOwner; hub_spawn_live.go:liveSpawns; hub_spawn_park.go:spawnRollbackBlockingRows; hub_spawn_drain.go:boundExclusiveSpawns, writeSpawnBoundBatch; hub_spawn_dispatch_queue.go:countSpawnQueueAhead (bound_machine rows), spawnDispatchQueue (open_dispatches, queued_spawns); hub_spawn_trace.go:recordSpawnTrace reads that record for the landed trace.
       Write: hub_spawn_task_store.go:claimSpawnReplacing (INSERT, and replaced_from), markSpawnStarted, bindSpawnPlaced, unbindSpawn, touchSpawn, writeSpawnOutcome (terminal); hub_spawn_park.go:parkSpawn; hub_spawn_expiry.go:endUnstartedAttempt, releaseEndedSpawn; hub_spawn_start_conditions.go:recordWaitingSpawnResult, giveUpWaitingSpawn; hub_spawn_task_fail.go:markSpawnTaskFailNotice; hub_spawn_drain.go:writeSpawnBoundBatch (bound_machine, exclusive: backfilled once, repaired at every start while in flight); hub_spawn_dispatch_queue.go:recordSpawnDispatchQueue (open_dispatches, queued_spawns: the node's queue at the attempt's first scheduling pass after a bind; bindSpawnPlaced clears both so a rebind records its own, -1 until a pass records).
       Retention: hub_store_retention.go:pruneHubStore (spawnOperationsRetirable). Deletes a terminal operation older than 30 days (spawnOperationRetention) that no live row still needs: no undelivered or unrecorded notice, no unrecorded placement snapshot, no unfinished supersede landing, no queued, running or unnotified consult, no pending, guarded or settled pool action for its job, no reservation, and, for failed or refused operations, a posted task-failure comment.
+  - table: launch_fault_episodes
+    tableComment: |
+      Why: one durable notice identity per host/reason fault episode, so retries and hub restarts do not send duplicate host-fault events.
+      Role: queue/outbox.
+      Read: hub_spawn_launch_fault_store.go:launchFaultEpisode (reuse the active identity), pendingLaunchFaultEpisodes (undelivered rows).
+      Write: hub_spawn_launch_fault_store.go:launchFaultEpisode (open generation), acknowledgeLaunchFaultEpisode (delivered), closeLaunchFaultEpisodes (recovery).
+      Retention: none: generations remain to distinguish later episodes for the same host and reason.
   - table: spawn_queue
     tableComment: |
       Why: one row per non-terminal spawn operation, so the coordinator scans only the work still owed. next_check_ms mirrors the operation's wake time.
@@ -499,6 +506,7 @@ viewpoints:
       - task_fail_notice_outbox
       - placement_record_outbox
       - spawn_placement_snapshots
+      - launch_fault_episodes
   - id: supersede
     name: "Supersede and pool actions"
     desc: "Pool action intents and the supersede close: landings owed to a parent pane, the generation fence that revokes them, and the lane lock taken per supersede."

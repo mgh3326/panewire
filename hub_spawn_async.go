@@ -1398,14 +1398,7 @@ var nextHostRefusals = map[string]bool{
 	"spawn_failed:auth_unavailable":          true,
 	"spawn_failed:parent_unreadable":         true,
 	"spawn_failed:task_precheck_unavailable": true,
-	// These are launch-stage host faults. They become request-scoped host
-	// exclusions only after the node attests that cleanup released the claim,
-	// pool and pane (Retryable, hk 7308).
-	"submit_window":                  true,
-	"shell_start_fault":              true,
-	"cleanup_refused":                true,
-	"spawn_failed:shell_start_fault": true,
-	"launch_proof_failed":            true,
+	"launch_proof_failed":                    true,
 }
 
 // spawnRefusalTriesNextHost names a node refusal that moves an auto placement
@@ -1601,9 +1594,9 @@ func (t *directSpawnTransport) nextHostAfterRefusal(ctx context.Context, node hu
 	// A full quota at the node's gate moves an automatic request on to the
 	// next candidate inside the same request (hk 5358). A pinned -m keeps the
 	// refusal: the requester asked for that seat.
-	launchFaultReason, launchFaultReplaceable := spawnLaunchFaultReplaceable(result)
+	launchFaultReason, launchFaultRetryable := spawnLaunchFaultRetryable(result)
 	pinned := spawnPinnedHost(t.task) != "" || firstNonEmptyString(hubSpawnArg(t.task.Request.Args, "--host"), "auto") != "auto"
-	if launchFaultReplaceable && pinned && !t.task.Expires.IsZero() && t.h.now().Before(t.task.Expires) {
+	if launchFaultRetryable && pinned && !t.task.Expires.IsZero() && t.h.now().Before(t.task.Expires) {
 		reason := parkreason.LaunchFaultCode(launchFaultReason)
 		exclusion := hubSpawnExclusion{Machine: node.Machine, Profile: hubSpawnArg(node.Args, "-m"), Reason: launchFaultReason, RC: result.RC, ExpiresMS: t.h.now().Add(t.h.hostRefusalBackoff()).UnixMilli()}
 		park := &spawnUnbindPark{reason: reason, until: t.task.Expires}
@@ -1621,7 +1614,7 @@ func (t *directSpawnTransport) nextHostAfterRefusal(ctx context.Context, node hu
 	}
 	quotaFull, quotaFullOK := spawnQuotaFull(result)
 	quotaFullOK = quotaFullOK && spawnStageBeforeJobClaim(result.Stage) && spawnProfileAuto(t.task.Request.Args)
-	movesOn := spawnRefusalMovesOn(spawnResultReason(result), result.Stage) || spawnNotStarted(result) || quotaFullOK || launchFaultReplaceable
+	movesOn := spawnRefusalMovesOn(spawnResultReason(result), result.Stage) || spawnNotStarted(result) || quotaFullOK
 	if result.RC == 0 || !result.Retryable || !movesOn || !t.h.now().Before(t.task.Deadline) || spawnPinnedHost(t.task) != "" || firstNonEmptyString(hubSpawnArg(t.task.Request.Args, "--host"), "auto") != "auto" {
 		return false, nil
 	}
@@ -1629,11 +1622,7 @@ func (t *directSpawnTransport) nextHostAfterRefusal(ctx context.Context, node hu
 		return false, nil
 	}
 	reason := spawnResultReason(result)
-	exclusionReason := reason
-	if launchFaultReplaceable {
-		exclusionReason = launchFaultReason
-	}
-	exclusion := hubSpawnExclusion{Machine: node.Machine, Profile: hubSpawnArg(node.Args, "-m"), Reason: exclusionReason, RC: result.RC}
+	exclusion := hubSpawnExclusion{Machine: node.Machine, Profile: hubSpawnArg(node.Args, "-m"), Reason: reason, RC: result.RC}
 	// A free limit that ends inside the request's time limit is waited out on
 	// the same pool; one that ends later moves the request on at once (hk 5358,
 	// operator decision 435). Both stay inside this request.
@@ -1646,7 +1635,7 @@ func (t *directSpawnTransport) nextHostAfterRefusal(ctx context.Context, node hu
 		}
 		exclusion.Account = t.refusedAccount(ctx, node, exclusion.Profile, quotaFull)
 		exclusion = t.h.learnQuotaFull(exclusion, quotaFull, band)
-	} else if spawnRefusalTriesNextHost(reason) || launchFaultReplaceable {
+	} else if spawnRefusalTriesNextHost(reason) {
 		// A host-local refusal rules the host out for the launch backoff only:
 		// the state that caused it can be cleaned up in minutes, and a host
 		// excluded for the request's life would never be asked again (hk 5214).
@@ -1997,7 +1986,7 @@ func (t *directSpawnTransport) settleNodeResult(ctx context.Context, node hubSpa
 	h.noteOneTimeActionRefusal(node.Machine, hubSpawnArg(node.Args, "-m"), result)
 	outcome := spawnNodeOutcome(t.task, node, result)
 	h.emitLaunchFault(ctx, t.task, node, result)
-	_, lateLaunchFault := spawnLaunchFaultReplaceable(result)
+	_, lateLaunchFault := spawnLaunchFaultRetryable(result)
 	lateLaunchFault = lateLaunchFault && !t.task.Expires.IsZero() && h.now().Before(t.task.Expires)
 	if !afterDeadline || !spawnNotStarted(result) || lateLaunchFault {
 		if handled, err := t.retryHarnessAfterClaim(ctx, node, result, outcome); handled {

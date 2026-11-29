@@ -53,6 +53,7 @@ var storeCopyHubKeyTables = map[string]bool{"lane_inbox": true, "delivery_obliga
 var storeCopyNumericKeys = map[string][]string{
 	"relay_stale_notice_rows":  {"relay_id"},
 	"relay_stale_notice_lanes": {"first_ms"},
+	"launch_fault_episodes":    {"generation"},
 }
 
 // storeCopyOlderSourceTables are tables an older source may lack: a store
