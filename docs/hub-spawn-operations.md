@@ -267,16 +267,37 @@ a rc 80 `no remote candidate completed` refusal names the reasons its tried
 hosts' own refusal codes give, and any other refusal is read from its text by
 `spawnParkReason`, as is a pass that recorded no candidates.
 
-| Placement refusal | `reason` | Woken early by |
-|---|---|---|
-| `launch_backoff` named, or the request's own back-off (below) | `launch_backoff` | its timer only |
-| every eligible candidate is in a pool at its concurrency cap | `pool_cap` | a job leaving a node's active set |
-| `QUOTA_*`, `quota_exhausted`, `quota_unconfirmed`, rc 86/87/89; rc 80 with a tried host whose code is `quota…` | `quota` | a finished quota refresh |
-| rc 80 with a tried host whose code is `checkout_refused:branch_in_use`, the rest not accepting or excluded (hk 6702) | `branch_in_use` | its timer only: the holding worktree may end |
-| a node did not connect / is not connected (`hub_node_unavailable`) | `node_disconnected` | a node connect |
-| rc 81: no awake host admitted / no host admitted / no candidate accepted | `host_full` | a node connect, a job leaving a node |
-| `role_no_candidate` (no profile passes), `NO_ELIGIBLE_HOST` | `no_eligible_host` | a node connect |
-| a free limit ended by a time that fits the request's limit (see [A full quota](#a-full-quota-moves-an-automatic-request-on)) | `quota_reset` | its timer only (the limit's end) |
+| Placement refusal | `reason` | Class | Woken early by |
+|---|---|---|---|
+| `launch_backoff` named, or the request's own back-off (below) | `launch_backoff` | self-clearing | its timer only |
+| every eligible candidate is in a pool at its concurrency cap | `pool_cap` | self-clearing | a job leaving a node's active set |
+| `QUOTA_*`, `quota_exhausted`, `quota_unconfirmed`, rc 86/87/89; rc 80 with a tried host whose code is `quota…` | `quota` | self-clearing | a finished quota refresh |
+| rc 80 with a tried host whose code is `checkout_refused:branch_in_use`, the rest not accepting or excluded (hk 6702) | `branch_in_use` | needs person (free the branch) | its timer only: the holding worktree may end |
+| a node did not connect / is not connected (`hub_node_unavailable`) | `node_disconnected` | self-clearing for ten minutes, then needs person (node down 10 min or more) | a node connect |
+| rc 81: no awake host admitted / no host admitted / no candidate accepted | `host_full` | self-clearing | a node connect, a job leaving a node |
+| `role_no_candidate` (no profile passes), `NO_ELIGIBLE_HOST`, a bare `not_accepting` (the node's own acceptance) | `no_eligible_host` | self-clearing | a node connect |
+| a tried host's `not_accepting(on_battery)` (a listed laptop on battery) | `host_not_accepting(on_battery)` | needs person (connect power, or turn on its battery switch) | a battery switch turned on |
+| a tried host's `not_accepting(power_unknown)` (no power report for 3 min) | `host_not_accepting(power_unknown)` | needs person (check the node) | its next check |
+| a tried host's `not_accepting(override_off)` (the accepting override is off) | `host_not_accepting(override_off)` | needs person (turn the override on) | its next check |
+| a tried host's `not_accepting(memory_pressure)` | `host_not_accepting(memory_pressure)` | self-clearing | its next check |
+| a tried host's `login_missing(<pool>)`: readiness dropped its only host for a missing login | `login_missing(<pool>)` | needs person (sign the pool's agent in) | its next check |
+| a free limit ended by a time that fits the request's limit (see [A full quota](#a-full-quota-moves-an-automatic-request-on)) | `quota_reset` | self-clearing | its timer only (the limit's end) |
+| a host-pinned request failed at launch on that host (hk 7321 produces it; hk 7319 defines the code) | `launch_fault(<reason>)` | needs person (fix the host) | a repair of the host |
+
+**Class (hk 7319).** `internal/parkreason` is the closed vocabulary: each code
+has a class, `needs_person` or `self_clearing`, and a code outside the set, or
+a known code without its detail, is self-clearing. Only the `needs_person`
+parks are listed for a person, in the `parked` array of the
+[fleet status snapshot](fleet-status.md#parked) and of `GET /v1/state`. The
+class of a reason set is the class of its codes at the set's age: the
+`since` is `park_reason_since_ms`, when the stored set started, and is kept
+across re-parks of the same set. `GET /v1/spawns/<request>` reads
+`park_class` with `needs_person` or `self_clearing` while the request is
+parked. The stored set's start is `spawn_operations.park_reason_since_ms`
+(postgres 0049, mysql 0046; 0 means no park). A host refusal names its sub-reason in the tried list
+(`not_accepting(on_battery)`, not a bare `not_accepting`), so the park reads
+its cause. The parked notice's recipients are unchanged (hk 7320 owns the
+desk notice).
 
 Any other refusal ends the request as before. A row with no limit is never
 parked. A parked row stays `status='accepted'`, unbound and holding its

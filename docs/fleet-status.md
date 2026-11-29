@@ -15,7 +15,7 @@ loop, so an hk outage costs one log line per cycle.
 The body is one JSON object, bounded to 64 KiB. Lists are capped first (64
 hosts, 64 quota rows, 8 windows per row); if the body still exceeds the byte
 cap, trailing quota rows are dropped, then trailing hosts, then trailing plan
-rows, until it fits. Entries sort so two snapshots of the same state are byte
+rows, then trailing parked rows (which sets `parked_truncated`), until it fits. Entries sort so two snapshots of the same state are byte
 identical.
 
 ```json
@@ -34,7 +34,8 @@ identical.
   "plan": [
     {"grade":"C","t":"T1","seat":"omp-dsflash41","host":"node-a","pool":"commandcode",
      "account":"commandcode:747042b3498054b9","tier":"ranked","outcome":"ADMITTED"}
-  ]
+  ],
+  "parked": []
 }
 ```
 
@@ -43,7 +44,46 @@ identical.
 | `hosts` | one row per known host: a node record (a retained disconnected record included) and any machine that owns a lane row. `connected` is the hub's live presence, `version` the node's hello version, `accepting` the effective acceptance, and `lanes_used`/`lanes_cap` the lane rows the host owns against `--lanes-node-row-cap`. |
 | `quota` | one row per `(host, account)` reading the hub holds: `pool`, `account` (the shared cache's `<pool>:<16-hex>` fingerprint), `windows` (`window`, `used_pct`, `resets_at`), the reading's `measured_at`, its `age_s`, the applied `fresh_ttl_s` and `fresh`, and `free_state` (that pool's free tier after `shared.NormalizeFree`, when the reading has one). Rows are measured facts, not a selection band. |
 | `plan` | one row per grade, `C`, `B`, `A`, `A+`, `S`, weakest first. `t` names the task scale the plan assumed (`T1`; grade and scale are separate inputs). `outcome` is the selection code (`ADMITTED`, `NO_ELIGIBLE_HOST`, `QUOTA_UNKNOWN`, …); a row without an admitted seat may omit `seat`, `host`, `pool`, `account` and `tier`. |
+| `parked` | see [Parked](#parked). |
 
+## Parked
+
+`parked` lists the spawn requests parked for a reason a person must clear
+(hk 7319, decision 554 A): the codes of [Parked](hub-spawn-operations.md#parked)
+whose class is `needs_person`. Self-clearing parks (quota, pool cap, host full,
+a back-off, a node down under ten minutes, a host's memory pressure) are never
+listed. `GET /v1/state` carries the same `parked` array and `parked_truncated`
+at its top level. Each entry:
+
+```json
+{"request_id":"6a3f…","job":"athk7274-aside-runner","task_id":7274,
+ "owner_lane":"auto_trader-design","host":"mac-work",
+ "reason":"host_not_accepting(on_battery)","since":"2026-11-29T05:10:02Z",
+ "next_check_at":"2026-11-29T05:12:02Z","urgent":false}
+```
+
+- `task_id` is the request's hk task (its `--task`), `0` when it has none.
+- `host` is the pinned host, else the host whose refusal names the cause; `""`
+  when none does.
+- `since` is when the reason set started (`park_reason_since_ms`), and survives
+  a hub restart.
+- `urgent` is true for a P1 or P2 task, or an explicit `--urgency urgent`, as
+  the hub reads them at the time of the snapshot.
+
+At most 50 entries, oldest `since` first. More than 50 sets `parked_truncated`
+to `true`. The codes that need a person, and what clears each:
+
+| `reason` | Clears when |
+|---|---|
+| `host_not_accepting(on_battery)` | the laptop is on power, or its battery switch is on |
+| `host_not_accepting(power_unknown)` | the node reports its power source again (no report for 3 min) |
+| `host_not_accepting(override_off)` | the host's accepting override is turned on |
+| `login_missing(<pool>)` | the host's `<pool>` agent is signed in |
+| `node_disconnected` | the node is back (down 10 min or more) |
+| `branch_in_use` | the holding job frees the branch |
+| `launch_fault(<reason>)` | the host is repaired (defined here; produced by a later change) |
+
+The set is closed: a new code is added to the hub and to this page together.
 `at` is when the hub assembled the document. `measured_at` is when the quota
 reading was taken; `age_s` is measured from the later of its measurement and
 the shared store's re-confirmation, so a republished reading does not read as

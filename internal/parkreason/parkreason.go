@@ -34,14 +34,15 @@ const (
 	NoEligibleHost = "no_eligible_host"
 )
 
-// The needs_person park codes. HostNotAccepting, LoginMissing and LaunchFault
-// carry a parenthesized detail; see their *Code constructors.
+// The park codes that can need a person. HostNotAccepting, LoginMissing and
+// LaunchFault carry a parenthesized detail; see their *Code constructors.
 const (
 	HostNotAccepting = "host_not_accepting"
 	LoginMissing     = "login_missing"
 	NodeDisconnected = "node_disconnected"
 	BranchInUse      = "branch_in_use"
-	LaunchFault      = "launch_fault"
+	// LaunchFault is defined here and produced by hk 7321 only.
+	LaunchFault = "launch_fault"
 )
 
 // The sub-reasons a host can be not_accepting for. on_battery, power_unknown
@@ -64,8 +65,7 @@ func HostNotAcceptingCode(sub string) string { return HostNotAccepting + "(" + s
 // LoginMissingCode is login_missing(<pool>).
 func LoginMissingCode(pool string) string { return LoginMissing + "(" + pool + ")" }
 
-// LaunchFaultCode is launch_fault(<reason>). hk 7321 produces it; the code and
-// its class are defined here so both sides share them.
+// LaunchFaultCode is launch_fault(<reason>).
 func LaunchFaultCode(reason string) string { return LaunchFault + "(" + reason + ")" }
 
 // Split splits a stored reason set into its codes, first primary. Spaces
@@ -100,30 +100,33 @@ func Detail(code string) string {
 }
 
 // ClassOf answers the class of one code that has held for age (the time since
-// its reason set started). Every code outside the closed set is self-clearing:
-// a park the page cannot label is never listed as needing a person.
+// its reason set started). A code outside the closed set, or a known code
+// without the detail its page label needs, is self-clearing: a park the page
+// cannot label is never listed as needing a person.
 func ClassOf(code string, age time.Duration) Class {
+	detail := Detail(code)
 	switch Base(code) {
-	case Quota, QuotaReset, PoolCap, HostFull, LaunchBackoff, NoEligibleHost:
-		return SelfClearing
 	case HostNotAccepting:
-		// A host refused for memory pressure recovers by itself. Every other
-		// sub-reason, a new one included, is a host change a person makes.
-		if Detail(code) == MemoryPressure {
-			return SelfClearing
-		}
-		if Detail(code) == "" {
-			// The node's own acceptance, which it clears itself.
-			return SelfClearing
-		}
-		return NeedsPerson
-	case LoginMissing, BranchInUse, LaunchFault:
-		return NeedsPerson
-	case NodeDisconnected:
-		if age >= NodeDownGrace {
+		switch detail {
+		case OnBattery, PowerUnknown, OverrideOff:
 			return NeedsPerson
 		}
-		return SelfClearing
+	case LoginMissing:
+		if detail != "" {
+			return NeedsPerson
+		}
+	case LaunchFault:
+		if detail != "" {
+			return NeedsPerson
+		}
+	case BranchInUse:
+		if detail == "" {
+			return NeedsPerson
+		}
+	case NodeDisconnected:
+		if detail == "" && age >= NodeDownGrace {
+			return NeedsPerson
+		}
 	}
 	return SelfClearing
 }
@@ -139,29 +142,22 @@ func Listed(reason string, age time.Duration) string {
 	return ""
 }
 
-// NeedsPerson reports whether any code in the stored set needs a person at
-// age.
-func NeedsPerson(reason string, age time.Duration) bool {
-	return Listed(reason, age) != ""
-}
-
 // needsPersonPatterns are the LIKE fragments that match a needs_person code
-// inside a stored reason set: an exact code, or a code's opening parenthesis
-// for the codes that carry a detail. The store's scan uses them so a large
-// self-clearing backlog cannot fill the read. A code added to ClassOf's
-// needs_person set is added here in the same change.
+// inside a stored reason set, each wrapped in '%' on both sides by the store.
+// The store's scan uses them so a large self-clearing backlog cannot fill the
+// read. node_disconnected is not here: its class depends on age, so the store
+// reads it with NodeDownGrace. A code added to ClassOf's needs_person set is
+// added here in the same change.
 var needsPersonPatterns = []string{
 	HostNotAcceptingCode(OnBattery),
 	HostNotAcceptingCode(PowerUnknown),
 	HostNotAcceptingCode(OverrideOff),
 	LoginMissing + "(",
-	NodeDisconnected,
 	BranchInUse,
 	LaunchFault + "(",
 }
 
-// NeedsPersonPatterns answers the LIKE fragments above, each to be wrapped in
-// '%' on both sides.
+// NeedsPersonPatterns answers the LIKE fragments above.
 func NeedsPersonPatterns() []string {
 	return append([]string(nil), needsPersonPatterns...)
 }

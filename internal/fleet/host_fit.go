@@ -604,7 +604,7 @@ func (sp *selPresence) admitPass(ctx context.Context, s Spawn, p *selPlan, pendi
 			t.outcome = unreachable
 		case len(t.tries) == 0 && len(t.drops) > 0:
 			// No pair was left on this host: name the check that removed them.
-			t.outcome = t.drops[0].code
+			t.outcome = t.drops[0].outcome()
 		case len(t.tries) == 0:
 			t.outcome = "no_candidate_present"
 		default:

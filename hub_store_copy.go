@@ -69,11 +69,12 @@ var storeCopyOlderSourceTables = map[string]bool{
 // written before them has no value to copy, and the target keeps the column's
 // default. The notice columns came with hk 6821; job_via, the stale-replay
 // notice's job source, came with hk 7098; the spawn queue columns came with hk
-// 7125 and default to -1, not recorded.
+// 7125 and default to -1, not recorded; the park reason set's start came with
+// hk 7319 and defaults to 0, no park.
 var storeCopyOlderSourceColumns = map[string][]string{
 	"delivery_obligations":    {"notice_due_at", "told_at"},
 	"relay_stale_notice_rows": {"job_via"},
-	"spawn_operations":        {"open_dispatches", "queued_spawns"},
+	"spawn_operations":        {"open_dispatches", "queued_spawns", "park_reason_since_ms"},
 }
 
 // storeCopyColumnsFrom is the target's columns of table less the ones an older

@@ -241,6 +241,26 @@ func parkLoginMissingCode(code string) string {
 	return parkreason.LoginMissingCode(strings.TrimSpace(pool))
 }
 
+// parkCodeOfRefusal is the park code one tried host's refusal code names, or ""
+// when it names none (hk 7319). It is the single-refusal reading of
+// spawnParkReasonOfRefusals, which orders several refusals.
+func parkCodeOfRefusal(code string) string {
+	for _, row := range spawnParkRefusalCodes {
+		for _, prefix := range row.prefixes {
+			if !strings.HasPrefix(code, prefix) {
+				continue
+			}
+			if row.code == nil {
+				return row.reason
+			}
+			if mapped := row.code(code); mapped != "" {
+				return mapped
+			}
+		}
+	}
+	return ""
+}
+
 // spawnParkReasonOfRefusals names the park reasons the tried hosts' refusal
 // codes give, in spawnParkRefusalCodes order. A host that is not a candidate
 // (not_accepting, excluded_host) names nothing, and a mock lane is never
@@ -447,12 +467,7 @@ func (s *laneInboxStore) parkSpawn(parent context.Context, id string, attempt in
 	if err != nil {
 		return false, err
 	}
-	result, err := tx.ExecContext(ctx, s.q(`UPDATE spawn_operations SET `+
-		`park_reason_since_ms=CASE WHEN next_check_ms>? AND park_reason<>'' AND park_since_ms>0 THEN park_reason_since_ms WHEN park_since_ms=0 OR park_reason<>? THEN ? ELSE park_reason_since_ms END,`+
-		`next_check_ms=CASE WHEN next_check_ms>? AND park_reason<>'' THEN next_check_ms ELSE ? END,`+
-		`park_reason=CASE WHEN next_check_ms>? AND park_reason<>'' THEN park_reason ELSE ? END,`+
-		`tried=?,park_priority=CASE WHEN park_since_ms=0 THEN -1 ELSE park_priority END,park_priority_failures=CASE WHEN park_since_ms=0 THEN 0 ELSE park_priority_failures END,park_since_ms=CASE WHEN park_since_ms=0 THEN `+s.dialect.castInt("?")+` ELSE park_since_ms END `+
-		`WHERE request_id=? AND attempt=? AND status='accepted' AND node_id IS NULL`), next.UnixMilli(), reason, now.UnixMilli(), next.UnixMilli(), next.UnixMilli(), next.UnixMilli(), reason, string(rawTried), now.UnixMilli(), id, attempt)
+	result, err := tx.ExecContext(ctx, s.q(`UPDATE spawn_operations SET park_reason_since_ms=CASE WHEN next_check_ms>? AND park_reason<>'' AND park_since_ms>0 THEN park_reason_since_ms WHEN park_since_ms=0 OR park_reason<>? THEN ? ELSE park_reason_since_ms END,next_check_ms=CASE WHEN next_check_ms>? AND park_reason<>'' THEN next_check_ms ELSE ? END,park_reason=CASE WHEN next_check_ms>? AND park_reason<>'' THEN park_reason ELSE ? END,tried=?,park_priority=CASE WHEN park_since_ms=0 THEN -1 ELSE park_priority END,park_priority_failures=CASE WHEN park_since_ms=0 THEN 0 ELSE park_priority_failures END,park_since_ms=CASE WHEN park_since_ms=0 THEN `+s.dialect.castInt("?")+` ELSE park_since_ms END WHERE request_id=? AND attempt=? AND status='accepted' AND node_id IS NULL`), next.UnixMilli(), reason, now.UnixMilli(), next.UnixMilli(), next.UnixMilli(), next.UnixMilli(), reason, string(rawTried), now.UnixMilli(), id, attempt)
 	if err != nil {
 		return false, err
 	}

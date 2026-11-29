@@ -93,7 +93,7 @@ this feature. It records which source it used (see panewire `docs/config.md`,
 
 | Route | Caller | Answer |
 |---|---|---|
-| `GET /v1/state` | operator, or a service with `state.read` | `{"v":1,"seq":N,"at":…,"states":[…]}`: every latest value, ordered by `seq` |
+| `GET /v1/state` | operator, or a service with `state.read` | `{"v":1,"seq":N,"at":…,"states":[…],"parked":[…]}`: every latest value, ordered by `seq`; `parked` is the needs-person list of [the fleet status snapshot](fleet-status.md#parked) (hk 7319), with `parked_truncated` when more than 50 |
 | node websocket event `state` | node | publish one value for the node's own host |
 
 Node tokens cannot read the route (401). A service without `state.read` gets

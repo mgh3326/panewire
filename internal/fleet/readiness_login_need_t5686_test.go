@@ -56,8 +56,9 @@ func TestLoginNeedMovesPlacementAndClearsBack(t *testing.T) {
 		t.Fatalf("placed %s with %s, want cloud-small with %s", sel.chosen.host, sel.chosen.accountKey, testClaudeB)
 	}
 	row := hostRow(t, sel, "mac-b")
-	if row["outcome"] != ReadyLoginMissing {
-		t.Fatalf("mac-b outcome=%v want %s", row["outcome"], ReadyLoginMissing)
+	// The host row names the pool whose login is missing (hk 7319).
+	if row["outcome"] != ReadyLoginMissing+"(claude)" {
+		t.Fatalf("mac-b outcome=%v want %s(claude)", row["outcome"], ReadyLoginMissing)
 	}
 	raw, _ := json.Marshal(row["readiness_drops"])
 	if !strings.Contains(string(raw), `"code":"`+ReadyLoginMissing+`"`) {
@@ -86,7 +87,8 @@ func TestLoginNeedNamesTheReasonWhenNoHostIsLeft(t *testing.T) {
 		t.Fatalf("expected a refusal with a record, got %v", err)
 	}
 	raw, _ := json.Marshal(sel.record())
-	if !strings.Contains(string(raw), `"reason":"`+ReadyLoginMissing+`"`) || !strings.Contains(string(raw), `"outcome":"`+ReadyLoginMissing+`"`) {
+	// The candidate names the drop, and the host row names the pool (hk 7319).
+	if !strings.Contains(string(raw), `"reason":"`+ReadyLoginMissing+`"`) || !strings.Contains(string(raw), `"outcome":"`+ReadyLoginMissing+`(claude)"`) {
 		t.Fatalf("record does not name the skip: %s", raw)
 	}
 }

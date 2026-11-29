@@ -85,7 +85,11 @@ func TestFleetStatusGoldenDocument(t *testing.T) {
 		t.Fatal(err)
 	}
 	hub := fleetStatusTestHub(t, now, io.Discard)
-	body, err := hub.fleetStatusDocument(context.Background(), now).body()
+	doc, err := hub.fleetStatusDocument(context.Background(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := doc.body()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +136,11 @@ func TestFleetStatusAppUsesHubClock(t *testing.T) {
 func TestFleetStatusDocumentCarriesNoSecrets(t *testing.T) {
 	now, _ := time.Parse(time.RFC3339, fleetStatusTestNow)
 	hub := fleetStatusTestHub(t, now, io.Discard)
-	body, err := hub.fleetStatusDocument(context.Background(), now).body()
+	snapshot, err := hub.fleetStatusDocument(context.Background(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := snapshot.body()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,14 +149,15 @@ func TestFleetStatusDocumentCarriesNoSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]map[string]bool{
-		"":       {"v": true, "at": true, "hosts": true, "quota": true, "plan": true},
+		"":       {"v": true, "at": true, "hosts": true, "quota": true, "plan": true, "parked": true, "parked_truncated": true},
+		"parked": {"request_id": true, "job": true, "task_id": true, "owner_lane": true, "host": true, "reason": true, "since": true, "next_check_at": true, "urgent": true},
 		"host":   {"host": true, "connected": true, "version": true, "accepting": true, "lanes_used": true, "lanes_cap": true},
 		"quota":  {"host": true, "pool": true, "account": true, "windows": true, "measured_at": true, "age_s": true, "fresh_ttl_s": true, "fresh": true, "free_state": true},
 		"window": {"window": true, "used_pct": true, "resets_at": true},
 		"plan":   {"grade": true, "t": true, "seat": true, "host": true, "pool": true, "account": true, "tier": true, "outcome": true},
 	}
 	checkKeys(t, "", doc, want)
-	for _, value := range []string{"hosts", "quota", "plan"} {
+	for _, value := range []string{"hosts", "quota", "plan", "parked"} {
 		for _, row := range doc[value].([]any) {
 			checkKeys(t, strings.TrimSuffix(value, "s"), row.(map[string]any), want)
 			if value == "quota" {
@@ -202,7 +211,10 @@ func TestFleetStatusDocumentBounded(t *testing.T) {
 			}},
 		}, 0)
 	}
-	doc := hub.fleetStatusDocument(context.Background(), now)
+	doc, err := hub.fleetStatusDocument(context.Background(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(doc.Hosts) > fleetStatusMaxHosts || len(doc.Quota) > fleetStatusMaxQuota {
 		t.Fatalf("document caps not applied: hosts=%d quota=%d", len(doc.Hosts), len(doc.Quota))
 	}

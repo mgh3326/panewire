@@ -280,6 +280,20 @@ func ProfileKind(profile string) string {
 // readinessDrop is one (host, profile) pair the filter removed.
 type readinessDrop struct {
 	host, profile, code string
+	// kind is the harness kind of the dropped seat: the pool a login_missing
+	// drop names (hk 7319).
+	kind string
+}
+
+// outcome is the placement outcome a drop gives its host when nothing else is
+// left there. A login drop names the kind whose agent is not signed in, as
+// login_missing(<kind>), which the hub's park vocabulary reads (hk 7319); the
+// drop itself keeps the bare code.
+func (d readinessDrop) outcome() string {
+	if d.code == ReadyLoginMissing && d.kind != "" {
+		return ReadyLoginMissing + "(" + d.kind + ")"
+	}
+	return d.code
 }
 
 // readinessView is what one placement round knows about readiness: each
@@ -327,7 +341,7 @@ func (sp *selPresence) readinessDrop(h selHost, seat *Seat) string {
 	if code == "" {
 		return ""
 	}
-	d := readinessDrop{host: h.name, profile: seat.Canon, code: code}
+	d := readinessDrop{host: h.name, profile: seat.Canon, code: code, kind: seat.Kind}
 	if !slices.Contains(sp.drops, d) {
 		sp.drops = append(sp.drops, d)
 	}

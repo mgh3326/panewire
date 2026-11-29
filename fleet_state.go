@@ -614,11 +614,26 @@ func (h *HubServer) authorizeFleetStateRead(writer http.ResponseWriter, request 
 	return true
 }
 
+// fleetStateAnswer is GET /v1/state: the fleet snapshot with the needs-person
+// parked list at its top level (hk 7319).
+type fleetStateAnswer struct {
+	fleetStateSnapshot
+	fleetParkedList
+}
+
 func (h *HubServer) handleFleetStateSnapshot(writer http.ResponseWriter, request *http.Request) {
 	if !h.authorizeFleetStateRead(writer, request) {
 		return
 	}
-	writeJSON(writer, http.StatusOK, h.fleetSnapshot(h.now().UTC()))
+	now := h.now().UTC()
+	// The state is what placement reads, so a failed parked read leaves the
+	// rest of the answer as it was, with an empty list, and is logged.
+	parked, err := h.fleetParkedRead(request.Context(), now)
+	if err != nil {
+		h.logger.Warn("fleet state parked list unavailable", "error", err)
+		parked = fleetParkedList{Parked: []FleetParked{}}
+	}
+	writeJSON(writer, http.StatusOK, fleetStateAnswer{fleetStateSnapshot: h.fleetSnapshot(now), fleetParkedList: parked})
 }
 
 // handleAccountCreditMarks serves the durable account credit marks alone, so
