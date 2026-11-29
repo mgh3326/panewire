@@ -38,10 +38,31 @@ func (s *Store) RecordRelayDelivered(ctx context.Context, lane string, eventID i
 		lane, eventID, pane, payloadSHA, at.UnixMilli()); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO relay_pane_last_delivery(pane,delivered_at) VALUES(?,?)
+ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_last_delivery.delivered_at, excluded.delivered_at)`, pane, at.UnixMilli()); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM relay_delivered WHERE delivered_at < ?`, at.Add(-relayDeliveredMaxAge).UnixMilli()); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// RelayDeliveredLastAt is when the newest relay delivery to pane was recorded;
+// ok is false when none was. It reads relay_pane_last_delivery, which pruning
+// never removes and OpenStore seeds from the replay ledger on open.
+func (s *Store) RelayDeliveredLastAt(ctx context.Context, pane string) (time.Time, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var last int64
+	err := s.db.QueryRowContext(ctx, `SELECT delivered_at FROM relay_pane_last_delivery WHERE pane = ?`, pane).Scan(&last)
+	if err == sql.ErrNoRows {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return time.UnixMilli(last), true, nil
 }
 
 func (s *Store) RelayDeliveredByKey(ctx context.Context, lane string, eventID int64) (relayDelivered, bool, error) {

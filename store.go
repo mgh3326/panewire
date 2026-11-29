@@ -228,6 +228,26 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// relay_pane_last_delivery keeps each pane's newest relay delivery. It is
+	// not pruned with relay_delivered, so an old delivery to a quiet pane is
+	// still its last delivery after other panes' rows age out (hk 7352).
+	// Opening a store seeds it from the rows relay_delivered still holds, so a
+	// store upgraded from before the table existed keeps every pane's newest
+	// surviving delivery. A delivery pruned before the upgrade is not recoverable:
+	// a pane whose only delivery was pruned then reads as having none, and the
+	// one-time gap is narrow. The seed is idempotent (MAX on conflict).
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS relay_pane_last_delivery (
+	 pane TEXT PRIMARY KEY, delivered_at INTEGER NOT NULL
+	)`); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if _, err := db.Exec(`INSERT INTO relay_pane_last_delivery(pane,delivered_at)
+SELECT pane, MAX(delivered_at) FROM relay_delivered WHERE 1 GROUP BY pane
+ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_last_delivery.delivered_at, excluded.delivered_at)`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	// ROB-1353 keeps its observation sequence and settle candidates in the
 	// node journal.  These tables are deliberately separate from relay_sent:
 	// observation is not durable delivery, and only the existing R21 outbox may

@@ -94,7 +94,8 @@ func TestStallSafetyContract(t *testing.T) {
 					t.Fatalf("running child was examined: reads=%d notes=%d events=%v", reads, notes, rig.owner)
 				}
 			case "idle":
-				if reads != 1 || notes != 1 || len(rig.owner) != 1 || rig.owner[0].NotifyType != "blocked" || !strings.Contains(rig.owner[0].Text, "last screen lines") {
+				design, info, blockedToOwner := stallNoticesByLane(rig.owner, "panewire-design", "owner")
+				if reads != 1 || notes != 1 || len(rig.owner) != 2 || len(design) != 1 || len(info) != 1 || blockedToOwner || design[0].NotifyType != "blocked" || !strings.Contains(design[0].Text, "last screen lines") {
 					t.Fatalf("idle outcome: reads=%d notes=%d events=%v", reads, notes, rig.owner)
 				}
 			case "quota":

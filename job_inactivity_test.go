@@ -153,11 +153,16 @@ func TestStallSafetyActiveJobExamination(t *testing.T) {
 				t.Fatalf("retry changed hk document key")
 			}
 			if mode == "idle" || mode == "retry" || mode == "action_retry" || mode == "nonworking" {
-				if len(rig.owner) != 1 || rig.owner[0].NotifyType != "blocked" || !strings.Contains(rig.owner[0].Text, "last screen lines") || !validLaneEventText(rig.owner[0].Text) {
+				// The design lane gets the blocked event; the owner gets one info line.
+				design, info, blockedToOwner := stallNoticesByLane(rig.owner, "panewire-design", "owner")
+				if len(design) != 1 || design[0].NotifyType != "blocked" || !strings.Contains(design[0].Text, "last screen lines") || !strings.Contains(design[0].Text, "stall-examination/") || !strings.Contains(design[0].Text, " owner owner ") || !validLaneEventText(design[0].Text) {
+					t.Fatalf("design events=%+v", rig.owner)
+				}
+				if len(info) != 1 || info[0].NotifyType != "info" || !strings.Contains(info[0].Text, "panewire-design has it (examination ") || blockedToOwner {
 					t.Fatalf("owner events=%+v", rig.owner)
 				}
 				published := scanHubLaneEventsWithin(rig.manager.inboxRoot, 0)
-				if len(published) != 1 || published[0].NotifyType != "blocked" || !strings.Contains(published[0].Text, "last screen lines") {
+				if len(published) != 2 {
 					t.Fatalf("durable lane events=%+v", published)
 				}
 				return

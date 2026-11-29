@@ -1,6 +1,7 @@
 package panewire
 
 import (
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -36,9 +37,11 @@ func utf8SuffixWithin(value string, limit int) string { return textbound.SuffixW
 // stallExaminationExcerpt bounds persisted evidence and retains its last lines.
 func stallExaminationExcerpt(value string) string { return utf8SuffixWithin(value, 4096) }
 
-// stallNotificationText keeps the job, pane, and end of the visible screen.
-func stallNotificationText(job, pane, screen string) string {
-	prefix := "[stall] job " + job + " pane " + pane + ": "
+// stallDesignText is the blocked notice an unrecognised stall sends the design
+// lane: the job, pane, owner lane, idle minutes and examination key (hk
+// stall-examination/<key>), then the end of the visible screen.
+func stallDesignText(job, pane, owner string, idleMinutes int, key, screen string) string {
+	prefix := "[stall] job " + job + " pane " + pane + " owner " + owner + " idle " + strconv.Itoa(idleMinutes) + " min examination stall-examination/" + key + ": "
 	screen = strings.Map(func(r rune) rune {
 		if r <= 0x1f || (r >= 0x7f && r <= 0x9f) {
 			return ' '

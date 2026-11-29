@@ -639,8 +639,16 @@ working state for `--stall-safety-limit` (default `30m`). A foreground
 command other than the agent or shell resets that interval. A READY or ESC
 suppresses the examination for the current attempt. Each examination records
 bounded, redacted screen and herdr state excerpts in hk. A recognised quota stop uses
-the role's quota-stop path; otherwise the owner receives one blocked event
-with the last screen lines. A later return to work starts a new interval.
+the role's quota-stop path. Any other stall goes to the design lane named by
+`--stall-design-lane` (default `panewire-design`) as one blocked event naming the
+job, pane, owner lane, idle minutes, the examination key (`stall-examination/<key>`)
+and the last screen lines; the owner gets one info line instead, unless the owner
+is the design lane, which gets only the blocked event. The design lane either
+resumes the pane or corrects the classification; if it cannot recover the pane it
+closes the job with a reason, and the owner gets the terminal job notice. A worker
+whose newest decision, blocked, ready or findings event to its owner is newer than
+the last prompt or order delivered to its pane is waiting on its own lane, not
+stalled, and nothing is sent. A later return to work starts a new interval.
 A job whose claim is older than the active-job window
 (`PANEWIRE_JOB_ACTIVE_MAX_AGE`, default `72h`) is examined only after hk
 confirms it is still the job on that pane: the hk job record is not terminal,
