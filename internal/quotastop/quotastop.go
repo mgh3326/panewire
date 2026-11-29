@@ -273,11 +273,12 @@ func isChoiceScreen(pool, lower string) bool {
 // real, its reset unreadable.
 const maxSpan = time.Duration(1<<63 - 1)
 
-// relativeSpan reads "<n> <unit>" as a duration. ok is false for a zero or
-// unparsable count; a span past time.Duration is maxSpan.
+// relativeSpan reads "<n> <unit>" as a duration. ok is false for an unparsable
+// count; a zero count is a span of 0 (the reset is now, hk 7346), and a span past
+// time.Duration is maxSpan.
 func relativeSpan(count, unit string) (d time.Duration, ok bool) {
 	n, err := strconv.ParseInt(count, 10, 32)
-	if err != nil || n <= 0 {
+	if err != nil || n < 0 {
 		return 0, false
 	}
 	step := time.Second
@@ -567,7 +568,8 @@ func promptChrome(line string) bool {
 }
 
 // footerLine reports the option menu and status footer a limit screen draws,
-// and Devin's working-directory row above the composer (devinCwdRow).
+// Devin's model footer under the composer (devinFooterRow, hk 7346), and
+// Devin's working-directory row above the composer (devinCwdRow).
 func footerLine(line string) bool {
 	lower := strings.ToLower(line)
 	for _, prefix := range []string{"choose an option:", "1. wait", "2. upgrade", "1. stop", "2. use", "swe-2", "esc to", "press enter", "select an option"} {
@@ -575,7 +577,7 @@ func footerLine(line string) bool {
 			return true
 		}
 	}
-	return devinCwdRow(line)
+	return devinCwdRow(line) || devinFooterRow(line)
 }
 
 // devinCwdGlyphs are the status marks Devin draws before its working directory:
