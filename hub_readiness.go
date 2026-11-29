@@ -314,6 +314,11 @@ func (h *HubServer) recordLaunchOutcome(machine, profile string, rc int, reason 
 	key := launchKey{machine, kind}
 	changed := false
 	if rc == 0 {
+		for episode := range h.launchFaultEpisodes {
+			if episode.machine == machine {
+				delete(h.launchFaultEpisodes, episode)
+			}
+		}
 		if _, had := h.launchBackoffs[key]; had {
 			delete(h.launchBackoffs, key)
 			changed = true

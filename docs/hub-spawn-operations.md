@@ -284,6 +284,15 @@ hosts' own refusal codes give, and any other refusal is read from its text by
 | a free limit ended by a time that fits the request's limit (see [A full quota](#a-full-quota-moves-an-automatic-request-on)) | `quota_reset` | self-clearing | its timer only (the limit's end) |
 | a host-pinned request failed at launch on that host (hk 7321 produces it; hk 7319 defines the code) | `launch_fault(<reason>)` | needs person (fix the host) | a repair of the host |
 
+An unpinned launch-stage host fault moves to the next eligible host only when
+the node's `retryable` result proves cleanup released the failed attempt's pane,
+pool and claim (hk 7308). If that proof is absent, the request keeps its current
+terminal or retryable outcome. A pinned request with that proof parks as
+`launch_fault(<reason>)` through its `expires_at` limit. The hub sends one
+`HOST_LAUNCH_FAULT` blocked event per host and reason episode to
+`--launch-fault-lane` (default `panewire-design`); a successful launch on that
+host closes the episode. The existing launch backoff bench is unchanged.
+
 **Class (hk 7319).** `internal/parkreason` is the closed vocabulary: each code
 has a class, `needs_person` or `self_clearing`, and a code outside the set, or
 a known code without its detail, is self-clearing. Only the `needs_person`

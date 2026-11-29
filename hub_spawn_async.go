@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/panewire/internal/fleet"
+	"github.com/mgh3326/panewire/internal/parkreason"
 	"github.com/mgh3326/panewire/internal/spawnargs"
 )
 
@@ -1397,7 +1398,14 @@ var nextHostRefusals = map[string]bool{
 	"spawn_failed:auth_unavailable":          true,
 	"spawn_failed:parent_unreadable":         true,
 	"spawn_failed:task_precheck_unavailable": true,
-	"launch_proof_failed":                    true,
+	// These are launch-stage host faults. They become request-scoped host
+	// exclusions only after the node attests that cleanup released the claim,
+	// pool and pane (Retryable, hk 7308).
+	"submit_window":                  true,
+	"shell_start_fault":              true,
+	"cleanup_refused":                true,
+	"spawn_failed:shell_start_fault": true,
+	"launch_proof_failed":            true,
 }
 
 // spawnRefusalTriesNextHost names a node refusal that moves an auto placement
@@ -1593,9 +1601,26 @@ func (t *directSpawnTransport) nextHostAfterRefusal(ctx context.Context, node hu
 	// A full quota at the node's gate moves an automatic request on to the
 	// next candidate inside the same request (hk 5358). A pinned -m keeps the
 	// refusal: the requester asked for that seat.
+	launchFaultReason, launchFaultReplaceable := spawnLaunchFaultReplaceable(result)
+	pinned := spawnPinnedHost(t.task) != "" || firstNonEmptyString(hubSpawnArg(t.task.Request.Args, "--host"), "auto") != "auto"
+	if launchFaultReplaceable && pinned && t.h.now().Before(t.task.Deadline) {
+		reason := parkreason.LaunchFaultCode(launchFaultReason)
+		exclusion := hubSpawnExclusion{Machine: node.Machine, Profile: hubSpawnArg(node.Args, "-m"), Reason: launchFaultReason, RC: result.RC, ExpiresMS: t.h.now().Add(t.h.hostRefusalBackoff()).UnixMilli()}
+		park := &spawnUnbindPark{reason: reason, until: t.task.Expires}
+		task, err := t.h.inbox.store.unbindRefusedSpawnParked(ctx, t.task, exclusion, nil, park, t.h.now().UTC())
+		if err != nil {
+			return true, err
+		}
+		t.task, t.bound = task, false
+		t.h.releasePlacementCount(task.Job)
+		t.h.observeLaunchResult(node.Machine, hubSpawnArg(node.Args, "-m"), result, spawnResultReason(result), t.h.now().UTC())
+		t.h.logger.Warn("hub spawn launch fault parked on pinned host", "request_id", task.Request.RequestID, "node_request_id", node.RequestID, "job", task.Job, "host", node.Machine, "reason", launchFaultReason)
+		t.h.kickSpawnPlacement()
+		return true, nil
+	}
 	quotaFull, quotaFullOK := spawnQuotaFull(result)
 	quotaFullOK = quotaFullOK && spawnStageBeforeJobClaim(result.Stage) && spawnProfileAuto(t.task.Request.Args)
-	movesOn := spawnRefusalMovesOn(spawnResultReason(result), result.Stage) || spawnNotStarted(result) || quotaFullOK
+	movesOn := spawnRefusalMovesOn(spawnResultReason(result), result.Stage) || spawnNotStarted(result) || quotaFullOK || launchFaultReplaceable
 	if result.RC == 0 || !result.Retryable || !movesOn || !t.h.now().Before(t.task.Deadline) || spawnPinnedHost(t.task) != "" || firstNonEmptyString(hubSpawnArg(t.task.Request.Args, "--host"), "auto") != "auto" {
 		return false, nil
 	}
@@ -1603,7 +1628,11 @@ func (t *directSpawnTransport) nextHostAfterRefusal(ctx context.Context, node hu
 		return false, nil
 	}
 	reason := spawnResultReason(result)
-	exclusion := hubSpawnExclusion{Machine: node.Machine, Profile: hubSpawnArg(node.Args, "-m"), Reason: reason, RC: result.RC}
+	exclusionReason := reason
+	if launchFaultReplaceable {
+		exclusionReason = launchFaultReason
+	}
+	exclusion := hubSpawnExclusion{Machine: node.Machine, Profile: hubSpawnArg(node.Args, "-m"), Reason: exclusionReason, RC: result.RC}
 	// A free limit that ends inside the request's time limit is waited out on
 	// the same pool; one that ends later moves the request on at once (hk 5358,
 	// operator decision 435). Both stay inside this request.
@@ -1616,7 +1645,7 @@ func (t *directSpawnTransport) nextHostAfterRefusal(ctx context.Context, node hu
 		}
 		exclusion.Account = t.refusedAccount(ctx, node, exclusion.Profile, quotaFull)
 		exclusion = t.h.learnQuotaFull(exclusion, quotaFull, band)
-	} else if spawnRefusalTriesNextHost(reason) {
+	} else if spawnRefusalTriesNextHost(reason) || launchFaultReplaceable {
 		// A host-local refusal rules the host out for the launch backoff only:
 		// the state that caused it can be cleaned up in minutes, and a host
 		// excluded for the request's life would never be asked again (hk 5214).
@@ -1966,6 +1995,7 @@ func (t *directSpawnTransport) settleNodeResult(ctx context.Context, node hubSpa
 	}
 	h.noteOneTimeActionRefusal(node.Machine, hubSpawnArg(node.Args, "-m"), result)
 	outcome := spawnNodeOutcome(t.task, node, result)
+	h.emitLaunchFault(ctx, t.task, node, result)
 	if !afterDeadline || !spawnNotStarted(result) {
 		if handled, err := t.retryHarnessAfterClaim(ctx, node, result, outcome); handled {
 			if err != nil {
