@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/panewire/internal/fleet"
+	"github.com/mgh3326/panewire/internal/parkreason"
 )
 
 const (
@@ -77,6 +78,8 @@ func (p PlacementPolicy) spawnParkNotice() time.Duration {
 
 // spawnParkWakes is what ends each park reason early, as the notice tells the
 // owner (the wake column of the park table in docs/hub-spawn-operations.md).
+// It is keyed by parkreason.Base, so a code that carries a sub-reason
+// (host_not_accepting(on_battery)) reads its base's wake.
 var spawnParkWakes = map[string]string{
 	spawnParkLaunchBackoff:    "its back-off timer",
 	spawnParkPoolCap:          "a job leaving a node's active set",
@@ -86,14 +89,17 @@ var spawnParkWakes = map[string]string{
 	spawnParkNoEligibleHost:   "a node connecting with a profile that passes the role rules",
 	spawnParkNodeDisconnected: "the node reconnecting",
 	spawnParkBranchInUse:      "its timer, once the holding worktree ends",
+	spawnParkHostNotAccepting: "the host accepting again",
+	spawnParkLoginMissing:     "the host's pool agent signing in",
+	spawnParkLaunchFault:      "the host repaired",
 }
 
 // spawnParkUnpark names what wakes a parked request, for every reason in the
 // stored set (comma-separated, first primary).
 func spawnParkUnpark(reason string) string {
 	wakes := make([]string, 0, 2)
-	for _, r := range strings.Split(reason, ",") {
-		if wake, ok := spawnParkWakes[r]; ok {
+	for _, r := range parkreason.Split(reason) {
+		if wake, ok := spawnParkWakes[parkreason.Base(r)]; ok {
 			wakes = append(wakes, wake)
 		}
 	}
