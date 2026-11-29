@@ -51,6 +51,15 @@ job-dir-ttl apply=false ttl=72h0m0s delete=1 keep=1 bytes=1503 reasons=confirmed
 free). An apply pass prints the same lines; a directory the locked re-check
 keeps shows the re-check's reason.
 
+The node's loop prints no lines, so its pass logs one `job dir ttl pass` line
+instead, with `keep_reasons` counting the kept dirs per reason (hk 7214):
+
+```text
+level=INFO msg="job dir ttl pass" apply=true delete=0 keep=2 bytes=0 keep_reasons=not-a-job:1,too-young:1
+```
+
+The reasons are the closed set the gate below names, so the field is bounded.
+
 ## The delete gate
 
 Every condition is required; the first that fails names the reason the

@@ -160,6 +160,7 @@ func (p *JobDirTTL) Pass(ctx context.Context, a *App) (JobDirTTLSummary, error) 
 		out = io.Discard
 	}
 	panes := jobDirPanes{}
+	keepReasons := map[string]int{}
 	for _, entry := range entries {
 		if !entry.IsDir() && entry.Type()&fs.ModeSymlink == 0 {
 			continue
@@ -186,17 +187,26 @@ func (p *JobDirTTL) Pass(ctx context.Context, a *App) (JobDirTTLSummary, error) 
 			sum.Bytes += v.shape.bytes
 		} else {
 			sum.Keep++
+			keepReasons[v.reason]++
 		}
 		sum.Reasons[v.reason]++
 		fmt.Fprintf(out, "job=%s action=%s reason=%s bytes=%d\n", id, action, v.reason, v.shape.bytes)
 	}
-	var reasons []string
-	for _, reason := range slices.Sorted(maps.Keys(sum.Reasons)) {
-		reasons = append(reasons, fmt.Sprintf("%s:%d", reason, sum.Reasons[reason]))
-	}
-	fmt.Fprintf(out, "job-dir-ttl apply=%t ttl=%s delete=%d keep=%d bytes=%d reasons=%s\n", p.Apply, p.TTL, sum.Delete, sum.Keep, sum.Bytes, strings.Join(reasons, ","))
-	slog.Info("job dir ttl pass", "apply", p.Apply, "delete", sum.Delete, "keep", sum.Keep, "bytes", sum.Bytes)
+	fmt.Fprintf(out, "job-dir-ttl apply=%t ttl=%s delete=%d keep=%d bytes=%d reasons=%s\n", p.Apply, p.TTL, sum.Delete, sum.Keep, sum.Bytes, reasonCounts(sum.Reasons))
+	// The node's loop discards out, so the keep reasons go to the log too
+	// (hk 7214): a keep shows on every host without a dry run.
+	slog.Info("job dir ttl pass", "apply", p.Apply, "delete", sum.Delete, "keep", sum.Keep, "bytes", sum.Bytes, "keep_reasons", reasonCounts(keepReasons))
 	return sum, nil
+}
+
+// reasonCounts renders reason counts as reason:n pairs in name order. decide
+// returns only constant reasons, so the rendering is bounded.
+func reasonCounts(counts map[string]int) string {
+	var pairs []string
+	for _, reason := range slices.Sorted(maps.Keys(counts)) {
+		pairs = append(pairs, fmt.Sprintf("%s:%d", reason, counts[reason]))
+	}
+	return strings.Join(pairs, ",")
 }
 
 // decide runs the delete gate for the dir id under root. The first condition
