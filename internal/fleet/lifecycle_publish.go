@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"path/filepath"
 
 	"github.com/mgh3326/handoffkeep/client"
@@ -58,6 +59,39 @@ func reportDocumentKey(job, digest string) string {
 // path overwrote an earlier one.
 func legacyReportDocumentKey(job, reportPath string) string {
 	return "reports/" + job + "/" + filepath.Base(reportPath)
+}
+
+func reportDocumentConfirmed(ctx context.Context, key, job, digest string) (bool, string) {
+	doc, err := hkGetDocument(ctx, key)
+	switch {
+	case errors.Is(err, errHKNotFound):
+		return false, "report-unconfirmed"
+	case err != nil:
+		return false, "hk-unreadable"
+	case doc.Key != key || doc.SHA256 == "":
+		return false, "hk-unreadable"
+	}
+	if reportDigest([]byte(doc.Body)) != doc.SHA256 {
+		return false, "report-sha-mismatch"
+	}
+	if doc.SHA256 == digest {
+		return true, ""
+	}
+	var manifest reportManifest
+	if json.Unmarshal([]byte(doc.Body), &manifest) != nil || manifest.Schema != "panewire.report-manifest.v1" || manifest.JobID != job || manifest.ReportSHA256 != digest || manifest.AttachmentSHA256 != digest || manifest.SizeBytes < 0 || manifest.SizeBytes > maxArchivedDraftBytes || manifest.MIME != reportAttachmentMIME || manifest.OriginalName == "" {
+		return false, "report-sha-mismatch"
+	}
+	attachment, body, err := hkGetAttachment(ctx, manifest.AttachmentSHA256)
+	if err != nil {
+		return false, "hk-unreadable"
+	}
+	defer body.Close()
+	hasher := sha256.New()
+	n, err := io.Copy(hasher, io.LimitReader(body, maxArchivedDraftBytes+1))
+	if err != nil || n != manifest.SizeBytes || n > maxArchivedDraftBytes || attachment.SHA256 != manifest.AttachmentSHA256 || hex.EncodeToString(hasher.Sum(nil)) != digest {
+		return false, "report-sha-mismatch"
+	}
+	return true, ""
 }
 
 // publishedDocument is the document the job.report_published receipt names

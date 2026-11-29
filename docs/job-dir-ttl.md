@@ -68,9 +68,10 @@ Drafts larger than 32 MiB are kept so the sweep has a fixed memory bound. An
 upload or receipt error keeps the directory. The CLI TTL pass does not
 archive reports, and the TTL dry run remains read-only. A draft announced by
 `job.completed`, or a directory with any other unconfirmed report, is left to
-the ordinary report gate. Archive receipts and event-lock mtimes are metadata
-and do not restart the quiet period; the receipt itself is still part of the
-rechecked directory shape.
+the ordinary report gate. The archive publication receipt does not restart
+the quiet period after the pass verifies its current draft identity and hk
+document. The event-lock mtime remains metadata and does not restart the
+quiet period.
 
 ## The delete gate
 

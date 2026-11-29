@@ -379,6 +379,14 @@ func hkPutAttachment(ctx context.Context, name, mime, ref string, body []byte) (
 	return attachment, err
 }
 
+func hkGetAttachment(ctx context.Context, digest string) (client.Attachment, io.ReadCloser, error) {
+	c, err := newHKClientWithin(hkUploadTimeout)
+	if err != nil {
+		return client.Attachment{}, nil, err
+	}
+	return c.GetAttachment(ctx, digest)
+}
+
 // hkAnswerBody runs one hk read and returns hk's 2xx answer as hk sent it,
 // for a site that reads it with the parser it used on the hk CLI's output
 // (the CLI printed hk's answer): an answer that parser read is read as it

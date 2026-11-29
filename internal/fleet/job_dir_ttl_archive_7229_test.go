@@ -52,6 +52,50 @@ func TestJobDirTTLArchivesUnannouncedDraftBeforeExpiry_7229(t *testing.T) {
 	}
 }
 
+func TestJobDirTTLArchivesAttachmentBackedDraftBeforeExpiry_7229(t *testing.T) {
+	r := newTTLRig(t)
+	r.seedJob("j1")
+	draft := bytes.Repeat([]byte("draft payload\n"), (600<<10)/len("draft payload\n")+1)
+	r.write("j1", "report.draft.md", draft)
+	r.age("j1")
+	attachmentSHA := reportDigest(draft)
+	var attachment []byte
+	r.hk.Handle(func(req hkRequest) (int, string, bool) {
+		switch {
+		case req.Method == "PUT" && req.Path == "/v1/attachments":
+			attachment = append([]byte(nil), req.Body...)
+			body, _ := json.Marshal(map[string]any{"attachment": map[string]any{"sha256": attachmentSHA, "size_bytes": len(attachment), "mime": "text/markdown", "original_name": "report.draft.md"}, "created": true})
+			return 201, string(body), true
+		case req.Method == "GET" && req.Path == "/v1/attachments/"+attachmentSHA:
+			return 200, string(attachment), true
+		default:
+			return 0, "", false
+		}
+	})
+
+	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.exists("j1") {
+		t.Fatalf("attachment-backed archived draft did not expire:\n%s", out)
+	}
+	if !bytes.Equal(attachment, draft) {
+		t.Fatalf("uploaded attachment bytes=%d, want exact draft bytes=%d", len(attachment), len(draft))
+	}
+	doc, ok := storedDoc(r.hk, reportDocumentKey("j1", attachmentSHA))
+	if !ok {
+		t.Fatal("attachment-backed report manifest is missing")
+	}
+	var manifest reportManifest
+	if err := json.Unmarshal([]byte(doc["body"].(string)), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.ReportSHA256 != attachmentSHA || manifest.AttachmentSHA256 != attachmentSHA || manifest.SizeBytes != int64(len(draft)) {
+		t.Fatalf("manifest=%+v, want attachment-backed report %s of %d bytes", manifest, attachmentSHA, len(draft))
+	}
+}
+
 func TestJobDirTTLArchiveFailureKeepsDraft_7229(t *testing.T) {
 	r := newTTLRig(t)
 	r.seedJob("j1")
@@ -93,7 +137,7 @@ func TestJobDirTTLDoesNotArchiveDraftBesideAnotherUnconfirmedReport_7229(t *test
 	}
 }
 
-func TestJobDirTTLArchiveReceiptDoesNotRestartQuietTime_7229(t *testing.T) {
+func TestJobDirTTLValidatedArchiveReceiptDoesNotRestartQuietTime_7229(t *testing.T) {
 	r := newTTLRig(t)
 	r.seedJob("j1")
 	r.write("j1", "report.draft.md", []byte("archive metadata is not job activity\n"))
@@ -120,7 +164,7 @@ func TestJobDirTTLArchiveReceiptDoesNotRestartQuietTime_7229(t *testing.T) {
 	}
 	if got := line(second.String(), "j1"); !strings.HasPrefix(got, "job=j1 action=delete reason=confirmed ") {
 		shape, _ := jobDirShapeOf(r.dir("j1"))
-		t.Fatalf("publication receipt restarted the TTL quiet period: %q newest=%s base=%s", got, shape.newest, r.base)
+		t.Fatalf("validated archive receipt restarted the TTL quiet period: %q newest=%s base=%s", got, shape.newest, r.base)
 	}
 }
 
@@ -262,7 +306,7 @@ func TestJobDirTTLArchiveDoesNotReadReportFIFO_7229(t *testing.T) {
 	}
 }
 
-func TestJobDirTTLArchiveDoesNotReadEventFIFO_7229(t *testing.T) {
+func TestJobDirTTLArchiveInventoryDoesNotReadEventFIFO_7229(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, "events"), 0700); err != nil {
 		t.Fatal(err)
@@ -270,11 +314,26 @@ func TestJobDirTTLArchiveDoesNotReadEventFIFO_7229(t *testing.T) {
 	if err := syscall.Mkfifo(filepath.Join(dir, "events", "99999-job.report_published.json"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if archivedReportPublication(filepath.Join(dir, "events", "99999-job.report_published.json")) {
-		t.Fatal("a FIFO was accepted as an archived publication event")
+	if _, err := jobDirShapeOf(dir); err != nil {
+		t.Fatalf("inventory failed to stat an event FIFO: %v", err)
 	}
-	if validEventFileName(".tmp-job.report_published.json", eventReportPublished) {
-		t.Fatal("temporary event filename passed the published-event filename check")
+}
+
+func TestJobDirTTLUnconfirmedArchiveMarkerRemainsActivity_7229(t *testing.T) {
+	r := newTTLRig(t)
+	r.seedJob("j1")
+	draft := []byte("must have a confirmed archive document\n")
+	r.write("j1", "report.draft.md", draft)
+	sha := reportDigest(draft)
+	if err := r.a.event(context.Background(), "j1", eventReportPublished, map[string]any{"report_sha256": sha, "document": reportDocumentKey("j1", sha), "archived": true}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := r.a.job("j1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := validatedArchiveReportReceipts(context.Background(), r.dir("j1"), "j1", job); len(got) != 0 {
+		t.Fatalf("unconfirmed archive marker was trusted: %v", got)
 	}
 }
 
