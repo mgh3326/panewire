@@ -115,7 +115,7 @@ func parkNoticeHub(t *testing.T, storePath string, client *handoffkeepRelayClien
 	config := HubServerConfig{
 		Tokens:          map[string]string{"operator": t14OperatorToken, "machine-a": "node-token", "machine-b": "desk-token"},
 		InboxStorePath:  storePath,
-		ReportRelayPath: r20LanesFile(t, `{"lanes":{"parent":{"machine":"machine-b","pane":"w1:p1"}}}`),
+		ReportRelayPath: r20LanesFile(t, `{"lanes":{"parent":{"machine":"machine-b","pane":"w1:p1"},"operator-desk":{"machine":"machine-b","pane":"w1:p1"}}}`),
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 		handoffkeep:     client,
 		Now:             func() time.Time { return *clock },

@@ -2,7 +2,7 @@ name: panewire_hub
 desc: |
   Built with MySQL ${MYSQL_VERSION:-8.4} in CI (production is MySQL 26.10.0-cloud, CI is 8.4).
 
-  The hub's MySQL store: 32 tables in eight domains (viewpoints). Each table's comment says why it exists, its role, the store functions that read and write it (file.go:function), and its retention rule as the code has it. MySQL has no foreign keys here (hk 6128); the relations below name each join, lookup or sweep the code walks. Store-to-store copy (hub_store_copy.go) is a migration path and is not listed per table.
+  The hub's MySQL store: 33 tables in eight domains (viewpoints). Each table's comment says why it exists, its role, the store functions that read and write it (file.go:function), and its retention rule as the code has it. MySQL has no foreign keys here (hk 6128); the relations below name each join, lookup or sweep the code walks. Store-to-store copy (hub_store_copy.go) is a migration path and is not listed per table.
 
   Roles (one per table):
   - source of record: the row a fact is read from
@@ -16,7 +16,7 @@ desc: |
   |---|---|
   | Lane inbox and digests | 7 |
   | Spawn operations | 5 |
-  | Spawn notices, outboxes and placement records | 6 |
+  | Spawn notices, outboxes and placement records | 7 |
   | Supersede and pool actions | 4 |
   | Consults and owner notices | 2 |
   | Quota, accounts and operator notices | 3 |
@@ -29,7 +29,7 @@ desc: |
   flowchart LR
     inbox["Lane inbox and digests (7)"]
     ops["Spawn operations (5)"]
-    notices["Spawn notices, outboxes, placement (5)"]
+    notices["Spawn notices, outboxes, placement (7)"]
     supersede["Supersede and pool actions (4)"]
     consults["Consults and owner notices (2)"]
     accounts["Quota, accounts, operator notices (3)"]
@@ -302,6 +302,13 @@ comments:
       Read: hub_spawn_launch_fault_store.go:launchFaultEpisode (reuse the active identity), pendingLaunchFaultEpisodes (undelivered rows).
       Write: hub_spawn_launch_fault_store.go:launchFaultEpisode (open generation), acknowledgeLaunchFaultEpisode (delivered), closeLaunchFaultEpisodes (recovery).
       Retention: none: generations remain to distinguish later episodes for the same host and reason.
+  - table: launch_fault_episode_locks
+    tableComment: |
+      Why: one stable row per machine serializes launch-fault episode creation and recovery across store handles.
+      Role: lock/fence/cursor.
+      Read: none; the row is locked, never read.
+      Write: hub_spawn_launch_fault_store.go:lockLaunchFaultMachine (insert if absent, then update to hold the row lock through the transaction).
+      Retention: none: one row per machine, kept as the stable serialization point.
   - table: spawn_queue
     tableComment: |
       Why: one row per non-terminal spawn operation, so the coordinator scans only the work still owed. next_check_ms mirrors the operation's wake time.
@@ -507,6 +514,7 @@ viewpoints:
       - placement_record_outbox
       - spawn_placement_snapshots
       - launch_fault_episodes
+      - launch_fault_episode_locks
   - id: supersede
     name: "Supersede and pool actions"
     desc: "Pool action intents and the supersede close: landings owed to a parent pane, the generation fence that revokes them, and the lane lock taken per supersede."

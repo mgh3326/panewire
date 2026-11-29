@@ -1336,6 +1336,9 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	}
 	a.stage("claim", startedClaim)
 	retrySafe := true
+	// keptPane is the pane a failed cleanup left open; the job is then marked
+	// cleanup_pending with its id.
+	keptPane := ""
 	ownedClaim := false
 	hadPool := false
 	defer func() {
@@ -1359,7 +1362,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 				a.ObserveRetryable(retrySafe)
 			}
 			if !retrySafe {
-				a.markSpawnUncertain(context.WithoutCancel(ctx), s.Job)
+				a.markSpawnUncertain(context.WithoutCancel(ctx), s.Job, keptPane)
 			}
 		}
 	}()
@@ -1408,6 +1411,9 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	// unstarted: the launch failed before a harness started in pane, so the
 	// pane has no agent record and its cleanup closes the tab this attempt made.
 	unstarted := false
+	// agentStartCut: the launch cutoff ended herdr agent start after it began,
+	// so the pane may hold a half-made agent row (hk 7409).
+	agentStartCut := false
 	// The row records the grant this attempt starts under, so its release
 	// finds the row whatever grant the job holds by then (hk 5294).
 	quotaEpoch, e := jobowner.Epoch(a.Jobs, s.Job)
@@ -1421,14 +1427,21 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 			if pane != "" {
 				a.captureFailure(cleanup, s.Job, pane)
 				var closeErr error
-				if unstarted {
+				switch {
+				case unstarted:
 					closeErr = a.closeUnstartedSpawn(cleanup, s, tab, pane, seat.Kind)
-				} else {
+				case agentStartCut:
+					closeErr = a.closeKilledAgentStart(cleanup, s, tab, pane, seat.Kind)
+				default:
 					closeErr = a.closeFailedSpawn(cleanup, s, pane, seat.Kind)
 				}
 				if closeErr != nil {
 					retrySafe = false
+					keptPane = pane
 					a.warn("pane cleanup failed; inspect with panewire find %s before retry: %v", s.Label, closeErr)
+					if agentStartCut {
+						err = keepPaneNotice(err, pane)
+					}
 				}
 			}
 			if pool != "" && retrySafe {
@@ -1631,6 +1644,9 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	}
 	if e = a.start(launchCtx, s, seat, launch, pane, argv); e != nil {
 		_, unstarted = e.(unstartedError)
+		// A start the launch cutoff ended (herdr kill, hk 7409) may have left a
+		// half-made agent row that closeFailedSpawn cannot prove.
+		agentStartCut = !unstarted && launchCtx.Err() != nil
 		return a.launchBudgetSpent(launchCtx, ctx, e)
 	}
 	a.stage("launch", startedLaunch)

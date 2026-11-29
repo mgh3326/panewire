@@ -159,7 +159,8 @@ func TestFleetStatusDocumentCarriesNoSecrets(t *testing.T) {
 	checkKeys(t, "", doc, want)
 	for _, value := range []string{"hosts", "quota", "plan", "parked"} {
 		for _, row := range doc[value].([]any) {
-			checkKeys(t, strings.TrimSuffix(value, "s"), row.(map[string]any), want)
+			label := map[string]string{"hosts": "host", "quota": "quota", "plan": "plan", "parked": "parked"}[value]
+			checkKeys(t, label, row.(map[string]any), want)
 			if value == "quota" {
 				checkKeys(t, "window", row.(map[string]any)["windows"].([]any)[0].(map[string]any), want)
 			}

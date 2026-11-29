@@ -309,8 +309,23 @@ across re-parks of the same set. `GET /v1/spawns/<request>` reads
 parked. The stored set's start is `spawn_operations.park_reason_since_ms`
 (postgres 0049, mysql 0046; 0 means no park). A host refusal names its sub-reason in the tried list
 (`not_accepting(on_battery)`, not a bare `not_accepting`), so the park reads
-its cause. The parked notice's recipients are unchanged (hk 7320 owns the
-desk notice).
+its cause. Needs-person parks send the operator-desk notice below; capacity
+parks retain the existing owner notice behavior.
+
+**Operator desk notice (hk 7320).** When a reason set is `needs_person` and
+its `park_reason_since_ms` age reaches `spawn_park_desk_notice_seconds` (120 s
+by default), the hub sends `operator-desk` one line, regardless of urgency:
+
+`[panewire] SPAWN_NEEDS_PERSON <job> task=<hk id or -> host=<host> reason=<code> since=<UTC> clears=<action> owner=<lane> request=<id>`
+
+The stored marker is `spawn_operations.park_desk_notice_reason` (postgres
+0050, mysql 0047). The notice uses `blocked` for an explicit urgent request or hk task priority 1
+or 2; otherwise it uses `info`. `clears` comes from the closed
+`internal/parkreason` vocabulary. A durable marker on the operation and stable
+lane-event ID key delivery by request and reason set, so a hub restart cannot
+repeat a line. Needs-person parks do not receive the owner `SPAWN_PARKED`
+notice; their owner receives the terminal outcome notice. Capacity parks keep
+the existing owner `SPAWN_PARKED` behavior and never send a desk line.
 
 Any other refusal ends the request as before. A row with no limit is never
 parked. A parked row stays `status='accepted'`, unbound and holding its
@@ -447,7 +462,7 @@ requester (before hk 5358 the same refusal read plain `spawn_failed` with the
 ### Parked notice
 
 hk 4662; design §6 (notices to the owner lane) and §9b Q2. A sweep of the
-parked requests tells an urgent request's owner once when its wait (below)
+capacity parked requests tells an urgent request's owner once when its wait (below)
 reaches `spawn_park_notice_seconds` (1800 = 30 min by default), as one `info`
 line:
 
@@ -1053,6 +1068,15 @@ the tab); then the pool and claim are released and the request is retryable.
 Otherwise the pane is kept as above. The hk job record stays `claimed`: hk takes
 a `result` only with `state=completed`, so a fresh request may reuse a job id only when the job's
 newest hub operation is `retryable`.
+
+A launch whose `herdr agent start` the launch cutoff ended (herdr killed at the
+cutoff, hk 7409) may have left a half-made agent row, which the identity check
+cannot prove. Its attempt closes the tab the create returned by the same proof
+(label, cwd and pane still match), with one difference: an agent row named after
+the job, not focused and not working or blocked, may stay in the pane. The proof
+must hold across the settle; then the attempt is retryable. Otherwise the pane is
+kept, the job is `job.cleanup_pending` with the pane's `pane_id`, and the failure
+text says the pane was kept open.
 
 Under `--host auto`, a node's `cwd_unmapped` refusal returns the operation to
 placement, which tries the next candidate. The node answers it before any

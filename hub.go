@@ -634,9 +634,10 @@ type HubServer struct {
 	spawnTaskFailFails       map[string]int
 	// parkNoticeMu guards the parked-request owner notice's poll time and its
 	// candidate cursor (hub_spawn_park_notice.go).
-	parkNoticeMu        sync.Mutex
-	parkNoticeCheckedAt time.Time
-	parkNoticeCursor    spawnParkNoticeCursor
+	parkNoticeMu         sync.Mutex
+	parkNoticeCheckedAt  time.Time
+	parkNoticeCursor     spawnParkNoticeCursor
+	parkDeskNoticeCursor spawnParkNoticeCursor
 	// fleetEvents writes a fleet event. Tests substitute a recorder; production
 	// leaves it nil and events go to the state directory (emitFleet).
 	fleetEvents func(time.Time, fleetEvent) bool

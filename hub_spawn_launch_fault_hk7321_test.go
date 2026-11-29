@@ -268,52 +268,90 @@ func TestLaunchFaultEventIsOnePerHostReasonEpisode_hk7321(t *testing.T) {
 }
 
 func TestLaneInboxStoreConcurrentLaunchFaultEpisodeUsesOneEvent_hk7321(t *testing.T) {
-	_, databaseURL := hubPostgresTestSchema(t)
-	store, err := openLaneInboxStorePostgres(t.Context(), databaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.close() })
-	const callers = 8
-	start := make(chan struct{})
-	type result struct {
-		event hubJobEventPayload
-		err   error
-	}
-	results := make(chan result, callers)
-	var wg sync.WaitGroup
-	for range callers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-start
-			event, _, err := store.launchFaultEpisode(t.Context(), "machine-a", "shell_start_fault", func(eventID string) hubJobEventPayload {
-				return hubJobEventPayload{EventID: eventID}
-			})
-			results <- result{event: event, err: err}
-		}()
-	}
-	close(start)
-	wg.Wait()
-	close(results)
-	var eventID string
-	for got := range results {
-		if got.err != nil {
-			t.Fatal(got.err)
+	forEachHubInboxStorage(t, func(t *testing.T, storage hubInboxStorage) {
+		open := func() (*laneInboxStore, error) {
+			if storage.dsn != "" {
+				return openLaneInboxStoreURL(t.Context(), storage.dsn)
+			}
+			return openLaneInboxStore(storage.path)
 		}
-		if eventID == "" {
-			eventID = got.event.EventID
-		} else if got.event.EventID != eventID {
-			t.Fatalf("concurrent episode IDs differ: %q and %q", eventID, got.event.EventID)
+		store, err := open()
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	var active, total int
-	if err := store.db.QueryRowContext(t.Context(), `SELECT COUNT(*), SUM(active) FROM launch_fault_episodes`).Scan(&total, &active); err != nil {
-		t.Fatal(err)
-	}
-	if total != 1 || active != 1 {
-		t.Fatalf("launch fault episode rows total=%d active=%d, want one active generation", total, active)
-	}
+		t.Cleanup(func() { _ = store.close() })
+		if err := store.ensureSpawnTasks(); err != nil {
+			t.Fatal(err)
+		}
+		other, err := open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = other.close() })
+		if err := other.ensureSpawnTasks(); err != nil {
+			t.Fatal(err)
+		}
+		const callers = 8
+		start := make(chan struct{})
+		type result struct {
+			event hubJobEventPayload
+			err   error
+		}
+		results := make(chan result, callers)
+		var wg sync.WaitGroup
+		for i := range callers {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				handle := store
+				if i%2 != 0 {
+					handle = other
+				}
+				event, _, err := handle.launchFaultEpisode(t.Context(), "machine-a", "shell_start_fault", func(eventID string) hubJobEventPayload {
+					return hubJobEventPayload{EventID: eventID}
+				})
+				results <- result{event: event, err: err}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		close(results)
+		var eventID string
+		for got := range results {
+			if got.err != nil {
+				t.Fatal(got.err)
+			}
+			if eventID == "" {
+				eventID = got.event.EventID
+			} else if got.event.EventID != eventID {
+				t.Fatalf("concurrent episode IDs differ: %q and %q", eventID, got.event.EventID)
+			}
+		}
+		var active, total int
+		if err := store.db.QueryRowContext(t.Context(), `SELECT COUNT(*), SUM(active) FROM launch_fault_episodes`).Scan(&total, &active); err != nil {
+			t.Fatal(err)
+		}
+		if total != 1 || active != 1 {
+			t.Fatalf("launch fault episode rows total=%d active=%d, want one active generation", total, active)
+		}
+		if err := other.closeLaunchFaultEpisodes(t.Context(), "machine-a"); err != nil {
+			t.Fatal(err)
+		}
+		next, delivered, err := other.launchFaultEpisode(t.Context(), "machine-a", "shell_start_fault", func(eventID string) hubJobEventPayload {
+			return hubJobEventPayload{EventID: eventID}
+		})
+		if err != nil || delivered || next.EventID == eventID {
+			t.Fatalf("fault after recovery = %+v delivered=%v err=%v, prior event=%q", next, delivered, err, eventID)
+		}
+		var pending int
+		if err := store.db.QueryRowContext(t.Context(), store.q(`SELECT COUNT(*) FROM launch_fault_episodes WHERE machine=? AND delivered=0`), "machine-a").Scan(&pending); err != nil {
+			t.Fatal(err)
+		}
+		if pending != 2 {
+			t.Fatalf("pending generations=%d, want both notices to retain their own event IDs", pending)
+		}
+	})
 }
 
 func TestLaunchFaultNoticeRedactsTailBeforeBounding_hk7321(t *testing.T) {
