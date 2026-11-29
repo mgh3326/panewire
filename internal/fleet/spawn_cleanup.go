@@ -2,7 +2,10 @@ package fleet
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -63,27 +66,43 @@ func (a *App) closeUnstartedSpawn(ctx context.Context, s Spawn, tab, pane, kind 
 }
 
 // unstartedSpawnPane proves a pane a failed launch created before its harness
-// started is still that bare shell: exactly one pane carries the id, it is in
-// the tab the create returned with the cwd the create gave it, that tab still
-// carries the create's label, and no agent runs in the pane. The label is read
-// from the tab because herdr leaves a bare shell's pane row unlabelled. Anything
-// else may belong to someone else, so it is refused.
+// started is still that bare shell: no agent runs in it, and ownLaunchPane
+// proves the rest. Anything else may belong to someone else, so it is refused.
 func (a *App) unstartedSpawnPane(ctx context.Context, s Spawn, tab, pane string) error {
+	_, err := a.ownLaunchPane(ctx, s, tab, pane, false)
+	return err
+}
+
+// ownLaunchPane proves pane is still the shell the launch's create made: exactly
+// one pane carries the id, it is in the tab the create returned with the cwd the
+// create gave it, and that tab still carries the create's label. The label is
+// read from the tab because herdr leaves a bare shell's pane row unlabelled.
+//
+// With halfMade false no agent may be in the pane. With halfMade true, the rows
+// a killed agent start may have left are the attempt's own (ownHalfMadeAgent);
+// any other row refuses. The returned state names those rows, so a caller can
+// compare two reads taken across a settle.
+func (a *App) ownLaunchPane(ctx context.Context, s Spawn, tab, pane string, halfMade bool) (string, error) {
 	if tab == "" {
-		return fail(exitStateConflict, "failed spawn names no tab; inspect panewire find %s on the executing host before cleanup", s.Label)
+		return "", fail(exitStateConflict, "failed spawn names no tab; inspect panewire find %s on the executing host before cleanup", s.Label)
 	}
 	agents, err := a.agents(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
+	var rows []string
 	for _, agent := range agents {
-		if agent.Pane == pane {
-			return fail(exitStateConflict, "failed spawn pane runs an agent; inspect panewire find %s on the executing host before cleanup", s.Label)
+		if agent.Pane != pane {
+			continue
 		}
+		if !halfMade || !ownHalfMadeAgent(agent, s) {
+			return "", fail(exitStateConflict, "failed spawn pane runs an agent; inspect panewire find %s on the executing host before cleanup", s.Label)
+		}
+		rows = append(rows, fmt.Sprintf("%s|%s|%t|%s", agent.Name, agent.Status, agent.Focused, seqText(agent.StateChangeSeq)))
 	}
 	panes, err := a.panes(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	matches := 0
 	var matched Pane
@@ -94,27 +113,108 @@ func (a *App) unstartedSpawnPane(ctx context.Context, s Spawn, tab, pane string)
 		}
 	}
 	if matches != 1 || matched.Tab != tab || matched.CWD == "" || filepath.Clean(matched.CWD) != filepath.Clean(s.CWD) {
-		return fail(exitStateConflict, "failed spawn pane is not provably the launch's own shell (tab or cwd changed); inspect panewire find %s on the executing host before cleanup", s.Label)
+		return "", fail(exitStateConflict, "failed spawn pane is not provably the launch's own shell (tab or cwd changed); inspect panewire find %s on the executing host before cleanup", s.Label)
 	}
 	// herdr puts the create's --label on the tab, not on a bare shell's pane
 	// row (herdr 0.9.5: pane rows carry no label until an agent runs there).
 	tabs, err := a.tabs(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	labelled := 0
 	for _, t := range tabs {
 		if t.ID == tab {
 			labelled++
 			if t.Label != s.Label {
-				return fail(exitStateConflict, "failed spawn tab changed label; inspect panewire find %s on the executing host before cleanup", s.Label)
+				return "", fail(exitStateConflict, "failed spawn tab changed label; inspect panewire find %s on the executing host before cleanup", s.Label)
 			}
 		}
 	}
 	if labelled != 1 {
-		return fail(exitStateConflict, "failed spawn tab is not provably the launch's own; inspect panewire find %s on the executing host before cleanup", s.Label)
+		return "", fail(exitStateConflict, "failed spawn tab is not provably the launch's own; inspect panewire find %s on the executing host before cleanup", s.Label)
+	}
+	slices.Sort(rows)
+	return fmt.Sprint(rows), nil
+}
+
+// ownHalfMadeAgent is an agent row a killed agent start can leave in the
+// launch's pane (hk 7409): named after this job, not focused, in the launch's
+// cwd when herdr reports one, and not running an agent. Only the statuses that
+// claim no live agent qualify, so a working or blocked row is refused.
+func ownHalfMadeAgent(agent Agent, s Spawn) bool {
+	if agent.Name != s.Label || agent.Focused {
+		return false
+	}
+	if agent.CWD != "" && filepath.Clean(agent.CWD) != filepath.Clean(s.CWD) {
+		return false
+	}
+	switch agent.Status {
+	case "", "idle", "done", "unknown":
+		return true
+	}
+	return false
+}
+
+// seqText renders a row's state change sequence for comparing two reads; a row
+// with no sequence renders as "nil".
+func seqText(seq *int64) string {
+	if seq == nil {
+		return "nil"
+	}
+	return fmt.Sprint(*seq)
+}
+
+// closeKilledAgentStart closes the tab a launch created when its herdr agent
+// start was cut by the launch cutoff (hk 7409). The kill can leave no agent
+// row, or a half-made one named after this job, so closeFailedSpawn cannot
+// prove the pane by identity. The tab is closed only when ownLaunchPane proves
+// the create's tab and pane still match and no agent in the pane runs or works,
+// and the proof holds across the settle. Anything else keeps the pane: the
+// refusal is recorded so the sweep and reap find the pane by id. The caller
+// marks the job cleanup_pending (spawn.go).
+func (a *App) closeKilledAgentStart(ctx context.Context, s Spawn, tab, pane, kind string) error {
+	err := a.proveKilledAgentStart(ctx, s, tab, pane)
+	if err == nil {
+		err = a.closeCreatedWorkspace(ctx, &createdWorkspace{workspace: s.Workspace, tab: tab, rootPane: pane})
+	}
+	if err != nil {
+		a.recordCleanupRefused(ctx, s, pane, kind, err)
+	}
+	return err
+}
+
+// proveKilledAgentStart reads the pane's proof twice across the settle and
+// requires the same state both times.
+func (a *App) proveKilledAgentStart(ctx context.Context, s Spawn, tab, pane string) error {
+	first, err := a.ownLaunchPane(ctx, s, tab, pane, true)
+	if err != nil {
+		return err
+	}
+	if err = a.Sleep(ctx, FailedSpawnCloseSettle); err != nil {
+		return err
+	}
+	second, err := a.ownLaunchPane(ctx, s, tab, pane, true)
+	if err != nil {
+		return err
+	}
+	if first != second {
+		return fail(exitStateConflict, "failed spawn pane changed during settle; inspect panewire find %s before cleanup", s.Label)
 	}
 	return nil
+}
+
+// keepPaneNotice appends to a launch's failure that its pane stayed open, so the
+// caller's text says where the pane is. The exit code of err is kept.
+func keepPaneNotice(err error, pane string) error {
+	if err == nil {
+		return nil
+	}
+	note := fmt.Sprintf("; pane %s was kept open and the job is marked cleanup_pending for the pane sweep", pane)
+	var ee *ExitError
+	if errors.As(err, &ee) {
+		return fail(ee.Code, "%s%s", ee.Message, note)
+	}
+	return fmt.Errorf("%w%s", err, note)
 }
 
 func (a *App) closeFailedSpawnPane(ctx context.Context, s Spawn, pane, kind string) error {

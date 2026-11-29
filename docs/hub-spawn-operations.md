@@ -1054,6 +1054,15 @@ Otherwise the pane is kept as above. The hk job record stays `claimed`: hk takes
 a `result` only with `state=completed`, so a fresh request may reuse a job id only when the job's
 newest hub operation is `retryable`.
 
+A launch whose `herdr agent start` the launch cutoff ended (herdr killed at the
+cutoff, hk 7409) may have left a half-made agent row, which the identity check
+cannot prove. Its attempt closes the tab the create returned by the same proof
+(label, cwd and pane still match), with one difference: an agent row named after
+the job, not focused and not working or blocked, may stay in the pane. The proof
+must hold across the settle; then the attempt is retryable. Otherwise the pane is
+kept, the job is `job.cleanup_pending` with the pane's `pane_id`, and the failure
+text says the pane was kept open.
+
 Under `--host auto`, a node's `cwd_unmapped` refusal returns the operation to
 placement, which tries the next candidate. The node answers it before any
 checkout or engine call. A spawn carrying a checkout on a node with a work
