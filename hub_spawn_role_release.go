@@ -125,7 +125,7 @@ func (h *HubServer) probeNodePanes(ctx context.Context, machine, pane string, ag
 				continue
 			}
 			for _, agent := range agents {
-				if agent != "" && row.Name == agent {
+				if agent != "" && (row.Name == agent || row.Label == agent) {
 					found, byLabel = row, true
 				}
 			}
@@ -325,7 +325,7 @@ func (h *HubServer) releaseFinishedSpawnRole(ctx context.Context, app *fleet.App
 		return false, heldProbe{reason: "job_owner_changed"}
 	}
 	label := heldAgentName(holder, record)
-	probe = h.probeSpawnHolder(ctx, holder, record)
+	probe = h.probeHeldPane(ctx, spawnHolderHost(holder), holder.Outcome.Pane, label)
 	if probe.state != heldPaneAbsent {
 		return false, probe
 	}
@@ -344,7 +344,7 @@ func (h *HubServer) releaseFinishedSpawnRole(ctx context.Context, app *fleet.App
 // that listed every pane and lacks both the recorded pane id and the request's
 // -l label. There is no record to mark lost, so it only drops the reservation.
 func (h *HubServer) releaseRecordlessSpawnRole(ctx context.Context, holder hubSpawnTask, roleKey string) (released bool, probe heldProbe) {
-	probe = h.probeSpawnHolder(ctx, holder, nil)
+	probe = h.probeHeldPane(ctx, spawnHolderHost(holder), holder.Outcome.Pane, heldAgentName(holder, nil))
 	if probe.state != heldPaneAbsent {
 		return false, probe
 	}
@@ -366,7 +366,12 @@ func (h *HubServer) releaseTerminalSpawnRole(ctx context.Context, holder hubSpaw
 	if moved {
 		return false, heldProbe{reason: "job_owner_changed"}
 	}
-	probe := h.probeSpawnHolder(ctx, holder, record)
+	var probe heldProbe
+	if holder.Status == "failed" {
+		probe = h.probeSpawnHolder(ctx, holder, record)
+	} else {
+		probe = h.probeHeldPane(ctx, spawnHolderHost(holder), holder.Outcome.Pane, heldAgentName(holder, record))
+	}
 	if probe.state != heldPaneAbsent {
 		return false, probe
 	}
@@ -438,13 +443,16 @@ func jobHeldBody() map[string]string {
 // operation. code is task_role_claimed when the (task, role) is the collision,
 // and job_already_claimed when the job id is: the body names the task and role
 // either way, and the holder's identity follows when readable.
-func spawnRoleHeldBody(code, task, role string, holder hubSpawnTask, pane heldPane, found bool) map[string]string {
+func spawnRoleHeldBody(code, task, role string, holder hubSpawnTask, probe heldProbe, found bool) map[string]string {
 	body := map[string]string{"error": code, "task": task, "role": role, "fix": heldFix}
 	if !found {
 		return body
 	}
 	body["request_id"], body["job"] = holder.Request.RequestID, holder.Job
 	host, paneID := spawnHolderHost(holder), holder.Outcome.Pane
+	if !nodeCommandPaneIDPattern.MatchString(paneID) && probe.state == heldPanePresent && nodeCommandPaneIDPattern.MatchString(probe.row.PaneID) {
+		paneID = probe.row.PaneID
+	}
 	if host != "" {
 		body["host"] = host
 	}
@@ -454,11 +462,18 @@ func spawnRoleHeldBody(code, task, role string, holder hubSpawnTask, pane heldPa
 	if holder.Status != "failed" {
 		return body
 	}
+	pane := probe.state
 	switch {
-	case host == "" || body["pane"] == "":
+	case host == "":
 		body["fix"] = "request " + holder.Request.RequestID + " failed without a recorded pane, so the hub cannot check it; inspect job " + holder.Job + " and mark it lost, then resubmit"
+	case body["pane"] == "" && pane != heldPanePresent:
+		body["fix"] = "request " + holder.Request.RequestID + " failed without a usable recorded pane; restore " + host + " node access, inspect job " + holder.Job + ", then resubmit"
 	case pane == heldPanePresent:
-		body["fix"] = "close pane " + body["pane"] + " on " + host + " (job " + holder.Job + ", request " + holder.Request.RequestID + "), then resubmit"
+		if body["pane"] != "" {
+			body["fix"] = "close pane " + body["pane"] + " on " + host + " (job " + holder.Job + ", request " + holder.Request.RequestID + "), then resubmit"
+		} else {
+			body["fix"] = "the hub found the failed job's agent on " + host + "; inspect job " + holder.Job + " and close its pane, then resubmit"
+		}
 	default:
 		body["fix"] = "the hub could not read panes on " + host + "; restore that node's connection, or close pane " + body["pane"] + " there (job " + holder.Job + ", request " + holder.Request.RequestID + "), then resubmit"
 	}
@@ -594,7 +609,7 @@ func (h *HubServer) reclaimSpawnRole(ctx context.Context, app *fleet.App, reques
 	if jobHeld {
 		code = "job_already_claimed"
 	}
-	return task, spawnRoleHeldBody(code, spawn.Task, spawn.Role, holder, probe.state, holderErr == nil), errSpawnClaimed
+	return task, spawnRoleHeldBody(code, spawn.Task, spawn.Role, holder, probe, holderErr == nil), errSpawnClaimed
 }
 
 // heldTrace is what a refused reclaim saw: the branch that held, the hk read

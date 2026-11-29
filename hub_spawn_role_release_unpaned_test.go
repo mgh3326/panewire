@@ -2,6 +2,7 @@ package panewire
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -117,20 +118,22 @@ func TestRoleReleaseOfFailedHolderWithoutPane(t *testing.T) {
 
 func TestRoleReleaseOfTerminalHolderWithoutUsablePane(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		pane    string
-		rows    []nodeAgentRow
-		connect bool
-		panesOK bool
-		nodeErr bool
-		want    int
-		branch  string
-		probe   string
-		reason  string
+		name     string
+		pane     string
+		rows     []nodeAgentRow
+		connect  bool
+		panesOK  bool
+		nodeErr  bool
+		want     int
+		branch   string
+		probe    string
+		reason   string
+		wantPane string
+		wantFix  string
 	}{
 		{name: "label absent releases", connect: true, panesOK: true, rows: []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, want: http.StatusAccepted},
-		{name: "label listed keeps reservation", connect: true, panesOK: true, rows: []nodeAgentRow{{PaneID: "w3:p1", Name: "test-job"}}, want: http.StatusConflict, branch: "agent_label_listed", probe: "present", reason: "agent_label_listed"},
-		{name: "invalid pane falls back to label", pane: "not-a-pane", connect: true, panesOK: true, rows: []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, want: http.StatusAccepted},
+		{name: "label listed keeps reservation", connect: true, panesOK: true, rows: []nodeAgentRow{{PaneID: "w3:p1", Label: "test-job"}}, want: http.StatusConflict, branch: "agent_label_listed", probe: "present", reason: "agent_label_listed", wantPane: "w3:p1", wantFix: "close pane w3:p1 on machine-a (job test-job, request d676220b-e763-4af1-aefd-000000000001), then resubmit"},
+		{name: "invalid pane falls back to label", pane: "not/a/pane", connect: true, panesOK: true, rows: []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, want: http.StatusAccepted},
 		{name: "incomplete list cause is traced", connect: true, want: http.StatusConflict, branch: "panes_ok_false", probe: "unknown", reason: "panes_ok_false"},
 		{name: "node error cause is traced", connect: true, nodeErr: true, want: http.StatusConflict, branch: "node_error", probe: "unknown", reason: "node_error"},
 		{name: "unreachable cause is traced", want: http.StatusConflict, branch: "node_unreachable", probe: "unknown", reason: "node_unreachable"},
@@ -159,6 +162,15 @@ func TestRoleReleaseOfTerminalHolderWithoutUsablePane(t *testing.T) {
 			}
 			if tc.want == http.StatusConflict {
 				assertHeldLine(t, sink, tc.branch, "lost", tc.probe, tc.reason)
+				if tc.wantPane != "" {
+					var body map[string]string
+					if err := json.Unmarshal(result.body, &body); err != nil {
+						t.Fatal(err)
+					}
+					if body["pane"] != tc.wantPane || body["fix"] != tc.wantFix {
+						t.Fatalf("pane=%q fix=%q, want pane=%q fix=%q", body["pane"], body["fix"], tc.wantPane, tc.wantFix)
+					}
+				}
 			} else if lines := heldRoleLines(t, sink); len(lines) != 0 {
 				t.Fatalf("released role logged %v", lines)
 			}
