@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"path/filepath"
 
 	"github.com/mgh3326/handoffkeep/client"
@@ -32,7 +33,10 @@ const (
 	reportDocumentMaxBytes = 512 << 10
 	// hk caps the JSON request body at DocumentMaxBytes plus 4 KiB for its envelope.
 	reportDocumentRequestMaxBytes = reportDocumentMaxBytes + 4096
-	reportAttachmentMIME          = "text/markdown"
+	// hk's attachment endpoint caps uploads at 64 MiB. Archive capture has a
+	// smaller independent bound in job_dir_ttl.go.
+	maxReportAttachmentBytes = 64 << 20
+	reportAttachmentMIME     = "text/markdown"
 )
 
 type reportManifest struct {
@@ -58,6 +62,39 @@ func reportDocumentKey(job, digest string) string {
 // path overwrote an earlier one.
 func legacyReportDocumentKey(job, reportPath string) string {
 	return "reports/" + job + "/" + filepath.Base(reportPath)
+}
+
+func reportDocumentConfirmed(ctx context.Context, key, job, digest string) (bool, string) {
+	doc, err := hkGetDocument(ctx, key)
+	switch {
+	case errors.Is(err, errHKNotFound):
+		return false, "report-unconfirmed"
+	case err != nil:
+		return false, "hk-unreadable"
+	case doc.Key != key || doc.SHA256 == "":
+		return false, "hk-unreadable"
+	}
+	if reportDigest([]byte(doc.Body)) != doc.SHA256 {
+		return false, "report-sha-mismatch"
+	}
+	if doc.SHA256 == digest {
+		return true, ""
+	}
+	var manifest reportManifest
+	if json.Unmarshal([]byte(doc.Body), &manifest) != nil || manifest.Schema != "panewire.report-manifest.v1" || manifest.JobID != job || manifest.ReportSHA256 != digest || manifest.AttachmentSHA256 != digest || manifest.SizeBytes < 0 || manifest.SizeBytes > maxReportAttachmentBytes || manifest.MIME != reportAttachmentMIME || manifest.OriginalName == "" {
+		return false, "report-sha-mismatch"
+	}
+	attachment, body, err := hkGetAttachment(ctx, manifest.AttachmentSHA256)
+	if err != nil {
+		return false, "hk-unreadable"
+	}
+	defer body.Close()
+	hasher := sha256.New()
+	n, err := io.Copy(hasher, io.LimitReader(body, maxReportAttachmentBytes+1))
+	if err != nil || n != manifest.SizeBytes || n > maxReportAttachmentBytes || attachment.SHA256 != manifest.AttachmentSHA256 || hex.EncodeToString(hasher.Sum(nil)) != digest {
+		return false, "report-sha-mismatch"
+	}
+	return true, ""
 }
 
 // publishedDocument is the document the job.report_published receipt names

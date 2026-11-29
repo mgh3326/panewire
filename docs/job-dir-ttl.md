@@ -60,6 +60,19 @@ level=INFO msg="job dir ttl pass" apply=true delete=0 keep=2 bytes=0 keep_reason
 
 The reasons are the closed set the gate below names, so the field is bounded.
 
+On the node's apply pass, before expiry, an otherwise eligible job directory
+whose only unconfirmed report is a regular `report.draft.md` is archived to hk
+by its exact bytes. The node uses the normal content-addressed report publish
+path and writes `job.report_published` only after hk confirms the document.
+Drafts larger than 32 MiB are kept so the sweep has a fixed memory bound. An
+upload or receipt error keeps the directory. The CLI TTL pass does not
+archive reports, and the TTL dry run remains read-only. A draft announced by
+`job.completed`, or a directory with any other unconfirmed report, is left to
+the ordinary report gate. The archive publication receipt does not restart
+the quiet period after the pass verifies its current draft identity and hk
+document. The event-lock mtime remains metadata and does not restart the
+quiet period.
+
 ## The delete gate
 
 Every condition is required; the first that fails names the reason the
@@ -70,7 +83,7 @@ directory is kept. Any read error or doubt keeps it.
 | path | A plain directory directly under the jobs root, named a valid job id. A symlink whose real path leaves the root, or any other symlink, is never followed. A `.expiring-*` tombstone (below) is listed and never touched. | `outside-root`, `symlink`, `invalid-id`, `unreadable`, `tombstone` |
 | kind | It has `events/` (a job that ran here — or a hub-side placement dir, below), or `submission.json` and no `events/` (a submitter-side dir, below), or neither and an hk record for its job (a leftover, below). Anything else — lead scratch, a consult folder — is not a job. | `not-a-job`, `events-unreadable`, `submission-unreadable`, `submission-mismatch` |
 | (a) | The job is not `--keep`, and no completion watcher holds it (`watchActive`). | `protected`, `watcher-active` |
-| (d) | The newest file mtime and event time under it are at least the TTL old. | `too-young` |
+| (d) | The newest activity file mtime and event time under it are at least the TTL old. Archived-report receipts and lock mtimes are metadata, not activity. | `too-young` |
 | (c) | In the herdr session the receipt recorded, `herdr pane list` (the full inventory, plain shells included) names no pane with the job's recorded pane id or label, and neither does `herdr agent list`. The agent list alone never proves a pane gone: a shell pane whose agent exited is only in the pane list. A job that recorded neither a pane nor a label, a receipt that names no `herdr_session` (one from before it was recorded), or a list that cannot be read keeps it. A pane list answer that carries an error (an `error` member or `"ok":false`), or any row that is not an object with a pane id (`null`, `{}`), cannot be read. Only the pane list is read that strictly; the agent list still vetoes. The agent list is decoded leniently: an `error` member is ignored, and any decoded agent with the job's pane id or label keeps the directory (`pane-live`), even beside an `error` member. `"agents": null`, a `null` row and a `{}` row read as no agent. An agent answer with no `agents` key, or malformed JSON, cannot be decoded and keeps the directory (`pane-unreadable`). A hub-side dir skips this check: the job never ran here, so no pane of it can be in this host's herdr. | `pane-live`, `pane-unknown`, `pane-session-unknown`, `pane-unreadable` |
 | (b) | The hk job record is `completed` or `lost` — `failed` or `refused` too for a hub-side dir. `escalated` and every live state keep it. A hub-side dir hk holds no record for goes once it is past the TTL (condition (d) already ran): the placement never became a claimed job. | `hk-not-terminal`, `hk-missing`, `hk-unreadable` |
 | (e) | hk confirms every artifact in the directory (below). | `report-…`, `result-unconfirmed`, `evidence-unconfirmed`, `evidence-unclassified` |
@@ -84,8 +97,8 @@ hk confirms an artifact when:
   local bytes to, `reports/<job>/sha256/<sha256>.md`, whose `sha256` equals
   the local bytes', else at the legacy key `reports/<job>/<basename>` (a
   report published before keys were content-addressed). The job record's pin
-  and the job's events play no part, so a report published but never pinned
-  is confirmed. A recorded path outside the directory (a
+  does not matter, so a report published but never pinned is confirmed. A
+  recorded path outside the directory (a
   parent job's) is not this pass's to delete and is skipped. A recorded
   path is judged by the file it really names: one that is not a string,
   not absolute, or not clean (`filepath.Clean` would change it: `..`, `.`,
@@ -97,7 +110,9 @@ hk confirms an artifact when:
   path recorded through the jobs root's own alias is read under the real
   root, which the pass resolves itself. A report `done` deleted after the pin
   (hk 3685) is not there to confirm and not a reason to keep: the check covers
-  the files the directory still holds;
+  the files the directory still holds. An unannounced `report.draft.md` also
+  requires its matching `job.report_published` receipt, so an interrupted
+  archive whose document reached hk but whose receipt did not is retried;
 - **`findings.json` or `result.json`**: the record's `result` is not empty;
 - **`pane-screen.txt`**: not confirmed. A leftover pane screen is an ordinary
   file of the dir: the pane sweep writes it only when hk did not store the
@@ -157,6 +172,11 @@ trailing `/`. The check is by path segment, so `s1/report..md` and
 separator rule applies: `s1/sub\summary.md` names a file whose name holds a
 backslash. An empty value records nothing. The locked re-check reads the
 receipt again through the same code.
+
+For a node job's relative report path in `job.completed`, the TTL pass resolves
+it against the `cwd` in that attempt's `job.spawned` receipt before checking
+the recorded path. It preserves the path components until validation, so a
+`.` or `..` segment remains ambiguous and keeps the directory.
 
 ### Hub-side dirs
 
