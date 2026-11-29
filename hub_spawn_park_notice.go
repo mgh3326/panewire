@@ -177,6 +177,7 @@ func (h *HubServer) checkParkedSpawnNotices(ctx context.Context) {
 	h.mu.Lock()
 	limit := h.placementPolicy.spawnParkNotice()
 	h.mu.Unlock()
+	h.checkNeedsPersonParkDeskNotices(ctx, now)
 	rows, err := h.inbox.store.parkedSpawnNoticeCandidates(ctx, now.Add(-limit), cursor, spawnParkNoticePage)
 	if err != nil {
 		h.logger.Warn("hub spawn parked notice scan failed", "error", err)
@@ -186,6 +187,12 @@ func (h *HubServer) checkParkedSpawnNotices(ctx context.Context) {
 	outages := 0
 	for _, task := range rows {
 		h.advanceParkedSpawnNoticeCursor(task)
+		if parkreason.Listed(task.ParkReason, now.Sub(spawnParkSince(task))) != "" {
+			if _, err := h.inbox.store.recordSpawnParkJudgement(ctx, task, now, false); err != nil {
+				h.logger.Warn("hub spawn parked notice not recorded", "request_id", task.Request.RequestID, "error", err)
+			}
+			continue
+		}
 		urgent, skip, outage := h.parkedSpawnUrgent(ctx, task, now)
 		if outage {
 			outages++

@@ -88,10 +88,14 @@ type PlacementPolicy struct {
 	// is parked before an urgent request (its --urgency flag, else hk priority
 	// 1 or 2) tells its owner lane once. 0 means the defaults, 30 s, 600 s, 8
 	// and 1800 (hub_spawn_park.go, hub_spawn_park_notice.go).
-	SpawnBackoffSeconds    int `json:"spawn_backoff_seconds,omitempty"`
-	SpawnBackoffMaxSeconds int `json:"spawn_backoff_max_seconds,omitempty"`
-	SpawnWakeBatch         int `json:"spawn_wake_batch,omitempty"`
-	SpawnParkNoticeSeconds int `json:"spawn_park_notice_seconds,omitempty"`
+	// SpawnParkDeskNoticeSeconds is how long a needs-person reason set must
+	// persist before the operator desk hears about it. 0 means the 120-second
+	// default.
+	SpawnBackoffSeconds        int `json:"spawn_backoff_seconds,omitempty"`
+	SpawnBackoffMaxSeconds     int `json:"spawn_backoff_max_seconds,omitempty"`
+	SpawnWakeBatch             int `json:"spawn_wake_batch,omitempty"`
+	SpawnParkNoticeSeconds     int `json:"spawn_park_notice_seconds,omitempty"`
+	SpawnParkDeskNoticeSeconds int `json:"spawn_park_desk_notice_seconds,omitempty"`
 }
 
 // PlacementMachineSlots caps how many distinct tasks may hold active jobs on
@@ -125,7 +129,7 @@ func (p PlacementPolicy) valid() bool {
 	}
 	if !machineIDPattern.MatchString(p.LocalMachine) || p.LocalMachine == hubOperatorMachineID || p.MaxActiveJobs < 1 || p.MaxActiveJobs > 10000 || p.LoadRatio < 0 || p.LoadRatio > 100 ||
 		p.LaunchFailureThreshold < 0 || p.LaunchFailureThreshold > maxPlacementLaunchFailures || p.LaunchBackoffMinutes < 0 || p.LaunchBackoffMinutes > maxPlacementLaunchBackoffMin ||
-		p.SpawnBackoffSeconds < 0 || p.SpawnBackoffSeconds > maxSpawnBackoffSec || p.SpawnBackoffMaxSeconds < 0 || p.SpawnBackoffMaxSeconds > maxSpawnBackoffSec || p.SpawnWakeBatch < 0 || p.SpawnWakeBatch > maxSpawnWakeBatch || p.SpawnParkNoticeSeconds < 0 || p.SpawnParkNoticeSeconds > maxSpawnParkNoticeSec ||
+		p.SpawnBackoffSeconds < 0 || p.SpawnBackoffSeconds > maxSpawnBackoffSec || p.SpawnBackoffMaxSeconds < 0 || p.SpawnBackoffMaxSeconds > maxSpawnBackoffSec || p.SpawnWakeBatch < 0 || p.SpawnWakeBatch > maxSpawnWakeBatch || p.SpawnParkNoticeSeconds < 0 || p.SpawnParkNoticeSeconds > maxSpawnParkNoticeSec || p.SpawnParkDeskNoticeSeconds < 0 || p.SpawnParkDeskNoticeSeconds > maxSpawnParkNoticeSec ||
 		p.SpawnBridgeSeconds < 0 || p.SpawnBridgeSeconds > int(maxPlacementSpawnBridge/time.Second) ||
 		!(p.SwapInHalfMBps >= 0 && p.SwapInHalfMBps <= 100000) || !p.Score.valid() ||
 		!validOptionalMemoryFloat(p.MemoryFreePctMin, 0, 100) || !validOptionalMemoryFloat(p.SwapUsedMBMax, 0, math.Inf(1)) ||

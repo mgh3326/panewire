@@ -76,7 +76,7 @@ var storeCopyOlderSourceTables = map[string]bool{
 var storeCopyOlderSourceColumns = map[string][]string{
 	"delivery_obligations":    {"notice_due_at", "told_at"},
 	"relay_stale_notice_rows": {"job_via"},
-	"spawn_operations":        {"open_dispatches", "queued_spawns", "park_reason_since_ms"},
+	"spawn_operations":        {"open_dispatches", "queued_spawns", "park_reason_since_ms", "park_desk_notice_reason"},
 }
 
 // storeCopyColumnsFrom is the target's columns of table less the ones an older
