@@ -146,3 +146,29 @@ func TestHubCloseScannerForgetsRemovedJobs_t7215(t *testing.T) {
 		t.Fatalf("memory holds %d clean jobs, want only pw-d", len(sc.clean))
 	}
 }
+
+// A permission change on a clean ledger's event changes its mode, not its
+// name, size or mtime. The scanner must re-read it, so it answers what the full
+// scan answers: pending when the event can no longer be read.
+func TestHubCloseScannerSeesAPermissionChange_t7215(t *testing.T) {
+	root, _ := scanFixture(t)
+	sc := NewHubCloseScanner(root)
+	scanAgrees(t, sc, root)
+	ev := filepath.Join(root, "pw-a", "events", "00001-job.claim.json")
+	info, err := os.Stat(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mtime := info.ModTime()
+	if err := os.Chmod(ev, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ev, 0o600) })
+	if err := os.Chtimes(ev, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	_, st := scanAgrees(t, sc, root)
+	if st.Read < 1 {
+		t.Fatalf("a chmod on a clean ledger's event was not re-read: %+v", st)
+	}
+}

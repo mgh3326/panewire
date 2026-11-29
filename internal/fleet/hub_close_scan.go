@@ -79,7 +79,7 @@ func (s *HubCloseScanner) Pending() ([]string, HubCloseScanStats, error) {
 }
 
 // hubCloseLedgerFingerprint digests an events directory's listing: each
-// entry's name, type, size and modification time. It reports false when the
+// entry's name, mode, size and modification time. It reports false when the
 // directory cannot be listed the way events lists it, so such a ledger is
 // always read.
 func hubCloseLedgerFingerprint(jobs, id string) (string, bool) {
@@ -100,7 +100,7 @@ func hubCloseLedgerFingerprint(jobs, id string) (string, bool) {
 		if err != nil {
 			return "", false
 		}
-		fmt.Fprintf(h, "%s\x00%d\x00%d\x00%d\n", e.Name(), uint32(e.Type()), info.Size(), info.ModTime().UnixNano())
+		fmt.Fprintf(h, "%s\x00%d\x00%d\x00%d\n", e.Name(), uint32(info.Mode()), info.Size(), info.ModTime().UnixNano())
 	}
 	return hex.EncodeToString(h.Sum(nil)), true
 }
