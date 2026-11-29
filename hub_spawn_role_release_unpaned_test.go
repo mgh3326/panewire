@@ -118,21 +118,25 @@ func TestRoleReleaseOfFailedHolderWithoutPane(t *testing.T) {
 
 func TestRoleReleaseOfTerminalHolderWithoutUsablePane(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		pane     string
-		rows     []nodeAgentRow
-		connect  bool
-		panesOK  bool
-		nodeErr  bool
-		want     int
-		branch   string
-		probe    string
-		reason   string
-		wantPane string
-		wantFix  string
+		name        string
+		pane        string
+		rows        []nodeAgentRow
+		agentRows   []nodeAgentRow
+		recordLabel string
+		connect     bool
+		panesOK     bool
+		nodeErr     bool
+		want        int
+		branch      string
+		probe       string
+		reason      string
+		wantPane    string
+		wantFix     string
 	}{
 		{name: "label absent releases", connect: true, panesOK: true, rows: []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, want: http.StatusAccepted},
 		{name: "label listed keeps reservation", connect: true, panesOK: true, rows: []nodeAgentRow{{PaneID: "w3:p1", Label: "test-job"}}, want: http.StatusConflict, branch: "agent_label_listed", probe: "present", reason: "agent_label_listed", wantPane: "w3:p1", wantFix: "close pane w3:p1 on machine-a (job test-job, request d676220b-e763-4af1-aefd-000000000001), then resubmit"},
+		{name: "later label without pane ID preserves earlier pane match", connect: true, agentRows: []nodeAgentRow{{PaneID: "w3:p1", Name: "test-job"}, {Name: "recorded-job-label"}}, recordLabel: "recorded-job-label", want: http.StatusConflict, branch: "agent_label_listed", probe: "present", reason: "agent_label_listed", wantPane: "w3:p1", wantFix: "close pane w3:p1 on machine-a (job test-job, request d676220b-e763-4af1-aefd-000000000001), then resubmit"},
+		{name: "label without pane ID stays unknown", connect: true, agentRows: []nodeAgentRow{{Name: "test-job"}}, want: http.StatusConflict, branch: "agent_label_without_pane_id", probe: "unknown", reason: "agent_label_without_pane_id"},
 		{name: "invalid pane falls back to label", pane: "not/a/pane", connect: true, panesOK: true, rows: []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, want: http.StatusAccepted},
 		{name: "incomplete list cause is traced", connect: true, want: http.StatusConflict, branch: "panes_ok_false", probe: "unknown", reason: "panes_ok_false"},
 		{name: "node error cause is traced", connect: true, nodeErr: true, want: http.StatusConflict, branch: "node_error", probe: "unknown", reason: "node_error"},
@@ -141,7 +145,12 @@ func TestRoleReleaseOfTerminalHolderWithoutUsablePane(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			outcome := roleUnpanedOutcome()
 			outcome.Pane = tc.pane
-			hub, server, _, _ := roleHolderHub(t, outcome, "lost", "failed")
+			hub, server, jobs, _ := roleHolderHub(t, outcome, "lost", "failed")
+			if tc.recordLabel != "" {
+				jobs.mu.Lock()
+				jobs.records["test-job"]["label"] = tc.recordLabel
+				jobs.mu.Unlock()
+			}
 			sink := captureHubLog(hub)
 			var node *websocket.Conn
 			if tc.connect {
@@ -152,6 +161,8 @@ func TestRoleReleaseOfTerminalHolderWithoutUsablePane(t *testing.T) {
 				probe := nodeCommandRead(t, node)
 				if tc.nodeErr {
 					nodeCommandReplyTo(t, node, probe, map[string]any{"error": "herdr_failed"})
+				} else if tc.agentRows != nil {
+					nodeCommandReplyTo(t, node, probe, map[string]any{"result": map[string]any{"agents": tc.agentRows, "panes": []nodeAgentRow{}, "panes_ok": true}})
 				} else {
 					roleReplyPanes(t, node, probe, tc.rows, tc.panesOK)
 				}
@@ -186,8 +197,16 @@ func TestRoleReleaseRetriesFailedReservationWrite(t *testing.T) {
 	node := t14Node(t, hub, server, true)
 	first := t14HTTPAsync(t, http.MethodPost, server.URL+"/v1/spawns", t14OperatorToken, roleSecondRequest())
 	roleReplyPanes(t, node, nodeCommandRead(t, node), []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, true)
-	if result := t14Result(t, first); result.status != http.StatusConflict {
-		t.Fatalf("first status=%d body=%s, want release write refusal", result.status, result.body)
+	firstResult := t14Result(t, first)
+	if firstResult.status != http.StatusConflict {
+		t.Fatalf("first status=%d body=%s, want release write refusal", firstResult.status, firstResult.body)
+	}
+	var firstBody map[string]string
+	if err := json.Unmarshal(firstResult.body, &firstBody); err != nil {
+		t.Fatal(err)
+	}
+	if firstBody["fix"] != "the hub verified no holder pane is listed on machine-a but could not record the release; resubmit" {
+		t.Fatalf("release failure guidance=%q", firstBody["fix"])
 	}
 	if _, err := hub.inbox.store.db.Exec(`DROP TRIGGER fail_role_release`); err != nil {
 		t.Fatal(err)

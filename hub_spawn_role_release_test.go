@@ -55,6 +55,9 @@ func (r *roleJobs) Get(_ context.Context, id string) (map[string]any, error) {
 	}
 	if record, ok := r.records[id]; ok {
 		out := map[string]any{"state": record["state"]}
+		if label, ok := record["label"]; ok {
+			out["label"] = label
+		}
 		if reason, ok := record["end_reason"]; ok {
 			out["end_reason"] = reason
 		}

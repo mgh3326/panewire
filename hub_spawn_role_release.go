@@ -118,20 +118,30 @@ func (h *HubServer) probeNodePanes(ctx context.Context, machine, pane string, ag
 		}
 		// herdr lists a pane in both reads; only the agent row carries the
 		// status, so it is read last and wins.
-		found, byLabel := nodeAgentRow{}, false
+		found, byLabel, labelWithoutPane := nodeAgentRow{}, false, false
 		for _, row := range append(append([]nodeAgentRow(nil), list.Panes...), list.Agents...) {
 			if pane != "" && row.PaneID == pane {
 				found, byLabel = row, false
+				labelWithoutPane = false
 				continue
 			}
 			for _, agent := range agents {
 				if agent != "" && (row.Name == agent || row.Label == agent) {
-					found, byLabel = row, true
+					if row.PaneID != "" {
+						found, byLabel = row, true
+						labelWithoutPane = false
+					} else if found.PaneID == "" {
+						found, byLabel = row, true
+						labelWithoutPane = true
+					}
 				}
 			}
 		}
 		switch {
 		case found.PaneID == "":
+			if labelWithoutPane {
+				return heldProbe{reason: "agent_label_without_pane_id"}
+			}
 			return heldProbe{state: heldPaneAbsent, reason: "pane_and_label_not_listed"}
 		case byLabel:
 			return heldProbe{state: heldPanePresent, row: found, reason: "agent_label_listed"}
@@ -466,6 +476,8 @@ func spawnRoleHeldBody(code, task, role string, holder hubSpawnTask, probe heldP
 	switch {
 	case host == "":
 		body["fix"] = "request " + holder.Request.RequestID + " failed without a recorded pane, so the hub cannot check it; inspect job " + holder.Job + " and mark it lost, then resubmit"
+	case body["pane"] == "" && pane == heldPaneAbsent:
+		body["fix"] = "the hub verified no holder pane is listed on " + host + " but could not record the release; resubmit"
 	case body["pane"] == "" && pane != heldPanePresent:
 		body["fix"] = "request " + holder.Request.RequestID + " failed without a usable recorded pane; restore " + host + " node access, inspect job " + holder.Job + ", then resubmit"
 	case pane == heldPanePresent:
