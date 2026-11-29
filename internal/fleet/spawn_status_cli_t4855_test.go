@@ -79,6 +79,15 @@ func TestSpawnStatusReadsEachStateOnce(t *testing.T) {
 			line:   prefix + "state=landed job=worker-b",
 		},
 		{
+			name: "replaced",
+			answer: map[string]any{
+				"status": "replaced", "job_id": "worker-b",
+				"replaced_by_request_id": "successor-request", "replaced_by_job_id": "successor-job",
+			},
+			want: 85,
+			line: prefix + "state=replaced job=worker-b replaced_by_request=successor-request replaced_by_job=successor-job",
+		},
+		{
 			name:   "failed",
 			answer: map[string]any{"status": "failed", "job_id": "worker-c", "result": map[string]any{"rc": 81, "stage": "placement", "reason": "no_eligible_host"}},
 			want:   81,

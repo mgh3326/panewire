@@ -547,10 +547,12 @@ type SpawnStatusRecord struct {
 	Request string `json:"request"`
 	// State is the request state of spawn_request_state.go, today's name or
 	// a design name.
-	State       string `json:"state"`
-	Reason      string `json:"reason,omitempty"`
-	NextCheckAt string `json:"next_check_at,omitempty"`
-	ExpiresAt   string `json:"expires_at,omitempty"`
+	State             string `json:"state"`
+	Reason            string `json:"reason,omitempty"`
+	NextCheckAt       string `json:"next_check_at,omitempty"`
+	ExpiresAt         string `json:"expires_at,omitempty"`
+	ReplacedByRequest string `json:"replaced_by_request_id,omitempty"`
+	ReplacedByJob     string `json:"replaced_by_job_id,omitempty"`
 	// RC is the hub's recorded result code; zero means it recorded none.
 	RC    int    `json:"rc,omitempty"`
 	Stage string `json:"stage,omitempty"`
@@ -607,6 +609,12 @@ func (r SpawnStatusRecord) line() string {
 	if r.Job != "" {
 		line += " job=" + r.Job
 	}
+	if r.ReplacedByRequest != "" {
+		line += " replaced_by_request=" + r.ReplacedByRequest
+	}
+	if r.ReplacedByJob != "" {
+		line += " replaced_by_job=" + r.ReplacedByJob
+	}
 	if len(r.Tried) != 0 {
 		parts := make([]string, 0, len(r.Tried))
 		for _, tried := range r.Tried {
@@ -630,12 +638,14 @@ func (c *hubHTTP) ReadSpawnStatus(ctx context.Context, id string) (SpawnStatusRe
 		return SpawnStatusRecord{}, err
 	}
 	var answer struct {
-		Job         string `json:"job_id"`
-		Request     string `json:"request_id"`
-		Status      string `json:"status"`
-		Reason      string `json:"reason"`
-		NextCheckAt string `json:"next_check_at"`
-		ExpiresAt   string `json:"expires_at"`
+		Job               string `json:"job_id"`
+		Request           string `json:"request_id"`
+		Status            string `json:"status"`
+		Reason            string `json:"reason"`
+		NextCheckAt       string `json:"next_check_at"`
+		ExpiresAt         string `json:"expires_at"`
+		ReplacedByRequest string `json:"replaced_by_request_id"`
+		ReplacedByJob     string `json:"replaced_by_job_id"`
 		// Result.RC and Result.Stage alone are read: a reason's refusal text
 		// may name a path on the executing node, and the wait already prints
 		// only these three.
@@ -650,15 +660,17 @@ func (c *hubHTTP) ReadSpawnStatus(ctx context.Context, id string) (SpawnStatusRe
 		return SpawnStatusRecord{}, fail(exitStateConflict, "spawn status unreadable; inspect operation %s", id)
 	}
 	return SpawnStatusRecord{
-		Request:     firstNonempty(answer.Request, id),
-		State:       answer.Status,
-		Reason:      firstNonempty(answer.Reason, answer.Result.Reason),
-		NextCheckAt: answer.NextCheckAt,
-		ExpiresAt:   answer.ExpiresAt,
-		RC:          answer.Result.RC,
-		Stage:       answer.Result.Stage,
-		Job:         answer.Job,
-		Tried:       answer.Result.Tried,
+		Request:           firstNonempty(answer.Request, id),
+		State:             answer.Status,
+		Reason:            firstNonempty(answer.Reason, answer.Result.Reason),
+		NextCheckAt:       answer.NextCheckAt,
+		ExpiresAt:         answer.ExpiresAt,
+		ReplacedByRequest: answer.ReplacedByRequest,
+		ReplacedByJob:     answer.ReplacedByJob,
+		RC:                answer.Result.RC,
+		Stage:             answer.Result.Stage,
+		Job:               answer.Job,
+		Tried:             answer.Result.Tried,
 	}, nil
 }
 
