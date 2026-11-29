@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"os"
 	"slices"
+
+	"github.com/mgh3326/panewire/internal/parkreason"
 )
 
 // The battery spawn switch is the operator's per-machine choice to let a listed
@@ -159,7 +161,9 @@ func (h *HubServer) handleBatterySpawn(writer http.ResponseWriter, request *http
 		h.logger.Info("battery spawn switch", "machine", machine, "allow_on_battery", allow)
 	}
 	if changed && allow {
-		h.noteSpawnWake(spawnParkNoEligibleHost)
+		// A switch turned on clears both a no-eligible-host park and a
+		// host_not_accepting(on_battery) park (hk 7319).
+		h.noteSpawnWake(spawnParkNoEligibleHost, parkreason.HostNotAcceptingCode(parkreason.OnBattery))
 	}
 	h.kickSpawnPlacement()
 	writeJSON(writer, http.StatusOK, struct {
