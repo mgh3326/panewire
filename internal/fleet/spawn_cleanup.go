@@ -43,7 +43,7 @@ func (a *App) recordCleanupRefused(ctx context.Context, s Spawn, pane, kind stri
 // the tab is closed by the id the create returned, and only after
 // unstartedSpawnPane proves the pane is still the one that create made.
 func (a *App) closeUnstartedSpawn(ctx context.Context, s Spawn, tab, pane, kind string) error {
-	err := a.unstartedSpawnPane(ctx, s, pane)
+	err := a.unstartedSpawnPane(ctx, s, tab, pane)
 	if err == nil {
 		err = a.closeCreatedWorkspace(ctx, &createdWorkspace{workspace: s.Workspace, tab: tab, rootPane: pane})
 	}
@@ -54,10 +54,15 @@ func (a *App) closeUnstartedSpawn(ctx context.Context, s Spawn, tab, pane, kind 
 }
 
 // unstartedSpawnPane proves a pane a failed launch created before its harness
-// started is still that bare shell: exactly one pane carries the id, with the
-// label and cwd the create gave it, and no agent runs in it. Anything else may
-// belong to someone else, so it is refused.
-func (a *App) unstartedSpawnPane(ctx context.Context, s Spawn, pane string) error {
+// started is still that bare shell: exactly one pane carries the id, it is in
+// the tab the create returned with the cwd the create gave it, that tab still
+// carries the create's label, and no agent runs in the pane. The label is read
+// from the tab because herdr leaves a bare shell's pane row unlabelled. Anything
+// else may belong to someone else, so it is refused.
+func (a *App) unstartedSpawnPane(ctx context.Context, s Spawn, tab, pane string) error {
+	if tab == "" {
+		return fail(exitStateConflict, "failed spawn names no tab; inspect panewire find %s on the executing host before cleanup", s.Label)
+	}
 	agents, err := a.agents(ctx)
 	if err != nil {
 		return err
@@ -79,11 +84,26 @@ func (a *App) unstartedSpawnPane(ctx context.Context, s Spawn, pane string) erro
 			matched = p
 		}
 	}
-	if matches != 1 {
-		return fail(exitStateConflict, "failed spawn pane is not provably the launch's own shell; inspect panewire find %s on the executing host before cleanup", s.Label)
+	if matches != 1 || matched.Tab != tab || matched.CWD == "" || filepath.Clean(matched.CWD) != filepath.Clean(s.CWD) {
+		return fail(exitStateConflict, "failed spawn pane is not provably the launch's own shell (tab or cwd changed); inspect panewire find %s on the executing host before cleanup", s.Label)
 	}
-	if matched.Label != s.Label || matched.CWD == "" || filepath.Clean(matched.CWD) != filepath.Clean(s.CWD) {
-		return fail(exitStateConflict, "failed spawn pane changed label or cwd; inspect panewire find %s on the executing host before cleanup", s.Label)
+	// herdr puts the create's --label on the tab, not on a bare shell's pane
+	// row (herdr 0.9.5: pane rows carry no label until an agent runs there).
+	tabs, err := a.tabs(ctx)
+	if err != nil {
+		return err
+	}
+	labelled := 0
+	for _, t := range tabs {
+		if t.ID == tab {
+			labelled++
+			if t.Label != s.Label {
+				return fail(exitStateConflict, "failed spawn tab changed label; inspect panewire find %s on the executing host before cleanup", s.Label)
+			}
+		}
+	}
+	if labelled != 1 {
+		return fail(exitStateConflict, "failed spawn tab is not provably the launch's own; inspect panewire find %s on the executing host before cleanup", s.Label)
 	}
 	return nil
 }

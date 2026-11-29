@@ -175,6 +175,7 @@ func ParseAgents(data []byte) ([]Agent, error) {
 // name.
 type Pane struct {
 	Pane  string `json:"pane_id"`
+	Tab   string `json:"tab_id"`
 	Label string `json:"label"`
 	Name  string `json:"name"`
 	// CWD is the pane's shell directory and ForegroundCWD its foreground

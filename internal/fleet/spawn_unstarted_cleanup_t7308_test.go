@@ -8,23 +8,36 @@ import (
 )
 
 // unstartedRig turns cmdFixture's pane into one whose shell never proves ready,
-// so the launch fails before any harness starts. The pane list and agent list
-// answer the given state of the tab's pane; "" keeps the pane the create made.
+// so the launch fails before any harness starts. The pane, tab and agent lists
+// answer in herdr 0.9.5's shape for a bare shell: the pane row carries no label,
+// and the create's label sits on the tab row. change names the state of the
+// pane and tab the create made; "" keeps them as created.
 func unstartedRig(t *testing.T, change string) (*App, Spawn, *fakeRunner) {
 	t.Helper()
 	a, s, f, _ := cmdFixture(t)
 	label, cwd := s.Label, s.CWD
 	agents := `{"result":{"agents":[]}}`
-	panes := fmt.Sprintf(`{"result":{"panes":[{"pane_id":"w:p1","tab_id":"w:t1","label":%q,"cwd":%q}]}}`, label, cwd)
+	paneTab, paneCWD := "w:t1", cwd
+	tabLabel := label
+	panes := ""
 	switch change {
 	case "other label":
-		panes = fmt.Sprintf(`{"result":{"panes":[{"pane_id":"w:p1","tab_id":"w:t1","label":"someone-else","cwd":%q}]}}`, cwd)
+		tabLabel = "someone-else"
 	case "moved cwd":
-		panes = fmt.Sprintf(`{"result":{"panes":[{"pane_id":"w:p1","tab_id":"w:t1","label":%q,"cwd":"/elsewhere"}]}}`, label)
+		paneCWD = "/elsewhere"
+	case "moved tab":
+		paneTab = "w:t9"
 	case "pane gone":
 		panes = `{"result":{"panes":[]}}`
 	case "agent running":
 		agents = fmt.Sprintf(`{"result":{"agents":[{"pane_id":"w:p1","tab_id":"w:t1","name":%q,"agent":"cmd","agent_status":"working","cwd":%q,"state_change_seq":1}]}}`, label, cwd)
+	}
+	if panes == "" {
+		panes = fmt.Sprintf(`{"result":{"panes":[{"pane_id":"w:p1","tab_id":%q,"agent":null,"agent_status":"unknown","cwd":%q}]}}`, paneTab, paneCWD)
+	}
+	tabs := fmt.Sprintf(`{"result":{"tabs":[{"tab_id":"w:t1","label":%q}]}}`, tabLabel)
+	if change == "tab gone" {
+		tabs = `{"result":{"tabs":[]}}`
 	}
 	original := f.Do
 	f.Do = func(c Command) Result {
@@ -37,6 +50,8 @@ func unstartedRig(t *testing.T, change string) (*App, Spawn, *fakeRunner) {
 			return Result{Out: agents}
 		case args == "pane list":
 			return Result{Out: panes}
+		case args == "tab list":
+			return Result{Out: tabs}
 		}
 		return original(c)
 	}
@@ -76,7 +91,7 @@ func TestSpawnClosesTabWhenShellNeverReadyBeforeAgentStart(t *testing.T) {
 // When the pane id no longer names the shell the launch created, the attempt
 // keeps the pane, its pool and its claim, and records the refusal.
 func TestSpawnKeepsUnstartedPaneWhenItIsNotProvablyOwn(t *testing.T) {
-	for _, change := range []string{"other label", "moved cwd", "pane gone", "agent running"} {
+	for _, change := range []string{"other label", "moved cwd", "moved tab", "pane gone", "tab gone", "agent running"} {
 		t.Run(change, func(t *testing.T) {
 			a, s, f := unstartedRig(t, change)
 			if e := a.Spawn(t.Context(), s); e == nil {
