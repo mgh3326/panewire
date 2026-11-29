@@ -32,7 +32,10 @@ type nodeJobReport struct {
 	LastLine string `json:"last_line"`
 }
 type nodeJobResult struct {
-	Found         bool            `json:"found"`
+	Found bool `json:"found"`
+	// Attempt is the current ledger attempt token, used as a stable stop
+	// identity when pane.close_status cannot provide it.
+	Attempt       string          `json:"attempt,omitempty"`
 	Findings      json.RawMessage `json:"findings"`
 	FindingsError string          `json:"findings_error"`
 	Report        nodeJobReport   `json:"report"`
@@ -285,12 +288,18 @@ func (client *HubClient) nodeJobResult(args nodeJobResultArgs) (any, string) {
 	if terminal, err := nodeJobTerminal(root); err == nil {
 		result.TerminalEvent = &terminal
 	}
+	if attempt := currentAttempt(root); attempt != "" {
+		result.Attempt = attempt
+	}
 	return result, ""
 }
 
 func validNodeJobResult(r nodeJobResult) bool {
 	if isJSONNull(r.Findings) {
 		r.Findings = nil
+	}
+	if r.Attempt != "" && !validNodeAttemptToken(r.Attempt) {
+		return false
 	}
 	if r.QuotaResumes != nil && *r.QuotaResumes < 0 {
 		return false
@@ -299,7 +308,7 @@ func validNodeJobResult(r nodeJobResult) bool {
 		return false
 	}
 	if !r.Found {
-		return r.Findings == nil && r.FindingsError == "" && r.Report == (nodeJobReport{}) && !r.Completed && r.TerminalEvent == nil
+		return r.Attempt == "" && r.Findings == nil && r.FindingsError == "" && r.Report == (nodeJobReport{}) && !r.Completed && r.TerminalEvent == nil
 	}
 	if r.Findings != nil {
 		if len(r.Findings) > nodeJobFindingsLimit || validNodeFindings(r.Findings) != "" || r.FindingsError != "" {

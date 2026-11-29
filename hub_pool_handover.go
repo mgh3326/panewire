@@ -99,6 +99,9 @@ type poolHandover struct {
 	// Attempt is the job attempt the stop was admitted in; the action's
 	// TargetAttempt, so a re-prompted job's close is released, not run.
 	Attempt string `json:",omitempty"`
+	// AttemptUnavailable distinguishes a new refusal made without any readable
+	// attempt from pre-upgrade rows whose omitted attempt is a legacy wildcard.
+	AttemptUnavailable bool `json:",omitempty"`
 	// Cwd and Branch bind the close to the worktree the successor continues.
 	Cwd, Branch string `json:",omitempty"`
 	// Snapshot is the verified snapshot of a dirty or unpushed worktree (hk
@@ -313,12 +316,27 @@ func (h *HubServer) stopHandedOverFailed(ctx context.Context, job string, exhaus
 		if handover == nil || handover.Outcome != handoverFailed || row.Data.Kind != poolActionKindHandover && row.Data.Kind != poolActionKindRefusal {
 			continue
 		}
-		if handover.Pool != exhaustion.Pool || handover.Cause != exhaustion.Cause || handover.Account != exhaustion.Account || handover.Reset != reset || handover.Attempt != exhaustion.StopAttempt {
+		if handover.Pool != exhaustion.Pool || handover.Cause != exhaustion.Cause {
 			continue
 		}
-		if handover.StopSeq == nil || exhaustion.StopSeq == nil || *handover.StopSeq == *exhaustion.StopSeq {
-			return true, nil
+		if handover.StopSeq != nil && exhaustion.StopSeq != nil && *handover.StopSeq != *exhaustion.StopSeq {
+			continue
 		}
+		if row.Data.Kind == poolActionKindRefusal {
+			// Refusal rows written before hk 7367 did not carry account, reset
+			// or attempt. Missing values on those rows are unspecified, while a
+			// new row marked AttemptUnavailable only matches another unknown.
+			attemptMatches := handover.Attempt == exhaustion.StopAttempt || handover.Attempt == ""
+			if handover.AttemptUnavailable {
+				attemptMatches = exhaustion.StopAttempt == ""
+			}
+			if handover.Account != "" && handover.Account != exhaustion.Account || handover.Reset != 0 && handover.Reset != reset || !attemptMatches {
+				continue
+			}
+		} else if handover.Account != exhaustion.Account || handover.Reset != reset || handover.Attempt != exhaustion.StopAttempt {
+			continue
+		}
+		return true, nil
 	}
 	return false, nil
 }
@@ -399,7 +417,7 @@ func (h *HubServer) refuseAnnouncedHandover(ctx context.Context, exhaustion pool
 		h.mu.Unlock()
 		row := poolAction{ID: id, Job: task.Job, Node: spawnHolderHost(task), Epoch: epoch, Phase: poolActionDone, Data: poolActionData{
 			Owner: task.Owner, Kind: poolActionKindRefusal,
-			Handover: &poolHandover{Pool: exhaustion.Pool, Cause: exhaustion.Cause, Account: exhaustion.Account, Reset: exhaustionResetUnix(exhaustion), StopSeq: exhaustion.StopSeq, StopEvent: exhaustion.StopEvent, Attempt: exhaustion.StopAttempt, Outcome: handoverFailed, Reason: why},
+			Handover: &poolHandover{Pool: exhaustion.Pool, Cause: exhaustion.Cause, Account: exhaustion.Account, Reset: exhaustionResetUnix(exhaustion), StopSeq: exhaustion.StopSeq, StopEvent: exhaustion.StopEvent, Attempt: exhaustion.StopAttempt, AttemptUnavailable: exhaustion.AttemptUnavailable, Outcome: handoverFailed, Reason: why},
 		}}
 		if err := h.inbox.store.insertPoolAction(ctx, row, h.now().UTC()); err != nil {
 			return poolJobSkip(role, "store_unavailable")
