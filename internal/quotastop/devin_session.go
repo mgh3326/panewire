@@ -49,9 +49,10 @@ const (
 // DevinSessionEvidence is the devin CLI's record of a session. The zero value
 // is DevinSessionUnknown.
 type DevinSessionEvidence struct {
-	State DevinSessionState
-	At    time.Time // when the free-limit turn ended (FreeLimit only)
-	Reset time.Time // the free limit's reset; zero when unreadable
+	State                  DevinSessionState
+	At                     time.Time // when the free-limit turn ended (FreeLimit only)
+	Reset                  time.Time // the free limit's reset; zero when unreadable
+	RequiresScreenEvidence bool      // 3000.15 has no reliable later-prompt marker
 }
 
 var (
@@ -232,6 +233,7 @@ func parseDevinSessionLog(data []byte, session string, _ bool, local *time.Locat
 		outcomeAt    time.Time
 		outcomeText  string
 		outcomeKnown bool
+		fromACP      bool
 		promptAt     time.Time
 		lines        = strings.Split(string(data), "\n")
 	)
@@ -242,7 +244,7 @@ func parseDevinSessionLog(data []byte, session string, _ bool, local *time.Locat
 		}
 		switch {
 		case strings.Contains(line, devinErrorRow) && strings.Contains(line, `method=session/prompt`):
-			outcomeAt, outcomeKnown = t, false
+			outcomeAt, outcomeKnown, fromACP = t, false, false
 			if m := devinLogError.FindStringSubmatch(line); m != nil {
 				outcomeText, outcomeKnown = m[1], true
 			} else if i > 0 {
@@ -251,7 +253,7 @@ func parseDevinSessionLog(data []byte, session string, _ bool, local *time.Locat
 				// other work (including subagents) and are deliberately ignored.
 				if previous, ok := logLineTime(lines[i-1]); ok && !previous.After(t) {
 					if m := devinACPError.FindStringSubmatch(lines[i-1]); m != nil {
-						outcomeText, outcomeKnown = m[1], true
+						outcomeText, outcomeKnown, fromACP = m[1], true, true
 					}
 				}
 			}
@@ -271,7 +273,7 @@ func parseDevinSessionLog(data []byte, session string, _ bool, local *time.Locat
 		// the screen classifier still reads that pane's own banner.
 		return DevinSessionEvidence{}
 	}
-	return DevinSessionEvidence{State: DevinSessionFreeLimit, At: outcomeAt, Reset: stop.Reset}
+	return DevinSessionEvidence{State: DevinSessionFreeLimit, At: outcomeAt, Reset: stop.Reset, RequiresScreenEvidence: fromACP}
 }
 
 // logNamesSession reports whether the log's own session lines name session.

@@ -47,3 +47,18 @@ func TestDetectDevin300015ScreenWithStructuredRecordT7448(t *testing.T) {
 		t.Fatalf("Detect = (%+v, %q, %v), evidence=%+v; want structured devin-free stop", stop, basis, ok, evidence)
 	}
 }
+
+func TestDetectDevin300015OldOutcomeDoesNotStopHealthyScreenT7448(t *testing.T) {
+	cli := t.TempDir()
+	start := time.Date(2026, 11, 30, 0, 37, 0, 0, time.UTC)
+	writeDevinSessionLog(t, cli, "rich-noodle", 7449, start, readFixture(t, "devin_session_free_limit_3000_15.log"), start.Add(time.Second))
+	evidence := ReadDevinSessionEvidence(cli, "rich-noodle", time.UTC)
+	if evidence.State != DevinSessionFreeLimit {
+		t.Fatalf("evidence = %+v, want the old 3000.15 free-limit outcome", evidence)
+	}
+	screen := "⏺ Retry completed successfully.\n\n❭ Ask Devin to build features, fix bugs, or work on your code\n"
+	now := time.Date(2026, 11, 30, 1, 0, 0, 0, time.UTC)
+	if _, basis, ok := Detect(screen, "devin", "", evidence, now, time.UTC); ok || basis != BasisClassifier {
+		t.Fatalf("Detect = (%q, %v), want a healthy screen to invalidate the stale 3000.15 outcome", basis, ok)
+	}
+}
