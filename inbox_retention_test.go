@@ -131,21 +131,28 @@ func TestInboxRetentionKeepsIncompleteUndeliverableDisposition(t *testing.T) {
 				eventID      string
 				noticesFiled int
 				relayRetired int
+				marked       bool
 			}{
-				{eventID: "notices-pending", noticesFiled: 0, relayRetired: 1},
-				{eventID: "retirement-pending", noticesFiled: 1, relayRetired: 0},
-				{eventID: "work-complete", noticesFiled: 1, relayRetired: 1},
+				{eventID: "notices-pending", noticesFiled: 0, relayRetired: 1, marked: true},
+				{eventID: "retirement-pending", noticesFiled: 1, relayRetired: 0, marked: true},
+				{eventID: "work-complete", noticesFiled: 1, relayRetired: 1, marked: true},
+				{eventID: "legacy-undeliverable"},
 			} {
 				if _, err := s.put(item.eventID, "lane-a", "lane.event", "interrupt", quietEvent(item.eventID, item.eventID), old, 0, 0); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := s.db.ExecContext(t.Context(), s.q(`UPDATE lane_inbox SET delivery_stage='undeliverable',undeliverable_job_id='job-ended',undeliverable_notices_filed=?,undeliverable_relay_retired=? WHERE event_id=?`), item.noticesFiled, item.relayRetired, item.eventID); err != nil {
+				query := `UPDATE lane_inbox SET delivery_stage='undeliverable',undeliverable_notices_filed=?,undeliverable_relay_retired=? WHERE event_id=?`
+				args := []any{item.noticesFiled, item.relayRetired, item.eventID}
+				if item.marked {
+					query = `UPDATE lane_inbox SET delivery_stage='undeliverable',undeliverable_job_id='job-ended',undeliverable_notices_filed=?,undeliverable_relay_retired=? WHERE event_id=?`
+				}
+				if _, err := s.db.ExecContext(t.Context(), s.q(query), args...); err != nil {
 					t.Fatal(err)
 				}
 			}
 			removed, err := s.prune(now, inboxRetentionPolicy{Days: 14, PerLane: 2000})
-			if err != nil || removed != 1 {
-				t.Fatalf("removed=%d err=%v, want only completed disposition pruned", removed, err)
+			if err != nil || removed != 2 {
+				t.Fatalf("removed=%d err=%v, want completed and legacy rows pruned", removed, err)
 			}
 			items, err := s.list("lane-a", false)
 			if err != nil {
@@ -155,7 +162,7 @@ func TestInboxRetentionKeepsIncompleteUndeliverableDisposition(t *testing.T) {
 			for _, item := range items {
 				got[item.Event.EventID] = true
 			}
-			if len(items) != 2 || !got["notices-pending"] || !got["retirement-pending"] {
+			if len(items) != 2 || !got["notices-pending"] || !got["retirement-pending"] || got["legacy-undeliverable"] {
 				t.Fatalf("retained events=%+v, want both pending dispositions", items)
 			}
 		})

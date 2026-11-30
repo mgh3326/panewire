@@ -49,6 +49,7 @@ func (s *laneInboxStore) undecidedUndeliverableEvents() ([]pendingUndeliverableN
 		if json.Unmarshal([]byte(raw), &item.event) != nil || !validProducerLaneEventID(item.event.EventID) || item.event.OwnerLane == "" {
 			continue
 		}
+		item.key = relayEventDedupeKey("lane.event", item.event)
 		item.event.DeliveryClass = class
 		item.record.Kind, item.record.JobID = "lane.event", item.event.JobID
 		item.record.Epoch, item.record.OwnerLane = int(item.event.Epoch), item.event.OwnerLane

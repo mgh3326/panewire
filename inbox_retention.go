@@ -63,7 +63,7 @@ func (s *laneInboxStore) prune(now time.Time, policy inboxRetentionPolicy) (int6
  ) DELETE FROM lane_inbox WHERE (created_at<? OR id IN (SELECT id FROM ranked WHERE lane_rank>?))
  AND `+laneInboxTerminal+`
  AND NOT `+laneInboxUnread+`
-	 AND NOT (delivery_stage='undeliverable' AND (undeliverable_notices_filed=0 OR undeliverable_relay_retired=0))
+	 AND NOT (delivery_stage='undeliverable' AND undeliverable_job_id<>'' AND (undeliverable_notices_filed=0 OR undeliverable_relay_retired=0))
  AND created_at<? AND read_at<? AND acked_at<? AND delivered_at<? AND superseded_at<?
  AND NOT (acked_at=0 AND superseded_at=0 AND ((hold_until>0 AND digest_batch='') OR (digest_at>0 AND digest_batch='')))
  AND NOT EXISTS (SELECT 1 FROM lane_inbox_batches b WHERE b.sent IN (0,2) AND (b.id=lane_inbox.digest_batch OR b.id=lane_inbox.escalation_batch))`), now.Add(-time.Duration(policy.Days)*24*time.Hour).UnixMilli(), policy.PerLane, now.Add(-relayReplayMaxAge).UnixMilli(), now.Add(-relayReplayMaxAge).UnixMilli(), now.Add(-relayReplayMaxAge).UnixMilli(), now.Add(-relayReplayMaxAge).UnixMilli(), now.Add(-relayReplayMaxAge).UnixMilli())
@@ -173,9 +173,12 @@ func (s *laneInboxStore) declareUndeliverable(key, jobID string, closed time.Tim
 	if relayID < 1 {
 		relayID = linkedRelayID
 	}
-	noRelay := inboxOnly && class == "inbox" && relayID < 1
-	retired := noRelay
-	updateArgs := []any{laneInboxStageUndeliverable, relayUndeliverableReason, now.UnixMilli(), jobID, closed.UnixMilli(), reason, sourceLane, ownerLane, noRelay, retired, relayID, relayID}
+	noRelay := relayID < 1
+	noRelayColumn, retiredColumn := 0, 0
+	if noRelay {
+		noRelayColumn, retiredColumn = 1, 1
+	}
+	updateArgs := []any{laneInboxStageUndeliverable, relayUndeliverableReason, now.UnixMilli(), jobID, closed.UnixMilli(), reason, sourceLane, ownerLane, noRelayColumn, retiredColumn, relayID, relayID}
 	updateArgs = append(updateArgs, args...)
 	result, err := tx.ExecContext(ctx, s.q(`UPDATE lane_inbox SET delivery_stage=?,delivery_reason=?,delivery_at=?,undeliverable_job_id=?,undeliverable_closed_at=?,undeliverable_reason=?,undeliverable_source_lane=?,undeliverable_owner_lane=?,undeliverable_no_relay=?,undeliverable_notices_filed=0,undeliverable_relay_retired=?,relay_id=CASE WHEN ?>0 THEN ? ELSE relay_id END WHERE `+where+` AND NOT `+laneInboxSettled), updateArgs...)
 	if err != nil {
@@ -213,6 +216,7 @@ func (s *laneInboxStore) pendingUndeliverableNotices() ([]pendingUndeliverableNo
 			return nil, err
 		}
 		if json.Unmarshal([]byte(raw), &item.event) == nil && item.event.OwnerLane != "" && validProducerLaneEventID(item.event.EventID) {
+			item.key = relayEventDedupeKey("lane.event", item.event)
 			item.closed = time.UnixMilli(closedMS).UTC()
 			item.noRelay, item.noticesFiled, item.relayRetired = noRelay, noticesFiled, relayRetired
 			item.record.Kind = "lane.event"

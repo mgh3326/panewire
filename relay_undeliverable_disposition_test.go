@@ -1,11 +1,15 @@
 package panewire
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -195,6 +199,151 @@ func TestUndeliverableRelayUnavailableDistinguishesInboxOnly(t *testing.T) {
 			t.Fatalf("linked relay state retired=%d err=%v", retired, err)
 		}
 	})
+}
+
+func TestUndeliverableInterruptWithoutRelayCompletesRetirement(t *testing.T) {
+	h, _, _ := deliveryStageHub(t)
+	addEndedDispositionJob(h, h.now().Add(-time.Minute))
+	event := dispositionEvent("interrupt-without-relay")
+	key := relayEventDedupeKey("lane.event", event)
+	if _, err := h.inbox.store.putFrom("node-a", key, event.OwnerLane, "lane.event", "interrupt", event, h.now(), 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !h.declareUndeliverable(key, event, reportRelayRoute{}) {
+		t.Fatal("undeliverable disposition was not recorded")
+	}
+	var noRelay, retired int
+	if err := h.inbox.store.db.QueryRow(`SELECT undeliverable_no_relay,undeliverable_relay_retired FROM lane_inbox WHERE event_key=?`, key).Scan(&noRelay, &retired); err != nil || noRelay != 1 || retired != 1 {
+		t.Fatalf("no_relay=%d relay_retired=%d err=%v, want both flags set", noRelay, retired, err)
+	}
+}
+
+func TestUndeliverableRecoveryUsesLogicalKeyAcrossStoredDialects(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		dialect sqlDialect
+		owner   string
+	}{
+		{name: "postgres", dialect: postgresDialect{}, owner: "lane-dead"},
+		{name: "mysql oversized", dialect: mysqlDialect{}, owner: strings.Repeat("o", mysqlEventKeyMax)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _, _ := deliveryStageHub(t)
+			store := h.inbox.store
+			event := dispositionEvent("logical-key-" + strings.ReplaceAll(tc.name, " ", "-"))
+			event.OwnerLane = tc.owner
+			key := relayEventDedupeKey("lane.event", event)
+			if _, err := store.putFrom("node-a", key, event.OwnerLane, "lane.event", "interrupt", event, h.now(), 0, 0); err != nil {
+				t.Fatal(err)
+			}
+			storedKey := tc.dialect.storedKey(key)
+			if _, err := store.db.Exec(`UPDATE lane_inbox SET event_key=? WHERE event_id=?`, storedKey, event.EventID); err != nil {
+				t.Fatal(err)
+			}
+			store.dialect = tc.dialect
+			undecided, err := store.undecidedUndeliverableEvents()
+			if err != nil || len(undecided) != 1 || undecided[0].key != key {
+				t.Fatalf("undecided=%+v err=%v, want logical key %q", undecided, err, key)
+			}
+			changed, err := store.declareUndeliverable(undecided[0].key, "job-ended", h.now().Add(-time.Minute), "pane_absent", event.SourceLane, "lane-owner", 0, false, h.now())
+			if err != nil || !changed {
+				t.Fatalf("declare changed=%t err=%v", changed, err)
+			}
+			pending, err := store.pendingUndeliverableNotices()
+			if err != nil || len(pending) != 1 || pending[0].key != key {
+				t.Fatalf("pending=%+v err=%v, want logical key %q", pending, err, key)
+			}
+			if err := store.markUndeliverableWork(pending[0].key, true, true); err != nil {
+				t.Fatal(err)
+			}
+			var stage string
+			var noticesFiled, relayRetired int
+			if err := store.db.QueryRow(`SELECT delivery_stage,undeliverable_notices_filed,undeliverable_relay_retired FROM lane_inbox WHERE event_id=?`, event.EventID).Scan(&stage, &noticesFiled, &relayRetired); err != nil || stage != laneInboxStageUndeliverable || noticesFiled != 1 || relayRetired != 1 {
+				t.Fatalf("stage=%q notices=%d retired=%d err=%v", stage, noticesFiled, relayRetired, err)
+			}
+		})
+	}
+}
+
+type dispositionFlagCapture struct{ args []driver.Value }
+
+type dispositionFlagConnector struct{ capture *dispositionFlagCapture }
+
+func (c dispositionFlagConnector) Connect(context.Context) (driver.Conn, error) {
+	return dispositionFlagConn{capture: c.capture}, nil
+}
+func (c dispositionFlagConnector) Driver() driver.Driver {
+	return dispositionFlagDriver{capture: c.capture}
+}
+
+type dispositionFlagDriver struct{ capture *dispositionFlagCapture }
+
+func (d dispositionFlagDriver) Open(string) (driver.Conn, error) {
+	return dispositionFlagConn{capture: d.capture}, nil
+}
+
+type dispositionFlagConn struct{ capture *dispositionFlagCapture }
+
+func (c dispositionFlagConn) Prepare(query string) (driver.Stmt, error) {
+	return dispositionFlagStmt{capture: c.capture, query: query}, nil
+}
+func (dispositionFlagConn) Close() error              { return nil }
+func (dispositionFlagConn) Begin() (driver.Tx, error) { return dispositionFlagTx{}, nil }
+func (dispositionFlagConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return dispositionFlagTx{}, nil
+}
+
+type dispositionFlagTx struct{}
+
+func (dispositionFlagTx) Commit() error   { return nil }
+func (dispositionFlagTx) Rollback() error { return nil }
+
+type dispositionFlagStmt struct {
+	capture *dispositionFlagCapture
+	query   string
+}
+
+func (dispositionFlagStmt) Close() error  { return nil }
+func (dispositionFlagStmt) NumInput() int { return -1 }
+func (s dispositionFlagStmt) Exec(args []driver.Value) (driver.Result, error) {
+	s.capture.args = append([]driver.Value(nil), args...)
+	return driver.RowsAffected(1), nil
+}
+func (dispositionFlagStmt) Query([]driver.Value) (driver.Rows, error) {
+	event, _ := json.Marshal(dispositionEvent("integer-flags"))
+	return &dispositionFlagRows{values: []driver.Value{false, event, "interrupt", int64(0)}}, nil
+}
+
+type dispositionFlagRows struct {
+	values []driver.Value
+	done   bool
+}
+
+func (*dispositionFlagRows) Columns() []string {
+	return []string{"settled", "payload", "class", "relay_id"}
+}
+func (*dispositionFlagRows) Close() error { return nil }
+func (r *dispositionFlagRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	copy(dest, r.values)
+	return nil
+}
+
+func TestUndeliverableDispositionBindsIntegerFlags(t *testing.T) {
+	capture := &dispositionFlagCapture{}
+	db := sql.OpenDB(dispositionFlagConnector{capture: capture})
+	store := newLaneInboxStore(db, postgresDialect{})
+	t.Cleanup(func() { _ = store.close() })
+	changed, err := store.declareUndeliverable(relayEventDedupeKey("lane.event", dispositionEvent("integer-flags")), "job-ended", time.Now().Add(-time.Minute), "pane_absent", "lane-sender", "lane-owner", 0, false, time.Now())
+	if err != nil || !changed {
+		t.Fatalf("changed=%t err=%v", changed, err)
+	}
+	if len(capture.args) < 10 || capture.args[8] != int64(1) || capture.args[9] != int64(1) {
+		t.Fatalf("no-relay flags have types/values %T(%v), %T(%v); want integer 1, 1", capture.args[8], capture.args[8], capture.args[9], capture.args[9])
+	}
 }
 
 func TestRetireRelayReplayDefersWithoutHandoffkeepClient(t *testing.T) {
