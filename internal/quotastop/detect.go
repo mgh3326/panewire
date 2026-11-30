@@ -24,23 +24,29 @@ const (
 // agent is herdr's agent kind for the pane, and evidence is the record read
 // for that pane's devin session (the zero value when none was read).
 //
-// The session record decides the free-model limit for a devin pane both ways,
-// because a screen cannot prove who wrote a row: a record whose last turn
-// ended in that limit is a stop even when the screen shows no limit, and one
-// whose session has been prompted since (or never failed a turn) refuses a
-// free-limit reading however much the screen looks like one (hk 4542). A
-// record whose last turn failed for another reason says nothing about the free
-// limit, so the screen classifier still reads that pane's own banner.
+// Older session records decide the free-model limit for a devin pane both
+// ways, because a screen cannot prove who wrote a row (hk 4542). Devin 3000.15
+// has no reliable later-prompt marker, so its error record is accepted only
+// while the current screen still shows the free-limit banner; this prevents a
+// successful later turn from reusing an old error outcome.
 //
 // When the rule fires and the screen text does not parse, the stop is still
 // reported with the pool named by agent and no reset. The caller then hands
 // it over as reset_unknown, which is the conservative outcome.
 func Detect(screen, agent, herdrRule string, evidence DevinSessionEvidence, now time.Time, local *time.Location) (Stop, string, bool) {
 	devin := strings.EqualFold(agent, "devin")
-	if devin && evidence.State == DevinSessionFreeLimit {
-		return Stop{Pool: "devin-free", Reset: evidence.Reset}, BasisStructured, true
-	}
 	stop, ok := ClassifyAgent(screen, agent, now, local)
+	if devin && evidence.State == DevinSessionFreeLimit {
+		if !evidence.RequiresScreenEvidence {
+			return Stop{Pool: "devin-free", Reset: evidence.Reset}, BasisStructured, true
+		}
+		if ok && stop.Pool == "devin-free" {
+			if !evidence.Reset.IsZero() {
+				stop.Reset = evidence.Reset
+			}
+			return stop, BasisStructured, true
+		}
+	}
 	if devin && evidence.State == DevinSessionRunning {
 		if ok && stop.Pool == "devin-free" {
 			return Stop{}, BasisStructured, false
