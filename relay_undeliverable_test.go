@@ -64,7 +64,7 @@ func TestUnroutedLaneEventToEndedJobNotifiesSenderAndOwnerOnce(t *testing.T) {
 				if err := json.Unmarshal([]byte(notices[0]), &payload); err != nil {
 					t.Fatal(err)
 				}
-				for _, part := range []string{"ev-dead to lane-dead", closedAt.Format(time.RFC3339), "(job_completed)", "successor: none"} {
+				for _, part := range []string{"ev-dead to lane-dead", "observed gone at " + closedAt.Format(time.RFC3339), "(job_completed)", "successor: none"} {
 					if !strings.Contains(payload.Text, part) {
 						t.Fatalf("notice text %q lacks %q", payload.Text, part)
 					}
@@ -255,10 +255,13 @@ func TestRelayUndeliverableRecoveryDoesNotBlockInboxTicks(t *testing.T) {
 	}
 	h.mu.Unlock()
 	h.reportRelayPath = r20LanesFile(t, `{"lanes":{"lane-sender":{"machine":"node-a","pane":"source-pane"}}}`)
-	event := hubJobEventPayload{JobID: laneEventTransportID("lane-dead", "ev-slow-recovery"), Epoch: 1, OwnerLane: "lane-dead", EventID: "ev-slow-recovery", Text: "review requested", PaneID: "source-pane"}
+	event := hubJobEventPayload{JobID: laneEventTransportID("lane-dead", "ev-slow-recovery"), Epoch: 1, OwnerLane: "lane-dead", EventID: "ev-slow-recovery", Text: "review requested", PaneID: "source-pane", SourceLane: "lane-sender"}
 	key := relayEventDedupeKey("lane.event", event)
 	if _, err := h.inbox.store.putFrom("node-a", key, "lane-dead", "lane.event", "interrupt", event, h.now(), 0, 0); err != nil {
 		t.Fatal(err)
+	}
+	if !h.declareUndeliverable(key, event, loadReportRelayRoutes(h.reportRelayPath)[event.OwnerLane]) {
+		t.Fatal("could not record test disposition")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

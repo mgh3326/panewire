@@ -2,6 +2,7 @@ package panewire
 
 import (
 	"database/sql"
+	"encoding/json"
 	"time"
 )
 
@@ -27,6 +28,18 @@ func (s *laneInboxStore) settled(key string) (bool, error) {
 		return false, nil
 	}
 	return settled, err
+}
+
+func (s *laneInboxStore) undeliverable(key string) (bool, error) {
+	ctx, done := s.op(s.life)
+	defer done()
+	where, args := s.eventKeyPredicate(key)
+	var undeliverable bool
+	err := s.db.QueryRowContext(ctx, s.q(`SELECT delivery_stage=? FROM lane_inbox WHERE `+where), append([]any{laneInboxStageUndeliverable}, args...)...).Scan(&undeliverable)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return undeliverable, err
 }
 
 // prune keeps all unread work, pending deliveries, and evidence touched within
@@ -121,6 +134,112 @@ func (s *laneInboxStore) recordStage(key, stage, reason, machine, pane string, n
 	args := append([]any{stage, reason, machine, pane, now.UnixMilli()}, keys...)
 	args = append(args, laneInboxStageDelivered, laneInboxStageUndeliverable)
 	_, err := s.db.ExecContext(ctx, s.q(`UPDATE lane_inbox SET delivery_stage=?,delivery_reason=?,delivery_machine=?,delivery_pane=?,delivery_at=? WHERE `+where+` AND delivery_stage<>? AND delivery_stage<>?`), args...)
+	return err
+}
+
+// declareUndeliverable atomically settles a nonterminal inbox row and records
+// the durable work owed for that decision.
+func (s *laneInboxStore) declareUndeliverable(key, jobID string, closed time.Time, reason, sourceLane, ownerLane string, now time.Time) (bool, error) {
+	ctx, done := s.op(s.life)
+	defer done()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.beginTx(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	where, args := s.eventKeyPredicate(key)
+	var terminal bool
+	var raw string
+	if err := tx.QueryRowContext(ctx, s.q(`SELECT `+laneInboxTerminal+`,payload FROM lane_inbox WHERE `+where), args...).Scan(&terminal, &raw); err != nil {
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+	if terminal {
+		return false, nil
+	}
+	var storedEvent hubJobEventPayload
+	if json.Unmarshal([]byte(raw), &storedEvent) != nil || storedEvent.EventID == "" || !validProducerLaneEventID(storedEvent.EventID) {
+		return false, nil
+	}
+	// Recovery provenance comes only from the first writer's stored payload.
+	sourceLane = storedEvent.SourceLane
+	updateArgs := []any{laneInboxStageUndeliverable, relayUndeliverableReason, now.UnixMilli(), jobID, closed.UnixMilli(), reason, sourceLane, ownerLane}
+	updateArgs = append(updateArgs, args...)
+	result, err := tx.ExecContext(ctx, s.q(`UPDATE lane_inbox SET delivery_stage=?,delivery_reason=?,delivery_at=?,undeliverable_job_id=?,undeliverable_closed_at=?,undeliverable_reason=?,undeliverable_source_lane=?,undeliverable_owner_lane=?,undeliverable_notices_filed=0,undeliverable_relay_retired=0 WHERE `+where+` AND NOT `+laneInboxTerminal), updateArgs...)
+	if err != nil {
+		return false, err
+	}
+	changed, err := s.dialect.rowsMatched(result)
+	if err != nil {
+		return false, err
+	}
+	if changed == 0 {
+		return false, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	s.noteInboxChanged("")
+	return true, nil
+}
+
+func (s *laneInboxStore) pendingUndeliverableNotices() ([]pendingUndeliverableNotice, error) {
+	ctx, done := s.op(s.life)
+	defer done()
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT event_key,id,relay_id,lane,sender,payload,undeliverable_job_id,undeliverable_closed_at,undeliverable_reason,undeliverable_source_lane,undeliverable_owner_lane,undeliverable_notices_filed,undeliverable_relay_retired FROM lane_inbox WHERE kind='lane.event' AND undeliverable_job_id<>'' AND (undeliverable_notices_filed=0 OR undeliverable_relay_retired=0) ORDER BY id`))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var pending []pendingUndeliverableNotice
+	for rows.Next() {
+		var item pendingUndeliverableNotice
+		var raw string
+		var closedMS int64
+		var noticesFiled, relayRetired bool
+		if err := rows.Scan(&item.key, &item.inboxID, &item.record.ID, &item.lane, &item.sender, &raw, &item.jobID, &closedMS, &item.reason, &item.sourceLane, &item.ownerLane, &noticesFiled, &relayRetired); err != nil {
+			return nil, err
+		}
+		if json.Unmarshal([]byte(raw), &item.event) == nil && item.event.OwnerLane != "" && validProducerLaneEventID(item.event.EventID) {
+			item.closed = time.UnixMilli(closedMS).UTC()
+			item.noticesFiled, item.relayRetired = noticesFiled, relayRetired
+			item.record.Kind = "lane.event"
+			item.record.JobID, item.record.Epoch = item.event.JobID, int(item.event.Epoch)
+			item.record.OwnerLane, item.record.Machine, item.record.PaneID = item.event.OwnerLane, item.sender, item.event.PaneID
+			item.record.EventID, item.record.Text = item.event.EventID, item.event.Text
+			pending = append(pending, item)
+		}
+	}
+	return pending, rows.Err()
+}
+
+func (s *laneInboxStore) markUndeliverableWork(key string, noticesFiled, relayRetired bool) error {
+	ctx, done := s.op(s.life)
+	defer done()
+	where, args := s.eventKeyPredicate(key)
+	set := ""
+	values := []any{}
+	if noticesFiled {
+		set = "undeliverable_notices_filed=1"
+	}
+	if relayRetired {
+		if set != "" {
+			set += ","
+		}
+		set += "undeliverable_relay_retired=1"
+	}
+	if set == "" {
+		return nil
+	}
+	values = append(values, args...)
+	_, err := s.db.ExecContext(ctx, s.q(`UPDATE lane_inbox SET `+set+` WHERE `+where), values...)
+	if err == nil {
+		s.noteInboxChanged("")
+	}
 	return err
 }
 

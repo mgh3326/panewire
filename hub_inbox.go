@@ -522,6 +522,10 @@ func (h *HubServer) replayInboxAfterAgeGate(record handoffkeepRelayEvent) bool {
 		return true
 	}
 	if settled {
+		undeliverable, stageErr := h.inbox.store.undeliverable(relayEventDedupeKey(record.Kind, event))
+		if stageErr == nil && undeliverable && h.handoffkeep != nil {
+			h.retireRelayReplay(record, relayUndeliverableReason)
+		}
 		return true
 	}
 	if h.isHeldBatch(record.OwnerLane, record.EventID) || isUnconfirmedMarkRecord(record) {

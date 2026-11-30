@@ -20,30 +20,13 @@ type endedLaneJob struct {
 }
 
 type pendingUndeliverableNotice struct {
-	key, lane, sender string
-	event             hubJobEventPayload
-}
-
-func (s *laneInboxStore) pendingUndeliverableNotices() ([]pendingUndeliverableNotice, error) {
-	ctx, done := s.op(s.life)
-	defer done()
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT event_key,lane,sender,payload FROM lane_inbox WHERE kind='lane.event' AND delivery_stage IN ('','queued') AND delivered_at=0 AND acked_at=0 AND superseded_at=0 AND NOT (class='inbox' AND read_at>0) ORDER BY id`))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var pending []pendingUndeliverableNotice
-	for rows.Next() {
-		var item pendingUndeliverableNotice
-		var raw string
-		if err := rows.Scan(&item.key, &item.lane, &item.sender, &raw); err != nil {
-			return nil, err
-		}
-		if json.Unmarshal([]byte(raw), &item.event) == nil && item.event.OwnerLane != "" && validProducerLaneEventID(item.event.EventID) {
-			pending = append(pending, item)
-		}
-	}
-	return pending, rows.Err()
+	inboxID                              int64
+	key, lane, sender                    string
+	jobID, reason, sourceLane, ownerLane string
+	closed                               time.Time
+	noticesFiled, relayRetired           bool
+	event                                hubJobEventPayload
+	record                               handoffkeepRelayEvent
 }
 
 // undeliverableLaneJob returns a job only when every hub-known job for the
@@ -196,10 +179,7 @@ func undeliverableNoticeID(lane, eventID string) string {
 	return "undeliverable:" + hex.EncodeToString(digest[:])
 }
 
-func (h *HubServer) notifyUndeliverableLaneEvent(ctx context.Context, event hubJobEventPayload, sender *hubAgent, sourceLane string, route reportRelayRoute, ended endedLaneJob) bool {
-	if sourceLane == "" {
-		sourceLane = h.laneEventSenderLane(hubAgentMachineID(sender), event.PaneID)
-	}
+func (h *HubServer) notifyUndeliverableLaneEvent(ctx context.Context, event hubJobEventPayload, sourceLane string, route reportRelayRoute, ended endedLaneJob) bool {
 	senderLane := sourceLane
 	ownerLane := ended.job.OwnerLane
 	if senderLane == "" && ownerLane == "" {
@@ -209,7 +189,7 @@ func (h *HubServer) notifyUndeliverableLaneEvent(ctx context.Context, event hubJ
 	if successor == "" {
 		successor = "none"
 	}
-	text := "[panewire] undeliverable: " + event.EventID + " to " + event.OwnerLane + " — the job's pane closed at " + ended.closed.Format(time.RFC3339) + " (" + ended.reason + "); successor: " + successor
+	text := "[panewire] undeliverable: " + event.EventID + " to " + event.OwnerLane + " — the job's pane was observed gone at " + ended.closed.Format(time.RFC3339) + " (" + ended.reason + "); successor: " + successor
 	lanes := []string{senderLane}
 	if ownerLane != "" && ownerLane != senderLane {
 		lanes = append(lanes, ownerLane)
@@ -221,15 +201,14 @@ func (h *HubServer) notifyUndeliverableLaneEvent(ctx context.Context, event hubJ
 		}
 		noticeID := undeliverableNoticeID(event.OwnerLane, event.EventID)
 		notice := hubJobEventPayload{
-			JobID:               laneEventTransportID(lane, noticeID),
-			OwnerLane:           lane,
-			EventID:             noticeID,
-			NotifyType:          "info",
-			Text:                text,
-			Host:                "hub",
-			Epoch:               1,
-			Notice:              ownerNoticeFor(ended.job.JobID, "undeliverable", false),
-			undeliverableNotice: true,
+			JobID:      laneEventTransportID(lane, noticeID),
+			OwnerLane:  lane,
+			EventID:    noticeID,
+			NotifyType: "info",
+			Text:       text,
+			Host:       "hub",
+			Epoch:      1,
+			Notice:     ownerNoticeFor(ended.job.JobID, "undeliverable", false),
 		}
 		result := h.relayLaneEventContext(ctx, notice, nil)
 		if result.PersistFailed {
@@ -239,8 +218,30 @@ func (h *HubServer) notifyUndeliverableLaneEvent(ctx context.Context, event hubJ
 	return allFiled
 }
 
-func (h *HubServer) markLaneEventUndeliverable(key string) {
-	h.recordInboxStage(key, laneInboxStageUndeliverable, relayUndeliverableReason, "", "")
+func (h *HubServer) declareUndeliverable(key string, event hubJobEventPayload, configuredRoute reportRelayRoute, stored ...handoffkeepRelayEvent) bool {
+	if !validProducerLaneEventID(event.EventID) {
+		return false
+	}
+	ended, ok := h.undeliverableLaneJob(event.OwnerLane, configuredRoute)
+	if !ok {
+		return false
+	}
+	if h.inbox == nil {
+		// Without an inbox row there is nowhere to persist the disposition.
+		// Keep the historical best-effort notice-then-retire order.
+		if !h.notifyUndeliverableLaneEvent(context.Background(), event, event.SourceLane, configuredRoute, ended) {
+			return false
+		}
+		if len(stored) > 0 {
+			h.retireRelayReplay(stored[0], relayUndeliverableReason)
+		}
+		return true
+	}
+	changed, err := h.inbox.store.declareUndeliverable(key, ended.job.JobID, ended.closed, ended.reason, event.SourceLane, ended.job.OwnerLane, h.now().UTC())
+	if err != nil {
+		h.logger.Warn("undeliverable disposition was not recorded")
+	}
+	return changed
 }
 
 func (h *HubServer) retryUndeliverableInboxNotices(ctx context.Context) {
@@ -252,23 +253,23 @@ func (h *HubServer) retryUndeliverableInboxNotices(ctx context.Context) {
 		h.logger.Warn("undeliverable notice recovery scan failed")
 		return
 	}
-	routes := loadReportRelayRoutes(h.reportRelayPath)
 	for _, item := range pending {
-		if item.lane != item.event.OwnerLane {
-			continue
+		endedJob := &hubJobRecord{HubActiveJob: HubActiveJob{JobID: item.jobID, OwnerLane: item.ownerLane}}
+		ended := endedLaneJob{job: endedJob, closed: item.closed, reason: item.reason}
+		route := loadReportRelayRoutes(h.reportRelayPath)[item.event.OwnerLane]
+		if !item.noticesFiled {
+			if !h.notifyUndeliverableLaneEvent(ctx, item.event, item.sourceLane, route, ended) {
+				continue
+			}
+			if err := h.inbox.store.markUndeliverableWork(item.key, true, false); err != nil {
+				h.logger.Warn("undeliverable notice completion was not recorded")
+				continue
+			}
 		}
-		_, _, routed := h.resolveRelayRouteWithRoutes("lane.event", item.event, routes)
-		if routed {
-			continue
-		}
-		route := routes[item.lane]
-		ended, ok := h.undeliverableLaneJob(item.lane, route)
-		if !ok {
-			continue
-		}
-		senderLane := h.laneEventSenderLane(item.sender, item.event.PaneID)
-		if h.notifyUndeliverableLaneEvent(ctx, item.event, nil, senderLane, route, ended) {
-			h.markLaneEventUndeliverable(item.key)
+		if !item.relayRetired && h.retireRelayReplay(item.record, relayUndeliverableReason) {
+			if err := h.inbox.store.markUndeliverableWork(item.key, false, true); err != nil {
+				h.logger.Warn("undeliverable relay retirement was not recorded")
+			}
 		}
 	}
 }

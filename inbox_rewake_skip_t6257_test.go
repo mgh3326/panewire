@@ -416,7 +416,7 @@ var laneInboxWriteSQL = regexp.MustCompile("(UPDATE|DELETE FROM|INSERT INTO|INSE
 // `hub store-copy` (hub_store_copy.go) build their SQL from table names; they
 // run with the hub stopped (docs/hub-mysql.md#cutover-and-rollback).
 func TestInboxChangeSignalEveryLaneInboxWriterBumps(t *testing.T) {
-	bumps := []string{"putFrom", "read", "ack", "fileUnread", "prune", "mergeCompletion"}
+	bumps := []string{"putFrom", "read", "ack", "fileUnread", "prune", "mergeCompletion", "declareUndeliverable", "markUndeliverableWork"}
 	exempt := map[string]string{
 		"supersede":                      "its rows end in putFrom's transaction, which bumps",
 		"laneInboxInsert":                "statement text putFrom runs",
