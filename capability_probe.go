@@ -158,6 +158,9 @@ func runCapabilityProbeCommand(ctx context.Context, command string) (int, string
 	defer cancel()
 	var output capabilityProbeOutput
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
+	// The probe runs in its own process group, which the timeout kills whole, so
+	// a child the shell started cannot outlive the pass (node_checkout_proc_unix.go).
+	nodeSetProcessGroup(cmd)
 	// One writer for both streams: exec then calls it from one goroutine at a time.
 	cmd.Stdout, cmd.Stderr = &output, &output
 	cmd.WaitDelay = capabilityProbeWaitDelay

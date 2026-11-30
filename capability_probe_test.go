@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -49,6 +52,29 @@ func TestCapabilityProbePassFailAndTimeoutReportTheirStatus(t *testing.T) {
 			t.Fatalf("report %d = %+v, want %+v at %s", i, got[i], w, at)
 		}
 	}
+}
+
+// A probe whose shell waits on a child leaves no child behind at its timeout:
+// the timeout kills the probe's process group, not only its shell (hk 7574).
+func TestCapabilityProbeTimeoutKillsItsChildren(t *testing.T) {
+	previous := capabilityProbeTimeout
+	capabilityProbeTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { capabilityProbeTimeout = previous })
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	command := "sleep 30 & echo $! > '" + pidFile + "'; wait"
+	if rc, _ := runCapabilityProbeCommand(t.Context(), command); rc != capabilityProbeNoStatus {
+		t.Fatalf("rc=%d, want a timeout with no status", rc)
+	}
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("the probe never started its child: %v", err)
+	}
+	pid := strings.TrimSpace(string(raw))
+	eventually(t, 5*time.Second, "the probe's child to be gone", func() bool {
+		out, _ := exec.Command("ps", "-o", "stat=", "-p", pid).Output()
+		state := strings.TrimSpace(string(out))
+		return state == "" || strings.HasPrefix(state, "Z")
+	})
 }
 
 // The probe's output is never sent: a failing probe's report carries rc and
