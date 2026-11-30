@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/fleet"
 )
 
 // deferClock is the hub's clock for the deferred-step tests. It moves only when
@@ -409,5 +411,121 @@ func TestEscalateAuthorDeferredRowSurvivesARestart(t *testing.T) {
 	pending, err := reopened.waitingLadderDeferrals(t.Context())
 	if err != nil || len(pending) != 1 {
 		t.Fatalf("the sweep must find the owed step after a restart: %d %v", len(pending), err)
+	}
+}
+
+// claimOwedSuccessor claims the successor of the fixture's owed step as the
+// ladder step names it, without settling its placement: the stage has gone
+// through, the author is lost, and the successor is not placed yet.
+func (f *escalateFixture) claimOwedSuccessor(t *testing.T) string {
+	t.Helper()
+	next, _, _ := escalateAuthorJob(f.job)
+	successor, err := escalateAuthorSubmission(escalateHolderRequest(f.job), f.request(), next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	successor.LadderStep = &fleet.LadderStepIdentity{Parent: f.job, Round: 5, PR: f.request().PR, Profile: "sonnet", Effort: "xhigh"}
+	if _, _, err := f.hub.inbox.store.claimSpawn(t.Context(), successor, next, "parent", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.endHolder(fleet.LadderStepEndReason(5, next))
+	return next
+}
+
+// The owed step's successor is claimed and the task is already rebound to it,
+// but its placement has not settled: the owed step answers pending and ends
+// nothing (a job_mismatch here would end a step that landed).
+func TestEscalateAuthorDeferredPendingLandingIsNotJobMismatch(t *testing.T) {
+	f, _ := deferFixture(t)
+	f.update(func() { f.paneStatus = "working" })
+	if result := f.call(t, 0); result.Code != "deferred" {
+		t.Fatalf("setup: want a deferred step, got %+v", result)
+	}
+	next := f.claimOwedSuccessor(t)
+	f.update(func() { f.paneStatus = ""; f.taskBound = next })
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	result, err := f.hub.escalateAuthor(ctx, f.request())
+	if err != nil || result.Code != "pending" || result.Job != "" {
+		t.Fatalf("a claimed successor is pending, not ended: err=%v %+v", err, result)
+	}
+	if texts := f.infoTexts(); len(texts) != 0 {
+		t.Fatalf("a pending landing files no end event, got %q", texts)
+	}
+	if deferral, found := f.owed(t); !found || deferral.State != ladderDeferralWaiting {
+		t.Fatalf("the owed step must survive a pending landing: found=%v %+v", found, deferral)
+	}
+}
+
+// The window is not a reason to end a step whose successor was already staged:
+// past 24 h the step still answers its placement, and nothing lapses.
+func TestEscalateAuthorDeferredStagedSuccessorPastTheWindowIsNotLapsed(t *testing.T) {
+	f, clock := deferFixture(t)
+	f.update(func() { f.paneStatus = "working" })
+	if result := f.call(t, 0); result.Code != "deferred" {
+		t.Fatalf("setup: want a deferred step, got %+v", result)
+	}
+	next := f.claimOwedSuccessor(t)
+	f.update(func() { f.paneStatus = ""; f.taskBound = next })
+	clock.Advance(25 * time.Hour)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	result, err := f.hub.escalateAuthor(ctx, f.request())
+	if err != nil || result.Code == "deferred_expired" || result.Code == "job_mismatch" {
+		t.Fatalf("a placed or placing step must not lapse past its window: err=%v %+v", err, result)
+	}
+	if texts := f.infoTexts(); len(texts) != 0 {
+		t.Fatalf("no lapse event for a step in progress, got %q", texts)
+	}
+}
+
+// An ended step answers only its own job, or a PR-level code: a call naming
+// another job of the chain starts that job's own step.
+func TestEscalateAuthorDeferredEndedRowAnswersOnlyItsJob(t *testing.T) {
+	f, _ := deferFixture(t)
+	f.update(func() { f.paneStatus = "working" })
+	if result := f.call(t, 0); result.Code != "deferred" {
+		t.Fatalf("setup: want a deferred step, got %+v", result)
+	}
+	f.update(func() { f.taskBound = "pw-other-job" })
+	f.sweep(t, nil)
+	f.awaitInfo(t, "job_mismatch")
+	// The same job's retry still answers its end while the row stands.
+	if again := f.call(t, 0); again.Code != "job_mismatch" {
+		t.Fatalf("the same job's retry still answers its end: %+v", again)
+	}
+	// Another job of the chain is not answered from that row: it runs its own
+	// step (here it names no known job, so job_unknown), and the ended row is dropped.
+	f.update(func() { f.taskBound = "" })
+	other := f.request()
+	other.Job = "pw-task-42-q1"
+	if result, err := f.hub.escalateAuthor(t.Context(), other); err != nil || result.Code == "job_mismatch" {
+		t.Fatalf("an ended row must not answer another job: err=%v %+v", err, result)
+	}
+	if _, found := f.owed(t); found {
+		t.Fatal("the ended row of another job must be dropped")
+	}
+}
+
+// A refusal on the owed path ends the owed step with its code and keeps its
+// row, so its first call time (and window) is not restarted by a later deferral.
+func TestEscalateAuthorDeferredRefusalKeepsTheWindow(t *testing.T) {
+	f, _ := deferFixture(t)
+	f.update(func() { f.paneStatus = "working" })
+	if result := f.call(t, 0); result.Code != "deferred" {
+		t.Fatalf("setup: want a deferred step, got %+v", result)
+	}
+	before, _ := f.owed(t)
+	f.update(func() { f.paneStatus = ""; f.prepareOutcome = nodeOutcomeGitFailed })
+	f.sweep(t, nil)
+	deferral, found := f.owed(t)
+	if !found || deferral.State != ladderDeferralEnded || deferral.FinalCode != "worktree_unreadable" {
+		t.Fatalf("a refusal ends the owed step with its code and keeps the row: found=%v %+v", found, deferral)
+	}
+	if deferral.FirstMS != before.FirstMS {
+		t.Fatalf("the first call time moved: %d -> %d", before.FirstMS, deferral.FirstMS)
+	}
+	if again := f.call(t, 0); again.Code != "worktree_unreadable" {
+		t.Fatalf("a retry answers the same code: %+v", again)
 	}
 }

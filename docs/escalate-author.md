@@ -383,6 +383,19 @@ without that token keeps mergewake's own bound.
   A refusal after the pane close stays rc 1, as before. When the PR is merged
   or closed, the hub learns it only through the task's state: the owed step
   ends as `task_closed`, or at the window's end.
+- **Other refusals end the owed step with their code.** A refusal before the
+  close that is not in the table above (a worktree that cannot be read, a
+  placement refusal, `no_rung`, and so on) ends the owed step with that code.
+  The row is kept, so the window's first call time is never restarted, and every
+  retry answers the same code.
+- **Ended steps answer their own job.** An ended row answers the job it ended
+  for, and the PR-wide codes (`deferred_expired`, `task_closed`) for any job of
+  the chain. A call naming another job (a hand-over or a ladder successor that
+  now holds the task) drops the row and runs that job's own step.
+- **A step in progress is not owed.** Once the step's successor is staged or
+  placed, the window, the task's rebinding (the task names the successor after
+  a placement) and the round checks no longer apply: the call answers the
+  placement (`ESCALATED`, or `pending` until it settles).
 - **Landing.** When the author is idle with a clean pushed tree, the sweep
   runs the ordinary close and activation and files `ladder-step:<successor>`.
   A retry of the request then reads rc 0 `ESCALATED`. A replay of the landed
