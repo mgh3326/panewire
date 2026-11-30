@@ -36,15 +36,16 @@ func TestJobsReapRecordsPaneGone_t6900(t *testing.T) {
 	}
 }
 
-func TestJobCloseAndLostPaneRecordPaneGone_t6900(t *testing.T) {
+func TestRelayJobCloseAndLostPaneRecordPaneGone_t6900(t *testing.T) {
 	cases := []struct {
 		name  string
+		gone  bool
 		apply func(h *HubServer, event hubJobEventPayload) bool
 	}{
-		{name: "a job close", apply: func(h *HubServer, event hubJobEventPayload) bool {
+		{name: "a job close does not prove the pane closed", gone: false, apply: func(h *HubServer, event hubJobEventPayload) bool {
 			return h.observeJobRevocation("node-a", event, time.Now())
 		}},
-		{name: "a final lost pane", apply: func(h *HubServer, event hubJobEventPayload) bool {
+		{name: "a final lost pane", gone: true, apply: func(h *HubServer, event hubJobEventPayload) bool {
 			return h.observeJobLost("node-a", event, time.Now())
 		}},
 	}
@@ -58,10 +59,17 @@ func TestJobCloseAndLostPaneRecordPaneGone_t6900(t *testing.T) {
 				t.Fatal("the node's event was not accepted for the completed job")
 			}
 			h.mu.Lock()
-			gone := h.jobs["job-x"].PaneGone
+			job := h.jobs["job-x"]
+			gone, at, reason := job.PaneGone, job.PaneGoneAt, job.PaneGoneReason
 			h.mu.Unlock()
-			if !gone {
-				t.Fatal("the recorded end did not mark the job's pane gone")
+			if gone != test.gone {
+				t.Fatalf("PaneGone=%t, want %t", gone, test.gone)
+			}
+			if test.gone && (at.IsZero() || reason == "") {
+				t.Fatalf("pane end observation lacks time/reason: at=%v reason=%q", at, reason)
+			}
+			if !test.gone && (!at.IsZero() || reason != "") {
+				t.Fatalf("revocation recorded unproved pane closure: at=%v reason=%q", at, reason)
 			}
 		})
 	}

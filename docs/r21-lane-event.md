@@ -94,16 +94,25 @@ unknown, and its route is kept as before hk 6900.
 An unknown bound job is not proof that the route has ended, regardless of other
 jobs sharing its pane. For a route without a job ID, the hub infers the end only when its machine and pane
 match at least one completed job in that lane and the job's own agent does not
-hold the pane. Once so, this drops the event with
-`job_ended`, while a takeover route bound to a live or not-yet-known successor
+hold the pane. A takeover route bound to a live or not-yet-known successor
 keeps delivering even if the predecessor job has completed. A registered route
-whose node has no live agent is dropped `job_ended` on completion, as before. A later
+whose node has no live agent is considered unrouted; it is marked undeliverable
+only when the hub has separate evidence that the job's pane is gone. A later
 destination-node registration
 replays undelivered lane events without restarting the hub. That replay asks
 handoffkeep only for `lane.event` rows and advances by durable ID, so older
 undelivered report rows cannot hide a newer direct notification. Once the hub
 has the durable row ID, producer resends receive `relay.persisted` again but do
 not re-append the row or spend delivery budget.
+
+For an unrouted event to a known job lane whose job ended and whose pane is
+proven gone, the hub keeps the `lane_inbox` row and marks its delivery stage
+`undeliverable` with reason `job_pane_closed`. It files one `[panewire] undeliverable`
+info event to the sender lane and, when different, the job's owner lane. The
+notice includes the pane close time and reason and names the job currently
+bound to the task, if one exists. It never forwards the original event to that
+successor. Unknown lanes and jobs whose pane may return keep the queued row and
+rate-limited `relay unrouted` warning without a notice.
 
 Replay uses the same `delivered_at` and `attempts < 3` gates as R20. A queued
 injection that does not receive its delivery acknowledgement spends a delivery
@@ -160,8 +169,15 @@ The stages are:
 | `typed` | the node typed the text; proof is still pending |
 | `delivered` | the pane proved it received the text |
 | `unconfirmed` | the node could not prove reception; `reason` says why (`maybe_in_pane presend:composer_pending`, `ack_timeout`, `working_wait_expired`) |
-| `dropped` | the node gave up, or the hub found no pane to take the event because every hub-known job in its lane has completed; `reason` says why (`job_ended` for the hub's case) |
+| `dropped` | the node gave up; `reason` says why (`job_ended` for a node-side held event whose job ended) |
+| `undeliverable` | the hub proved the destination job's pane is gone, filed an info notice to the sender and the job owner when known, and retired replay; `reason` is `job_pane_closed` |
 | `inbox_only` | the lane reads this event from its inbox, not from its pane |
+
+An unrouted event stays `queued` when its lane is unknown or its bound job may
+still return. When the hub proves a bound or lane-matched job ended and its own
+pane is gone, it records `undeliverable` and names a moved task binding in the
+notice when available. It keeps the original inbox row for audit and never
+forwards the event to a successor automatically.
 
 `--json` returns each event's `reason`, `machine`, `pane` and `at` as well; `at`
 is the latest stage change. The stage is stored on the lane's inbox row, so a

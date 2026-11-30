@@ -346,10 +346,12 @@ type hubJobRecord struct {
 	// PaneGone is set once a reap, close, pane.close the hub issued or lost pane
 	// recorded the job's pane gone. Completion alone never sets it. In memory
 	// only (relay_route_pane.go).
-	PaneGone      bool
-	Reassigning   bool
-	FencedNodes   map[string]uint64
-	Reassignments []hubJobReassignment
+	PaneGone       bool
+	PaneGoneAt     time.Time
+	PaneGoneReason string
+	Reassigning    bool
+	FencedNodes    map[string]uint64
+	Reassignments  []hubJobReassignment
 }
 
 // hubJobReassignment is retained in-memory as an audit trail for every
@@ -378,8 +380,9 @@ type hubJobEventPayload struct {
 	// MergedCompletions is set only on a stored READY inbox item: one entry for
 	// each completion folded into it (laneevent.MergedCompletionKey). The wire
 	// decoders refuse or ignore the name, so only the hub writes it.
-	MergedCompletions []string `json:"merged_completions,omitempty"`
-	noDigest          bool
+	MergedCompletions   []string `json:"merged_completions,omitempty"`
+	noDigest            bool
+	undeliverableNotice bool
 	// inboxID is the lane inbox row that holds this lane.event whole, set by
 	// receiveInbox. The typed head points at it (laneEventRelayText).
 	inboxID int64

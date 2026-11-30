@@ -1,9 +1,7 @@
 package panewire
 
-// hk 4534: a lane.event addressed to the lane of a job that has ended can never
-// reach a pane, so the sender's row reports it dropped with the job_ended
-// reason instead of leaving it queued. A lane that may still get a pane keeps
-// the queued stage.
+// A lane.event to an ended job is undeliverable only after the pane is proven
+// gone. The inbox keeps unknown and live jobs queued for future routing.
 
 import (
 	"net/http/httptest"
@@ -17,7 +15,7 @@ func TestLaneEventToEndedJobLaneIsUndeliverable(t *testing.T) {
 		stage  string
 		reason string
 	}{
-		{"every job in the lane completed", map[string]*hubJobRecord{"job-x": {AgentLabel: "lane-x", Completed: true}}, laneInboxStageDropped, relayDroppedJobEnded},
+		{"every job in the lane completed and pane gone", map[string]*hubJobRecord{"job-x": {AgentLabel: "lane-x", Completed: true, PaneGone: true}}, laneInboxStageUndeliverable, relayUndeliverableReason},
 		{"a job in the lane is still live", map[string]*hubJobRecord{"job-x": {AgentLabel: "lane-x"}}, laneInboxStageQueued, ""},
 		{"the hub knows no job in the lane", map[string]*hubJobRecord{}, laneInboxStageQueued, ""},
 	}
@@ -64,8 +62,8 @@ func TestLaneEventToEndedJobLaneWithRegisteredRouteIsNotInjected(t *testing.T) {
 	nodeA := pw2Caller{"node-a", "node-a", ackStateNodeAToken}
 	state := deliveryState(t, server, nodeA, "ev-r")
 	reason, _ := state["reason"].(string)
-	if state["stage"] != laneInboxStageDropped || reason != relayDroppedJobEnded {
-		t.Fatalf("stage=%v reason=%q, want dropped job_ended", state["stage"], reason)
+	if state["stage"] != laneInboxStageUndeliverable || reason != relayUndeliverableReason {
+		t.Fatalf("stage=%v reason=%q, want undeliverable job_pane_closed", state["stage"], reason)
 	}
 }
 
@@ -114,8 +112,8 @@ func TestLaneEventToCompletedTakeoverRouteDoesNotFallbackToPredecessor(t *testin
 	}
 	state := deliveryState(t, server, pw2Caller{"node-a", "node-a", ackStateNodeAToken}, "ev-completed-successor")
 	reason, _ := state["reason"].(string)
-	if state["stage"] != laneInboxStageDropped || reason != relayDroppedJobEnded {
-		t.Fatalf("stage=%v reason=%q, want dropped job_ended", state["stage"], reason)
+	if state["stage"] != laneInboxStageUndeliverable || reason != relayUndeliverableReason {
+		t.Fatalf("stage=%v reason=%q, want undeliverable job_pane_closed", state["stage"], reason)
 	}
 }
 
@@ -171,8 +169,8 @@ func TestLaneEventToUnboundRouteOnCompletedJobPaneIsNotInjected(t *testing.T) {
 	}
 	state := deliveryState(t, server, pw2Caller{"node-a", "node-a", ackStateNodeAToken}, "ev-unbound-ended-pane")
 	reason, _ := state["reason"].(string)
-	if state["stage"] != laneInboxStageDropped || reason != relayDroppedJobEnded {
-		t.Fatalf("stage=%v reason=%q, want dropped job_ended", state["stage"], reason)
+	if state["stage"] != laneInboxStageUndeliverable || reason != relayUndeliverableReason {
+		t.Fatalf("stage=%v reason=%q, want undeliverable %s", state["stage"], reason, relayUndeliverableReason)
 	}
 }
 

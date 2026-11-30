@@ -7,13 +7,13 @@ import (
 
 // laneInboxTerminal is shared by retention and replay. Must-ack work completes
 // only on ack; automatic interrupt read-on-insert never completes an item.
-const laneInboxTerminal = `(superseded_at>0 OR acked_at>0 OR (must_ack=0 AND (delivered_at>0 OR (class='inbox' AND read_at>0))))`
+const laneInboxTerminal = `(delivery_stage='undeliverable' OR superseded_at>0 OR acked_at>0 OR (must_ack=0 AND (delivered_at>0 OR (class='inbox' AND read_at>0))))`
 
 // laneInboxSettled is the evidence that the receiver already has an item:
 // superseded, acked, confirmed delivered, or read by the receiver. A read
 // stamped at insert (a non-must-ack interrupt) is not the receiver's read, so
 // it never counts.
-const laneInboxSettled = `(superseded_at>0 OR acked_at>0 OR delivered_at>0 OR (read_at>0 AND (must_ack=1 OR class='inbox')))`
+const laneInboxSettled = `(delivery_stage='undeliverable' OR superseded_at>0 OR acked_at>0 OR delivered_at>0 OR (read_at>0 AND (must_ack=1 OR class='inbox')))`
 
 // settled reports whether the inbox already holds the event key as an item
 // the receiver has been given. An absent item is not settled.
@@ -103,7 +103,8 @@ func (s *laneInboxStore) recordDelivery(key, machine, pane string, now time.Time
 	defer done()
 	where, keys := s.eventKeyPredicate(key)
 	args := append([]any{now.UnixMilli(), laneInboxStageDelivered, machine, pane, now.UnixMilli()}, keys...)
-	_, err := s.db.ExecContext(ctx, s.q(`UPDATE lane_inbox SET delivered_at=CASE WHEN delivered_at=0 THEN ? ELSE delivered_at END,delivery_stage=?,delivery_reason='',delivery_machine=?,delivery_pane=?,delivery_at=? WHERE `+where), args...)
+	args = append(args, laneInboxStageUndeliverable)
+	_, err := s.db.ExecContext(ctx, s.q(`UPDATE lane_inbox SET delivered_at=CASE WHEN delivered_at=0 THEN ? ELSE delivered_at END,delivery_stage=?,delivery_reason='',delivery_machine=?,delivery_pane=?,delivery_at=? WHERE `+where+` AND delivery_stage<>?`), args...)
 	return err
 }
 
@@ -118,8 +119,8 @@ func (s *laneInboxStore) recordStage(key, stage, reason, machine, pane string, n
 	defer done()
 	where, keys := s.eventKeyPredicate(key)
 	args := append([]any{stage, reason, machine, pane, now.UnixMilli()}, keys...)
-	args = append(args, laneInboxStageDelivered)
-	_, err := s.db.ExecContext(ctx, s.q(`UPDATE lane_inbox SET delivery_stage=?,delivery_reason=?,delivery_machine=?,delivery_pane=?,delivery_at=? WHERE `+where+` AND delivery_stage<>?`), args...)
+	args = append(args, laneInboxStageDelivered, laneInboxStageUndeliverable)
+	_, err := s.db.ExecContext(ctx, s.q(`UPDATE lane_inbox SET delivery_stage=?,delivery_reason=?,delivery_machine=?,delivery_pane=?,delivery_at=? WHERE `+where+` AND delivery_stage<>? AND delivery_stage<>?`), args...)
 	return err
 }
 
@@ -131,7 +132,7 @@ func (s *laneInboxStore) recordStageByRelayID(relayID int64, stage, reason, mach
 	}
 	ctx, done := s.op(s.life)
 	defer done()
-	_, err := s.db.ExecContext(ctx, s.q(`UPDATE lane_inbox SET delivery_stage=?,delivery_reason=?,delivery_machine=?,delivery_pane=?,delivery_at=? WHERE relay_id=? AND delivery_stage<>?`), stage, reason, machine, pane, now.UnixMilli(), relayID, laneInboxStageDelivered)
+	_, err := s.db.ExecContext(ctx, s.q(`UPDATE lane_inbox SET delivery_stage=?,delivery_reason=?,delivery_machine=?,delivery_pane=?,delivery_at=? WHERE relay_id=? AND delivery_stage<>? AND delivery_stage<>?`), stage, reason, machine, pane, now.UnixMilli(), relayID, laneInboxStageDelivered, laneInboxStageUndeliverable)
 	return err
 }
 

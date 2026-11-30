@@ -1240,7 +1240,7 @@ func (s *laneInboxStore) makeBatches(now time.Time) error {
 // laneInboxDigestDueQuery is the digest half of makeBatchesDue's scan. Its
 // predicate is what the partial index lane_inbox_digest_pending (hk 6081)
 // covers.
-const laneInboxDigestDueQuery = `SELECT ` + laneInboxColumns + ` FROM lane_inbox WHERE class='interrupt' AND acked_at=0 AND superseded_at=0 AND digest_at>0 AND digest_batch='' AND hold_until=0 ORDER BY id`
+const laneInboxDigestDueQuery = `SELECT ` + laneInboxColumns + ` FROM lane_inbox WHERE class='interrupt' AND acked_at=0 AND superseded_at=0 AND digest_at>0 AND digest_batch='' AND hold_until=0 AND delivery_stage<>'undeliverable' ORDER BY id`
 
 // makeBatchesDue is makeBatches that also returns the earliest time (unix
 // ms) a digest or escalation not yet claimed falls due, or 0 for none. A
@@ -1261,7 +1261,7 @@ func (s *laneInboxStore) makeBatchesDue(now time.Time) (int64, error) {
 		query := laneInboxDigestDueQuery
 		args := []any{}
 		if escalation {
-			query = `SELECT ` + laneInboxColumns + ` FROM lane_inbox WHERE class='inbox' AND read_at=0 AND acked_at=0 AND superseded_at=0 AND due_at>0 AND due_at<=? AND escalation_batch='' ORDER BY id`
+			query = `SELECT ` + laneInboxColumns + ` FROM lane_inbox WHERE class='inbox' AND read_at=0 AND acked_at=0 AND superseded_at=0 AND due_at>0 AND due_at<=? AND escalation_batch='' AND delivery_stage<>'undeliverable' ORDER BY id`
 			args = append(args, now.UnixMilli())
 		}
 		rows, err := tx.QueryContext(ctx, s.q(query), args...)
@@ -1336,7 +1336,7 @@ func (s *laneInboxStore) makeBatchesDue(now time.Time) (int64, error) {
 	// Escalations are selected only once due, so the next one is a separate
 	// read: the earliest deadline of an unread inbox item no batch claims.
 	var next sql.NullInt64
-	if err := tx.QueryRowContext(ctx, s.q(`SELECT min(due_at) FROM lane_inbox WHERE class='inbox' AND read_at=0 AND acked_at=0 AND superseded_at=0 AND due_at>? AND escalation_batch=''`), now.UnixMilli()).Scan(&next); err != nil {
+	if err := tx.QueryRowContext(ctx, s.q(`SELECT min(due_at) FROM lane_inbox WHERE class='inbox' AND read_at=0 AND acked_at=0 AND superseded_at=0 AND due_at>? AND escalation_batch='' AND delivery_stage<>'undeliverable'`), now.UnixMilli()).Scan(&next); err != nil {
 		return 0, err
 	}
 	if next.Valid {
@@ -1377,8 +1377,8 @@ const laneInboxBatchPageLimit = 100
 const laneInboxPendingBatchesQuery = `SELECT id,lane,text,
  (SELECT count(*) FROM lane_inbox i WHERE i.digest_batch<>'' AND i.digest_batch=b.id)
  +(SELECT count(*) FROM lane_inbox i WHERE i.escalation_batch<>'' AND i.escalation_batch=b.id AND i.digest_batch<>b.id),
- (SELECT count(*) FROM lane_inbox i WHERE i.digest_batch<>'' AND i.digest_batch=b.id AND i.acked_at=0 AND i.superseded_at=0 AND (i.escalation_batch<>b.id OR i.read_at=0))
- +(SELECT count(*) FROM lane_inbox i WHERE i.escalation_batch<>'' AND i.escalation_batch=b.id AND i.digest_batch<>b.id AND i.acked_at=0 AND i.superseded_at=0 AND i.read_at=0)
+ (SELECT count(*) FROM lane_inbox i WHERE i.digest_batch<>'' AND i.digest_batch=b.id AND i.acked_at=0 AND i.superseded_at=0 AND i.delivery_stage<>'undeliverable' AND (i.escalation_batch<>b.id OR i.read_at=0))
+ +(SELECT count(*) FROM lane_inbox i WHERE i.escalation_batch<>'' AND i.escalation_batch=b.id AND i.digest_batch<>b.id AND i.acked_at=0 AND i.superseded_at=0 AND i.read_at=0 AND i.delivery_stage<>'undeliverable')
  FROM lane_inbox_batches b WHERE sent=0 AND NOT EXISTS (SELECT 1 FROM lane_inbox_batch_quarantine q WHERE q.batch_id=b.id) ORDER BY `
 
 func (s *laneInboxStore) pendingBatches() ([]laneInboxBatch, error) {

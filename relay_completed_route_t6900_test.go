@@ -93,13 +93,13 @@ func TestRecordedPaneCloseEndsCompletedJobRoute(t *testing.T) {
 		t.Fatalf("a closed pane took a lane event: result=%+v injections=%d", result, len(agent.relays))
 	}
 	state := deliveryState(t, server, pw2Caller{"node-a", "node-a", ackStateNodeAToken}, "ev-closed")
-	if reason, _ := state["reason"].(string); state["stage"] != laneInboxStageDropped || reason != relayDroppedJobEnded {
-		t.Fatalf("stage=%v reason=%q, want dropped job_ended", state["stage"], reason)
+	if reason, _ := state["reason"].(string); state["stage"] != laneInboxStageUndeliverable || reason != relayUndeliverableReason {
+		t.Fatalf("stage=%v reason=%q, want undeliverable job_pane_closed", state["stage"], reason)
 	}
 }
 
 // The job's agent is not on the route's pane. Each case ends the route, so the
-// event is dropped job_ended and the pane gets no injection.
+// event is undeliverable only when a fresh, complete snapshot proves the pane gone.
 func TestCompletedRouteEndedWhenJobAgentDoesNotHoldPane(t *testing.T) {
 	cases := []struct {
 		name string
@@ -133,17 +133,20 @@ func TestCompletedRouteEndedWhenJobAgentDoesNotHoldPane(t *testing.T) {
 				t.Fatalf("a pane the job's agent does not hold took a lane event: result=%+v injections=%d", result, len(agent.relays))
 			}
 			state := deliveryState(t, server, pw2Caller{"node-a", "node-a", ackStateNodeAToken}, "ev-not-held")
-			if reason, _ := state["reason"].(string); state["stage"] != laneInboxStageDropped || reason != relayDroppedJobEnded {
-				t.Fatalf("stage=%v reason=%q, want dropped job_ended", state["stage"], reason)
+			wantStage, wantReason := laneInboxStageUndeliverable, relayUndeliverableReason
+			if test.name == "the snapshot is stale" || test.name == "the snapshot is truncated" {
+				wantStage, wantReason = laneInboxStageQueued, ""
+			}
+			if reason, _ := state["reason"].(string); state["stage"] != wantStage || reason != wantReason {
+				t.Fatalf("stage=%v reason=%q, want %s %q", state["stage"], reason, wantStage, wantReason)
 			}
 		})
 	}
 }
 
 // A registered route whose node has no live agent resolves to no route, which
-// the route-less drop handles as before: the completed job's event is dropped
-// job_ended, as it was before hk 6900.
-func TestCompletedRouteWithoutLiveAgentIsDroppedAsBefore(t *testing.T) {
+// the route-less relay keeps the row queued because the pane is still present.
+func TestCompletedRouteWithoutLiveAgentKeepsQueuedRowWithoutPaneProof(t *testing.T) {
 	jobs := map[string]*hubJobRecord{"job-x": {HubActiveJob: HubActiveJob{JobID: "job-x", AgentLabel: "lane-a", Pane: "live-pane"}, Node: "node-a", Completed: true}}
 	h, server, agent := relayRegisteredRouteHub(t, t6900Route("lane-a", "job-x"), jobs)
 	h.mu.Lock()
@@ -154,8 +157,8 @@ func TestCompletedRouteWithoutLiveAgentIsDroppedAsBefore(t *testing.T) {
 		t.Fatalf("a route with no live agent routed: %+v", result)
 	}
 	state := deliveryState(t, server, pw2Caller{"node-a", "node-a", ackStateNodeAToken}, "ev-no-agent")
-	if reason, _ := state["reason"].(string); state["stage"] != laneInboxStageDropped || reason != relayDroppedJobEnded {
-		t.Fatalf("stage=%v reason=%q, want dropped job_ended", state["stage"], reason)
+	if reason, _ := state["reason"].(string); state["stage"] != laneInboxStageQueued || reason != "" {
+		t.Fatalf("stage=%v reason=%q, want queued without reason", state["stage"], reason)
 	}
 }
 
