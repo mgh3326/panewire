@@ -44,19 +44,43 @@ func capabilityProbeStateOf(report HubCapabilityProbe) string {
 	return capabilityProbeFail
 }
 
+// hubProbeReport is a node's report as the hub holds it: the report, and the
+// hub's time of first receipt of this exact result. The receipt time, not the
+// node's clock alone, ages the report (capabilityProbeEffectiveTime).
+type hubProbeReport struct {
+	report HubCapabilityProbe
+	seen   time.Time
+}
+
+// capabilityProbeEffectiveTime is the time a report is aged from: the earlier of
+// the node's probe time and the hub's receipt. A node clock ahead of the hub
+// cannot push a failure's expiry past two hours from when the hub first received
+// it, and a resend of the same result keeps its first receipt time.
+func capabilityProbeEffectiveTime(entry hubProbeReport) time.Time {
+	if entry.seen.Before(entry.report.At) {
+		return entry.seen
+	}
+	return entry.report.At
+}
+
 // observeCapabilityProbesLocked stores a node's probe reports and answers the
 // state changes to announce. The list a node sends replaces the last one; a nil
 // list is no news and changes nothing. A capability seen for the first time is
 // announced only when it fails, since a passing probe is the normal state. After
 // that, every change is announced once and a repeat of the same state is not.
 // The caller holds h.mu.
-func (h *HubServer) observeCapabilityProbesLocked(record *hubNodeRecord, reports []HubCapabilityProbe) []capabilityProbeFlip {
+func (h *HubServer) observeCapabilityProbesLocked(record *hubNodeRecord, reports []HubCapabilityProbe, received time.Time) []capabilityProbeFlip {
 	if reports == nil {
 		return nil
 	}
-	next := make(map[string]HubCapabilityProbe, len(reports))
+	next := make(map[string]hubProbeReport, len(reports))
 	for _, report := range reports {
-		next[report.Capability] = report
+		entry := hubProbeReport{report: report, seen: received}
+		// The same result sent again keeps the receipt time it first had.
+		if prev, ok := record.capabilityProbes[report.Capability]; ok && sameProbeResult(prev.report, report) {
+			entry.seen = prev.seen
+		}
+		next[report.Capability] = entry
 	}
 	record.capabilityProbes = next
 	if h.capabilityProbeSeen == nil {
@@ -64,7 +88,7 @@ func (h *HubServer) observeCapabilityProbesLocked(record *hubNodeRecord, reports
 	}
 	var flips []capabilityProbeFlip
 	for _, name := range slices.Sorted(maps.Keys(next)) {
-		report := next[name]
+		report := next[name].report
 		state := capabilityProbeStateOf(report)
 		key := record.machineID + "\x00" + name
 		last, seen := h.capabilityProbeSeen[key]
@@ -105,18 +129,25 @@ func (h *HubServer) noticeCapabilityProbeFlips(flips []capabilityProbeFlip) {
 
 // capabilityProbeReasonsLocked is one probe_failed token for each capability
 // whose latest report on this node failed and is at most capabilityProbeMaxAge
-// old. A passing or stale report adds nothing. The caller holds h.mu.
+// old by capabilityProbeEffectiveTime. A passing or stale report adds nothing.
+// The caller holds h.mu.
 func capabilityProbeReasonsLocked(record *hubNodeRecord, now time.Time) []string {
 	if record == nil {
 		return nil
 	}
 	var out []string
 	for _, name := range slices.Sorted(maps.Keys(record.capabilityProbes)) {
-		report := record.capabilityProbes[name]
-		if report.OK || now.Sub(report.At) > capabilityProbeMaxAge {
+		entry := record.capabilityProbes[name]
+		report := entry.report
+		if report.OK || now.Sub(capabilityProbeEffectiveTime(entry)) > capabilityProbeMaxAge {
 			continue
 		}
 		out = append(out, fleet.ProbeFailedToken(report.Capability, report.RC, report.At))
 	}
 	return out
+}
+
+// sameProbeResult reports whether two reports carry the same result.
+func sameProbeResult(a, b HubCapabilityProbe) bool {
+	return a.Capability == b.Capability && a.OK == b.OK && a.RC == b.RC && a.At.Equal(b.At)
 }

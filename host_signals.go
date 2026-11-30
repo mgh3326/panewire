@@ -199,7 +199,7 @@ func (h *HubServer) observeHostSignalsLocked(record *hubNodeRecord, signals *Hub
 		}
 		record.powerSource, record.powerAt = signals.PowerSource, received
 	}
-	return h.observeCapabilityProbesLocked(record, signals.CapabilityProbes)
+	return h.observeCapabilityProbesLocked(record, signals.CapabilityProbes, received)
 }
 
 // queueFeatures tells a node once per connection what this hub understands. It

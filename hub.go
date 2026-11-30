@@ -284,7 +284,7 @@ type hubNodeRecord struct {
 	powerAt     time.Time
 	// capabilityProbes is the node's latest probe reports by capability
 	// (capability_probe_hub.go).
-	capabilityProbes map[string]HubCapabilityProbe
+	capabilityProbes map[string]hubProbeReport
 	// readiness is the last readiness report (hub_readiness.go); nil until
 	// the node sends one, which publishes readiness_unknown.
 	readiness   *fleet.Readiness
@@ -2472,7 +2472,7 @@ func (h *HubServer) connect(machineID, version, remoteAddr string, agent *hubAge
 	var previousSnapshot *hubSessionSnapshotRecord
 	var previousReadiness *fleet.Readiness
 	var previousReadinessAt time.Time
-	var previousProbes map[string]HubCapabilityProbe
+	var previousProbes map[string]hubProbeReport
 	var previousCapabilities map[string]bool
 	h.mu.Lock()
 	var existing *hubNodeRecord

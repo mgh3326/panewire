@@ -175,8 +175,8 @@ func TestCapabilityProbeFailedReportReachesPlacementAsAToken(t *testing.T) {
 			hub, policy, now := powerTestHub(t)
 			at := now.Add(-tc.age)
 			if !tc.noRep {
-				hub.nodes["mac-work"].capabilityProbes = map[string]HubCapabilityProbe{
-					"unity": {Capability: "unity", OK: tc.ok, RC: 68, At: at},
+				hub.nodes["mac-work"].capabilityProbes = map[string]hubProbeReport{
+					"unity": {report: HubCapabilityProbe{Capability: "unity", OK: tc.ok, RC: 68, At: at}, seen: at},
 				}
 			}
 			candidate := powerReason(t, hub, policy, now, "mac-work")
@@ -201,8 +201,8 @@ func TestCapabilityProbeFailedReportReachesPlacementAsAToken(t *testing.T) {
 // acceptance and usability checks still pass it for work that does not need it.
 func TestCapabilityProbeNamedLikeARefusalDoesNotRefuseTheHost(t *testing.T) {
 	hub, policy, now := powerTestHub(t)
-	hub.nodes["mac-work"].capabilityProbes = map[string]HubCapabilityProbe{
-		"not_accepting": {Capability: "not_accepting", OK: false, RC: 68, At: now.Add(-time.Minute)},
+	hub.nodes["mac-work"].capabilityProbes = map[string]hubProbeReport{
+		"not_accepting": {report: HubCapabilityProbe{Capability: "not_accepting", OK: false, RC: 68, At: now.Add(-time.Minute)}, seen: now},
 	}
 	candidate := powerReason(t, hub, policy, now, "mac-work")
 	if !candidate.accepting || !placementUsable(candidate, policy, "hub-only") {
@@ -210,6 +210,32 @@ func TestCapabilityProbeNamedLikeARefusalDoesNotRefuseTheHost(t *testing.T) {
 	}
 	if !strings.Contains(candidate.Reason, fleet.CapabilityProbeFailed) {
 		t.Fatalf("reason=%q lost the probe token", candidate.Reason)
+	}
+}
+
+// The hub ages a failure from its own receipt when the node's clock is ahead, and
+// a resend of the same result does not extend it: two hours from first receipt.
+func TestCapabilityProbeLifetimeIsFromFirstReceipt(t *testing.T) {
+	hub, policy, now := powerTestHub(t)
+	failing := func(at time.Time) []HubCapabilityProbe {
+		return []HubCapabilityProbe{{Capability: "unity", OK: false, RC: 68, At: at}}
+	}
+	hub.mu.Lock()
+	hub.observeHostSignalsLocked(hub.nodes["mac-work"], &HubHostSignals{CapabilityProbes: failing(now.AddDate(1, 0, 0))}, now)
+	hub.mu.Unlock()
+	if candidate := powerReason(t, hub, policy, now, "mac-work"); !strings.Contains(candidate.Reason, fleet.CapabilityProbeFailed) {
+		t.Fatalf("a failure from a clock a year ahead is not shown at receipt: %q", candidate.Reason)
+	}
+	// The same result resent an hour later keeps its first receipt.
+	hub.mu.Lock()
+	hub.observeHostSignalsLocked(hub.nodes["mac-work"], &HubHostSignals{CapabilityProbes: failing(now.AddDate(1, 0, 0))}, now.Add(time.Hour))
+	hub.mu.Unlock()
+	later := now.Add(capabilityProbeMaxAge + time.Minute)
+	if candidate := powerReason(t, hub, policy, now, "mac-work"); !strings.Contains(candidate.Reason, fleet.CapabilityProbeFailed) {
+		t.Fatalf("setup: reason=%q", candidate.Reason)
+	}
+	if candidate := powerReason(t, hub, policy, later, "mac-work"); strings.Contains(candidate.Reason, fleet.CapabilityProbeFailed) {
+		t.Fatalf("a resent result extended the failure past two hours from first receipt: %q", candidate.Reason)
 	}
 }
 
@@ -255,7 +281,7 @@ func TestCapabilityProbeNoticesOnlyStateChanges(t *testing.T) {
 	// token still stands.
 	hub.mu.Lock()
 	hub.observeHostSignalsLocked(hub.nodes["mac-work"], &HubHostSignals{PowerSource: powerSourceAC}, now)
-	kept := hub.nodes["mac-work"].capabilityProbes["unity"]
+	kept := hub.nodes["mac-work"].capabilityProbes["unity"].report
 	hub.mu.Unlock()
 	if kept.OK || kept.RC != 68 {
 		t.Fatalf("a heartbeat without probes changed the report: %+v", kept)
