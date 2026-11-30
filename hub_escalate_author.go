@@ -82,7 +82,7 @@ type hubEscalateAuthorResult struct {
 	// ExpiresAt is set on a deferred answer (code "deferred", rc 124): the RFC
 	// 3339 UTC time the owed step lapses, 24 h after the first call for its
 	// (task, PR). Reason then names the deferral: busy, dirty, unpushed,
-	// waiting or pane_changed.
+	// waiting, pane_changed or placement.
 	ExpiresAt string `json:"expires_at,omitempty"`
 }
 
@@ -161,8 +161,9 @@ func (r hubEscalateAuthorRequest) refusal() string {
 // can be checked is checked before the old pane is touched: the successor's
 // submission, the rung, the pane and the worktree. A refusal before the pane
 // close changes nothing and the PR goes on to its next round. A busy author, a
-// dirty or unpushed worktree and a close the node refused on a prompt or a
-// changed pane defer the step instead (escalateAuthor, hub_escalate_author_deferred.go).
+// dirty or unpushed worktree, a close the node refused on a prompt or a changed
+// pane, and a placement the quota gate refused for now defer the step instead
+// (escalateAuthor, hub_escalate_author_deferred.go).
 // A refusal after the close (a successor that does not place, a claim the store
 // refuses, a record that cannot be written) has ended the author; it carries
 // AuthorEnded, and a replay of the same (job, round) finishes a step that
@@ -468,6 +469,12 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			return cancel(code, why)
 		}
 		if err := h.planLadderSuccessor(ctx, next); err != nil {
+			// The quota gate's busy-account refusal is for now: the step is owed
+			// and the sweep plans the same rung again (the CLI picked it). Any
+			// other placement refusal is final.
+			if strings.Contains(err.Error(), accountBusyNearWeeklyLimit) {
+				return deferCancel(deferReasonPlacement, false)
+			}
 			code, why := escalateAuthorPlanRefusal(err)
 			return cancel(code, why)
 		}

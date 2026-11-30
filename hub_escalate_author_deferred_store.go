@@ -16,8 +16,12 @@ import (
 const (
 	// ladderDeferralWaiting is an owed step the hub re-checks on every sweep.
 	ladderDeferralWaiting = "waiting"
-	// ladderDeferralEnded is a step that ended unlanded; FinalCode names why and
-	// every later call for the same (task, PR) answers that code.
+	// ladderDeferralNotice is a step that ended unlanded: FinalCode is fixed and
+	// stored before the owner's event is sent. The row becomes ended once the
+	// event is recorded, so a restart in between sends the same event again.
+	ladderDeferralNotice = "notice"
+	// ladderDeferralEnded is a step that ended unlanded and whose owner notice is
+	// recorded; FinalCode names why and a later call for the same job answers it.
 	ladderDeferralEnded = "ended"
 )
 
@@ -29,10 +33,11 @@ type ladderDeferral struct {
 	Round   int
 	Request hubEscalateAuthorRequest
 	State   string
-	// FinalCode is the code the ended step answers with (ended rows only).
+	// FinalCode is the code the ended step answers with (notice and ended rows).
 	FinalCode string
 	// Reason is the last deferral reason (busy, dirty, unpushed, waiting,
-	// pane_changed), or the last reason seen when the step ended.
+	// pane_changed, placement). Once the step ends it holds the reason the step
+	// ended with, which is the text of its owner notice.
 	Reason  string
 	FirstMS int64
 	LastMS  int64
@@ -66,11 +71,12 @@ func (s *laneInboxStore) ladderDeferralFor(parent context.Context, taskID, pr st
 	return deferral, true, nil
 }
 
-// waitingLadderDeferrals lists the owed steps the sweep re-checks.
-func (s *laneInboxStore) waitingLadderDeferrals(parent context.Context) ([]ladderDeferral, error) {
+// openLadderDeferrals lists the rows the sweep works on: owed steps it re-checks,
+// and ended steps whose owner notice is still owed.
+func (s *laneInboxStore) openLadderDeferrals(parent context.Context) ([]ladderDeferral, error) {
 	ctx, done := s.op(parent)
 	defer done()
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+ladderDeferralColumns+` FROM ladder_deferred_steps WHERE state=? ORDER BY first_ms,task_id,pr`), ladderDeferralWaiting)
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+ladderDeferralColumns+` FROM ladder_deferred_steps WHERE state IN (?,?) ORDER BY first_ms,task_id,pr`), ladderDeferralWaiting, ladderDeferralNotice)
 	if err != nil {
 		return nil, err
 	}

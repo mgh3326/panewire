@@ -411,7 +411,7 @@ func TestEscalateAuthorDeferredRowSurvivesARestart(t *testing.T) {
 	if got.Reason != "dirty" || !got.Prompted || got.FirstMS != 1000 || got.Request.Round != 5 || got.Request.Findings != "[]" {
 		t.Fatalf("the restarted row differs: %+v", got)
 	}
-	pending, err := reopened.waitingLadderDeferrals(t.Context())
+	pending, err := reopened.openLadderDeferrals(t.Context())
 	if err != nil || len(pending) != 1 {
 		t.Fatalf("the sweep must find the owed step after a restart: %d %v", len(pending), err)
 	}
