@@ -226,6 +226,10 @@ type paneSweepEnd struct {
 	// due: the pass closes the pane because its close deadline passed, not
 	// on an idle pane's early close.
 	due bool
+	// prChecked: the open-PR check ran over the task's change list and found
+	// nothing to keep the pane (paneSweepPRCheck), so a completed author's close
+	// notice may say that no open PR matched (hk 7510).
+	prChecked bool
 }
 
 // paneSweepTaskEnd judges a task by its category; the explicit state names
@@ -742,7 +746,8 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 		// (hk 3383), and a --keep pane never waits. A replaced job never
 		// waits: the successor owns the PR (paneSweepWaitsOnPR).
 		if !j.Keep && paneSweepTaskRole(j) && paneSweepWaitsOnPR(j) {
-			if reason, number := s.paneSweepPRKeep(ctx, a, j, task, taskErr, prs); reason != "" {
+			reason, number, checked := s.paneSweepPRCheck(ctx, a, j, task, taskErr, prs)
+			if reason != "" {
 				attrs := []any{"job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", reason}
 				if number > 0 {
 					attrs = append(attrs, "pr", number)
@@ -756,6 +761,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 				}
 				continue
 			}
+			end.prChecked = checked
 		}
 		end.due = due
 		attempt := s.closePane(ctx, a, j, task, end, agents, now)
@@ -867,18 +873,27 @@ func (s *TaskPaneSweeper) readPRs(ctx context.Context, task string) paneSweepPRR
 // of one (paneSweepDescendantPR); a recorded head git cannot judge keeps the
 // pane as pr_state_unknown, never as "no open PR" (hk 7498).
 func (s *TaskPaneSweeper) paneSweepPRKeep(ctx context.Context, a *App, j Job, task string, taskErr error, cache map[string]paneSweepPRRead) (reason string, number int) {
+	reason, number, _ = s.paneSweepPRCheck(ctx, a, j, task, taskErr, cache)
+	return reason, number
+}
+
+// paneSweepPRCheck is paneSweepPRKeep, and also reports whether the open-PR
+// check ran over the task's change list (checked). A close the check never ran
+// for (a --keep job, a job with no worktree or no task) must not tell its owner
+// that no open PR matched (announceCompletedAuthorClose, hk 7510).
+func (s *TaskPaneSweeper) paneSweepPRCheck(ctx context.Context, a *App, j Job, task string, taskErr error, cache map[string]paneSweepPRRead) (reason string, number int, checked bool) {
 	cwd := str(j.Receipt, "cwd")
 	if cwd == "" {
 		// No worktree: nothing it could have an open PR on.
-		return "", 0
+		return "", 0, false
 	}
 	if taskErr != nil {
-		return "pr_state_unknown", 0
+		return "pr_state_unknown", 0, false
 	}
 	if task == "" {
 		// No task, and no parent named: hk links PRs to a task, so there is no
 		// change list to wait on.
-		return "", 0
+		return "", 0, false
 	}
 	read, known := cache[task]
 	if !known {
@@ -886,17 +901,18 @@ func (s *TaskPaneSweeper) paneSweepPRKeep(ctx context.Context, a *App, j Job, ta
 		cache[task] = read
 	}
 	if read.err != nil {
-		return "pr_state_unknown", 0
+		return "pr_state_unknown", 0, false
 	}
 	if !paneSweepHasOpenPR(read.changes) {
-		return "", 0
+		return "", 0, true
 	}
 	heads, ok := paneSweepHeads(ctx, a, cwd)
 	if !ok {
-		return "pr_state_unknown", 0
+		return "pr_state_unknown", 0, true
 	}
-	if number, open := paneSweepOpenPR(read.changes, heads); open {
-		return "open_pr", number
+	changes := paneSweepNamedPR(j, read.changes)
+	if number, open := paneSweepOpenPR(changes, heads); open {
+		return "open_pr", number, true
 	}
 	// hk records a change's head when it polls the PR, so the head it holds
 	// trails a push: a worktree that pushed since is still on that change
@@ -905,13 +921,52 @@ func (s *TaskPaneSweeper) paneSweepPRKeep(ctx context.Context, a *App, j Job, ta
 	ancestor := func(recorded, head string) paneSweepAncestry {
 		return paneSweepIsAncestor(ctx, a, cwd, recorded, head)
 	}
-	switch number, ancestry := paneSweepDescendantPR(read.changes, heads, origin, ancestor); ancestry {
+	switch number, ancestry := paneSweepDescendantPR(changes, heads, origin, ancestor); ancestry {
 	case paneSweepAncestorYes:
-		return "open_pr", number
+		return "open_pr", number, true
 	case paneSweepAncestorUnknown:
-		return "pr_state_unknown", 0
+		return "pr_state_unknown", 0, true
 	}
-	return "", 0
+	return "", 0, true
+}
+
+// paneSweepNamedPR is the change list the open-PR match runs over. A job that
+// joined a PR (job.joined names its number) and whose change is open in the
+// list is matched to that change only: a branch merely based on another open
+// PR's head (a stacked branch) cannot be kept by that other PR (#983 review,
+// hk 7510). A job that names no open PR of its own keeps the whole list, so the
+// hk 7498 ancestry rule still applies to it.
+func paneSweepNamedPR(j Job, changes []PRChange) []PRChange {
+	pr, _ := joinedPR(j)
+	n := prNumber(pr)
+	if n == 0 {
+		return changes
+	}
+	// A PR number is unique only within its repository: the joined URL names
+	// the job's repository, and a change of another repository with the same
+	// number is not the job's PR (hk 7510 review).
+	repo := prRepoName(pr)
+	for _, c := range changes {
+		if c.Number != n || !strings.EqualFold(c.State, "open") {
+			continue
+		}
+		if repo != "" && strings.TrimSpace(c.Repo) != "" && !strings.EqualFold(strings.TrimSpace(c.Repo), repo) {
+			continue
+		}
+		return []PRChange{c}
+	}
+	return changes
+}
+
+// prRepoName is the OWNER/NAME a joined PR URL names (…/OWNER/NAME/pull/N), ""
+// for a bare number or a URL with no repository path.
+func prRepoName(pr string) string {
+	pr = strings.TrimSuffix(strings.TrimSpace(pr), "/")
+	i := strings.LastIndex(pr, "/pull/")
+	if i < 0 {
+		return ""
+	}
+	return originRepoName(pr[:i])
 }
 
 // paneSweepHasOpenPR reports whether any change in the list is in open state.
@@ -1518,6 +1573,21 @@ func (a *App) announceReplacedClose(ctx context.Context, j Job, successor string
 	}
 }
 
+// completedAuthorCloseBasis says what the sweep checked before it closed a
+// completed author's pane, for the owner's notice: the open-PR match ran over
+// the task's changes and found none (end.prChecked), or it did not run. The
+// sweep never checks a --keep job's PRs, and a job with no worktree or no task
+// has nothing to check (hk 7510).
+func completedAuthorCloseBasis(j Job, end paneSweepEnd) string {
+	switch {
+	case end.prChecked:
+		return "no open PR matched its worktree"
+	case j.Keep:
+		return "--keep day deadline, open PRs not checked"
+	}
+	return "no worktree or task, open PRs not checked"
+}
+
 // announceCompletedAuthorClose tells the job's owner lane, with one info line
 // keyed by the job and its pane (so a repeat is one event), that the sweep
 // closed a completed author's pane while its task is live, and where its last
@@ -1537,8 +1607,8 @@ func (a *App) announceCompletedAuthorClose(ctx context.Context, j Job, task stri
 	if task != "" {
 		subject += " (task " + task + ")"
 	}
-	text := fmt.Sprintf("[panewire] closed pane %s of completed author %s on %s: reason=%s, no open PR matched its worktree; last screen: %s",
-		j.Pane, subject, host, end.reason, strings.Join(screenAt, " and "))
+	text := fmt.Sprintf("[panewire] closed pane %s of completed author %s on %s: reason=%s, %s; last screen: %s",
+		j.Pane, subject, host, end.reason, completedAuthorCloseBasis(j, end), strings.Join(screenAt, " and "))
 	eventID := "completed-author-close-" + j.ID + "-" + strings.ReplaceAll(j.Pane, ":", "-")
 	r := a.call(ctx, "panewire", ownerInfoEmitArgs(j.Owner, eventID, filepath.Dir(a.Jobs), text, j.ID, "completed_author_close")...)
 	if err := check(r, "completed author close notice"); err != nil {

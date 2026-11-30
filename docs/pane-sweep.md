@@ -123,7 +123,14 @@ fork), but a head of such a change that git cannot judge does not make the
 answer unknown. A recorded head that
 is neither equal nor an ancestor (another branch's PR, or a force-push that
 rewrote the history) is not the worktree's; for a force-push only the revive
-keeps the pane. A completed
+keeps the pane. A job that joined its own PR (`job.joined` names its number)
+is matched to that change only, while that change is open: a branch merely
+based on another open PR's head (a stacked branch) is not kept by that PR
+(hk 7510). A job that names no open PR of its own keeps the whole change list,
+so the ancestry rule above applies to it. Git and hk cannot tell such a stacked
+branch from a worktree pushed past its own PR's head (hk holds no head ref), so
+a stacked branch with no joined record stays kept while the PR it is based on
+is open. A completed
 fix author's task is its parent's; if a named parent cannot resolve to a task,
 its pane stays with the owner. A task's change list is read at most once per pass.
 
@@ -257,7 +264,11 @@ A completed author's pane closed on its deadline while its task is still live
 tells the job's owner lane once, after `herdr pane close` succeeded: one info
 lane event (event id `completed-author-close-<job>-<pane>`, cause
 `completed_author_close`) naming the job, its task, the pane, the reason and
-where the last screen was saved (only the places it was). An idle pane's early
+where the last screen was saved (only the places it was). The reason names
+what was checked: `no open PR matched its worktree` only when the open-PR
+match ran over the task's changes; a `--keep` pane closed at its day deadline
+says `--keep day deadline, open PRs not checked`, and a job with no worktree or
+no task says `no worktree or task, open PRs not checked` (hk 7510). An idle pane's early
 close sends nothing, and a job a successor names gets the replaced close's
 notice instead. It is built with the same owner-notice arguments as
 the replaced close (`ownerInfoEmitArgs`), so the hub applies the job's
