@@ -252,6 +252,23 @@ func TestDoneResultStrictRepairsClaimedFromReceipt(t *testing.T) {
 	}
 }
 
+// The repair is the job's only spawned write, so it carries the claim's
+// --parent-job link: the pane sweep walks parent_job and takes a record without
+// one as unresolved, never as a root (hk 7573, #989 review).
+func TestDoneResultStrictRepairKeepsTheParentJob_hk7573(t *testing.T) {
+	a, _, h, _, report, result := strictDoneFixture(t, "claimed")
+	putEvent(t, a, "j", "job.claim", map[string]any{"owner_lane": "owner", "parent_lane": "parent", "task_id": "42", "role": "reviewer", "task_inherited_from": "parent-job"})
+	if err := strictDone(t, a, report, result); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.putBodies) != 3 || h.putBodies[1]["state"] != "spawned" || h.putBodies[1]["parent_job"] != "parent-job" {
+		t.Fatalf("PUT bodies=%v, want the spawned repair to carry parent_job", h.putBodies)
+	}
+	if str(h.record(t, "j"), "parent_job") != "parent-job" {
+		t.Fatalf("record=%v, want parent_job kept", h.record(t, "j"))
+	}
+}
+
 func TestDoneResultStrictReadsBackAmbiguousSpawnRepair(t *testing.T) {
 	a, _, h, _, report, result := strictDoneFixture(t, "claimed")
 	h.dropSpawnedAfterCommit = true

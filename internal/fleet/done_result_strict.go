@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
 	"time"
@@ -284,18 +285,32 @@ func localSpawnRepair(receipt map[string]any) (map[string]any, bool) {
 	if pane := str(receipt, "pane_id"); pane != "" {
 		fields["pane_id"] = pane
 	}
+	// The repaired record is the job's only spawned write, so it keeps the
+	// --parent-job link the sweep walks (boundToAncestor, hk 7573).
+	if parent := str(receipt, "parent_job"); parent != "" {
+		fields["parent_job"] = parent
+	}
 	return fields, true
 }
 
+// spawnReceiptForRepair is the current attempt's job.spawned receipt, with the
+// claim's task_inherited_from as parent_job, or nil when the attempt ended.
 func spawnReceiptForRepair(events []Event) map[string]any {
 	var receipt map[string]any
+	parent := ""
 	for _, event := range events {
 		switch event.Kind {
+		case "job.claim", "job.claimed", "job.reclaim":
+			parent = str(event.Payload, "task_inherited_from")
 		case "job.spawned":
 			receipt = event.Payload
 		case "job.lost", "job.revoked", "job.reaped":
 			receipt = nil
 		}
+	}
+	if receipt != nil && parent != "" {
+		receipt = maps.Clone(receipt)
+		receipt["parent_job"] = parent
 	}
 	return receipt
 }
