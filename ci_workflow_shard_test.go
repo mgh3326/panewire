@@ -159,10 +159,9 @@ func TestReleaseReusesMainCIAndRequiresFallbackTests(t *testing.T) {
 	jobs := readWorkflowJobs(t, ".github/workflows/release.yml")
 	for _, name := range []string{"test", "test-shard"} {
 		job := jobs[name]
-		if !strings.Contains(job.If, "always()") ||
-			!strings.Contains(job.If, "needs.gate.result != 'success'") ||
-			!strings.Contains(job.If, "(vars.PANEWIRE_RELEASE_GATE_CONTEXT || 'ci-ok') != 'ci-ok'") {
-			t.Errorf("%s must run when ci-ok evidence is absent, including a skipped gate: %s", name, job.If)
+		if !strings.Contains(job.If, "!cancelled()") ||
+			!strings.Contains(job.If, "needs.gate.outputs.reuse_ci_tests != 'true'") {
+			t.Errorf("%s must run when verified main-CI evidence is absent, including a skipped gate: %s", name, job.If)
 		}
 	}
 
@@ -172,18 +171,29 @@ func TestReleaseReusesMainCIAndRequiresFallbackTests(t *testing.T) {
 			t.Errorf("publish must list %s so the fallback path can inspect its result", need)
 		}
 	}
-	if !strings.Contains(publish.If, "always()") ||
+	if !strings.Contains(publish.If, "!cancelled()") ||
 		!strings.Contains(publish.If, "needs.gate.result != 'failure'") ||
 		!strings.Contains(publish.If, "needs.build.result == 'success'") {
 		t.Fatalf("publish must evaluate skipped dependencies and require a successful gate/build: %s", publish.If)
 	}
-	ciOKPath := "needs.gate.result == 'success' && (vars.PANEWIRE_RELEASE_GATE_CONTEXT || 'ci-ok') == 'ci-ok'"
-	fallbackPath := "needs.test.result == 'success' && needs.test-shard.result == 'success'"
-	if !strings.Contains(publish.If, ciOKPath) {
-		t.Errorf("publish must let successful ci-ok evidence replace both release test results: %s", publish.If)
+	combinedPath := "(needs.gate.outputs.reuse_ci_tests == 'true' || (needs.test.result == 'success' && needs.test-shard.result == 'success'))"
+	if !strings.Contains(publish.If, combinedPath) {
+		t.Fatalf("publish must use verified ci-ok evidence OR require both fallback test jobs: %s", publish.If)
 	}
-	if !strings.Contains(publish.If, fallbackPath) {
-		t.Errorf("publish must require both release test jobs without ci-ok evidence: %s", publish.If)
+	for _, tc := range []struct {
+		name                            string
+		reuse, test, shard, wantPublish bool
+	}{
+		{"verified main CI; release tests skipped", true, false, false, true},
+		{"gate skipped; both tests pass", false, true, true, true},
+		{"gate skipped; test fails", false, false, true, false},
+		{"gate skipped; shard fails", false, true, false, false},
+		{"gate skipped; both tests skipped", false, false, false, false},
+	} {
+		got := tc.reuse || (tc.test && tc.shard)
+		if got != tc.wantPublish {
+			t.Errorf("publish outcome for %s = %t, want %t", tc.name, got, tc.wantPublish)
+		}
 	}
 }
 

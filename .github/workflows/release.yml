@@ -39,8 +39,11 @@ jobs:
     # `ci-ok`). Pull requests keep their fast build: they have no main stage.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    outputs:
+      reuse_ci_tests: ${{ steps.main-stage.outputs.reuse_ci_tests }}
     steps:
       - name: Wait for the main-stage gate
+        id: main-stage
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.sha }}
@@ -50,14 +53,32 @@ jobs:
           # gate_read prints "success ..." or "failure ..." for CONTEXT on SHA,
           # and nothing while the verdict is pending or the API read failed.
           # An empty or failed read is never a verdict.
+          reuse_ci_tests=false
           gate_read() {
-            local check state
+            local check check_state check_conclusion details run_id run run_name run_path run_event run_branch run_sha run_conclusion
             check=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?check_name=${CONTEXT}" \
-              --jq '[.check_runs[]][0] | "\(.status) \(.conclusion)"' 2>/dev/null || true)
-            case "$check" in
-              "completed success") echo "success check run"; return 0 ;;
-              "completed "*) echo "failure check run ${check#completed }"; return 0 ;;
+              --jq '[.check_runs[]][0] | [.status, .conclusion, .details_url] | @tsv' 2>/dev/null || true)
+            IFS=$'\t' read -r check_state check_conclusion details <<< "$check"
+            case "$check_state $check_conclusion" in
+              "completed success")
+                # Only the full CI workflow on a main push proves that the
+                # release test jobs are already covered. A same-name check
+                # from another workflow still opens the fallback path.
+                if [ "$CONTEXT" = "ci-ok" ] && [[ "$details" =~ /actions/runs/([0-9]+)/job/ ]]; then
+                  run_id=${BASH_REMATCH[1]}
+                  run=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" \
+                    --jq '[.name, .path, .event, .head_branch, .head_sha, .conclusion] | @tsv' 2>/dev/null || true)
+                  IFS=$'\t' read -r run_name run_path run_event run_branch run_sha run_conclusion <<< "$run"
+                  if [ "$run_name" = "CI" ] && [ "$run_path" = ".github/workflows/ci.yml" ] &&
+                    [ "$run_event" = "push" ] && [ "$run_branch" = "main" ] &&
+                    [ "$run_sha" = "$SHA" ] && [ "$run_conclusion" = "success" ]; then
+                    reuse_ci_tests=true
+                  fi
+                fi
+                echo "success check run"; return 0 ;;
+              "completed "*) echo "failure check run ${check_conclusion}"; return 0 ;;
             esac
+            local state
             state=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/status" \
               --jq '[.statuses[] | select(.context == env.CONTEXT)][0].state // ""' 2>/dev/null || true)
             case "$state" in
@@ -70,7 +91,10 @@ jobs:
           while :; do
             verdict=$(gate_read)
             case "$verdict" in
-              success*) echo "release gate: ${CONTEXT} ${verdict} on ${SHA}"; exit 0 ;;
+              success*)
+                echo "reuse_ci_tests=$reuse_ci_tests" >> "$GITHUB_OUTPUT"
+                echo "release gate: ${CONTEXT} ${verdict} on ${SHA}; reuse_ci_tests=${reuse_ci_tests}"
+                exit 0 ;;
               failure*) echo "release gate: ${CONTEXT} ${verdict} on ${SHA}" >&2; exit 1 ;;
             esac
             ci_run=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${SHA}&event=push" \
@@ -196,9 +220,8 @@ jobs:
 
   test:
     needs: [gate]
-    # Main CI's ci-ok on this exact SHA covers these checks. Run them when the
-    # gate was skipped, failed, or checked a different context.
-    if: ${{ always() && (needs.gate.result != 'success' || (vars.PANEWIRE_RELEASE_GATE_CONTEXT || 'ci-ok') != 'ci-ok') && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0') }}
+    # Only a verified main CI check run for this SHA skips the fallback tests.
+    if: ${{ !cancelled() && needs.gate.outputs.reuse_ci_tests != 'true' && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -216,9 +239,8 @@ jobs:
     # the CI shard jobs (hk 5492). Each shard runs under the default go test
     # timeout; the shards together run every test in `go test -list .`.
     needs: [gate]
-    # Main CI's ci-ok on this exact SHA covers these checks. Run them when the
-    # gate was skipped, failed, or checked a different context.
-    if: ${{ always() && (needs.gate.result != 'success' || (vars.PANEWIRE_RELEASE_GATE_CONTEXT || 'ci-ok') != 'ci-ok') && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0') }}
+    # Only a verified main CI check run for this SHA skips the fallback tests.
+    if: ${{ !cancelled() && needs.gate.outputs.reuse_ci_tests != 'true' && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0') }}
     strategy:
       fail-fast: false
       matrix:
@@ -237,7 +259,7 @@ jobs:
     # `needs` is static in Actions, so both test jobs stay listed for the
     # fallback path. A successful ci-ok gate makes their skipped results
     # irrelevant; otherwise both must pass. A failed gate always blocks publish.
-    if: ${{ always() && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0') && needs.gate.result != 'failure' && needs.build.result == 'success' && ((needs.gate.result == 'success' && (vars.PANEWIRE_RELEASE_GATE_CONTEXT || 'ci-ok') == 'ci-ok') || (needs.test.result == 'success' && needs.test-shard.result == 'success')) }}
+    if: ${{ !cancelled() && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0') && needs.gate.result != 'failure' && needs.build.result == 'success' && (needs.gate.outputs.reuse_ci_tests == 'true' || (needs.test.result == 'success' && needs.test-shard.result == 'success')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
