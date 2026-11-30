@@ -873,7 +873,7 @@ func (h *HubServer) escalateAuthorWorktreeUsable(ctx context.Context, holder hub
 // the pane close: the old author is gone and the PR has none, which the CLI
 // reports and the lane gets as an ESC naming the PR authorless. Panewire never
 // starts a successor on its own here: only the owner lane's reply does.
-func (h *HubServer) escalateAuthorRefusal(ctx context.Context, request hubEscalateAuthorRequest, owner, code, reason string, ended bool) (hubEscalateAuthorResult, error) {
+func escalateAuthorRefusalEvent(request hubEscalateAuthorRequest, owner, code, reason string, ended bool) hubJobEventPayload {
 	eventID := fmt.Sprintf("ladder-step:%s:%d:preflight:%s", request.Job, request.Round, code)
 	notify := "info"
 	text := fmt.Sprintf("ladder step %s: %s (%s) (round %d, %s); the PR goes on to the next round", request.Job, code, reason, request.Round, request.PR)
@@ -891,7 +891,12 @@ func (h *HubServer) escalateAuthorRefusal(ctx context.Context, request hubEscala
 		notify = "decision"
 		text = fmt.Sprintf("[panewire] ESC | authorless: ladder step %s: %s (%s) (round %d); %s has no author: the pane is closed and no successor was confirmed. Decide how to continue; panewire does not start a successor automatically.", request.Job, code, reason, request.Round, request.PR)
 	}
-	relayed := h.relayLaneEventContext(ctx, hubJobEventPayload{EventID: eventID, JobID: request.Job, OwnerLane: owner, NotifyType: notify, Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1, Notice: ownerNoticeFor(request.Job, "ladder_"+code, false)}, nil)
+	return hubJobEventPayload{EventID: eventID, JobID: request.Job, OwnerLane: owner, NotifyType: notify, Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1, Notice: ownerNoticeFor(request.Job, "ladder_"+code, false)}
+}
+
+// escalateAuthorRefusal files the refusal's lane event and answers the CLI with its code.
+func (h *HubServer) escalateAuthorRefusal(ctx context.Context, request hubEscalateAuthorRequest, owner, code, reason string, ended bool) (hubEscalateAuthorResult, error) {
+	relayed := h.relayLaneEventContext(ctx, escalateAuthorRefusalEvent(request, owner, code, reason, ended), nil)
 	return hubEscalateAuthorResult{Code: code, Reason: reason, AuthorEnded: ended, Notified: escalateAuthorNotified(owner, relayed)}, nil
 }
 

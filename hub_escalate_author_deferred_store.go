@@ -36,14 +36,19 @@ type ladderDeferral struct {
 	Reason  string
 	FirstMS int64
 	LastMS  int64
-	// Prompted is true once the commit-and-push prompt was queued for this
-	// request; a dirty or unpushed author is prompted at most once per request.
+	// PromptMS is when the commit-and-push line was last queued for the author
+	// (0: never, or the queue refused it). A queued line counts as in flight for
+	// ladderPromptInFlight; it is not queued again while it is.
+	PromptMS int64
+	// Prompted is true once the node's relay writer wrote the line for this
+	// round (prompted_round). Only that delivery sets it, so the row never says
+	// a line was sent that was not.
 	Prompted bool
 }
 
-const ladderDeferralColumns = `task_id,pr,job,round,request,state,final_code,reason,first_ms,last_ms,prompted`
+const ladderDeferralColumns = `task_id,pr,job,round,request,state,final_code,reason,first_ms,last_ms,prompt_ms,prompted_round`
 
-const ladderDeferralTable = `CREATE TABLE IF NOT EXISTS ladder_deferred_steps (task_id TEXT NOT NULL,pr TEXT NOT NULL,job TEXT NOT NULL,round INTEGER NOT NULL,request TEXT NOT NULL,state TEXT NOT NULL,final_code TEXT NOT NULL DEFAULT '',reason TEXT NOT NULL DEFAULT '',first_ms BIGINT NOT NULL,last_ms BIGINT NOT NULL,prompted INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(task_id,pr))`
+const ladderDeferralTable = `CREATE TABLE IF NOT EXISTS ladder_deferred_steps (task_id TEXT NOT NULL,pr TEXT NOT NULL,job TEXT NOT NULL,round INTEGER NOT NULL,request TEXT NOT NULL,state TEXT NOT NULL,final_code TEXT NOT NULL DEFAULT '',reason TEXT NOT NULL DEFAULT '',first_ms BIGINT NOT NULL,last_ms BIGINT NOT NULL,prompt_ms BIGINT NOT NULL DEFAULT 0,prompted_round INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(task_id,pr))`
 
 // ladderDeferralFor reads the deferred step of (task, PR), found false when
 // there is none.
@@ -81,9 +86,10 @@ func (s *laneInboxStore) waitingLadderDeferrals(parent context.Context) ([]ladde
 	return deferrals, rows.Err()
 }
 
-// putLadderDeferral stores a deferred step: an update of the row for its (task,
-// PR) or, when there is none, an insert. The first call time is written only on
-// the insert, so the window always runs from the first call.
+// putLadderDeferral stores a deferred step: an insert when there is no row for
+// its (task, PR), otherwise an update. The first call time is written only on
+// the insert, and prompted_round is never written here: only the relay
+// writer's delivery sets it (markLadderPrompted), so a stale copy cannot undo it.
 func (s *laneInboxStore) putLadderDeferral(parent context.Context, deferral ladderDeferral) error {
 	ctx, done := s.op(parent)
 	defer done()
@@ -96,13 +102,22 @@ func (s *laneInboxStore) putLadderDeferral(parent context.Context, deferral ladd
 		return err
 	}
 	if stored == 0 {
-		_, err = s.db.ExecContext(ctx, s.q(`INSERT INTO ladder_deferred_steps(`+ladderDeferralColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?)`),
-			deferral.TaskID, deferral.PR, deferral.Job, deferral.Round, string(request), deferral.State, deferral.FinalCode, deferral.Reason, deferral.FirstMS, deferral.LastMS, boolInt(deferral.Prompted))
+		_, err = s.db.ExecContext(ctx, s.q(`INSERT INTO ladder_deferred_steps(`+ladderDeferralColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,0)`),
+			deferral.TaskID, deferral.PR, deferral.Job, deferral.Round, string(request), deferral.State, deferral.FinalCode, deferral.Reason, deferral.FirstMS, deferral.LastMS, deferral.PromptMS)
 		return err
 	}
-	// The first call time (first_ms) is not in the SET list: it never moves.
-	_, err = s.db.ExecContext(ctx, s.q(`UPDATE ladder_deferred_steps SET job=?,round=?,request=?,state=?,final_code=?,reason=?,last_ms=?,prompted=? WHERE task_id=? AND pr=?`),
-		deferral.Job, deferral.Round, string(request), deferral.State, deferral.FinalCode, deferral.Reason, deferral.LastMS, boolInt(deferral.Prompted), deferral.TaskID, deferral.PR)
+	_, err = s.db.ExecContext(ctx, s.q(`UPDATE ladder_deferred_steps SET job=?,round=?,request=?,state=?,final_code=?,reason=?,last_ms=?,prompt_ms=? WHERE task_id=? AND pr=?`),
+		deferral.Job, deferral.Round, string(request), deferral.State, deferral.FinalCode, deferral.Reason, deferral.LastMS, deferral.PromptMS, deferral.TaskID, deferral.PR)
+	return err
+}
+
+// markLadderPrompted records that the commit-and-push line of this round reached
+// the node. It matches the round, so a line for a superseded request does not
+// mark the later one.
+func (s *laneInboxStore) markLadderPrompted(parent context.Context, taskID, pr string, round int) error {
+	ctx, done := s.op(parent)
+	defer done()
+	_, err := s.db.ExecContext(ctx, s.q(`UPDATE ladder_deferred_steps SET prompted_round=? WHERE task_id=? AND pr=? AND round=?`), round, taskID, pr, round)
 	return err
 }
 
@@ -118,13 +133,13 @@ func (s *laneInboxStore) deleteLadderDeferral(parent context.Context, taskID, pr
 func scanLadderDeferral(row interface{ Scan(dest ...any) error }) (ladderDeferral, error) {
 	var deferral ladderDeferral
 	var request string
-	var prompted int64
-	if err := row.Scan(&deferral.TaskID, &deferral.PR, &deferral.Job, &deferral.Round, &request, &deferral.State, &deferral.FinalCode, &deferral.Reason, &deferral.FirstMS, &deferral.LastMS, &prompted); err != nil {
+	var promptedRound int64
+	if err := row.Scan(&deferral.TaskID, &deferral.PR, &deferral.Job, &deferral.Round, &request, &deferral.State, &deferral.FinalCode, &deferral.Reason, &deferral.FirstMS, &deferral.LastMS, &deferral.PromptMS, &promptedRound); err != nil {
 		return ladderDeferral{}, err
 	}
 	if err := json.Unmarshal([]byte(request), &deferral.Request); err != nil {
 		return ladderDeferral{}, err
 	}
-	deferral.Prompted = prompted != 0
+	deferral.Prompted = promptedRound != 0 && promptedRound == int64(deferral.Round)
 	return deferral, nil
 }

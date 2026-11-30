@@ -386,8 +386,11 @@ func TestEscalateAuthorDeferredRowSurvivesARestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	request := hubEscalateAuthorRequest{Task: "42", Job: "pw-task-42", PR: "mgh3326/panewire#77", Round: 5, Findings: "[]", Grade: "A"}
-	owed := ladderDeferral{TaskID: "42", PR: "mgh3326/panewire#77", Job: "pw-task-42", Round: 5, Request: request, State: ladderDeferralWaiting, Reason: "dirty", FirstMS: 1000, LastMS: 2000, Prompted: true}
+	owed := ladderDeferral{TaskID: "42", PR: "mgh3326/panewire#77", Job: "pw-task-42", Round: 5, Request: request, State: ladderDeferralWaiting, Reason: "dirty", FirstMS: 1000, LastMS: 2000, PromptMS: 1500}
 	if err := store.putLadderDeferral(t.Context(), owed); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.markLadderPrompted(t.Context(), "42", "mgh3326/panewire#77", 5); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.close(); err != nil {
@@ -528,4 +531,48 @@ func TestEscalateAuthorDeferredRefusalKeepsTheWindow(t *testing.T) {
 	if again := f.call(t, 0); again.Code != "worktree_unreadable" {
 		t.Fatalf("a retry answers the same code: %+v", again)
 	}
+}
+
+// A caller naming another job than the owed step, with a higher round, is
+// refused against the live binding before anything is stored: the owed step is
+// neither replaced nor ended.
+func TestEscalateAuthorDeferredStaleCallerLeavesTheOwedStep(t *testing.T) {
+	f, _ := deferFixture(t)
+	f.update(func() { f.paneStatus = "working" })
+	if result := f.call(t, 0); result.Code != "deferred" {
+		t.Fatalf("setup: want a deferred step, got %+v", result)
+	}
+	stale := f.request()
+	stale.Round = 6
+	stale.Job = "pw-task-42-q1"
+	result, err := f.hub.escalateAuthor(t.Context(), stale)
+	if err != nil || result.Code != "job_mismatch" {
+		t.Fatalf("a wrong-job caller is refused: err=%v %+v", err, result)
+	}
+	deferral, found := f.owed(t)
+	if !found || deferral.State != ladderDeferralWaiting || deferral.Round != 5 || deferral.Job != f.job {
+		t.Fatalf("a wrong-job caller must not replace or end the owed step: found=%v %+v", found, deferral)
+	}
+}
+
+// A commit-and-push line queued less than ladderPromptInFlight ago is not queued
+// again; once that window has passed, a dirty idle queues it again.
+func TestEscalateAuthorDeferredPromptInFlightIsNotQueuedAgain(t *testing.T) {
+	f, clock := deferFixture(t)
+	f.update(func() { f.prepareOutcome = nodeOutcomeDirty })
+	now := clock.Now()
+	if err := f.hub.inbox.store.putLadderDeferral(t.Context(), ladderDeferral{
+		TaskID: "42", PR: "mgh3326/panewire#77", Job: f.job, Round: 5, Request: f.request(),
+		State: ladderDeferralWaiting, Reason: "dirty", FirstMS: now.UnixMilli(), LastMS: now.UnixMilli(), PromptMS: now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.sweep(t, nil)
+	time.Sleep(100 * time.Millisecond) // proves nothing is queued while the line is in flight
+	if n := f.queuedPrompts(); n != 0 {
+		t.Fatalf("a line in flight must not be queued again, got %d", n)
+	}
+	clock.Advance(ladderPromptInFlight + time.Second)
+	f.sweep(t, nil)
+	eventually(t, 2*time.Second, "the commit-and-push line after the window", func() bool { return f.queuedPrompts() == 1 })
 }

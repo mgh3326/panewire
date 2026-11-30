@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS ladder_deferred_steps (
   reason VARCHAR(32) NOT NULL DEFAULT '',
   first_ms BIGINT NOT NULL,
   last_ms BIGINT NOT NULL,
-  prompted INT NOT NULL DEFAULT 0,
+  prompt_ms BIGINT NOT NULL DEFAULT 0,
+  prompted_round INT NOT NULL DEFAULT 0,
   PRIMARY KEY (task_id, pr)
 );

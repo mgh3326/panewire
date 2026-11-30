@@ -15,14 +15,18 @@ import (
 // unpushed worktree, a prompt or a refused close on screen) is not refused: the
 // hub keeps one owed request per (task, PR) and answers rc 124 `deferred` with
 // the reason and the time the window ends. A sweep re-runs owed requests through
-// the same locked path, so every check the step makes runs again at each idle.
-// A dirty or unpushed author is prompted once per request to commit and push.
+// the same locked path, so every check runs again at each idle. A dirty or
+// unpushed author is prompted once per request to commit and push.
 
 const (
 	// escalateDeferWindow is how long an owed step stays owed, counted from the
 	// first call for its (task, PR). A later round supersedes the request but
 	// not the window, so repeated calls cannot extend it.
 	escalateDeferWindow = 24 * time.Hour
+	// ladderPromptInFlight is how long a queued commit-and-push line counts as
+	// sent before the sweep may queue it again (a line lost to a restart before
+	// the node writer wrote it).
+	ladderPromptInFlight = time.Minute
 
 	deferReasonBusy        = "busy"
 	deferReasonDirty       = "dirty"
@@ -90,38 +94,42 @@ func (h *HubServer) escalateAuthorOwed(ctx context.Context, request hubEscalateA
 		if h.now().UnixMilli()-deferral.FirstMS >= escalateDeferWindow.Milliseconds() {
 			return h.endLadderDeferral(ctx, request, owner, deferredExpiredCode, "the deferred step lapsed 24 h after its first call; last reason "+deferral.Reason)
 		}
-		switch {
-		case request.Round < deferral.Round:
+		if request.Round < deferral.Round {
 			return h.escalateAuthorRefusal(ctx, request, owner, deferredSupersededCode, fmt.Sprintf("round %d of this PR is already owed", deferral.Round), false)
-		case request.Round > deferral.Round:
-			// The step runs once per PR: the later round replaces the owed request,
-			// keeps the window, and starts its own commit-and-push prompt.
-			deferral.Round = request.Round
-			deferral.Job = request.Job
-			deferral.Request = request
-			deferral.Prompted = false
-			if err := h.inbox.store.putLadderDeferral(ctx, deferral); err != nil {
-				return hubEscalateAuthorResult{}, err
-			}
 		}
 		app, err := h.newSpawnApp(io.Discard, io.Discard)
 		if err != nil {
 			return hubEscalateAuthorResult{}, err
 		}
-		// The binding is read on every call, before the author is looked at: a
-		// task rebound or closed while the step was owed ends it, never runs it.
+		// The binding is read on every call, before the owed request is changed:
+		// a task rebound or closed ends the step, never runs it. A caller that
+		// names another job than the owed step is refused and changes nothing.
 		if code, why := h.escalateAuthorTaskStop(ctx, app, request); code != "" {
-			if code == "pending" {
+			switch {
+			case code == "pending":
 				return hubEscalateAuthorResult{Code: code, Reason: why}, nil
+			case code == taskClosedCode || request.Job == deferral.Job:
+				return h.endLadderDeferral(ctx, request, owner, code, why)
 			}
-			return h.endLadderDeferral(ctx, request, owner, code, why)
+			return h.escalateAuthorRefusal(ctx, request, owner, code, why, false)
+		}
+		if request.Round > deferral.Round {
+			// The step runs once per PR: the later round replaces the owed request
+			// and keeps the window. Its prompted flag is per round, so it starts
+			// without one.
+			deferral.Round = request.Round
+			deferral.Job = request.Job
+			deferral.Request = request
+			if err := h.inbox.store.putLadderDeferral(ctx, deferral); err != nil {
+				return hubEscalateAuthorResult{}, err
+			}
 		}
 	}
 	result, err := h.escalateAuthorStep(ctx, request, true)
 	if err != nil {
 		return result, err
 	}
-	return result, h.settleOwedStep(ctx, request, result)
+	return h.settleOwedStep(ctx, request, result)
 }
 
 // ladderStepSuccessor reports whether the step (job, round, PR) already staged
@@ -146,21 +154,27 @@ func (h *HubServer) ladderStepSuccessor(ctx context.Context, request hubEscalate
 // outcomes where the author ended (rc 1), leave no owed row. A pending or
 // deferred answer keeps it. Any other refusal before the close ends the owed
 // step with its code: the row, and so the window's first call, is kept, and
-// every retry answers the same code. The step already filed the owner's event.
-func (h *HubServer) settleOwedStep(ctx context.Context, request hubEscalateAuthorRequest, result hubEscalateAuthorResult) error {
+// every retry answers the same code. The step has already filed the owner's
+// event; the end is written only once that event is recorded, so a crash
+// between the two repeats the decision and the same event id is deduplicated.
+func (h *HubServer) settleOwedStep(ctx context.Context, request hubEscalateAuthorRequest, result hubEscalateAuthorResult) (hubEscalateAuthorResult, error) {
 	switch {
 	case result.Code == deferredCode || result.Code == "pending":
-		return nil
+		return result, nil
 	case result.Code == "", result.AuthorEnded, result.Code == "parent_ended", result.Code == "rebind_unconfirmed":
-		return h.inbox.store.deleteLadderDeferral(ctx, request.Task, request.PR)
+		return result, h.inbox.store.deleteLadderDeferral(ctx, request.Task, request.PR)
 	}
-	return h.markLadderDeferralEnded(ctx, request.Task, request.PR, result.Code)
+	if owner := h.escalateAuthorOwner(ctx, request.Job); owner != "" && result.Notified != escalateAuthorOwnerLane {
+		return hubEscalateAuthorResult{Code: "pending", Reason: "the owner's notice is not recorded yet; retry"}, nil
+	}
+	return result, h.markLadderDeferralEnded(ctx, request.Task, request.PR, result.Code)
 }
 
 // deferLadderStep records the owed step and answers rc 124. It files no event:
 // the owner hears about the step only when it ends. Dirty or unpushed at idle
-// queues one commit-and-push prompt; the flag is saved before the send, so a
-// restart never sends it twice, and a failed send clears it for the next idle.
+// queues one commit-and-push line, unless one was queued less than
+// ladderPromptInFlight ago. The line is recorded as sent only when the node's
+// relay writer has written it (commitPromptDelivered).
 func (h *HubServer) deferLadderStep(ctx context.Context, request hubEscalateAuthorRequest, reason string, holder hubSpawnTask, prompt bool) (hubEscalateAuthorResult, error) {
 	now := h.now().UnixMilli()
 	deferral, found, err := h.inbox.store.ladderDeferralFor(ctx, request.Task, request.PR)
@@ -175,13 +189,13 @@ func (h *HubServer) deferLadderStep(ctx context.Context, request hubEscalateAuth
 	deferral.Request = request
 	deferral.Reason = reason
 	deferral.LastMS = now
-	if prompt && !deferral.Prompted {
-		deferral.Prompted = true
+	if prompt && !deferral.Prompted && !ladderPromptQueued(deferral, now) {
+		deferral.PromptMS = now
 		if err := h.inbox.store.putLadderDeferral(ctx, deferral); err != nil {
 			return hubEscalateAuthorResult{}, err
 		}
-		if !h.queueCommitPrompt(holder, request) {
-			deferral.Prompted = false
+		if !h.queueCommitPrompt(holder, request, h.commitPromptDelivered(deferral.TaskID, deferral.PR, deferral.Round)) {
+			deferral.PromptMS = 0
 		}
 	}
 	if err := h.inbox.store.putLadderDeferral(ctx, deferral); err != nil {
@@ -195,10 +209,27 @@ func (h *HubServer) deferLadderStep(ctx context.Context, request hubEscalateAuth
 	}, nil
 }
 
-// queueCommitPrompt sends the author its one commit-and-push prompt through the
-// node agent's relay queue, the same path the hub's other relay.inject lines
-// take. It never types into the pane. false means nothing was queued.
-func (h *HubServer) queueCommitPrompt(holder hubSpawnTask, request hubEscalateAuthorRequest) bool {
+// ladderPromptQueued reports whether a commit-and-push line was queued for the
+// step within ladderPromptInFlight and may still be on its way to the node.
+func ladderPromptQueued(deferral ladderDeferral, now int64) bool {
+	return deferral.PromptMS != 0 && now-deferral.PromptMS < ladderPromptInFlight.Milliseconds()
+}
+
+// commitPromptDelivered is the callback the relay writer runs once the line is
+// written to the node: only then is the round recorded as prompted.
+func (h *HubServer) commitPromptDelivered(taskID, pr string, round int) func() {
+	return func() {
+		if err := h.inbox.store.markLadderPrompted(context.Background(), taskID, pr, round); err != nil {
+			h.logger.Warn("commit-and-push line delivered but not recorded; it may be sent again", "task", taskID, "pr", pr, "error", err)
+		}
+	}
+}
+
+// queueCommitPrompt sends the author its commit-and-push line through the node
+// agent's relay queue, the same path the hub's other relay.inject lines take.
+// It never types into the pane. false means nothing was queued; delivered runs
+// once the writer has written the line.
+func (h *HubServer) queueCommitPrompt(holder hubSpawnTask, request hubEscalateAuthorRequest, delivered func()) bool {
 	machine := spawnHolderHost(holder)
 	h.mu.Lock()
 	var agent *hubAgent
@@ -210,7 +241,7 @@ func (h *HubServer) queueCommitPrompt(holder hubSpawnTask, request hubEscalateAu
 		return false
 	}
 	text := fmt.Sprintf("[panewire] commit and push your work; the ladder step to %s@%s follows", request.Profile, firstNonempty(request.Effort, "default"))
-	return agent.queueRelay(hubRelayInjectEvent{Type: "relay.inject", JobID: holder.Job, Pane: holder.Outcome.Pane, Text: text})
+	return agent.queueRelay(hubRelayInjectEvent{Type: "relay.inject", JobID: holder.Job, Pane: holder.Outcome.Pane, Text: text, Delivered: delivered})
 }
 
 // deferReasonForClose names the close refusals that keep an author's step
@@ -230,11 +261,19 @@ func deferReasonForClose(verdict ladderVerdict) (string, bool) {
 }
 
 // endLadderDeferral ends an owed step unlanded and files the owner's one event.
+// The event is recorded before the end is written: when the notice is not
+// recorded, the step answers pending and stays owed, and the next sweep decides
+// again, with the same event id.
 func (h *HubServer) endLadderDeferral(ctx context.Context, request hubEscalateAuthorRequest, owner, code, reason string) (hubEscalateAuthorResult, error) {
+	relayed := h.relayLaneEventContext(ctx, escalateAuthorRefusalEvent(request, owner, code, reason, false), nil)
+	notified := escalateAuthorNotified(owner, relayed)
+	if owner != "" && notified != escalateAuthorOwnerLane {
+		return hubEscalateAuthorResult{Code: "pending", Reason: "the owner's notice is not recorded yet; retry"}, nil
+	}
 	if err := h.markLadderDeferralEnded(ctx, request.Task, request.PR, code); err != nil {
 		return hubEscalateAuthorResult{}, err
 	}
-	return h.escalateAuthorRefusal(ctx, request, owner, code, reason, false)
+	return hubEscalateAuthorResult{Code: code, Reason: reason, Notified: notified}, nil
 }
 
 // markLadderDeferralEnded writes the final code on a stored owed step. It reads
