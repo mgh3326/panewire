@@ -63,18 +63,27 @@ func capabilityProbeEffectiveTime(entry hubProbeReport) time.Time {
 	return entry.report.At
 }
 
-// observeCapabilityProbesLocked stores a node's probe reports and answers the
-// state changes to announce. The list a node sends replaces the last one; a nil
-// list is no news and changes nothing. A capability seen for the first time is
-// announced only when it fails, since a passing probe is the normal state. After
-// that, every change is announced once and a repeat of the same state is not.
-// The caller holds h.mu.
+// observeCapabilityProbesLocked merges a node's probe reports and answers the
+// state changes to announce. Each report replaces the last result for its
+// capability. A capability the node does not list keeps its last result until
+// it ages out, so removing a probe is not a recovery: a failing capability stays
+// refused for its two hours. A nil list is no news and changes nothing. A
+// capability seen for the first time is announced only when it fails, since a
+// passing probe is the normal state. After that, every change is announced once
+// and a repeat of the same state is not. The caller holds h.mu.
 func (h *HubServer) observeCapabilityProbesLocked(record *hubNodeRecord, reports []HubCapabilityProbe, received time.Time) []capabilityProbeFlip {
 	if reports == nil {
 		return nil
 	}
-	next := make(map[string]hubProbeReport, len(reports))
+	next := make(map[string]hubProbeReport, len(record.capabilityProbes)+len(reports))
+	for name, entry := range record.capabilityProbes {
+		if received.Sub(capabilityProbeEffectiveTime(entry)) <= capabilityProbeMaxAge {
+			next[name] = entry
+		}
+	}
+	incoming := make(map[string]HubCapabilityProbe, len(reports))
 	for _, report := range reports {
+		incoming[report.Capability] = report
 		entry := hubProbeReport{report: report, seen: received}
 		// The same result sent again keeps the receipt time it first had.
 		if prev, ok := record.capabilityProbes[report.Capability]; ok && sameProbeResult(prev.report, report) {
@@ -87,8 +96,8 @@ func (h *HubServer) observeCapabilityProbesLocked(record *hubNodeRecord, reports
 		h.capabilityProbeSeen = map[string]string{}
 	}
 	var flips []capabilityProbeFlip
-	for _, name := range slices.Sorted(maps.Keys(next)) {
-		report := next[name].report
+	for _, name := range slices.Sorted(maps.Keys(incoming)) {
+		report := incoming[name]
 		state := capabilityProbeStateOf(report)
 		key := record.machineID + "\x00" + name
 		last, seen := h.capabilityProbeSeen[key]

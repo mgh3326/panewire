@@ -239,6 +239,27 @@ func TestCapabilityProbeLifetimeIsFromFirstReceipt(t *testing.T) {
 	}
 }
 
+// Removing a probe from the node's table, or sending a list without its
+// capability, does not clear a failure the hub has: the capability keeps its last
+// result until it ages out, and a fresh report for it replaces that result.
+func TestCapabilityProbeRemovingAProbeKeepsItsFailure(t *testing.T) {
+	hub, policy, now := powerTestHub(t)
+	beat := func(at time.Time, reports ...HubCapabilityProbe) {
+		t.Helper()
+		hub.mu.Lock()
+		hub.observeHostSignalsLocked(hub.nodes["mac-work"], &HubHostSignals{CapabilityProbes: reports}, at)
+		hub.mu.Unlock()
+	}
+	beat(now, HubCapabilityProbe{Capability: "unity", OK: false, RC: 68, At: now}, HubCapabilityProbe{Capability: "gpu", OK: true, RC: 0, At: now})
+	beat(now.Add(10*time.Minute), HubCapabilityProbe{Capability: "gpu", OK: true, RC: 0, At: now.Add(10 * time.Minute)})
+	if candidate := powerReason(t, hub, policy, now.Add(10*time.Minute), "mac-work"); !strings.Contains(candidate.Reason, fleet.ProbeFailedToken("unity", 68, now)) {
+		t.Fatalf("removing unity from the list cleared its failure: %q", candidate.Reason)
+	}
+	if candidate := powerReason(t, hub, policy, now.Add(capabilityProbeMaxAge+time.Minute), "mac-work"); strings.Contains(candidate.Reason, fleet.CapabilityProbeFailed) {
+		t.Fatalf("a removed probe's failure outlived its two hours: %q", candidate.Reason)
+	}
+}
+
 // A failed report is announced on its first failure and on each change, and not
 // again while the state holds. A first pass is not announced at all, and a
 // heartbeat with no probe list changes nothing.
