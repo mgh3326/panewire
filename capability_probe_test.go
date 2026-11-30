@@ -139,6 +139,21 @@ func TestCapabilityProbeWireDecodesLeniently(t *testing.T) {
 	}
 }
 
+// A report with no ok or rc, a null, or an ok that disagrees with rc is not a
+// report: it is dropped, so it cannot clear or set a failure.
+func TestCapabilityProbeWireNeedsExplicitStatus(t *testing.T) {
+	at := `"at":"2026-11-30T09:00:00Z"`
+	raw := json.RawMessage(`[` +
+		`{"capability":"unity",` + at + `},` +
+		`{"capability":"unity","ok":true,"rc":3,` + at + `},` +
+		`{"capability":"gpu","ok":null,"rc":null,` + at + `},` +
+		`{"capability":"xcode","ok":false,"rc":68,` + at + `}]`)
+	got := decodeHubCapabilityProbes(raw)
+	if len(got) != 1 || got[0].Capability != "xcode" || got[0].OK || got[0].RC != 68 {
+		t.Fatalf("decoded=%+v, want only the consistent xcode report", got)
+	}
+}
+
 // The hub puts a probe_failed token in the node's placement reason only for a
 // failed report at most two hours old. The host stays accepting either way: the
 // token names a capability, it does not refuse the host.

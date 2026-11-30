@@ -59,9 +59,21 @@ func validHubCapabilityProbe(p HubCapabilityProbe) bool {
 	return placementTagPattern.MatchString(p.Capability) && !p.At.IsZero()
 }
 
+// hubCapabilityProbeWire is a report as a node sends it. OK and RC are pointers,
+// so a field that is missing or null is visible, and not read as a failure
+// with status 0.
+type hubCapabilityProbeWire struct {
+	Capability string    `json:"capability"`
+	OK         *bool     `json:"ok"`
+	RC         *int      `json:"rc"`
+	At         time.Time `json:"at"`
+}
+
 // decodeHubCapabilityProbes reads the probe list leniently, like the rest of
-// host_signals: an entry that is not a valid report is dropped alone. A list
-// with no valid entry reads as absent (nil), so the hub keeps its last reports.
+// host_signals: an entry that is not a valid report is dropped alone. A report
+// needs its ok and rc fields, and ok must agree with rc (ok is exit status 0).
+// A list with no valid entry reads as absent (nil), so the hub keeps its last
+// reports.
 func decodeHubCapabilityProbes(raw json.RawMessage) []HubCapabilityProbe {
 	var entries []json.RawMessage
 	if len(raw) == 0 || json.Unmarshal(raw, &entries) != nil {
@@ -69,8 +81,12 @@ func decodeHubCapabilityProbes(raw json.RawMessage) []HubCapabilityProbe {
 	}
 	var out []HubCapabilityProbe
 	for _, entry := range entries {
-		var p HubCapabilityProbe
-		if json.Unmarshal(entry, &p) == nil && validHubCapabilityProbe(p) {
+		var wire hubCapabilityProbeWire
+		if json.Unmarshal(entry, &wire) != nil || wire.OK == nil || wire.RC == nil || *wire.OK != (*wire.RC == 0) {
+			continue
+		}
+		p := HubCapabilityProbe{Capability: wire.Capability, OK: *wire.OK, RC: *wire.RC, At: wire.At}
+		if validHubCapabilityProbe(p) {
 			out = append(out, p)
 		}
 	}
