@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -554,17 +555,18 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	}
 	now := a.Now()
 	var candidates, abandoned, all []Job
-	unreadable := false
+	unreadable := ""
 	for _, entry := range entries {
 		if !entry.IsDir() || !validID(entry.Name()) {
 			continue
 		}
 		j, err := a.job(entry.Name())
 		if err != nil {
-			// A submitter's own record (submission.json, no events/) is not this
-			// node's ledger: it does not make the node's jobs unreadable.
-			if !submissionOnlyDir(a, entry.Name()) {
-				unreadable = true
+			// A directory with no events/ is not this node's ledger (a
+			// submitter's submission.json, a lead's or reviewer's inbox): it
+			// does not make the node's jobs unreadable (hk 7498).
+			if unreadable == "" && !ledgerlessDir(a, entry.Name()) {
+				unreadable = entry.Name()
 			}
 			continue
 		}
@@ -856,7 +858,10 @@ func (s *TaskPaneSweeper) readPRs(ctx context.Context, task string) paneSweepPRR
 // unreadable worktree when the task has an open PR keeps the pane, so a failure
 // never closes a pane that may still own an open PR. When the change list has
 // no open PR (empty, or all PRs merged or closed), nothing waits on a PR and
-// the close goes ahead without inspecting git.
+// the close goes ahead without inspecting git. The worktree is on an open PR
+// when the change's recorded head equals one of its commits or is an ancestor
+// of one (paneSweepDescendantPR); a recorded head git cannot judge keeps the
+// pane as pr_state_unknown, never as "no open PR" (hk 7498).
 func (s *TaskPaneSweeper) paneSweepPRKeep(ctx context.Context, a *App, j Job, task string, taskErr error, cache map[string]paneSweepPRRead) (reason string, number int) {
 	cwd := str(j.Receipt, "cwd")
 	if cwd == "" {
@@ -888,6 +893,19 @@ func (s *TaskPaneSweeper) paneSweepPRKeep(ctx context.Context, a *App, j Job, ta
 	}
 	if number, open := paneSweepOpenPR(read.changes, heads); open {
 		return "open_pr", number
+	}
+	// hk records a change's head when it polls the PR, so the head it holds
+	// trails a push: a worktree that pushed since is still on that change
+	// when the recorded head is an ancestor of its commits (hk 7498).
+	origin := paneSweepOriginRepo(ctx, a, cwd)
+	ancestor := func(recorded, head string) paneSweepAncestry {
+		return paneSweepIsAncestor(ctx, a, cwd, recorded, head)
+	}
+	switch number, ancestry := paneSweepDescendantPR(read.changes, heads, origin, ancestor); ancestry {
+	case paneSweepAncestorYes:
+		return "open_pr", number
+	case paneSweepAncestorUnknown:
+		return "pr_state_unknown", 0
 	}
 	return "", 0
 }
@@ -951,6 +969,116 @@ func paneSweepOpenPR(changes []PRChange, heads []string) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+// paneSweepAncestry is what git answers for one recorded change head and one
+// of the worktree's commits.
+type paneSweepAncestry int
+
+const (
+	// paneSweepAncestorNo: the recorded head is a commit this clone holds and
+	// it is not an ancestor of the worktree's commit.
+	paneSweepAncestorNo paneSweepAncestry = iota
+	// paneSweepAncestorYes: the recorded head is an ancestor of the
+	// worktree's commit, so the worktree pushed past it.
+	paneSweepAncestorYes
+	// paneSweepAncestorUnknown: the recorded head is not a commit this clone
+	// holds, it is not a commit id at all, or git could not answer.
+	paneSweepAncestorUnknown
+)
+
+// paneSweepCommitID is the form a recorded change head must have before it
+// reaches git as an argument: a full or abbreviated hex object id.
+var paneSweepCommitID = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
+
+// paneSweepDescendantPR is the number of an open change whose recorded head
+// is an ancestor of one of the worktree's commits (heads), and
+// paneSweepAncestorYes; else paneSweepAncestorUnknown when some open change of
+// this worktree's repository could not be checked, else paneSweepAncestorNo.
+// A change with no recorded head is skipped, as the equality rule skips it. A
+// change that names a repository other than origin (originRepo, "" when origin
+// could not be read) is another worktree's and is skipped: its head is not in
+// this clone, and reading it as unknown would keep the pane for another
+// repository's PR.
+func paneSweepDescendantPR(changes []PRChange, heads []string, originRepo string, ancestor func(recorded, head string) paneSweepAncestry) (int, paneSweepAncestry) {
+	unknown := false
+	for _, change := range changes {
+		if !strings.EqualFold(change.State, "open") {
+			continue
+		}
+		recorded := strings.TrimSpace(change.Head)
+		if recorded == "" {
+			continue
+		}
+		if repo := strings.TrimSpace(change.Repo); repo != "" && originRepo != "" && !strings.EqualFold(repo, originRepo) {
+			continue
+		}
+		if !paneSweepCommitID.MatchString(recorded) {
+			unknown = true
+			continue
+		}
+		for _, head := range heads {
+			if head == "" {
+				continue
+			}
+			switch ancestor(recorded, head) {
+			case paneSweepAncestorYes:
+				return change.Number, paneSweepAncestorYes
+			case paneSweepAncestorUnknown:
+				unknown = true
+			}
+		}
+	}
+	if unknown {
+		return 0, paneSweepAncestorUnknown
+	}
+	return 0, paneSweepAncestorNo
+}
+
+// paneSweepIsAncestor asks git in the worktree whether recorded is an ancestor
+// of head. Exit 0 is yes, and exit 1 with nothing on stderr is no: that is
+// git's own "not an ancestor". Every other answer is unknown: 128 for an
+// object this clone does not hold, and a failed run (the runner reports a
+// missing binary or a signal as exit 1 with the error on stderr, and a timeout
+// as exitTimeout).
+func paneSweepIsAncestor(ctx context.Context, a *App, cwd, recorded, head string) paneSweepAncestry {
+	r := a.call(ctx, "git", "-C", cwd, "merge-base", "--is-ancestor", recorded, head)
+	switch {
+	case r.Code == 0:
+		return paneSweepAncestorYes
+	case r.Code == 1 && strings.TrimSpace(r.Err) == "":
+		return paneSweepAncestorNo
+	}
+	return paneSweepAncestorUnknown
+}
+
+// paneSweepOriginRepo is the OWNER/NAME of the worktree's origin as hk names a
+// change's repository, "" when origin cannot be read or its URL names no such
+// path. It accepts the https, ssh and scp-style forms, with or without .git.
+func paneSweepOriginRepo(ctx context.Context, a *App, cwd string) string {
+	r := a.call(ctx, "git", "-C", cwd, "remote", "get-url", "origin")
+	if r.Code != 0 {
+		return ""
+	}
+	return originRepoName(strings.TrimSpace(r.Out))
+}
+
+// originRepoName is the last two path parts of a git remote URL, OWNER/NAME,
+// with a trailing .git and slash removed; "" when the URL has fewer parts.
+func originRepoName(origin string) string {
+	origin = strings.TrimSuffix(strings.TrimSuffix(origin, "/"), ".git")
+	if _, rest, scp := strings.Cut(origin, ":"); scp && !strings.Contains(origin, "://") {
+		origin = rest
+	}
+	parts := strings.Split(origin, "/")
+	if len(parts) < 2 {
+		return ""
+	}
+	owner, name := parts[len(parts)-2], parts[len(parts)-1]
+	if owner == "" || name == "" {
+		return ""
+	}
+	return owner + "/" + name
 }
 
 // paneSweepInherited is one parent job's task, kept for the pass so a parent
@@ -1229,7 +1357,19 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 		return paneSweepKept("close_failed")
 	}
 	s.reapSweptPaneHeld(ctx, a, current, current, task, end, session, haveSession, now)
+	if paneSweepAuthorCloseNoticed(current, end) {
+		a.announceCompletedAuthorClose(ctx, current, task, end)
+	}
 	return paneSweepClose{swept: swept}
+}
+
+// paneSweepAuthorCloseNoticed reports that a close is one the job's owner
+// hears about (hk 7498): a completed author's pane, closed while its task is
+// still live (the job's own end, not the task's), so the owner may still be
+// talking to it. A replaced job has its own notice, and a close after the task
+// ended tells the owner nothing new.
+func paneSweepAuthorCloseNoticed(j Job, end paneSweepEnd) bool {
+	return end.byJob && paneSweepAwaitsPR(j) && !paneSweepReplaced(j)
 }
 
 // closeStillEnded reports that the job's latest record still carries the end
@@ -1374,8 +1514,37 @@ func (a *App) announceReplacedClose(ctx context.Context, j Job, successor string
 	}
 }
 
+// announceCompletedAuthorClose tells the job's owner lane, with one info line
+// keyed by the job and its pane (so a repeat is one event), that the sweep
+// closed a completed author's pane while its task is live, and where its last
+// screen is. It is sent after `herdr pane close` succeeded, never before: a
+// close the proof or herdr refuses leaves the pane open, and the owner must
+// not hear it closed. A job with no owner lane gets a warning only.
+func (a *App) announceCompletedAuthorClose(ctx context.Context, j Job, task string, end paneSweepEnd) {
+	if j.Owner == "" {
+		a.warn("completed author %s closed without an owner lane to tell", j.ID)
+		return
+	}
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "unknown"
+	}
+	subject := j.ID
+	if task != "" {
+		subject += " (task " + task + ")"
+	}
+	text := fmt.Sprintf("[panewire] closed pane %s of completed author %s on %s: reason=%s, no open PR matched its worktree; last screen: hk doc %s (job dir copy %s)",
+		j.Pane, subject, host, end.reason, PaneScreenDocKey(j.ID), filepath.Join(a.Jobs, j.ID, PaneScreenFile))
+	eventID := "completed-author-close-" + j.ID + "-" + strings.ReplaceAll(j.Pane, ":", "-")
+	r := a.call(ctx, "panewire", ownerInfoEmitArgs(j.Owner, eventID, filepath.Dir(a.Jobs), text, j.ID, "completed_author_close")...)
+	if err := check(r, "completed author close notice"); err != nil {
+		a.warn("completed author close notice not sent for job %s: %v", j.ID, err)
+	}
+}
+
 // savePaneScreen keeps the pane's last screen before the close. A screen hk
-// stores whole is there alone; a screen hk stores only as a cut tail, or
+// stores whole is there alone, but for a completed author's, whose job dir
+// keeps a copy too (hk 7498); a screen hk stores only as a cut tail, or
 // refuses for its bytes, keeps its whole copy in <job dir>/pane-screen.txt,
 // mode 0600, through an os.Root on the job directory, which the job dir's TTL
 // removes with the dir. Only a failed pane read, a refused screen's failed
@@ -1397,6 +1566,15 @@ func (a *App) savePaneScreen(ctx context.Context, j Job, task string) error {
 	_, err := UploadPaneScreen(ctx, j.ID, task, screen)
 	switch {
 	case err == nil && len(screen) <= PaneScreenDocMaxBytes:
+		if paneSweepAwaitsPR(j) {
+			// A completed author's pane is the one its owner may come back
+			// to (hk 7498): its job dir keeps a copy beside hk's whole one.
+			// hk holds the screen, so a failed local write does not keep
+			// the pane.
+			if err := a.writeLocalPaneScreen(j.ID, screen); err != nil {
+				a.warn("pane screen of completed author %s kept in hk only: %v", j.ID, err)
+			}
+		}
 		return nil
 	case err != nil && !paneScreenRefused(err):
 		a.warn("pane screen upload failed for job %s; pane kept: %v", j.ID, err)

@@ -49,6 +49,14 @@ type sweepGitFake struct {
 	// lsRemoteErr makes origin unreadable.
 	remoteTip   string
 	lsRemoteErr bool
+	// ancestors holds the "<recorded> <commit>" pairs for which
+	// `merge-base --is-ancestor <recorded> <commit>` answers yes; any other
+	// pair of commits answers no. missing names the recorded heads this clone
+	// does not hold (git exits 128). origin is what `remote get-url origin`
+	// prints ("" fails it).
+	ancestors map[string]bool
+	missing   map[string]bool
+	origin    string
 }
 
 func newSweepGitFake(t *testing.T) *sweepGitFake {
@@ -126,6 +134,19 @@ func (g *sweepGitFake) do(c Command) Result {
 			return Result{Code: 1, Err: "no remote"}
 		}
 		return Result{}
+	case len(args) >= 6 && args[2] == "merge-base" && args[3] == "--is-ancestor" && args[4] != "HEAD":
+		switch {
+		case g.missing[args[4]]:
+			return Result{Code: 128, Err: "fatal: Not a valid commit name " + args[4]}
+		case g.ancestors[args[4]+" "+args[5]]:
+			return Result{}
+		}
+		return Result{Code: 1}
+	case len(args) >= 5 && args[2] == "remote" && args[3] == "get-url":
+		if g.origin == "" {
+			return Result{Code: 2, Err: "error: No such remote 'origin'"}
+		}
+		return Result{Out: g.origin + "\n"}
 	case len(args) >= 4 && args[2] == "merge-base":
 		if g.unmerged {
 			return Result{Code: 1}

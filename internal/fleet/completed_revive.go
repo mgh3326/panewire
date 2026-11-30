@@ -3,6 +3,7 @@ package fleet
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -43,8 +44,10 @@ func reviveCandidate(j Job) bool {
 // reviveCompletedPanes revives the completed jobs among jobs whose panes are
 // busy again. It returns the ids it revived, which the caller leaves out of
 // this pass's close decisions. It changes no state when herdr or a job record
-// is unreadable this pass.
-func (s *TaskPaneSweeper) reviveCompletedPanes(ctx context.Context, a *App, jobs []Job, unreadable bool) map[string]bool {
+// is unreadable this pass: unreadable names the first job whose ledger could
+// not be read ("" when none), since that job may be the one now bound to a
+// candidate's pane.
+func (s *TaskPaneSweeper) reviveCompletedPanes(ctx context.Context, a *App, jobs []Job, unreadable string) map[string]bool {
 	if s.reviveIdle == nil {
 		s.reviveIdle = map[string]time.Time{}
 	}
@@ -64,7 +67,13 @@ func (s *TaskPaneSweeper) reviveCompletedPanes(ctx context.Context, a *App, jobs
 			delete(s.reviveIdle, id)
 		}
 	}
-	if len(due) == 0 || unreadable {
+	if len(due) == 0 {
+		return revived
+	}
+	if unreadable != "" {
+		// Named on every pass it holds: a ledger that stays unreadable
+		// stops every revive on the node, which must not be silent (hk 7498).
+		s.info("completed jobs not revived", "reason", "job_unreadable", "unreadable_job", unreadable, "completed_jobs", len(due))
 		return revived
 	}
 	agents, err := a.agents(ctx)
@@ -172,15 +181,16 @@ func withoutRevivedJobs(jobs []Job, revived map[string]bool) []Job {
 	return kept
 }
 
-// submissionOnlyDir reports whether job's directory holds only a submitter's
-// submission.json and no events/ ledger. Such a directory belongs to a job
-// placed on another host, so it is not this node's unreadable ledger.
-func submissionOnlyDir(a *App, job string) bool {
-	if !a.hasSubmissionReceipt(job) {
-		return false
-	}
+// ledgerlessDir reports whether job's directory has no events/ ledger at all:
+// a submitter's submission.json for a job placed on another host, or a folder
+// a lead or reviewer keeps under the jobs root. Such a directory never bound a
+// pane on this node (a pane is bound by job.spawned, which is a ledger
+// event), so it is not an unreadable ledger, and must not stop every revive on
+// the node as it did on mac-dev from 11-03 (hk 7498). Every other read error,
+// an events/ that exists but holds no claim among them, still counts.
+func ledgerlessDir(a *App, job string) bool {
 	_, err := os.Lstat(filepath.Join(a.Jobs, job, "events"))
-	return os.IsNotExist(err)
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // revivedRunAttempt reports whether j's current attempt is a completed-pane
