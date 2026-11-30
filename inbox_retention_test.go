@@ -121,6 +121,47 @@ func TestInboxRetentionAgeAndPerLane(t *testing.T) {
 	}
 }
 
+func TestInboxRetentionKeepsIncompleteUndeliverableDisposition(t *testing.T) {
+	for _, backend := range laneInboxBackends() {
+		t.Run(backend.name, func(t *testing.T) {
+			s := backend.fresh(t)()
+			now := time.Now().UTC()
+			old := now.Add(-35 * 24 * time.Hour)
+			for _, item := range []struct {
+				eventID      string
+				noticesFiled int
+				relayRetired int
+			}{
+				{eventID: "notices-pending", noticesFiled: 0, relayRetired: 1},
+				{eventID: "retirement-pending", noticesFiled: 1, relayRetired: 0},
+				{eventID: "work-complete", noticesFiled: 1, relayRetired: 1},
+			} {
+				if _, err := s.put(item.eventID, "lane-a", "lane.event", "interrupt", quietEvent(item.eventID, item.eventID), old, 0, 0); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.db.ExecContext(t.Context(), s.q(`UPDATE lane_inbox SET delivery_stage='undeliverable',undeliverable_job_id='job-ended',undeliverable_notices_filed=?,undeliverable_relay_retired=? WHERE event_id=?`), item.noticesFiled, item.relayRetired, item.eventID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			removed, err := s.prune(now, inboxRetentionPolicy{Days: 14, PerLane: 2000})
+			if err != nil || removed != 1 {
+				t.Fatalf("removed=%d err=%v, want only completed disposition pruned", removed, err)
+			}
+			items, err := s.list("lane-a", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]bool{}
+			for _, item := range items {
+				got[item.Event.EventID] = true
+			}
+			if len(items) != 2 || !got["notices-pending"] || !got["retirement-pending"] {
+				t.Fatalf("retained events=%+v, want both pending dispositions", items)
+			}
+		})
+	}
+}
+
 func TestInboxRetentionPolicy(t *testing.T) {
 	for _, raw := range []string{"default: interrupt", "default: interrupt\nretention: {days: 0, per_lane: 0}"} {
 		p, err := parseDeliveryPolicy([]byte(raw))
