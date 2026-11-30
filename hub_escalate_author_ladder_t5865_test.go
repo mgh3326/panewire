@@ -137,7 +137,13 @@ func TestEscalateAuthorLadderCloseRefusedReleasesTheStage(t *testing.T) {
 			f := newLadderCloseFixture(t, "pw-task-5865-refused", true)
 			f.answer = answer
 			result, commands := f.escalate(t, nil)
-			if result.Code != "pane_not_closed" || result.AuthorEnded || slices.Contains(commandOps(commands), nodeCommandLadderFence) {
+			// A refused close with the pane changed or a prompt on screen keeps the step owed
+			// (hk 7483); a fenced answer is still a refusal.
+			wantCode := "pane_not_closed"
+			if answer == nodeLadderRefused {
+				wantCode = "deferred"
+			}
+			if result.Code != wantCode || result.AuthorEnded || slices.Contains(commandOps(commands), nodeCommandLadderFence) {
 				t.Fatalf("result=%+v ops=%v", result, commandOps(commands))
 			}
 			if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); err == nil {

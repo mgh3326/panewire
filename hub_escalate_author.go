@@ -79,6 +79,11 @@ type hubEscalateAuthorResult struct {
 	// never from the code, and it is present on every refusal a current hub
 	// answers. An absent field means an older hub, which the CLI reports as nothing.
 	Notified string `json:"notified,omitempty"`
+	// ExpiresAt is set on a deferred answer (code "deferred", rc 124): the RFC
+	// 3339 UTC time the owed step lapses, 24 h after the first call for its
+	// (task, PR). Reason then names the deferral: busy, dirty, unpushed,
+	// waiting or pane_changed.
+	ExpiresAt string `json:"expires_at,omitempty"`
 }
 
 const (
@@ -152,16 +157,19 @@ func (r hubEscalateAuthorRequest) refusal() string {
 	return ""
 }
 
-// escalateAuthor starts the successor or returns a refusal. Everything that
+// escalateAuthorStep starts the successor or returns a refusal. Everything that
 // can be checked is checked before the old pane is touched: the successor's
 // submission, the rung, the pane and the worktree. A refusal before the pane
-// close changes nothing and the PR goes on to its next round. A refusal after
-// it (a successor that does not place, a claim the store refuses, a record
-// that cannot be written) has ended the author; it carries AuthorEnded, and a
-// replay of the same (job, round) finishes a step that stopped half way.
-func (h *HubServer) escalateAuthor(ctx context.Context, request hubEscalateAuthorRequest) (hubEscalateAuthorResult, error) {
-	h.ladderMu.Lock()
-	defer h.ladderMu.Unlock()
+// close changes nothing and the PR goes on to its next round. A busy author, a
+// dirty or unpushed worktree and a close the node refused on a prompt or a
+// changed pane defer the step instead (escalateAuthor, hub_escalate_author_deferred.go).
+// A refusal after the close (a successor that does not place, a claim the store
+// refuses, a record that cannot be written) has ended the author; it carries
+// AuthorEnded, and a replay of the same (job, round) finishes a step that
+// stopped half way. owed is true when the request already has a deferred row:
+// an author whose pane is gone then ends the owed step (job_not_live).
+// The caller holds ladderMu.
+func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateAuthorRequest, owed bool) (hubEscalateAuthorResult, error) {
 	holder, err := h.inbox.store.latestSpawnForJob(ctx, request.Job)
 	if err != nil {
 		return h.escalateAuthorRefusal(ctx, request, "", "job_unknown", "no spawn operation for "+request.Job, false)
@@ -325,10 +333,18 @@ func (h *HubServer) escalateAuthor(ctx context.Context, request hubEscalateAutho
 		next = prior.Request
 	} else {
 		if resume || probe.state != heldPanePresent {
+			if owed && !resume {
+				// An owed step whose author's pane ended before any close: the step
+				// has no author left, so it ends rather than refusing.
+				return h.escalateAuthorRefusal(ctx, request, owner, jobNotLiveCode, "the author's pane is gone", false)
+			}
 			return h.escalateAuthorRefusal(ctx, request, owner, "job_not_marked", "the author is gone without a staged successor", true)
 		}
-		if !nodePaneIdleStatus[probe.row.AgentStatus] || !validNodeCommandPath(probe.row.Cwd) {
-			return h.escalateAuthorRefusal(ctx, request, owner, "pane_busy", "the author pane is busy", false)
+		if !validNodeCommandPath(probe.row.Cwd) {
+			return h.escalateAuthorRefusal(ctx, request, owner, "worktree_unreadable", "the author pane has no readable working directory", false)
+		}
+		if !nodePaneIdleStatus[probe.row.AgentStatus] {
+			return h.deferLadderStep(ctx, request, deferReasonBusy, holder, false)
 		}
 		if request.Profile == "" || request.Step == "" {
 			if request.SelectionUnavailable {
@@ -420,13 +436,35 @@ func (h *HubServer) escalateAuthor(ctx context.Context, request hubEscalateAutho
 			}
 			return h.escalateAuthorRefusal(ctx, request, owner, code, why, false)
 		}
+		// deferCancel withdraws the stage (the holder's role is restored) and then
+		// owes the step: a deferred request never keeps the stage.
+		deferCancel := func(reason string, prompt bool) (hubEscalateAuthorResult, error) {
+			result, stop, err := h.withdrawStageResult(ctx, prior.Request.RequestID, previousHolder, roleKey)
+			if err != nil {
+				return hubEscalateAuthorResult{}, fmt.Errorf("cannot cancel staged step: %w", err)
+			}
+			if stop {
+				return result, nil
+			}
+			return h.deferLadderStep(ctx, request, reason, holder, prompt)
+		}
 		if h.now().After(prior.Deadline) {
 			return cancel("staged_expired", "the staged step expired while the author remained present")
 		}
-		if !nodePaneIdleStatus[probe.row.AgentStatus] || !validNodeCommandPath(probe.row.Cwd) {
-			return cancel("pane_busy", "the author pane is busy")
+		if !validNodeCommandPath(probe.row.Cwd) {
+			return cancel("worktree_unreadable", "the author pane has no readable working directory")
+		}
+		if !nodePaneIdleStatus[probe.row.AgentStatus] {
+			return deferCancel(deferReasonBusy, false)
 		}
 		if code, why := h.escalateAuthorWorktreeUsable(ctx, holder, next.Repository.Checkout, probe.row.Cwd); code != "" {
+			// The pane is idle here, so a dirty or unpushed tree is prompted once.
+			switch code {
+			case "worktree_dirty":
+				return deferCancel(deferReasonDirty, true)
+			case "worktree_unpushed":
+				return deferCancel(deferReasonUnpushed, true)
+			}
 			return cancel(code, why)
 		}
 		if err := h.planLadderSuccessor(ctx, next); err != nil {
@@ -471,6 +509,10 @@ func (h *HubServer) escalateAuthor(ctx context.Context, request hubEscalateAutho
 				}
 				if verdict.state == nodeLadderGone {
 					return h.escalateAuthorParentEnded(ctx, request, owner), nil
+				}
+				// A prompt on screen or a pane that changed keeps the step owed.
+				if reason, ok := deferReasonForClose(verdict); ok {
+					return h.deferLadderStep(ctx, request, reason, holder, false)
 				}
 				return h.escalateAuthorRefusal(ctx, request, owner, "pane_not_closed", "the author pane could not be closed: "+firstNonempty(verdict.reason, verdict.state), false)
 			}
@@ -831,7 +873,7 @@ func (h *HubServer) escalateAuthorWorktreeUsable(ctx context.Context, holder hub
 // the pane close: the old author is gone and the PR has none, which the CLI
 // reports and the lane gets as an ESC naming the PR authorless. Panewire never
 // starts a successor on its own here: only the owner lane's reply does.
-func (h *HubServer) escalateAuthorRefusal(ctx context.Context, request hubEscalateAuthorRequest, owner, code, reason string, ended bool) (hubEscalateAuthorResult, error) {
+func escalateAuthorRefusalEvent(request hubEscalateAuthorRequest, owner, code, reason string, ended bool) hubJobEventPayload {
 	eventID := fmt.Sprintf("ladder-step:%s:%d:preflight:%s", request.Job, request.Round, code)
 	notify := "info"
 	text := fmt.Sprintf("ladder step %s: %s (%s) (round %d, %s); the PR goes on to the next round", request.Job, code, reason, request.Round, request.PR)
@@ -849,7 +891,12 @@ func (h *HubServer) escalateAuthorRefusal(ctx context.Context, request hubEscala
 		notify = "decision"
 		text = fmt.Sprintf("[panewire] ESC | authorless: ladder step %s: %s (%s) (round %d); %s has no author: the pane is closed and no successor was confirmed. Decide how to continue; panewire does not start a successor automatically.", request.Job, code, reason, request.Round, request.PR)
 	}
-	relayed := h.relayLaneEventContext(ctx, hubJobEventPayload{EventID: eventID, JobID: request.Job, OwnerLane: owner, NotifyType: notify, Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1, Notice: ownerNoticeFor(request.Job, "ladder_"+code, false)}, nil)
+	return hubJobEventPayload{EventID: eventID, JobID: request.Job, OwnerLane: owner, NotifyType: notify, Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1, Notice: ownerNoticeFor(request.Job, "ladder_"+code, false)}
+}
+
+// escalateAuthorRefusal files the refusal's lane event and answers the CLI with its code.
+func (h *HubServer) escalateAuthorRefusal(ctx context.Context, request hubEscalateAuthorRequest, owner, code, reason string, ended bool) (hubEscalateAuthorResult, error) {
+	relayed := h.relayLaneEventContext(ctx, escalateAuthorRefusalEvent(request, owner, code, reason, ended), nil)
 	return hubEscalateAuthorResult{Code: code, Reason: reason, AuthorEnded: ended, Notified: escalateAuthorNotified(owner, relayed)}, nil
 }
 

@@ -318,6 +318,7 @@ func (s *laneInboxStore) ensureSpawnTasks() error {
 		spawnQueueNextCheckIndex,
 		taskFailNoticeOutboxTable,
 		taskFailNoticeOutboxIndex,
+		ladderDeferralTable,
 	} {
 		if _, err := s.db.ExecContext(ctx, statement); err != nil {
 			return err

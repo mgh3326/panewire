@@ -2,7 +2,7 @@ name: panewire_hub
 desc: |
   Built with MySQL ${MYSQL_VERSION:-8.4} in CI (production is MySQL 26.10.0-cloud, CI is 8.4).
 
-  The hub's MySQL store: 33 tables in eight domains (viewpoints). Each table's comment says why it exists, its role, the store functions that read and write it (file.go:function), and its retention rule as the code has it. MySQL has no foreign keys here (hk 6128); the relations below name each join, lookup or sweep the code walks. Store-to-store copy (hub_store_copy.go) is a migration path and is not listed per table.
+  The hub's MySQL store: 34 tables in eight domains (viewpoints). Each table's comment says why it exists, its role, the store functions that read and write it (file.go:function), and its retention rule as the code has it. MySQL has no foreign keys here (hk 6128); the relations below name each join, lookup or sweep the code walks. Store-to-store copy (hub_store_copy.go) is a migration path and is not listed per table.
 
   Roles (one per table):
   - source of record: the row a fact is read from
@@ -337,6 +337,13 @@ comments:
       Read: hub_spawn_grant.go:spawnAttemptStartBy.
       Write: hub_spawn_grant.go:recordSpawnStartBy (upsert keeping the greater value).
       Retention: hub_store_retention.go:pruneHubStore (retiredSpawnStartBy). Same rule as spawn_attempt_grants: deleted 24 hours after its operation is terminal.
+  - table: ladder_deferred_steps
+    tableComment: |
+      Why: the owed round-5 ladder step of one task and PR (hk 7483). An author that is busy, dirty, unpushed or waiting does not lose its step: the request is kept here, with its first call time, until the step lands, the author's window ends (24 h), or a refusal or the task's close ends it. Not a stage: it holds no reservation and no successor.
+      Role: lock/fence/cursor.
+      Read: hub_escalate_author_deferred_store.go:ladderDeferralFor, waitingLadderDeferrals; hub_escalate_author_deferred.go:escalateAuthor (the stored state answers a call), resumeDeferredLadderSteps (the sweep).
+      Write: hub_escalate_author_deferred_store.go:putLadderDeferral (INSERT on first defer, UPDATE after); hub_escalate_author_deferred_store.go:markLadderPrompted (prompted_round, from the relay writer's delivery); hub_escalate_author_deferred.go:markLadderDeferralEnded (state ended with the final code); hub_escalate_author_deferred_store.go:deleteLadderDeferral (landed, or another job's call drops an ended row).
+      Retention: a waiting row is deleted when its step lands or releases. An ended row (final code kept for the retries) is not pruned yet: one row per PR that ended unlanded.
   - table: spawn_notifications
     tableComment: |
       Why: one row per spawn notice: the result of a spawn as the owner sees it, with its delivered state and whether its telemetry was recorded. spawn_notice_outbox names the rows still owed.
@@ -504,6 +511,7 @@ viewpoints:
       - spawn_reservations
       - spawn_attempt_grants
       - spawn_attempt_start_by
+      - ladder_deferred_steps
   - id: spawn_notices
     name: "Spawn notices, outboxes and placement records"
     desc: "What an owner is told about a spawn: the notice rows and their outboxes, the failed-spawn task comments still owed, and the placement record each attempt leaves."

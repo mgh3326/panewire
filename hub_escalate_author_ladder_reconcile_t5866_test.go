@@ -112,7 +112,7 @@ func TestLadderReconcilerEveryVerdictEveryCaller(t *testing.T) {
 		nodeLadderClosing: {{ambiguous, "pending"}, {ambiguous, "pending"}, {ambiguous, ""}, {ambiguous, ""}, {ambiguous, "pending"}},
 		nodeLadderClosed:  {{stageActivated, ""}, {stageActivated, ""}, {stageActivated, ""}, {stageReleased, ""}, {stageReleased, "job_mismatch"}},
 		nodeLadderGone:    {{stageActivated, ""}, {stageReleased, "parent_ended"}, {stageReleased, ""}, {stageReleased, ""}, {stageReleased, "job_mismatch"}},
-		nodeLadderRefused: {{stageReleased, "pane_not_closed"}, {stageReleased, "parent_ended"}, {stageReleased, ""}, {stageReleased, ""}, {stageReleased, "job_mismatch"}},
+		nodeLadderRefused: {{stageReleased, "deferred"}, {stageReleased, "parent_ended"}, {stageReleased, ""}, {stageReleased, ""}, {stageReleased, "job_mismatch"}},
 		nodeLadderFenced:  {{stageReleased, "pane_not_closed"}, {stageReleased, "parent_ended"}, {stageReleased, ""}, {stageReleased, ""}, {stageReleased, "job_mismatch"}},
 	}
 	for verdict, row := range table {
