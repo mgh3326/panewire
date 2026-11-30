@@ -262,3 +262,43 @@ func TestFleetStateSnapshotIsReusedBriefly(t *testing.T) {
 		t.Fatalf("snapshot reads = %d, want 2", reader.calls)
 	}
 }
+
+// A probe-only load entry is the hub's word about one node's probe, not about the
+// host's health. It never sends placement to a direct read: an entry the hub has
+// stopped republishing is ignored, and a republished one is a probe-only view.
+func TestFleetStateProbeOnlyEntriesNeverFallBack(t *testing.T) {
+	a := testApp(t)
+	a.Config.Hub = map[string]any{"hub_url": "https://hub.invalid"}
+	now := a.Now()
+	direct := &fakePlacementSource{hosts: []HostView{{Name: "direct-host", Connected: true}}}
+	reader := &fakeStateReader{}
+	a.State = reader
+	a.Source = stateSource{a: a, inner: direct}
+	probeLoad := func(host string, measured time.Time) map[string]any {
+		m := fsLoad(host, true, 0, 0, measured)
+		m["load"].(map[string]any)["reason"] = "probe_only," + ProbeFailedToken("unity", 68, now)
+		return m
+	}
+
+	reader.snap = fsSnapshot(t, now, fsPublisher("host-a", true, now), fsLoad("host-a", true, 1.2, .3, now), probeLoad("far", now.Add(-3*time.Hour)))
+	views, err := a.Source.Hosts(context.Background(), "/repo")
+	if err != nil || len(views) != 1 || views[0].Name != "host-a" || a.fleetLog.hosts.Source != stateSourceHub {
+		t.Fatalf("stale probe-only entry: views=%+v err=%v source=%+v", views, err, a.fleetLog.hosts)
+	}
+
+	a.fleetLog = nil
+	reader.snap = fsSnapshot(t, now, fsPublisher("host-a", true, now), fsLoad("host-a", true, 1.2, .3, now), probeLoad("far", now))
+	views, err = a.Source.Hosts(context.Background(), "/repo")
+	if err != nil || len(views) != 2 || a.fleetLog.hosts.Source != stateSourceHub {
+		t.Fatalf("fresh probe-only entry: views=%+v err=%v source=%+v", views, err, a.fleetLog.hosts)
+	}
+	found := false
+	for _, v := range views {
+		if v.Name == "far" && v.ProbeOnly && strings.Contains(v.Reason, ProbeFailedToken("unity", 68, now)) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the fresh probe-only view for far is missing: %+v", views)
+	}
+}

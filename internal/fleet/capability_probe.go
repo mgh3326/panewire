@@ -18,6 +18,12 @@ import (
 // CapabilityProbeFailed is the placement-reason prefix of a failed probe.
 const CapabilityProbeFailed = "probe_failed:"
 
+// ProbeMaxAge is how old a probe report may be and still count. The hub ages
+// its reports by it, and a probe-only load entry older than it is ignored, so a
+// host whose probe stopped being published ends with its last failure in the
+// past rather than in the fleet state's host list.
+const ProbeMaxAge = 2 * time.Hour
+
 // ProbeOnlyToken marks a host view that carries probe state only: a connected
 // node outside the placement policy's machines. Such a view is read for its probe
 // failures and is never a host the placement answer reports on (reportedHostView).

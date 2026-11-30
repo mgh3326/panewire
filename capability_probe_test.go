@@ -396,3 +396,56 @@ func TestCapabilityProbeOutsidePolicyIsAProbeOnlyView(t *testing.T) {
 		t.Fatalf("the placement answer did not carry the probe-only failure: %+v", result.Candidates)
 	}
 }
+
+// A probed node outside the policy keeps a probe-only view while its probes pass,
+// so the fleet's entry for it is refreshed each cycle and does not freeze at an
+// old failure.
+func TestCapabilityProbeOnlyViewStaysWhileAProbePasses(t *testing.T) {
+	hub, policy, now := powerTestHub(t)
+	hub.connect("far", "test", "fixture", &hubAgent{}, true)
+	hub.nodes["far"].capabilityProbes = map[string]hubProbeReport{
+		"unity": {report: HubCapabilityProbe{Capability: "unity", OK: true, RC: 0, At: now}, seen: now},
+	}
+	views := hub.probeOnlyCandidates(policy, now)
+	if len(views) != 1 || views[0].Machine != "far" || views[0].Reason != fleet.ProbeOnlyToken {
+		t.Fatalf("probe-only views=%+v, want far with the bare probe_only token", views)
+	}
+}
+
+// A notice relay that blocks does not hold the heartbeat: the delivery runs in
+// the background, and the heartbeat returns at once.
+func TestCapabilityProbeNoticeDoesNotBlockTheHeartbeat(t *testing.T) {
+	hub, _, now := powerTestHub(t)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	reached := make(chan struct{}, 1)
+	hub.capabilityProbeNotify = func(hubJobEventPayload) bool {
+		select {
+		case reached <- struct{}{}:
+		default:
+		}
+		<-release
+		return true
+	}
+	hub.mu.Lock()
+	hub.observeHostSignalsLocked(hub.nodes["mac-work"], &HubHostSignals{CapabilityProbes: []HubCapabilityProbe{{Capability: "unity", OK: false, RC: 68, At: now}}}, now)
+	hub.mu.Unlock()
+	returned := make(chan struct{})
+	go func() {
+		hub.startCapabilityProbeNotices()
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a heartbeat waited on the notice relay")
+	}
+	eventually(t, 5*time.Second, "the notice to reach the relay", func() bool {
+		select {
+		case <-reached:
+			return true
+		default:
+			return false
+		}
+	})
+}

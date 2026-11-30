@@ -206,7 +206,7 @@ var ownerInfoExempt = map[string]bool{
 	"hub_loop_ledger.go:persistLoopNotice":                   true,
 	"hub_spawn_park_desk_notice.go:spawnParkDeskNoticeEvent": true,
 	"relay_stale_notice.go:staleReplayNoticeEvent":           true,
-	"capability_probe_hub.go:noticeCapabilityProbeFlips":     true,
+	"capability_probe_hub.go:deliverCapabilityProbeOutbox":   true,
 }
 
 func ownerInfoLiteral(expr ast.Expr) bool {

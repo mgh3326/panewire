@@ -354,6 +354,17 @@ func (a *App) hubHosts(ctx context.Context) ([]HostView, string) {
 		if m.Kind != "load" || m.Load == nil {
 			continue
 		}
+		if reasonHasToken(m.Load.Reason, ProbeOnlyToken) {
+			// A probe-only entry tells of one node's failed probe, not of the host's
+			// health: it never fails the host list, and it counts only while the hub
+			// still republishes it (within ProbeMaxAge).
+			if snap.At.Sub(m.MeasuredAt) > ProbeMaxAge || !validID(m.Host) {
+				continue
+			}
+			score := 0.0
+			out = append(out, HostView{Name: m.Host, Connected: true, ProbeOnly: true, Reason: m.Load.Reason, Source: m.Load.Source, Score: &score})
+			continue
+		}
 		switch {
 		case !m.Load.Connected || !a.publisherAlive(snap, m.Host):
 			return nil, statePublisherDead

@@ -20,7 +20,7 @@ import (
 // report is unknown: placement keeps the declared tag, so a node whose probes
 // stop running is not refused for a capability that was never shown to fail.
 // Two hours is four passes of capabilityProbeEvery.
-const capabilityProbeMaxAge = 2 * time.Hour
+const capabilityProbeMaxAge = fleet.ProbeMaxAge
 
 // defaultCapabilityProbeLane is the lane that receives a probe state change.
 const defaultCapabilityProbeLane = "panewire-design"
@@ -132,13 +132,33 @@ func (h *HubServer) queueCapabilityProbeFlipLocked(flip capabilityProbeFlip) {
 	h.capabilityProbeOutbox = append(h.capabilityProbeOutbox, flip)
 }
 
-// noticeCapabilityProbeFlips delivers the queued state changes, oldest first.
-// An event leaves the outbox only once the relay accepts it durably; a refused
-// one stops the pass, and the next heartbeat retries it under the same event id.
-// It runs with h.mu released, because the relay takes that lock.
+// startCapabilityProbeNotices runs one delivery pass in the background, so a
+// heartbeat never waits on the relay. A pass already running takes the queued
+// changes too, and a change queued after it has started is delivered by the next
+// heartbeat's pass.
+func (h *HubServer) startCapabilityProbeNotices() {
+	if !h.capabilityProbeNoticeMu.TryLock() {
+		return
+	}
+	go func() {
+		defer h.capabilityProbeNoticeMu.Unlock()
+		h.deliverCapabilityProbeOutbox()
+	}()
+}
+
+// noticeCapabilityProbeFlips delivers the queued state changes now, and waits for
+// the pass to finish. The heartbeat uses startCapabilityProbeNotices instead.
 func (h *HubServer) noticeCapabilityProbeFlips() {
 	h.capabilityProbeNoticeMu.Lock()
 	defer h.capabilityProbeNoticeMu.Unlock()
+	h.deliverCapabilityProbeOutbox()
+}
+
+// deliverCapabilityProbeOutbox delivers the queued state changes, oldest first.
+// An event leaves the outbox only once the relay accepts it durably; a refused
+// one stops the pass, and the next pass retries it under the same event id. The
+// caller holds capabilityProbeNoticeMu, and not h.mu: the relay takes that lock.
+func (h *HubServer) deliverCapabilityProbeOutbox() {
 	h.mu.Lock()
 	pending := slices.Clone(h.capabilityProbeOutbox)
 	h.mu.Unlock()
@@ -195,10 +215,12 @@ func capabilityProbeReasonsLocked(record *hubNodeRecord, now time.Time) []string
 }
 
 // probeOnlyCandidates are the connected nodes outside the policy's machines that
-// hold a fresh failed probe. They are views for the capability check only: each
-// carries fleet.ProbeOnlyToken, and the policy decisions (makePlacement,
-// makeTaggedPlacement) are made before these are added and never see them. The
-// caller does not hold h.mu.
+// report probes. They are views for the capability check only: each carries
+// fleet.ProbeOnlyToken, and a fresh failure adds its probe_failed token. A node
+// whose probes pass still gets a view, so the fleet's entry for it is refreshed
+// each cycle and never freezes at an old failure. The policy decisions
+// (makePlacement, makeTaggedPlacement) are made before these are added and never
+// see them. The caller does not hold h.mu.
 func (h *HubServer) probeOnlyCandidates(policy PlacementPolicy, now time.Time) []PlacementCandidate {
 	policyMachines := append([]string{policy.LocalMachine}, policy.SpillTargets...)
 	h.mu.Lock()
@@ -209,10 +231,10 @@ func (h *HubServer) probeOnlyCandidates(policy PlacementPolicy, now time.Time) [
 		if slices.Contains(policyMachines, machine) || record == nil || record.agent == nil || record.state != "connected" {
 			continue
 		}
-		reasons := capabilityProbeReasonsLocked(record, now)
-		if len(reasons) == 0 {
+		if len(record.capabilityProbes) == 0 {
 			continue
 		}
+		reasons := capabilityProbeReasonsLocked(record, now)
 		out = append(out, PlacementCandidate{Machine: machine, Connected: true, Reason: strings.Join(append([]string{fleet.ProbeOnlyToken}, reasons...), ",")})
 	}
 	return out

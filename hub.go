@@ -1726,7 +1726,7 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 				}
 			}
 			h.mu.Unlock()
-			h.noticeCapabilityProbeFlips()
+			h.startCapabilityProbeNotices()
 			h.noteReadinessActions(machineID, heartbeat.Readiness, received)
 			h.publishFleetPublisher(machineID, received)
 			h.publishFleetReadiness(machineID, received)
