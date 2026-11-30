@@ -196,7 +196,9 @@ jobs:
 
   test:
     needs: [gate]
-    if: ${{ always() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0') }}
+    # Main CI's ci-ok on this exact SHA covers these checks. Run them when the
+    # gate was skipped, failed, or checked a different context.
+    if: ${{ always() && (needs.gate.result != 'success' || (vars.PANEWIRE_RELEASE_GATE_CONTEXT || 'ci-ok') != 'ci-ok') && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -214,7 +216,9 @@ jobs:
     # the CI shard jobs (hk 5492). Each shard runs under the default go test
     # timeout; the shards together run every test in `go test -list .`.
     needs: [gate]
-    if: ${{ always() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0') }}
+    # Main CI's ci-ok on this exact SHA covers these checks. Run them when the
+    # gate was skipped, failed, or checked a different context.
+    if: ${{ always() && (needs.gate.result != 'success' || (vars.PANEWIRE_RELEASE_GATE_CONTEXT || 'ci-ok') != 'ci-ok') && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0') }}
     strategy:
       fail-fast: false
       matrix:
@@ -230,7 +234,10 @@ jobs:
 
   publish:
     needs: [gate, build, test, test-shard]
-    if: ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0')
+    # `needs` is static in Actions, so both test jobs stay listed for the
+    # fallback path. A successful ci-ok gate makes their skipped results
+    # irrelevant; otherwise both must pass. A failed gate always blocks publish.
+    if: ${{ always() && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0') && needs.gate.result != 'failure' && needs.build.result == 'success' && ((needs.gate.result == 'success' && (vars.PANEWIRE_RELEASE_GATE_CONTEXT || 'ci-ok') == 'ci-ok') || (needs.test.result == 'success' && needs.test-shard.result == 'success')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

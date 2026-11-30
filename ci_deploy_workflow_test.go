@@ -405,10 +405,25 @@ func checkReleaseGate(raw []byte) error {
 			return fmt.Errorf("release job %s does not wait for the gate", job)
 		}
 	}
-	for _, job := range []string{"build", "test"} {
-		if !strings.Contains(wf.Jobs[job].If, "needs.gate.result == 'skipped'") {
-			return fmt.Errorf("release job %s must still run when the gate is skipped", job)
+	if !strings.Contains(wf.Jobs["build"].If, "needs.gate.result == 'skipped'") {
+		return errors.New("release job build must still run when the gate is skipped")
+	}
+	for _, job := range []string{"test", "test-shard"} {
+		if !strings.Contains(wf.Jobs[job].If, "needs.gate.result != 'success'") {
+			return fmt.Errorf("release job %s must run when ci-ok evidence is absent", job)
 		}
+	}
+	publish := wf.Jobs["publish"]
+	for _, job := range []string{"gate", "build", "test", "test-shard"} {
+		if !slices.Contains(publish.Needs, job) {
+			return fmt.Errorf("release publish must inspect %s", job)
+		}
+	}
+	if !strings.Contains(publish.If, "always()") ||
+		!strings.Contains(publish.If, "needs.gate.result == 'success'") ||
+		!strings.Contains(publish.If, "needs.test.result == 'success'") ||
+		!strings.Contains(publish.If, "needs.test-shard.result == 'success'") {
+		return errors.New("release publish must reuse ci-ok evidence or require both fallback test jobs")
 	}
 	return nil
 }

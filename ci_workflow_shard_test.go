@@ -152,6 +152,41 @@ func TestPostAndReleaseShardsCoverEveryRootTest(t *testing.T) {
 	}
 }
 
+// TestReleaseReusesMainCIAndRequiresFallbackTests pins both release paths:
+// ci-ok for the same SHA makes the two release test jobs unnecessary, while
+// any other gate outcome requires both jobs before publish can proceed.
+func TestReleaseReusesMainCIAndRequiresFallbackTests(t *testing.T) {
+	jobs := readWorkflowJobs(t, ".github/workflows/release.yml")
+	for _, name := range []string{"test", "test-shard"} {
+		job := jobs[name]
+		if !strings.Contains(job.If, "always()") ||
+			!strings.Contains(job.If, "needs.gate.result != 'success'") ||
+			!strings.Contains(job.If, "(vars.PANEWIRE_RELEASE_GATE_CONTEXT || 'ci-ok') != 'ci-ok'") {
+			t.Errorf("%s must run when ci-ok evidence is absent, including a skipped gate: %s", name, job.If)
+		}
+	}
+
+	publish := jobs["publish"]
+	for _, need := range []string{"gate", "build", "test", "test-shard"} {
+		if !slices.Contains(publish.Needs, need) {
+			t.Errorf("publish must list %s so the fallback path can inspect its result", need)
+		}
+	}
+	if !strings.Contains(publish.If, "always()") ||
+		!strings.Contains(publish.If, "needs.gate.result != 'failure'") ||
+		!strings.Contains(publish.If, "needs.build.result == 'success'") {
+		t.Fatalf("publish must evaluate skipped dependencies and require a successful gate/build: %s", publish.If)
+	}
+	ciOKPath := "needs.gate.result == 'success' && (vars.PANEWIRE_RELEASE_GATE_CONTEXT || 'ci-ok') == 'ci-ok'"
+	fallbackPath := "needs.test.result == 'success' && needs.test-shard.result == 'success'"
+	if !strings.Contains(publish.If, ciOKPath) {
+		t.Errorf("publish must let successful ci-ok evidence replace both release test results: %s", publish.If)
+	}
+	if !strings.Contains(publish.If, fallbackPath) {
+		t.Errorf("publish must require both release test jobs without ci-ok evidence: %s", publish.If)
+	}
+}
+
 // shardSpecsCoverRootTests proves that the shard specs (INDEX/TOTAL) run every
 // top-level test of the root package exactly once. It asks
 // scripts/ci-test-shard.sh for each spec's -run pattern in dry-run mode, so

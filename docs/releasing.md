@@ -22,6 +22,11 @@
    checks that `panewire version` prints the tag. It runs the tests. Then it
    publishes the GitHub Release with `GITHUB_TOKEN`.
 
+   When the gate finds `ci-ok` for the release commit, that main CI run already
+   covers the release's `go vet`, non-root-package tests and root-package test
+   shards, so the release reuses those results. If the gate is skipped or does
+   not check `ci-ok`, the release runs those tests before publishing.
+
 Pushing a test tag `v0.0.0-<anything>` (for example `v0.0.0-test.1`) runs
 the same build and checks on a real tag and publishes nothing.
 
