@@ -402,6 +402,8 @@ func checkReleaseGate(raw []byte) error {
 		`[ "$run_branch" = "main" ]`,
 		`[ "$run_sha" = "$SHA" ]`,
 		`[ "$run_conclusion" = "success" ]`,
+		`echo "success check run verified"; return 0`,
+		`"success check run verified") reuse_ci_tests=true ;;`,
 		"reuse_ci_tests=$reuse_ci_tests",
 		"SECONDS",
 		"sleep 30",

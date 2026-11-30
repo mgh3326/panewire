@@ -72,7 +72,7 @@ jobs:
                   if [ "$run_name" = "CI" ] && [ "$run_path" = ".github/workflows/ci.yml" ] &&
                     [ "$run_event" = "push" ] && [ "$run_branch" = "main" ] &&
                     [ "$run_sha" = "$SHA" ] && [ "$run_conclusion" = "success" ]; then
-                    reuse_ci_tests=true
+                    echo "success check run verified"; return 0
                   fi
                 fi
                 echo "success check run"; return 0 ;;
@@ -92,6 +92,9 @@ jobs:
             verdict=$(gate_read)
             case "$verdict" in
               success*)
+                case "$verdict" in
+                  "success check run verified") reuse_ci_tests=true ;;
+                esac
                 echo "reuse_ci_tests=$reuse_ci_tests" >> "$GITHUB_OUTPUT"
                 echo "release gate: ${CONTEXT} ${verdict} on ${SHA}; reuse_ci_tests=${reuse_ci_tests}"
                 exit 0 ;;
