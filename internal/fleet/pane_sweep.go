@@ -942,12 +942,31 @@ func paneSweepNamedPR(j Job, changes []PRChange) []PRChange {
 	if n == 0 {
 		return changes
 	}
+	// A PR number is unique only within its repository: the joined URL names
+	// the job's repository, and a change of another repository with the same
+	// number is not the job's PR (hk 7510 review).
+	repo := prRepoName(pr)
 	for _, c := range changes {
-		if c.Number == n && strings.EqualFold(c.State, "open") {
-			return []PRChange{c}
+		if c.Number != n || !strings.EqualFold(c.State, "open") {
+			continue
 		}
+		if repo != "" && strings.TrimSpace(c.Repo) != "" && !strings.EqualFold(strings.TrimSpace(c.Repo), repo) {
+			continue
+		}
+		return []PRChange{c}
 	}
 	return changes
+}
+
+// prRepoName is the OWNER/NAME a joined PR URL names (…/OWNER/NAME/pull/N), ""
+// for a bare number or a URL with no repository path.
+func prRepoName(pr string) string {
+	pr = strings.TrimSuffix(strings.TrimSpace(pr), "/")
+	i := strings.LastIndex(pr, "/pull/")
+	if i < 0 {
+		return ""
+	}
+	return originRepoName(pr[:i])
 }
 
 // paneSweepHasOpenPR reports whether any change in the list is in open state.
