@@ -12,11 +12,16 @@ import (
 // Deferred ladder steps (hk 7483; docs/escalate-author.md §Deferred steps).
 //
 // A round-5 step whose author cannot be replaced now (busy pane, dirty or
-// unpushed worktree, a prompt or a refused close on screen) is not refused: the
-// hub keeps one owed request per (task, PR) and answers rc 124 `deferred` with
-// the reason and the time the window ends. A sweep re-runs owed requests through
-// the same locked path, so every check runs again at each idle. A dirty or
-// unpushed author is prompted once per request to commit and push.
+// unpushed worktree, a prompt or a refused close on screen, a placement the
+// quota gate refused for now) is not refused: the hub keeps one owed request
+// per (task, PR) and answers rc 124 `deferred` with the reason and the time the
+// window ends. A sweep re-runs owed requests through the same locked path, so
+// every check runs again at each idle. A dirty or unpushed author is prompted
+// once per request to commit and push.
+//
+// An owed step ends unlanded through a notice row: the final code is stored
+// first, the owner's one event is sent, and only then is the row ended. A
+// restart between the two sends the same event again, and its event id dedupes.
 
 const (
 	// escalateDeferWindow is how long an owed step stays owed, counted from the
@@ -33,6 +38,7 @@ const (
 	deferReasonUnpushed    = "unpushed"
 	deferReasonWaiting     = "waiting"
 	deferReasonPaneChanged = "pane_changed"
+	deferReasonPlacement   = "placement"
 
 	// deferredCode is the result code of an owed step (rc 124, pending).
 	deferredCode = "deferred"
@@ -43,11 +49,13 @@ const (
 	taskClosedCode         = "task_closed"
 	jobMismatchCode        = "job_mismatch"
 	jobNotLiveCode         = "job_not_live"
+
+	ladderNoticePendingReason = "the owner's notice is not recorded yet; retry"
 )
 
-// escalateAuthor is the handler's and the sweep's entry: one locked call per
-// request. An owed step (a deferred row for its task and PR) is answered from
-// its stored state first; otherwise the step runs and may defer.
+// escalateAuthor is the handler's entry: one locked call per request. An owed
+// step (a deferred row for its task and PR) is answered from its stored state
+// first; otherwise the step runs and may defer.
 func (h *HubServer) escalateAuthor(ctx context.Context, request hubEscalateAuthorRequest) (hubEscalateAuthorResult, error) {
 	h.ladderMu.Lock()
 	defer h.ladderMu.Unlock()
@@ -58,25 +66,100 @@ func (h *HubServer) escalateAuthor(ctx context.Context, request hubEscalateAutho
 	if !found {
 		return h.escalateAuthorStep(ctx, request, false)
 	}
-	if deferral.State == ladderDeferralEnded && deferral.Job != request.Job && !escalateAuthorPRFinal(deferral.FinalCode) {
-		// An ended step answers its own job only. Another job of the chain (a
-		// hand-over or a ladder successor that now holds the task) gets its own
-		// step, run fresh; the ended row is dropped.
-		if err := h.inbox.store.deleteLadderDeferral(ctx, request.Task, request.PR); err != nil {
+	if deferral.State == ladderDeferralNotice {
+		// The end was decided but its owner notice is owed: send it now.
+		_, sent, err := h.finishLadderNotice(ctx, deferral)
+		if err != nil {
 			return hubEscalateAuthorResult{}, err
 		}
-		return h.escalateAuthorStep(ctx, request, false)
+		if !sent {
+			return hubEscalateAuthorResult{Code: "pending", Reason: ladderNoticePendingReason}, nil
+		}
+		deferral.State = ladderDeferralEnded
+	}
+	if deferral.State == ladderDeferralWaiting && deferral.Job != request.Job {
+		ended, err := h.handOverEndsOwedStep(ctx, request, deferral)
+		if err != nil {
+			return hubEscalateAuthorResult{}, err
+		}
+		if ended.Code == "pending" {
+			return ended, nil
+		}
+		if ended.Code != "" {
+			// The end is stored: answer from the row as it now reads, so its
+			// final code is the one every later call gets.
+			deferral, found, err = h.inbox.store.ladderDeferralFor(ctx, request.Task, request.PR)
+			if err != nil {
+				return hubEscalateAuthorResult{}, err
+			}
+			if !found {
+				return h.escalateAuthorStep(ctx, request, false)
+			}
+		}
+	}
+	if deferral.State == ladderDeferralEnded && deferral.Job != request.Job && !escalateAuthorPRFinal(deferral.FinalCode) {
+		return h.endedRowOtherJob(ctx, request, deferral)
 	}
 	return h.escalateAuthorOwed(ctx, request, deferral)
 }
 
-// escalateAuthorPRFinal names the final codes that end the PR's step for any
-// job of its chain: the window (deferred_expired) and the task's close.
-func escalateAuthorPRFinal(code string) bool {
-	return code == deferredExpiredCode || code == taskClosedCode
+// endedRowOtherJob answers a call that names another job than an ended row. A
+// call from the job the task names runs its own step, and the ended row is
+// dropped first. Any other call is refused against the live binding and the row
+// stays, so the ended step keeps its answer for its own job's retries.
+func (h *HubServer) endedRowOtherJob(ctx context.Context, request hubEscalateAuthorRequest, deferral ladderDeferral) (hubEscalateAuthorResult, error) {
+	app, err := h.newSpawnApp(io.Discard, io.Discard)
+	if err != nil {
+		return hubEscalateAuthorResult{}, err
+	}
+	code, why := h.escalateAuthorTaskStop(ctx, app, request)
+	switch code {
+	case "":
+		if err := h.inbox.store.deleteLadderDeferral(ctx, request.Task, request.PR); err != nil {
+			return hubEscalateAuthorResult{}, err
+		}
+		return h.escalateAuthorStep(ctx, request, false)
+	case "pending":
+		return hubEscalateAuthorResult{Code: code, Reason: why}, nil
+	}
+	return h.escalateAuthorRefusal(ctx, request, h.escalateAuthorOwner(ctx, request.Job), code, why, false)
 }
 
-// escalateAuthorOwed answers a call for a (task, PR) whose step is owed.
+// escalateAuthorPRFinal names the final code that ends the PR's step for any
+// job of its chain: the task's close. Every other final code belongs to the
+// job it ended for, so a hand-over's holder is never answered from a row
+// another job owed.
+func escalateAuthorPRFinal(code string) bool {
+	return code == taskClosedCode
+}
+
+// handOverEndsOwedStep handles a caller naming another job than the owed step.
+// When the task names that caller (a quota-stop or pool hand-over moved the
+// task), the owed step's job is no longer the holder: its step ends with
+// job_mismatch, or with task_closed, and the caller then runs its own step. Any
+// other answer leaves the owed step untouched; the caller is refused by
+// escalateAuthorOwed. The returned code is "" when nothing ended.
+func (h *HubServer) handOverEndsOwedStep(ctx context.Context, request hubEscalateAuthorRequest, deferral ladderDeferral) (hubEscalateAuthorResult, error) {
+	placing, err := h.ladderStepSuccessor(ctx, deferral.Request)
+	if err != nil || placing {
+		return hubEscalateAuthorResult{}, err
+	}
+	app, err := h.newSpawnApp(io.Discard, io.Discard)
+	if err != nil {
+		return hubEscalateAuthorResult{}, err
+	}
+	switch code, why := h.escalateAuthorTaskStop(ctx, app, request); code {
+	case "":
+		return h.endLadderDeferral(ctx, deferral, jobMismatchCode, "the task is rebound to "+request.Job)
+	case taskClosedCode:
+		return h.endLadderDeferral(ctx, deferral, code, why)
+	}
+	return hubEscalateAuthorResult{}, nil
+}
+
+// escalateAuthorOwed answers a call for a (task, PR) whose step is owed. The
+// request is the caller's; the step runs on it, or on the stored request while
+// a successor of the step is staged or placed.
 func (h *HubServer) escalateAuthorOwed(ctx context.Context, request hubEscalateAuthorRequest, deferral ladderDeferral) (hubEscalateAuthorResult, error) {
 	if deferral.State == ladderDeferralEnded {
 		// The step ended unlanded already: the same answer, with no new event.
@@ -85,14 +168,17 @@ func (h *HubServer) escalateAuthorOwed(ctx context.Context, request hubEscalateA
 	owner := h.escalateAuthorOwner(ctx, request.Job)
 	// A step that already staged or placed its successor is in progress, not
 	// owed: the window, the rebind (the task now names the successor) and the
-	// round checks do not apply. The step answers its own placement.
-	placing, err := h.ladderStepSuccessor(ctx, request)
+	// round checks do not apply. The step runs on its stored request, so a later
+	// round attaches to the existing step instead of replacing it.
+	placing, err := h.ladderStepSuccessor(ctx, deferral.Request)
 	if err != nil {
 		return hubEscalateAuthorResult{}, err
 	}
+	step := deferral.Request
 	if !placing {
+		step = request
 		if h.now().UnixMilli()-deferral.FirstMS >= escalateDeferWindow.Milliseconds() {
-			return h.endLadderDeferral(ctx, request, owner, deferredExpiredCode, "the deferred step lapsed 24 h after its first call; last reason "+deferral.Reason)
+			return h.endLadderDeferral(ctx, deferral, deferredExpiredCode, "the deferred step lapsed 24 h after its first call; last reason "+deferral.Reason)
 		}
 		if request.Round < deferral.Round {
 			return h.escalateAuthorRefusal(ctx, request, owner, deferredSupersededCode, fmt.Sprintf("round %d of this PR is already owed", deferral.Round), false)
@@ -109,14 +195,13 @@ func (h *HubServer) escalateAuthorOwed(ctx context.Context, request hubEscalateA
 			case code == "pending":
 				return hubEscalateAuthorResult{Code: code, Reason: why}, nil
 			case code == taskClosedCode || request.Job == deferral.Job:
-				return h.endLadderDeferral(ctx, request, owner, code, why)
+				return h.endLadderDeferral(ctx, deferral, code, why)
 			}
 			return h.escalateAuthorRefusal(ctx, request, owner, code, why, false)
 		}
-		if request.Round > deferral.Round {
-			// The step runs once per PR: the later round replaces the owed request
-			// and keeps the window. Its prompted flag is per round, so it starts
-			// without one.
+		if request.Round != deferral.Round || request.Job != deferral.Job {
+			// The binding names the caller, so the caller's request is the one the
+			// step runs. It is stored before the step, so the answer is kept.
 			deferral.Round = request.Round
 			deferral.Job = request.Job
 			deferral.Request = request
@@ -125,11 +210,12 @@ func (h *HubServer) escalateAuthorOwed(ctx context.Context, request hubEscalateA
 			}
 		}
 	}
-	result, err := h.escalateAuthorStep(ctx, request, true)
+	result, err := h.escalateAuthorStep(ctx, step, true)
 	if err != nil {
 		return result, err
 	}
-	return h.settleOwedStep(ctx, request, result)
+	deferral.Request = step
+	return h.settleOwedStep(ctx, deferral, result)
 }
 
 // ladderStepSuccessor reports whether the step (job, round, PR) already staged
@@ -153,21 +239,17 @@ func (h *HubServer) ladderStepSuccessor(ctx context.Context, request hubEscalate
 // settleOwedStep records how an owed step's call ended. A landing, and the
 // outcomes where the author ended (rc 1), leave no owed row. A pending or
 // deferred answer keeps it. Any other refusal before the close ends the owed
-// step with its code: the row, and so the window's first call, is kept, and
-// every retry answers the same code. The step has already filed the owner's
-// event; the end is written only once that event is recorded, so a crash
-// between the two repeats the decision and the same event id is deduplicated.
-func (h *HubServer) settleOwedStep(ctx context.Context, request hubEscalateAuthorRequest, result hubEscalateAuthorResult) (hubEscalateAuthorResult, error) {
+// step with its code through a notice row: the row, and so the window's first
+// call, is kept, and every retry answers the same code.
+func (h *HubServer) settleOwedStep(ctx context.Context, deferral ladderDeferral, result hubEscalateAuthorResult) (hubEscalateAuthorResult, error) {
+	request := deferral.Request
 	switch {
 	case result.Code == deferredCode || result.Code == "pending":
 		return result, nil
 	case result.Code == "", result.AuthorEnded, result.Code == "parent_ended", result.Code == "rebind_unconfirmed":
 		return result, h.inbox.store.deleteLadderDeferral(ctx, request.Task, request.PR)
 	}
-	if owner := h.escalateAuthorOwner(ctx, request.Job); owner != "" && result.Notified != escalateAuthorOwnerLane {
-		return hubEscalateAuthorResult{Code: "pending", Reason: "the owner's notice is not recorded yet; retry"}, nil
-	}
-	return result, h.markLadderDeferralEnded(ctx, request.Task, request.PR, result.Code)
+	return h.endLadderDeferral(ctx, deferral, result.Code, result.Reason)
 }
 
 // deferLadderStep records the owed step and answers rc 124. It files no event:
@@ -260,61 +342,112 @@ func deferReasonForClose(verdict ladderVerdict) (string, bool) {
 	return "", false
 }
 
-// endLadderDeferral ends an owed step unlanded and files the owner's one event.
-// The event is recorded before the end is written: when the notice is not
-// recorded, the step answers pending and stays owed, and the next sweep decides
-// again, with the same event id.
-func (h *HubServer) endLadderDeferral(ctx context.Context, request hubEscalateAuthorRequest, owner, code, reason string) (hubEscalateAuthorResult, error) {
-	relayed := h.relayLaneEventContext(ctx, escalateAuthorRefusalEvent(request, owner, code, reason, false), nil)
-	notified := escalateAuthorNotified(owner, relayed)
-	if owner != "" && notified != escalateAuthorOwnerLane {
-		return hubEscalateAuthorResult{Code: "pending", Reason: "the owner's notice is not recorded yet; retry"}, nil
-	}
-	if err := h.markLadderDeferralEnded(ctx, request.Task, request.PR, code); err != nil {
+// endLadderDeferral ends an owed step unlanded. The end is written first, as a
+// notice row that holds the final code and reason; the owner's one event is
+// sent after it, and the row becomes ended once the event is recorded. When
+// the event is not recorded, the answer is pending and the row stays a notice:
+// the next call or sweep sends the same event again.
+func (h *HubServer) endLadderDeferral(ctx context.Context, deferral ladderDeferral, code, reason string) (hubEscalateAuthorResult, error) {
+	reason = utf8PrefixWithin(reason, ladderDeferralReasonLimit)
+	deferral.State = ladderDeferralNotice
+	deferral.FinalCode = code
+	deferral.Reason = reason
+	deferral.LastMS = h.now().UnixMilli()
+	if err := h.inbox.store.putLadderDeferral(ctx, deferral); err != nil {
 		return hubEscalateAuthorResult{}, err
+	}
+	notified, sent, err := h.finishLadderNotice(ctx, deferral)
+	if err != nil {
+		return hubEscalateAuthorResult{}, err
+	}
+	if !sent {
+		return hubEscalateAuthorResult{Code: "pending", Reason: ladderNoticePendingReason, Notified: notified}, nil
 	}
 	return hubEscalateAuthorResult{Code: code, Reason: reason, Notified: notified}, nil
 }
 
-// markLadderDeferralEnded writes the final code on a stored owed step. It reads
-// the row again, so a deferral written earlier in the same call is kept.
-func (h *HubServer) markLadderDeferralEnded(ctx context.Context, taskID, pr, code string) error {
+// finishLadderNotice sends the owner's event of an ended owed step and then marks
+// the row ended. The event is the one the stored request names, so a resend
+// after a restart carries the same event id. sent is false when the owner
+// exists and its notice is not recorded: the row stays a notice.
+func (h *HubServer) finishLadderNotice(ctx context.Context, deferral ladderDeferral) (notified string, sent bool, err error) {
+	owner, err := h.escalateAuthorOwnerOf(ctx, deferral.Request.Job)
+	if err != nil {
+		return "", false, err
+	}
+	relayed := h.relayLaneEventContext(ctx, escalateAuthorRefusalEvent(deferral.Request, owner, deferral.FinalCode, deferral.Reason, false), nil)
+	notified = escalateAuthorNotified(owner, relayed)
+	if owner != "" && notified != escalateAuthorOwnerLane {
+		return notified, false, nil
+	}
+	deferral.State = ladderDeferralEnded
+	deferral.LastMS = h.now().UnixMilli()
+	if err := h.inbox.store.putLadderDeferral(ctx, deferral); err != nil {
+		return notified, false, err
+	}
+	return notified, true, nil
+}
+
+// escalateAuthorOwner is the owner lane of a job's latest spawn, "" when unknown.
+// A failed lookup reads as unknown; the owner notice of an owed step uses
+// escalateAuthorOwnerOf, which keeps the step owed instead.
+func (h *HubServer) escalateAuthorOwner(ctx context.Context, job string) string {
+	owner, err := h.escalateAuthorOwnerOf(ctx, job)
+	if err != nil {
+		return ""
+	}
+	return owner
+}
+
+// escalateAuthorOwnerOf is the owner lane of a job's latest spawn, "" when the
+// job has none. A read error is returned, not read as no owner, so an owed
+// notice is never dropped because the lookup failed.
+func (h *HubServer) escalateAuthorOwnerOf(ctx context.Context, job string) (string, error) {
+	holder, err := h.inbox.store.latestSpawnForJob(ctx, job)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return holder.Owner, nil
+}
+
+// resumeDeferredLadderSteps is the sweep's share of the deferred steps: every
+// open row is run again under the lock, through the same path a call takes. It
+// runs on the quota reconcile tick, after expireStagedLadderSteps.
+func (h *HubServer) resumeDeferredLadderSteps(ctx context.Context) {
+	open, err := h.inbox.store.openLadderDeferrals(ctx)
+	if err != nil {
+		h.loopNoteSilentError(loopQuotaLadder, "hub_escalate_author_deferred.go:openLadderDeferrals", err)
+		return
+	}
+	h.loopClearSilent("hub_escalate_author_deferred.go:openLadderDeferrals")
+	for _, listed := range open {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := h.resumeLadderDeferral(ctx, listed.TaskID, listed.PR); err != nil {
+			h.logger.Warn("deferred ladder step retry failed; retrying on the next sweep", "task", listed.TaskID, "pr", listed.PR, "error", err)
+		}
+	}
+}
+
+// resumeLadderDeferral runs one open row. It reads the row under the lock, as it
+// stands now: a call that landed, ended or superseded the step since the sweep
+// listed it is not run from the listed copy.
+func (h *HubServer) resumeLadderDeferral(ctx context.Context, taskID, pr string) error {
+	h.ladderMu.Lock()
+	defer h.ladderMu.Unlock()
 	deferral, found, err := h.inbox.store.ladderDeferralFor(ctx, taskID, pr)
 	if err != nil || !found {
 		return err
 	}
-	deferral.State = ladderDeferralEnded
-	deferral.FinalCode = code
-	deferral.LastMS = h.now().UnixMilli()
-	return h.inbox.store.putLadderDeferral(ctx, deferral)
-}
-
-// escalateAuthorOwner is the owner lane of a job's latest spawn, "" when unknown.
-func (h *HubServer) escalateAuthorOwner(ctx context.Context, job string) string {
-	holder, err := h.inbox.store.latestSpawnForJob(ctx, job)
-	if err != nil {
-		return ""
+	switch deferral.State {
+	case ladderDeferralNotice:
+		_, _, err = h.finishLadderNotice(ctx, deferral)
+	case ladderDeferralWaiting:
+		_, err = h.escalateAuthorOwed(ctx, deferral.Request, deferral)
 	}
-	return holder.Owner
-}
-
-// resumeDeferredLadderSteps is the sweep's share of the deferred steps: every
-// owed request is run again through escalateAuthor, which checks the author at
-// that moment, lapses it past its window, or lands it. It runs on the quota
-// reconcile tick, after expireStagedLadderSteps.
-func (h *HubServer) resumeDeferredLadderSteps(ctx context.Context) {
-	owed, err := h.inbox.store.waitingLadderDeferrals(ctx)
-	if err != nil {
-		h.loopNoteSilentError(loopQuotaLadder, "hub_escalate_author_deferred.go:waitingLadderDeferrals", err)
-		return
-	}
-	h.loopClearSilent("hub_escalate_author_deferred.go:waitingLadderDeferrals")
-	for _, deferral := range owed {
-		if ctx.Err() != nil {
-			return
-		}
-		if _, err := h.escalateAuthor(ctx, deferral.Request); err != nil {
-			h.logger.Warn("deferred ladder step retry failed; retrying on the next sweep", "task", deferral.TaskID, "pr", deferral.PR, "error", err)
-		}
-	}
+	return err
 }

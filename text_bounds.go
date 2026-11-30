@@ -19,6 +19,12 @@ const hubRelayPayloadTextLimit = 240
 
 const launchFaultScreenTailLimit = 1024
 
+// ladderDeferralReasonLimit bounds the reason an owed ladder step stores and
+// names in its owner notice (ladder_deferred_steps.reason). The MySQL column is
+// VARCHAR of this width (migration 0051); a longer reason would fail the write
+// under strict mode and the step would never end.
+const ladderDeferralReasonLimit = 1024
+
 // launchFaultScreenTail bounds a host launch-fault screen excerpt to its last
 // 1024 bytes and makes it one line for the blocked lane event.
 func launchFaultScreenTail(value string) string {

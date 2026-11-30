@@ -411,7 +411,7 @@ func TestEscalateAuthorDeferredRowSurvivesARestart(t *testing.T) {
 	if got.Reason != "dirty" || !got.Prompted || got.FirstMS != 1000 || got.Request.Round != 5 || got.Request.Findings != "[]" {
 		t.Fatalf("the restarted row differs: %+v", got)
 	}
-	pending, err := reopened.waitingLadderDeferrals(t.Context())
+	pending, err := reopened.openLadderDeferrals(t.Context())
 	if err != nil || len(pending) != 1 {
 		t.Fatalf("the sweep must find the owed step after a restart: %d %v", len(pending), err)
 	}
@@ -497,16 +497,23 @@ func TestEscalateAuthorDeferredEndedRowAnswersOnlyItsJob(t *testing.T) {
 	if again := f.call(t, 0); again.Code != "job_mismatch" {
 		t.Fatalf("the same job's retry still answers its end: %+v", again)
 	}
-	// Another job of the chain is not answered from that row: it runs its own
-	// step (here it names no known job, so job_unknown), and the ended row is dropped.
-	f.update(func() { f.taskBound = "" })
+	// A job the task does not name is refused against the live binding, and the
+	// ended row stays: a stale call cannot drop the answer its own job keeps.
 	other := f.request()
 	other.Job = "pw-task-42-q1"
+	if result, err := f.hub.escalateAuthor(t.Context(), other); err != nil || result.Code != "job_mismatch" {
+		t.Fatalf("a job the task does not name is refused: err=%v %+v", err, result)
+	}
+	if deferral, found := f.owed(t); !found || deferral.State != ladderDeferralEnded {
+		t.Fatalf("a refused stale call must keep the ended row: found=%v %+v", found, deferral)
+	}
+	// Once the task names that job, it runs its own step and the ended row is dropped.
+	f.update(func() { f.taskBound = other.Job })
 	if result, err := f.hub.escalateAuthor(t.Context(), other); err != nil || result.Code == "job_mismatch" {
-		t.Fatalf("an ended row must not answer another job: err=%v %+v", err, result)
+		t.Fatalf("the job the task names runs its own step: err=%v %+v", err, result)
 	}
 	if _, found := f.owed(t); found {
-		t.Fatal("the ended row of another job must be dropped")
+		t.Fatal("the ended row must be dropped for the job the task names")
 	}
 }
 
