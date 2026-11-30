@@ -78,8 +78,9 @@ still stops it, and each pass that has a completed job to judge logs
 `completed jobs not revived reason=job_unreadable unreadable_job=<id>`.
 
 **Keeping a re-prompted completed author.** A completed author's pane is kept
-past the deadline by its open PR (below) or by the revive. Prompting the pane is
-enough for the revive: once the pane has been seen idle after the completion
+past the deadline by its task binding, its open PR (below), or by the revive.
+Prompting the pane is enough for the revive: once the pane has been seen idle
+after the completion
 and is then seen `working` on the job's own session and cwd, the job is live
 again and no deadline applies to it. A node pass runs every five minutes by
 default (`--task-pane-sweep-interval`), so a prompt answered within one pass
@@ -104,10 +105,20 @@ fails keeps the pane as `reason=task_read_failed`. A job's own `job.revoked`,
 live again. A lost implementer ends only when its `job.lost` announces a quota
 hand-over — the replacement works a new pane; any other loss keeps the pane.
 
-A task-derived end, and a completed author (implementer READY), waits while its
-worktree is on an open PR. The sweep reads the task's handoffkeep changes: if
-the task has no open PR (an empty change list or all PRs merged), nothing waits
-and the close goes ahead without inspecting git (hk 4962). When an open PR exists,
+Under decision 559 A, an implementer ends its turn after READY and after each
+findings reply. Its pane can stay idle until the next lane event delivers
+findings. The task's PR links can arrive late or be absent, so the sweep keeps
+a completed implementer as `reason=task_bound` while its task is open and
+`refs.job_id` names that job. This keep applies after the idle grace and past
+the close deadline. An unreadable task keeps the author as
+`reason=pr_state_unknown`. A terminal task or a binding moved to another job
+ends the task-binding keep. A successor, an explicit `job.revoked`, and
+`--keep` jobs follow their existing close rules.
+
+A task-derived end, and a completed author whose task carries no job binding,
+waits while its worktree is on an open PR. The sweep reads the task's handoffkeep
+changes. If the list has no open PR, the close goes ahead without inspecting
+git (hk 4962). When an open PR exists,
 the sweep reads the worktree HEAD and its branch tip on origin. The worktree is
 on an open PR when the change's recorded head equals one of those commits, or is
 an ancestor of one (`git merge-base --is-ancestor`, run in the worktree): hk
@@ -268,7 +279,8 @@ where the last screen was saved (only the places it was). The reason names
 what was checked: `no open PR matched its worktree` only when the open-PR
 match ran over the task's changes; a `--keep` pane closed at its day deadline
 says `--keep day deadline, open PRs not checked`, and a job with no worktree or
-no task says `no worktree or task, open PRs not checked` (hk 7510). An idle pane's early
+no task says `no worktree or task, open PRs not checked` (hk 7510). A close
+after rebinding reports `task bound to another job`. An idle pane's early
 close sends nothing, and a job a successor names gets the replaced close's
 notice instead. It is built with the same owner-notice arguments as
 the replaced close (`ownerInfoEmitArgs`), so the hub applies the job's
@@ -368,9 +380,11 @@ the alarm. So is a pane the pass kept for a reason that is not a failure: a
 completed author waiting on its open PR (`open_pr`), an implementer with no
 task (`no_task`), a pane inside its grace. Those are deliberate keeps that hold
 for as long as their reason does, and counting them would keep the alarm raised
-on a host the sweep is handling correctly. The count is taken after the pass's
-closes, so a pane closed in the pass is not reported either. A pass that could
-not read herdr reports nothing and leaves the last count standing.
+on a host the sweep is handling correctly. The count includes a `task_bound`
+author once it meets the stale criteria, so a forgotten author is surfaced.
+The count is taken after the pass's closes, so a pane closed in the pass is not
+reported either. A pass that could not read herdr reports nothing and leaves
+the last count standing.
 
 The pass hands the count to the node, which publishes it on its heartbeat as
 `ended_panes` — only to a hub that advertised `hub.features` `ended_panes`,
