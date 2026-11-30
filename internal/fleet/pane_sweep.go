@@ -759,7 +759,18 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 				!slices.Contains([]string{"merged", "deployed", "completed", "dropped", "duplicate"}, status.State):
 				reason = "task_bound"
 			case end.byJob && status.JobID != "" && status.JobID != j.ID:
-				end.taskRebound = true
+				// A binding that still names this job's parent or an ancestor
+				// is a failed rebind, not a move: the author waits on its open
+				// PR as before #986. Only a job outside the chain moved it, and
+				// a chain no record resolves never closes the pane (hk 7573).
+				switch ancestor, err := s.boundToAncestor(ctx, a, j, status.JobID); {
+				case err != nil:
+					reason = "pr_state_unknown"
+				case ancestor:
+					reason, number, end.prChecked = s.paneSweepPRCheck(ctx, a, j, task, taskErr, prs)
+				default:
+					end.taskRebound = true
+				}
 			default:
 				reason, number, end.prChecked = s.paneSweepPRCheck(ctx, a, j, task, taskErr, prs)
 			}
@@ -1221,6 +1232,65 @@ func (s *TaskPaneSweeper) inheritedTask(ctx context.Context, a *App, j Job, cach
 	}
 	cache[parent] = read
 	return read.task, read.err
+}
+
+// errAncestryUnresolved says a job in the --parent-job chain has no record that
+// names its parent or confirms it has none: it is held neither on this node nor
+// in hk, the chain loops, or it is longer than paneSweepAncestryDepth.
+var errAncestryUnresolved = errors.New("job ancestry not resolved")
+
+// paneSweepAncestryDepth bounds the --parent-job walk (isAncestorJob's bound).
+const paneSweepAncestryDepth = 32
+
+// boundToAncestor reports whether bound, the job its task's refs.job_id names,
+// is j's parent or an ancestor along j's --parent-job chain (hk 7573). A fix
+// author's failed rebind leaves the binding there. Each job's parent is its
+// claim's task_inherited_from, else its hk record's parent_job, the order
+// inheritedTask reads them in. A job whose records name no parent ends the chain
+// only when one of them confirms it: a job held on this node that hk has no
+// record of, or an hk record without parent_job. Any other answer, and an hk
+// read error, is an error, so the sweep never closes on an unknown.
+func (s *TaskPaneSweeper) boundToAncestor(ctx context.Context, a *App, j Job, bound string) (bool, error) {
+	store, storeErr := a.jobStore()
+	parentOf := func(id string, local Job, held bool) (string, error) {
+		if held && local.Inherited != "" {
+			return local.Inherited, nil
+		}
+		if storeErr != nil {
+			return "", storeErr
+		}
+		rec, err := store.Get(ctx, id)
+		switch {
+		case err == nil:
+			return str(rec, "parent_job"), nil
+		case !errors.Is(err, errJobNotFound):
+			return "", err
+		case held:
+			return "", nil
+		}
+		return "", errAncestryUnresolved
+	}
+	id, local, held := j.ID, j, true
+	seen := map[string]bool{}
+	for range paneSweepAncestryDepth {
+		seen[id] = true
+		parent, err := parentOf(id, local, held)
+		switch {
+		case err != nil:
+			return false, err
+		case parent == "":
+			return false, nil
+		case parent == bound:
+			return true, nil
+		case seen[parent] || !validID(parent):
+			return false, errAncestryUnresolved
+		}
+		var localErr error
+		id = parent
+		local, localErr = a.job(parent)
+		held = localErr == nil
+	}
+	return false, errAncestryUnresolved
 }
 
 // idle reports that the job's pane is listed under the job's own name and is
