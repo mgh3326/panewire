@@ -445,10 +445,10 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 		// are acknowledged without re-POSTing.
 		h.forgetRelayEvent(key)
 		h.broadcastRelayUnrouted(event)
-		if route.jobEnded || (route.Machine == "" && h.laneJobEnded(event.OwnerLane)) {
-			// No pane will ever take this text, so the sender's row says
-			// undeliverable now instead of queued (hk 4534).
-			h.recordInboxStage(key, laneInboxStageDropped, relayDroppedJobEnded, "", "")
+		if ended, ok := h.undeliverableLaneJob(event.OwnerLane, route); ok && !strings.HasPrefix(event.EventID, "undeliverable:") {
+			// The durable inbox row remains for audit, but no pane can take it.
+			h.markLaneEventUndeliverable(key)
+			h.notifyUndeliverableLaneEvent(ctx, event, sender, route, ended)
 		}
 		return relayLaneEventResult{ID: stored.ID}
 	}

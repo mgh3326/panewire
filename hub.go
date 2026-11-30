@@ -346,10 +346,12 @@ type hubJobRecord struct {
 	// PaneGone is set once a reap, close, pane.close the hub issued or lost pane
 	// recorded the job's pane gone. Completion alone never sets it. In memory
 	// only (relay_route_pane.go).
-	PaneGone      bool
-	Reassigning   bool
-	FencedNodes   map[string]uint64
-	Reassignments []hubJobReassignment
+	PaneGone       bool
+	PaneGoneAt     time.Time
+	PaneGoneReason string
+	Reassigning    bool
+	FencedNodes    map[string]uint64
+	Reassignments  []hubJobReassignment
 }
 
 // hubJobReassignment is retained in-memory as an audit trail for every

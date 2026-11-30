@@ -10,13 +10,14 @@ package panewire
 // accepted but not yet injected; inbox_only is a row the lane reads from its
 // inbox instead of receiving in the pane.
 const (
-	laneInboxStageQueued      = "queued"
-	laneInboxStageHeld        = "held"
-	laneInboxStageTyped       = "typed"
-	laneInboxStageDelivered   = "delivered"
-	laneInboxStageUnconfirmed = "unconfirmed"
-	laneInboxStageDropped     = "dropped"
-	laneInboxStageInboxOnly   = "inbox_only"
+	laneInboxStageQueued        = "queued"
+	laneInboxStageHeld          = "held"
+	laneInboxStageTyped         = "typed"
+	laneInboxStageDelivered     = "delivered"
+	laneInboxStageUnconfirmed   = "unconfirmed"
+	laneInboxStageDropped       = "dropped"
+	laneInboxStageInboxOnly     = "inbox_only"
+	laneInboxStageUndeliverable = "undeliverable"
 )
 
 // laneInboxStageFor resolves the stage stored for a row. A row written before
@@ -42,7 +43,7 @@ func laneInboxStageRank(stage string) int {
 		return 1
 	case laneInboxStageTyped:
 		return 2
-	case laneInboxStageUnconfirmed, laneInboxStageDropped:
+	case laneInboxStageUnconfirmed, laneInboxStageDropped, laneInboxStageUndeliverable:
 		return 3
 	case laneInboxStageDelivered:
 		return 4

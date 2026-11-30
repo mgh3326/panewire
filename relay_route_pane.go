@@ -50,6 +50,8 @@ func (h *HubServer) markJobPaneGone(node, job string) {
 	defer h.mu.Unlock()
 	if rec := h.jobs[job]; rec != nil && rec.Node == node {
 		rec.PaneGone = true
+		rec.PaneGoneAt = h.now().UTC()
+		rec.PaneGoneReason = "job_reaped"
 	}
 }
 
@@ -77,5 +79,7 @@ func (h *HubServer) markPaneJobsGone(node, pane, label string) {
 			continue
 		}
 		rec.PaneGone = true
+		rec.PaneGoneAt = h.now().UTC()
+		rec.PaneGoneReason = "pane_closed"
 	}
 }
