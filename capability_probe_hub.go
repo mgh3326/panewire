@@ -90,7 +90,11 @@ func (h *HubServer) observeCapabilityProbesLocked(record *hubNodeRecord, reports
 	for name, entry := range record.capabilityProbes {
 		if received.Sub(capabilityProbeEffectiveTime(entry)) <= capabilityProbeMaxAge {
 			next[name] = entry
+			continue
 		}
+		// An aged-out report is unknown, so its announced state is forgotten: a
+		// failure that comes back after it is a new transition and is announced.
+		delete(h.capabilityProbeSeen, record.machineID+"\x00"+name)
 	}
 	incoming := make(map[string]HubCapabilityProbe, len(reports))
 	for _, report := range reports {
@@ -214,11 +218,14 @@ func capabilityProbeReasonsLocked(record *hubNodeRecord, now time.Time) []string
 	return out
 }
 
-// probeOnlyCandidates are the connected nodes outside the policy's machines that
-// report probes. They are views for the capability check only: each carries
-// fleet.ProbeOnlyToken, and a fresh failure adds its probe_failed token. A node
-// whose probes pass still gets a view, so the fleet's entry for it is refreshed
-// each cycle and never freezes at an old failure. The policy decisions
+// probeOnlyCandidates are the nodes outside the policy's machines that report
+// probes, connected or not. They are views for the capability check only: each
+// carries fleet.ProbeOnlyToken, and a fresh failure adds its probe_failed token.
+// Connected says whether the node is connected now, and no more: the view never
+// claims connectivity it cannot prove. A node whose probes pass still gets a
+// view, so the fleet's entry for it is refreshed each cycle and never freezes at
+// an old failure. A node that disconnects keeps its fresh failure, because the
+// host is the one that cannot re-prove the capability. The policy decisions
 // (makePlacement, makeTaggedPlacement) are made before these are added and never
 // see them. The caller does not hold h.mu.
 func (h *HubServer) probeOnlyCandidates(policy PlacementPolicy, now time.Time) []PlacementCandidate {
@@ -228,14 +235,12 @@ func (h *HubServer) probeOnlyCandidates(policy PlacementPolicy, now time.Time) [
 	var out []PlacementCandidate
 	for _, machine := range slices.Sorted(maps.Keys(h.nodes)) {
 		record := h.nodes[machine]
-		if slices.Contains(policyMachines, machine) || record == nil || record.agent == nil || record.state != "connected" {
+		if slices.Contains(policyMachines, machine) || record == nil || len(record.capabilityProbes) == 0 {
 			continue
 		}
-		if len(record.capabilityProbes) == 0 {
-			continue
-		}
+		connected := record.agent != nil && record.state == "connected"
 		reasons := capabilityProbeReasonsLocked(record, now)
-		out = append(out, PlacementCandidate{Machine: machine, Connected: true, Reason: strings.Join(append([]string{fleet.ProbeOnlyToken}, reasons...), ",")})
+		out = append(out, PlacementCandidate{Machine: machine, Connected: connected, Reason: strings.Join(append([]string{fleet.ProbeOnlyToken}, reasons...), ",")})
 	}
 	return out
 }

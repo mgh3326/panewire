@@ -449,3 +449,51 @@ func TestCapabilityProbeNoticeDoesNotBlockTheHeartbeat(t *testing.T) {
 		}
 	})
 }
+
+// A probed node outside the policy that disconnects keeps its fresh failure in
+// its view, marked not connected: the host is the one that cannot re-prove the
+// capability, so the tag is still refused for it.
+func TestCapabilityProbeOnlyViewCoversADisconnectedNode(t *testing.T) {
+	hub, policy, now := powerTestHub(t)
+	hub.connect("far", "test", "fixture", &hubAgent{}, true)
+	far := hub.nodes["far"]
+	far.agent, far.state = nil, "disconnected"
+	at := now.Add(-time.Minute)
+	far.capabilityProbes = map[string]hubProbeReport{
+		"unity": {report: HubCapabilityProbe{Capability: "unity", OK: false, RC: 68, At: at}, seen: now},
+	}
+	views := hub.probeOnlyCandidates(policy, now)
+	if len(views) != 1 || views[0].Machine != "far" || views[0].Connected || !strings.Contains(views[0].Reason, fleet.ProbeFailedToken("unity", 68, at)) {
+		t.Fatalf("disconnected probe-only views=%+v", views)
+	}
+}
+
+// A failure that ages out and comes back is a new transition: it is announced
+// again, while a repeat of the same failure inside its window is not.
+func TestCapabilityProbeFailureAfterExpiryIsAnnouncedAgain(t *testing.T) {
+	hub, _, now := powerTestHub(t)
+	var events []hubJobEventPayload
+	hub.capabilityProbeNotify = func(event hubJobEventPayload) bool { events = append(events, event); return true }
+	beat := func(at time.Time, reports ...HubCapabilityProbe) {
+		t.Helper()
+		hub.mu.Lock()
+		hub.observeHostSignalsLocked(hub.nodes["mac-work"], &HubHostSignals{CapabilityProbes: reports}, at)
+		hub.mu.Unlock()
+		hub.noticeCapabilityProbeFlips()
+	}
+	fail := func(at time.Time) HubCapabilityProbe {
+		return HubCapabilityProbe{Capability: "unity", OK: false, RC: 68, At: at}
+	}
+	beat(now, fail(now))
+	beat(now.Add(time.Minute), fail(now))
+	if len(events) != 1 {
+		t.Fatalf("notices=%d after a failure and its repeat, want 1", len(events))
+	}
+	// Two hours on, the node reports another probe only: unity has aged out.
+	later := now.Add(capabilityProbeMaxAge + time.Hour)
+	beat(later, HubCapabilityProbe{Capability: "gpu", OK: true, RC: 0, At: later})
+	beat(later.Add(time.Minute), fail(later.Add(time.Minute)))
+	if len(events) != 2 {
+		t.Fatalf("notices=%d after the failure came back, want 2", len(events))
+	}
+}

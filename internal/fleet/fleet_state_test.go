@@ -294,7 +294,7 @@ func TestFleetStateProbeOnlyEntriesNeverFallBack(t *testing.T) {
 	}
 	found := false
 	for _, v := range views {
-		if v.Name == "far" && v.ProbeOnly && strings.Contains(v.Reason, ProbeFailedToken("unity", 68, now)) {
+		if v.Name == "far" && v.ProbeOnly && !v.Connected && strings.Contains(v.Reason, ProbeFailedToken("unity", 68, now)) {
 			found = true
 		}
 	}
