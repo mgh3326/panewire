@@ -3,8 +3,12 @@ package panewire
 import (
 	"context"
 	"errors"
+	"regexp"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mgh3326/panewire/internal/fleet"
 )
@@ -183,5 +187,72 @@ func TestEscalateAuthorDeferredSweepReadsTheRowUnderTheLock(t *testing.T) {
 	}
 	if texts := f.infoTexts(); len(texts) != 0 {
 		t.Fatalf("a gone step files no event, got %q", texts)
+	}
+}
+
+// A hand-over that finds the task closed ends the owed step as task_closed, and
+// that end is the one every later call gets: the row is kept with its final
+// code, the caller does not start a step of its own, and no second event is filed.
+func TestEscalateAuthorDeferredTaskClosedHandOverKeepsItsEnd(t *testing.T) {
+	f, _ := deferFixture(t)
+	f.update(func() { f.paneStatus = "working" })
+	if result := f.call(t, 0); result.Code != "deferred" {
+		t.Fatalf("setup: want a deferred step, got %+v", result)
+	}
+	holder := f.job + "-q1"
+	f.update(func() { f.paneStatus = ""; f.taskBound = holder; f.taskState = "completed" })
+	caller := f.request()
+	caller.Job = holder
+	result, err := f.hub.escalateAuthor(t.Context(), caller)
+	if err != nil || result.Code != "task_closed" {
+		t.Fatalf("the closed task answers task_closed: err=%v %+v", err, result)
+	}
+	deferral, found := f.owed(t)
+	if !found || deferral.State != ladderDeferralEnded || deferral.FinalCode != "task_closed" {
+		t.Fatalf("the end must be kept with its final code: found=%v %+v", found, deferral)
+	}
+	var texts []string
+	eventually(t, 2*time.Second, "the task_closed event", func() bool {
+		texts = append(texts, f.infoTexts()...)
+		return len(texts) >= 1
+	})
+	if again := f.call(t, 0); again.Code != "task_closed" {
+		t.Fatalf("a retry answers the kept end: %+v", again)
+	}
+	texts = append(texts, f.infoTexts()...)
+	if len(texts) != 1 {
+		t.Fatalf("the end is filed once, got %q", texts)
+	}
+}
+
+// The stored reason is bounded to the width of the MySQL column that holds it,
+// and the migration that widens that column is the one the bound names.
+func TestLadderDeferredReasonIsBoundedToTheMySQLColumn(t *testing.T) {
+	raw, err := hubMySQLMigrations.ReadFile("hub_mysql_migrations/0051_ladder_deferred_reason_width.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	match := regexp.MustCompile(`MODIFY reason VARCHAR\((\d+)\)`).FindSubmatch(raw)
+	if match == nil {
+		t.Fatal("migration 0051 must widen ladder_deferred_steps.reason")
+	}
+	width, err := strconv.Atoi(string(match[1]))
+	if err != nil || width < ladderDeferralReasonLimit {
+		t.Fatalf("the MySQL reason column is %s, the bound is %d", match[1], ladderDeferralReasonLimit)
+	}
+
+	f, _ := deferFixture(t)
+	f.update(func() { f.paneStatus = "working" })
+	if result := f.call(t, 0); result.Code != "deferred" {
+		t.Fatalf("setup: want a deferred step, got %+v", result)
+	}
+	deferral, _ := f.owed(t)
+	long := strings.Repeat("é", 2000)
+	if _, err := f.hub.endLadderDeferral(t.Context(), deferral, "job_mismatch", long); err != nil {
+		t.Fatal(err)
+	}
+	got, found := f.owed(t)
+	if !found || len(got.Reason) > ladderDeferralReasonLimit || !utf8.ValidString(got.Reason) {
+		t.Fatalf("the stored reason must be bounded and valid UTF-8: found=%v len=%d", found, len(got.Reason))
 	}
 }

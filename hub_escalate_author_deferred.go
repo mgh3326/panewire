@@ -86,19 +86,43 @@ func (h *HubServer) escalateAuthor(ctx context.Context, request hubEscalateAutho
 			return ended, nil
 		}
 		if ended.Code != "" {
-			deferral.State = ladderDeferralEnded
+			// The end is stored: answer from the row as it now reads, so its
+			// final code is the one every later call gets.
+			deferral, found, err = h.inbox.store.ladderDeferralFor(ctx, request.Task, request.PR)
+			if err != nil {
+				return hubEscalateAuthorResult{}, err
+			}
+			if !found {
+				return h.escalateAuthorStep(ctx, request, false)
+			}
 		}
 	}
 	if deferral.State == ladderDeferralEnded && deferral.Job != request.Job && !escalateAuthorPRFinal(deferral.FinalCode) {
-		// An ended step answers its own job only. Another job of the chain (a
-		// hand-over or a ladder successor that now holds the task) gets its own
-		// step, run fresh; the ended row is dropped.
+		return h.endedRowOtherJob(ctx, request, deferral)
+	}
+	return h.escalateAuthorOwed(ctx, request, deferral)
+}
+
+// endedRowOtherJob answers a call that names another job than an ended row. A
+// call from the job the task names runs its own step, and the ended row is
+// dropped first. Any other call is refused against the live binding and the row
+// stays, so the ended step keeps its answer for its own job's retries.
+func (h *HubServer) endedRowOtherJob(ctx context.Context, request hubEscalateAuthorRequest, deferral ladderDeferral) (hubEscalateAuthorResult, error) {
+	app, err := h.newSpawnApp(io.Discard, io.Discard)
+	if err != nil {
+		return hubEscalateAuthorResult{}, err
+	}
+	code, why := h.escalateAuthorTaskStop(ctx, app, request)
+	switch code {
+	case "":
 		if err := h.inbox.store.deleteLadderDeferral(ctx, request.Task, request.PR); err != nil {
 			return hubEscalateAuthorResult{}, err
 		}
 		return h.escalateAuthorStep(ctx, request, false)
+	case "pending":
+		return hubEscalateAuthorResult{Code: code, Reason: why}, nil
 	}
-	return h.escalateAuthorOwed(ctx, request, deferral)
+	return h.escalateAuthorRefusal(ctx, request, h.escalateAuthorOwner(ctx, request.Job), code, why, false)
 }
 
 // escalateAuthorPRFinal names the final code that ends the PR's step for any
@@ -324,6 +348,7 @@ func deferReasonForClose(verdict ladderVerdict) (string, bool) {
 // the event is not recorded, the answer is pending and the row stays a notice:
 // the next call or sweep sends the same event again.
 func (h *HubServer) endLadderDeferral(ctx context.Context, deferral ladderDeferral, code, reason string) (hubEscalateAuthorResult, error) {
+	reason = utf8PrefixWithin(reason, ladderDeferralReasonLimit)
 	deferral.State = ladderDeferralNotice
 	deferral.FinalCode = code
 	deferral.Reason = reason
