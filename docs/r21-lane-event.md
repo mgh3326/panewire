@@ -169,8 +169,15 @@ The stages are:
 | `typed` | the node typed the text; proof is still pending |
 | `delivered` | the pane proved it received the text |
 | `unconfirmed` | the node could not prove reception; `reason` says why (`maybe_in_pane presend:composer_pending`, `ack_timeout`, `working_wait_expired`) |
-| `dropped` | the node gave up, or the hub found no pane to take the event because every hub-known job in its lane has completed; `reason` says why (`job_ended` for the hub's case) |
+| `dropped` | the node gave up; `reason` says why (`job_ended` for a node-side held event whose job ended) |
+| `undeliverable` | the hub proved the destination job's pane is gone, filed an info notice to the sender and the job owner when known, and retired replay; `reason` is `job_pane_closed` |
 | `inbox_only` | the lane reads this event from its inbox, not from its pane |
+
+An unrouted event stays `queued` when its lane is unknown or its bound job may
+still return. When the hub proves a bound or lane-matched job ended and its own
+pane is gone, it records `undeliverable` and names a moved task binding in the
+notice when available. It keeps the original inbox row for audit and never
+forwards the event to a successor automatically.
 
 `--json` returns each event's `reason`, `machine`, `pane` and `at` as well; `at`
 is the latest stage change. The stage is stored on the lane's inbox row, so a

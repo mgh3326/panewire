@@ -193,7 +193,7 @@ func decodeHubLaneEventPayload(payload []byte) (hubJobEventPayload, bool) {
 	if !decodeDeliveryClass(fields, &event) || !decodeNotifyType(fields, &event) || !decodePriority(fields, &event) {
 		return hubJobEventPayload{}, false
 	}
-	if json.Unmarshal(fields["owner_lane"], &event.OwnerLane) != nil || json.Unmarshal(fields["event_id"], &event.EventID) != nil || json.Unmarshal(fields["text"], &event.Text) != nil || !validLaneReference(event.OwnerLane) || !validLaneEventID(event.EventID) || !validLaneEventText(event.Text) {
+	if json.Unmarshal(fields["owner_lane"], &event.OwnerLane) != nil || json.Unmarshal(fields["event_id"], &event.EventID) != nil || json.Unmarshal(fields["text"], &event.Text) != nil || !validLaneReference(event.OwnerLane) || !validProducerLaneEventID(event.EventID) || !validLaneEventText(event.Text) {
 		return hubJobEventPayload{}, false
 	}
 	if raw, present := fields["epoch"]; present && (json.Unmarshal(raw, &event.Epoch) != nil || event.Epoch == 0) {
@@ -515,7 +515,7 @@ func (h *HubServer) observeJobRevocation(machineID string, event hubJobEventPayl
 	}
 	alreadyClosed := job.Completed
 	job.Completed, job.Orphaned, job.LastSeen = true, false, received
-	job.PaneGone = true // a close is the recorded end of the job (relay_route_pane.go)
+	markHubJobPaneGone(job, received, "job_revoked")
 	if !alreadyClosed {
 		// handleAgentMessage already broadcasts the raw node event, so only
 		// the console feed entry is recorded here — and only on the first
@@ -546,7 +546,7 @@ func (h *HubServer) observeJobLost(machineID string, event hubJobEventPayload, r
 	}
 	alreadyClosed := job.Completed
 	job.Completed, job.LostSettled, job.Orphaned, job.LastSeen = true, true, false, received
-	job.PaneGone = true // a lost job has no pane left (hubJobEndKind)
+	markHubJobPaneGone(job, received, "job_lost")
 	if !alreadyClosed {
 		h.recordUIEventWithJobLocked("job", "lost", machineID, event.JobID, received)
 	}
@@ -628,7 +628,7 @@ func (h *HubServer) lateRegisterJobEnd(machineID string, completion hubJobEventP
 	if !validLaneReference(ownerLane) {
 		ownerLane = ""
 	}
-	h.jobs[completion.JobID] = &hubJobRecord{
+	job := &hubJobRecord{
 		HubActiveJob: HubActiveJob{JobID: completion.JobID, AgentLabel: completion.AgentLabel, Epoch: completion.Epoch, OwnerLane: ownerLane},
 		Node:         machineID,
 		LastSeen:     received,
@@ -636,6 +636,10 @@ func (h *HubServer) lateRegisterJobEnd(machineID string, completion hubJobEventP
 		LostSettled:  lost,
 		FencedNodes:  make(map[string]uint64),
 	}
+	if lost {
+		markHubJobPaneGone(job, received, "job_lost")
+	}
+	h.jobs[completion.JobID] = job
 	h.mu.Unlock()
 	if lost {
 		h.releaseEndedJobRole(ctx, completion.JobID)

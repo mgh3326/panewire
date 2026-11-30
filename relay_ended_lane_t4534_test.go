@@ -169,8 +169,8 @@ func TestLaneEventToUnboundRouteOnCompletedJobPaneIsNotInjected(t *testing.T) {
 	}
 	state := deliveryState(t, server, pw2Caller{"node-a", "node-a", ackStateNodeAToken}, "ev-unbound-ended-pane")
 	reason, _ := state["reason"].(string)
-	if state["stage"] != laneInboxStageDropped || reason != relayDroppedJobEnded {
-		t.Fatalf("stage=%v reason=%q, want dropped job_ended", state["stage"], reason)
+	if state["stage"] != laneInboxStageUndeliverable || reason != relayUndeliverableReason {
+		t.Fatalf("stage=%v reason=%q, want undeliverable %s", state["stage"], reason, relayUndeliverableReason)
 	}
 }
 

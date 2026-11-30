@@ -177,7 +177,7 @@ func runEmitCLI(args []string, stdout, stderr io.Writer, cfg CLIConfig) int {
 		fmt.Fprintln(stderr, "emit: --result-id requires job.completed")
 		return ExitUsage
 	}
-	if resultIDSet && !validLaneEventID(*resultID) {
+	if resultIDSet && !validProducerLaneEventID(*resultID) {
 		fmt.Fprintln(stderr, "emit: invalid --result-id")
 		return ExitUsage
 	}
@@ -218,7 +218,7 @@ func runEmitCLI(args []string, stdout, stderr io.Writer, cfg CLIConfig) int {
 		if *eventID == "" {
 			*eventID = "emit-" + uuid.NewString()
 		}
-		if !validLaneEventID(*eventID) {
+		if !validProducerLaneEventID(*eventID) {
 			fmt.Fprintln(stderr, "emit: invalid --event-id")
 			return ExitUsage
 		}
@@ -583,13 +583,17 @@ func readEmitLaneEventDedupeKey(eventsDir, name string) (string, bool) {
 		return "", false
 	}
 	var event emitRecord
-	if json.Unmarshal(contents, &event) != nil || event.Type != "lane.event" || !validLaneEventID(event.EventID) || !validLaneReference(event.OwnerLane) {
+	if json.Unmarshal(contents, &event) != nil || event.Type != "lane.event" || !validProducerLaneEventID(event.EventID) || !validLaneReference(event.OwnerLane) {
 		return "", false
 	}
 	return relayLaneEventOutboxKey(event.OwnerLane, event.EventID), true
 }
 
 func validLaneEventID(value string) bool { return laneevent.ValidID(value) }
+
+func validProducerLaneEventID(value string) bool {
+	return validLaneEventID(value) && !strings.HasPrefix(value, "undeliverable:")
+}
 
 func validLaneEventText(value string) bool {
 	if value == "" || len(value) > laneEventTextCeiling || !utf8.ValidString(value) {

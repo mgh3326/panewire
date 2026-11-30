@@ -46,6 +46,10 @@ func TestUnroutedLaneEventToEndedJobNotifiesSenderAndOwnerOnce(t *testing.T) {
 			if state["stage"] != laneInboxStageUndeliverable || state["reason"] != relayUndeliverableReason {
 				t.Fatalf("original row stage/reason=%v/%v", state["stage"], state["reason"])
 			}
+			settled, err := h.inbox.store.settled(relayEventDedupeKey("lane.event", event))
+			if err != nil || !settled {
+				t.Fatalf("undeliverable row replay settled=%t err=%v", settled, err)
+			}
 			lanes := []string{"lane-sender"}
 			if owner != "lane-sender" {
 				lanes = append(lanes, owner)
@@ -63,6 +67,20 @@ func TestUnroutedLaneEventToEndedJobNotifiesSenderAndOwnerOnce(t *testing.T) {
 					if !strings.Contains(payload.Text, part) {
 						t.Fatalf("notice text %q lacks %q", payload.Text, part)
 					}
+				}
+			}
+			missingLane := owner
+			noticeID := undeliverableNoticeID("lane-dead", "ev-dead")
+			if _, err := h.inbox.store.db.ExecContext(t.Context(), h.inbox.store.q(`DELETE FROM lane_inbox WHERE lane=? AND event_id=?`), missingLane, noticeID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.inbox.store.db.ExecContext(t.Context(), h.inbox.store.q(`UPDATE lane_inbox SET delivery_stage='queued',delivery_reason='' WHERE lane='lane-dead' AND event_id='ev-dead'`)); err != nil {
+				t.Fatal(err)
+			}
+			h.retryUndeliverableInboxNotices(t.Context())
+			for _, lane := range lanes {
+				if notices := undeliverableNoticeRows(t, h, lane); len(notices) != 1 {
+					t.Fatalf("recovery left %s with %d notices, want one", lane, len(notices))
 				}
 			}
 		})
@@ -128,6 +146,72 @@ func TestUndeliverableSuccessorUsesMovedTaskBinding(t *testing.T) {
 	ended := &hubJobRecord{HubActiveJob: HubActiveJob{JobID: "predecessor"}}
 	if got := h.undeliverableSuccessor(t.Context(), ended, reportRelayRoute{}); got != "successor-r2" {
 		t.Fatalf("successor=%q, want task binding successor-r2", got)
+	}
+}
+
+func TestUndeliverableUsesBoundJobAndItsOwnPane(t *testing.T) {
+	h, _, _ := deliveryStageHub(t)
+	closedAt := time.Date(2026, 11, 30, 7, 9, 41, 0, time.UTC)
+	h.mu.Lock()
+	h.jobs["bound-job"] = &hubJobRecord{
+		HubActiveJob: HubActiveJob{JobID: "bound-job", AgentLabel: "successor-label", OwnerLane: "owner-lane", Pane: "closed-pane"},
+		Node:         "node-b", Completed: true, PaneGone: true, PaneGoneAt: closedAt, PaneGoneReason: "job_lost",
+	}
+	h.nodes["node-b"] = &hubNodeRecord{machineID: "node-b", state: "connected", sessionSnapshot: t6900Snapshot(h.now(), HubSession{PaneID: "route-pane", Label: "still-live"})}
+	h.mu.Unlock()
+	route := reportRelayRoute{Machine: "node-a", Pane: "route-pane", Job: "bound-job"}
+	ended, ok := h.undeliverableLaneJob("lane-dead", route)
+	if !ok || ended.job.JobID != "bound-job" || !ended.closed.Equal(closedAt) || ended.reason != "job_lost" {
+		t.Fatalf("bound job verdict=%+v, ok=%t", ended, ok)
+	}
+}
+
+func TestLiveJobPaneOverridesStaleBoundRoutePane(t *testing.T) {
+	h, _, _ := deliveryStageHub(t)
+	h.mu.Lock()
+	h.jobs["bound-job"] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: "bound-job", AgentLabel: "successor-label", Pane: "live-pane"}, Node: "node-b", Completed: true}
+	h.nodes["node-b"] = &hubNodeRecord{machineID: "node-b", state: "connected", sessionSnapshot: t6900Snapshot(h.now(), HubSession{PaneID: "live-pane", Label: "successor-label"})}
+	h.mu.Unlock()
+	if ended, ok := h.undeliverableLaneJob("lane-dead", reportRelayRoute{Machine: "node-b", Pane: "old-pane", Job: "bound-job"}); ok {
+		t.Fatalf("stale route pane classified live bound job as ended: %+v", ended)
+	}
+}
+
+func TestUndeliverableEventNamespaceIsReserved(t *testing.T) {
+	generated := undeliverableNoticeID("lane-a", "event-a")
+	if !validLaneEventID(generated) || validProducerLaneEventID(generated) {
+		t.Fatalf("generated notice id %q: internal-valid=%t producer-valid=%t", generated, validLaneEventID(generated), validProducerLaneEventID(generated))
+	}
+	if !validProducerLaneEventID("producer-event") {
+		t.Fatal("ordinary producer event id was rejected")
+	}
+}
+
+func TestLaneEventSenderCanResolveRegisteredRoute(t *testing.T) {
+	h, _, _ := deliveryStageHub(t)
+	h.reportRelayPath = r20LanesFile(t, `{"lanes":{"panewire-design":{"machine":"node-a","pane":"source-pane"}}}`)
+	if got := h.laneEventSenderLane("node-a", "source-pane"); got != "panewire-design" {
+		t.Fatalf("sender lane=%q, want registered route", got)
+	}
+}
+
+func TestDisconnectedSuccessorBindingKeepsEventQueued(t *testing.T) {
+	h, server, _ := deliveryStageHub(t)
+	h.mu.Lock()
+	h.jobs = map[string]*hubJobRecord{
+		"predecessor": {HubActiveJob: HubActiveJob{JobID: "predecessor", AgentLabel: "lane-dead", Pane: "old-pane"}, Node: "node-b", Completed: true, PaneGone: true},
+		"successor":   {HubActiveJob: HubActiveJob{JobID: "successor", AgentLabel: "successor-label", Pane: "new-pane"}, Node: "node-c"},
+	}
+	h.mu.Unlock()
+	h.reportRelayPath = r20LanesFile(t, `{"lanes":{"lane-dead":{"machine":"node-c","pane":"new-pane","job":"successor"}}}`)
+	event := hubJobEventPayload{JobID: laneEventTransportID("lane-dead", "event-disconnected-successor"), Epoch: 1, OwnerLane: "lane-dead", EventID: "event-disconnected-successor", Text: "review requested"}
+	result := h.relayLaneEvent(event, &hubAgent{machineID: "node-a", relays: make(chan hubRelayInjectEvent, 2), persisted: make(chan hubRelayPersistedEvent, 2)})
+	if result.Routed || result.PersistFailed {
+		t.Fatalf("disconnected successor relay=%+v", result)
+	}
+	state := deliveryState(t, server, pw2Caller{"node-a", "node-a", ackStateNodeAToken}, event.EventID)
+	if state["stage"] != laneInboxStageQueued || state["reason"] != nil {
+		t.Fatalf("disconnected successor stage/reason=%v/%v, want queued without reason", state["stage"], state["reason"])
 	}
 }
 

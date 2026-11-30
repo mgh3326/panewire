@@ -947,7 +947,7 @@ func (d *Daemon) emitRelayEvent(req localRequest) error {
 		return &codedError{ExitUsage, fmt.Errorf("invalid emit request")}
 	}
 	if req.Kind == "lane.event" {
-		if !LaneNamePattern.MatchString(req.OwnerLane) || !validLaneEventID(req.EventID) || !validLaneEventText(req.Text) || (!req.Ceiling && len(req.Text) > laneEventTextLimitSink) {
+		if !LaneNamePattern.MatchString(req.OwnerLane) || !validProducerLaneEventID(req.EventID) || !validLaneEventText(req.Text) || (!req.Ceiling && len(req.Text) > laneEventTextLimitSink) {
 			return &codedError{ExitUsage, fmt.Errorf("invalid emit request")}
 		}
 	} else if !hubJobIDPattern.MatchString(req.JobID) || req.ReportPath == "" {

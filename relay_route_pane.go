@@ -1,5 +1,7 @@
 package panewire
 
+import "time"
+
 // A completed job keeps its lane route only while the job's own agent holds the
 // route's pane (hk 6900). Completion alone does not keep it: a worker's pane stays
 // up until its PR merges, and reviews and orders still reach it. The contract is
@@ -49,9 +51,7 @@ func (h *HubServer) markJobPaneGone(node, job string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if rec := h.jobs[job]; rec != nil && rec.Node == node {
-		rec.PaneGone = true
-		rec.PaneGoneAt = h.now().UTC()
-		rec.PaneGoneReason = "job_reaped"
+		markHubJobPaneGone(rec, h.now().UTC(), "job_reaped")
 	}
 }
 
@@ -78,8 +78,14 @@ func (h *HubServer) markPaneJobsGone(node, pane, label string) {
 		} else if rec.AgentLabel != label {
 			continue
 		}
-		rec.PaneGone = true
-		rec.PaneGoneAt = h.now().UTC()
-		rec.PaneGoneReason = "pane_closed"
+		markHubJobPaneGone(rec, h.now().UTC(), "pane_closed")
+	}
+}
+
+func markHubJobPaneGone(rec *hubJobRecord, at time.Time, reason string) {
+	rec.PaneGone = true
+	if rec.PaneGoneAt.IsZero() {
+		rec.PaneGoneAt = at.UTC()
+		rec.PaneGoneReason = reason
 	}
 }

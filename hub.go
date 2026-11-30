@@ -380,8 +380,9 @@ type hubJobEventPayload struct {
 	// MergedCompletions is set only on a stored READY inbox item: one entry for
 	// each completion folded into it (laneevent.MergedCompletionKey). The wire
 	// decoders refuse or ignore the name, so only the hub writes it.
-	MergedCompletions []string `json:"merged_completions,omitempty"`
-	noDigest          bool
+	MergedCompletions   []string `json:"merged_completions,omitempty"`
+	noDigest            bool
+	undeliverableNotice bool
 	// inboxID is the lane inbox row that holds this lane.event whole, set by
 	// receiveInbox. The typed head points at it (laneEventRelayText).
 	inboxID int64

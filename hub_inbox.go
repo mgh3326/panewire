@@ -546,6 +546,8 @@ func (h *HubServer) runInbox(ctx context.Context) {
 	h.probeInboxRelayContract(ctx)
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+	undeliverableTicker := time.NewTicker(time.Second)
+	defer undeliverableTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -557,6 +559,8 @@ func (h *HubServer) runInbox(ctx context.Context) {
 			h.flushInbox()
 			h.flushInboxWakes()
 			h.rewakeInboxLanes()
+		case <-undeliverableTicker.C:
+			h.retryUndeliverableInboxNotices(ctx)
 		}
 	}
 }

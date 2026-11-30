@@ -298,6 +298,9 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 		event.Text, event.Truncated = truncateLaneEventTextAtLimit(event.Text, laneEventTextLimitSink)
 	}
 	if result, handled := h.receiveInbox("lane.event", &event, sender, hubAgentMachineID(sender), false, ctx); handled {
+		if !result.PersistFailed {
+			h.noteInboxUndeliverable(ctx, event, sender)
+		}
 		return result
 	}
 	key := relayEventDedupeKey("lane.event", event)
@@ -348,7 +351,9 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 	// both the route and that binding; the binding is written once the row is
 	// persisted, with the receipt time handoffkeep stamps on it (hk 6976 #3).
 	routes := loadReportRelayRoutes(h.reportRelayPath)
-	staleJob := routes[event.OwnerLane].Job
+	configuredRoute := routes[event.OwnerLane]
+	staleJob := configuredRoute.Job
+	senderLane := h.laneEventSenderLane(hubAgentMachineID(sender), event.PaneID)
 	route, target, routed := h.resolveRelayRouteWithRoutes("lane.event", event, routes)
 	if event.sinkOnly && !route.Sink {
 		h.forgetRelayEvent(key)
@@ -405,8 +410,10 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 	if status == http.StatusOK {
 		// The inbox row from receiveInbox outlives the stored reload, so the typed head still points at it.
 		inboxID := event.inboxID
+		paneID := event.PaneID
 		event = laneEventFromStored(stored)
 		event.inboxID = inboxID
+		event.PaneID = paneID
 	}
 	h.rememberLanePersisted(key, stored.ID)
 	h.rememberRelayEvent(key, stored.ID)
@@ -445,10 +452,12 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 		// are acknowledged without re-POSTing.
 		h.forgetRelayEvent(key)
 		h.broadcastRelayUnrouted(event)
-		if ended, ok := h.undeliverableLaneJob(event.OwnerLane, route); ok && !strings.HasPrefix(event.EventID, "undeliverable:") {
+		if ended, ok := h.undeliverableLaneJob(event.OwnerLane, configuredRoute); ok && !event.undeliverableNotice {
 			// The durable inbox row remains for audit, but no pane can take it.
-			h.markLaneEventUndeliverable(key)
-			h.notifyUndeliverableLaneEvent(ctx, event, sender, route, ended)
+			if h.notifyUndeliverableLaneEvent(ctx, event, sender, senderLane, configuredRoute, ended) {
+				h.markLaneEventUndeliverable(key)
+				h.retireRelayReplay(stored, relayUndeliverableReason)
+			}
 		}
 		return relayLaneEventResult{ID: stored.ID}
 	}
@@ -456,6 +465,15 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 		return relayLaneEventResult{ID: stored.ID}
 	}
 	return relayLaneEventResult{ID: stored.ID, Routed: true, Machine: route.Machine}
+}
+
+func (h *HubServer) noteInboxUndeliverable(ctx context.Context, event hubJobEventPayload, sender *hubAgent) {
+	routes := loadReportRelayRoutes(h.reportRelayPath)
+	if ended, ok := h.undeliverableLaneJob(event.OwnerLane, routes[event.OwnerLane]); ok && !event.undeliverableNotice {
+		if h.notifyUndeliverableLaneEvent(ctx, event, sender, h.laneEventSenderLane(hubAgentMachineID(sender), event.PaneID), routes[event.OwnerLane], ended) {
+			h.markLaneEventUndeliverable(relayEventDedupeKey("lane.event", event))
+		}
+	}
 }
 
 func laneEventFromStored(record handoffkeepRelayEvent) hubJobEventPayload {

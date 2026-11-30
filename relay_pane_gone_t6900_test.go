@@ -58,10 +58,14 @@ func TestJobCloseAndLostPaneRecordPaneGone_t6900(t *testing.T) {
 				t.Fatal("the node's event was not accepted for the completed job")
 			}
 			h.mu.Lock()
-			gone := h.jobs["job-x"].PaneGone
+			job := h.jobs["job-x"]
+			gone, at, reason := job.PaneGone, job.PaneGoneAt, job.PaneGoneReason
 			h.mu.Unlock()
 			if !gone {
 				t.Fatal("the recorded end did not mark the job's pane gone")
+			}
+			if at.IsZero() || reason == "" {
+				t.Fatalf("pane end observation lacks time/reason: at=%v reason=%q", at, reason)
 			}
 		})
 	}
