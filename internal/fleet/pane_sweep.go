@@ -103,7 +103,11 @@ func taskStateReader(client *hkQuota) TaskStateReader {
 		var refs struct {
 			JobID string `json:"job_id"`
 		}
-		_ = json.Unmarshal(record.Refs, &refs)
+		if len(record.Refs) > 0 {
+			if err := json.Unmarshal(record.Refs, &refs); err != nil {
+				return TaskStatus{}, errors.New("task refs are invalid")
+			}
+		}
 		return TaskStatus{State: record.State, Category: record.Category, Title: record.Title, JobID: refs.JobID}, nil
 	}
 }
@@ -229,7 +233,8 @@ type paneSweepEnd struct {
 	// prChecked: the open-PR check ran over the task's change list and found
 	// nothing to keep the pane (paneSweepPRCheck), so a completed author's close
 	// notice may say that no open PR matched (hk 7510).
-	prChecked bool
+	prChecked   bool
+	taskRebound bool
 }
 
 // paneSweepTaskEnd judges a task by its category; the explicit state names
@@ -302,7 +307,7 @@ func paneSweepClosed(j Job) bool {
 // paneSweepAwaitsPR reports that the job's own record completed it: the
 // implementer's job.completed (READY), with no other outcome. Such an implementer stays
 // its PR's author until the PR merges or its owner releases it (the wake
-// method), so its pane waits on an open PR from its worktree. A job.revoked of
+// method), so its pane can wait on its task binding or open PR. A job.revoked of
 // any outcome (panewire job close: abandoned, superseded, or released as
 // completed) is the owner giving the job up or releasing it, and is swept
 // whatever its PRs say (hk 3383). A reviewer or a consult never
@@ -682,7 +687,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 				}
 				continue
 			}
-			status = read.status
+			status, taskErr = read.status, read.err
 		}
 		// The hk change record is the merged signal panewire already polls:
 		// record the job's one outcome from it before deciding the pane. Only
@@ -740,13 +745,24 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			s.info("task pane kept", "job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", "grace", "idle_seconds", int(now.Sub(since).Seconds()))
 			continue
 		}
-		// A task-derived end, and a completed author (paneSweepAwaitsPR),
-		// wait on an open PR — also past the deadline, since the pane is the
-		// PR author's. A job its owner closed is swept whatever its PRs say
-		// (hk 3383), and a --keep pane never waits. A replaced job never
-		// waits: the successor owns the PR (paneSweepWaitsOnPR).
+		// A completed author can wait on its task binding beyond both timing
+		// limits. Preserve the open-PR check for task-derived ends and for
+		// older author records without a binding.
 		if !j.Keep && paneSweepTaskRole(j) && paneSweepWaitsOnPR(j) {
-			reason, number, checked := s.paneSweepPRCheck(ctx, a, j, task, taskErr, prs)
+			var reason string
+			var number int
+			author := paneSweepAwaitsPR(j)
+			switch {
+			case author && taskErr != nil:
+				reason = "pr_state_unknown"
+			case author && status.JobID == j.ID && !status.Ended() &&
+				!slices.Contains([]string{"merged", "deployed", "completed", "dropped", "duplicate"}, status.State):
+				reason = "task_bound"
+			case end.byJob && status.JobID != "" && status.JobID != j.ID:
+				end.taskRebound = true
+			default:
+				reason, number, end.prChecked = s.paneSweepPRCheck(ctx, a, j, task, taskErr, prs)
+			}
 			if reason != "" {
 				attrs := []any{"job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", reason}
 				if number > 0 {
@@ -761,7 +777,6 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 				}
 				continue
 			}
-			end.prChecked = checked
 		}
 		end.due = due
 		attempt := s.closePane(ctx, a, j, task, end, agents, now)
@@ -1582,6 +1597,8 @@ func completedAuthorCloseBasis(j Job, end paneSweepEnd) string {
 	switch {
 	case end.prChecked:
 		return "no open PR matched its worktree"
+	case end.taskRebound:
+		return "task bound to another job"
 	case j.Keep:
 		return "--keep day deadline, open PRs not checked"
 	}
