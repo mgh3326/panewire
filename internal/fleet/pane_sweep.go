@@ -1235,21 +1235,26 @@ func (s *TaskPaneSweeper) inheritedTask(ctx context.Context, a *App, j Job, cach
 }
 
 // errAncestryUnresolved says a job in the --parent-job chain has no record that
-// names its parent or confirms it has none: it is held neither on this node nor
-// in hk, the chain loops, or it is longer than paneSweepAncestryDepth.
+// names its parent or proves it has none: it is held neither on this node nor
+// by a complete hk record, the chain loops, or it is longer than
+// rebindInherited would follow.
 var errAncestryUnresolved = errors.New("job ancestry not resolved")
 
-// paneSweepAncestryDepth bounds the --parent-job walk (isAncestorJob's bound).
+// paneSweepAncestryDepth is isAncestorJob's hop budget. rebindInherited applies
+// it above the direct parent, so a binding up to this many hops past the parent
+// is one a failed rebind can leave behind.
 const paneSweepAncestryDepth = 32
 
 // boundToAncestor reports whether bound, the job its task's refs.job_id names,
-// is j's parent or an ancestor along j's --parent-job chain (hk 7573). A fix
-// author's failed rebind leaves the binding there. Each job's parent is its
-// claim's task_inherited_from, else its hk record's parent_job, the order
-// inheritedTask reads them in. A job whose records name no parent ends the chain
-// only when one of them confirms it: a job held on this node that hk has no
-// record of, or an hk record without parent_job. Any other answer, and an hk
-// read error, is an error, so the sweep never closes on an unknown.
+// is j's parent or an ancestor along j's --parent-job chain (hk 7573), the jobs
+// rebindInherited takes the task over from: the parent and up to
+// paneSweepAncestryDepth hops above it. A fix author's failed rebind leaves the
+// binding there. Each job's parent is its claim's task_inherited_from, else its
+// hk record's parent_job, the order inheritedTask reads them in.
+//
+// A job whose records name no parent ends the chain only on evidence that it
+// has none (paneSweepRootJob). Any other answer, and an hk read error, is an
+// error, so the sweep never closes on an unknown.
 func (s *TaskPaneSweeper) boundToAncestor(ctx context.Context, a *App, j Job, bound string) (bool, error) {
 	store, storeErr := a.jobStore()
 	parentOf := func(id string, local Job, held bool) (string, error) {
@@ -1261,18 +1266,18 @@ func (s *TaskPaneSweeper) boundToAncestor(ctx context.Context, a *App, j Job, bo
 		}
 		rec, err := store.Get(ctx, id)
 		switch {
-		case err == nil:
-			return str(rec, "parent_job"), nil
-		case !errors.Is(err, errJobNotFound):
+		case err != nil && !errors.Is(err, errJobNotFound):
 			return "", err
-		case held:
+		case str(rec, "parent_job") != "":
+			return str(rec, "parent_job"), nil
+		case held || paneSweepRootJob(rec):
 			return "", nil
 		}
 		return "", errAncestryUnresolved
 	}
-	id, local, held := j.ID, j, true
+	id, local, held := j.ID, j, paneSweepClaimedHere(j)
 	seen := map[string]bool{}
-	for range paneSweepAncestryDepth {
+	for range paneSweepAncestryDepth + 1 {
 		seen[id] = true
 		parent, err := parentOf(id, local, held)
 		switch {
@@ -1288,9 +1293,27 @@ func (s *TaskPaneSweeper) boundToAncestor(ctx context.Context, a *App, j Job, bo
 		var localErr error
 		id = parent
 		local, localErr = a.job(parent)
-		held = localErr == nil
+		held = localErr == nil && paneSweepClaimedHere(local)
 	}
 	return false, errAncestryUnresolved
+}
+
+// paneSweepClaimedHere reports that the job's ledger on this node holds its
+// claim. The claim is written at spawn and names the --parent-job parent as
+// task_inherited_from, so a claim without one shows that the job has none.
+func paneSweepClaimedHere(j Job) bool {
+	return slices.ContainsFunc(j.Events, func(ev Event) bool {
+		return ev.Kind == "job.claim" || ev.Kind == "job.claimed" || ev.Kind == "job.reclaim"
+	})
+}
+
+// paneSweepRootJob reports that an hk job record without parent_job proves the
+// job has no parent. A claim carries no parent_job, and a later write can add
+// state without it (#989 review). The spawned record (spawnedJobRecord) is the
+// one write that stores harness, and it carries parent_job whenever the job
+// has a parent. So only a record that holds harness is evidence of a root.
+func paneSweepRootJob(rec map[string]any) bool {
+	return rec != nil && str(rec, "harness") != ""
 }
 
 // idle reports that the job's pane is listed under the job's own name and is

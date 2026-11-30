@@ -314,7 +314,9 @@ func (a *App) jobRecordFailed(ctx context.Context, id, op string, e error) {
 
 // spawnedJobRecord writes the spawned record after the brief lands. Only
 // allowlisted metadata crosses: no brief text, command lines, pane output or
-// absolute local paths.
+// absolute local paths. It is the only write that stores harness, and it
+// carries parent_job whenever the job has one: the pane sweep takes a record
+// with harness and no parent_job as a root (paneSweepRootJob, hk 7573).
 func (a *App) spawnedJobRecord(ctx context.Context, s Spawn, seat Seat, launch Launch, pane, pool, owner string) {
 	rec := map[string]any{
 		"state":      "spawned",

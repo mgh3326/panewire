@@ -116,7 +116,8 @@ ends the task-binding keep. A successor, an explicit `job.revoked`, and
 `--keep` jobs follow their existing close rules. A binding that still names the
 job's parent or an ancestor in its `--parent-job` chain (a fix author whose
 rebind failed) has not moved: that author waits on its open PR as below, and a
-chain no record resolves keeps it as `reason=pr_state_unknown` (hk 7573).
+chain whose records do not prove where it ends keeps it as
+`reason=pr_state_unknown` (hk 7573).
 
 A task-derived end, and a completed author whose task carries no job binding,
 waits while its worktree is on an open PR. The sweep reads the task's handoffkeep
