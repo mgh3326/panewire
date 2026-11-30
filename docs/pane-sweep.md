@@ -69,6 +69,22 @@ watcher rearmed; a revived pane is not closed in that pass. The rule and its
 limits are in `docs/quota-stop.md` ("A completed job that its owner
 re-prompts").
 
+The revive acts only when every job ledger under the jobs root reads, since an
+unreadable ledger may be the job now bound to the pane. A directory with no
+`events/` is not a ledger (a submitter's `submission.json`, a lead's or
+reviewer's inbox) and does not stop it (hk 7498: such folders on mac-dev had
+stopped every revive there since 11-03). A ledger that exists and cannot be read
+still stops it, and each pass that has a completed job to judge logs
+`completed jobs not revived reason=job_unreadable unreadable_job=<id>`.
+
+**Keeping a re-prompted completed author.** A completed author's pane is kept
+past the deadline by its open PR (below) or by the revive. Prompting the pane is
+enough for the revive: once the pane has been seen idle after the completion
+and is then seen `working` on the job's own session and cwd, the job is live
+again and no deadline applies to it. A node pass runs every five minutes by
+default (`--task-pane-sweep-interval`), so a prompt answered within one pass
+interval may never be seen working; one that keeps the pane busy longer is.
+
 ## Candidate selection
 
 The local pass considers jobs that are not reaped whose role is `implementer`,
@@ -92,9 +108,22 @@ A task-derived end, and a completed author (implementer READY), waits while its
 worktree is on an open PR. The sweep reads the task's handoffkeep changes: if
 the task has no open PR (an empty change list or all PRs merged), nothing waits
 and the close goes ahead without inspecting git (hk 4962). When an open PR exists,
-the sweep reads the worktree HEAD and its branch tip on origin; a matching open PR is
-logged as `reason=open_pr`. An unreadable change list, or an unreadable
-worktree or origin while an open PR exists, is `reason=pr_state_unknown`. A completed
+the sweep reads the worktree HEAD and its branch tip on origin. The worktree is
+on an open PR when the change's recorded head equals one of those commits, or is
+an ancestor of one (`git merge-base --is-ancestor`, run in the worktree): hk
+records the head when it polls the PR, so it trails a push, and the pane of an
+author that just pushed is still the PR's (hk 7498). A match is logged as
+`reason=open_pr`. An unreadable change list, an unreadable worktree or origin
+while an open PR exists, or a recorded head git cannot judge (an open change hk
+holds no head for, an object this clone does not hold, a head that is no commit
+id, a git run that fails) is `reason=pr_state_unknown` — never "no open PR". A
+change whose repository is not the worktree's origin still matches by ancestry
+(hk names a fork PR by its base repository, while the author's origin is the
+fork), but a head of such a change that git cannot judge does not make the
+answer unknown. A recorded head that
+is neither equal nor an ancestor (another branch's PR, or a force-push that
+rewrote the history) is not the worktree's; for a force-push only the revive
+keeps the pane. A completed
 fix author's task is its parent's; if a named parent cannot resolve to a task,
 its pane stays with the owner. A task's change list is read at most once per pass.
 
@@ -221,7 +250,18 @@ to handoffkeep as `screens/<job>/pane-screen.txt` (the explicit pane.capture
 document contract, capped at hk's document bound). A screen hk stores only as
 a cut tail keeps its whole copy in `<job dir>/pane-screen.txt`, mode 0600. A
 replaced job's screen is never uploaded: it stays in `<job dir>/pane-screen.txt`
-(see Replaced jobs).
+(see Replaced jobs). A completed author's screen is kept in both: hk's document
+and `<job dir>/pane-screen.txt` (hk 7498); the local copy goes with the job dir.
+
+A completed author's pane closed on its deadline while its task is still live
+tells the job's owner lane once, after `herdr pane close` succeeded: one info
+lane event (event id `completed-author-close-<job>-<pane>`, cause
+`completed_author_close`) naming the job, its task, the pane, the reason and
+where the last screen was saved (only the places it was). An idle pane's early
+close sends nothing, and a job a successor names gets the replaced close's
+notice instead. It is built with the same owner-notice arguments as
+the replaced close (`ownerInfoEmitArgs`), so the hub applies the job's
+`--owner-notify` mode. A close after the task ended sends nothing.
 
 Only a failed pane read, or a failed local write, keeps the pane as
 `reason=screen_save_failed`; a close that fails keeps it as
