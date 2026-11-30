@@ -81,7 +81,7 @@ func (h *HubServer) makeHeldBatches() (int64, []string, error) {
 // laneInboxHeldQuery is the held pass's scan. Its predicate is what the
 // partial index lane_inbox_hold_pending (hk 6081) covers, so the planner
 // searches that index instead of reading all of lane_inbox.
-const laneInboxHeldQuery = `SELECT ` + laneInboxColumns + ` FROM lane_inbox WHERE hold_until>0 AND digest_batch='' AND acked_at=0 AND superseded_at=0 ORDER BY id`
+const laneInboxHeldQuery = `SELECT ` + laneInboxColumns + ` FROM lane_inbox WHERE hold_until>0 AND digest_batch='' AND acked_at=0 AND superseded_at=0 AND delivery_stage<>'undeliverable' ORDER BY id`
 
 var heldNoticeKind = regexp.MustCompile(`(?i)\b(?:READY|MERGED|FINDINGS|BLOCKED)\b`)
 
@@ -122,7 +122,7 @@ func (h *HubServer) prepareHeldBatch(b laneInboxBatch) (laneInboxBatch, error) {
 	s := h.inbox.store
 	ctx, done := s.op(s.life)
 	defer done()
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+laneInboxColumns+` FROM lane_inbox WHERE digest_batch=? AND acked_at=0 AND superseded_at=0 ORDER BY id`), b.ID)
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+laneInboxColumns+` FROM lane_inbox WHERE digest_batch=? AND acked_at=0 AND superseded_at=0 AND delivery_stage<>'undeliverable' ORDER BY id`), b.ID)
 	if err != nil {
 		return b, err
 	}

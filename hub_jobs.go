@@ -515,7 +515,6 @@ func (h *HubServer) observeJobRevocation(machineID string, event hubJobEventPayl
 	}
 	alreadyClosed := job.Completed
 	job.Completed, job.Orphaned, job.LastSeen = true, false, received
-	markHubJobPaneGone(job, received, "job_revoked")
 	if !alreadyClosed {
 		// handleAgentMessage already broadcasts the raw node event, so only
 		// the console feed entry is recorded here — and only on the first

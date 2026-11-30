@@ -257,6 +257,10 @@ func (h *HubServer) retryUndeliverableInboxNotices(ctx context.Context) {
 		if item.lane != item.event.OwnerLane {
 			continue
 		}
+		_, _, routed := h.resolveRelayRouteWithRoutes("lane.event", item.event, routes)
+		if routed {
+			continue
+		}
 		route := routes[item.lane]
 		ended, ok := h.undeliverableLaneJob(item.lane, route)
 		if !ok {

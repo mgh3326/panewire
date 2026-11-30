@@ -544,10 +544,31 @@ func (h *HubServer) runInbox(ctx context.Context) {
 		return
 	}
 	h.probeInboxRelayContract(ctx)
+	recoveryCtx, cancelRecovery := context.WithCancel(ctx)
+	stopCloseCancellation := context.AfterFunc(h.closeCtx, cancelRecovery)
+	recoveryDone := make(chan struct{})
+	go func() {
+		defer close(recoveryDone)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-recoveryCtx.Done():
+				return
+			case <-h.closeCtx.Done():
+				return
+			case <-ticker.C:
+				h.retryUndeliverableInboxNotices(recoveryCtx)
+			}
+		}
+	}()
+	defer func() {
+		stopCloseCancellation()
+		cancelRecovery()
+		<-recoveryDone
+	}()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
-	undeliverableTicker := time.NewTicker(time.Second)
-	defer undeliverableTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -559,8 +580,6 @@ func (h *HubServer) runInbox(ctx context.Context) {
 			h.flushInbox()
 			h.flushInboxWakes()
 			h.rewakeInboxLanes()
-		case <-undeliverableTicker.C:
-			h.retryUndeliverableInboxNotices(ctx)
 		}
 	}
 }
