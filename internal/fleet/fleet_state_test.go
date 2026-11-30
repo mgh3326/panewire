@@ -294,11 +294,44 @@ func TestFleetStateProbeOnlyEntriesNeverFallBack(t *testing.T) {
 	}
 	found := false
 	for _, v := range views {
-		if v.Name == "far" && v.ProbeOnly && !v.Connected && strings.Contains(v.Reason, ProbeFailedToken("unity", 68, now)) {
+		if v.Name == "far" && v.ProbeOnly && v.Connected && strings.Contains(v.Reason, ProbeFailedToken("unity", 68, now)) {
 			found = true
 		}
 	}
 	if !found {
 		t.Fatalf("the fresh probe-only view for far is missing: %+v", views)
+	}
+}
+
+// A probe-only view carries the connection the hub published for its node: a
+// connected probed node is connected, and a disconnected one is not, whatever
+// its probe says.
+func TestFleetStateProbeOnlyViewCarriesThePublishedConnection(t *testing.T) {
+	a := testApp(t)
+	a.Config.Hub = map[string]any{"hub_url": "https://hub.invalid"}
+	now := a.Now()
+	direct := &fakePlacementSource{hosts: []HostView{{Name: "direct-host", Connected: true}}}
+	reader := &fakeStateReader{}
+	a.State = reader
+	a.Source = stateSource{a: a, inner: direct}
+	probeLoad := func(host string, connected bool) map[string]any {
+		m := fsLoad(host, connected, 0, 0, now)
+		m["load"].(map[string]any)["reason"] = "probe_only," + ProbeFailedToken("unity", 68, now)
+		return m
+	}
+	reader.snap = fsSnapshot(t, now, fsPublisher("host-a", true, now), fsLoad("host-a", true, 1.2, .3, now),
+		probeLoad("far-up", true), probeLoad("far-down", false))
+	views, err := a.Source.Hosts(context.Background(), "/repo")
+	if err != nil || len(views) != 3 || a.fleetLog.hosts.Source != stateSourceHub {
+		t.Fatalf("views=%+v err=%v source=%+v", views, err, a.fleetLog.hosts)
+	}
+	got := map[string]bool{}
+	for _, v := range views {
+		if v.ProbeOnly {
+			got[v.Name] = v.Connected
+		}
+	}
+	if !got["far-up"] || got["far-down"] {
+		t.Fatalf("probe-only connection = %v, want far-up connected and far-down not", got)
 	}
 }

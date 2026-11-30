@@ -361,10 +361,11 @@ func (a *App) hubHosts(ctx context.Context) ([]HostView, string) {
 			if snap.At.Sub(m.MeasuredAt) > ProbeMaxAge || !validID(m.Host) {
 				continue
 			}
-			// Connected stays false: a probe-only view says nothing about the host's
-			// connection, which the entry cannot prove. It carries the probe failure only.
+			// The entry carries the node's connection as the hub published it. The
+			// hub republishes every probed non-policy node each cycle, connected or
+			// not, so the bit is current; ProbeMaxAge bounds it if publishing stops.
 			score := 0.0
-			out = append(out, HostView{Name: m.Host, Connected: false, ProbeOnly: true, Reason: m.Load.Reason, Source: m.Load.Source, Score: &score})
+			out = append(out, HostView{Name: m.Host, Connected: m.Load.Connected, ProbeOnly: true, Reason: m.Load.Reason, Source: m.Load.Source, Score: &score})
 			continue
 		}
 		switch {
