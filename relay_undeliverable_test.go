@@ -195,6 +195,17 @@ func TestLaneEventSenderCanResolveRegisteredRoute(t *testing.T) {
 	}
 }
 
+func TestLaneEventSenderResolvesCompletedWorkerWithLivePane(t *testing.T) {
+	h, _, _ := deliveryStageHub(t)
+	h.mu.Lock()
+	h.jobs["completed-source"] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: "completed-source", AgentLabel: "lane-source", Pane: "source-pane"}, Node: "node-a", Completed: true}
+	h.nodes["node-a"] = &hubNodeRecord{machineID: "node-a", state: "connected", sessionSnapshot: t6900Snapshot(h.now(), HubSession{PaneID: "source-pane", Label: "lane-source"})}
+	h.mu.Unlock()
+	if got := h.laneEventSenderLane("node-a", "source-pane"); got != "lane-source" {
+		t.Fatalf("sender lane=%q, want completed worker with a live pane", got)
+	}
+}
+
 func TestDisconnectedSuccessorBindingKeepsEventQueued(t *testing.T) {
 	h, server, _ := deliveryStageHub(t)
 	h.mu.Lock()
