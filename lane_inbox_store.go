@@ -223,6 +223,14 @@ func openLaneInboxStore(path string) (*laneInboxStore, error) {
 		{"delivery_pane", "TEXT NOT NULL DEFAULT ''"},
 		{"delivery_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"relay_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"undeliverable_job_id", "TEXT NOT NULL DEFAULT ''"},
+		{"undeliverable_closed_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"undeliverable_reason", "TEXT NOT NULL DEFAULT ''"},
+		{"undeliverable_source_lane", "TEXT NOT NULL DEFAULT ''"},
+		{"undeliverable_owner_lane", "TEXT NOT NULL DEFAULT ''"},
+		{"undeliverable_no_relay", "INTEGER NOT NULL DEFAULT 0"},
+		{"undeliverable_notices_filed", "INTEGER NOT NULL DEFAULT 0"},
+		{"undeliverable_relay_retired", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if _, err := addLaneInboxColumn(ctx, db, column.name, column.definition); err != nil {
 			db.Close()

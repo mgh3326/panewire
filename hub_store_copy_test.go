@@ -38,6 +38,19 @@ func TestHubStoreCopySchemaMismatch(t *testing.T) {
 	}
 }
 
+func TestHubStoreCopyAcceptsOlderLaneInboxSchema(t *testing.T) {
+	target := []string{
+		"delivery_stage", "event_key", "id", "undeliverable_closed_at", "undeliverable_job_id",
+		"undeliverable_no_relay", "undeliverable_notices_filed", "undeliverable_owner_lane",
+		"undeliverable_reason", "undeliverable_relay_retired", "undeliverable_source_lane",
+	}
+	source := []string{"delivery_stage", "event_key", "id"}
+	got := storeCopyColumnsFrom("lane_inbox", target, source)
+	if !storeCopySameColumns(got, source) {
+		t.Fatalf("columns for older lane_inbox source = %v, want %v", got, source)
+	}
+}
+
 func TestHubStoreCopyOrderAndColumns(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {

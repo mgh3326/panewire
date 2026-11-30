@@ -107,12 +107,16 @@ not re-append the row or spend delivery budget.
 
 For an unrouted event to a known job lane whose job ended and whose pane is
 proven gone, the hub keeps the `lane_inbox` row and marks its delivery stage
-`undeliverable` with reason `job_pane_closed`. It files one `[panewire] undeliverable`
-info event to the sender lane and, when different, the job's owner lane. The
-notice includes the pane close time and reason and names the job currently
-bound to the task, if one exists. It never forwards the original event to that
-successor. Unknown lanes and jobs whose pane may return keep the queued row and
-rate-limited `relay unrouted` warning without a notice.
+`undeliverable` with reason `job_pane_closed`. That decision and a pending-work
+marker are committed together. One worker files deterministic `[panewire]
+undeliverable` info events to the sender lane and, when different, the job's
+owner lane, then retires replay. The marker retries either step after failure
+or restart. The notice says when the pane was observed gone and names the job
+currently bound to the task, if one exists. It never forwards the original
+event to that successor. A hub without an inbox store has no durable marker
+and retains the best-effort notice-then-retire order. Unknown lanes and jobs
+whose pane may return keep the queued row and rate-limited `relay unrouted`
+warning without a notice.
 
 Replay uses the same `delivered_at` and `attempts < 3` gates as R20. A queued
 injection that does not receive its delivery acknowledgement spends a delivery
@@ -170,7 +174,7 @@ The stages are:
 | `delivered` | the pane proved it received the text |
 | `unconfirmed` | the node could not prove reception; `reason` says why (`maybe_in_pane presend:composer_pending`, `ack_timeout`, `working_wait_expired`) |
 | `dropped` | the node gave up; `reason` says why (`job_ended` for a node-side held event whose job ended) |
-| `undeliverable` | the hub proved the destination job's pane is gone, filed an info notice to the sender and the job owner when known, and retired replay; `reason` is `job_pane_closed` |
+| `undeliverable` | the hub proved the destination job's pane is gone and durably recorded notice/retirement work; the notice says when the pane was observed gone; `reason` is `job_pane_closed` |
 | `inbox_only` | the lane reads this event from its inbox, not from its pane |
 
 An unrouted event stays `queued` when its lane is unknown or its bound job may

@@ -89,3 +89,9 @@ func markHubJobPaneGone(rec *hubJobRecord, at time.Time, reason string) {
 		rec.PaneGoneReason = reason
 	}
 }
+
+func clearHubJobPaneGone(rec *hubJobRecord) {
+	rec.PaneGone = false
+	rec.PaneGoneAt = time.Time{}
+	rec.PaneGoneReason = ""
+}

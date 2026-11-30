@@ -286,6 +286,15 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 	if event.OwnerLane == "" || event.EventID == "" || event.Text == "" {
 		return relayLaneEventResult{}
 	}
+	// This is hub-owned provenance. Any producer-supplied value is overwritten
+	// before receiveInbox persists the payload used by recovery.
+	senderLane := ""
+	if sender != nil {
+		senderLane = h.laneEventSenderLane(hubAgentMachineID(sender), event.PaneID)
+		event.SourceLane = senderLane
+	} else {
+		event.SourceLane = ""
+	}
 	sinkRoute := loadReportRelayRoutes(h.reportRelayPath)[event.OwnerLane].Sink
 	if (ingress && laneEventIngressTooLong(event.Text, sinkRoute)) || len(event.Text) > laneEventTextCeiling {
 		h.broadcastRelayRejected(event, "text_too_long")
@@ -353,7 +362,6 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 	routes := loadReportRelayRoutes(h.reportRelayPath)
 	configuredRoute := routes[event.OwnerLane]
 	staleJob := configuredRoute.Job
-	senderLane := h.laneEventSenderLane(hubAgentMachineID(sender), event.PaneID)
 	route, target, routed := h.resolveRelayRouteWithRoutes("lane.event", event, routes)
 	if event.sinkOnly && !route.Sink {
 		h.forgetRelayEvent(key)
@@ -411,9 +419,11 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 		// The inbox row from receiveInbox outlives the stored reload, so the typed head still points at it.
 		inboxID := event.inboxID
 		paneID := event.PaneID
+		sourceLane := event.SourceLane
 		event = laneEventFromStored(stored)
 		event.inboxID = inboxID
 		event.PaneID = paneID
+		event.SourceLane = sourceLane
 	}
 	h.rememberLanePersisted(key, stored.ID)
 	h.rememberRelayEvent(key, stored.ID)
@@ -430,6 +440,15 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 		h.broadcastRelayAlreadyDelivered("lane.event", event, stored)
 		h.recordInboxDelivered(key, "", "")
 		return relayLaneEventResult{ID: stored.ID, AlreadyDelivered: true}
+	}
+	if h.inbox != nil {
+		undeliverable, _, stageErr := h.inbox.store.undeliverable(key)
+		if stageErr == nil && undeliverable {
+			// A producer resend confirms hub ownership but cannot reopen a durable
+			// undeliverable decision, even if the route became live meanwhile.
+			h.forgetRelayEvent(key)
+			return relayLaneEventResult{ID: stored.ID, Duplicate: true}
+		}
 	}
 	if status == http.StatusOK && h.relayRetryIsManaged(key, stored.ID) {
 		h.forgetRelayEvent(key)
@@ -452,12 +471,9 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 		// are acknowledged without re-POSTing.
 		h.forgetRelayEvent(key)
 		h.broadcastRelayUnrouted(event)
-		if ended, ok := h.undeliverableLaneJob(event.OwnerLane, configuredRoute); ok && !event.undeliverableNotice {
-			// The durable inbox row remains for audit, but no pane can take it.
-			if h.notifyUndeliverableLaneEvent(ctx, event, sender, senderLane, configuredRoute, ended) {
-				h.markLaneEventUndeliverable(key)
-				h.retireRelayReplay(stored, relayUndeliverableReason)
-			}
+		if validProducerLaneEventID(event.EventID) {
+			h.declareUndeliverable(key, event, configuredRoute, stored)
+			h.retryUndeliverableInboxNotices(ctx)
 		}
 		return relayLaneEventResult{ID: stored.ID}
 	}
@@ -468,21 +484,23 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 }
 
 func (h *HubServer) noteInboxUndeliverable(ctx context.Context, event hubJobEventPayload, sender *hubAgent) {
-	routes := loadReportRelayRoutes(h.reportRelayPath)
-	if ended, ok := h.undeliverableLaneJob(event.OwnerLane, routes[event.OwnerLane]); ok && !event.undeliverableNotice {
-		if h.notifyUndeliverableLaneEvent(ctx, event, sender, h.laneEventSenderLane(hubAgentMachineID(sender), event.PaneID), routes[event.OwnerLane], ended) {
-			h.markLaneEventUndeliverable(relayEventDedupeKey("lane.event", event))
-		}
+	if !validProducerLaneEventID(event.EventID) {
+		return
 	}
+	key := relayEventDedupeKey("lane.event", event)
+	routes := loadReportRelayRoutes(h.reportRelayPath)
+	h.declareUndeliverable(key, event, routes[event.OwnerLane])
+	h.retryUndeliverableInboxNotices(ctx)
 }
 
 func laneEventFromStored(record handoffkeepRelayEvent) hubJobEventPayload {
 	return hubJobEventPayload{
-		JobID:     laneEventTransportID(record.OwnerLane, record.EventID),
-		Epoch:     uint64(record.Epoch),
-		OwnerLane: record.OwnerLane,
-		EventID:   record.EventID,
-		Text:      record.Text,
+		JobID:      laneEventTransportID(record.OwnerLane, record.EventID),
+		Epoch:      uint64(record.Epoch),
+		OwnerLane:  record.OwnerLane,
+		EventID:    record.EventID,
+		Text:       record.Text,
+		SourceLane: "",
 	}
 }
 
@@ -1394,6 +1412,9 @@ const relayReplayRetiredMarker = relayReplayRetiredMachine + "/" + relayReplayRe
 // whether another retire claimed it or the write failed, and a caller that
 // needs the retire retries it.
 func (h *HubServer) retireRelayReplay(record handoffkeepRelayEvent, reason string) bool {
+	if h.handoffkeep == nil || record.ID < 1 {
+		return false
+	}
 	if !h.claimReplayRetire(record.ID) {
 		h.logger.Debug("relay replay row already retired", "event_id", record.ID, "lane", record.OwnerLane, "delivered_to", record.DeliveredTo)
 		return false
