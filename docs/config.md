@@ -90,6 +90,7 @@ local_delete_at = "drive_confirmed"
 | `report_user_idle` | `false` | Literal boolean, read on each heartbeat. `true` makes a macOS node report whole seconds since the last keyboard or pointer input, as `host_activity.user_idle_s`, to a hub that accepts `host_activity`. Linux never sends it. The node reads no app names, window titles, input content or process lists. See [placement telemetry](placement.md#telemetry). |
 | `go_trimpath` | `true` | Literal boolean. Every spawned pane gets `-trimpath` in `GOFLAGS` (appended to the spawner's own value, never replacing it), so builds in different worktrees of one commit hit each other's Go build-cache entries. Set `false` on a host whose tests need absolute source paths. See [Go build cache across worktrees](#go-build-cache-across-worktrees). |
 | `tags` | unset | Capability tags offered by this host for job placement (`spawn --tags`). Lowercase tag names. `caps` is an alias; both lists merge. |
+| `capability_probes` | unset | A table of capability name to shell command, written `[local.capability_probes]` with `unity = "<command>"`. The command proves the capability still works on this node: the node runs each under `/bin/sh -c` at start and every 30 minutes, with a 60 s timeout. Exit status `0` means usable; any other status, or a timeout, means not. The output is never sent off the node. Placement counts a capability whose latest report failed, and is at most 2 hours old, as missing for this host. Read under `[local]` only: a `[hosts.NAME]` table refuses it. See [capability probes](placement.md#capability-probes). |
 | `roles`, `grades` | unset | Light-host limits, as for [`[hosts.NAME]`](#hostsname): the spawn roles and task grades this machine accepts. |
 | `presence_id` | `machine_id` | Identity this host uses in pacelever host-presence records. |
 | `brief_policy` | embedded policy | Path to the versioned brief-policy JSON; leading `~/` expands. |
@@ -1706,7 +1707,7 @@ The text output is `plan …` (request), `chosen host=… seat=…@… model=…
 pool=… grade=… tier=… waste_risk=…`, one `runner-up …` line per other ranked
 rung in rank order, one `dropped …@… pool=… reason=…` line per filtered
 rung, one `host NAME outcome=…` line per placement candidate (`would_spawn`,
-`quota_refused`, `missing_tags:…`, `not_tried`, …), `would_wake [...]` when
+`quota_refused`, `missing_tags:…`, `probe_failed:…`, `not_tried`, …), `would_wake [...]` when
 only a host a spawn would wake remains, and `result refused exit=N: …` on
 failure. `--json` prints `{"mode": "plan", "selection": {...},
 "placement": {...}, "chosen": {"host", "seat", "model_id", "effort",
@@ -1969,7 +1970,7 @@ each host: `caps`, `caps_match`, `missing_caps`, `load_ratio`, `score`,
 `over_threshold`, `rank`, each `tried` account and rung with its `result`
 (`admitted`, `refused`, `skipped`) and `reason`, and the host `outcome`
 (`chosen`, `all_refused`, `no_candidate_present`, `not_tried`, or why the
-host does not fit: `missing_caps:…`, `role_not_accepted:…`,
+host does not fit: `missing_caps:…`, `probe_failed:…` (a declared capability whose [capability probe](placement.md#capability-probes) failed), `role_not_accepted:…`,
 `grade_not_accepted:…`, `excluded`, `disconnected`). When no host declares a
 required capability, the `NO_ELIGIBLE_HOST` refusal names it (`no host
 declares cap unity`).

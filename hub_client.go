@@ -327,6 +327,15 @@ type HubClient struct {
 	// signalsPeer is the current connection, whose hub decides on host_signals.
 	signalsPeer          atomic.Pointer[hubClientConnection]
 	hostSignalsCollector func(context.Context) *HubHostSignals // fixture seam; nil collects
+	// The node's capability probes (capability_probe.go): probeMu guards the
+	// latest pass's reports; probeConfig, probeRun and probeTicks are fixture
+	// seams (nil reads [local.capability_probes], runs /bin/sh, and ticks every
+	// capabilityProbeEvery).
+	probeMu      sync.Mutex
+	probeReports []HubCapabilityProbe
+	probeConfig  func() map[string]string
+	probeRun     capabilityProbeRunner
+	probeTicks   <-chan time.Time
 	// userIdleSwitch and userIdleProbe are the host_activity seams: nil reads the
 	// node's [local] report_user_idle and runs the platform probe. The warn
 	// throttle is userIdleWarnedAt (host_activity.go).
@@ -601,6 +610,7 @@ func (client *HubClient) Run(ctx context.Context) {
 	go client.runCheckoutRevisit(ctx)
 	go client.runQuotaPoolReconcile(ctx)
 	go client.runHubCloseSettle(ctx)
+	go client.runCapabilityProbes(ctx)
 	if client.statePublish {
 		go client.runFleetQuota(ctx)
 	}

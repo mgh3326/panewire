@@ -1,0 +1,206 @@
+package panewire
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/panewire/internal/fleet"
+)
+
+// Capability probes (hk 7574): a node reports each probe's exit status; a failed,
+// fresh report reaches placement as a probe_failed token and refuses nothing
+// else; a passing, stale or missing report adds no token; a state change is
+// announced once per change.
+
+// A probe that passes, one that fails, and one that outlives its timeout each
+// report ok and rc. The timeout is shortened, and the sleep is the probe itself,
+// so the timeout is what ends it, not a fixed wait in the test.
+func TestCapabilityProbePassFailAndTimeoutReportTheirStatus(t *testing.T) {
+	previous := capabilityProbeTimeout
+	capabilityProbeTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { capabilityProbeTimeout = previous })
+	at := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	client := &HubClient{
+		probeConfig: func() map[string]string {
+			return map[string]string{"pass": "exit 0", "fail": "echo no-unity; exit 3", "slow": "sleep 5"}
+		},
+		now: func() time.Time { return at },
+	}
+	client.runCapabilityProbePass(t.Context())
+	got := client.capabilityProbeReports()
+	want := []struct {
+		capability string
+		ok         bool
+		rc         int
+	}{
+		{"fail", false, 3},
+		{"pass", true, 0},
+		{"slow", false, capabilityProbeNoStatus},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("reports=%+v, want %d", got, len(want))
+	}
+	for i, w := range want {
+		if got[i].Capability != w.capability || got[i].OK != w.ok || got[i].RC != w.rc || !got[i].At.Equal(at) {
+			t.Fatalf("report %d = %+v, want %+v at %s", i, got[i], w, at)
+		}
+	}
+}
+
+// The probe's output is never sent: a failing probe's report carries rc and
+// time only, and the node log keeps the output cut to capabilityProbeLogBytes.
+func TestCapabilityProbeOutputStaysOnTheNode(t *testing.T) {
+	var logged []string
+	client := &HubClient{
+		probeConfig: func() map[string]string { return map[string]string{"unity": "x"} },
+		probeRun: func(context.Context, string) (int, string) {
+			return 68, strings.Repeat("secret-looking-output ", 200)
+		},
+		warn: func(line string) { logged = append(logged, line) },
+	}
+	client.runCapabilityProbePass(t.Context())
+	payload, err := json.Marshal(client.capabilityProbeReports())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(payload), "secret-looking-output") {
+		t.Fatalf("report carried output: %s", payload)
+	}
+	if len(logged) != 1 || len(logged[0]) > capabilityProbeLogBytes+200 {
+		t.Fatalf("log=%q, want one bounded line", logged)
+	}
+}
+
+// The reports ride the heartbeat whatever the platform reports, and a node with
+// no probes sends no probe field at all.
+func TestCapabilityProbeReportsRideTheHeartbeat(t *testing.T) {
+	at := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	client := &HubClient{
+		jobsInboxRoot: t.TempDir(), assignedJobs: map[string]uint64{}, completedJobs: map[string]uint64{}, completedReports: map[string]struct{}{},
+		hostLoadCollector:    func(context.Context) (HubHostLoad, error) { return HubHostLoad{}, errors.New("unavailable") },
+		hostMemoryCollector:  func(context.Context) (*HubHostMemory, error) { return nil, errors.New("unavailable") },
+		hostSignalsCollector: func(context.Context) *HubHostSignals { return nil },
+	}
+	advertised := &hubClientConnection{}
+	advertised.acceptsSignals.Store(true)
+	client.signalsPeer.Store(advertised)
+	if payload := client.heartbeatEvent(t.Context()).Payload; strings.Contains(string(payload), "host_signals") {
+		t.Fatalf("a node with no probes sent host_signals: %s", payload)
+	}
+	client.probeReports = []HubCapabilityProbe{{Capability: "unity", OK: false, RC: 68, At: at}}
+	payload := string(client.heartbeatEvent(t.Context()).Payload)
+	if want := `"host_signals":{"capability_probes":[{"capability":"unity","ok":false,"rc":68,"at":"2026-11-30T09:00:00Z"}]}`; !strings.Contains(payload, want) {
+		t.Fatalf("payload=%s, want %s", payload, want)
+	}
+}
+
+// A bad entry costs only itself, and a bad power source costs only the power.
+func TestCapabilityProbeWireDecodesLeniently(t *testing.T) {
+	raw := json.RawMessage(`{"power_source":"weird","capability_probes":[` +
+		`{"capability":"unity","ok":false,"rc":68,"at":"2026-11-30T09:00:00Z"},` +
+		`{"capability":"Not Valid","ok":true,"rc":0,"at":"2026-11-30T09:00:00Z"},` +
+		`{"capability":"gpu","ok":true,"rc":0},"junk"],"newer_field":1}`)
+	got := decodeHubHostSignals(raw)
+	if got == nil || got.PowerSource != "" || len(got.CapabilityProbes) != 1 || got.CapabilityProbes[0].Capability != "unity" || got.CapabilityProbes[0].RC != 68 {
+		t.Fatalf("decoded=%+v", got)
+	}
+	if decodeHubHostSignals(json.RawMessage(`{"power_source":"weird"}`)) != nil {
+		t.Fatal("a signal with nothing usable must decode to nil")
+	}
+}
+
+// The hub puts a probe_failed token in the node's placement reason only for a
+// failed report at most two hours old. The host stays accepting either way: the
+// token names a capability, it does not refuse the host.
+func TestCapabilityProbeFailedReportReachesPlacementAsAToken(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ok    bool
+		age   time.Duration
+		noRep bool
+		token bool
+	}{
+		{name: "failed and fresh", age: time.Minute, token: true},
+		{name: "failed exactly two hours old", age: capabilityProbeMaxAge, token: true},
+		{name: "failed and older than two hours", age: capabilityProbeMaxAge + time.Minute},
+		{name: "passing and fresh", ok: true, age: time.Minute},
+		{name: "no report", noRep: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub, policy, now := powerTestHub(t)
+			at := now.Add(-tc.age)
+			if !tc.noRep {
+				hub.nodes["mac-work"].capabilityProbes = map[string]HubCapabilityProbe{
+					"unity": {Capability: "unity", OK: tc.ok, RC: 68, At: at},
+				}
+			}
+			candidate := powerReason(t, hub, policy, now, "mac-work")
+			if !candidate.accepting {
+				t.Fatalf("a probe token refused the host: %+v", candidate)
+			}
+			want := fleet.ProbeFailedToken("unity", 68, at)
+			if !tc.token {
+				if strings.Contains(candidate.Reason, fleet.CapabilityProbeFailed) {
+					t.Fatalf("reason=%q carries a probe token it should not", candidate.Reason)
+				}
+				return
+			}
+			if !strings.Contains(candidate.Reason, want) {
+				t.Fatalf("reason=%q, want %q", candidate.Reason, want)
+			}
+		})
+	}
+}
+
+// A failed report is announced on its first failure and on each change, and not
+// again while the state holds. A first pass is not announced at all, and a
+// heartbeat with no probe list changes nothing.
+func TestCapabilityProbeNoticesOnlyStateChanges(t *testing.T) {
+	hub, _, now := powerTestHub(t, "mac-work")
+	var events []hubJobEventPayload
+	hub.capabilityProbeNotify = func(event hubJobEventPayload) { events = append(events, event) }
+	beat := func(machine string, ok bool, rc int) {
+		t.Helper()
+		hub.mu.Lock()
+		flips := hub.observeHostSignalsLocked(hub.nodes[machine], &HubHostSignals{CapabilityProbes: []HubCapabilityProbe{{Capability: "unity", OK: ok, RC: rc, At: now}}}, now)
+		hub.mu.Unlock()
+		hub.noticeCapabilityProbeFlips(flips)
+	}
+	for _, step := range []struct {
+		name    string
+		machine string
+		ok      bool
+		rc      int
+		total   int
+	}{
+		{"first pass is not announced", "mac-work", true, 0, 0},
+		{"pass to fail is announced", "mac-work", false, 68, 1},
+		{"repeated fail is not announced", "mac-work", false, 68, 1},
+		{"fail to pass is announced", "mac-work", true, 0, 2},
+		{"repeated pass is not announced", "mac-work", true, 0, 2},
+		{"another node's first fail is announced", "desktop", false, 3, 3},
+		{"and fail to pass again is announced", "mac-work", false, 68, 4},
+	} {
+		beat(step.machine, step.ok, step.rc)
+		if len(events) != step.total {
+			t.Fatalf("%s: %d notices, want %d", step.name, len(events), step.total)
+		}
+	}
+	first := events[0]
+	if first.OwnerLane != defaultCapabilityProbeLane || first.NotifyType != "info" || !strings.Contains(first.Text, "host=mac-work capability=unity state=fail rc=68") {
+		t.Fatalf("notice=%+v", first)
+	}
+	// A heartbeat that sends no probe list keeps the last reports, so the failed
+	// token still stands.
+	hub.mu.Lock()
+	hub.observeHostSignalsLocked(hub.nodes["mac-work"], &HubHostSignals{PowerSource: powerSourceAC}, now)
+	kept := hub.nodes["mac-work"].capabilityProbes["unity"]
+	hub.mu.Unlock()
+	if kept.OK || kept.RC != 68 {
+		t.Fatalf("a heartbeat without probes changed the report: %+v", kept)
+	}
+}

@@ -39,12 +39,14 @@ func hostCaps(cfg map[string]any) []string {
 	return out
 }
 
-// missingCaps lists the required tags a host does not declare.
-func missingCaps(cfg map[string]any, required []string) []string {
+// missingCaps lists the required tags a host does not declare, or declares
+// with a failed capability probe (failed: capability to probe_failed detail, from
+// the host's placement reason; capability_probe.go).
+func missingCaps(cfg map[string]any, required []string, failed map[string]string) []string {
 	caps := hostCaps(cfg)
 	var out []string
 	for _, t := range required {
-		if !slices.Contains(caps, t) {
+		if !slices.Contains(caps, t) || failed[t] != "" {
 			out = append(out, t)
 		}
 	}
@@ -63,8 +65,26 @@ func roleRefusal(cfg map[string]any, role, grade string) string {
 	return ""
 }
 
-// validHostFit checks the caps, roles, and grades lists of one host table.
+// validHostFit checks the caps, roles, and grades lists of one host table, and
+// the capability_probes table, which only the node's own [local] reads.
 func validHostFit(h map[string]any, key string) error {
+	if v, ok := h["capability_probes"]; ok {
+		if key != "local" {
+			return fail(exitConfig, "%s.capability_probes is read only in [local]; the node runs its own probes", key)
+		}
+		table, isTable := v.(map[string]any)
+		if !isTable {
+			return fail(exitConfig, "%s.capability_probes must be a table of capability = command", key)
+		}
+		for name, command := range table {
+			if !tagRule.MatchString(name) {
+				return fail(exitConfig, "%s.capability_probes names an invalid capability %q", key, name)
+			}
+			if s, isStr := command.(string); !isStr || strings.TrimSpace(s) == "" {
+				return fail(exitConfig, "%s.capability_probes.%s must be a nonempty command string", key, name)
+			}
+		}
+	}
 	if v, ok := h["caps"]; ok {
 		list, isList := v.([]any)
 		if !isList {
@@ -304,6 +324,9 @@ func (t hostTrace) record() map[string]any {
 	if len(t.missing) > 0 {
 		row["missing_caps"] = t.missing
 	}
+	if tokens := probeFailedTokens(h.cfg, t.missing, h.probeFailed); len(tokens) > 0 {
+		row["probe_failed"] = tokens
+	}
 	if t.rank > 0 {
 		row["rank"] = t.rank
 		row["pass"] = t.pass
@@ -374,12 +397,14 @@ func capsGap(hosts []selHost, required []string) string {
 	var missing []string
 	all := false
 	for _, t := range required {
-		if !slices.ContainsFunc(hosts, func(h selHost) bool { return !h.excluded && slices.Contains(hostCaps(h.cfg), t) }) {
+		if !slices.ContainsFunc(hosts, func(h selHost) bool {
+			return !h.excluded && slices.Contains(hostCaps(h.cfg), t) && h.probeFailed[t] == ""
+		}) {
 			missing = append(missing, t)
 		}
 	}
 	for _, h := range hosts {
-		if !h.excluded && len(missingCaps(h.cfg, required)) == 0 {
+		if !h.excluded && len(missingCaps(h.cfg, required, h.probeFailed)) == 0 {
 			all = true
 		}
 	}
@@ -476,7 +501,7 @@ func (sp *selPresence) admitHostFirst(ctx context.Context, s Spawn, p *selPlan, 
 	sp.a.finishPlacementShadow(shadow, snap, snapErr, st, p, usable, livePass)
 	for _, h := range sp.hosts {
 		if h.fit != "" {
-			p.hosts = append(p.hosts, hostTrace{host: h, missing: missingCaps(h.cfg, p.req.tags), outcome: h.fit})
+			p.hosts = append(p.hosts, hostTrace{host: h, missing: missingCaps(h.cfg, p.req.tags, h.probeFailed), outcome: h.fit})
 		}
 	}
 	for _, c := range pending {
@@ -515,7 +540,7 @@ func (sp *selPresence) admitPass(ctx context.Context, s Spawn, p *selPlan, pendi
 			// credit-band candidate has nothing to add.
 			continue
 		}
-		t := hostTrace{host: h, rank: i + 1, pass: pass, missing: missingCaps(h.cfg, p.req.tags)}
+		t := hostTrace{host: h, rank: i + 1, pass: pass, missing: missingCaps(h.cfg, p.req.tags, h.probeFailed)}
 		if pass == 1 {
 			t.drops = sp.dropsOn(h.name)
 		}

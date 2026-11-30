@@ -1053,6 +1053,59 @@ hk record and the node's ended-job sweep closes its pane (see
 [hub-spawn-operations.md](hub-spawn-operations.md#ending-a-reviewer-job-that-posted-a-result)).
 A reviewer that has not posted a result is never ended that way.
 
+## Capability probes
+
+A host's capabilities are the tags its operator declares: `tags` in the hub's
+hosts.toml for each `[hosts.NAME]`, and in the node's own `[local]`. A declared
+tag says the host should have the capability. It does not say the capability
+works today. A probe checks that on the node.
+
+Declare a probe in the node's own hosts.toml:
+
+```toml
+[local]
+tags = ["unity"]
+
+[local.capability_probes]
+unity = "<command that exits 0 when unity works on this host>"
+```
+
+The node runs each command under `/bin/sh -c` at start and every 30 minutes,
+with a 60 s timeout. Exit status `0` means the capability is usable; any other
+status, or a timeout, means it is not. The output is never sent off the node.
+The node log keeps the first 512 bytes of a failing probe's output. Each pass
+replaces the reports. A probe removed from the table stops being reported at
+the next pass, and the hub keeps its last report until that report ages out.
+
+The node sends each result on its heartbeat, in `host_signals.capability_probes`
+as `{capability, ok, rc, at}`, to a hub that accepts `host_signals`. Placement
+reads a report this way:
+
+| Report | Placement |
+| --- | --- |
+| Failed, at most 2 hours old | The capability is missing for the host. A `--tags` query that names it skips the host, and the placement trace shows `probe_failed:<capability> rc=<n> at=<time>`. The host stays accepting for work that does not need the capability. |
+| Passing, or no report | The declared tag stands, as before. |
+| Failed, more than 2 hours old | Unknown, so the declared tag stands. |
+
+Unknown keeps the declared tag because a host that has no probes, a node older
+than this change, and a hub that has not yet heard from a node must all place
+as they did before. A refusal needs a failure the hub has seen recently. A
+missing or old report is not evidence of one. The 2-hour limit is four passes,
+so one missed pass is not a refusal, and a node whose probes stop running reads
+as unknown rather than keeping a stale failure.
+
+When a capability's probe changes between pass and fail, the hub files one
+`info` lane event to `panewire-design`, naming the host, the capability, the
+state, the exit status and the time. The first report of a capability is
+announced only when it fails. A repeat of the same state is not announced again.
+
+Scope: probes apply to host-first spawn placement (`spawn --tags`, and the
+`--tags` checks in `plan`). The hub's `GET /v1/placement?tags=` query reads the
+placement policy's own `tags` and does not read probe reports yet.
+
+The probe commands belong to each host's operator and are not listed here. The
+contract is only that exit status `0` means usable.
+
 ## Machine power weights
 
 `power` is optional and maps a machine id to a relative speed weight, greater
