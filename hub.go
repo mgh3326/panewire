@@ -712,10 +712,13 @@ type HubServer struct {
 	// batterySpawnPath is the file they persist to (battery_spawn.go).
 	batterySpawn map[string]bool
 	// capabilityProbeSeen is the last pass or fail each (machine, capability) was
-	// announced with; capabilityProbeNotify is a test seam for the notice, nil
-	// relays it (capability_probe_hub.go).
+	// announced with. capabilityProbeOutbox holds the state changes the relay has
+	// not durably accepted, and capabilityProbeNoticeMu serializes their delivery
+	// (capability_probe_hub.go). capabilityProbeNotify is a test seam for the relay.
 	capabilityProbeSeen              map[string]string
-	capabilityProbeNotify            func(hubJobEventPayload)
+	capabilityProbeOutbox            []capabilityProbeFlip
+	capabilityProbeNoticeMu          sync.Mutex
+	capabilityProbeNotify            func(hubJobEventPayload) bool
 	batterySpawnPath                 string
 	reportRelayPath                  string
 	lanesNodeRowCap                  int
@@ -1706,14 +1709,13 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 				h.countUnknownMessage()
 				return
 			}
-			var probeFlips []capabilityProbeFlip
 			h.mu.Lock()
 			if record := h.nodes[machineID]; record != nil && record.agent == agent {
 				record.lastHeartbeat = received
 				record.hostLoad = cloneHubHostLoad(heartbeat.HostLoad)
 				record.hostActivity = heartbeat.HostActivity
 				record.checkouts = heartbeat.Checkouts
-				probeFlips = h.observeHostSignalsLocked(record, heartbeat.HostSignals, received)
+				h.observeHostSignalsLocked(record, heartbeat.HostSignals, received)
 				h.observeReadinessLocked(record, heartbeat.Readiness, received)
 				if !equalHubHostMemory(record.hostMemory, heartbeat.HostMemory) {
 					record.hostMemory = cloneHubHostMemory(heartbeat.HostMemory)
@@ -1724,7 +1726,7 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 				}
 			}
 			h.mu.Unlock()
-			h.noticeCapabilityProbeFlips(probeFlips)
+			h.noticeCapabilityProbeFlips()
 			h.noteReadinessActions(machineID, heartbeat.Readiness, received)
 			h.publishFleetPublisher(machineID, received)
 			h.publishFleetReadiness(machineID, received)

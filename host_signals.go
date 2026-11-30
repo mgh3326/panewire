@@ -185,9 +185,9 @@ func (h *HubServer) powerViewLocked(policy PlacementPolicy, machine string, reco
 // or a report that ends a stale period, can change the placement answer, so it
 // drops the cached one. A change is logged: that line is how an operator confirms
 // a laptop reports before listing it.
-func (h *HubServer) observeHostSignalsLocked(record *hubNodeRecord, signals *HubHostSignals, received time.Time) []capabilityProbeFlip {
+func (h *HubServer) observeHostSignalsLocked(record *hubNodeRecord, signals *HubHostSignals, received time.Time) {
 	if signals == nil {
-		return nil
+		return
 	}
 	if signals.PowerSource != "" {
 		if received.Sub(record.powerAt) > placementPowerReportMaxAge {
@@ -199,7 +199,7 @@ func (h *HubServer) observeHostSignalsLocked(record *hubNodeRecord, signals *Hub
 		}
 		record.powerSource, record.powerAt = signals.PowerSource, received
 	}
-	return h.observeCapabilityProbesLocked(record, signals.CapabilityProbes, received)
+	h.observeCapabilityProbesLocked(record, signals.CapabilityProbes, received)
 }
 
 // queueFeatures tells a node once per connection what this hub understands. It

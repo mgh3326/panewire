@@ -30,10 +30,22 @@ const (
 )
 
 // capabilityProbeFlip is one report whose state changed and is to be announced.
+// It leaves the outbox only once the relay has durably accepted its event.
 type capabilityProbeFlip struct {
 	machine string
 	report  HubCapabilityProbe
 	state   string
+}
+
+// capabilityProbeOutboxLimit bounds the announcements waiting on the relay. A
+// transition beyond it drops the oldest, with a warning, so a long inbox outage
+// cannot grow the hub without limit.
+const capabilityProbeOutboxLimit = 256
+
+// eventID names one state change. It carries the probe time, so a later change
+// to the same state is a new event, and a retry of this one is the same event.
+func (f capabilityProbeFlip) eventID() string {
+	return fmt.Sprintf("capability-probe:%s:%s:%s:%d", f.machine, f.report.Capability, f.state, f.report.At.UTC().Unix())
 }
 
 // capabilityProbeStateOf is a report's state for the notice dedupe.
@@ -63,7 +75,7 @@ func capabilityProbeEffectiveTime(entry hubProbeReport) time.Time {
 	return entry.report.At
 }
 
-// observeCapabilityProbesLocked merges a node's probe reports and answers the
+// observeCapabilityProbesLocked merges a node's probe reports and queues the
 // state changes to announce. Each report replaces the last result for its
 // capability. A capability the node does not list keeps its last result until
 // it ages out, so removing a probe is not a recovery: a failing capability stays
@@ -71,9 +83,9 @@ func capabilityProbeEffectiveTime(entry hubProbeReport) time.Time {
 // capability seen for the first time is announced only when it fails, since a
 // passing probe is the normal state. After that, every change is announced once
 // and a repeat of the same state is not. The caller holds h.mu.
-func (h *HubServer) observeCapabilityProbesLocked(record *hubNodeRecord, reports []HubCapabilityProbe, received time.Time) []capabilityProbeFlip {
+func (h *HubServer) observeCapabilityProbesLocked(record *hubNodeRecord, reports []HubCapabilityProbe, received time.Time) {
 	if reports == nil {
-		return nil
+		return
 	}
 	next := make(map[string]hubProbeReport, len(record.capabilityProbes)+len(reports))
 	for name, entry := range record.capabilityProbes {
@@ -95,7 +107,6 @@ func (h *HubServer) observeCapabilityProbesLocked(record *hubNodeRecord, reports
 	if h.capabilityProbeSeen == nil {
 		h.capabilityProbeSeen = map[string]string{}
 	}
-	var flips []capabilityProbeFlip
 	for _, name := range slices.Sorted(maps.Keys(incoming)) {
 		report := incoming[name]
 		state := capabilityProbeStateOf(report)
@@ -107,33 +118,61 @@ func (h *HubServer) observeCapabilityProbesLocked(record *hubNodeRecord, reports
 		h.capabilityProbeSeen[key] = state
 		h.placementCache = placementCache{}
 		if seen || state == capabilityProbeFail {
-			flips = append(flips, capabilityProbeFlip{machine: record.machineID, report: report, state: state})
+			h.queueCapabilityProbeFlipLocked(capabilityProbeFlip{machine: record.machineID, report: report, state: state})
 		}
 	}
-	return flips
 }
 
-// noticeCapabilityProbeFlips files one info event per state change. It runs with
-// h.mu released, because the relay takes that lock. The event id carries the
-// probe time, so the relay keeps every change and no two are merged.
-func (h *HubServer) noticeCapabilityProbeFlips(flips []capabilityProbeFlip) {
-	for _, flip := range flips {
-		at := flip.report.At.UTC()
-		text := fmt.Sprintf("[panewire] CAPABILITY_PROBE host=%s capability=%s state=%s rc=%d at=%s",
-			flip.machine, flip.report.Capability, flip.state, flip.report.RC, at.Format(time.RFC3339))
-		eventID := fmt.Sprintf("capability-probe:%s:%s:%s:%d", flip.machine, flip.report.Capability, flip.state, at.Unix())
+// queueCapabilityProbeFlipLocked adds a state change to the outbox, dropping the
+// oldest when it is full. The caller holds h.mu.
+func (h *HubServer) queueCapabilityProbeFlipLocked(flip capabilityProbeFlip) {
+	if len(h.capabilityProbeOutbox) >= capabilityProbeOutboxLimit {
+		h.logger.Warn("capability probe notice outbox full; dropping the oldest", "host", h.capabilityProbeOutbox[0].machine, "capability", h.capabilityProbeOutbox[0].report.Capability)
+		h.capabilityProbeOutbox = h.capabilityProbeOutbox[1:]
+	}
+	h.capabilityProbeOutbox = append(h.capabilityProbeOutbox, flip)
+}
+
+// noticeCapabilityProbeFlips delivers the queued state changes, oldest first.
+// An event leaves the outbox only once the relay accepts it durably; a refused
+// one stops the pass, and the next heartbeat retries it under the same event id.
+// It runs with h.mu released, because the relay takes that lock.
+func (h *HubServer) noticeCapabilityProbeFlips() {
+	h.capabilityProbeNoticeMu.Lock()
+	defer h.capabilityProbeNoticeMu.Unlock()
+	h.mu.Lock()
+	pending := slices.Clone(h.capabilityProbeOutbox)
+	h.mu.Unlock()
+	for _, flip := range pending {
+		eventID := flip.eventID()
 		event := hubJobEventPayload{
 			EventID: eventID, JobID: laneEventTransportID(defaultCapabilityProbeLane, eventID), OwnerLane: defaultCapabilityProbeLane,
-			NotifyType: "info", Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1,
+			NotifyType: "info", Text: utf8PrefixWithin(capabilityProbeNoticeText(flip), laneEventTextLimit), Host: "hub", Epoch: 1,
 		}
-		if h.capabilityProbeNotify != nil {
-			h.capabilityProbeNotify(event)
-			continue
+		if !h.deliverCapabilityProbeEvent(event) {
+			h.logger.Warn("capability probe notice not relayed; retrying on the next heartbeat", "host", flip.machine, "capability", flip.report.Capability, "state", flip.state)
+			return
 		}
-		if result := h.relayLaneEventContext(h.closeCtx, event, nil); result.ID == 0 {
-			h.logger.Warn("capability probe notice not relayed", "host", flip.machine, "capability", flip.report.Capability, "state", flip.state)
-		}
+		h.mu.Lock()
+		h.capabilityProbeOutbox = slices.DeleteFunc(h.capabilityProbeOutbox, func(queued capabilityProbeFlip) bool {
+			return queued.eventID() == eventID
+		})
+		h.mu.Unlock()
 	}
+}
+
+// deliverCapabilityProbeEvent reports whether the relay durably accepted the event.
+func (h *HubServer) deliverCapabilityProbeEvent(event hubJobEventPayload) bool {
+	if h.capabilityProbeNotify != nil {
+		return h.capabilityProbeNotify(event)
+	}
+	return h.relayLaneEventContext(h.closeCtx, event, nil).ID != 0
+}
+
+// capabilityProbeNoticeText names the host, capability, state, rc and time.
+func capabilityProbeNoticeText(flip capabilityProbeFlip) string {
+	return fmt.Sprintf("[panewire] CAPABILITY_PROBE host=%s capability=%s state=%s rc=%d at=%s",
+		flip.machine, flip.report.Capability, flip.state, flip.report.RC, flip.report.At.UTC().Format(time.RFC3339))
 }
 
 // capabilityProbeReasonsLocked is one probe_failed token for each capability

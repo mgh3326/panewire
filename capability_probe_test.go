@@ -260,19 +260,52 @@ func TestCapabilityProbeRemovingAProbeKeepsItsFailure(t *testing.T) {
 	}
 }
 
+// A state change whose relay refuses is kept, and the next heartbeat delivers it
+// under the same event id, so a transient inbox failure loses no notice.
+func TestCapabilityProbeNoticeSurvivesARelayFailure(t *testing.T) {
+	hub, _, now := powerTestHub(t)
+	var attempts, delivered []string
+	accept := false
+	hub.capabilityProbeNotify = func(event hubJobEventPayload) bool {
+		if !accept {
+			attempts = append(attempts, event.EventID)
+			return false
+		}
+		delivered = append(delivered, event.EventID)
+		return true
+	}
+	hub.mu.Lock()
+	hub.observeHostSignalsLocked(hub.nodes["mac-work"], &HubHostSignals{CapabilityProbes: []HubCapabilityProbe{{Capability: "unity", OK: false, RC: 68, At: now}}}, now)
+	hub.mu.Unlock()
+	hub.noticeCapabilityProbeFlips()
+	hub.noticeCapabilityProbeFlips()
+	accept = true
+	hub.noticeCapabilityProbeFlips()
+	hub.noticeCapabilityProbeFlips()
+	if len(attempts) != 2 || attempts[0] != attempts[1] {
+		t.Fatalf("attempts=%v, want the same event id retried", attempts)
+	}
+	if len(delivered) != 1 || delivered[0] != attempts[0] {
+		t.Fatalf("delivered=%v, want the retried event once", delivered)
+	}
+	if len(hub.capabilityProbeOutbox) != 0 {
+		t.Fatalf("outbox=%d after a durable receipt", len(hub.capabilityProbeOutbox))
+	}
+}
+
 // A failed report is announced on its first failure and on each change, and not
 // again while the state holds. A first pass is not announced at all, and a
 // heartbeat with no probe list changes nothing.
 func TestCapabilityProbeNoticesOnlyStateChanges(t *testing.T) {
 	hub, _, now := powerTestHub(t, "mac-work")
 	var events []hubJobEventPayload
-	hub.capabilityProbeNotify = func(event hubJobEventPayload) { events = append(events, event) }
+	hub.capabilityProbeNotify = func(event hubJobEventPayload) bool { events = append(events, event); return true }
 	beat := func(machine string, ok bool, rc int) {
 		t.Helper()
 		hub.mu.Lock()
-		flips := hub.observeHostSignalsLocked(hub.nodes[machine], &HubHostSignals{CapabilityProbes: []HubCapabilityProbe{{Capability: "unity", OK: ok, RC: rc, At: now}}}, now)
+		hub.observeHostSignalsLocked(hub.nodes[machine], &HubHostSignals{CapabilityProbes: []HubCapabilityProbe{{Capability: "unity", OK: ok, RC: rc, At: now}}}, now)
 		hub.mu.Unlock()
-		hub.noticeCapabilityProbeFlips(flips)
+		hub.noticeCapabilityProbeFlips()
 	}
 	for _, step := range []struct {
 		name    string
