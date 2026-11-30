@@ -419,9 +419,11 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 		// The inbox row from receiveInbox outlives the stored reload, so the typed head still points at it.
 		inboxID := event.inboxID
 		paneID := event.PaneID
+		sourceLane := event.SourceLane
 		event = laneEventFromStored(stored)
 		event.inboxID = inboxID
 		event.PaneID = paneID
+		event.SourceLane = sourceLane
 	}
 	h.rememberLanePersisted(key, stored.ID)
 	h.rememberRelayEvent(key, stored.ID)
@@ -438,6 +440,15 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 		h.broadcastRelayAlreadyDelivered("lane.event", event, stored)
 		h.recordInboxDelivered(key, "", "")
 		return relayLaneEventResult{ID: stored.ID, AlreadyDelivered: true}
+	}
+	if h.inbox != nil {
+		undeliverable, _, stageErr := h.inbox.store.undeliverable(key)
+		if stageErr == nil && undeliverable {
+			// A producer resend confirms hub ownership but cannot reopen a durable
+			// undeliverable decision, even if the route became live meanwhile.
+			h.forgetRelayEvent(key)
+			return relayLaneEventResult{ID: stored.ID, Duplicate: true}
+		}
 	}
 	if status == http.StatusOK && h.relayRetryIsManaged(key, stored.ID) {
 		h.forgetRelayEvent(key)
@@ -460,8 +471,10 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 		// are acknowledged without re-POSTing.
 		h.forgetRelayEvent(key)
 		h.broadcastRelayUnrouted(event)
-		h.declareUndeliverable(key, event, configuredRoute, stored)
-		h.retryUndeliverableInboxNotices(ctx)
+		if validProducerLaneEventID(event.EventID) {
+			h.declareUndeliverable(key, event, configuredRoute, stored)
+			h.retryUndeliverableInboxNotices(ctx)
+		}
 		return relayLaneEventResult{ID: stored.ID}
 	}
 	if !h.injectLaneRelayEvent(event, route, target, stored.ID, key) {
@@ -471,6 +484,9 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 }
 
 func (h *HubServer) noteInboxUndeliverable(ctx context.Context, event hubJobEventPayload, sender *hubAgent) {
+	if !validProducerLaneEventID(event.EventID) {
+		return
+	}
 	key := relayEventDedupeKey("lane.event", event)
 	routes := loadReportRelayRoutes(h.reportRelayPath)
 	h.declareUndeliverable(key, event, routes[event.OwnerLane])

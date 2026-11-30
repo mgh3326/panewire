@@ -30,16 +30,16 @@ func (s *laneInboxStore) settled(key string) (bool, error) {
 	return settled, err
 }
 
-func (s *laneInboxStore) undeliverable(key string) (bool, error) {
+func (s *laneInboxStore) undeliverable(key string) (bool, bool, error) {
 	ctx, done := s.op(s.life)
 	defer done()
 	where, args := s.eventKeyPredicate(key)
-	var undeliverable bool
-	err := s.db.QueryRowContext(ctx, s.q(`SELECT delivery_stage=? FROM lane_inbox WHERE `+where), append([]any{laneInboxStageUndeliverable}, args...)...).Scan(&undeliverable)
+	var undeliverable, disposition bool
+	err := s.db.QueryRowContext(ctx, s.q(`SELECT delivery_stage=?,undeliverable_job_id<>'' FROM lane_inbox WHERE `+where), append([]any{laneInboxStageUndeliverable}, args...)...).Scan(&undeliverable, &disposition)
 	if err == sql.ErrNoRows {
-		return false, nil
+		return false, false, nil
 	}
-	return undeliverable, err
+	return undeliverable, disposition, err
 }
 
 // prune keeps all unread work, pending deliveries, and evidence touched within
@@ -139,7 +139,7 @@ func (s *laneInboxStore) recordStage(key, stage, reason, machine, pane string, n
 
 // declareUndeliverable atomically settles a nonterminal inbox row and records
 // the durable work owed for that decision.
-func (s *laneInboxStore) declareUndeliverable(key, jobID string, closed time.Time, reason, sourceLane, ownerLane string, now time.Time) (bool, error) {
+func (s *laneInboxStore) declareUndeliverable(key, jobID string, closed time.Time, reason, sourceLane, ownerLane string, relayID int64, inboxOnly bool, now time.Time) (bool, error) {
 	ctx, done := s.op(s.life)
 	defer done()
 	s.mu.Lock()
@@ -150,15 +150,17 @@ func (s *laneInboxStore) declareUndeliverable(key, jobID string, closed time.Tim
 	}
 	defer tx.Rollback()
 	where, args := s.eventKeyPredicate(key)
-	var terminal bool
+	var settled bool
 	var raw string
-	if err := tx.QueryRowContext(ctx, s.q(`SELECT `+laneInboxTerminal+`,payload FROM lane_inbox WHERE `+where), args...).Scan(&terminal, &raw); err != nil {
+	var class string
+	var linkedRelayID int64
+	if err := tx.QueryRowContext(ctx, s.q(`SELECT `+laneInboxSettled+`,payload,class,relay_id FROM lane_inbox WHERE `+where), args...).Scan(&settled, &raw, &class, &linkedRelayID); err != nil {
 		if err == sql.ErrNoRows {
 			return false, nil
 		}
 		return false, err
 	}
-	if terminal {
+	if settled {
 		return false, nil
 	}
 	var storedEvent hubJobEventPayload
@@ -167,9 +169,14 @@ func (s *laneInboxStore) declareUndeliverable(key, jobID string, closed time.Tim
 	}
 	// Recovery provenance comes only from the first writer's stored payload.
 	sourceLane = storedEvent.SourceLane
-	updateArgs := []any{laneInboxStageUndeliverable, relayUndeliverableReason, now.UnixMilli(), jobID, closed.UnixMilli(), reason, sourceLane, ownerLane}
+	if relayID < 1 {
+		relayID = linkedRelayID
+	}
+	noRelay := inboxOnly && class == "inbox" && relayID < 1
+	retired := noRelay
+	updateArgs := []any{laneInboxStageUndeliverable, relayUndeliverableReason, now.UnixMilli(), jobID, closed.UnixMilli(), reason, sourceLane, ownerLane, noRelay, retired, relayID, relayID}
 	updateArgs = append(updateArgs, args...)
-	result, err := tx.ExecContext(ctx, s.q(`UPDATE lane_inbox SET delivery_stage=?,delivery_reason=?,delivery_at=?,undeliverable_job_id=?,undeliverable_closed_at=?,undeliverable_reason=?,undeliverable_source_lane=?,undeliverable_owner_lane=?,undeliverable_notices_filed=0,undeliverable_relay_retired=0 WHERE `+where+` AND NOT `+laneInboxTerminal), updateArgs...)
+	result, err := tx.ExecContext(ctx, s.q(`UPDATE lane_inbox SET delivery_stage=?,delivery_reason=?,delivery_at=?,undeliverable_job_id=?,undeliverable_closed_at=?,undeliverable_reason=?,undeliverable_source_lane=?,undeliverable_owner_lane=?,undeliverable_no_relay=?,undeliverable_notices_filed=0,undeliverable_relay_retired=?,relay_id=CASE WHEN ?>0 THEN ? ELSE relay_id END WHERE `+where+` AND NOT `+laneInboxSettled), updateArgs...)
 	if err != nil {
 		return false, err
 	}
@@ -190,7 +197,7 @@ func (s *laneInboxStore) declareUndeliverable(key, jobID string, closed time.Tim
 func (s *laneInboxStore) pendingUndeliverableNotices() ([]pendingUndeliverableNotice, error) {
 	ctx, done := s.op(s.life)
 	defer done()
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT event_key,id,relay_id,lane,sender,payload,undeliverable_job_id,undeliverable_closed_at,undeliverable_reason,undeliverable_source_lane,undeliverable_owner_lane,undeliverable_notices_filed,undeliverable_relay_retired FROM lane_inbox WHERE kind='lane.event' AND undeliverable_job_id<>'' AND (undeliverable_notices_filed=0 OR undeliverable_relay_retired=0) ORDER BY id`))
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT event_key,id,relay_id,lane,sender,payload,undeliverable_job_id,undeliverable_closed_at,undeliverable_reason,undeliverable_source_lane,undeliverable_owner_lane,undeliverable_no_relay,undeliverable_notices_filed,undeliverable_relay_retired FROM lane_inbox WHERE kind='lane.event' AND undeliverable_job_id<>'' AND (undeliverable_notices_filed=0 OR undeliverable_relay_retired=0) ORDER BY id`))
 	if err != nil {
 		return nil, err
 	}
@@ -200,13 +207,13 @@ func (s *laneInboxStore) pendingUndeliverableNotices() ([]pendingUndeliverableNo
 		var item pendingUndeliverableNotice
 		var raw string
 		var closedMS int64
-		var noticesFiled, relayRetired bool
-		if err := rows.Scan(&item.key, &item.inboxID, &item.record.ID, &item.lane, &item.sender, &raw, &item.jobID, &closedMS, &item.reason, &item.sourceLane, &item.ownerLane, &noticesFiled, &relayRetired); err != nil {
+		var noRelay, noticesFiled, relayRetired bool
+		if err := rows.Scan(&item.key, &item.inboxID, &item.record.ID, &item.lane, &item.sender, &raw, &item.jobID, &closedMS, &item.reason, &item.sourceLane, &item.ownerLane, &noRelay, &noticesFiled, &relayRetired); err != nil {
 			return nil, err
 		}
 		if json.Unmarshal([]byte(raw), &item.event) == nil && item.event.OwnerLane != "" && validProducerLaneEventID(item.event.EventID) {
 			item.closed = time.UnixMilli(closedMS).UTC()
-			item.noticesFiled, item.relayRetired = noticesFiled, relayRetired
+			item.noRelay, item.noticesFiled, item.relayRetired = noRelay, noticesFiled, relayRetired
 			item.record.Kind = "lane.event"
 			item.record.JobID, item.record.Epoch = item.event.JobID, int(item.event.Epoch)
 			item.record.OwnerLane, item.record.Machine, item.record.PaneID = item.event.OwnerLane, item.sender, item.event.PaneID

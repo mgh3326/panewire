@@ -516,6 +516,7 @@ type hubSubscriptionMessage struct {
 type HubServer struct {
 	// replayMu excludes registration changes and report settlement from replay walks.
 	replayMu             sync.RWMutex
+	undeliverableMu      sync.Mutex
 	inbox                *hubInbox
 	spawnTraceOnce       sync.Once
 	spawnSentry          *sentry.Client

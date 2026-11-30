@@ -228,6 +228,7 @@ func openLaneInboxStore(path string) (*laneInboxStore, error) {
 		{"undeliverable_reason", "TEXT NOT NULL DEFAULT ''"},
 		{"undeliverable_source_lane", "TEXT NOT NULL DEFAULT ''"},
 		{"undeliverable_owner_lane", "TEXT NOT NULL DEFAULT ''"},
+		{"undeliverable_no_relay", "INTEGER NOT NULL DEFAULT 0"},
 		{"undeliverable_notices_filed", "INTEGER NOT NULL DEFAULT 0"},
 		{"undeliverable_relay_retired", "INTEGER NOT NULL DEFAULT 0"},
 	} {

@@ -5,5 +5,6 @@ ALTER TABLE lane_inbox ADD COLUMN IF NOT EXISTS undeliverable_closed_at BIGINT N
 ALTER TABLE lane_inbox ADD COLUMN IF NOT EXISTS undeliverable_reason TEXT NOT NULL DEFAULT '';
 ALTER TABLE lane_inbox ADD COLUMN IF NOT EXISTS undeliverable_source_lane TEXT NOT NULL DEFAULT '';
 ALTER TABLE lane_inbox ADD COLUMN IF NOT EXISTS undeliverable_owner_lane TEXT NOT NULL DEFAULT '';
+ALTER TABLE lane_inbox ADD COLUMN IF NOT EXISTS undeliverable_no_relay INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE lane_inbox ADD COLUMN IF NOT EXISTS undeliverable_notices_filed INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE lane_inbox ADD COLUMN IF NOT EXISTS undeliverable_relay_retired INTEGER NOT NULL DEFAULT 0;

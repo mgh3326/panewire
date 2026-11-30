@@ -7,5 +7,6 @@ ALTER TABLE lane_inbox
   ADD COLUMN undeliverable_reason VARCHAR(64) NOT NULL DEFAULT '',
   ADD COLUMN undeliverable_source_lane VARCHAR(255) NOT NULL DEFAULT '',
   ADD COLUMN undeliverable_owner_lane VARCHAR(255) NOT NULL DEFAULT '',
+  ADD COLUMN undeliverable_no_relay TINYINT NOT NULL DEFAULT 0,
   ADD COLUMN undeliverable_notices_filed TINYINT NOT NULL DEFAULT 0,
   ADD COLUMN undeliverable_relay_retired TINYINT NOT NULL DEFAULT 0;

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net/http"
 	"path/filepath"
 	"testing"
 	"time"
@@ -44,6 +45,7 @@ func TestUndeliverableInboxOnlyNoticeFailureRecovers(t *testing.T) {
 	closedAt := h.now().Add(-time.Minute)
 	addEndedDispositionJob(h, closedAt)
 	event := dispositionEvent("inbox-only-recovery")
+	event.DeliveryClass = "inbox"
 	key := relayEventDedupeKey("lane.event", event)
 	if _, err := h.inbox.store.putFrom("node-a", key, event.OwnerLane, "lane.event", "inbox", event, h.now(), 0, 0); err != nil {
 		t.Fatal(err)
@@ -74,6 +76,211 @@ func TestUndeliverableInboxOnlyNoticeFailureRecovers(t *testing.T) {
 	if err := h.inbox.store.db.QueryRow(`SELECT undeliverable_notices_filed FROM lane_inbox WHERE event_key=?`, key).Scan(&filed); err != nil || filed != 1 {
 		t.Fatalf("notices_filed=%d err=%v", filed, err)
 	}
+	var retired int
+	if err := h.inbox.store.db.QueryRow(`SELECT undeliverable_relay_retired FROM lane_inbox WHERE event_key=?`, key).Scan(&retired); err != nil || retired != 1 {
+		t.Fatalf("inbox-only relay_retired=%d err=%v", retired, err)
+	}
+}
+
+func TestUndeliverableDiscoveryRetriesFailedDispositionWrite(t *testing.T) {
+	h, _, _ := deliveryStageHub(t)
+	addEndedDispositionJob(h, h.now().Add(-time.Minute))
+	event := dispositionEvent("disposition-write-retry")
+	key := relayEventDedupeKey("lane.event", event)
+	if _, err := h.inbox.store.putFrom("node-a", key, event.OwnerLane, "lane.event", "interrupt", event, h.now(), 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.inbox.store.db.Exec(`CREATE TRIGGER fail_disposition BEFORE UPDATE ON lane_inbox WHEN NEW.delivery_stage='undeliverable' BEGIN SELECT RAISE(FAIL, 'injected disposition failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if h.declareUndeliverable(key, event, reportRelayRoute{}) {
+		t.Fatal("disposition unexpectedly committed with injected failure")
+	}
+	if _, err := h.inbox.store.db.Exec(`DROP TRIGGER fail_disposition`); err != nil {
+		t.Fatal(err)
+	}
+	h.retryUndeliverableInboxNotices(t.Context())
+	var stage string
+	if err := h.inbox.store.db.QueryRow(`SELECT delivery_stage FROM lane_inbox WHERE event_key=?`, key).Scan(&stage); err != nil || stage != laneInboxStageUndeliverable {
+		t.Fatalf("reconciled stage=%q err=%v", stage, err)
+	}
+}
+
+func TestUndeliverableDiscoveryFindsPaneGoneAfterReceipt(t *testing.T) {
+	h, _, _ := deliveryStageHub(t)
+	h.mu.Lock()
+	h.jobs["job-ended"] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: "job-ended", AgentLabel: "lane-dead", OwnerLane: "lane-owner", Pane: "dead-pane"}, Node: "node-b"}
+	h.mu.Unlock()
+	event := dispositionEvent("gone-after-receipt")
+	key := relayEventDedupeKey("lane.event", event)
+	if _, err := h.inbox.store.putFrom("node-a", key, event.OwnerLane, "lane.event", "interrupt", event, h.now(), 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	h.retryUndeliverableInboxNotices(t.Context())
+	var stage string
+	if err := h.inbox.store.db.QueryRow(`SELECT delivery_stage FROM lane_inbox WHERE event_key=?`, key).Scan(&stage); err != nil || stage != laneInboxStageQueued {
+		t.Fatalf("live job stage=%q err=%v", stage, err)
+	}
+	h.mu.Lock()
+	h.jobs["job-ended"].Completed = true
+	h.jobs["job-ended"].PaneGone = true
+	h.jobs["job-ended"].PaneGoneAt = h.now()
+	h.jobs["job-ended"].PaneGoneReason = "pane_absent"
+	h.mu.Unlock()
+	h.retryUndeliverableInboxNotices(t.Context())
+	if err := h.inbox.store.db.QueryRow(`SELECT delivery_stage FROM lane_inbox WHERE event_key=?`, key).Scan(&stage); err != nil || stage != laneInboxStageUndeliverable {
+		t.Fatalf("reconciled pane-gone stage=%q err=%v", stage, err)
+	}
+}
+
+func TestUndeliverableSkipsDeliveredMustAckRow(t *testing.T) {
+	h, _, _ := deliveryStageHub(t)
+	addEndedDispositionJob(h, h.now().Add(-time.Minute))
+	event := dispositionEvent("delivered-must-ack")
+	event.NotifyType = "decision"
+	key := relayEventDedupeKey("lane.event", event)
+	if _, err := h.inbox.store.putFrom("node-a", key, event.OwnerLane, "lane.event", "interrupt", event, h.now(), 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.inbox.store.recordDelivery(key, "node-c", "w1:p1", h.now()); err != nil {
+		t.Fatal(err)
+	}
+	if h.declareUndeliverable(key, event, reportRelayRoute{}) {
+		t.Fatal("delivered must-ack row accepted an undeliverable disposition")
+	}
+	var stage string
+	if err := h.inbox.store.db.QueryRow(`SELECT delivery_stage FROM lane_inbox WHERE event_key=?`, key).Scan(&stage); err != nil || stage != laneInboxStageDelivered {
+		t.Fatalf("delivered row stage=%q err=%v", stage, err)
+	}
+}
+
+func TestUndeliverableRelayUnavailableDistinguishesInboxOnly(t *testing.T) {
+	t.Run("inbox only", func(t *testing.T) {
+		h, _, _ := deliveryStageHub(t)
+		h.handoffkeep = nil
+		addEndedDispositionJob(h, h.now().Add(-time.Minute))
+		event := dispositionEvent("inbox-only-no-relay")
+		event.SourceLane, event.DeliveryClass = "panewire-design", "inbox"
+		key := relayEventDedupeKey("lane.event", event)
+		if _, err := h.inbox.store.putFrom("node-a", key, event.OwnerLane, "lane.event", "inbox", event, h.now(), 0, 0); err != nil {
+			t.Fatal(err)
+		}
+		if !h.declareUndeliverable(key, event, reportRelayRoute{}) {
+			t.Fatal("inbox-only disposition was not recorded")
+		}
+		h.retryUndeliverableInboxNotices(t.Context())
+		var retired int
+		if err := h.inbox.store.db.QueryRow(`SELECT undeliverable_relay_retired FROM lane_inbox WHERE event_key=?`, key).Scan(&retired); err != nil || retired != 1 {
+			t.Fatalf("inbox-only relay_retired=%d err=%v", retired, err)
+		}
+	})
+	t.Run("linked relay waits for client", func(t *testing.T) {
+		h, _, _ := deliveryStageHub(t)
+		addEndedDispositionJob(h, h.now().Add(-time.Minute))
+		event := dispositionEvent("relay-client-unavailable")
+		key := relayEventDedupeKey("lane.event", event)
+		if _, err := h.inbox.store.putFrom("node-a", key, event.OwnerLane, "lane.event", "interrupt", event, h.now(), 0, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.inbox.store.db.Exec(`UPDATE lane_inbox SET relay_id=77 WHERE event_key=?`, key); err != nil {
+			t.Fatal(err)
+		}
+		h.handoffkeep = nil
+		if !h.declareUndeliverable(key, event, reportRelayRoute{}) {
+			t.Fatal("linked disposition was not recorded")
+		}
+		h.retryUndeliverableInboxNotices(t.Context())
+		var retired int
+		if err := h.inbox.store.db.QueryRow(`SELECT undeliverable_relay_retired FROM lane_inbox WHERE event_key=?`, key).Scan(&retired); err != nil || retired != 0 {
+			t.Fatalf("linked relay state retired=%d err=%v", retired, err)
+		}
+	})
+}
+
+func TestUndeliverableWorkerDoesNotReenterOnDesignInboxNotice(t *testing.T) {
+	h, _, _ := deliveryStageHub(t)
+	addEndedDispositionJob(h, h.now().Add(-time.Minute))
+	event := dispositionEvent("design-notice-no-reentry")
+	event.SourceLane = "panewire-design"
+	key := relayEventDedupeKey("lane.event", event)
+	if _, err := h.inbox.store.putFrom("node-a", key, event.OwnerLane, "lane.event", "interrupt", event, h.now(), 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !h.declareUndeliverable(key, event, reportRelayRoute{}) {
+		t.Fatal("undeliverable decision was not recorded")
+	}
+	h.retryUndeliverableInboxNotices(t.Context())
+	var filed int
+	if err := h.inbox.store.db.QueryRow(`SELECT undeliverable_notices_filed FROM lane_inbox WHERE event_key=?`, key).Scan(&filed); err != nil || filed != 1 {
+		t.Fatalf("notices_filed=%d err=%v", filed, err)
+	}
+	if got := len(undeliverableNoticeRows(t, h, "panewire-design")); got != 1 {
+		t.Fatalf("design inbox notice rows=%d, want 1", got)
+	}
+}
+
+func TestUndeliverableProducerResendDoesNotInjectAfterRouteReturns(t *testing.T) {
+	h, fake, closeServer := dispositionHub(t, filepath.Join(t.TempDir(), "inbox.sqlite3"))
+	defer closeServer()
+	closedAt := h.now().Add(-time.Minute)
+	addEndedDispositionJob(h, closedAt)
+	fake.mu.Lock()
+	fake.deliveredStatus = http.StatusServiceUnavailable
+	fake.mu.Unlock()
+	event := dispositionEvent("undeliverable-resend-no-inject")
+	agent := &hubAgent{machineID: "node-a", relays: make(chan hubRelayInjectEvent, 4), persisted: make(chan hubRelayPersistedEvent, 4)}
+	if result := h.relayLaneEvent(event, agent); result.PersistFailed {
+		t.Fatalf("initial relay failed: %+v", result)
+	}
+	h.mu.Lock()
+	h.jobs["job-successor"] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: "job-successor", AgentLabel: "lane-successor", OwnerLane: "lane-dead", Pane: "new-pane"}, Node: "node-c"}
+	h.nodes["node-c"] = &hubNodeRecord{machineID: "node-c", state: "connected", agent: agent}
+	h.mu.Unlock()
+	h.reportRelayPath = r20LanesFile(t, `{"lanes":{"lane-dead":{"machine":"node-c","pane":"new-pane","job":"job-successor"}}}`)
+	h.mu.Lock()
+	h.relayDedupe = make(map[string]int64)
+	h.lanePersisted = make(map[string]int64)
+	h.laneEventSHA = make(map[string]string)
+	h.lanePersistedOrder = lruIndex[string]{}
+	h.laneEventSHAOrder = lruIndex[string]{}
+	h.mu.Unlock()
+	result := h.relayLaneEvent(event, agent)
+	if result.Routed || len(agent.relays) != 0 {
+		t.Fatalf("undeliverable resend was injected: result=%+v relays=%d", result, len(agent.relays))
+	}
+}
+
+func TestUndeliverableInboxlessReloadPreservesSourceLane(t *testing.T) {
+	fake, hk, closeServer := newFakeHandoffkeep(t)
+	defer closeServer()
+	closedAt := time.Date(2026, 11, 30, 7, 9, 41, 0, time.UTC)
+	event := dispositionEvent("inboxless-source-reload")
+	fake.seedUndelivered(handoffkeepRelayEvent{ID: 91, Kind: "lane.event", JobID: event.JobID, Epoch: 1, OwnerLane: event.OwnerLane, EventID: event.EventID, Text: event.Text, Machine: "node-a", PaneID: event.PaneID})
+	h, err := NewHubServer(HubServerConfig{
+		Tokens:          map[string]string{"operator": ackStateOperatorToken, "node-a": ackStateNodeAToken},
+		ReportRelayPath: r20LanesFile(t, `{"lanes":{"lane-sender":{"machine":"node-a","pane":"source-pane"}}}`),
+		handoffkeep:     hk,
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	addEndedDispositionJob(h, closedAt)
+	agent := &hubAgent{machineID: "node-a", relays: make(chan hubRelayInjectEvent, 4), persisted: make(chan hubRelayPersistedEvent, 4)}
+	result := h.relayLaneEvent(event, agent)
+	if result.PersistFailed || result.Routed {
+		t.Fatalf("inbox-less duplicate relay=%+v", result)
+	}
+	wantID := undeliverableNoticeID(event.OwnerLane, event.EventID)
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	for _, stored := range fake.stored {
+		if stored.OwnerLane == "lane-sender" && stored.EventID == wantID {
+			return
+		}
+	}
+	t.Fatal("inbox-less reload did not file the notice to the captured source lane")
 }
 
 func TestUndeliverableRetireFailureRetriesAfterRestart(t *testing.T) {
@@ -97,6 +304,13 @@ func TestUndeliverableRetireFailureRetriesAfterRestart(t *testing.T) {
 	if !h.declareUndeliverable(key, event, reportRelayRoute{}) {
 		t.Fatal("undeliverable decision was not recorded")
 	}
+	beforeRetires := fake.count(http.MethodPost, "/v1/relay/events/77/delivered")
+	if !h.replayInboxAfterAgeGate(handoffkeepRelayEvent{ID: 77, Kind: "lane.event", OwnerLane: event.OwnerLane, EventID: event.EventID, JobID: event.JobID, Machine: "node-a", PaneID: event.PaneID}) {
+		t.Fatal("age gate did not settle the disposition")
+	}
+	if got := fake.count(http.MethodPost, "/v1/relay/events/77/delivered"); got != beforeRetires {
+		t.Fatalf("age gate retired before notices were filed: calls=%d", got)
+	}
 	h.retryUndeliverableInboxNotices(t.Context())
 	_ = h.Close()
 	fake.mu.Lock()
@@ -115,6 +329,39 @@ func TestUndeliverableRetireFailureRetriesAfterRestart(t *testing.T) {
 	h2.retryUndeliverableInboxNotices(t.Context())
 	var retired int
 	if err := h2.inbox.store.db.QueryRow(`SELECT undeliverable_relay_retired FROM lane_inbox WHERE event_key=?`, key).Scan(&retired); err != nil || retired != 1 {
+		t.Fatalf("relay_retired=%d err=%v", retired, err)
+	}
+}
+
+func TestUndeliverableRetireCompletionBitRetriesAfterCommittedRetire(t *testing.T) {
+	h, fake, closeServer := dispositionHub(t, filepath.Join(t.TempDir(), "inbox.sqlite3"))
+	defer closeServer()
+	addEndedDispositionJob(h, h.now().Add(-time.Minute))
+	event := dispositionEvent("retire-bit-retry")
+	key := relayEventDedupeKey("lane.event", event)
+	if _, err := h.inbox.store.putFrom("node-a", key, event.OwnerLane, "lane.event", "interrupt", event, h.now(), 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.inbox.store.db.Exec(`UPDATE lane_inbox SET relay_id=78 WHERE event_key=?`, key); err != nil {
+		t.Fatal(err)
+	}
+	fake.seedUndelivered(handoffkeepRelayEvent{ID: 78, Kind: "lane.event", OwnerLane: event.OwnerLane, EventID: event.EventID, JobID: event.JobID, Machine: "node-a", PaneID: event.PaneID})
+	if !h.declareUndeliverable(key, event, reportRelayRoute{}) {
+		t.Fatal("disposition was not recorded")
+	}
+	if _, err := h.inbox.store.db.Exec(`CREATE TRIGGER fail_retire_bit BEFORE UPDATE ON lane_inbox WHEN NEW.undeliverable_relay_retired=1 AND OLD.undeliverable_relay_retired=0 BEGIN SELECT RAISE(FAIL, 'injected completion-bit failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	h.retryUndeliverableInboxNotices(t.Context())
+	if got := fake.count(http.MethodPost, "/v1/relay/events/78/delivered"); got != 1 {
+		t.Fatalf("first retire attempts=%d, want one", got)
+	}
+	if _, err := h.inbox.store.db.Exec(`DROP TRIGGER fail_retire_bit`); err != nil {
+		t.Fatal(err)
+	}
+	h.retryUndeliverableInboxNotices(t.Context())
+	var retired int
+	if err := h.inbox.store.db.QueryRow(`SELECT undeliverable_relay_retired FROM lane_inbox WHERE event_key=?`, key).Scan(&retired); err != nil || retired != 1 {
 		t.Fatalf("relay_retired=%d err=%v", retired, err)
 	}
 }
