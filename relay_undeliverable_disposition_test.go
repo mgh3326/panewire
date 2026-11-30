@@ -197,6 +197,14 @@ func TestUndeliverableRelayUnavailableDistinguishesInboxOnly(t *testing.T) {
 	})
 }
 
+func TestRetireRelayReplayDefersWithoutHandoffkeepClient(t *testing.T) {
+	h, _, _ := deliveryStageHub(t)
+	h.handoffkeep = nil
+	if h.retireRelayReplay(handoffkeepRelayEvent{ID: 77, Kind: "lane.event", OwnerLane: "lane-dead"}, relayUndeliverableReason) {
+		t.Fatal("retirement succeeded without a handoffkeep client")
+	}
+}
+
 func TestUndeliverableWorkerDoesNotReenterOnDesignInboxNotice(t *testing.T) {
 	h, _, _ := deliveryStageHub(t)
 	addEndedDispositionJob(h, h.now().Add(-time.Minute))

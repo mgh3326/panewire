@@ -1412,6 +1412,9 @@ const relayReplayRetiredMarker = relayReplayRetiredMachine + "/" + relayReplayRe
 // whether another retire claimed it or the write failed, and a caller that
 // needs the retire retries it.
 func (h *HubServer) retireRelayReplay(record handoffkeepRelayEvent, reason string) bool {
+	if h.handoffkeep == nil || record.ID < 1 {
+		return false
+	}
 	if !h.claimReplayRetire(record.ID) {
 		h.logger.Debug("relay replay row already retired", "event_id", record.ID, "lane", record.OwnerLane, "delivered_to", record.DeliveredTo)
 		return false
