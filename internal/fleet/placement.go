@@ -32,6 +32,9 @@ import (
 type HostView struct {
 	Name      string
 	Connected bool
+	// ProbeOnly marks a view that carries probe failures only (ProbeOnlyToken);
+	// reportedHostView skips it for every decision.
+	ProbeOnly bool
 	LoadRatio *float64
 	// Score is the hub's placement score: free capacity (the product of the
 	// cpu, mem, io, load and jobs terms) times the host's power, less the
@@ -672,7 +675,7 @@ func (a *App) plan(ctx context.Context, s Spawn, pool string, waited time.Durati
 		local.excluded = "spawn_disabled"
 	}
 	local.load = a.localLoad(ctx)
-	if hv, reported := hub[machine]; reported {
+	if hv, reported := reportedHostView(hub, machine); reported {
 		local.score = hv.Score
 		local.signals = hv.Signals
 		local.source = hv.Source
@@ -722,7 +725,7 @@ func (a *App) plan(ctx context.Context, s Spawn, pool string, waited time.Durati
 			// proving it by spawning.
 			c.excluded = "task_slots_full"
 		}
-		if hv, reported := hub[name]; reported {
+		if hv, reported := reportedHostView(hub, name); reported {
 			switch {
 			case c.excluded != "":
 			case strings.Contains(hv.Reason, "not_accepting"):
@@ -2118,7 +2121,7 @@ func parseHubHosts(raw string) ([]HostView, error) {
 		if !validID(name) {
 			continue
 		}
-		hv := HostView{Name: name, Connected: true, LoadRatio: c.LoadRatio, Score: c.Score, Reason: c.Reason, Signals: c.PlacementSignals, Source: p.Source}
+		hv := HostView{Name: name, Connected: true, ProbeOnly: reasonHasToken(c.Reason, ProbeOnlyToken), LoadRatio: c.LoadRatio, Score: c.Score, Reason: c.Reason, Signals: c.PlacementSignals, Source: p.Source}
 		if p.Decision != nil && *p.Decision == name {
 			hv.Decided, hv.DecisionReason = true, p.Reason
 		}

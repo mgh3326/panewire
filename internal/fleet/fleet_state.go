@@ -367,7 +367,7 @@ func (a *App) hubHosts(ctx context.Context) ([]HostView, string) {
 			slotFull[m.Host] = true
 			continue
 		}
-		hv := HostView{Name: m.Host, Connected: true, Reason: m.Load.Reason, Signals: m.Load.PlacementSignals, Source: m.Load.Source}
+		hv := HostView{Name: m.Host, Connected: true, ProbeOnly: reasonHasToken(m.Load.Reason, ProbeOnlyToken), Reason: m.Load.Reason, Signals: m.Load.PlacementSignals, Source: m.Load.Source}
 		hv.Extra = HostExtra{Usable: m.Load.Usable.v, MeasuredAt: m.MeasuredAt}
 		if m.Load.Signals != nil {
 			hv.Signals = m.Load.Signals.PlacementSignals

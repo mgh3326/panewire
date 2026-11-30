@@ -856,7 +856,7 @@ func (a *App) newSelPresence(ctx context.Context, s Spawn, req selReq) *selPrese
 			h.awake = true
 			h.load = a.localLoad(ctx)
 			h.local5 = h.load
-			if hv, reported := sp.hub[name]; reported {
+			if hv, reported := reportedHostView(sp.hub, name); reported {
 				h.score, h.decided = hv.Score, hv.Decided
 				h.view = &hv
 				h.below, h.floorValue = floorKey(hv.Signals, hv.Score)
@@ -866,7 +866,7 @@ func (a *App) newSelPresence(ctx context.Context, s Spawn, req selReq) *selPrese
 			}
 		} else {
 			h.wakeable = str(cfg, "wake") == "panewire"
-			if hv, reported := sp.hub[name]; reported {
+			if hv, reported := reportedHostView(sp.hub, name); reported {
 				h.awake = hv.Connected
 				h.load, h.score, h.decided = hv.LoadRatio, hv.Score, hv.Decided
 				h.view = &hv

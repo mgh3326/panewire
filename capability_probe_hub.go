@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/mgh3326/panewire/internal/fleet"
@@ -64,15 +65,13 @@ type hubProbeReport struct {
 	seen   time.Time
 }
 
-// capabilityProbeEffectiveTime is the time a report is aged from: the earlier of
-// the node's probe time and the hub's receipt. A node clock ahead of the hub
-// cannot push a failure's expiry past two hours from when the hub first received
-// it, and a resend of the same result keeps its first receipt time.
+// capabilityProbeEffectiveTime is the time a report is aged from: the hub's
+// receipt of this exact result. The node's clock plays no part, so a node clock
+// ahead or behind cannot shorten or extend a failure's two hours. A new result
+// resets it (sameProbeResult compares the probe time), and a resend keeps the
+// first receipt, so a silent node expires two hours after its last new result.
 func capabilityProbeEffectiveTime(entry hubProbeReport) time.Time {
-	if entry.seen.Before(entry.report.At) {
-		return entry.seen
-	}
-	return entry.report.At
+	return entry.seen
 }
 
 // observeCapabilityProbesLocked merges a node's probe reports and queues the
@@ -191,6 +190,30 @@ func capabilityProbeReasonsLocked(record *hubNodeRecord, now time.Time) []string
 			continue
 		}
 		out = append(out, fleet.ProbeFailedToken(report.Capability, report.RC, report.At))
+	}
+	return out
+}
+
+// probeOnlyCandidates are the connected nodes outside the policy's machines that
+// hold a fresh failed probe. They are views for the capability check only: each
+// carries fleet.ProbeOnlyToken, and the policy decisions (makePlacement,
+// makeTaggedPlacement) are made before these are added and never see them. The
+// caller does not hold h.mu.
+func (h *HubServer) probeOnlyCandidates(policy PlacementPolicy, now time.Time) []PlacementCandidate {
+	policyMachines := append([]string{policy.LocalMachine}, policy.SpillTargets...)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []PlacementCandidate
+	for _, machine := range slices.Sorted(maps.Keys(h.nodes)) {
+		record := h.nodes[machine]
+		if slices.Contains(policyMachines, machine) || record == nil || record.agent == nil || record.state != "connected" {
+			continue
+		}
+		reasons := capabilityProbeReasonsLocked(record, now)
+		if len(reasons) == 0 {
+			continue
+		}
+		out = append(out, PlacementCandidate{Machine: machine, Connected: true, Reason: strings.Join(append([]string{fleet.ProbeOnlyToken}, reasons...), ",")})
 	}
 	return out
 }

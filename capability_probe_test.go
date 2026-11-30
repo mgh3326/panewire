@@ -293,6 +293,19 @@ func TestCapabilityProbeNoticeSurvivesARelayFailure(t *testing.T) {
 	}
 }
 
+// A node whose clock runs three hours behind still shows a fresh failure: the
+// hub ages it from its own receipt, not from the node's probe time.
+func TestCapabilityProbeNodeClockBehindStillRefuses(t *testing.T) {
+	hub, policy, now := powerTestHub(t)
+	hub.mu.Lock()
+	hub.observeHostSignalsLocked(hub.nodes["mac-work"], &HubHostSignals{CapabilityProbes: []HubCapabilityProbe{{Capability: "unity", OK: false, RC: 68, At: now.Add(-3 * time.Hour)}}}, now)
+	hub.mu.Unlock()
+	candidate := powerReason(t, hub, policy, now, "mac-work")
+	if !strings.Contains(candidate.Reason, fleet.ProbeFailedToken("unity", 68, now.Add(-3*time.Hour))) {
+		t.Fatalf("a failure from a clock three hours behind is not shown at receipt: %q", candidate.Reason)
+	}
+}
+
 // A failed report is announced on its first failure and on each change, and not
 // again while the state holds. A first pass is not announced at all, and a
 // heartbeat with no probe list changes nothing.
@@ -339,5 +352,47 @@ func TestCapabilityProbeNoticesOnlyStateChanges(t *testing.T) {
 	hub.mu.Unlock()
 	if kept.OK || kept.RC != 68 {
 		t.Fatalf("a heartbeat without probes changed the report: %+v", kept)
+	}
+}
+
+// A probed host outside the policy's machines is a probe-only view: its failure
+// reaches the fleet's capability check, and the policy decision never picks it.
+func TestCapabilityProbeOutsidePolicyIsAProbeOnlyView(t *testing.T) {
+	hub, policy, now := powerTestHub(t)
+	hub.connect("far", "test", "fixture", &hubAgent{}, true)
+	far := hub.nodes["far"]
+	far.connectedSince = now.Add(-time.Hour)
+	at := now.Add(-time.Minute)
+	far.capabilityProbes = map[string]hubProbeReport{
+		"unity": {report: HubCapabilityProbe{Capability: "unity", OK: false, RC: 68, At: at}, seen: now},
+	}
+	views := hub.probeOnlyCandidates(policy, now)
+	if len(views) != 1 || views[0].Machine != "far" || !views[0].Connected ||
+		!strings.Contains(views[0].Reason, fleet.ProbeOnlyToken) || !strings.Contains(views[0].Reason, fleet.ProbeFailedToken("unity", 68, at)) {
+		t.Fatalf("probe-only views=%+v", views)
+	}
+	decision := hub.makePlacement(policy, placementMetrics{}, "hub-only", now)
+	if decision.Decision == "far" {
+		t.Fatalf("the policy decision picked the probe-only host")
+	}
+	for _, c := range decision.Candidates {
+		if c.Machine == "far" {
+			t.Fatalf("the policy decision carried the probe-only host: %+v", c)
+		}
+	}
+	hub.placementPolicy = policy
+	hub.now = func() time.Time { return now }
+	result := hub.placement(t.Context(), "worker", "", "unity")
+	if result.Decision == "far" {
+		t.Fatalf("the tagged decision picked the probe-only host")
+	}
+	carried := false
+	for _, c := range result.Candidates {
+		if c.Machine == "far" && strings.Contains(c.Reason, fleet.ProbeFailedToken("unity", 68, at)) {
+			carried = true
+		}
+	}
+	if !carried {
+		t.Fatalf("the placement answer did not carry the probe-only failure: %+v", result.Candidates)
 	}
 }

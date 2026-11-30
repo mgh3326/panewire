@@ -631,6 +631,9 @@ func (h *HubServer) placementCached(ctx context.Context, useCache bool, class, c
 	} else {
 		result = h.makePlacement(policy, metrics, source, now)
 	}
+	// Probe-only views join after the decision (capability_probe_hub.go): they
+	// tell a fleet placement a probed host's failure and never pick a host.
+	result.Candidates = append(result.Candidates, h.probeOnlyCandidates(policy, now)...)
 	result.PolicyStatus = policyStatus
 	h.mu.Lock()
 	h.placementCache = placementCache{key: key, at: now, result: result}

@@ -126,3 +126,30 @@ func TestCapabilityProbesOfReadsOnlyRunnableEntries(t *testing.T) {
 		t.Fatal("no table must read as no probes")
 	}
 }
+
+// A probe-only view is read for its probe failure, and it never counts as a host
+// the placement answer reports on. A configured host outside the policy's
+// machines with a fresh failed unity probe is refused for --tags unity.
+func TestCapabilityProbeOnlyViewRefusesTheTagAndNothingElse(t *testing.T) {
+	at := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	raw := `{"decision":null,"candidates":[{"machine":"far","connected":true,"reason":"probe_only,` + ProbeFailedToken("unity", 68, at) + `"}]}`
+	views, err := parseHubHosts(raw)
+	if err != nil || len(views) != 1 || !views[0].ProbeOnly {
+		t.Fatalf("views=%+v err=%v", views, err)
+	}
+	hub := map[string]HostView{}
+	for _, v := range views {
+		hub[v.Name] = v
+	}
+	if _, reported := reportedHostView(hub, "far"); reported {
+		t.Fatal("a probe-only view counted as a reported host")
+	}
+	cfg := map[string]any{"tags": []any{"unity"}}
+	failed := probeFailures(hub["far"].Reason)
+	if got := missingCaps(cfg, []string{"unity"}, failed); !reflect.DeepEqual(got, []string{"unity"}) {
+		t.Fatalf("missing=%v, want the failed unity refused", got)
+	}
+	if got := capsOutcome("missing_tags:unity", cfg, []string{"unity"}, failed); got != "probe_failed:unity rc=68 at=2026-11-30T09:00:00Z" {
+		t.Fatalf("outcome=%q", got)
+	}
+}

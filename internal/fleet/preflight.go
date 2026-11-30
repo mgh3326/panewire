@@ -175,7 +175,7 @@ func (a *App) remoteHostNames() []string {
 // names.
 func (a *App) preflightHost(ctx context.Context, e *preflightEnv, name string, cfg map[string]any, pool string, probe bool) hostPreflight {
 	h := hostPreflight{Host: name}
-	view, listed := e.hub[name]
+	view, listed := reportedHostView(e.hub, name)
 	rp := a.probeRemote(ctx, name, cfg, probe)
 	h.Checks = []preflightCheck{
 		a.hubAcceptance(e, view, listed),

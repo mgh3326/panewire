@@ -18,6 +18,19 @@ import (
 // CapabilityProbeFailed is the placement-reason prefix of a failed probe.
 const CapabilityProbeFailed = "probe_failed:"
 
+// ProbeOnlyToken marks a host view that carries probe state only: a connected
+// node outside the placement policy's machines. Such a view is read for its probe
+// failures and is never a host the placement answer reports on (reportedHostView).
+const ProbeOnlyToken = "probe_only"
+
+// reportedHostView is the hub's view of a host, if the hub reported one for
+// placement: a probe-only view does not count, so the host keeps the answer it
+// has without one (awake unless it is wakeable and asleep).
+func reportedHostView(hub map[string]HostView, name string) (HostView, bool) {
+	hv, ok := hub[name]
+	return hv, ok && !hv.ProbeOnly
+}
+
 // ProbeFailedToken is the placement-reason token for a failed probe: the
 // capability, the exit status and the time the probe ran. The hub writes it and
 // placement reads it, so both sides use this one form.
