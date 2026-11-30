@@ -77,6 +77,15 @@ type escalateFixture struct {
 	// nodeLadderFenced).
 	fenceAnswer string
 
+	// paneStatus is the author pane's agent status; empty means idle.
+	paneStatus string
+	// closeRefusal makes the holder's node refuse the ladder close with this
+	// reason (hk 7483 deferred steps); empty closes normally.
+	closeRefusal string
+	// relays are the texts of the relay.inject lines the hub queued to the
+	// holder's node, in order.
+	relays []string
+
 	// extraReply answers an op before the defaults, for a test that needs a
 	// node answer the common fixture does not model; nil/absent falls through.
 	extraReply func(op string, command map[string]json.RawMessage) map[string]any
@@ -246,6 +255,12 @@ func (f *escalateFixture) serveNode(ctx context.Context, t *testing.T) {
 			return
 		}
 		var command map[string]json.RawMessage
+		if json.Unmarshal(payload, &command) == nil && string(command["type"]) == `"relay.inject"` {
+			f.mu.Lock()
+			f.relays = append(f.relays, strings.Trim(string(command["text"]), `"`))
+			f.mu.Unlock()
+			continue
+		}
 		if json.Unmarshal(payload, &command) != nil || string(command["type"]) != `"node.command"` {
 			continue
 		}
@@ -256,7 +271,11 @@ func (f *escalateFixture) serveNode(ctx context.Context, t *testing.T) {
 		_ = json.Unmarshal(command["request_id"], &requestID)
 		_ = json.Unmarshal(command["op"], &op)
 		message := map[string]any{"type": "node.command.result", "request_id": requestID, "op": op}
+		// The fixture's fields are written by the test under f.mu, so the reply
+		// reads them under the same lock.
+		f.mu.Lock()
 		reply := f.reply(op)
+		f.mu.Unlock()
 		if f.extraReply != nil {
 			if extra := f.extraReply(op, command); extra != nil {
 				reply = extra
@@ -279,7 +298,11 @@ func (f *escalateFixture) reply(op string) map[string]any {
 	}
 	switch op {
 	case "agents.list":
-		panes := []nodeAgentRow{{PaneID: roleHeldPane, Name: f.job, AgentStatus: "idle", Cwd: paneCwd}}
+		status := "idle"
+		if f.paneStatus != "" {
+			status = f.paneStatus
+		}
+		panes := []nodeAgentRow{{PaneID: roleHeldPane, Name: f.job, AgentStatus: status, Cwd: paneCwd}}
 		if f.paneAbsent {
 			panes = []nodeAgentRow{}
 		}
@@ -307,6 +330,9 @@ func (f *escalateFixture) reply(op string) map[string]any {
 	case nodeCommandPaneCloseStatus:
 		return map[string]any{"result": nodeCloseOpStatusResult{State: nodeCloseOpNone, Attempt: "attempt-1"}}
 	case nodeCommandLadderClose:
+		if f.closeRefusal != "" {
+			return map[string]any{"result": nodeLadderCloseResult{State: nodeLadderRefused, Reason: f.closeRefusal}}
+		}
 		if f.closeLost {
 			f.paneAbsent = true
 			return map[string]any{"error": "close_failed"}
@@ -558,10 +584,12 @@ func TestEscalateAuthorRefusalBeforeTheCloseLeavesTheAuthor(t *testing.T) {
 	f := newEscalateFixture(t, "pw-task-49")
 	f.prepareOutcome = nodeOutcomeDirty
 	result, commands := f.escalate(t, nil)
-	if result.Code != "worktree_dirty" || result.AuthorEnded {
+	if result.Code != "deferred" || result.Reason != "dirty" || result.AuthorEnded {
 		t.Fatalf("result=%+v", result)
 	}
-	f.awaitInfo(t, "worktree_dirty", "the PR goes on to the next round")
+	if texts := f.infoTexts(); len(texts) != 0 {
+		t.Fatalf("a deferred step files no refusal event, got %q", texts)
+	}
 	if ops := commandOps(commands); !slices.Equal(ops, []string{"agents.list", "worktree.inspect", "worktree.inspect"}) {
 		t.Fatalf("nothing past the worktree preparation may run: %v", ops)
 	}
@@ -582,9 +610,8 @@ func TestEscalateAuthorRefusalBeforeTheCloseLeavesTheAuthor(t *testing.T) {
 // still open, like a dirty one.
 func TestEscalateAuthorWorktreeRefusalCodes(t *testing.T) {
 	for outcome, code := range map[string]string{
-		nodeRemoveLocked:           "worktree_locked",
-		nodePrepareBranchElsewhere: "worktree_unpushed",
-		nodeOutcomeGitFailed:       "worktree_unreadable",
+		nodeRemoveLocked:     "worktree_locked",
+		nodeOutcomeGitFailed: "worktree_unreadable",
 	} {
 		f := newEscalateFixture(t, "pw-task-50")
 		f.prepareOutcome = outcome

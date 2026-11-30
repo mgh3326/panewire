@@ -1145,6 +1145,7 @@ func (h *HubServer) runQuotaReconcile(parent context.Context) {
 		}
 		h.reconcileQuotaReplacements(ctx)
 		h.expireStagedLadderSteps(ctx)
+		h.resumeDeferredLadderSteps(ctx)
 		delay = quotaReconcileEvery
 	}
 }

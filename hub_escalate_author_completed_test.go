@@ -83,7 +83,7 @@ func TestEscalateAuthorRefusalBeforeCloseKeepsACompletedAuthorsPane(t *testing.T
 	f.completeAuthorRecord(t)
 	f.prepareOutcome = nodeOutcomeDirty
 	result, commands := f.escalate(t, nil)
-	if result.Code != "worktree_dirty" || result.AuthorEnded {
+	if result.Code != "deferred" || result.Reason != "dirty" || result.AuthorEnded {
 		t.Fatalf("result=%+v", result)
 	}
 	if slices.Contains(commandOps(commands), "pane.close") {

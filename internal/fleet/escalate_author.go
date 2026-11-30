@@ -69,7 +69,15 @@ type EscalateAuthorResult struct {
 	// Notified is the hub's notice state for a refusal: owner-lane or none.
 	// An empty value (an older hub) prints nothing extra.
 	Notified string `json:"notified,omitempty"`
+	// ExpiresAt is set on a deferred answer (Code "deferred"): the RFC 3339 UTC
+	// time the owed step lapses. Reason then names the deferral.
+	ExpiresAt string `json:"expires_at,omitempty"`
 }
+
+// escalateDeferredCode is the code of an owed step. Its rc 124 stdout carries
+// the token `code=deferred`, which mergewake matches literally to drop its own
+// 2 h bound: the hub's expires_at is the only lapse for such a step.
+const escalateDeferredCode = "deferred"
 
 // notifiedSuffix is the stable key=value tail a refusal line ends with, so a
 // caller can tell from the line alone whether the owner lane got the event
@@ -193,6 +201,11 @@ func (a *App) escalateAuthorCmd(ctx context.Context, args []string) error {
 		return err
 	}
 	if result.Code != "" {
+		if result.Code == escalateDeferredCode {
+			// The stdout line is the contract: mergewake matches code=deferred byte for byte.
+			fmt.Fprintf(a.Out, "PENDING code=%s reason=%s expires_at=%s\n", escalateDeferredCode, result.Reason, result.ExpiresAt)
+			return fail(exitTimeout, "deferred: the author is not ready for the ladder step; retry the same request before expires_at %s", result.ExpiresAt)
+		}
 		if result.Code == "pending" {
 			return fail(exitTimeout, "%s: %s%s", result.Code, result.Reason, result.notifiedSuffix())
 		}

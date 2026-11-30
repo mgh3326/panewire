@@ -29,7 +29,7 @@ mergewake's JSON array of findings (`ref`, `severity`, `path`, `line`, `title`,
 | 0 | placement succeeded and the task binding names the successor; stdout is `ESCALATED job=<new> rung=<profile>@<effort>` |
 | 2 | refusal before the author was ended |
 | 1 | the old author was ended, the predecessor ended independently, or the successor's task rebind is unconfirmed; inspect the named code and design-lane event |
-| 124 | the operation is pending; retry the same request |
+| 124 | the operation is pending; retry the same request. With code `deferred` the step is owed (see [Deferred steps](#deferred-steps)): stdout is `PENDING code=deferred reason=<r> expires_at=<t>` |
 | other | an error |
 
 The hub returns `author_ended: true` for a refusal after the pane closes.
@@ -265,16 +265,20 @@ lane, so a refusal is countable without the hub database:
 
 | refusal | event id | type | rc |
 | --- | --- | --- | --- |
-| before the pane closed (`job_not_live`, `job_mismatch`, `pane_busy`, `pane_not_closed`, `worktree_*`, `staged_expired`, `no_rung`, `quota_refused`, ...) | `ladder-step:<job>:<round>:preflight:<code>` | info | 2 |
+| before the pane closed (`job_not_live`, `job_mismatch`, `worktree_locked`, `worktree_unreadable`, `staged_expired`, `no_rung`, `quota_refused`, `deferred_superseded`, ...) | `ladder-step:<job>:<round>:preflight:<code>` | info | 2 |
+| an owed step ends unlanded (`deferred_expired`, `task_closed`, `job_mismatch`, `job_not_live`; see [Deferred steps](#deferred-steps)) | `ladder-step:<job>:<round>:preflight:<code>` | info | 2 |
 | after the pane closed (the PR is authorless) | `ladder-step:<job>:<round>:ended:<code>:esc` | decision | 1 |
 | author spawned with `--keep` (`author_kept`; its pane is protected and never closed) | `ladder-step:<job>:<round>:preflight:author_kept:esc` | decision | 2 |
 | step done | `ladder-step:<successor>` | info | 0 |
 | successor placed, task binding unconfirmed | `ladder-step:<job>:<round>:placed:rebind_unconfirmed` | info | 1 |
 
 `pane_not_closed` names why the close was refused after the colon
-(`question_open`, `pane_changed`, `close_unreadable`, `capture_failed`): a pane
-that went back to work or waits on an answer is worth retrying, the others are
-not. `panewire inbox status --event-id ladder-step:<job>:<round>:preflight:<code>`
+(`question_open`, `pane_changed`, `close_unreadable`, `capture_failed`). A
+question open or a pane changed no longer refuses: the step is owed (below).
+The other two reasons are refusals, and they stay refusals.
+
+`pane_busy` is no longer a refusal code: a busy author defers the step with
+reason `busy`, and a dirty or unpushed worktree defers it too (below). `panewire inbox status --event-id ladder-step:<job>:<round>:preflight:<code>`
 answers whether a given refusal was filed.
 
 The hub's answer carries `notified`, and the CLI prints it at the end of the
@@ -324,3 +328,72 @@ per-repository counts and a `?#77` line says nothing about which PR 77 it is.
 Report them separately (they predate the first step-up that could place a
 successor, so on a store where no step ever placed one there are none). No
 backfill from job metadata is done.
+
+## Deferred steps (hk 7483)
+
+A round-5 step the hub cannot run *now* is owed, not refused. Owed means the
+hub keeps one request per (task, PR) and runs it again at each sweep until the
+author is ready, the step lands, or the window ends.
+
+Deferred when, before anything is closed:
+
+| condition | reason in the answer | prompt |
+| --- | --- | --- |
+| the author pane is not idle | `busy` | none |
+| the worktree is dirty | `dirty` | one commit-and-push prompt |
+| the branch does not contain the staged head | `unpushed` | one commit-and-push prompt |
+| the node refuses the close: a question is open on screen | `waiting` | none |
+| the node refuses the close: the pane changed between check and close | `pane_changed` | none |
+
+The owed answer is rc 124 with code `deferred`. Its stdout is
+`PENDING code=deferred reason=<r> expires_at=<t>` and the JSON carries
+`code`, `reason` and `expires_at` (RFC 3339, UTC). The token `code=deferred` is
+the contract mergewake matches: a step answered that way is owed until
+`expires_at`, and mergewake applies no bound of its own. A `pending` answer
+without that token keeps mergewake's own bound.
+
+- **Not staged.** An owed request holds no successor and no reservation. The
+  author keeps its role while the step is owed. A deferral that happens after a
+  stage was built withdraws it first, which restores the role. The staged
+  deadline (`staged_expired`) therefore never applies to an owed step.
+- **Window.** 24 h after the first call for the (task, PR). A later round for
+  the same PR replaces the owed request (the step runs once per PR), but keeps
+  the window, so repeats cannot extend it. An earlier round is refused with
+  `deferred_superseded` (rc 2, one event). A repeat call with the same request
+  keeps the stored first call time and never creates a second request.
+- **Dirty or unpushed.** The hub queues one relay line to the author,
+  `[panewire] commit and push your work; the ladder step to <rung> follows`,
+  through the node's relay queue, never by typing into the pane. The flag is
+  stored before the send, so a restart does not send it twice. A second dirty
+  idle sends nothing. The hub never closes over uncommitted or unpushed work.
+- **Sweep.** The owed requests are run again on the quota reconcile tick, through
+  the same path a handler call takes: the binding, the pane, the worktree, the
+  rung and the close are all checked at that moment. Nothing is checked against
+  a cached result.
+- **Lapse and final codes.** A step that ends unlanded answers rc 2 with one
+  owner event, and every retry answers the same code without a new event:
+
+  | code | when |
+  | --- | --- |
+  | `deferred_expired` | 24 h after the first call; the event names the last reason |
+  | `task_closed` | the task is closed |
+  | `job_mismatch` | the task is rebound to another job |
+  | `job_not_live` | the author's job or pane ended |
+
+  A refusal after the pane close stays rc 1, as before. When the PR is merged
+  or closed, the hub learns it only through the task's state: the owed step
+  ends as `task_closed`, or at the window's end.
+- **Landing.** When the author is idle with a clean pushed tree, the sweep
+  runs the ordinary close and activation and files `ladder-step:<successor>`.
+  A retry of the request then reads rc 0 `ESCALATED`. A replay of the landed
+  step is the existing staged-replay path, so no owed row is needed after it.
+- **Restart.** The owed request is a row in `ladder_deferred_steps` (SQLite,
+  MySQL migration 0050, Postgres migration 0054). A restart keeps it, and the
+  next sweep runs it.
+- **Open ESC.** The hub reads no lane inbox. The only signal it uses for an
+  author waiting on its own lane is the node's `question-open` close refusal;
+  an open ESC from the job that the hub cannot see is not checked.
+
+Rollout: the hub and the CLI read the answer together. A CLI older than this
+change prints `deferred` as an unknown refusal (rc 2), so the CLI and the hub
+roll out as one build.
