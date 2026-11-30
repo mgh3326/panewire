@@ -156,6 +156,22 @@ func TestCapabilityProbeFailedReportReachesPlacementAsAToken(t *testing.T) {
 	}
 }
 
+// A capability named like a refusal does not refuse the host: placement's
+// acceptance and usability checks still pass it for work that does not need it.
+func TestCapabilityProbeNamedLikeARefusalDoesNotRefuseTheHost(t *testing.T) {
+	hub, policy, now := powerTestHub(t)
+	hub.nodes["mac-work"].capabilityProbes = map[string]HubCapabilityProbe{
+		"not_accepting": {Capability: "not_accepting", OK: false, RC: 68, At: now.Add(-time.Minute)},
+	}
+	candidate := powerReason(t, hub, policy, now, "mac-work")
+	if !candidate.accepting || !placementUsable(candidate, policy, "hub-only") {
+		t.Fatalf("a probe named not_accepting refused the host: reason=%q", candidate.Reason)
+	}
+	if !strings.Contains(candidate.Reason, fleet.CapabilityProbeFailed) {
+		t.Fatalf("reason=%q lost the probe token", candidate.Reason)
+	}
+}
+
 // A failed report is announced on its first failure and on each change, and not
 // again while the state holds. A first pass is not announced at all, and a
 // heartbeat with no probe list changes nothing.

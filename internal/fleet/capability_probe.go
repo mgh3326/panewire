@@ -25,8 +25,15 @@ func ProbeFailedToken(capability string, rc int, at time.Time) string {
 	return CapabilityProbeFailed + probeFailedDetail(capability, rc, at)
 }
 
+// probeTokenUnderscore stands for "_" inside a token's capability name. A tag
+// may contain "_", and a literal not_accepting in a placement reason reads as a
+// host-wide refusal (placement's acceptance checks match the reason's text), so
+// the token never spells one. The trace shows the decoded name.
+const probeTokenUnderscore = "%5F"
+
 func probeFailedDetail(capability string, rc int, at time.Time) string {
-	return capability + " rc=" + strconv.Itoa(rc) + " at=" + at.UTC().Format(time.RFC3339)
+	name := strings.ReplaceAll(capability, "_", probeTokenUnderscore)
+	return name + " rc=" + strconv.Itoa(rc) + " at=" + at.UTC().Format(time.RFC3339)
 }
 
 // probeFailures reads the probe_failed tokens of a placement reason. It maps
@@ -39,14 +46,15 @@ func probeFailures(reason string) map[string]string {
 		if !ok {
 			continue
 		}
-		name, _, _ := strings.Cut(detail, " ")
-		if name == "" {
+		encoded, _, _ := strings.Cut(detail, " ")
+		if encoded == "" {
 			continue
 		}
+		name := strings.ReplaceAll(encoded, probeTokenUnderscore, "_")
 		if out == nil {
 			out = map[string]string{}
 		}
-		out[name] = detail
+		out[name] = name + strings.TrimPrefix(detail, encoded)
 	}
 	return out
 }

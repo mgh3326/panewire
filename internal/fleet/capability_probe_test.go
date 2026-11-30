@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -54,6 +55,24 @@ func TestCapabilityProbeShowsInThePlacementTrace(t *testing.T) {
 	}
 	if got := row["probe_failed"]; !reflect.DeepEqual(got, []string{"probe_failed:unity rc=68 at=2026-11-30T09:00:00Z"}) {
 		t.Fatalf("probe_failed=%v", got)
+	}
+}
+
+// A capability named like a refusal must not spell one in the reason: the token
+// stays out of the not_accepting vocabulary, and the trace shows the real name.
+func TestCapabilityProbeTokenNeverReadsAsARefusal(t *testing.T) {
+	at := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	token := ProbeFailedToken("not_accepting", 68, at)
+	if strings.Contains(token, "not_accepting") {
+		t.Fatalf("token %q spells a refusal", token)
+	}
+	failed := probeFailures("available," + token)
+	if failed["not_accepting"] != "not_accepting rc=68 at=2026-11-30T09:00:00Z" {
+		t.Fatalf("failures=%v", failed)
+	}
+	cfg := map[string]any{"tags": []any{"not_accepting"}}
+	if got := capsOutcome("missing_tags:not_accepting", cfg, []string{"not_accepting"}, failed); got != "probe_failed:not_accepting rc=68 at=2026-11-30T09:00:00Z" {
+		t.Fatalf("outcome=%q", got)
 	}
 }
 
