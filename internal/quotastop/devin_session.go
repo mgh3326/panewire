@@ -15,16 +15,14 @@ import (
 // The devin CLI leaves a structured record of a session's turn outcomes in the
 // agent process's own tracing log. The log file is devin_<start>_<pid>.log
 // (rotated copies carry .gz) under <data>/devin/cli/logs; the process pid is
-// the one devin writes into <data>/devin/cli/session_locks/<session>.lock, and
-// every turn it runs ends either with an "Sending error response ...
-// method=session/prompt" line or, when it succeeds, with none. A free-model
-// limit exhausts the inference retries, ends the turn with Devin's own limit
-// message in that error response, and logs no further prompt until someone
-// sends one (hk 4542).
+// the one devin writes into <data>/devin/cli/session_locks/<session>.lock. A
+// recognized prompt-start row is positive evidence that the session is
+// running. An absent or unrecognized turn outcome is not evidence either way.
 //
-// Only that error response is evidence: the same limit text reaches the log
-// from other paths (a subagent's failed tool call, an assistant quoting it),
-// and none of those stop the session's own turn.
+// Devin 3000.15 omits the message from its session/prompt error response. Its
+// own turn outcome is the ACP agent-error row immediately before that response
+// (hk 7448). Other limit mentions, including failures elsewhere in the log,
+// are not evidence for the session's turn.
 
 // DevinSessionLogLimit bounds how much of one process log is read. A longer
 // log is read from its end, so the latest turn is still seen; evidence older
@@ -59,6 +57,7 @@ type DevinSessionEvidence struct {
 var (
 	devinLogStamp  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$`)
 	devinLogError  = regexp.MustCompile(` message: "([^"]*)"`)
+	devinACPError  = regexp.MustCompile(`ACP: agent error \([^)]*\): (.*)$`)
 	devinPromptRow = `acp_bridge_dispatch{method="session/prompt"`
 	devinErrorRow  = "Sending error response"
 )
@@ -222,54 +221,57 @@ func readLogTail(path string, limit int64) (data []byte, truncated bool, err err
 	return data, truncated, nil
 }
 
-// parseDevinSessionLog reports the session's last turn outcome from the lines
-// of its process log. The pane is stopped only when the last turn ended in the
-// free-model limit and no later prompt started: a prompt after it means the
-// session is running again, and any other turn outcome is not this stop.
-func parseDevinSessionLog(data []byte, session string, truncated bool, local *time.Location) DevinSessionEvidence {
+// parseDevinSessionLog reports the session's last recognized prompt or turn
+// outcome. Running requires a recognized prompt-start row newer than the last
+// outcome; an absent or unreadable outcome never means the session is running.
+func parseDevinSessionLog(data []byte, session string, _ bool, local *time.Location) DevinSessionEvidence {
 	if !logNamesSession(data, session) {
 		return DevinSessionEvidence{}
 	}
 	var (
-		responseAt time.Time
-		response   string
-		promptAt   time.Time
+		outcomeAt    time.Time
+		outcomeText  string
+		outcomeKnown bool
+		promptAt     time.Time
+		lines        = strings.Split(string(data), "\n")
 	)
-	for _, line := range strings.Split(string(data), "\n") {
+	for i, line := range lines {
 		t, ok := logLineTime(line)
 		if !ok {
 			continue
 		}
 		switch {
 		case strings.Contains(line, devinErrorRow) && strings.Contains(line, `method=session/prompt`):
-			m := devinLogError.FindStringSubmatch(line)
-			if m == nil {
-				continue
+			outcomeAt, outcomeKnown = t, false
+			if m := devinLogError.FindStringSubmatch(line); m != nil {
+				outcomeText, outcomeKnown = m[1], true
+			} else if i > 0 {
+				// In 3000.15 this translator row directly precedes the outer
+				// session/prompt error response. Earlier ACP errors can belong to
+				// other work (including subagents) and are deliberately ignored.
+				if previous, ok := logLineTime(lines[i-1]); ok && !previous.After(t) {
+					if m := devinACPError.FindStringSubmatch(lines[i-1]); m != nil {
+						outcomeText, outcomeKnown = m[1], true
+					}
+				}
 			}
-			responseAt, response = t, m[1]
 		case strings.Contains(line, devinPromptRow):
 			promptAt = t
 		}
 	}
-	if responseAt.IsZero() {
-		// No turn outcome in the window. A truncated window may hide it, so
-		// that is not evidence either way; a whole log with none is a session
-		// that has not failed a turn.
-		if truncated {
-			return DevinSessionEvidence{}
-		}
+	if promptAt.After(outcomeAt) {
 		return DevinSessionEvidence{State: DevinSessionRunning}
 	}
-	if !promptAt.IsZero() && promptAt.After(responseAt) {
-		return DevinSessionEvidence{State: DevinSessionRunning}
+	if outcomeAt.IsZero() || !outcomeKnown {
+		return DevinSessionEvidence{}
 	}
-	stop, ok := classifyStatus(response, responseAt, local)
+	stop, ok := classifyStatus(outcomeText, outcomeAt, local)
 	if !ok || stop.Pool != "devin-free" {
 		// A failed turn for another reason says nothing about the free limit;
 		// the screen classifier still reads that pane's own banner.
 		return DevinSessionEvidence{}
 	}
-	return DevinSessionEvidence{State: DevinSessionFreeLimit, At: responseAt, Reset: stop.Reset}
+	return DevinSessionEvidence{State: DevinSessionFreeLimit, At: outcomeAt, Reset: stop.Reset}
 }
 
 // logNamesSession reports whether the log's own session lines name session.

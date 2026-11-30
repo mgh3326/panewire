@@ -1,0 +1,4 @@
+2026-11-30T00:37:45.000000Z  INFO session_db_call:session_db_job: chisel_agent::session_db: Saved 3 message nodes for session rich-noodle
+2026-11-30T00:37:53.379654Z ERROR affogato::agent::control_loop: attempts=3 error=Inference(ServerError(message=Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 6 seconds (at 00:39 UTC).)) Exhausted inference retries; stopping turn
+2026-11-30T00:37:53.387474Z  WARN chisel_core::translator: ACP: agent error (Unavailable): Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 6 seconds (at 00:39 UTC).
+2026-11-30T00:37:53.425539Z  WARN agent_client_protocol::jsonrpc::outgoing_actor: Sending error response id=Str("b966fcad-b784-43af-b2c6-233ca00f23b2") method=session/prompt error=Error { code: -32010, reason: "Protocol or application error" }
