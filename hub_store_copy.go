@@ -74,6 +74,7 @@ var storeCopyOlderSourceTables = map[string]bool{
 // 7125 and default to -1, not recorded; the park reason set's start came with
 // hk 7319 and defaults to 0, no park.
 var storeCopyOlderSourceColumns = map[string][]string{
+	"lane_inbox":              {"undeliverable_job_id", "undeliverable_closed_at", "undeliverable_reason", "undeliverable_source_lane", "undeliverable_owner_lane", "undeliverable_no_relay", "undeliverable_notices_filed", "undeliverable_relay_retired"},
 	"delivery_obligations":    {"notice_due_at", "told_at"},
 	"relay_stale_notice_rows": {"job_via"},
 	"spawn_operations":        {"open_dispatches", "queued_spawns", "park_reason_since_ms", "park_desk_notice_reason"},
