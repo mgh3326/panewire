@@ -223,6 +223,9 @@ type paneSweepEnd struct {
 	// byJob: no task ended; the job's own closing record is the only reason,
 	// and a revived job cancels the close.
 	byJob bool
+	// due: the pass closes the pane because its close deadline passed, not
+	// on an idle pane's early close.
+	due bool
 }
 
 // paneSweepTaskEnd judges a task by its category; the explicit state names
@@ -754,6 +757,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 				continue
 			}
 		}
+		end.due = due
 		attempt := s.closePane(ctx, a, j, task, end, agents, now)
 		if attempt.reason != "" {
 			s.info("task pane kept", "job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", attempt.reason)
@@ -993,28 +997,25 @@ var paneSweepCommitID = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
 
 // paneSweepDescendantPR is the number of an open change whose recorded head
 // is an ancestor of one of the worktree's commits (heads), and
-// paneSweepAncestorYes; else paneSweepAncestorUnknown when some open change of
-// this worktree's repository could not be checked, else paneSweepAncestorNo.
-// A change with no recorded head is skipped, as the equality rule skips it. A
-// change that names a repository other than origin (originRepo, "" when origin
-// could not be read) is another worktree's and is skipped: its head is not in
-// this clone, and reading it as unknown would keep the pane for another
-// repository's PR.
+// paneSweepAncestorYes; else paneSweepAncestorUnknown when some open change
+// that may be this worktree's could not be checked, else paneSweepAncestorNo.
+// A change with no recorded head, or one that is no commit id, cannot be
+// checked. A change whose repository is not origin's (originRepo, "" when
+// origin could not be read) is still matched by ancestry, since hk names a
+// fork PR by its base repository while the author's origin is the fork; but
+// it cannot make the answer unknown: its head need not be in this clone, and
+// reading it as unknown would keep the pane for another repository's PR.
 func paneSweepDescendantPR(changes []PRChange, heads []string, originRepo string, ancestor func(recorded, head string) paneSweepAncestry) (int, paneSweepAncestry) {
 	unknown := false
 	for _, change := range changes {
 		if !strings.EqualFold(change.State, "open") {
 			continue
 		}
+		repo := strings.TrimSpace(change.Repo)
+		mayBeOurs := repo == "" || originRepo == "" || strings.EqualFold(repo, originRepo)
 		recorded := strings.TrimSpace(change.Head)
-		if recorded == "" {
-			continue
-		}
-		if repo := strings.TrimSpace(change.Repo); repo != "" && originRepo != "" && !strings.EqualFold(repo, originRepo) {
-			continue
-		}
 		if !paneSweepCommitID.MatchString(recorded) {
-			unknown = true
+			unknown = unknown || mayBeOurs
 			continue
 		}
 		for _, head := range heads {
@@ -1025,7 +1026,7 @@ func paneSweepDescendantPR(changes []PRChange, heads []string, originRepo string
 			case paneSweepAncestorYes:
 				return change.Number, paneSweepAncestorYes
 			case paneSweepAncestorUnknown:
-				unknown = true
+				unknown = unknown || mayBeOurs
 			}
 		}
 	}
@@ -1297,7 +1298,8 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	if reason := paneOwnershipProof(j, agents); reason != "" {
 		return s.paneUnlisted(ctx, a, j, task, end, swept, reason)
 	}
-	if err := a.savePaneScreen(ctx, j, task); err != nil {
+	screenAt, err := a.savePaneScreen(ctx, j, task)
+	if err != nil {
 		return paneSweepKept("screen_save_failed")
 	}
 	// Reading and uploading the last screen may wait on herdr or handoffkeep.
@@ -1358,18 +1360,20 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	}
 	s.reapSweptPaneHeld(ctx, a, current, current, task, end, session, haveSession, now)
 	if paneSweepAuthorCloseNoticed(current, end) {
-		a.announceCompletedAuthorClose(ctx, current, task, end)
+		a.announceCompletedAuthorClose(ctx, current, task, end, screenAt)
 	}
 	return paneSweepClose{swept: swept}
 }
 
 // paneSweepAuthorCloseNoticed reports that a close is one the job's owner
-// hears about (hk 7498): a completed author's pane, closed while its task is
-// still live (the job's own end, not the task's), so the owner may still be
-// talking to it. A replaced job has its own notice, and a close after the task
-// ended tells the owner nothing new.
+// hears about (hk 7498): a completed author's pane, closed on its deadline
+// while its task is still live (the job's own end, not the task's), so the
+// owner may still be talking to it. An idle pane's early close is the
+// ordinary end of a READY, a job a successor names (--keep or not) has the
+// replaced close's notice, and a close
+// after the task ended tells the owner nothing new.
 func paneSweepAuthorCloseNoticed(j Job, end paneSweepEnd) bool {
-	return end.byJob && paneSweepAwaitsPR(j) && !paneSweepReplaced(j)
+	return end.due && end.byJob && paneSweepAwaitsPR(j) && paneSweepReplacedBy(j) == ""
 }
 
 // closeStillEnded reports that the job's latest record still carries the end
@@ -1517,10 +1521,10 @@ func (a *App) announceReplacedClose(ctx context.Context, j Job, successor string
 // announceCompletedAuthorClose tells the job's owner lane, with one info line
 // keyed by the job and its pane (so a repeat is one event), that the sweep
 // closed a completed author's pane while its task is live, and where its last
-// screen is. It is sent after `herdr pane close` succeeded, never before: a
+// screen was saved (screenAt, from savePaneScreen). It is sent after `herdr pane close` succeeded, never before: a
 // close the proof or herdr refuses leaves the pane open, and the owner must
 // not hear it closed. A job with no owner lane gets a warning only.
-func (a *App) announceCompletedAuthorClose(ctx context.Context, j Job, task string, end paneSweepEnd) {
+func (a *App) announceCompletedAuthorClose(ctx context.Context, j Job, task string, end paneSweepEnd, screenAt []string) {
 	if j.Owner == "" {
 		a.warn("completed author %s closed without an owner lane to tell", j.ID)
 		return
@@ -1533,8 +1537,8 @@ func (a *App) announceCompletedAuthorClose(ctx context.Context, j Job, task stri
 	if task != "" {
 		subject += " (task " + task + ")"
 	}
-	text := fmt.Sprintf("[panewire] closed pane %s of completed author %s on %s: reason=%s, no open PR matched its worktree; last screen: hk doc %s (job dir copy %s)",
-		j.Pane, subject, host, end.reason, PaneScreenDocKey(j.ID), filepath.Join(a.Jobs, j.ID, PaneScreenFile))
+	text := fmt.Sprintf("[panewire] closed pane %s of completed author %s on %s: reason=%s, no open PR matched its worktree; last screen: %s",
+		j.Pane, subject, host, end.reason, strings.Join(screenAt, " and "))
 	eventID := "completed-author-close-" + j.ID + "-" + strings.ReplaceAll(j.Pane, ":", "-")
 	r := a.call(ctx, "panewire", ownerInfoEmitArgs(j.Owner, eventID, filepath.Dir(a.Jobs), text, j.ID, "completed_author_close")...)
 	if err := check(r, "completed author close notice"); err != nil {
@@ -1551,21 +1555,27 @@ func (a *App) announceCompletedAuthorClose(ctx context.Context, j Job, task stri
 // local write, or an upload hk may still answer is an error: the pane is kept
 // and counted screen_save_failed. An hk refusal is permanent for these bytes —
 // hk's secret guard names secret_like_content — so it costs one warning and
-// the close goes on; the local file is the screen (hk 4904).
-func (a *App) savePaneScreen(ctx context.Context, j Job, task string) error {
+// the close goes on; the local file is the screen (hk 4904). It returns where
+// the screen was saved, for the owner's notice.
+func (a *App) savePaneScreen(ctx context.Context, j Job, task string) ([]string, error) {
 	r := a.call(ctx, "herdr", "pane", "read", j.Pane)
 	if err := check(r, "pane screen"); err != nil {
-		return err
+		return nil, err
 	}
 	screen := []byte(r.Out)
+	local := "job dir " + filepath.Join(a.Jobs, j.ID, PaneScreenFile)
 	if paneSweepReplaced(j) {
 		// The task is the successor's, and a replaced close leaves hk's task
 		// alone: the screen stays in the job's directory.
-		return a.writeLocalPaneScreen(j.ID, screen)
+		if err := a.writeLocalPaneScreen(j.ID, screen); err != nil {
+			return nil, err
+		}
+		return []string{local}, nil
 	}
 	_, err := UploadPaneScreen(ctx, j.ID, task, screen)
 	switch {
 	case err == nil && len(screen) <= PaneScreenDocMaxBytes:
+		at := []string{"hk doc " + PaneScreenDocKey(j.ID)}
 		if paneSweepAwaitsPR(j) {
 			// A completed author's pane is the one its owner may come back
 			// to (hk 7498): its job dir keeps a copy beside hk's whole one.
@@ -1573,16 +1583,26 @@ func (a *App) savePaneScreen(ctx context.Context, j Job, task string) error {
 			// the pane.
 			if err := a.writeLocalPaneScreen(j.ID, screen); err != nil {
 				a.warn("pane screen of completed author %s kept in hk only: %v", j.ID, err)
+			} else {
+				at = append(at, local)
 			}
 		}
-		return nil
+		return at, nil
 	case err != nil && !paneScreenRefused(err):
 		a.warn("pane screen upload failed for job %s; pane kept: %v", j.ID, err)
-		return err
+		return nil, err
 	case err != nil:
 		a.warn("pane screen refused by hk for job %s; the local copy is the screen: %v", j.ID, err)
 	}
-	return a.writeLocalPaneScreen(j.ID, screen)
+	// hk refused the bytes, or stored only a cut tail: the local copy is the
+	// whole screen.
+	if werr := a.writeLocalPaneScreen(j.ID, screen); werr != nil {
+		return nil, werr
+	}
+	if err != nil {
+		return []string{local}, nil
+	}
+	return []string{"hk doc " + PaneScreenDocKey(j.ID) + " (cut tail)", local}, nil
 }
 
 // writeLocalPaneScreen writes the screen to <job dir>/pane-screen.txt, mode

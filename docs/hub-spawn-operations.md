@@ -1776,7 +1776,8 @@ other than `final` or `never` is a usage error. Code:
 ### Owner info notices
 
 An info `lane.event` about a job (a pool hand-over, wait or exhaustion notice, a
-stuck or missing pool row, a closed or replaced job, a quota-stop resume, a
+stuck or missing pool row, a closed or replaced job, a completed author closed
+on its deadline, a quota-stop resume, a
 quota replacement, a parked spawn, a ladder step or refusal, a credit publication
 pause) names that job in a `notice` (`job`, `cause`, and `terminal` for a
 hand-over that failed). The hub decides it with the same `--owner-notify` rule as

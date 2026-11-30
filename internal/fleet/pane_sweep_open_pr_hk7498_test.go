@@ -1,11 +1,13 @@
 package fleet
 
 import (
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // hk 7498: pa-fu-7232 was a completed author past the one-hour deadline, kept
@@ -16,7 +18,7 @@ import (
 // an ancestor of, one of its commits.
 
 const (
-	hk7498Parent = "86bb9e9703c88506da92313f574d59390b490729" // hk's recorded head
+	hk7498Parent = "86bb9e9703c88506da92313f574d59390b490729" // origin's tip before the push (11-29 03:17Z), which every earlier pass matched
 	hk7498Pushed = "8504cf0c924b54c7a6e457faa24945608855dc61" // the worktree after its push
 	hk7498Other  = "ed1435bc1a8d0fe7f91cf6bb949454f1ac4a77a3" // a head on an unrelated branch
 	hk7498Origin = "https://github.com/mgh3326/ParkingArcade.git"
@@ -69,11 +71,11 @@ func TestPaneSweepKeepsACompletedAuthorWhosePushOutranHKsHead_hk7498(t *testing.
 	}
 }
 
-// A recorded head this clone does not hold, or one that is no commit id, cannot
-// be judged: the pane is kept as pr_state_unknown, never closed as "no open
-// PR".
+// A recorded head this clone does not hold, one that is no commit id, or an
+// open change hk holds no head for (#983 review) cannot be judged: the pane is
+// kept as pr_state_unknown, never closed as "no open PR".
 func TestPaneSweepKeepsACompletedAuthorWhoseRecordedHeadIsUnknown_hk7498(t *testing.T) {
-	for name, head := range map[string]string{"object missing": hk7498Other, "not a commit id": "--output=/tmp/x"} {
+	for name, head := range map[string]string{"object missing": hk7498Other, "not a commit id": "--output=/tmp/x", "no recorded head": ""} {
 		t.Run(name, func(t *testing.T) {
 			f, g, pane := hk7498Author(t, PRChange{Number: 989, State: "open", Head: head, Repo: hk7498Repo})
 			g.missing[hk7498Other] = true
@@ -168,6 +170,78 @@ func TestPaneSweepSkipsAnotherRepositorysChange_hk7498(t *testing.T) {
 	}
 }
 
+// hk names a fork PR by its base repository, while the author's origin is
+// the fork: an ancestor head still matches (#983 review), so the push keeps the
+// pane as open_pr.
+func TestPaneSweepMatchesAForkPRByAncestry_hk7498(t *testing.T) {
+	f, g, pane := hk7498Author(t, PRChange{Number: 989, State: "open", Head: hk7498Parent, Repo: hk7498Repo})
+	g.origin = "git@github.com:someone/ParkingArcade.git"
+	f.at(61)
+	if slices.Contains(f.closed(), pane) {
+		t.Fatalf("a fork author whose push outran hk's head was closed (info %q)", f.info)
+	}
+	if !f.infoHas("task pane kept", "job=j", "reason=open_pr", "pr=989") {
+		t.Fatalf("info lines = %q", f.info)
+	}
+}
+
+// Another repository's open change with no recorded head is not this
+// worktree's: it does not make the answer unknown.
+func TestPaneSweepIgnoresAnotherRepositorysHeadlessChange_hk7498(t *testing.T) {
+	f, _, pane := hk7498Author(t, PRChange{Number: 51, State: "open", Repo: "mgh3326/handoffkeep"})
+	f.at(61)
+	if !slices.Equal(f.closed(), []string{pane}) {
+		t.Fatalf("closed %v (info %q), want the pane closed", f.closed(), f.info)
+	}
+}
+
+// The notice names only where the screen was saved (#983 review): a screen hk
+// refuses for its bytes is in the job dir alone.
+func TestPaneSweepAuthorNoticeNamesOnlyTheSavedScreen_hk7498(t *testing.T) {
+	f, _, pane := hk7498Author(t, PRChange{Number: 990, State: "open", Head: hk7498Other, Repo: hk7498Repo})
+	f.hk.Handle(func(request hkRequest) (int, string, bool) {
+		if request.Method == http.MethodPut && strings.HasPrefix(request.Path, "/v1/documents/") {
+			return http.StatusBadRequest, `{"error":"secret_like_content","pattern":"private_key"}`, true
+		}
+		return 0, "", false
+	})
+	f.at(61)
+	if !slices.Equal(f.closed(), []string{pane}) {
+		t.Fatalf("closed %v (info %q)", f.closed(), f.info)
+	}
+	notices := f.ownerNotices()
+	if len(notices) != 1 {
+		t.Fatalf("owner notices = %q, want one", notices)
+	}
+	text := notices[0][slices.Index(notices[0], "--text")+1]
+	if strings.Contains(text, PaneScreenDocKey("j")) || !strings.Contains(text, filepath.Join(f.a.Jobs, "j", PaneScreenFile)) {
+		t.Fatalf("notice text = %q, want the job dir copy only", text)
+	}
+}
+
+// A --keep completed author a successor names gets the replaced close's
+// notice only (#983 review): one close, one owner notice.
+func TestPaneSweepKeepAuthorWithASuccessorGetsOneNotice_hk7498(t *testing.T) {
+	g := newSweepGitFake(t)
+	f := newPaneSweepFixture(t)
+	f.withGit(g)
+	cwd := g.worktree(t, "j")
+	pane := f.job("j", "implementer", "7232", map[string]any{"cwd": cwd, "keep": true})
+	f.tasks["7232"], f.category["7232"] = "reviewing", "started"
+	f.status[pane] = "working"
+	putEvent(t, f.a, "j", "job.replaced", map[string]any{"replaced_by": "succ-j", "task_id": "7232"})
+	putEvent(t, f.a, "j", "job.completed", map[string]any{"pane_id": pane})
+	f.at(0)
+	f.at(int((paneSweepKeepAge + time.Minute) / time.Minute))
+	if !slices.Equal(f.closed(), []string{pane}) {
+		t.Fatalf("closed %v (info %q), want the kept pane closed at its day deadline", f.closed(), f.info)
+	}
+	notices := f.ownerNotices()
+	if len(notices) != 1 || !slices.Contains(notices[0], "replaced-close-j") {
+		t.Fatalf("owner notices = %q, want the replaced close's one", notices)
+	}
+}
+
 // A completed author closed after its task ended tells the owner nothing new:
 // no notice, so a merged task's closes do not flood the owner lane.
 func TestPaneSweepSendsNoAuthorNoticeOnceTheTaskEnded_hk7498(t *testing.T) {
@@ -179,6 +253,21 @@ func TestPaneSweepSendsNoAuthorNoticeOnceTheTaskEnded_hk7498(t *testing.T) {
 	}
 	if notices := f.ownerNotices(); len(notices) != 0 {
 		t.Fatalf("owner notices = %q, want none after the task ended", notices)
+	}
+}
+
+// A completed author's idle pane closed at the grace, before its deadline, is
+// the ordinary end of a READY: the owner hears nothing.
+func TestPaneSweepSendsNoAuthorNoticeOnAnIdleEarlyClose_hk7498(t *testing.T) {
+	f, _, pane := hk7498Author(t, PRChange{Number: 990, State: "open", Head: hk7498Other, Repo: hk7498Repo})
+	f.status[pane] = "idle"
+	f.at(1)
+	f.at(12)
+	if !slices.Equal(f.closed(), []string{pane}) {
+		t.Fatalf("closed %v (info %q), want the idle pane closed at the grace", f.closed(), f.info)
+	}
+	if notices := f.ownerNotices(); len(notices) != 0 {
+		t.Fatalf("owner notices = %q, want none for an idle early close", notices)
 	}
 }
 

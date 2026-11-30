@@ -114,10 +114,13 @@ an ancestor of one (`git merge-base --is-ancestor`, run in the worktree): hk
 records the head when it polls the PR, so it trails a push, and the pane of an
 author that just pushed is still the PR's (hk 7498). A match is logged as
 `reason=open_pr`. An unreadable change list, an unreadable worktree or origin
-while an open PR exists, or a recorded head git cannot judge (an object this
-clone does not hold, a head that is no commit id, a git run that fails) is
-`reason=pr_state_unknown` — never "no open PR". A change whose repository is not
-the worktree's origin is another worktree's and is skipped. A recorded head that
+while an open PR exists, or a recorded head git cannot judge (an open change hk
+holds no head for, an object this clone does not hold, a head that is no commit
+id, a git run that fails) is `reason=pr_state_unknown` — never "no open PR". A
+change whose repository is not the worktree's origin still matches by ancestry
+(hk names a fork PR by its base repository, while the author's origin is the
+fork), but a head of such a change that git cannot judge does not make the
+answer unknown. A recorded head that
 is neither equal nor an ancestor (another branch's PR, or a force-push that
 rewrote the history) is not the worktree's; for a force-push only the revive
 keeps the pane. A completed
@@ -250,11 +253,13 @@ replaced job's screen is never uploaded: it stays in `<job dir>/pane-screen.txt`
 (see Replaced jobs). A completed author's screen is kept in both: hk's document
 and `<job dir>/pane-screen.txt` (hk 7498); the local copy goes with the job dir.
 
-A completed author's pane closed while its task is still live tells the job's
-owner lane once, after `herdr pane close` succeeded: one info lane event
-(event id `completed-author-close-<job>-<pane>`, cause
+A completed author's pane closed on its deadline while its task is still live
+tells the job's owner lane once, after `herdr pane close` succeeded: one info
+lane event (event id `completed-author-close-<job>-<pane>`, cause
 `completed_author_close`) naming the job, its task, the pane, the reason and
-where the last screen is. It is built with the same owner-notice arguments as
+where the last screen was saved (only the places it was). An idle pane's early
+close sends nothing, and a job a successor names gets the replaced close's
+notice instead. It is built with the same owner-notice arguments as
 the replaced close (`ownerInfoEmitArgs`), so the hub applies the job's
 `--owner-notify` mode. A close after the task ended sends nothing.
 
