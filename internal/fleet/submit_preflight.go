@@ -134,8 +134,10 @@ func (a *App) SubmitHostRefusal(s Spawn) error {
 			add(name, cfg, false)
 		}
 	}
+	// Probe failures are the hub's view and placement applies them at spawn
+	// (capability_probe.go); this static check reads declared tags only.
 	for _, h := range hosts {
-		if !h.excluded && len(missingCaps(h.cfg, required)) == 0 {
+		if !h.excluded && len(missingCaps(h.cfg, required, nil)) == 0 {
 			return nil
 		}
 	}
@@ -145,7 +147,7 @@ func (a *App) SubmitHostRefusal(s Spawn) error {
 		reason = "host " + pinned + " is both pinned and excluded"
 	case pinned != "":
 		if cfg, ok := a.hostConfig(pinned); ok {
-			if missing := missingCaps(cfg, required); len(missing) > 0 {
+			if missing := missingCaps(cfg, required, nil); len(missing) > 0 {
 				reason = "host " + pinned + " does not declare cap " + strings.Join(missing, ",")
 			}
 		}

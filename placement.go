@@ -631,6 +631,9 @@ func (h *HubServer) placementCached(ctx context.Context, useCache bool, class, c
 	} else {
 		result = h.makePlacement(policy, metrics, source, now)
 	}
+	// Probe-only views join after the decision (capability_probe_hub.go): they
+	// tell a fleet placement a probed host's failure and never pick a host.
+	result.Candidates = append(result.Candidates, h.probeOnlyCandidates(policy, now)...)
 	result.PolicyStatus = policyStatus
 	h.mu.Lock()
 	h.placementCache = placementCache{key: key, at: now, result: result}
@@ -758,6 +761,9 @@ func (h *HubServer) placementCandidates(policy PlacementPolicy, metrics placemen
 		if len(reasons) == 0 {
 			reasons = append(reasons, "available")
 		}
+		// A failed capability probe is a reason fleet placement reads to refuse
+		// that capability on this host; it does not refuse the host (capability_probe_hub.go).
+		reasons = append(reasons, capabilityProbeReasonsLocked(record, now)...)
 		signals := metrics.signals(machine)
 		// Without a Prometheus memory reading, the node's own free_pct is
 		// the next real measurement; a missing one must not read as idle.

@@ -200,10 +200,13 @@ func ownerInfoBypasses(t *testing.T, filename string, src []byte) []string {
 // ownerInfoExempt names the functions whose info notice is not about a job: the
 // daily loops notice names a mechanism, not a job, and the daily stale replay
 // notice names a day's retired rows, not one job (hk 6924, relay_stale_notice.go).
+// A capability probe notice names a host and a capability, not a job: the probe
+// is a node's standing check, with no job or owner-notify mode (hk 7574).
 var ownerInfoExempt = map[string]bool{
 	"hub_loop_ledger.go:persistLoopNotice":                   true,
 	"hub_spawn_park_desk_notice.go:spawnParkDeskNoticeEvent": true,
 	"relay_stale_notice.go:staleReplayNoticeEvent":           true,
+	"capability_probe_hub.go:deliverCapabilityProbeOutbox":   true,
 }
 
 func ownerInfoLiteral(expr ast.Expr) bool {

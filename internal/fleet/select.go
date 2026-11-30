@@ -792,6 +792,9 @@ type selHost struct {
 	// slotFull marks a host the hub reported slot-full and hubHosts left out of
 	// the host list, so it has no view.
 	slotFull bool
+	// probeFailed maps each capability whose probe the hub reports failed to
+	// its probe_failed detail (capability_probe.go); nil when none failed.
+	probeFailed map[string]string
 }
 
 // selPresence snapshots eligible hosts and their current account bindings for
@@ -853,7 +856,7 @@ func (a *App) newSelPresence(ctx context.Context, s Spawn, req selReq) *selPrese
 			h.awake = true
 			h.load = a.localLoad(ctx)
 			h.local5 = h.load
-			if hv, reported := sp.hub[name]; reported {
+			if hv, reported := reportedHostView(sp.hub, name); reported {
 				h.score, h.decided = hv.Score, hv.Decided
 				h.view = &hv
 				h.below, h.floorValue = floorKey(hv.Signals, hv.Score)
@@ -863,7 +866,7 @@ func (a *App) newSelPresence(ctx context.Context, s Spawn, req selReq) *selPrese
 			}
 		} else {
 			h.wakeable = str(cfg, "wake") == "panewire"
-			if hv, reported := sp.hub[name]; reported {
+			if hv, reported := reportedHostView(sp.hub, name); reported {
 				h.awake = hv.Connected
 				h.load, h.score, h.decided = hv.LoadRatio, hv.Score, hv.Decided
 				h.view = &hv
@@ -894,7 +897,8 @@ func (a *App) newSelPresence(ctx context.Context, s Spawn, req selReq) *selPrese
 		if h.load != nil && *h.load >= threshold {
 			h.over = true
 		}
-		missing := missingCaps(cfg, required)
+		h.probeFailed = probeFailures(sp.hub[name].Reason)
+		missing := missingCaps(cfg, required, h.probeFailed)
 		refusal := roleRefusal(cfg, req.role, grade)
 		h.eligible = len(missing) == 0 && refusal == ""
 		h.slotFull = a.fleetLog != nil && a.fleetLog.slotFull[name]
@@ -903,7 +907,7 @@ func (a *App) newSelPresence(ctx context.Context, s Spawn, req selReq) *selPrese
 			case excluded:
 				return "excluded"
 			case len(missing) > 0:
-				return "missing_caps:" + strings.Join(missing, ",")
+				return capsOutcome("missing_caps:"+strings.Join(missing, ","), cfg, missing, h.probeFailed)
 			case refusal != "":
 				return refusal
 			case !h.awake && !h.wakeable:

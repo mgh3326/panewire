@@ -354,6 +354,20 @@ func (a *App) hubHosts(ctx context.Context) ([]HostView, string) {
 		if m.Kind != "load" || m.Load == nil {
 			continue
 		}
+		if reasonHasToken(m.Load.Reason, ProbeOnlyToken) {
+			// A probe-only entry tells of one node's failed probe, not of the host's
+			// health: it never fails the host list, and it counts only while the hub
+			// still republishes it (within ProbeMaxAge).
+			if snap.At.Sub(m.MeasuredAt) > ProbeMaxAge || !validID(m.Host) {
+				continue
+			}
+			// The entry carries the node's connection as the hub published it. The
+			// hub republishes every probed non-policy node each cycle, connected or
+			// not, so the bit is current; ProbeMaxAge bounds it if publishing stops.
+			score := 0.0
+			out = append(out, HostView{Name: m.Host, Connected: m.Load.Connected, ProbeOnly: true, Reason: m.Load.Reason, Source: m.Load.Source, Score: &score})
+			continue
+		}
 		switch {
 		case !m.Load.Connected || !a.publisherAlive(snap, m.Host):
 			return nil, statePublisherDead
@@ -367,7 +381,7 @@ func (a *App) hubHosts(ctx context.Context) ([]HostView, string) {
 			slotFull[m.Host] = true
 			continue
 		}
-		hv := HostView{Name: m.Host, Connected: true, Reason: m.Load.Reason, Signals: m.Load.PlacementSignals, Source: m.Load.Source}
+		hv := HostView{Name: m.Host, Connected: true, ProbeOnly: reasonHasToken(m.Load.Reason, ProbeOnlyToken), Reason: m.Load.Reason, Signals: m.Load.PlacementSignals, Source: m.Load.Source}
 		hv.Extra = HostExtra{Usable: m.Load.Usable.v, MeasuredAt: m.MeasuredAt}
 		if m.Load.Signals != nil {
 			hv.Signals = m.Load.Signals.PlacementSignals

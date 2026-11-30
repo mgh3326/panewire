@@ -583,7 +583,9 @@ func (h *HubServer) publishFleetLoad(ctx context.Context, now time.Time) {
 	if err != nil {
 		source, metrics = "hub-only", placementMetrics{}
 	}
-	for _, candidate := range h.placementCandidates(policy, metrics, source, now) {
+	// The probe-only views (probeOnlyCandidates) publish with the policy's
+	// machines; the fleet reads them for probe state only.
+	for _, candidate := range append(h.placementCandidates(policy, metrics, source, now), h.probeOnlyCandidates(policy, now)...) {
 		reason := candidate.Reason
 		load := FleetStateLoad{
 			LoadRatio:       candidate.LoadRatio,

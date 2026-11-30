@@ -32,6 +32,9 @@ import (
 type HostView struct {
 	Name      string
 	Connected bool
+	// ProbeOnly marks a view that carries probe failures only (ProbeOnlyToken);
+	// reportedHostView skips it for every decision.
+	ProbeOnly bool
 	LoadRatio *float64
 	// Score is the hub's placement score: free capacity (the product of the
 	// cpu, mem, io, load and jobs terms) times the host's power, less the
@@ -211,13 +214,16 @@ func number(m map[string]any, k string) (float64, bool) {
 }
 
 type placeCandidate struct {
-	name     string
-	cfg      map[string]any
-	local    bool
-	tags     []string
-	order    int
-	eligible bool
-	missing  []string
+	name string
+	// probeFailed maps each capability whose probe the hub reports failed to its
+	// probe_failed detail (capability_probe.go).
+	probeFailed map[string]string
+	cfg         map[string]any
+	local       bool
+	tags        []string
+	order       int
+	eligible    bool
+	missing     []string
 	// missingCap is the seat capability key this host does not carry. The
 	// flag lives in the local copy of hosts.toml, so a candidate without it
 	// can only refuse the spawn — offering it would burn a delegation round
@@ -669,7 +675,7 @@ func (a *App) plan(ctx context.Context, s Spawn, pool string, waited time.Durati
 		local.excluded = "spawn_disabled"
 	}
 	local.load = a.localLoad(ctx)
-	if hv, reported := hub[machine]; reported {
+	if hv, reported := reportedHostView(hub, machine); reported {
 		local.score = hv.Score
 		local.signals = hv.Signals
 		local.source = hv.Source
@@ -719,7 +725,7 @@ func (a *App) plan(ctx context.Context, s Spawn, pool string, waited time.Durati
 			// proving it by spawning.
 			c.excluded = "task_slots_full"
 		}
-		if hv, reported := hub[name]; reported {
+		if hv, reported := reportedHostView(hub, name); reported {
 			switch {
 			case c.excluded != "":
 			case strings.Contains(hv.Reason, "not_accepting"):
@@ -765,7 +771,8 @@ func (a *App) plan(ctx context.Context, s Spawn, pool string, waited time.Durati
 		if c.excluded == "" && slices.Contains(excluded, c.name) {
 			c.excluded = "excluded_host"
 		}
-		c.missing = missingCaps(c.cfg, required)
+		c.probeFailed = probeFailures(hub[c.name].Reason)
+		c.missing = missingCaps(c.cfg, required, c.probeFailed)
 		if needCap != "" && !capability(view.states, c.name, c.cfg, needCap) {
 			c.missingCap = needCap
 		}
@@ -787,7 +794,7 @@ func (a *App) plan(ctx context.Context, s Spawn, pool string, waited time.Durati
 				c.outcome = loginMissingReason(pool, kind)
 			}
 		case !c.eligible:
-			c.outcome = "missing_tags:" + strings.Join(c.missing, ",")
+			c.outcome = capsOutcome("missing_tags:"+strings.Join(c.missing, ","), c.cfg, c.missing, c.probeFailed)
 		case c.awake:
 			p.ordered = append(p.ordered, c)
 		case c.wakeable:
@@ -2114,7 +2121,7 @@ func parseHubHosts(raw string) ([]HostView, error) {
 		if !validID(name) {
 			continue
 		}
-		hv := HostView{Name: name, Connected: true, LoadRatio: c.LoadRatio, Score: c.Score, Reason: c.Reason, Signals: c.PlacementSignals, Source: p.Source}
+		hv := HostView{Name: name, Connected: true, ProbeOnly: reasonHasToken(c.Reason, ProbeOnlyToken), LoadRatio: c.LoadRatio, Score: c.Score, Reason: c.Reason, Signals: c.PlacementSignals, Source: p.Source}
 		if p.Decision != nil && *p.Decision == name {
 			hv.Decided, hv.DecisionReason = true, p.Reason
 		}

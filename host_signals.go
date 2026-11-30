@@ -37,9 +37,14 @@ const (
 	hostSignalsTimeout = 5 * time.Second
 )
 
-// HubHostSignals is the heartbeat's host_signals object.
+// HubHostSignals is the heartbeat's host_signals object. A node sends each part
+// on its own: the power source only on macOS, the capability probes only when
+// its [local] table configures some (capability_probe.go).
 type HubHostSignals struct {
 	PowerSource string `json:"power_source,omitempty"`
+	// CapabilityProbes is the node's latest probe reports. A nil list means the
+	// node sent none, and the hub keeps what it had.
+	CapabilityProbes []HubCapabilityProbe `json:"capability_probes,omitempty"`
 }
 
 // hubFeaturesEvent tells a node what its hub understands. An older node drops
@@ -52,16 +57,22 @@ type hubFeaturesEvent struct {
 // decodeHubHostSignals reads the object leniently, unlike the rest of the
 // heartbeat: an unknown name is a newer node's signal and an invalid value is one
 // lost signal, and neither may cost the hub the node's liveness and job state.
+// Each part is read on its own, so a bad power source does not drop the probes.
 func decodeHubHostSignals(raw json.RawMessage) *HubHostSignals {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil {
 		return nil
 	}
+	var signals HubHostSignals
 	var power string
-	if json.Unmarshal(fields["power_source"], &power) != nil || (power != powerSourceAC && power != powerSourceBattery) {
+	if json.Unmarshal(fields["power_source"], &power) == nil && (power == powerSourceAC || power == powerSourceBattery) {
+		signals.PowerSource = power
+	}
+	signals.CapabilityProbes = decodeHubCapabilityProbes(fields["capability_probes"])
+	if signals.PowerSource == "" && signals.CapabilityProbes == nil {
 		return nil
 	}
-	return &HubHostSignals{PowerSource: power}
+	return &signals
 }
 
 // collectHubHostSignals answers nil when there is nothing to report. Only macOS
@@ -175,17 +186,20 @@ func (h *HubServer) powerViewLocked(policy PlacementPolicy, machine string, reco
 // drops the cached one. A change is logged: that line is how an operator confirms
 // a laptop reports before listing it.
 func (h *HubServer) observeHostSignalsLocked(record *hubNodeRecord, signals *HubHostSignals, received time.Time) {
-	if signals == nil || signals.PowerSource == "" {
+	if signals == nil {
 		return
 	}
-	if received.Sub(record.powerAt) > placementPowerReportMaxAge {
-		h.placementCache = placementCache{}
+	if signals.PowerSource != "" {
+		if received.Sub(record.powerAt) > placementPowerReportMaxAge {
+			h.placementCache = placementCache{}
+		}
+		if record.powerSource != signals.PowerSource {
+			h.placementCache = placementCache{}
+			h.logger.Info("host power source", "machine", record.machineID, "power_source", signals.PowerSource)
+		}
+		record.powerSource, record.powerAt = signals.PowerSource, received
 	}
-	if record.powerSource != signals.PowerSource {
-		h.placementCache = placementCache{}
-		h.logger.Info("host power source", "machine", record.machineID, "power_source", signals.PowerSource)
-	}
-	record.powerSource, record.powerAt = signals.PowerSource, received
+	h.observeCapabilityProbesLocked(record, signals.CapabilityProbes, received)
 }
 
 // queueFeatures tells a node once per connection what this hub understands. It
@@ -208,7 +222,8 @@ func hubFeaturesFrame() hubFeaturesEvent {
 }
 
 // hostSignalsForHeartbeat collects the signals when this connection's hub
-// accepts them.
+// accepts them. The probe reports ride along whatever the platform reports, so a
+// node with no power source (every host but a Mac) still sends them.
 func (client *HubClient) hostSignalsForHeartbeat(ctx context.Context) *HubHostSignals {
 	if peer := client.signalsPeer.Load(); peer == nil || !peer.acceptsSignals.Load() {
 		return nil
@@ -217,5 +232,12 @@ func (client *HubClient) hostSignalsForHeartbeat(ctx context.Context) *HubHostSi
 	if collect == nil {
 		collect = collectHubHostSignals
 	}
-	return collect(ctx)
+	signals := collect(ctx)
+	if probes := client.capabilityProbeReports(); len(probes) > 0 {
+		if signals == nil {
+			signals = &HubHostSignals{}
+		}
+		signals.CapabilityProbes = probes
+	}
+	return signals
 }

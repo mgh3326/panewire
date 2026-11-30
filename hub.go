@@ -282,6 +282,9 @@ type hubNodeRecord struct {
 	// powerSource and powerAt are the last power report (host_signals.go).
 	powerSource string
 	powerAt     time.Time
+	// capabilityProbes is the node's latest probe reports by capability
+	// (capability_probe_hub.go).
+	capabilityProbes map[string]hubProbeReport
 	// readiness is the last readiness report (hub_readiness.go); nil until
 	// the node sends one, which publishes readiness_unknown.
 	readiness   *fleet.Readiness
@@ -710,7 +713,15 @@ type HubServer struct {
 	relayControl         hubRelayControlState
 	// batterySpawn holds the machines whose battery spawn switch is on, and
 	// batterySpawnPath is the file they persist to (battery_spawn.go).
-	batterySpawn                     map[string]bool
+	batterySpawn map[string]bool
+	// capabilityProbeSeen is the last pass or fail each (machine, capability) was
+	// announced with. capabilityProbeOutbox holds the state changes the relay has
+	// not durably accepted, and capabilityProbeNoticeMu serializes their delivery
+	// (capability_probe_hub.go). capabilityProbeNotify is a test seam for the relay.
+	capabilityProbeSeen              map[string]string
+	capabilityProbeOutbox            []capabilityProbeFlip
+	capabilityProbeNoticeMu          sync.Mutex
+	capabilityProbeNotify            func(hubJobEventPayload) bool
 	batterySpawnPath                 string
 	reportRelayPath                  string
 	lanesNodeRowCap                  int
@@ -1718,6 +1729,7 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 				}
 			}
 			h.mu.Unlock()
+			h.startCapabilityProbeNotices()
 			h.noteReadinessActions(machineID, heartbeat.Readiness, received)
 			h.publishFleetPublisher(machineID, received)
 			h.publishFleetReadiness(machineID, received)
@@ -2465,6 +2477,7 @@ func (h *HubServer) connect(machineID, version, remoteAddr string, agent *hubAge
 	var previousSnapshot *hubSessionSnapshotRecord
 	var previousReadiness *fleet.Readiness
 	var previousReadinessAt time.Time
+	var previousProbes map[string]hubProbeReport
 	var previousCapabilities map[string]bool
 	h.mu.Lock()
 	var existing *hubNodeRecord
@@ -2473,6 +2486,7 @@ func (h *HubServer) connect(machineID, version, remoteAddr string, agent *hubAge
 			existing.appliedTimer.Stop()
 		}
 		previous, previousReadiness, previousReadinessAt = existing.agent, existing.readiness, existing.readinessAt
+		previousProbes = existing.capabilityProbes
 		previousSnapshot = cloneHubSessionSnapshotRecord(existing.sessionSnapshot)
 		previousCapabilities = existing.capabilities
 		sameAgent = previous == agent && existing.state == "connected"
@@ -2502,6 +2516,7 @@ func (h *HubServer) connect(machineID, version, remoteAddr string, agent *hubAge
 		remoteMeta:   map[string]string{"version": version, "remote_addr": remoteAddr},
 		state:        "connected", stateSince: now, lastHeartbeat: now, agent: agent, activeJobs: make(map[string]HubActiveJob), sessionSnapshot: previousSnapshot,
 		readiness: previousReadiness, readinessAt: previousReadinessAt,
+		capabilityProbes: previousProbes,
 	}
 	if existing != nil && existing.agent == agent {
 		// A repeated hello on the same connection (a node re-registering a
