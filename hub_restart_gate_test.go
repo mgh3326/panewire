@@ -168,6 +168,40 @@ func TestRestartGateRejectsNodeCredential(t *testing.T) {
 	}
 }
 
+func TestRestartGateSnapshotKeepsNodeAndReviewerStateTogether(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	h, err := NewHubServer(HubServerConfig{
+		Tokens: map[string]string{"operator": t441OperatorToken, "node-a": pw2NodeAToken, "node-b": pw2NodeBToken},
+		Now:    func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	reviewer := HubActiveJob{JobID: "review", Role: "reviewer", StartedAt: now.Format(time.RFC3339)}
+	normalizeHubActiveJobMetadata(&reviewer)
+	h.mu.Lock()
+	h.nodes["node-a"] = &hubNodeRecord{machineID: "node-a", state: "connected", activeReported: true}
+	h.jobs[reviewer.JobID] = &hubJobRecord{HubActiveJob: reviewer, Node: "node-a"}
+	h.mu.Unlock()
+
+	unreported, offline, reviewers := h.restartGateSnapshot(now)
+	if len(unreported) != 0 || !slices.Equal(offline, []string{"node-b"}) || len(reviewers) != 1 || reviewers[0].reviewer.Job != "review" {
+		t.Fatalf("unexpected first snapshot: unreported=%v offline=%v reviewers=%+v", unreported, offline, reviewers)
+	}
+
+	h.mu.Lock()
+	delete(h.jobs, reviewer.JobID)
+	h.nodes["node-b"] = &hubNodeRecord{machineID: "node-b", state: "connected"}
+	h.mu.Unlock()
+
+	unreported, offline, reviewers = h.restartGateSnapshot(now)
+	if !slices.Equal(unreported, []string{"node-b"}) || !slices.Equal(offline, nil) || len(reviewers) != 0 {
+		t.Fatalf("unexpected second snapshot: unreported=%v offline=%v reviewers=%+v", unreported, offline, reviewers)
+	}
+}
+
 func TestRestartGateRejectsInvalidHubDecision(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != hubRestartGatePath {

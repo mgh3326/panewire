@@ -236,11 +236,17 @@ func (h *HubServer) drainWakeUnreported() bool {
 // owed and configured nodes that are disconnected. The connected state comes
 // from the same registration state used by drainWakeUnreported.
 func (h *HubServer) drainWakeNodeReportStatus() (unreported, offline []string) {
-	unreported = []string{}
-	offline = []string{}
 	auth := h.auth.Load()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.drainWakeNodeReportStatusLocked(auth)
+}
+
+// drainWakeNodeReportStatusLocked computes report status while the caller
+// holds h.mu, so a gate can pair it with its reviewer snapshot atomically.
+func (h *HubServer) drainWakeNodeReportStatusLocked(auth *hubAuthSet) (unreported, offline []string) {
+	unreported = []string{}
+	offline = []string{}
 	for machineID, record := range h.nodes {
 		if record.state == "connected" {
 			if !record.activeReported {

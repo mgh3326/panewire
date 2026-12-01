@@ -65,8 +65,9 @@ func (h *HubServer) handleRestartGate(w http.ResponseWriter, r *http.Request) {
 		UnreportedNodes: []string{},
 		Offline:         []string{},
 	}
-	result.UnreportedNodes, result.Offline = h.drainWakeNodeReportStatus()
-	for _, job := range h.restartGateReviewers(now) {
+	var reviewers []restartGateReviewerState
+	result.UnreportedNodes, result.Offline, reviewers = h.restartGateSnapshot(now)
+	for _, job := range reviewers {
 		if job.overdue {
 			result.OverdueReviewer = append(result.OverdueReviewer, job.reviewer)
 		} else {
@@ -114,9 +115,18 @@ type restartGateReviewerState struct {
 	overdue  bool
 }
 
-func (h *HubServer) restartGateReviewers(now time.Time) []restartGateReviewerState {
+// restartGateSnapshot reads node report state and reviewer jobs under one
+// lock so a registration or report update cannot split the gate's view.
+func (h *HubServer) restartGateSnapshot(now time.Time) (unreported, offline []string, reviewers []restartGateReviewerState) {
+	auth := h.auth.Load()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	unreported, offline = h.drainWakeNodeReportStatusLocked(auth)
+	reviewers = h.restartGateReviewersLocked(now)
+	return unreported, offline, reviewers
+}
+
+func (h *HubServer) restartGateReviewersLocked(now time.Time) []restartGateReviewerState {
 	var reviewers []restartGateReviewerState
 	for _, job := range h.jobs {
 		if hubJobState(job) != "active" || h.jobRecordStaleLocked(job, now) {
