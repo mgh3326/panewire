@@ -9,18 +9,27 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mgh3326/panewire/internal/durable"
 )
 
 // InstallRC is set before resetting the checkout. It distinguishes a rollback
 // interrupted at the previous head from an install that never fast-forwarded.
 type artifactInstallIntent struct {
+	Attempt   string `json:"attempt"`
 	Checkout  string `json:"checkout"`
 	Ref       string `json:"ref"`
 	Artifact  string `json:"artifact"`
 	Previous  string `json:"previous"`
 	Target    string `json:"target"`
 	InstallRC *int   `json:"install_rc,omitempty"`
+}
+
+type completedArtifactInstall struct {
+	Attempt  string `json:"attempt"`
+	Checkout string `json:"checkout"`
+	Ref      string `json:"ref"`
+	artifactReport
 }
 
 func artifactIntentPath(dir, name string) string {
@@ -104,10 +113,11 @@ func (a *nodeArtifact) recoverInstall(ctx context.Context, name string, now time
 	}
 	defer release()
 	r.InstalledHead = a.head(ctx)
-	completed := a.completedArtifactReport(name, r.InstalledHead)
+	branch, branchErr := artifactGit(ctx, a.spec.Dir, "symbolic-ref", "-q", "HEAD")
+	completed := a.completedArtifactReport(name, r.InstalledHead, branch)
 	data, err := os.ReadFile(a.intentPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return completed
+		return completed.artifactReport
 	}
 	var intent artifactInstallIntent
 	if err != nil || json.Unmarshal(data, &intent) != nil || intent.Artifact != name ||
@@ -120,25 +130,35 @@ func (a *nodeArtifact) recoverInstall(ctx context.Context, name string, now time
 		r.State = "refused:unexpected_head"
 		return r
 	}
-	branch, err := artifactGit(ctx, a.spec.Dir, "symbolic-ref", "-q", "HEAD")
-	if err != nil || branch != a.spec.Ref || intent.Ref != branch || intent.Checkout != nodeResolvedPath(a.spec.Dir) {
+	if branchErr != nil || branch != a.spec.Ref || intent.Ref != branch || intent.Checkout != nodeResolvedPath(a.spec.Dir) {
 		r.State = "refused:branch"
 		return r
 	}
-	if completed.AttemptedHead == intent.Target && completed.Previous == intent.Previous {
+	if intent.Attempt != "" && completed.Attempt == intent.Attempt && completed.AttemptedHead == intent.Target && completed.Previous == intent.Previous {
 		clearArtifactIntent(a.intentPath)
-		return completed
+		return completed.artifactReport
 	}
 	if r.InstalledHead == intent.Previous && intent.InstallRC == nil {
 		clearArtifactIntent(a.intentPath)
 		return artifactReport{}
 	}
-	if !a.recoveryCheckoutClean(ctx) {
+	if intent.InstallRC == nil && !a.recoveryCheckoutClean(ctx) {
 		r.State = "refused:dirty"
 		return r
 	}
+	if intent.Attempt == "" {
+		intent.Attempt = uuid.NewString()
+		if err := writeArtifactRecord(a.intentPath, intent); err != nil {
+			return r
+		}
+	}
 	switch r.InstalledHead {
 	case intent.Previous:
+		status, err := artifactGit(ctx, a.spec.Dir, "status", "--porcelain", "--untracked-files=no")
+		if err != nil || status != "" {
+			r.State = "refused:dirty"
+			return r
+		}
 		return a.rollbackInstall(ctx, intent, r, true)
 	case intent.Target:
 		if intent.InstallRC != nil {
@@ -154,20 +174,22 @@ func (a *nodeArtifact) recoveryCheckoutClean(ctx context.Context) bool {
 	return err == nil && status == ""
 }
 
-func (a *nodeArtifact) completedArtifactReport(name, head string) artifactReport {
+func (a *nodeArtifact) completedArtifactReport(name, head, branch string) completedArtifactInstall {
 	data, err := os.ReadFile(a.intentPath + ".report")
-	var r artifactReport
+	var r completedArtifactInstall
 	if err == nil && json.Unmarshal(data, &r) == nil && r.Artifact == name && r.InstalledHead == head &&
-		(r.State == "installed" || r.State == "recovered" || r.State == "rolled_back") && validArtifactReport(r) {
+		r.Attempt != "" && r.Checkout == nodeResolvedPath(a.spec.Dir) && r.Ref == a.spec.Ref && r.Ref == branch &&
+		(r.State == "installed" || r.State == "recovered" || r.State == "rolled_back") && validArtifactReport(r.artifactReport) {
 		r.RemoteHead = ""
 		return r
 	}
-	return artifactReport{}
+	return completedArtifactInstall{}
 }
 
-func (a *nodeArtifact) publishCompletedArtifact(r artifactReport) artifactReport {
+func (a *nodeArtifact) publishCompletedArtifact(intent artifactInstallIntent, r artifactReport) artifactReport {
 	r.At = a.now()
-	if err := writeArtifactRecord(a.intentPath+".report", r); err != nil {
+	completed := completedArtifactInstall{Attempt: intent.Attempt, Checkout: intent.Checkout, Ref: intent.Ref, artifactReport: r}
+	if err := writeArtifactRecord(a.intentPath+".report", completed); err != nil {
 		slog.Warn("artifact install report could not be saved", "artifact", r.Artifact, "error", err)
 		return r
 	}
@@ -180,10 +202,11 @@ func (a *nodeArtifact) finishInstall(ctx context.Context, intent artifactInstall
 	r.InstallRC = &rc
 	if rc == 0 {
 		r.State = success
+		r.Ancestors = artifactAncestors(ctx, a.spec.Dir, intent.Target)
 		noticeCtx, cancel := context.WithTimeout(ctx, artifactGitTimeout)
 		defer cancel()
 		r.Notice = artifactNotice(noticeCtx, a.spec.Dir, r.Artifact, intent.Previous, intent.Target)
-		return a.publishCompletedArtifact(r)
+		return a.publishCompletedArtifact(intent, r)
 	}
 	intent.InstallRC = &rc
 	if err := writeArtifactRecord(a.intentPath, intent); err != nil {
@@ -196,16 +219,18 @@ func (a *nodeArtifact) rollbackInstall(ctx context.Context, intent artifactInsta
 	r.InstallRC = intent.InstallRC
 	r.State = "rollback_failed"
 	if r.InstalledHead != intent.Previous {
+		resetMode := "--hard"
 		if recovering {
 			ref, err := artifactGit(ctx, a.spec.Dir, "symbolic-ref", "-q", "HEAD")
-			if err != nil || ref != intent.Ref || a.head(ctx) != intent.Target || !a.recoveryCheckoutClean(ctx) {
+			if err != nil || ref != intent.Ref || a.head(ctx) != intent.Target {
 				return r
 			}
 			if collision, err := a.ignoredCheckoutCollision(ctx, intent.Target, intent.Previous); err != nil || collision {
 				return r
 			}
+			resetMode = "--keep"
 		}
-		if _, err := artifactGit(ctx, a.spec.Dir, "reset", "--hard", intent.Previous); err != nil {
+		if _, err := artifactGit(ctx, a.spec.Dir, "reset", resetMode, intent.Previous); err != nil {
 			r.InstalledHead = a.head(ctx)
 			return r
 		}
@@ -215,7 +240,7 @@ func (a *nodeArtifact) rollbackInstall(ctx context.Context, intent artifactInsta
 	r.RollbackRC = &rc
 	r.State = "rolled_back"
 	if rc == 0 {
-		return a.publishCompletedArtifact(r)
+		return a.publishCompletedArtifact(intent, r)
 	}
 	return r
 }

@@ -2214,7 +2214,9 @@ intent without an install report. An unexpected head is left in place
 and reported as `refused:unexpected_head`. Recovery checks the original
 checkout and branch and refuses to overwrite local work. A busy checkout
 is retried by the node. The node stores the outcome before clearing the
-intent so it can replay the report after a restart.
+intent so it can replay the report after a restart. Each outcome belongs
+to one install attempt on one checkout and branch. Rollback preserves
+installer output that does not conflict with restoring the previous head.
 
 The first installed or recovered report for a head starts a rollout
 notice for registered design lanes. The notice remains owed for up to
@@ -2222,8 +2224,10 @@ notice for registered design lanes. The notice remains owed for up to
 that register while delivery is still pending are included. Once all
 recipients have been settled, later registrations do not reopen the
 rollout. Each lane gets one notice per head and skips heads older than
-its newest delivered notice. If the hub cannot establish the order from
-successful fast-forward reports, the notice stays owed within its window.
+its newest delivered notice. Successful reports include recent Git
+ancestors so the hub can order notices across skipped installs. If the
+available history cannot establish the order, the notice stays owed
+within its window.
 
 On the hub's hosts.toml, pause new orders without pausing reports:
 

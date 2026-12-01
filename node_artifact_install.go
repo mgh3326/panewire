@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/google/uuid"
 	"github.com/mgh3326/panewire/internal/fleet"
 )
 
@@ -26,6 +27,7 @@ const (
 	artifactInstallCapability  = "artifact_install_v1"
 	artifactProbeInterval      = 10 * time.Minute
 	artifactGitTimeout         = 20 * time.Second
+	artifactAncestorLimit      = 16
 )
 
 var artifactHeadPattern = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
@@ -42,6 +44,7 @@ type artifactReport struct {
 	State         string    `json:"state"`
 	At            time.Time `json:"at"`
 	Previous      string    `json:"previous,omitempty"`
+	Ancestors     []string  `json:"ancestors,omitempty"`
 	Notice        string    `json:"notice,omitempty"`
 	InstallRC     *int      `json:"install_rc,omitempty"`
 	RollbackRC    *int      `json:"rollback_rc,omitempty"`
@@ -54,6 +57,14 @@ func validArtifactReport(r artifactReport) bool {
 	}
 	for _, head := range []string{r.InstalledHead, r.RemoteHead, r.Previous, r.AttemptedHead} {
 		if head != "" && !artifactHeadPattern.MatchString(head) {
+			return false
+		}
+	}
+	if len(r.Ancestors) > artifactAncestorLimit {
+		return false
+	}
+	for _, head := range r.Ancestors {
+		if head == r.InstalledHead || !artifactHeadPattern.MatchString(head) {
 			return false
 		}
 	}
@@ -298,7 +309,7 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 		r.State = "refused:dirty"
 		return r
 	}
-	intent := artifactInstallIntent{Artifact: r.Artifact, Previous: r.InstalledHead, Target: target, Ref: branch, Checkout: nodeResolvedPath(a.spec.Dir)}
+	intent := artifactInstallIntent{Attempt: uuid.NewString(), Artifact: r.Artifact, Previous: r.InstalledHead, Target: target, Ref: branch, Checkout: nodeResolvedPath(a.spec.Dir)}
 	if err := writeArtifactRecord(a.intentPath, intent); err != nil {
 		slog.Warn("artifact install intent could not be saved", "artifact", r.Artifact, "error", err)
 		return r
@@ -347,6 +358,15 @@ func (b *artifactGitOutput) Write(p []byte) (int, error) {
 		return 0, errors.New("artifact Git output exceeds limit")
 	}
 	return b.Buffer.Write(p)
+}
+
+func artifactAncestors(ctx context.Context, dir, head string) []string {
+	out, err := artifactGit(ctx, dir, "rev-list", fmt.Sprintf("--max-count=%d", artifactAncestorLimit+1), head)
+	heads := strings.Fields(out)
+	if err != nil || len(heads) < 2 || heads[0] != head {
+		return nil
+	}
+	return heads[1:]
 }
 
 func artifactGit(ctx context.Context, dir string, args ...string) (string, error) {

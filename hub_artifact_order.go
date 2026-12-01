@@ -62,10 +62,13 @@ func (h *HubServer) observeArtifactsLocked(record *hubNodeRecord, reports []arti
 			if h.artifactParents == nil {
 				h.artifactParents = make(map[hubArtifactRolloutKey]map[string]bool)
 			}
+			if h.artifactParents[key] == nil {
+				h.artifactParents[key] = make(map[string]bool)
+			}
+			for _, ancestor := range r.Ancestors {
+				h.artifactParents[key][ancestor] = true
+			}
 			if r.Previous != "" && r.Previous != key.head {
-				if h.artifactParents[key] == nil {
-					h.artifactParents[key] = make(map[string]bool)
-				}
 				h.artifactParents[key][r.Previous] = true
 			}
 			if h.artifactRolloutSeen == nil {
@@ -208,18 +211,24 @@ func (h *HubServer) deliverArtifactRollouts() {
 	for _, key := range keys {
 		rollout := pending[key]
 		if h.deliverArtifactRollout(key, rollout) {
-			h.mu.Lock()
-			unseenRegistration := false
-			for lane := range rollout.registered {
-				if _, seen := rollout.delivered[lane]; !seen {
-					unseenRegistration = true
-					break
+			settle := func() error {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				for lane := range rollout.registered {
+					if _, seen := rollout.delivered[lane]; !seen {
+						return nil
+					}
 				}
-			}
-			if !unseenRegistration {
 				delete(h.artifactRollouts, key)
+				return nil
 			}
-			h.mu.Unlock()
+			if h.reportRelayPath == "" {
+				_ = settle()
+			} else {
+				// PUT enrolls the lane under this same lock after publishing
+				// the route. Settlement cannot pass a published registration.
+				_ = withLanesFileLock(h.reportRelayPath, settle)
+			}
 		}
 	}
 }
@@ -307,7 +316,6 @@ func (h *HubServer) enrollArtifactLane(lane string, at time.Time) {
 		}
 	}
 	h.mu.Unlock()
-	h.startArtifactPass(false)
 }
 
 // Return -1 for a head already covered, 1 when it can be sent, and 0

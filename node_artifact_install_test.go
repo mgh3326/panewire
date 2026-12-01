@@ -210,9 +210,12 @@ func TestArtifactStartupRecoversInstallIntent(t *testing.T) {
 		fastForward, fail, unexpected bool
 		interruptedRollback           bool
 		dirty, switched, busy         bool
+		writesOutput                  bool
 	}{
 		{name: "after_fast_forward", state: "recovered", marker: "target\n", fastForward: true},
 		{name: "failed_post_install", state: "rolled_back", marker: "previous\n", fastForward: true, fail: true},
+		{name: "failed_installer_output", state: "rolled_back", marker: "previous\n", fastForward: true, fail: true, writesOutput: true},
+		{name: "resume_rollback_with_output", state: "rolled_back", marker: "previous\n", fastForward: true, fail: true, writesOutput: true, interruptedRollback: true},
 		{name: "before_fast_forward"},
 		{name: "interrupted_rollback", state: "rolled_back", marker: "previous\n", interruptedRollback: true},
 		{name: "unexpected_head", state: "refused:unexpected_head", unexpected: true},
@@ -225,6 +228,9 @@ func TestArtifactStartupRecoversInstallIntent(t *testing.T) {
 			script := "echo target > installed\n"
 			if tc.fail {
 				script = "exit 7\n"
+			}
+			if tc.writesOutput {
+				script = "echo diagnostic > build.log\n" + script
 			}
 			f.write(f.origin, "install.sh", script)
 			target := f.commit("target")
@@ -248,6 +254,9 @@ func TestArtifactStartupRecoversInstallIntent(t *testing.T) {
 				if tc.fail {
 					wantHead = f.previous
 				}
+			}
+			if tc.writesOutput && tc.interruptedRollback {
+				f.write(f.clone, "build.log", "diagnostic\n")
 			}
 			if tc.unexpected {
 				f.git(f.clone, "commit", "--allow-empty", "-m", "local")
@@ -323,6 +332,12 @@ func TestArtifactStartupRecoversInstallIntent(t *testing.T) {
 			if marker, err := os.ReadFile(filepath.Join(f.clone, "installed")); tc.marker == "" && !os.IsNotExist(err) || tc.marker != "" && (err != nil || string(marker) != tc.marker) {
 				t.Fatalf("install marker %q (%v), want %q", marker, err, tc.marker)
 			}
+			if tc.writesOutput {
+				output, err := os.ReadFile(filepath.Join(f.clone, "build.log"))
+				if err != nil || string(output) != "diagnostic\n" {
+					t.Fatalf("rollback changed its noncolliding output: %q (%v)", output, err)
+				}
+			}
 			contents, err := os.ReadFile(filepath.Join(intentDir, "rstack.json"))
 			if tc.unexpected {
 				local, localErr := os.ReadFile(filepath.Join(f.clone, "local"))
@@ -357,8 +372,19 @@ func TestArtifactStartupReplaysCompletedReport(t *testing.T) {
 	for _, active := range []bool{false, true} {
 		if active {
 			// Crash after the report is published and before intent cleanup.
+			completedPath := artifactIntentPath(panewireStateDir(), "rstack") + ".report"
+			saved, err := os.ReadFile(completedPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var completed struct {
+				Attempt string `json:"attempt"`
+			}
+			if err := json.Unmarshal(saved, &completed); err != nil {
+				t.Fatal(err)
+			}
 			data, err := json.Marshal(map[string]string{"artifact": "rstack", "previous": f.previous,
-				"target": target, "ref": "refs/heads/main", "checkout": nodeResolvedPath(f.clone)})
+				"target": target, "ref": "refs/heads/main", "checkout": nodeResolvedPath(f.clone), "attempt": completed.Attempt})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -375,5 +401,50 @@ func TestArtifactStartupReplaysCompletedReport(t *testing.T) {
 		if err != nil || string(marker) != "installed\n" {
 			t.Fatalf("completed installer ran again: %q (%v)", marker, err)
 		}
+	}
+}
+
+func TestArtifactStartupDoesNotReplayAnotherAttempt(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "install.sh", "echo run >> installed\n")
+	target := f.commit("target")
+	if r := f.install(target); r.State != "installed" {
+		t.Fatalf("first install: %+v", r)
+	}
+	if err := os.Remove(filepath.Join(f.clone, "installed")); err != nil {
+		t.Fatal(err)
+	}
+	f.git(f.clone, "reset", "--hard", f.previous)
+	data, err := json.Marshal(map[string]string{"artifact": "rstack", "previous": f.previous,
+		"target": target, "ref": "refs/heads/main", "checkout": nodeResolvedPath(f.clone), "attempt": "second-attempt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.write(filepath.Join(panewireStateDir(), "artifact-intents"), "rstack.json", string(data))
+	f.git(f.clone, "merge", "--ff-only", target)
+	spec := f.client.artifacts["rstack"].spec
+	f.client.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": spec})
+	f.client.recoverArtifactInstalls(t.Context())
+	reports := f.client.artifactReports()
+	marker, err := os.ReadFile(filepath.Join(f.clone, "installed"))
+	if len(reports) != 1 || reports[0].State != "recovered" || err != nil || string(marker) != "run\n" {
+		t.Fatalf("second attempt did not run: %+v, marker %q (%v)", reports, marker, err)
+	}
+}
+
+func TestArtifactStartupDoesNotReplayAnotherCheckout(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	if r := f.install(target); r.State != "installed" {
+		t.Fatalf("first install: %+v", r)
+	}
+	spec := f.client.artifacts["rstack"].spec
+	spec.Dir = filepath.Join(t.TempDir(), "replacement")
+	f.git(filepath.Dir(spec.Dir), "clone", f.origin, spec.Dir)
+	f.client.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": spec})
+	f.client.recoverArtifactInstalls(t.Context())
+	if reports := f.client.artifactReports(); len(reports) != 0 {
+		t.Fatalf("old checkout result replayed onto replacement: %+v", reports)
 	}
 }

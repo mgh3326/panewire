@@ -2818,6 +2818,18 @@ func (client *HubClient) heartbeatEvent(ctx context.Context) hubClientEvent {
 		}
 		heartbeat.HostMemory = memory
 	}
+	if heartbeat.HostSignals != nil && slices.ContainsFunc(heartbeat.HostSignals.Artifacts, func(report artifactReport) bool {
+		return len(report.Ancestors) != 0
+	}) {
+		if _, fits := marshalHubHeartbeatForWire(heartbeat); !fits {
+			signals := *heartbeat.HostSignals
+			signals.Artifacts = slices.Clone(signals.Artifacts)
+			for i := range signals.Artifacts {
+				signals.Artifacts[i].Ancestors = nil
+			}
+			heartbeat.HostSignals = &signals
+		}
+	}
 	if collectSessions == nil {
 		payload, _ := json.Marshal(heartbeat)
 		return hubClientEvent{Kind: "heartbeat", Payload: payload}

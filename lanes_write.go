@@ -239,7 +239,7 @@ func (h *HubServer) handlePutLane(writer http.ResponseWriter, request *http.Requ
 	if created {
 		status = http.StatusCreated
 	}
-	h.enrollArtifactLane(projection.Lane, h.now().UTC())
+	h.startArtifactPass(false)
 	writeJSON(writer, status, projection)
 }
 
@@ -739,6 +739,7 @@ func (h *HubServer) putLane(lane string, body hubLaneWriteRequest, nodeMachine s
 			return err
 		}
 		created = !exists
+		h.enrollArtifactLane(written, h.now().UTC())
 		h.laneLife.noteWrite(written, lanesBackupNow(h))
 		for _, victim := range evicted {
 			h.laneLife.forget(victim)
