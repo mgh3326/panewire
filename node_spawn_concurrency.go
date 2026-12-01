@@ -83,6 +83,9 @@ func (client *HubClient) helloCapabilities(base []string) []string {
 	if len(base) == 0 {
 		return base
 	}
+	if len(client.artifacts) > 0 {
+		base = append(append([]string(nil), base...), artifactInstallCapability)
+	}
 	slots := client.configuredSpawnSlots()
 	if client.spawnSlotsOverride != 0 || client.spawnSlotsAdvertised.Load() == 0 && client.spawnSlotsAtStart != 0 {
 		slots = client.nodeSpawnSlots()

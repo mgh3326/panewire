@@ -2173,6 +2173,47 @@ unmatched files are retained. `keep_newest` is accepted for policy compatibility
 and cannot widen sweep eligibility. This version limits deletion to the selected
 job's own inbox subtree even if a wider root is configured.
 
+### Node install executor
+
+Rstack is the first artifact managed by the node install executor. The
+panewire binary is next (hk 7676).
+
+On each node selected for the rollout, use a dedicated, existing clone of
+`https://github.com/mgh3326/rstack` with `origin` set to that repository.
+
+```toml
+[local.artifacts.rstack]
+dir = "~/.agents/rstack"
+ref = "refs/heads/main"
+post_install = "sh install.sh"
+timeout = 300
+```
+
+`dir` is required and accepts an absolute path or a path beginning with
+`~/`. The other values shown are defaults. `timeout` is the per-run
+post-install budget in seconds (1–3600). The node reads the declarations
+at startup and checks the configured origin ref at most once every ten
+minutes. It reports the installed and remote heads in its heartbeat.
+`panewire hub-status` shows installed heads by artifact in the
+`ARTIFACTS` column.
+
+The hub orders installs on nodes that advertise support and report the
+artifact. The node requires a clean checkout on the configured branch and
+a fast-forward from the current head. A failed or timed-out post-install
+rewinds to the previous head and reruns the same command there. The
+report carries the installer and rollback exit codes. The hub sends a
+rollout notice to design lanes when the first node reports a new
+installation.
+
+On the hub's hosts.toml, pause new orders without pausing reports:
+
+```toml
+[artifacts.rstack]
+hold = true
+```
+
+The hub reads the hold before ordering. Change it to `false` to resume.
+
 ## Policy files and environment
 
 `PANEWIRE_POLICY` selects the seat-policy JSON. Each profile requires `canon`,

@@ -244,6 +244,12 @@ func LoadConfig(path string) (Config, error) {
 	if v := str(c.Local, "presence_id"); v != "" && !validID(v) {
 		return c, fail(exitConfig, "local.presence_id must be a machine ID")
 	}
+	if _, e := artifactInstalls(c.Local["artifacts"]); e != nil {
+		return c, e
+	}
+	if e := validateArtifactHolds(c.Artifacts); e != nil {
+		return c, e
+	}
 	if v, ok := c.Placement["load_threshold"]; ok {
 		if n, ok := v.(float64); !ok || n < 0 {
 			if m, isInt := v.(int64); !isInt || m < 0 {

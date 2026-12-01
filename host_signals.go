@@ -45,6 +45,7 @@ type HubHostSignals struct {
 	// CapabilityProbes is the node's latest probe reports. A nil list means the
 	// node sent none, and the hub keeps what it had.
 	CapabilityProbes []HubCapabilityProbe `json:"capability_probes,omitempty"`
+	Artifacts        []artifactReport     `json:"artifacts,omitempty"`
 }
 
 // hubFeaturesEvent tells a node what its hub understands. An older node drops
@@ -69,7 +70,8 @@ func decodeHubHostSignals(raw json.RawMessage) *HubHostSignals {
 		signals.PowerSource = power
 	}
 	signals.CapabilityProbes = decodeHubCapabilityProbes(fields["capability_probes"])
-	if signals.PowerSource == "" && signals.CapabilityProbes == nil {
+	signals.Artifacts = decodeArtifactReports(fields["artifacts"])
+	if signals.PowerSource == "" && signals.CapabilityProbes == nil && signals.Artifacts == nil {
 		return nil
 	}
 	return &signals
@@ -238,6 +240,12 @@ func (client *HubClient) hostSignalsForHeartbeat(ctx context.Context) *HubHostSi
 			signals = &HubHostSignals{}
 		}
 		signals.CapabilityProbes = probes
+	}
+	if reports := client.artifactReports(); len(reports) > 0 {
+		if signals == nil {
+			signals = &HubHostSignals{}
+		}
+		signals.Artifacts = reports
 	}
 	return signals
 }

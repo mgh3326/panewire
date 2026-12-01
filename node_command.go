@@ -82,7 +82,7 @@ func knownNodeCommandOp(op string) bool {
 		nodeCommandWorktreeInspect, nodeCommandWorktreeList, nodeCommandWorktreePrepare, nodeCommandWorktreeRemove,
 		nodeCommandQuotaRefresh, nodeCommandJobDone, nodeCommandJobResult, nodeCommandJobMarkLost, nodeCommandPRStatus, nodeCommandJobClose, nodeCommandJobReap,
 		nodeCommandCheckoutPull, nodeCommandPaneSweep, nodeCommandPaneCloseOp, nodeCommandPaneCloseStatus, nodeCommandPaneCloseRelease,
-		nodeCommandCheckoutSweep, nodeCommandHandoverCheck, nodeCommandHandoverSnapshot, nodeCommandLadderClose, nodeCommandLadderFence:
+		nodeCommandCheckoutSweep, nodeCommandHandoverCheck, nodeCommandHandoverSnapshot, nodeCommandLadderClose, nodeCommandLadderFence, nodeCommandArtifactInstall:
 		return true
 	}
 	return false
@@ -248,6 +248,7 @@ func decodeNodeCommandStrict(raw []byte, target any) bool {
 // required: a zero value such as write:false or merged_after:0 is a decision
 // the caller must state, never a default for an omitted field.
 var nodeCommandArgFields = map[string][]string{
+	nodeCommandArtifactInstall:  {"artifact", "head"},
 	nodeCommandJobClose:         {"job", "lane", "outcome", "reason", "override"},
 	nodeCommandJobReap:          {"job", "lane", "force"},
 	nodeCommandPaneSweep:        {"age_s"},
@@ -466,6 +467,9 @@ func parseNodeCommandArgs(op string, raw json.RawMessage) (any, bool) {
 		return nil, false
 	}
 	switch op {
+	case nodeCommandArtifactInstall:
+		var args artifactInstallArgs
+		return args, decodeNodeCommandStrict(raw, &args) && validNodeJobName(args.Artifact) && artifactHeadPattern.MatchString(args.Head)
 	case nodeCommandAgentsList:
 		var args struct{}
 		return args, decodeNodeCommandStrict(raw, &args)
@@ -599,6 +603,10 @@ func canonicalNodeCommandResult(op string, raw json.RawMessage) (json.RawMessage
 	var target any
 	valid := false
 	switch op {
+	case nodeCommandArtifactInstall:
+		var result artifactReport
+		valid = decodeNodeCommandStrict(raw, &result) && validArtifactReport(result)
+		target = result
 	case nodeCommandAgentsList:
 		var result nodeAgentsListResult
 		valid = decodeNodeCommandStrict(raw, &result) && result.Agents != nil && (result.Panes != nil || !result.PanesOK)
@@ -1039,6 +1047,8 @@ func (client *HubClient) runNodeCommand(ctx context.Context, op string, raw json
 		return nil, "invalid_args"
 	}
 	switch args := decoded.(type) {
+	case artifactInstallArgs:
+		return client.installArtifact(ctx, args), ""
 	case nodePaneCloseArgs:
 		// One acting command at a time per node, so two closes can never
 		// interleave their re-read and close.
