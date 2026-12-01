@@ -91,6 +91,9 @@ type stallSafetyManager struct {
 	// job's pane. A worker that asked after its last delivery is waiting.
 	lastAsk      func(context.Context, string, string) (time.Time, bool, error)
 	lastComplete func(context.Context, string, string) (time.Time, bool, error)
+	// lastDone is the job's newest panewire done record (jobDoneAt). It is a
+	// completion only when it is newer than the last delivery.
+	lastDone     func(context.Context, HubActiveJob) (time.Time, bool)
 	lastDelivery func(context.Context, HubActiveJob, string) (time.Time, error)
 	// designLane receives every unrecognised stall (--stall-design-lane).
 	designLane string
@@ -158,6 +161,9 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 	}
 	m.lastComplete = func(_ context.Context, pane, owner string) (time.Time, bool, error) {
 		return laneOwnerCompletionAt(q.root, pane, owner)
+	}
+	m.lastDone = func(_ context.Context, job HubActiveJob) (time.Time, bool) {
+		return jobDoneAt(filepath.Join(q.root, "jobs"), job.JobID)
 	}
 	m.lastDelivery = func(ctx context.Context, job HubActiveJob, pane string) (time.Time, error) {
 		a := &fleet.App{Jobs: filepath.Join(q.root, "jobs")}
@@ -367,12 +373,27 @@ func (m *stallSafetyManager) completedTurnOrder(ctx context.Context, job HubActi
 		completeAt, err = time.Parse(time.RFC3339Nano, job.LastEventAt)
 		found = err == nil && !completeAt.IsZero()
 	}
-	if !found {
+	doneAt, doneFound := m.lastDone(ctx, job)
+	if !found && !doneFound {
 		return false, false, time.Time{}, nil
 	}
 	delivered, err := m.lastDelivery(ctx, job, pane)
 	if err != nil {
-		return true, false, time.Time{}, err
+		// A done cannot be ordered without the delivery time, so it is no
+		// completion here. A lane completion keeps the error it always had.
+		if found {
+			return true, false, time.Time{}, err
+		}
+		return false, false, time.Time{}, nil
+	}
+	// A done older than the last delivery is a prior round and counts for
+	// nothing. A newer one is a completion at its own time, as a READY lane
+	// event at that time would be.
+	if doneFound && doneAt.After(delivered) && (!found || doneAt.After(completeAt)) {
+		completeAt, found = doneAt, true
+	}
+	if !found {
+		return false, false, time.Time{}, nil
 	}
 	return true, delivered.After(completeAt), delivered, nil
 }
