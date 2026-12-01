@@ -526,7 +526,8 @@ type HubServer struct {
 	artifactOrders         map[hubArtifactOrderKey]hubArtifactOrder
 	artifactRollouts       map[hubArtifactRolloutKey]*hubArtifactRollout
 	artifactRolloutSeen    map[hubArtifactRolloutKey]bool
-	artifactLatestDelivery map[hubArtifactLaneKey]hubArtifactDelivery
+	artifactLatestDelivery map[hubArtifactLaneKey]string
+	artifactParents        map[hubArtifactRolloutKey]map[string]bool
 	artifactNotify         func(hubJobEventPayload) bool
 
 	// replayMu excludes registration changes and report settlement from replay walks.

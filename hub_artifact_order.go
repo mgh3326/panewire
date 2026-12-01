@@ -13,7 +13,7 @@ import (
 
 type hubArtifactTarget struct {
 	head string
-	seen map[string]uint64
+	seen map[string]bool
 }
 
 type hubArtifactOrderKey struct {
@@ -30,19 +30,14 @@ type hubArtifactRolloutKey struct {
 }
 
 type hubArtifactRollout struct {
-	text      string
-	installed time.Time
-	previous  string
-	delivered map[string]bool
+	text       string
+	installed  time.Time
+	delivered  map[string]bool
+	registered map[string]bool
 }
 
 type hubArtifactLaneKey struct {
 	name, lane string
-}
-
-type hubArtifactDelivery struct {
-	head, previous string
-	installed      time.Time
 }
 
 func (h *HubServer) observeArtifactsLocked(record *hubNodeRecord, reports []artifactReport) {
@@ -54,16 +49,25 @@ func (h *HubServer) observeArtifactsLocked(record *hubNodeRecord, reports []arti
 			}
 			target := h.artifactTargets[r.Artifact]
 			if target == nil {
-				target = &hubArtifactTarget{seen: map[string]uint64{}}
+				target = &hubArtifactTarget{seen: map[string]bool{}}
 				h.artifactTargets[r.Artifact] = target
 			}
-			if target.seen[r.RemoteHead] == 0 {
-				target.seen[r.RemoteHead] = uint64(len(target.seen)) + 1
+			if !target.seen[r.RemoteHead] {
+				target.seen[r.RemoteHead] = true
 				target.head = r.RemoteHead
 			}
 		}
 		if h.inbox != nil && (r.State == "installed" || r.State == "recovered") {
 			key := hubArtifactRolloutKey{r.Artifact, r.InstalledHead}
+			if h.artifactParents == nil {
+				h.artifactParents = make(map[hubArtifactRolloutKey]map[string]bool)
+			}
+			if r.Previous != "" && r.Previous != key.head {
+				if h.artifactParents[key] == nil {
+					h.artifactParents[key] = make(map[string]bool)
+				}
+				h.artifactParents[key][r.Previous] = true
+			}
 			if h.artifactRolloutSeen == nil {
 				h.artifactRolloutSeen = make(map[hubArtifactRolloutKey]bool)
 			}
@@ -75,7 +79,7 @@ func (h *HubServer) observeArtifactsLocked(record *hubNodeRecord, reports []arti
 				if h.artifactRollouts == nil {
 					h.artifactRollouts = make(map[hubArtifactRolloutKey]*hubArtifactRollout)
 				}
-				h.artifactRollouts[key] = &hubArtifactRollout{text: r.Notice, installed: r.At, previous: r.Previous, delivered: map[string]bool{}}
+				h.artifactRollouts[key] = &hubArtifactRollout{text: r.Notice, installed: r.At, delivered: map[string]bool{}}
 			}
 		}
 	}
@@ -205,7 +209,16 @@ func (h *HubServer) deliverArtifactRollouts() {
 		rollout := pending[key]
 		if h.deliverArtifactRollout(key, rollout) {
 			h.mu.Lock()
-			delete(h.artifactRollouts, key)
+			unseenRegistration := false
+			for lane := range rollout.registered {
+				if _, seen := rollout.delivered[lane]; !seen {
+					unseenRegistration = true
+					break
+				}
+			}
+			if !unseenRegistration {
+				delete(h.artifactRollouts, key)
+			}
 			h.mu.Unlock()
 		}
 	}
@@ -215,29 +228,38 @@ func (h *HubServer) deliverArtifactRollouts() {
 // a registration during a delivery is included before settling the rollout.
 func (h *HubServer) deliverArtifactRollout(key hubArtifactRolloutKey, rollout *hubArtifactRollout) bool {
 	attempted := make(map[string]bool)
-	delivery := hubArtifactDelivery{head: key.head, previous: rollout.previous, installed: rollout.installed}
 	expires := rollout.installed.Add(artifactRolloutRetention)
 	for {
-		for lane := range h.inboxWakeRoutes() {
-			if _, known := rollout.delivered[lane]; !known && h.inbox.policy.designLane(lane) {
-				rollout.delivered[lane] = false
+		if h.now().UTC().Before(expires) {
+			for lane := range h.inboxWakeRoutes() {
+				if _, known := rollout.delivered[lane]; !known && h.inbox.policy.designLane(lane) {
+					rollout.delivered[lane] = false
+				}
 			}
 		}
-		if !h.now().UTC().Before(expires) {
-			return true
+		h.mu.Lock()
+		registered := maps.Clone(rollout.registered)
+		h.mu.Unlock()
+		for lane := range registered {
+			if _, known := rollout.delivered[lane]; !known {
+				rollout.delivered[lane] = false
+			}
 		}
 		sent := false
 		for _, lane := range slices.Sorted(maps.Keys(rollout.delivered)) {
 			if rollout.delivered[lane] || attempted[lane] {
 				continue
 			}
-			if !h.now().UTC().Before(expires) {
-				return true
+			if !h.now().UTC().Before(expires) && !registered[lane] {
+				continue
 			}
 			attempted[lane] = true
 			laneKey := hubArtifactLaneKey{key.name, lane}
-			if h.supersededArtifactDelivery(laneKey, delivery) {
+			switch h.artifactDeliveryOrder(laneKey, key.head) {
+			case -1:
 				rollout.delivered[lane] = true
+				continue
+			case 0:
 				continue
 			}
 			sent = true
@@ -250,12 +272,15 @@ func (h *HubServer) deliverArtifactRollout(key hubArtifactRolloutKey, rollout *h
 			}
 			if rollout.delivered[lane] {
 				if h.artifactLatestDelivery == nil {
-					h.artifactLatestDelivery = make(map[hubArtifactLaneKey]hubArtifactDelivery)
+					h.artifactLatestDelivery = make(map[hubArtifactLaneKey]string)
 				}
-				h.artifactLatestDelivery[laneKey] = delivery
+				h.artifactLatestDelivery[laneKey] = key.head
 			}
 		}
 		if !sent {
+			if !h.now().UTC().Before(expires) {
+				return true
+			}
 			for _, delivered := range rollout.delivered {
 				if !delivered {
 					return false
@@ -266,29 +291,60 @@ func (h *HubServer) deliverArtifactRollout(key hubArtifactRolloutKey, rollout *h
 	}
 }
 
-func (h *HubServer) supersededArtifactDelivery(key hubArtifactLaneKey, next hubArtifactDelivery) bool {
-	latest, ok := h.artifactLatestDelivery[key]
-	if !ok {
-		return false
+// Record registrations at the write boundary so the next delivery pass can
+// honor one that arrived just before the rollout's deadline.
+func (h *HubServer) enrollArtifactLane(lane string, at time.Time) {
+	if h.inbox == nil || !h.inbox.policy.designLane(lane) {
+		return
 	}
-	if latest.head == next.head || latest.previous == next.head {
-		return true
-	}
-	if next.previous == latest.head {
-		return false
-	}
-	// Install times can arrive out of order across nodes. Prefer the hub's
-	// observed order of targets when it knows both heads.
 	h.mu.Lock()
-	var nextRank, latestRank uint64
-	if target := h.artifactTargets[key.name]; target != nil {
-		nextRank, latestRank = target.seen[next.head], target.seen[latest.head]
+	for _, rollout := range h.artifactRollouts {
+		if at.Before(rollout.installed.Add(artifactRolloutRetention)) {
+			if rollout.registered == nil {
+				rollout.registered = make(map[string]bool)
+			}
+			rollout.registered[lane] = true
+		}
 	}
 	h.mu.Unlock()
-	if nextRank != 0 && latestRank != 0 {
-		return nextRank < latestRank
+	h.startArtifactPass(false)
+}
+
+// Return -1 for a head already covered, 1 when it can be sent, and 0
+// while there is insufficient evidence to order it against the last notice.
+func (h *HubServer) artifactDeliveryOrder(key hubArtifactLaneKey, head string) int {
+	latest := h.artifactLatestDelivery[key]
+	if latest == "" {
+		return 1
 	}
-	return next.installed.Before(latest.installed)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	follows := func(descendant, ancestor string) bool {
+		pending := []string{descendant}
+		seen := make(map[string]bool)
+		for len(pending) != 0 {
+			head := pending[len(pending)-1]
+			pending = pending[:len(pending)-1]
+			if head == ancestor {
+				return true
+			}
+			if seen[head] {
+				continue
+			}
+			seen[head] = true
+			for parent := range h.artifactParents[hubArtifactRolloutKey{key.name, head}] {
+				pending = append(pending, parent)
+			}
+		}
+		return false
+	}
+	if follows(latest, head) {
+		return -1
+	}
+	if follows(head, latest) {
+		return 1
+	}
+	return 0
 }
 
 const artifactOrderBudget = 130 * time.Minute

@@ -239,6 +239,7 @@ func (h *HubServer) handlePutLane(writer http.ResponseWriter, request *http.Requ
 	if created {
 		status = http.StatusCreated
 	}
+	h.enrollArtifactLane(projection.Lane, h.now().UTC())
 	writeJSON(writer, status, projection)
 }
 

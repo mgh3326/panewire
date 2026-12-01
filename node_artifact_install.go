@@ -75,19 +75,21 @@ func decodeArtifactReports(raw json.RawMessage) []artifactReport {
 }
 
 type nodeArtifact struct {
-	spec       fleet.ArtifactInstall
-	intentPath string
-	mu         sync.Mutex // Serializes Git probes and installs.
-	reportMu   sync.Mutex
-	report     artifactReport
-	probedAt   time.Time
+	now             func() time.Time
+	spec            fleet.ArtifactInstall
+	intentPath      string
+	recoveryPending bool
+	mu              sync.Mutex // Serializes Git probes and installs.
+	reportMu        sync.Mutex
+	report          artifactReport
+	probedAt        time.Time
 }
 
 func (client *HubClient) initArtifacts(specs map[string]fleet.ArtifactInstall) {
 	client.artifacts = make(map[string]*nodeArtifact, len(specs))
 	stateDir := panewireStateDir()
 	for name, spec := range specs {
-		artifact := &nodeArtifact{spec: spec, report: artifactReport{Artifact: name}}
+		artifact := &nodeArtifact{now: client.nowUTC, spec: spec, report: artifactReport{Artifact: name}}
 		if stateDir != "" {
 			artifact.intentPath = artifactIntentPath(stateDir, name)
 		}
@@ -127,8 +129,15 @@ func (client *HubClient) runArtifactProbes(ctx context.Context) {
 }
 
 func (client *HubClient) probeArtifacts(ctx context.Context) {
-	for _, artifact := range client.artifacts {
+	for name, artifact := range client.artifacts {
+		if ctx.Err() != nil {
+			return
+		}
 		if artifact.mu.TryLock() {
+			if artifact.recoveryPending && artifact.recoverPending(context.WithoutCancel(ctx), name, client.nowUTC()) {
+				artifact.mu.Unlock()
+				continue
+			}
 			artifact.probe(ctx, client.nowUTC())
 			artifact.mu.Unlock()
 		}
@@ -188,6 +197,10 @@ func (client *HubClient) installArtifact(ctx context.Context, args artifactInsta
 	defer a.mu.Unlock()
 	if ctx.Err() != nil {
 		r.State = "failed"
+		return r
+	}
+	if a.recoveryPending && a.recoverPending(context.WithoutCancel(ctx), args.Artifact, r.At) {
+		r.State = "refused:busy"
 		return r
 	}
 	a.reportMu.Lock()
@@ -277,11 +290,7 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 		r.State = "refused:not_fast_forward"
 		return r
 	}
-	git := func(ctx context.Context, args ...string) ([]byte, error) {
-		out, err := artifactGit(ctx, a.spec.Dir, args...)
-		return []byte(out), err
-	}
-	collision, err := nodeIgnoredCheckoutCollision(ctx, git, a.spec.Dir, r.InstalledHead, target)
+	collision, err := a.ignoredCheckoutCollision(ctx, r.InstalledHead, target)
 	if err != nil {
 		return r
 	}
@@ -289,8 +298,8 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 		r.State = "refused:dirty"
 		return r
 	}
-	intent := artifactInstallIntent{Artifact: r.Artifact, Previous: r.InstalledHead, Target: target}
-	if err := writeArtifactIntent(a.intentPath, intent); err != nil {
+	intent := artifactInstallIntent{Artifact: r.Artifact, Previous: r.InstalledHead, Target: target, Ref: branch, Checkout: nodeResolvedPath(a.spec.Dir)}
+	if err := writeArtifactRecord(a.intentPath, intent); err != nil {
 		slog.Warn("artifact install intent could not be saved", "artifact", r.Artifact, "error", err)
 		return r
 	}
@@ -304,6 +313,14 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 	r.Previous = intent.Previous
 	r.InstalledHead = target
 	return a.finishInstall(ctx, intent, r, "installed")
+}
+
+func (a *nodeArtifact) ignoredCheckoutCollision(ctx context.Context, from, to string) (bool, error) {
+	git := func(ctx context.Context, args ...string) ([]byte, error) {
+		out, err := artifactGit(ctx, a.spec.Dir, args...)
+		return []byte(out), err
+	}
+	return nodeIgnoredCheckoutCollision(ctx, git, a.spec.Dir, from, to)
 }
 
 func (a *nodeArtifact) postInstall(ctx context.Context) int {

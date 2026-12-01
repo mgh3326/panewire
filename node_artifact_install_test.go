@@ -209,12 +209,16 @@ func TestArtifactStartupRecoversInstallIntent(t *testing.T) {
 		name, state, marker           string
 		fastForward, fail, unexpected bool
 		interruptedRollback           bool
+		dirty, switched, busy         bool
 	}{
 		{name: "after_fast_forward", state: "recovered", marker: "target\n", fastForward: true},
 		{name: "failed_post_install", state: "rolled_back", marker: "previous\n", fastForward: true, fail: true},
 		{name: "before_fast_forward"},
 		{name: "interrupted_rollback", state: "rolled_back", marker: "previous\n", interruptedRollback: true},
 		{name: "unexpected_head", state: "refused:unexpected_head", unexpected: true},
+		{name: "dirty_target", state: "refused:dirty", fastForward: true, dirty: true},
+		{name: "different_branch", state: "refused:branch", fastForward: true, switched: true},
+		{name: "busy_then_released", state: "recovered", marker: "target\n", fastForward: true, busy: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newArtifactFixture(t)
@@ -225,10 +229,16 @@ func TestArtifactStartupRecoversInstallIntent(t *testing.T) {
 			f.write(f.origin, "install.sh", script)
 			target := f.commit("target")
 			f.git(f.clone, "fetch", "origin", "main")
-			intent := fmt.Sprintf(`{"artifact":"rstack","previous":"%s","target":"%s"}`, f.previous, target)
+			intentFields := map[string]any{"artifact": "rstack", "previous": f.previous, "target": target,
+				"ref": "refs/heads/main", "checkout": nodeResolvedPath(f.clone)}
 			if tc.interruptedRollback {
-				intent = fmt.Sprintf(`{"artifact":"rstack","previous":"%s","target":"%s","install_rc":7}`, f.previous, target)
+				intentFields["install_rc"] = 7
 			}
+			raw, err := json.Marshal(intentFields)
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent := string(raw)
 			intentDir := filepath.Join(panewireStateDir(), "artifact-intents")
 			f.write(intentDir, "rstack.json", intent)
 			wantHead := f.previous
@@ -244,6 +254,28 @@ func TestArtifactStartupRecoversInstallIntent(t *testing.T) {
 				wantHead = f.git(f.clone, "rev-parse", "HEAD")
 				f.write(f.clone, "local", "keep")
 			}
+			if tc.dirty {
+				f.write(f.clone, "install.sh", "exit 7 # keep this local edit\n")
+			}
+			if tc.switched {
+				f.git(f.clone, "checkout", "-b", "operator")
+			}
+			var unlock func()
+			if tc.busy {
+				path, err := nodeGitOpLockPath(f.clone)
+				if err != nil {
+					t.Fatal(err)
+				}
+				unlock, err = tryNodeGitOpLock(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if unlock != nil {
+						unlock()
+					}
+				}()
+			}
 			artifactHostsConfig(t, "")
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -254,6 +286,15 @@ func TestArtifactStartupRecoversInstallIntent(t *testing.T) {
 				SpawnConfigPath: filepath.Join(t.TempDir(), "missing.json"),
 				Dial: func(context.Context, string, *websocket.DialOptions) (*websocket.Conn, *http.Response, error) {
 					dialed = true
+					if unlock != nil {
+						unlock()
+						unlock = nil
+						eventually(t, time.Second, "busy startup recovery", func() bool {
+							f.client.probeArtifacts(ctx)
+							reports := f.client.artifactReports()
+							return len(reports) == 1 && reports[0].State == "recovered"
+						})
+					}
 					reports = f.client.artifactReports()
 					cancel()
 					return nil, nil, context.Canceled
@@ -288,9 +329,51 @@ func TestArtifactStartupRecoversInstallIntent(t *testing.T) {
 				if err != nil || string(contents) != intent || localErr != nil || string(local) != "keep" {
 					t.Fatalf("unexpected HEAD changed intent or local work: %q (%v), %q (%v)", contents, err, local, localErr)
 				}
+			} else if tc.dirty || tc.switched {
+				if err != nil || string(contents) != intent {
+					t.Fatalf("refusal altered intent: %q (%v)", contents, err)
+				}
+				if tc.dirty && !strings.Contains(f.git(f.clone, "diff", "--", "install.sh"), "keep this local edit") {
+					t.Fatal("recovery discarded a local edit")
+				}
+				if tc.switched && f.git(f.clone, "symbolic-ref", "HEAD") != "refs/heads/operator" {
+					t.Fatal("recovery changed the operator branch")
+				}
 			} else if !os.IsNotExist(err) {
 				t.Fatalf("intent was not cleared: %q (%v)", contents, err)
 			}
 		})
+	}
+}
+
+func TestArtifactStartupReplaysCompletedReport(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "install.sh", "echo installed >> installed\n")
+	target := f.commit("target")
+	installed := f.install(target)
+	if installed.State != "installed" {
+		t.Fatalf("first installation: %+v", installed)
+	}
+	for _, active := range []bool{false, true} {
+		if active {
+			// Crash after the report is published and before intent cleanup.
+			data, err := json.Marshal(map[string]string{"artifact": "rstack", "previous": f.previous,
+				"target": target, "ref": "refs/heads/main", "checkout": nodeResolvedPath(f.clone)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.write(filepath.Join(panewireStateDir(), "artifact-intents"), "rstack.json", string(data))
+		}
+		spec := f.client.artifacts["rstack"].spec
+		f.client.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": spec})
+		f.client.recoverArtifactInstalls(t.Context())
+		reports := f.client.artifactReports()
+		if len(reports) != 1 || reports[0].State != installed.State || reports[0].Notice != installed.Notice || reports[0].InstalledHead != target {
+			t.Fatalf("completed report was not replayed (active=%v): %+v", active, reports)
+		}
+		marker, err := os.ReadFile(filepath.Join(f.clone, "installed"))
+		if err != nil || string(marker) != "installed\n" {
+			t.Fatalf("completed installer ran again: %q (%v)", marker, err)
+		}
 	}
 }

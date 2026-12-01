@@ -32,11 +32,11 @@ type hubNodeCommandResult struct {
 }
 
 type hubNodeCommandPending struct {
-	machine  string
-	agent    *hubAgent
-	op       string
-	artifact string
-	done     chan hubNodeCommandResult
+	machine string
+	agent   *hubAgent
+	op      string
+	install artifactInstallArgs
+	done    chan hubNodeCommandResult
 }
 
 type hubNodeCommandRequest struct {
@@ -165,10 +165,7 @@ func (h *HubServer) sendNodeCommandWhere(ctx context.Context, machine, op string
 	requestID = newHubNodeCommandID()
 	pending = &hubNodeCommandPending{machine: machine, agent: agent, op: op, done: make(chan hubNodeCommandResult, 1)}
 	if op == nodeCommandArtifactInstall {
-		var install artifactInstallArgs
-		if json.Unmarshal(args, &install) == nil {
-			pending.artifact = install.Artifact
-		}
+		_ = json.Unmarshal(args, &pending.install)
 	}
 	h.nodeCommands[requestID] = pending
 	h.mu.Unlock()
@@ -227,7 +224,8 @@ func (h *HubServer) resolveNodeCommand(machine string, agent *hubAgent, result h
 		var report artifactReport
 		// The parser checks shape. Only the pending command can bind the
 		// artifact name to the actual order.
-		if json.Unmarshal(result.Result, &report) != nil || report.Artifact != pending.artifact {
+		if json.Unmarshal(result.Result, &report) != nil || report.Artifact != pending.install.Artifact ||
+			((report.State == "installed" || report.State == "current" || report.State == "recovered") && report.InstalledHead != pending.install.Head) {
 			h.mu.Unlock()
 			h.countUnknownMessage()
 			return

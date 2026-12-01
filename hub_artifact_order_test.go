@@ -2,6 +2,7 @@ package panewire
 
 import (
 	"encoding/json"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -365,8 +366,9 @@ func TestArtifactOrderRejectsMalformedNetworkResults(t *testing.T) {
 	f.write(f.origin, "release", "new")
 	head := f.commit("new")
 	f.client.probeArtifacts(t.Context())
-	h, server := t14Hub(t)
-	t.Cleanup(func() { h.Close() })
+	h, _, _ := spawnNotifyHubLanes(t, "")
+	server := httptest.NewServer(h.Handler())
+	t.Cleanup(server.Close)
 	conn := t14Node(t, h, server, false)
 	if err := wsjson.Write(t.Context(), conn, map[string]any{"type": "hello", "machine_id": "machine-a", "version": "test", "accepting": false, "capabilities": []string{artifactInstallCapability}}); err != nil {
 		t.Fatal(err)
@@ -383,6 +385,7 @@ func TestArtifactOrderRejectsMalformedNetworkResults(t *testing.T) {
 		func(r *artifactReport) { r.Artifact = "another-artifact" },
 		func(r *artifactReport) { r.InstalledHead = strings.Repeat("z", 40) },
 		func(r *artifactReport) { r.State = "unknown" },
+		func(r *artifactReport) { r.InstalledHead = strings.Repeat("d", 40) },
 	} {
 		report := valid
 		mutate(&report)
@@ -399,6 +402,95 @@ func TestArtifactOrderRejectsMalformedNetworkResults(t *testing.T) {
 	}
 	nodeCommandReplyTo(t, conn, command, map[string]any{"result": valid})
 	eventually(t, time.Second, "valid response updates installed head", func() bool {
-		return h.Nodes()[0].Artifacts["rstack"] == head
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.nodes["machine-a"].artifactReports[0].InstalledHead == head && len(h.artifactRollouts) == 1
 	})
+}
+
+func TestArtifactRolloutDefersUnorderedRecoveredHead(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "", "alpha-design")
+	now := h.now().UTC()
+	var ids []string
+	h.artifactNotify = func(event hubJobEventPayload) bool {
+		ids = append(ids, event.EventID)
+		return true
+	}
+	observe := func(state, previous, head, remote string) {
+		h.mu.Lock()
+		h.observeArtifactsLocked(&hubNodeRecord{}, []artifactReport{{Artifact: "rstack",
+			Previous: strings.Repeat(previous, 40), InstalledHead: strings.Repeat(head, 40),
+			RemoteHead: strings.Repeat(remote, 40), State: state, At: now}})
+		h.mu.Unlock()
+	}
+	observe("installed", "b", "c", "c")
+	h.deliverArtifactRollouts()
+	now = now.Add(time.Minute)
+	observe("recovered", "0", "a", "")
+	h.deliverArtifactRollouts()
+	if got := strings.Join(ids, ","); got != "rstack-rollout-ccccccc-alpha-design" {
+		t.Fatalf("late recovered ancestor was sent: %s", got)
+	}
+}
+
+func TestArtifactRolloutUsesInstallAncestryDespiteCachedProbe(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "", "alpha-design")
+	now := h.now().UTC()
+	var ids []string
+	h.artifactNotify = func(event hubJobEventPayload) bool {
+		ids = append(ids, event.EventID)
+		return true
+	}
+	observe := func(state, previous, head, remote string) {
+		h.mu.Lock()
+		h.observeArtifactsLocked(&hubNodeRecord{}, []artifactReport{{Artifact: "rstack",
+			Previous: strings.Repeat(previous, 40), InstalledHead: strings.Repeat(head, 40),
+			RemoteHead: strings.Repeat(remote, 40), State: state, At: now}})
+		h.mu.Unlock()
+	}
+	observe("ready", "", "", "c")
+	observe("installed", "0", "a", "a")
+	h.deliverArtifactRollouts()
+	now = now.Add(time.Minute)
+	observe("installed", "b", "c", "c")
+	h.deliverArtifactRollouts()
+	// An older installation can give the hub the missing A to B link later.
+	observe("installed", "a", "b", "")
+	h.deliverArtifactRollouts()
+	h.deliverArtifactRollouts()
+	if got := strings.Join(ids, ","); !strings.HasSuffix(got, "rstack-rollout-ccccccc-alpha-design") {
+		t.Fatalf("descendant never sent: %s", got)
+	}
+}
+
+func TestArtifactRolloutEnrollsLaneBeforeExpiry(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "")
+	server := httptest.NewServer(h.Handler())
+	t.Cleanup(server.Close)
+	now := h.now().UTC()
+	h.now = func() time.Time { return now }
+	var lanes []string
+	h.artifactNotify = func(event hubJobEventPayload) bool {
+		lanes = append(lanes, event.OwnerLane)
+		return true
+	}
+	h.mu.Lock()
+	h.observeArtifactsLocked(&hubNodeRecord{}, []artifactReport{{Artifact: "rstack", State: "installed", InstalledHead: strings.Repeat("a", 40), At: now}})
+	h.mu.Unlock()
+	h.deliverArtifactRollouts()
+	// Make the handler record the registration while a delivery pass owns the worker slot.
+	h.artifactPassMu.Lock()
+	now = now.Add(24*time.Hour - time.Second)
+	status, _, response := t14HTTP(t, "PUT", server.URL+"/v1/lanes/alpha-design", t14OperatorToken,
+		hubLaneWriteRequest{Machine: "machine-b", Pane: "w1:p1"})
+	h.artifactPassMu.Unlock()
+	if status != 201 {
+		t.Fatalf("register: %d %s", status, response)
+	}
+	now = now.Add(2 * time.Second)
+	h.deliverArtifactRollouts()
+	h.deliverArtifactRollouts()
+	if got := strings.Join(lanes, ","); got != "alpha-design" {
+		t.Fatalf("enrolled lane got %q", got)
+	}
 }
