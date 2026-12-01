@@ -373,7 +373,7 @@ func (h *HubServer) withdrawExpiredOwedStage(ctx context.Context, deferral ladde
 // its role restored in the same transaction as the withdrawal note, so the
 // original window and cutoff stay and a clean idle restages the same K. At or
 // after the window's end the fence is a final refusal instead.
-func (h *HubServer) withdrawFencedBoundStage(ctx context.Context, app *fleet.App, request hubEscalateAuthorRequest, owner string, stage hubSpawnTask, bound fleet.LadderCloseBinding, deferral *ladderDeferral, previousID, roleKey string, panePresent bool) (hubEscalateAuthorResult, error) {
+func (h *HubServer) withdrawFencedBoundStage(ctx context.Context, app *fleet.App, request hubEscalateAuthorRequest, owner string, stage hubSpawnTask, bound fleet.LadderCloseBinding, deferral *ladderDeferral, previousID, roleKey string, panePresent, fencedReplayed bool) (hubEscalateAuthorResult, error) {
 	// Explicit task supersession can discard a settled stage, whatever its
 	// verdict: the task moved to another job or closed.
 	if code, why := h.escalateAuthorTaskStop(ctx, app, request); code != "" {
@@ -393,6 +393,18 @@ func (h *HubServer) withdrawFencedBoundStage(ctx context.Context, app *fleet.App
 	// round trips, so revalidate the holder before restoring its role: a job
 	// that completed meanwhile is never handed a reservation again.
 	previousID = h.ladderLivePreviousID(ctx, app, request.Job, previousID)
+	if bound.RequestOnly && fencedReplayed {
+		// The node read an existing K tombstone: a K-wide fence is final, and
+		// a replayed request tombstone already proves this request cannot act.
+		// Neither may be restaged as a fresh request for the same K.
+		if deferral != nil {
+			return h.endBoundOwedStage(ctx, *deferral, stage, previousID, roleKey, "pane_not_closed", "the close key is fenced; the stage cannot be restaged")
+		}
+		if err := h.releaseStagedRow(ctx, stage.Request.RequestID, previousID, roleKey); err != nil {
+			return hubEscalateAuthorResult{}, fmt.Errorf("cannot cancel staged step: %w", err)
+		}
+		return h.escalateAuthorRefusal(ctx, request, owner, "pane_not_closed", "the close key is fenced", false)
+	}
 	if !bound.RequestOnly || deferral == nil {
 		if err := h.releaseStagedRow(ctx, stage.Request.RequestID, previousID, roleKey); err != nil {
 			return hubEscalateAuthorResult{}, fmt.Errorf("cannot cancel staged step: %w", err)

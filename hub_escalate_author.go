@@ -625,7 +625,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 				// stage instead of ending it: the role is restored, the
 				// original window and cutoff stay, and a clean idle restages.
 				if bound.RequestOnly && verdict.state == nodeLadderFenced {
-					return h.withdrawFencedBoundStage(ctx, app, request, owner, prior, *bound, deferral, previousHolder, roleKey, probe.state == heldPanePresent)
+					return h.withdrawFencedBoundStage(ctx, app, request, owner, prior, *bound, deferral, previousHolder, roleKey, probe.state == heldPanePresent, verdict.replayed)
 				}
 				// A known refusal of a binding still held at the owed cutoff is
 				// final: refreshing the owed reason would let the next pass
@@ -977,7 +977,7 @@ func (h *HubServer) settleExpiredBoundStage(ctx context.Context, app *fleet.App,
 	}
 	previousHolder = h.ladderLivePreviousID(ctx, app, id.Parent, previousHolder)
 	if deferral != nil {
-		if bound.RequestOnly && verdict.state == nodeLadderFenced && !deferral.windowElapsed(h.now()) {
+		if bound.RequestOnly && verdict.state == nodeLadderFenced && !verdict.replayed && !deferral.windowElapsed(h.now()) {
 			if probe.state == heldPaneAbsent {
 				if err := h.releaseStagedRow(ctx, task.Request.RequestID, "", roleKey); err != nil {
 					return

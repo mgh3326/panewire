@@ -366,6 +366,35 @@ func TestLadderOwedDeadlineCapabilityLostAfterBindSendsNoFallback(t *testing.T) 
 	}
 }
 
+// A scoped fence that answers an existing K tombstone is replayed, so the K is
+// permanently fenced and the owed step ends as a bound refusal, never restaged.
+func TestLadderReplayedFenceIsFinal(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-task-7934-kwide-scoped", true)
+	f.update(func() { f.paneStatus = "working" })
+	if first := f.call(t, 0); first.Code != deferredCode {
+		t.Fatalf("setup: want deferred, got %+v", first)
+	}
+	first, _ := f.owed(t)
+	f.update(func() { f.paneStatus = "" })
+	f.stageBoundSuccessor(t, time.Now().Add(-10*time.Minute), f.scopedBinding(t, first.deadline()))
+	f.take()
+	f.fenceAnswer = nodeLadderFenced
+	f.fenceReplayed = true
+	result, commands := f.escalate(t, nil)
+	if result.Code != "pane_not_closed" {
+		t.Fatalf("want the final bound refusal, got %+v", result)
+	}
+	if ops := commandOps(commands); ladderActingCloseSent(ops) {
+		t.Fatalf("recovery must not act: %v", ops)
+	}
+	if row, found := f.owed(t); !found || row.State != ladderDeferralEnded || row.FinalCode != "pane_not_closed" {
+		t.Fatalf("row=%+v found=%v, want the ended refusal", row, found)
+	}
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); err == nil {
+		t.Fatal("a permanently fenced K was restaged")
+	}
+}
+
 // A guard refusal whose reply arrives at the owed cutoff is final: the handler
 // does not re-defer it and the next pass cannot report deferred_expired.
 func TestLadderGuardRefusalAtCutoffEndsBound(t *testing.T) {

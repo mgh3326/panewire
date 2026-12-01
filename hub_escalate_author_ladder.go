@@ -24,6 +24,10 @@ import (
 type ladderVerdict struct {
 	state, reason string
 	answered      bool
+	// replayed marks a verdict the node read from an existing record rather
+	// than wrote for this call. A fenced verdict that is replayed answered an
+	// existing K tombstone, so it is final and never restaged (hk 7934).
+	replayed bool
 }
 
 // stagedLadderClose is the stage's frozen close binding, nil when it has none.
@@ -154,7 +158,7 @@ func (h *HubServer) askLadderClose(ctx context.Context, job string, b fleet.Ladd
 	if !h.nodeCall(ctx, b.Node, nodeCommandLadderClose, ladderCloseArgs(job, b), spawnHeldPaneActWait, &result) || !validNodeLadderCloseResult(result) {
 		return ladderVerdict{}
 	}
-	return ladderVerdict{state: result.State, reason: result.Reason, answered: true}
+	return ladderVerdict{state: result.State, reason: result.Reason, answered: true, replayed: result.Replayed}
 }
 
 // askLadderCloseBefore sends pane.ladder_close under the binding's frozen
@@ -194,7 +198,7 @@ func (h *HubServer) askLadderCloseBefore(ctx context.Context, job string, b flee
 		if reply.Error != "" || json.Unmarshal(reply.Result, &result) != nil || !validNodeLadderCloseResult(result) {
 			return ladderVerdict{}, ladderDispatchUnanswered
 		}
-		return ladderVerdict{state: result.State, reason: result.Reason, answered: true}, ladderDispatchVerdict
+		return ladderVerdict{state: result.State, reason: result.Reason, answered: true, replayed: result.Replayed}, ladderDispatchVerdict
 	case <-waitCtx.Done():
 		// An admitted frame keeps writing after the caller's deadline
 		// (hub_writer.go), so this may already have closed the pane.
@@ -322,7 +326,7 @@ func (h *HubServer) fenceLadderClose(ctx context.Context, stage hubSpawnTask, bo
 	if !h.nodeCall(ctx, bound.Node, nodeCommandLadderFence, fence, spawnHeldPaneActWait, &result) || !validNodeLadderCloseResult(result) {
 		return ladderVerdict{}
 	}
-	return ladderVerdict{state: result.State, reason: result.Reason, answered: true}
+	return ladderVerdict{state: result.State, reason: result.Reason, answered: true, replayed: result.Replayed}
 }
 
 // ladderFenceDispatch is what a request-scoped fence dispatch established.
@@ -360,7 +364,7 @@ func (h *HubServer) fenceLadderCloseRequest(ctx context.Context, job string, bou
 			return ladderVerdict{}, dispatch
 		}
 		dispatch.resolved = true
-		return ladderVerdict{state: result.State, reason: result.Reason, answered: true}, dispatch
+		return ladderVerdict{state: result.State, reason: result.Reason, answered: true, replayed: result.Replayed}, dispatch
 	case <-waitCtx.Done():
 		// An admitted frame keeps writing after the caller's deadline
 		// (hub_writer.go), so this is possibly delivered, not unsupported.

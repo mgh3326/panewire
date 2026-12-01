@@ -38,6 +38,9 @@ type ladderCloseFixture struct {
 	// flight, for a guard answered at or after the owed cutoff.
 	clock          *deferClock
 	advanceOnClose time.Duration
+	// fenceReplayed makes the fence answer an existing K record (replayed)
+	// rather than a request tombstone it just wrote.
+	fenceReplayed bool
 }
 
 func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseFixture {
@@ -109,8 +112,9 @@ func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseF
 				}
 				f.fencedRequests[fence.RequestID] = true
 			}
+			replayed := f.fenceReplayed
 			f.mu.Unlock()
-			return map[string]any{"result": nodeLadderCloseResult{State: state}}
+			return map[string]any{"result": nodeLadderCloseResult{State: state, Replayed: replayed}}
 		}
 		return nil
 	}
