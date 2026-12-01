@@ -454,6 +454,31 @@ func TestEscalateAuthorReplayRechecksTheTaskAfterThePaneProbe(t *testing.T) {
 	}
 }
 
+func TestEscalateAuthorKeepsClosedStageWhenFinalBindingReadFails(t *testing.T) {
+	f := newEscalateFixture(t, "pw-closed-binding")
+	f.completeAuthorRecord(t)
+	f.stageCompletedSuccessor(t, true)
+	f.update(func() { f.paneAbsent, f.taskFailAfter = true, 2 })
+	ctx := t.Context()
+	next := f.job + "-l1"
+	stage, err := f.hub.inbox.store.latestSpawnForJob(ctx, next)
+	if err != nil || stagedLadderClose(stage) == nil {
+		t.Fatalf("want staged close binding, got %+v err=%v", stage.Request.LadderStep, err)
+	}
+	got, _ := f.escalate(t, nil)
+	if got.Code != "pending" {
+		t.Fatalf("want pending on the final binding read, got %+v", got)
+	}
+	kept, err := f.hub.inbox.store.spawnTask(ctx, stage.Request.RequestID)
+	if err != nil || kept.Status != "staged" || stagedLadderClose(kept) == nil {
+		t.Fatalf("confirmed close lost its stage or binding: status=%q err=%v", kept.Status, err)
+	}
+	f.update(func() { f.taskFailAfter = 0 })
+	if got, _ := f.escalate(t, &placedAnywhere); got.Job != next || got.Code != "" {
+		t.Fatalf("want the original handoff to land, got %+v", got)
+	}
+}
+
 func TestEscalateAuthorPaneLessBindingFailureWithdrawsStage(t *testing.T) {
 	for _, state := range []string{"advanced", "closed", "unavailable"} {
 		t.Run(state, func(t *testing.T) {

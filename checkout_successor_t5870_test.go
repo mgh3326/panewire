@@ -203,3 +203,54 @@ func TestNodePrepareSuccessorKeepsHolderWithUnsavedWork5870(t *testing.T) {
 		})
 	}
 }
+
+func TestLadderCheckoutRestagesAfterOriginAdvancesWithHolder(t *testing.T) {
+	for _, mode := range []string{"inactive", "live"} {
+		t.Run(mode, func(t *testing.T) {
+			fixture := newNodeWorktreeFixture(t)
+			client := fixture.client()
+			held := fixture.holdBranch(t, "repo.parent", "feat")
+			fixture.pushFixtureBranch(t, "feat", fixture.feat)
+			head := nodeGit(t, fixture.origin, "rev-parse", "feat")
+			if mode == "live" {
+				panes, err := json.Marshal(map[string]any{"result": map[string]any{"panes": []map[string]any{
+					{"pane_id": "p-live", "agent_status": "working", "cwd": held},
+				}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				fixture.herdr.panes = string(panes)
+			}
+			const successor = "repo.job"
+			args := fixture.prepareArgs(fleet.HubCheckoutSuccessor, "feat", fixture.feat, "", successor)
+			result, code := nodeRun(t, client, nodeCommandWorktreePrepare, args)
+			if code != "" || result["outcome"] != nodePrepareSuccessorStale {
+				t.Fatalf("want stale at the old head, got %v code=%q", result, code)
+			}
+			if got := nodeGit(t, held, "rev-parse", "HEAD"); got != fixture.feat {
+				t.Fatalf("stale prepare moved the holder to %s", got)
+			}
+			args["sha"] = head
+			result, code = nodeRun(t, client, nodeCommandWorktreePrepare, args)
+			if mode == "live" {
+				if code != "" || result["outcome"] != nodePrepareBranchInUse {
+					t.Fatalf("want branch held by live pane, got %v code=%q", result, code)
+				}
+				if got := nodeGit(t, held, "rev-parse", "HEAD"); got != fixture.feat {
+					t.Fatalf("live holder moved to %s", got)
+				}
+				return
+			}
+			if code != "" || result["outcome"] != nodePreparePrepared {
+				t.Fatalf("want preparation at the new pushed head, got %v code=%q", result, code)
+			}
+			dir := filepath.Join(fixture.workRoot, successor)
+			if got := nodeGit(t, dir, "rev-parse", "HEAD"); got != head {
+				t.Fatalf("want new head %s, got %s", head, got)
+			}
+			if got := nodeGit(t, dir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"); got != "origin/feat" {
+				t.Fatalf("upstream=%q, want origin/feat", got)
+			}
+		})
+	}
+}

@@ -97,6 +97,8 @@ event). So the step looks at the pane, not at the record's state:
   stays pending. A definitive pre-launch `successor_stale` refusal releases the
   reservations and retains the terminal operation for placement reporting. An
   owed step defers as `head_moved`. Other calls receive `worktree_unreadable`.
+  On the same node, an unlocked, clean worktree with no panes can release the
+  branch if its commit is already in the pinned pushed history.
 - hk keeps a completed record terminal, so it cannot show who closed the pane.
   A stage that reuses the author's checkout carries a close marker, written
   after the screen is saved and just before the close is requested. A retry, a restart or the

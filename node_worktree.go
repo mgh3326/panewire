@@ -1420,7 +1420,7 @@ func (client *HubClient) nodePrepareSuccessor(ctx context.Context, tracker *node
 		// Another worktree of this clone holds the branch. The node never
 		// forces or steals it; only a finished predecessor's clean, pushed
 		// checkout is released (hk 5870).
-		if !client.nodeReleaseHeldBranch(ctx, git, clone, *held, originTip) {
+		if !client.nodeReleaseHeldBranch(ctx, git, clone, *held, originTip, args.Fetch == "") {
 			result.Reason = "worktree=" + held.Path
 			return nodePrepareBranchInUse
 		}
@@ -1552,18 +1552,28 @@ func nodeBranchHolder(entries []nodeWorktreeEntry, dir, branch string) *nodeWork
 // still holds the branch a successor continues, so the successor can check the
 // branch out on this node (hk 5870). It goes only when nothing in the worktree
 // would be lost: unlocked, on the branch, no tracked, untracked or ignored
-// change, and HEAD at the tip origin holds, so every commit it has is pushed.
+// change, and every commit already on origin. A pinned branch spec may
+// release a holder behind origin because prepare advances the branch with a
+// compare-and-swap before creating the successor worktree.
 // It also goes only when no live pane sits inside it (a fresh `herdr pane
 // list`): a job still working there would lose its cwd. A pane read that fails
 // keeps the holder. The removal is `git worktree remove` without --force; the
 // branch itself lives in the clone, so it survives the worktree.
-func (client *HubClient) nodeReleaseHeldBranch(ctx context.Context, git relayCommandRunner, clone string, held nodeWorktreeEntry, originTip string) bool {
+func (client *HubClient) nodeReleaseHeldBranch(ctx context.Context, git relayCommandRunner, clone string, held nodeWorktreeEntry, originTip string, allowBehind bool) bool {
 	if held.Locked || held.Detached || originTip == "" {
 		return false
 	}
 	head, err := nodeGitHead(ctx, git, held.Path)
-	if err != nil || !strings.EqualFold(head, originTip) {
+	if err != nil {
 		return false
+	}
+	if !strings.EqualFold(head, originTip) {
+		if !allowBehind {
+			return false
+		}
+		if _, err := git(ctx, "-C", clone, "merge-base", "--is-ancestor", head, originTip); err != nil {
+			return false
+		}
 	}
 	// --ignored: `git worktree remove` deletes ignored files without --force.
 	status, err := git(ctx, "-C", held.Path, "status", "--porcelain", "--ignored")

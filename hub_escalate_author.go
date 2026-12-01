@@ -634,7 +634,8 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			}
 		}
 	}
-	if paneLess {
+	freshCheckout := paneLessLadderStage(prior)
+	if freshCheckout {
 		code, why := h.escalateAuthorTaskStop(ctx, app, request)
 		if deferral.unboundStageExpired(prior, h.now()) {
 			return h.withdrawExpiredOwedStage(ctx, *deferral, prior, "", roleKey)
@@ -657,12 +658,12 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		if current, readErr := h.inbox.store.spawnTask(ctx, next.RequestID); readErr == nil && current.Status != "staged" {
 			return h.escalateAuthorOutcome(ctx, app, request, owner, newJob, current, deferral)
 		}
-		if paneLess {
+		if freshCheckout {
 			if releaseErr := h.releaseStagedRow(ctx, next.RequestID, "", roleKey); releaseErr != nil {
 				return hubEscalateAuthorResult{}, releaseErr
 			}
 		}
-		return h.escalateAuthorRefusal(ctx, request, owner, "claim_refused", err.Error(), !paneLess)
+		return h.escalateAuthorRefusal(ctx, request, owner, "claim_refused", err.Error(), !freshCheckout)
 	}
 	select {
 	case h.spawnKick <- struct{}{}:

@@ -290,7 +290,7 @@ func TestNodePaneGuardEndedSessions6187(t *testing.T) {
 					}
 				}
 
-				released := client.nodeReleaseHeldBranch(ctx, client.nodeGitRunner(), fixture.clone, nodeWorktreeEntry{Path: held, Branch: "feat"}, fixture.feat)
+				released := client.nodeReleaseHeldBranch(ctx, client.nodeGitRunner(), fixture.clone, nodeWorktreeEntry{Path: held, Branch: "feat"}, fixture.feat, false)
 				if released == tc.wantKept {
 					t.Fatalf("release=%v with wantKept=%v", released, tc.wantKept)
 				}
