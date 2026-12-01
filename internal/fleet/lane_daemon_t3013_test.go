@@ -195,6 +195,21 @@ func TestDaemonLaneRefusalRecordsSameReasonAsDirectPath(t *testing.T) {
 	}
 }
 
+func TestDaemonLaneEmptyErrorIncludesResponseCode(t *testing.T) {
+	a, s, _, _ := laneDaemonSpawn(t)
+	stub := newLaneDaemonStub(t, func(map[string]any) string {
+		return `{"ok":false,"code":70,"error":""}`
+	})
+	t.Setenv("PANEWIRE_SOCKET", stub.path)
+	if err := a.Spawn(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	want := "lanes: lanes unavailable (daemon response code 70)"
+	if got := spawnedReceipt(t, a, s.Job)["lane_error"]; got != want {
+		t.Fatalf("lane_error=%v, want %q", got, want)
+	}
+}
+
 // Acceptance 3: with no daemon socket the fleet-config command registers the
 // lane as before.
 func TestSpawnRegistersLaneThroughFleetConfigWithoutDaemon(t *testing.T) {

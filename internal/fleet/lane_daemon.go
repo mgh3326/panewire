@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"strings"
@@ -93,7 +94,7 @@ func (a *App) registerLaneThroughDaemon(ctx context.Context, put lanePutRequest)
 	}
 	detail := strings.TrimSpace(response.Error)
 	if detail == "" {
-		detail = "lanes unavailable"
+		detail = fmt.Sprintf("lanes unavailable (daemon response code %d)", response.Code)
 	}
 	return laneRegistration{}, fail(response.Code, "lanes: %s", detail)
 }
