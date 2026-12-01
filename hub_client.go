@@ -326,6 +326,7 @@ type HubClient struct {
 	idleWake       *idleWakeManager
 	// signalsPeer is the current connection, whose hub decides on host_signals.
 	signalsPeer          atomic.Pointer[hubClientConnection]
+	artifacts            map[string]*nodeArtifact
 	hostSignalsCollector func(context.Context) *HubHostSignals // fixture seam; nil collects
 	// The node's capability probes (capability_probe.go): probeMu guards the
 	// latest pass's reports; probeConfig, probeRun and probeTicks are fixture
@@ -463,6 +464,7 @@ func NewHubClient(config HubClientConfig) (*HubClient, error) {
 		dial: config.Dial, wait: config.Wait, warn: config.Warn, relayInject: config.relayInject, relayCommand: config.relayCommand, hostLoadCollector: config.hostLoadCollector, hostMemoryCollector: config.hostMemoryCollector, sessionCollector: config.sessionCollector, events: make(chan hubClientEvent, 64), completedJobs: make(map[string]uint64), completedReports: make(map[string]struct{}), assignedJobs: make(map[string]uint64),
 		jobSessions: make(map[string]sessionCacheEntry),
 	}
+	client.initArtifacts(fleet.LocalArtifactInstalls())
 	setPaneSessionResolver(func(p string) string {
 		return client.herdrSessionFor("", p)
 	})
@@ -611,6 +613,7 @@ func (client *HubClient) Run(ctx context.Context) {
 	go client.runQuotaPoolReconcile(ctx)
 	go client.runHubCloseSettle(ctx)
 	go client.runCapabilityProbes(ctx)
+	go client.runArtifactProbes(ctx)
 	if client.statePublish {
 		go client.runFleetQuota(ctx)
 	}

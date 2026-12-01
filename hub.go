@@ -217,6 +217,8 @@ type HubNode struct {
 	// Checkouts is each allow-listed git checkout's revision from the last
 	// heartbeat (node_checkout_pull.go); nil when the node reported none.
 	Checkouts map[string]HubCheckoutRev `json:"checkouts,omitempty"`
+	// Artifacts maps each declared artifact to its last reported installed head.
+	Artifacts map[string]string `json:"artifacts,omitempty"`
 }
 
 // HubNodeLoad is the CPU-only console projection of a heartbeat host_load.
@@ -238,6 +240,7 @@ type HubLastNote struct {
 }
 
 type hubNodeRecord struct {
+	artifactReports []artifactReport
 	// appliedPending belongs to this registration and is guarded by HubServer.mu.
 	// It is set from a capable hello until the applied report is settled, and
 	// again while a report that arrived without one is being settled: a replay
@@ -517,6 +520,12 @@ type hubSubscriptionMessage struct {
 // HubServer relays presence and events. Accepted spawns and lane inbox work
 // live in the configured durable store; presence and legacy job fences do not.
 type HubServer struct {
+	artifactPassMu   sync.Mutex
+	artifactTargets  map[string]*hubArtifactTarget
+	artifactOrders   map[hubArtifactOrderKey]hubArtifactOrder
+	artifactRollouts map[hubArtifactRolloutKey]*hubArtifactRollout
+	artifactNotify   func(hubJobEventPayload) bool
+
 	// replayMu excludes registration changes and report settlement from replay walks.
 	replayMu             sync.RWMutex
 	undeliverableMu      sync.Mutex
@@ -1205,6 +1214,8 @@ func (h *HubServer) Close() error {
 	if h.closeCancel != nil {
 		h.closeCancel()
 	}
+	h.artifactPassMu.Lock()
+	h.artifactPassMu.Unlock()
 	h.closeOwnerWork()
 	// The notice worker stops accepting observations, cancels its request and
 	// is joined here, so it releases its Sentry client before the store closes.
@@ -1721,6 +1732,11 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 				record.hostActivity = heartbeat.HostActivity
 				record.checkouts = heartbeat.Checkouts
 				h.observeHostSignalsLocked(record, heartbeat.HostSignals, received)
+				var artifacts []artifactReport
+				if heartbeat.HostSignals != nil && record.capabilities[artifactInstallCapability] {
+					artifacts = heartbeat.HostSignals.Artifacts
+				}
+				h.observeArtifactsLocked(record, artifacts)
 				h.observeReadinessLocked(record, heartbeat.Readiness, received)
 				if !equalHubHostMemory(record.hostMemory, heartbeat.HostMemory) {
 					record.hostMemory = cloneHubHostMemory(heartbeat.HostMemory)
@@ -1732,6 +1748,7 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 			}
 			h.mu.Unlock()
 			h.startCapabilityProbeNotices()
+			h.startArtifactPass()
 			h.noteReadinessActions(machineID, heartbeat.Readiness, received)
 			h.publishFleetPublisher(machineID, received)
 			h.publishFleetReadiness(machineID, received)
@@ -2520,6 +2537,9 @@ func (h *HubServer) connect(machineID, version, remoteAddr string, agent *hubAge
 		readiness: previousReadiness, readinessAt: previousReadinessAt,
 		capabilityProbes: previousProbes,
 	}
+	if existing != nil && capabilitySet[artifactInstallCapability] {
+		record.artifactReports = existing.artifactReports
+	}
 	if existing != nil && existing.agent == agent {
 		// A repeated hello on the same connection (a node re-registering a
 		// changed capability, hk 4632) is a new registration (its applied
@@ -2900,6 +2920,7 @@ func (h *HubServer) Nodes() []HubNode {
 			MachineID: record.machineID, AlertClass: h.alertClass(record.machineID), Accepting: effective, AcceptingEffective: effective, AcceptingOverride: h.acceptingOverrideLocked(record.machineID), Containment: h.relayControl.acceptingOverride[record.machineID].Containment, ContainmentVerified: h.relayControl.acceptingOverride[record.machineID].ContainmentVerified, Laptop: power.Laptop, PowerSource: power.PowerSource, PowerReportedAt: powerReportedAt(power.ReportedAt), AllowOnBattery: power.AllowOnBattery, PowerRefusal: power.Refusal, ConnectedSince: record.connectedSince, LastPingMS: age.Milliseconds(), LastNote: lastNote, Load: hubNodeLoadFromHostLoad(record.hostLoad), Memory: cloneHubHostMemory(record.hostMemory), RemoteMeta: remoteMeta, State: record.state,
 			SessionSnapshot: hubSessionSnapshotView(record.sessionSnapshot, record.state == "stale" || record.state == "disconnected"),
 			Checkouts:       cloneHubCheckoutRevs(record.checkouts),
+			Artifacts:       artifactInstalledHeads(record.artifactReports),
 		})
 	}
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].MachineID < nodes[j].MachineID })
