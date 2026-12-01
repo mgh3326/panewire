@@ -89,13 +89,14 @@ gate: ["/usr/local/bin/panewire", "hub", "restart-gate", "--json"]
 before_start:
   - ["/home/opc/panewire-hub/bin/predeploy-dump.sh", "{tag}"]
 ready: ["/usr/local/bin/panewire", "hub", "ready", "--timeout", "3m"]
+after_ready: ["/home/opc/panewire-hub/bin/postdeploy-errors.sh", "{tag}"]
 health: ["/usr/bin/curl", "-fsS", "http://127.0.0.1:9377/healthz"]
-after_success: ["/home/opc/panewire-hub/bin/postdeploy-errors.sh", "{tag}"]
 ```
 
 - H2 runs both candidate commands before install.
 - H3 and H4 check the current hub's spawn operations and job index before stop.
-  After a hub restart, the gate returns exit 3 with reason `nodes_unreported`
+  Shiftgate runs `restart-gate` early, then runs it again under its host lock
+  immediately before `systemctl stop`. After a hub restart, the gate returns exit 3 with reason `nodes_unreported`
   until every connected node has reported active jobs. Exit 0 returns
   `"decision":"go"`. Exit 3 returns `"decision":"wait"` with
   `executing_spawns` and `live_reviewers`. Spawn entries include request ID,
@@ -119,9 +120,10 @@ after_success: ["/home/opc/panewire-hub/bin/postdeploy-errors.sh", "{tag}"]
   cohort in the hub store before it redials the nodes. The first upgrade
   from a hub without the checkpoint starts with an empty cohort. Abrupt
   termination cannot take a new checkpoint. Shiftgate runs the health hook
-  at each interval after readiness passes.
-- H10 waits 20 seconds after a successful deploy and counts journal lines
-  containing ` ERROR ` since the current `panewire-hub` activation. The hook
+  at each interval of the health window.
+- H10 runs as `after_ready` immediately after `panewire hub ready` passes
+  and before the health window begins. The hook waits 20 seconds, then counts
+  journal lines containing ` ERROR ` since the current `panewire-hub` activation. It
   appends the count, release tag, and UTC observation time to
   `/home/opc/panewire-hub/var/postdeploy-errors.log`. The `opc` user needs
   read access to the unit journal. Any recorded count returns exit 0.
