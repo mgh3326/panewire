@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Give Git the real index and worktree with private repository metadata and
@@ -82,8 +83,8 @@ func artifactLegacyClean(ctx context.Context, dir, head, scratchParent string) (
 	defer cancel()
 	// update-index needs stage-zero entries. Merge conflicts have only
 	// higher stages and already make the checkout dirty.
-	unmerged, err := artifactGitCommandOutput(artifactScratchGit(ctx, dir, args, "ls-files", "--unmerged", "-z"))
-	if err != nil || unmerged != "" {
+	unmerged, err := artifactGitHasOutput(artifactScratchGit(ctx, dir, args, "ls-files", "--unmerged", "-z"))
+	if err != nil || unmerged {
 		return false, err
 	}
 	for _, flag := range []string{"--no-assume-unchanged", "--no-skip-worktree"} {
@@ -92,8 +93,23 @@ func artifactLegacyClean(ctx context.Context, dir, head, scratchParent string) (
 		}
 	}
 	cmd := artifactScratchGit(ctx, dir, args, "status", "--porcelain", "--untracked-files=all")
-	status, err := artifactGitCommandOutput(cmd)
-	return err == nil && status == "", err
+	dirty, err := artifactGitHasOutput(cmd)
+	return err == nil && !dirty, err
+}
+
+type artifactOutputPresent bool
+
+func (p *artifactOutputPresent) Write(data []byte) (int, error) {
+	*p = *p || len(data) > 0
+	return len(data), nil
+}
+
+func artifactGitHasOutput(cmd *exec.Cmd) (bool, error) {
+	var present artifactOutputPresent
+	cmd.Stdout = &present
+	cmd.WaitDelay = 100 * time.Millisecond
+	err := cmd.Run()
+	return bool(present), err
 }
 
 func artifactScratchGit(ctx context.Context, dir string, options []string, args ...string) *exec.Cmd {

@@ -1550,6 +1550,32 @@ func TestArtifactAdoptionCompletesInterruptedStoreInit(t *testing.T) {
 	}
 }
 
+func TestArtifactAdoptionRefusesLargeUnmergedIndex(t *testing.T) {
+	f := newArtifactFixture(t)
+	blob := f.git(f.clone, "rev-parse", "HEAD:install.sh")
+	var index bytes.Buffer
+	for i := range 1450 {
+		name := fmt.Sprintf("conflicts/%04d-%s", i, strings.Repeat("a", 205))
+		for stage := 1; stage <= 3; stage++ {
+			fmt.Fprintf(&index, "100644 %s %d\t%s\x00", blob, stage, name)
+		}
+	}
+	cmd := newArtifactGitCommand(t.Context(), f.clone, "update-index", "-z", "--index-info")
+	cmd.Stdin = &index
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	listing, err := newArtifactGitCommand(t.Context(), f.clone, "ls-files", "--unmerged", "-z").Output()
+	if err != nil || len(listing) <= 1<<20 {
+		t.Fatalf("fixture unmerged listing is %d bytes: %v", len(listing), err)
+	}
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	if r := f.install(target); r.State != "refused:dirty" || r.InstalledHead != f.previous {
+		t.Fatalf("large unmerged index was not a retryable dirty checkout: %+v", r)
+	}
+}
+
 func TestArtifactAdoptionUsesIncludedOrigin(t *testing.T) {
 	f := newArtifactFixture(t)
 	f.git(f.clone, "config", "--local", "--unset", "remote.origin.url")
@@ -1560,6 +1586,22 @@ func TestArtifactAdoptionUsesIncludedOrigin(t *testing.T) {
 	target := f.commit("target")
 	if r := f.install(target); r.State != "installed" || r.InstalledHead != target {
 		t.Fatalf("included origin blocked adoption: %+v", r)
+	}
+}
+
+func TestArtifactAdoptionUsesFirstOriginURL(t *testing.T) {
+	f := newArtifactFixture(t)
+	config := filepath.Join(f.clone, ".git", "origin-config")
+	f.git(f.clone, "config", "--file", config, "remote.origin.url", filepath.Join(t.TempDir(), "missing"))
+	f.git(f.clone, "config", "--local", "include.path", "origin-config")
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	f.client.probeArtifacts(t.Context())
+	if reports := f.client.artifactReports(); len(reports) != 1 || reports[0].RemoteHead != target {
+		t.Fatalf("first origin did not advertise the release: %+v", reports)
+	}
+	if r := f.install(target); r.State != "installed" || r.InstalledHead != target {
+		t.Fatalf("adoption did not use the same first origin: %+v", r)
 	}
 }
 

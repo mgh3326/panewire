@@ -1,6 +1,7 @@
 package panewire
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -47,8 +49,45 @@ func (a *nodeArtifact) legacyLayout() bool {
 }
 
 func artifactLegacyGit(ctx context.Context, dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, artifactGitTimeout)
+	defer cancel()
+	return artifactGitCommandOutput(artifactLegacyGitCommand(ctx, dir, args...))
+}
+
+func artifactLegacyGitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	options := []string{"--git-dir=" + filepath.Join(dir, ".git"), "--work-tree=" + dir, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"}
-	return artifactGit(ctx, dir, append(options, args...)...)
+	return newArtifactGitCommand(ctx, dir, append(options, args...)...)
+}
+
+type artifactFirstConfigValue struct {
+	value artifactGitOutput
+	done  bool
+}
+
+func (v *artifactFirstConfigValue) Write(data []byte) (int, error) {
+	if !v.done {
+		prefix, _, found := bytes.Cut(data, []byte{0})
+		if _, err := v.value.Write(prefix); err != nil {
+			return 0, err
+		}
+		v.done = found
+	}
+	return len(data), nil
+}
+
+func artifactLegacyOrigin(ctx context.Context, dir string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, artifactGitTimeout)
+	defer cancel()
+	// Git fetch uses the first URL. Keep it before any insteadOf rewrite,
+	// so fetching in the bare store applies the global rewrite only once.
+	cmd := artifactLegacyGitCommand(ctx, dir, "config", "--includes", "--null", "--get-all", "remote.origin.url")
+	var origin artifactFirstConfigValue
+	cmd.Stdout = &origin
+	cmd.WaitDelay = 100 * time.Millisecond
+	if err := cmd.Run(); err != nil {
+		return "", err
+	}
+	return origin.value.String(), nil
 }
 
 func (a *nodeArtifact) legacyHead(ctx context.Context) string {
@@ -301,7 +340,7 @@ func (a *nodeArtifact) checkArtifactAdoption(ctx context.Context, intent artifac
 	if !clean {
 		return "refused:dirty"
 	}
-	origin, err := artifactLegacyGit(ctx, dir, "config", "--local", "--includes", "--get", "remote.origin.url")
+	origin, err := artifactLegacyOrigin(ctx, dir)
 	if err != nil || origin == "" {
 		return "failed"
 	}
