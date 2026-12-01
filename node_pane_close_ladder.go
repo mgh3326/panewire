@@ -118,6 +118,44 @@ type nodeLadderCloseArgs struct {
 	ActBeforeMS *int64 `json:"act_before_ms,omitempty"`
 }
 
+// validLadderActBefore accepts a present cutoff: strictly positive and inside
+// the wire's exact-integer range.
+func validLadderActBefore(ms int64) bool {
+	return ms > 0 && ms <= ladderActBeforeMaxMS
+}
+
+// ladderTimedAdmissionBound is the lag allowance the final gate subtracts from
+// the node clock. A config that leaves no usable bound declines timed
+// admission rather than falling back to an untimed close.
+func (client *HubClient) ladderTimedAdmissionBound() (time.Duration, bool) {
+	bound := ladderActBeforeClockBound
+	if client.ladderClockBound != nil {
+		var ok bool
+		bound, ok = client.ladderClockBound()
+		if !ok {
+			return 0, false
+		}
+	}
+	if bound <= 0 {
+		return 0, false
+	}
+	return bound, true
+}
+
+// ladderActBeforeExpired reports whether a new execution must be refused at
+// the final admission gate. Equality is refusal. Without a usable clock bound
+// a timed request is refused: the node never runs it as an untimed close.
+func (client *HubClient) ladderActBeforeExpired(args nodeLadderCloseArgs) bool {
+	if args.ActBeforeMS == nil {
+		return false
+	}
+	bound, ok := client.ladderTimedAdmissionBound()
+	if !ok {
+		return true
+	}
+	return !client.nowUTC().Add(-bound).Before(time.UnixMilli(*args.ActBeforeMS))
+}
+
 type nodeLadderCloseResult struct {
 	State string `json:"state"`
 	// Replayed is true when a close answers a record an earlier call wrote.

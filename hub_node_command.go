@@ -201,6 +201,76 @@ func (h *HubServer) forgetNodeCommand(requestID string) {
 	h.mu.Unlock()
 }
 
+// States a deadline-bounded send reports when it sends nothing.
+const (
+	hubNodeCommandActBeforePassed   = "act_before_passed"
+	hubNodeCommandCapabilityMissing = "capability_missing"
+	hubNodeCommandInvalidArgs       = "invalid_args"
+)
+
+// errHubNodeActBeforePassed is the admission refusal: the writer slot was held
+// across the cutoff, so no frame was written.
+var errHubNodeActBeforePassed = errors.New("node command act_before passed")
+
+// sendNodeCommandActBefore sends one command whose frame must be admitted before
+// the absolute UTC cutoff actBeforeMS (hk 7874). The cutoff is checked with
+// h.now after the writer slot is acquired on the live connection selected
+// here, and only when that connection advertised the deadline capability, so
+// an old or reconnected agent never inherits the previous one's support. A
+// frame admitted before the cutoff is written under the existing dead-peer
+// timeout; the cutoff never cancels it. sent is false with a state when
+// nothing was written.
+func (h *HubServer) sendNodeCommandActBefore(ctx context.Context, machine, op string, args json.RawMessage, actBeforeMS int64) (pending *hubNodeCommandPending, requestID, state string, sent bool) {
+	if !validLadderActBefore(actBeforeMS) {
+		return nil, "", hubNodeCommandInvalidArgs, false
+	}
+	h.mu.Lock()
+	record := h.nodes[machine]
+	agent, state := h.nodeCommandTargetLocked(machine)
+	if agent == nil {
+		h.mu.Unlock()
+		return nil, "", state, false
+	}
+	if record == nil || !record.capabilities[hubCapabilityLadderDeadline] {
+		h.mu.Unlock()
+		return nil, "", hubNodeCommandCapabilityMissing, false
+	}
+	if h.nodeCommands == nil {
+		h.nodeCommands = make(map[string]*hubNodeCommandPending)
+	}
+	requestID = newHubNodeCommandID()
+	pending = &hubNodeCommandPending{machine: machine, agent: agent, op: op, done: make(chan hubNodeCommandResult, 1)}
+	if op == nodeCommandArtifactInstall {
+		_ = json.Unmarshal(args, &pending.install)
+	}
+	h.nodeCommands[requestID] = pending
+	h.mu.Unlock()
+	message := struct {
+		Type      string          `json:"type"`
+		RequestID string          `json:"request_id"`
+		Op        string          `json:"op"`
+		Args      json.RawMessage `json:"args"`
+	}{Type: "node.command", RequestID: requestID, Op: op, Args: args}
+	cutoff := time.UnixMilli(actBeforeMS)
+	err := agent.writeJSONContextAdmitted(ctx, message, func() error {
+		if !h.now().UTC().Before(cutoff) {
+			return errHubNodeActBeforePassed
+		}
+		return nil
+	})
+	if err != nil {
+		h.forgetNodeCommand(requestID)
+		if errors.Is(err, errHubNodeActBeforePassed) {
+			return nil, "", hubNodeCommandActBeforePassed, false
+		}
+		if op == nodeCommandJobClose || op == nodeCommandJobReap {
+			return nil, "", "send_failed", false
+		}
+		return nil, "", "disconnected", false
+	}
+	return pending, requestID, state, true
+}
+
 // awaitNodeCommand waits for the node's answer; a timeout or caller cancel
 // reads as node_timeout and the late answer is dropped.
 func (h *HubServer) awaitNodeCommand(request *http.Request, requestID string, pending *hubNodeCommandPending, timer <-chan time.Time) hubNodeCommandResult {
