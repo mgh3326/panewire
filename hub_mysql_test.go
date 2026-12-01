@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -65,6 +66,76 @@ func TestHubMySQLMigrationsAreOneGuardedStatement(t *testing.T) {
 			t.Errorf("file %d is %s, want a name starting %s", i+1, name, want)
 			break
 		}
+	}
+}
+
+func TestHubMigrationNumbersAreUnique(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		fsys      fs.FS
+		pattern   string
+		allowList map[string]bool
+	}{
+		{
+			name:    "MySQL",
+			fsys:    hubMySQLMigrations,
+			pattern: "hub_mysql_migrations/*.sql",
+		},
+		{
+			name:    "PostgreSQL",
+			fsys:    hubPostgresMigrations,
+			pattern: "hub_postgres_migrations/*.sql",
+			allowList: map[string]bool{
+				"0010_spawn_claimed_host.sql":                 true,
+				"0010_spawn_placement_snapshots_delivery.sql": true,
+				"0011_hub_quota_refresh.sql":                  true,
+				"0011_spawn_attempt_grants.sql":               true,
+				"0015_consults_updated.sql":                   true,
+				"0015_spawn_expires.sql":                      true,
+				"0033_spawn_tried.sql":                        true,
+				"0033_supersede_lane_cause.sql":               true,
+				"0004_inbox_surfaces.sql":                     true,
+				"0004_spawn_operations.sql":                   true,
+				"0008_drain_wake_lanes.sql":                   true,
+				"0008_spawn_placement.sql":                    true,
+				"0009_spawn_exclusions.sql":                   true,
+				"0009_spawn_placement_snapshots.sql":          true,
+				"0021_consult_caller.sql":                     true,
+				"0021_pool_actions.sql":                       true,
+				"0022_account_credit_marks.sql":               true,
+				"0022_spawn_placed_account.sql":               true,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			names, err := fs.Glob(tc.fsys, tc.pattern)
+			if err != nil || len(names) == 0 {
+				t.Fatalf("no embedded %s migrations (%v)", tc.name, err)
+			}
+			numbered := regexp.MustCompile(`^([^/]+)/([0-9]{4})_[a-z0-9_]+\.sql$`)
+			seen := map[string]string{}
+			for _, name := range names {
+				m := numbered.FindStringSubmatch(name)
+				if m == nil {
+					t.Errorf("%s: a migration is NNNN_feature.sql", name)
+					continue
+				}
+				file := strings.TrimPrefix(name, m[1]+"/")
+				if other, dup := seen[m[2]]; dup && !(tc.allowList[file] && tc.allowList[strings.TrimPrefix(other, m[1]+"/")]) {
+					max := 0
+					for number := range seen {
+						if n, err := strconv.Atoi(number); err == nil && n > max {
+							max = n
+						}
+					}
+					if n, err := strconv.Atoi(m[2]); err == nil && n > max {
+						max = n
+					}
+					t.Errorf("%s and %s share migration number %s; next free number is %04d", other, name, m[2], max+1)
+				}
+				seen[m[2]] = name
+			}
+		})
 	}
 }
 
