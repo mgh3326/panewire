@@ -536,7 +536,11 @@ func TestArtifactCurrentDoesNotNeedIntentDirectory(t *testing.T) {
 func TestArtifactStartupRecoveryStopsOnCancellation(t *testing.T) {
 	f := newArtifactFixture(t)
 	f.client.artifacts["rstack"].spec.Timeout = 3 * time.Second
-	f.write(f.origin, "install.sh", "echo started > started\nexec sleep 30\n")
+	f.write(f.origin, "install.sh", `output="${PANEWIRE_ARTIFACT_OUTPUT_DIR:-.}"
+if test -f "$output/started"; then exit 0; fi
+echo started > "$output/started"
+exec sleep 30
+`)
 	target := f.commit("target")
 	f.git(f.clone, "fetch", "origin", "main")
 	f.git(f.clone, "merge", "--ff-only", target)
@@ -553,7 +557,12 @@ func TestArtifactStartupRecoveryStopsOnCancellation(t *testing.T) {
 		f.client.recoverArtifactInstalls(ctx)
 		close(done)
 	}()
+	marker := filepath.Join(f.clone, ".git", "panewire-artifact-output", "active", "started")
 	started := waitUntil(time.Second, func() bool {
+		if _, err := os.Stat(marker); err == nil {
+			return true
+		}
+		// The reviewed head put the same marker in the checkout.
 		_, err := os.Stat(filepath.Join(f.clone, "started"))
 		return err == nil
 	})
@@ -577,5 +586,89 @@ func TestArtifactStartupRecoveryStopsOnCancellation(t *testing.T) {
 	}
 	if _, err := os.Stat(artifactIntentPath(panewireStateDir(), "rstack")); err != nil {
 		t.Fatalf("canceled startup lost the intent: %v", err)
+	}
+	spec := f.client.artifacts["rstack"].spec
+	f.client.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": spec})
+	f.client.recoverArtifactInstalls(t.Context())
+	if reports := f.client.artifactReports(); len(reports) != 1 || reports[0].State != "recovered" {
+		t.Fatalf("second startup did not recover the interrupted hook: %+v", reports)
+	}
+	if marker, err := os.ReadFile(marker); err != nil || string(marker) != "started\n" {
+		t.Fatalf("attempt marker did not survive recovery: %q (%v)", marker, err)
+	}
+
+}
+
+func TestArtifactRollbackPreservesStagedOnlyOperatorChange(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	f.git(f.clone, "fetch", "origin", "main")
+	f.git(f.clone, "merge", "--ff-only", target)
+	original, err := os.ReadFile(filepath.Join(f.clone, "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.write(f.clone, "install.sh", "echo staged-only\n")
+	f.git(f.clone, "add", "--", "install.sh")
+	f.write(f.clone, "install.sh", string(original))
+	data, err := json.Marshal(map[string]any{"artifact": "rstack", "previous": f.previous, "target": target,
+		"ref": "refs/heads/main", "checkout": nodeResolvedPath(f.clone), "attempt": "active",
+		"phase": "target_recorded", "install_rc": 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.write(filepath.Join(panewireStateDir(), "artifact-intents"), "rstack.json", string(data))
+	f.client.recoverArtifactInstalls(t.Context())
+	if head := f.git(f.clone, "rev-parse", "HEAD"); head != target || f.git(f.clone, "show", ":install.sh") != "echo staged-only" {
+		t.Fatalf("rollback lost an operator's staged-only change (HEAD %s)", head)
+	}
+	if reports := f.client.artifactReports(); len(reports) != 1 || reports[0].State != "rollback_failed" {
+		t.Fatalf("rollback refusal: %+v", reports)
+	}
+}
+
+func TestArtifactDoubleFailureFinalizesAndAllowsNewOrder(t *testing.T) {
+	f := newArtifactFixture(t)
+	spec := f.client.artifacts["rstack"].spec
+	spec.PostInstall = "test -f good"
+	f.client.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": spec})
+	f.write(f.origin, "release", "bad")
+	bad := f.commit("bad")
+	if r := f.install(bad); r.State != "rolled_back" || r.InstallRC == nil || *r.InstallRC != 1 || r.RollbackRC == nil || *r.RollbackRC != 1 || r.InstalledHead != f.previous {
+		t.Fatalf("failed installers did not record both results: %+v", r)
+	}
+	f.client.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": spec})
+	f.client.recoverArtifactInstalls(t.Context())
+	if reports := f.client.artifactReports(); len(reports) != 1 || reports[0].State != "rolled_back" ||
+		reports[0].InstallRC == nil || *reports[0].InstallRC != 1 || reports[0].RollbackRC == nil || *reports[0].RollbackRC != 1 {
+		t.Fatalf("completed rollback did not replay both codes: %+v", reports)
+	}
+	f.write(f.origin, "good", "")
+	good := f.commit("good")
+	if r := f.install(good); r.State != "installed" || r.InstalledHead != good {
+		t.Fatalf("prior rollback blocked a newer order: %+v", r)
+	}
+}
+
+func TestArtifactRecordedTargetResultDoesNotRepeatHook(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "install.sh", "echo repeated > repeated\n")
+	target := f.commit("target")
+	f.git(f.clone, "fetch", "origin", "main")
+	f.git(f.clone, "merge", "--ff-only", target)
+	data, err := json.Marshal(map[string]any{"artifact": "rstack", "previous": f.previous, "target": target,
+		"ref": "refs/heads/main", "checkout": nodeResolvedPath(f.clone), "attempt": "active",
+		"phase": "target_recorded", "install_rc": 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.write(filepath.Join(panewireStateDir(), "artifact-intents"), "rstack.json", string(data))
+	f.client.recoverArtifactInstalls(t.Context())
+	if reports := f.client.artifactReports(); len(reports) != 1 || reports[0].State != "recovered" || reports[0].Notice == "" {
+		t.Fatalf("recorded result did not finish its notice: %+v", reports)
+	}
+	if _, err := os.Stat(filepath.Join(f.clone, "repeated")); !os.IsNotExist(err) {
+		t.Fatalf("recorded successful hook ran again: %v", err)
 	}
 }

@@ -2213,10 +2213,19 @@ saved intent. If the fast-forward never happened, the node clears the
 intent without an install report. An unexpected head is left in place
 and reported as `refused:unexpected_head`. Recovery checks the original
 checkout and branch and refuses to overwrite local work. The node retries
-unresolved intents after the checkout becomes available or clean. The node stores the outcome before clearing the
-intent so it can replay the report after a restart. Each outcome belongs
-to one install attempt on one checkout and branch. Recovery rollback leaves noncolliding untracked installer output in
-place.
+unresolved intents after the checkout becomes available or clean. It
+records each phase and saves the install result before generating the
+notice. The completed outcome belongs to one attempt, checkout, branch,
+and pair of heads.
+
+The installer runs from the configured checkout. Write attempt-specific
+output to the absolute path in `PANEWIRE_ARTIFACT_OUTPUT_DIR`, under the
+worktree's private Git metadata. An interrupted hook can run again in the
+same directory, so it must be safe to retry. Recovery protects tracked
+and staged work and leaves noncolliding untracked files in place. When
+the rollback installer returns at the previous head, the node records
+both exit codes and retires the intent even if the rollback code is
+nonzero.
 
 The first installed or recovered report for a head starts a rollout
 notice for registered design lanes. The notice remains owed for up to

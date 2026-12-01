@@ -90,8 +90,7 @@ type nodeArtifact struct {
 	spec              fleet.ArtifactInstall
 	intentPath        string
 	recoveryPending   bool
-	pendingCompletion *completedArtifactInstall
-	pendingRollback   *artifactInstallIntent
+	pendingCheckpoint *artifactInstallIntent
 	mu                sync.Mutex // Serializes Git probes and installs.
 	reportMu          sync.Mutex
 	report            artifactReport
@@ -307,7 +306,7 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 		r.State = "refused:dirty"
 		return r
 	}
-	intent := artifactInstallIntent{Attempt: uuid.NewString(), Artifact: r.Artifact, Previous: r.InstalledHead, Target: target, Ref: branch, Checkout: nodeResolvedPath(a.spec.Dir)}
+	intent := artifactInstallIntent{Phase: artifactPrepared, Attempt: uuid.NewString(), Artifact: r.Artifact, Previous: r.InstalledHead, Target: target, Ref: branch, Checkout: nodeResolvedPath(a.spec.Dir)}
 	if err := writeArtifactRecord(a.intentPath, intent); err != nil {
 		slog.Warn("artifact install intent could not be saved", "artifact", r.Artifact, "error", err)
 		return r
@@ -332,11 +331,12 @@ func (a *nodeArtifact) ignoredCheckoutCollision(ctx context.Context, from, to st
 	return nodeIgnoredCheckoutCollision(ctx, git, a.spec.Dir, from, to)
 }
 
-func (a *nodeArtifact) postInstall(ctx context.Context) int {
+func (a *nodeArtifact) postInstall(ctx context.Context, output string) int {
 	ctx, cancel := context.WithTimeout(ctx, a.spec.Timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", a.spec.PostInstall)
 	cmd.Dir = a.spec.Dir
+	cmd.Env = append(os.Environ(), "PANEWIRE_ARTIFACT_OUTPUT_DIR="+output)
 	nodeSetProcessGroup(cmd)
 	if err := cmd.Run(); err != nil {
 		var failure *exec.ExitError
