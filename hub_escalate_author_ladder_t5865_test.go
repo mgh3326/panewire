@@ -3,8 +3,11 @@ package panewire
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -527,5 +530,78 @@ func TestEscalateAuthorLadderCloseFencesFrozenBindingAfterOwnershipMoves(t *test
 	ops := commandOps(commands)
 	if slices.Contains(ops, nodeCommandLadderClose) || !slices.Contains(ops, nodeCommandLadderFence) {
 		t.Fatalf("a frozen binding on the former node must be fenced without closing, got %v", ops)
+	}
+}
+
+type ladderOwnershipReadFault struct {
+	fleet.JobStore
+	next atomic.Bool
+	err  error
+}
+
+func (s *ladderOwnershipReadFault) Get(ctx context.Context, job string) (map[string]any, error) {
+	if s.next.Swap(false) {
+		return nil, s.err
+	}
+	return s.JobStore.Get(ctx, job)
+}
+
+func TestEscalateAuthorLadderCloseKeepsBindingWhenOwnershipReadIsUnavailable(t *testing.T) {
+	for _, mode := range []string{"direct", "owed"} {
+		for _, fault := range []struct {
+			name string
+			err  error
+		}{
+			{"read failure", errors.New("temporary job read failure")},
+			{"missing record", fleet.ErrJobNotFound},
+		} {
+			t.Run(mode+"/"+fault.name, func(t *testing.T) {
+				f := newLadderCloseFixture(t, "pw-task-owner-unavailable", true)
+				if mode == "owed" {
+					f.update(func() { f.paneStatus = "working" })
+					if got := f.call(t, 0); got.Code != deferredCode {
+						t.Fatalf("setup: want a deferred step, got %+v", got)
+					}
+					f.update(func() { f.paneStatus = "" })
+				}
+				f.stageBoundCompletedSuccessor(t)
+				next := f.job + "-l1"
+				stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.hub.now = func() time.Time { return stage.Created }
+				store := &ladderOwnershipReadFault{JobStore: f.jobs, err: fault.err}
+				newApp := f.hub.spawnNewApp
+				f.hub.spawnNewApp = func(out, errout io.Writer) (*fleet.App, error) {
+					app, err := newApp(out, errout)
+					if err == nil {
+						app.JobStore = store
+					}
+					return app, err
+				}
+				reply := f.extraReply
+				f.extraReply = func(op string, command map[string]json.RawMessage) map[string]any {
+					if op == nodeCommandPaneCapture {
+						store.next.Store(true)
+					}
+					return reply(op, command)
+				}
+				got, commands := f.escalate(t, nil)
+				ops := commandOps(commands)
+				if got.Code != "pending" || slices.Contains(ops, nodeCommandLadderClose) || slices.Contains(ops, nodeCommandLadderFence) {
+					t.Fatalf("unavailable ownership must leave the stage pending without close or fence, got %+v ops=%v", got, ops)
+				}
+				kept, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+				if err != nil || kept.Status != "staged" || *stagedLadderClose(kept) != *stagedLadderClose(stage) {
+					t.Fatalf("the frozen close must survive the unavailable read, got %+v err=%v", kept, err)
+				}
+				f.extraReply = reply
+				f.answer = nodeLadderClosed
+				if got, _ := f.escalate(t, &placedAnywhere); got.Code != "" || got.Job != next {
+					t.Fatalf("the original stage must land after ownership is readable, got %+v", got)
+				}
+			})
+		}
 	}
 }

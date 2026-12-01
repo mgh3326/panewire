@@ -41,8 +41,8 @@ func (h *HubServer) ladderCloseCandidate(ctx context.Context, holder hubSpawnTas
 	if !h.nodeHasCapability(machine, hubCapabilityLadderClose) {
 		return nil
 	}
-	epoch, allowed := h.ladderCloseOwnerEpoch(holder.Job, machine, record)
-	if !allowed || epoch == 0 && !h.nodeHasCapability(machine, hubCapabilityLadderCloseRecovery) {
+	epoch, allowed, err := h.ladderCloseOwnerEpoch(holder.Job, machine, record)
+	if err != nil || !allowed || epoch == 0 && !h.nodeHasCapability(machine, hubCapabilityLadderCloseRecovery) {
 		return nil
 	}
 	statusID, idErr := fleet.NewRequestID()
@@ -64,32 +64,47 @@ func (h *HubServer) ladderCloseCandidate(ctx context.Context, holder hubSpawnTas
 
 // ladderCloseOwnerEpoch accepts a receipt fallback only when the hub has no
 // recorded epoch and none of its sources contradicts the holder node.
-func (h *HubServer) ladderCloseOwnerEpoch(jobID, machine string, record map[string]any) (uint64, bool) {
+func (h *HubServer) ladderCloseOwnerEpoch(jobID, machine string, record map[string]any) (epoch uint64, allowed bool, err error) {
 	owner, _, err := fleet.JobOwnerFromRecord(record)
-	if err != nil || owner.Node != "" && owner.Node != machine {
-		return 0, false
+	if err != nil {
+		return 0, false, err
 	}
-	epoch := owner.Epoch
+	if owner.Node != "" && owner.Node != machine {
+		return 0, false, nil
+	}
+	epoch = owner.Epoch
 	if h.ownerTransferDir != "" {
 		assignment, found, err := h.ownerAssignment(jobID)
-		if err != nil || found && (assignment.Node != machine || epoch != 0 && assignment.Epoch != epoch) {
-			return 0, false
+		if err != nil {
+			return 0, false, err
 		}
 		if found {
+			if assignment.Node != machine {
+				return 0, false, nil
+			}
+			if epoch != 0 && assignment.Epoch != epoch {
+				return 0, false, errors.New("job record and assignment disagree on ownership epoch")
+			}
 			epoch = assignment.Epoch
 		}
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if job := h.jobs[jobID]; job != nil {
-		if job.Reassigning || job.Node != machine || epoch != 0 && job.Epoch != 0 && job.Epoch != epoch {
-			return 0, false
+		if job.Reassigning {
+			return 0, false, errors.New("job reassignment is in progress")
+		}
+		if job.Node != machine {
+			return 0, false, nil
+		}
+		if epoch != 0 && job.Epoch != 0 && job.Epoch != epoch {
+			return 0, false, errors.New("active job and durable owner disagree on ownership epoch")
 		}
 		if epoch == 0 {
 			epoch = job.Epoch
 		}
 	}
-	return epoch, true
+	return epoch, true, nil
 }
 
 func ladderCloseArgs(job string, b fleet.LadderCloseBinding) nodeLadderCloseArgs {
@@ -122,25 +137,30 @@ func (h *HubServer) closeStepLadder(ctx context.Context, holder hubSpawnTask, na
 	}
 	defer unlock()
 	record, found, err := h.readJobRecord(ctx, holder.Job)
-	if err == nil && found {
-		epoch, allowed := h.ladderCloseOwnerEpoch(holder.Job, bound.Node, record)
-		if allowed && (epoch == 0 || epoch == bound.Epoch) {
-			if deferral != nil && deferral.windowElapsed(h.now()) {
-				return ladderVerdict{}, true
-			}
-			stored, err := h.inbox.store.bindStagedClose(ctx, stage.Request.RequestID, bound)
-			if err != nil || stored.Protocol != fleet.LadderCloseProtocolV1 || stored != bound {
-				return ladderVerdict{}, true
-			}
-			return h.askLadderClose(ctx, holder.Job, stored, deferral != nil), false
-		}
-	}
-	if stagedLadderClose(stage) == nil {
+	if err != nil || !found {
 		return ladderVerdict{}, true
 	}
-	verdict, _ = h.stagedCloseVerdict(ctx, stage, deferral != nil)
-	return verdict, false
-
+	epoch, allowed, err := h.ladderCloseOwnerEpoch(holder.Job, bound.Node, record)
+	if err != nil {
+		return ladderVerdict{}, true
+	}
+	if !allowed || epoch != 0 && epoch != bound.Epoch {
+		// A confirmed change can settle a saved request on the former node.
+		// A request-scoped fence leaves later requests against the pane eligible.
+		if stagedLadderClose(stage) == nil || !h.nodeHasCapability(bound.Node, hubCapabilityLadderCloseRecovery) {
+			return ladderVerdict{}, true
+		}
+		verdict, _ = h.stagedCloseVerdict(ctx, stage, true)
+		return verdict, false
+	}
+	if deferral != nil && deferral.windowElapsed(h.now()) {
+		return ladderVerdict{}, true
+	}
+	stored, err := h.inbox.store.bindStagedClose(ctx, stage.Request.RequestID, bound)
+	if err != nil || stored.Protocol != fleet.LadderCloseProtocolV1 || stored != bound {
+		return ladderVerdict{}, true
+	}
+	return h.askLadderClose(ctx, holder.Job, stored, deferral != nil), false
 }
 
 // unresolved reports a verdict that does not say the pane is closed or kept.
