@@ -34,52 +34,106 @@ func stagedLadderClose(stage hubSpawnTask) *fleet.LadderCloseBinding {
 	return stage.Request.LadderStep.Close
 }
 
-// ladderCloseCandidate is the binding a stage with none takes: nil when the node
-// does not advertise ladder_close_v1 (or K cannot be built now); nothing has
-// been sent and the step retries.
-func (h *HubServer) ladderCloseCandidate(ctx context.Context, holder hubSpawnTask, name string, row nodeAgentRow, record map[string]any) *fleet.LadderCloseBinding {
+// ladderCloseCandidate is the binding a stage with none takes: nil when the
+// node does not advertise ladder_close_v1, the durable owner is not proven, or
+// K cannot be built now; nothing has been sent and the step retries.
+//
+// An owed step's first dispatch needs both extensions (hk 7934): without the
+// deadline and the request-scoped fence the hub binds nothing, sends no acting
+// frame and keeps the existing pending and unbound-expiry paths.
+func (h *HubServer) ladderCloseCandidate(ctx context.Context, holder hubSpawnTask, name string, row nodeAgentRow, record map[string]any, deferral *ladderDeferral) *fleet.LadderCloseBinding {
 	machine := spawnHolderHost(holder)
 	if !h.nodeHasCapability(machine, hubCapabilityLadderClose) {
 		return nil
 	}
-	epoch := h.ladderCloseOwnerEpoch(holder.Job, machine, record)
+	if deferral != nil && (!h.nodeHasCapability(machine, hubCapabilityLadderDeadline) || !h.nodeHasCapability(machine, hubCapabilityLadderRecovery)) {
+		return nil
+	}
+	epoch, ok := h.ladderCloseOwner(ctx, holder.Job, machine, record)
+	if !ok {
+		return nil
+	}
 	statusID, idErr := fleet.NewRequestID()
 	requestID, requestErr := fleet.NewRequestID()
 	var status nodeCloseOpStatusResult
-	if epoch == 0 || idErr != nil || requestErr != nil || !h.nodeCall(ctx, machine, nodeCommandPaneCloseStatus, nodeCloseOpRefArgs{RequestID: statusID, Job: holder.Job}, spawnHeldPaneActWait, &status) {
+	if idErr != nil || requestErr != nil || !h.nodeCall(ctx, machine, nodeCommandPaneCloseStatus, nodeCloseOpRefArgs{RequestID: statusID, Job: holder.Job}, spawnHeldPaneActWait, &status) {
 		return nil
 	}
 	bound := &fleet.LadderCloseBinding{Protocol: fleet.LadderCloseProtocolV1, RequestID: requestID, Node: machine, Epoch: epoch, Attempt: status.Attempt,
 		Pane: row.PaneID, Name: name, AgentStatus: row.AgentStatus, Cwd: row.Cwd, AllowUnnamed: row.Name == ""}
+	if deferral != nil {
+		cutoff := deferral.deadline().UnixMilli()
+		bound.ActBeforeMS = &cutoff
+		bound.RequestOnly = true
+	}
 	if !validNodeLadderCloseArgs(ladderCloseArgs(holder.Job, *bound)) {
 		return nil
 	}
 	return bound
 }
 
-// ladderCloseOwnerEpoch uses the durable HK owner when the active-job cache
-// is empty after restart. A node status reply only supplies the attempt ID.
-func (h *HubServer) ladderCloseOwnerEpoch(jobID, machine string, record map[string]any) uint64 {
-	owner, _, err := fleet.JobOwnerFromRecord(record)
-	if err != nil || owner.Node != "" && owner.Node != machine {
-		return 0
+// ladderCloseOwner proves the durable owner a first ladder close may act for
+// (hk 7934). A fresh positive HK owner is the one source; a saved assignment
+// must agree when one exists, and only a completed author may fall back to its
+// ended assignment. A receipt, the active-job cache alone, a missing or
+// partial owner, an unresolved transfer intent and any read error authorise
+// nothing, so the step stays pending.
+func (h *HubServer) ladderCloseOwner(ctx context.Context, jobID, machine string, record map[string]any) (uint64, bool) {
+	owner, supported, err := fleet.JobOwnerFromRecord(record)
+	if err != nil {
+		return 0, false
 	}
-	epoch := owner.Epoch
-	h.mu.Lock()
-	if job := h.jobs[jobID]; job != nil {
-		if job.Reassigning || job.Node != machine || epoch != 0 && job.Epoch != epoch {
-			h.mu.Unlock()
-			return 0
+	completed := escalateAuthorStr(record, "state") == "completed"
+	var epoch uint64
+	switch {
+	case supported && owner.Node != "":
+		if owner.Epoch == 0 || owner.Node != machine {
+			return 0, false
 		}
-		epoch = job.Epoch
+		epoch = owner.Epoch
+	case !completed:
+		return 0, false
 	}
+	pending, err := h.hasPendingOwnerTransfer(jobID)
+	if err != nil || pending {
+		return 0, false
+	}
+	assignment, held, err := h.ownerAssignment(jobID)
+	if err != nil {
+		return 0, false
+	}
+	if held {
+		if assignment.Epoch == 0 || assignment.Node != machine {
+			return 0, false
+		}
+		if epoch != 0 {
+			if assignment.Ended || assignment.Epoch != epoch {
+				return 0, false
+			}
+		} else {
+			if !assignment.Ended {
+				return 0, false
+			}
+			epoch = assignment.Epoch
+		}
+	}
+	if epoch == 0 {
+		return 0, false
+	}
+	// The cache never supplies the epoch; when it knows the job it must agree
+	// with the durable proof, and a reassignment in progress vetoes the bind.
+	h.mu.Lock()
+	job := h.jobs[jobID]
 	h.mu.Unlock()
-	return epoch
+	if job != nil && (job.Reassigning || job.Node != machine || job.Epoch != epoch) {
+		return 0, false
+	}
+	return epoch, true
 }
 
 func ladderCloseArgs(job string, b fleet.LadderCloseBinding) nodeLadderCloseArgs {
 	return nodeLadderCloseArgs{RequestID: b.RequestID, Job: job, Node: b.Node, Epoch: b.Epoch, Attempt: b.Attempt, PaneID: b.Pane,
-		Name: b.Name, AgentStatus: b.AgentStatus, Cwd: b.Cwd, AllowUnnamed: b.AllowUnnamed}
+		Name: b.Name, AgentStatus: b.AgentStatus, Cwd: b.Cwd, AllowUnnamed: b.AllowUnnamed, ActBeforeMS: b.ActBeforeMS}
 }
 
 // askLadderClose sends pane.ladder_close with the frozen K. The node answers a
@@ -92,36 +146,130 @@ func (h *HubServer) askLadderClose(ctx context.Context, job string, b fleet.Ladd
 	return ladderVerdict{state: result.State, reason: result.Reason, answered: true}
 }
 
+// askLadderCloseBefore sends pane.ladder_close under the binding's frozen
+// cutoff (hk 7934). A binding without one keeps the ordinary send. No readable
+// answer, or a frame the deadline admission refused, comes back
+// ladderDispatchUnanswered: the caller must settle the committed binding
+// through its nonacting fence instead of inferring a verdict from the send.
+func (h *HubServer) askLadderCloseBefore(ctx context.Context, job string, b fleet.LadderCloseBinding) (ladderVerdict, ladderDispatch) {
+	if b.ActBeforeMS == nil {
+		return h.askLadderClose(ctx, job, b), ladderDispatchVerdict
+	}
+	raw, err := json.Marshal(ladderCloseArgs(job, b))
+	if err != nil {
+		return ladderVerdict{}, ladderDispatchRetry
+	}
+	pending, id, state, sent := h.sendNodeCommandActBefore(ctx, b.Node, nodeCommandLadderClose, raw, *b.ActBeforeMS)
+	if !sent {
+		if state == hubNodeCommandInvalidArgs {
+			return ladderVerdict{}, ladderDispatchRetry
+		}
+		return ladderVerdict{}, ladderDispatchUnanswered
+	}
+	defer h.forgetNodeCommand(id)
+	select {
+	case reply := <-pending.done:
+		var result nodeLadderCloseResult
+		if reply.Error != "" || json.Unmarshal(reply.Result, &result) != nil || !validNodeLadderCloseResult(result) {
+			return ladderVerdict{}, ladderDispatchUnanswered
+		}
+		return ladderVerdict{state: result.State, reason: result.Reason, answered: true}, ladderDispatchVerdict
+	case <-ctx.Done():
+		// An admitted frame keeps writing after the caller's deadline
+		// (hub_writer.go), so this may already have closed the pane.
+		return ladderVerdict{}, ladderDispatchUnanswered
+	}
+}
+
 type ladderDispatch int
 
 const (
 	ladderDispatchVerdict ladderDispatch = iota
 	ladderDispatchRetry
 	ladderDispatchExpired
+	// ladderDispatchUnanswered means the binding is committed and an acting
+	// frame may exist with no readable verdict. Recovery reads it through the
+	// binding's fence; it never captures or sends another acting close.
+	ladderDispatchUnanswered
 )
 
-// closeStepLadder saves the screen, freezes the binding, and sends the close.
-// An owed stage's first binding is saved only while its deadlines allow it.
-func (h *HubServer) closeStepLadder(ctx context.Context, holder hubSpawnTask, name string, row nodeAgentRow, stage hubSpawnTask, bound fleet.LadderCloseBinding, deferral *ladderDeferral) (ladderVerdict, ladderDispatch) {
-	captured := h.captureHeldPane(ctx, bound.Node, name, row)
-	var expired func() bool
-	if deferral != nil && stagedLadderClose(stage) == nil {
-		expired = func() bool { return deferral.unboundStageExpired(stage, h.now()) }
-		if expired() {
-			return ladderVerdict{}, ladderDispatchExpired
+// closeStepLadder saves the screen, commits the binding at the first-bind
+// boundary, and sends the close. Capture and the node status read stay outside
+// the job lock; the store commit, the owner reread and the deadline sample run
+// inside it. An owed stage's first binding is saved only while its deadlines
+// allow it, and it carries the original cutoff and the negotiated fence mode.
+func (h *HubServer) closeStepLadder(ctx context.Context, holder hubSpawnTask, name string, row nodeAgentRow, stage hubSpawnTask, candidate fleet.LadderCloseBinding, deferral *ladderDeferral) (hubSpawnTask, ladderVerdict, ladderDispatch) {
+	if !h.captureHeldPane(ctx, candidate.Node, name, row) {
+		return stage, ladderVerdict{state: nodeLadderRefused, reason: "capture_failed", answered: true}, ladderDispatchVerdict
+	}
+	stored, dispatch := h.commitLadderClose(ctx, holder, stage, candidate, deferral)
+	if dispatch != ladderDispatchVerdict {
+		return stage, ladderVerdict{}, dispatch
+	}
+	if h.ladderAfterBind != nil {
+		h.ladderAfterBind()
+	}
+	bound, err := h.inbox.store.spawnTask(ctx, stage.Request.RequestID)
+	if err != nil || stagedLadderClose(bound) == nil {
+		return stage, ladderVerdict{}, ladderDispatchRetry
+	}
+	// The first binding wins. A binding another invocation committed is not
+	// this invocation's fresh one: recover it, never send an acting close.
+	if stored.RequestID != candidate.RequestID {
+		return bound, ladderVerdict{}, ladderDispatchUnanswered
+	}
+	verdict, dispatch := h.askLadderCloseBefore(ctx, holder.Job, stored)
+	return bound, verdict, dispatch
+}
+
+// commitLadderClose is the first-bind boundary (hk 7934): under the same
+// per-job lock reassignment admission takes, it rereads the durable owner and
+// the transfer state, refuses while another close action owns the job,
+// rechecks the owed deadlines, and commits the binding before any dispatch.
+// The lock ends here: the row, not the in-memory lock, protects the operation
+// across timeouts and restarts, and the caller's end and activation code can
+// take the lock again.
+func (h *HubServer) commitLadderClose(ctx context.Context, holder hubSpawnTask, stage hubSpawnTask, candidate fleet.LadderCloseBinding, deferral *ladderDeferral) (fleet.LadderCloseBinding, ladderDispatch) {
+	if h.ladderBeforeBind != nil {
+		h.ladderBeforeBind()
+	}
+	unlock, err := h.poolActionLocks.lock(ctx, holder.Job)
+	if err != nil {
+		return fleet.LadderCloseBinding{}, ladderDispatchRetry
+	}
+	defer unlock()
+	record, exists, err := h.readJobRecord(ctx, holder.Job)
+	if err != nil || !exists {
+		return fleet.LadderCloseBinding{}, ladderDispatchRetry
+	}
+	machine := spawnHolderHost(holder)
+	epoch, ok := h.ladderCloseOwner(ctx, holder.Job, machine, record)
+	if !ok || epoch != candidate.Epoch {
+		return fleet.LadderCloseBinding{}, ladderDispatchRetry
+	}
+	if h.inbox != nil {
+		if id, err := h.inbox.store.poolActionOwns(ctx, holder.Job); err != nil || id != "" {
+			return fleet.LadderCloseBinding{}, ladderDispatchRetry
 		}
 	}
-	if !captured {
-		return ladderVerdict{state: nodeLadderRefused, reason: "capture_failed", answered: true}, ladderDispatchVerdict
+	expired := func() bool {
+		if deferral == nil {
+			return false
+		}
+		now := h.now()
+		return !now.Before(deferral.deadline()) || !now.Before(stage.Deadline)
 	}
-	stored, err := h.inbox.store.bindStagedCloseBeforeExpiry(ctx, stage.Request.RequestID, bound, expired)
+	if expired() {
+		return fleet.LadderCloseBinding{}, ladderDispatchExpired
+	}
+	stored, err := h.inbox.store.bindStagedCloseBeforeExpiry(ctx, stage.Request.RequestID, candidate, expired)
 	if errors.Is(err, errStagedCloseExpired) {
-		return ladderVerdict{}, ladderDispatchExpired
+		return fleet.LadderCloseBinding{}, ladderDispatchExpired
 	}
 	if err != nil || stored.Protocol != fleet.LadderCloseProtocolV1 {
-		return ladderVerdict{}, ladderDispatchRetry
+		return fleet.LadderCloseBinding{}, ladderDispatchRetry
 	}
-	return h.askLadderClose(ctx, holder.Job, stored), ladderDispatchVerdict
+	return stored, ladderDispatchVerdict
 }
 
 // unresolved reports a verdict that does not say the pane is closed or kept.
@@ -212,6 +360,16 @@ func (h *HubServer) sendNodeCommandLadderFence(ctx context.Context, machine stri
 func (h *HubServer) stagedCloseVerdict(ctx context.Context, stage hubSpawnTask) (ladderVerdict, error) {
 	bound := stagedLadderClose(stage)
 	if bound != nil && bound.Protocol == fleet.LadderCloseProtocolV1 {
+		if bound.RequestOnly {
+			// A scoped binding is read through its request tombstone only. A
+			// node that can no longer answer it keeps the stage unresolved; a
+			// K-wide tombstone here would prevent the same-K restage.
+			verdict, dispatch := h.fenceLadderCloseRequest(ctx, stage.Request.LadderStep.Parent, *bound)
+			if !dispatch.selected {
+				return ladderVerdict{}, nil
+			}
+			return verdict, nil
+		}
 		return h.fenceLadderClose(ctx, stage, *bound), nil
 	}
 	if bound != nil && bound.Protocol == fleet.LadderCloseProtocolMarker {

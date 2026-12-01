@@ -1285,6 +1285,39 @@ func (s *laneInboxStore) latestLadderSpawnForJob(parent context.Context, job str
 	return scanSpawnTask(s.db.QueryRowContext(ctx, s.q(`SELECT `+spawnTaskColumns+` FROM spawn_operations WHERE job=? AND replaced_reason<>? ORDER BY created_ms DESC,request_id DESC LIMIT 1`), job, ladderCheckoutStaleReason))
 }
 
+// boundLadderStageForParent reads the staged ladder successor of parent whose
+// close binding is committed (hk 7934). It is the durable interlock ownership
+// transfer checks under the per-job lock: while a bound close can still act,
+// the job cannot move. An unreadable staged row is an error, so every caller
+// fails closed.
+func (s *laneInboxStore) boundLadderStageForParent(parent context.Context, job string) (hubSpawnTask, bool, error) {
+	successor, _, ok := escalateAuthorJob(job)
+	if !ok {
+		return hubSpawnTask{}, false, nil
+	}
+	ctx, done := s.op(parent)
+	defer done()
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+spawnTaskColumns+` FROM spawn_operations WHERE job=? AND status='staged' AND replaced_reason<>?`), successor, ladderCheckoutStaleReason)
+	if err != nil {
+		return hubSpawnTask{}, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		task, err := scanSpawnTask(rows)
+		if err != nil {
+			return hubSpawnTask{}, false, err
+		}
+		id := task.Request.LadderStep
+		if id == nil || id.Parent != job {
+			return hubSpawnTask{}, false, errors.New("unreadable staged ladder successor")
+		}
+		if id.Close != nil {
+			return task, true, nil
+		}
+	}
+	return hubSpawnTask{}, false, rows.Err()
+}
+
 // hasStaleLadderSpawn makes the non-owed refusal replayable for its original
 // step. Later rounds are free to use the released reservation.
 func (s *laneInboxStore) hasStaleLadderSpawn(parent context.Context, job string, request hubEscalateAuthorRequest) (bool, error) {

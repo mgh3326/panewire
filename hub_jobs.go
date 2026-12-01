@@ -784,6 +784,14 @@ func (h *HubServer) reassignJob(jobID, to string) (hubJobEventPayload, error) {
 		if id != "" {
 			return hubJobEventPayload{}, fmt.Errorf("job %s cannot be reassigned: close action %s is pending or awaiting terminal job state, pane release or its hand-over successor", jobID, id)
 		}
+		// The committed ladder binding is the durable interlock: while a bound
+		// close can still act, the ownership transfer waits (hk 7934). The
+		// lookup fails closed on an unreadable staged row.
+		if _, bound, err := h.inbox.store.boundLadderStageForParent(ctx, jobID); err != nil {
+			return hubJobEventPayload{}, fmt.Errorf("job %s cannot be reassigned: ladder close store unavailable", jobID)
+		} else if bound {
+			return hubJobEventPayload{}, fmt.Errorf("job %s cannot be reassigned: a bound ladder close can still act", jobID)
+		}
 	}
 	h.mu.Lock()
 	job = h.jobs[jobID]

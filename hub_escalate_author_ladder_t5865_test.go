@@ -21,22 +21,44 @@ type ladderCloseFixture struct {
 	answer, fenceAnswer string
 	stageAtSend         *fleet.LadderCloseBinding
 	closeArgs           nodeLadderCloseArgs
+	// closeRecord is the K record the fake node keeps after answerLadderClose,
+	// so a later fence reads what a real node's journal would hold.
+	closeRecord string
+	// closeReason is the refusal reason the fake node answers; empty keeps the
+	// pane-changed reason.
+	closeReason string
+	// statusFailed makes the node's close-status read unreadable.
+	statusFailed bool
+	// captureFails makes the screen save fail before any binding.
+	captureFails bool
 }
 
 func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseFixture {
 	t.Helper()
-	f := &ladderCloseFixture{escalateFixture: newEscalateFixture(t, job), fenceAnswer: nodeLadderFenced}
+	f := &ladderCloseFixture{escalateFixture: newEscalateFixture(t, job)}
 	f.hub.mu.Lock()
-	f.hub.nodes["machine-a"].capabilities = map[string]bool{hubCapabilityCloseQuestion: true, hubCapabilityLadderClose: capable}
+	f.hub.nodes["machine-a"].capabilities = map[string]bool{hubCapabilityCloseQuestion: true, hubCapabilityLadderClose: capable,
+		hubCapabilityLadderDeadline: capable, hubCapabilityLadderRecovery: capable}
 	f.hub.jobs[job] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: job, Epoch: 3}, Node: "machine-a"}
 	f.hub.mu.Unlock()
+	f.setDurableOwner(job, "machine-a", 3)
 	f.extraReply = func(op string, command map[string]json.RawMessage) map[string]any {
 		switch op {
 		case nodeCommandPaneCloseStatus:
+			if f.statusFailed {
+				return map[string]any{"error": "journal_failed"}
+			}
 			return map[string]any{"result": nodeCloseOpStatusResult{State: nodeCloseOpNone, Attempt: "attempt-1"}}
 		case nodeCommandLadderClose:
 			f.mu.Lock()
 			_ = json.Unmarshal(command["args"], &f.closeArgs)
+			if f.answer == "" || f.answer == "none" {
+				// The frame was admitted but its reply is unreadable: the node's
+				// intent record exists, so a fence reads closing/unknown.
+				f.closeRecord = nodeLadderUnknown
+			} else if f.answer != nodeLadderRefused && f.answer != nodeLadderFenced {
+				f.closeRecord = f.answer
+			}
 			f.mu.Unlock()
 			if stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), job+"-l1"); err == nil {
 				f.stageAtSend = stagedLadderClose(stage)
@@ -46,14 +68,27 @@ func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseF
 			}
 			result := nodeLadderCloseResult{State: f.answer}
 			if f.answer == nodeLadderRefused {
-				result.Reason = nodePaneChanged
+				result.Reason = firstNonempty(f.closeReason, nodePaneChanged)
 			}
 			return map[string]any{"result": result}
+		case nodeCommandPaneCapture:
+			if f.captureFails {
+				return map[string]any{"error": "capture_failed"}
+			}
 		case nodeCommandLadderFence:
 			if f.fenceAnswer == "none" {
 				return map[string]any{"error": "journal_failed"}
 			}
-			return map[string]any{"result": nodeLadderCloseResult{State: f.fenceAnswer}}
+			f.mu.Lock()
+			state := f.fenceAnswer
+			if state == "" {
+				state = f.closeRecord
+			}
+			f.mu.Unlock()
+			if state == "" {
+				state = nodeLadderFenced
+			}
+			return map[string]any{"result": nodeLadderCloseResult{State: state}}
 		}
 		return nil
 	}
@@ -284,6 +319,15 @@ func TestEscalateAuthorLadderCloseRequiresAvailableOwnership(t *testing.T) {
 				f.hub.jobs[f.job] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: f.job, Epoch: 4}, Node: "machine-b"}
 			}
 			f.hub.mu.Unlock()
+			if source == "missing owner" {
+				// hk 7934: the durable owner is the proof, so "missing" now
+				// means the job record carries none, not only that the hub's
+				// in-memory cache forgot it.
+				f.jobs.mu.Lock()
+				delete(f.jobs.records[f.job], "owner_node")
+				delete(f.jobs.records[f.job], "owner_epoch")
+				f.jobs.mu.Unlock()
+			}
 			if source == "job record" || source == "malformed job record" {
 				f.jobs.mu.Lock()
 				f.jobs.records[f.job]["owner_node"] = "machine-b"

@@ -164,6 +164,7 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 	jobs := &quotaJobs{records: map[string]map[string]any{job: {
 		"state": "spawned", "profile": "sonnet", "effort": "high", "pool": "claude",
 		"family": "anthropic", "model": "sonnet-m", "owner_lane": "parent", "task_id": "42",
+		"owner_node": "machine-a", "owner_epoch": float64(1),
 	}}}
 	var fx *escalateFixture
 	hub.spawnNewApp = func(out, errout io.Writer) (*fleet.App, error) {
@@ -191,6 +192,10 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 	node := t14Node(t, hub, server, true)
 	hub.mu.Lock()
 	hub.nodes["machine-a"].capabilities[hubCapabilityLadderClose] = true
+	// A current node advertises both ladder extensions, so an owed step can
+	// bind its timed, scoped close (hk 7934).
+	hub.nodes["machine-a"].capabilities[hubCapabilityLadderDeadline] = true
+	hub.nodes["machine-a"].capabilities[hubCapabilityLadderRecovery] = true
 	hub.jobs[first] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: first, Epoch: 1}, Node: "machine-a"}
 	if predecessor != "" {
 		hub.jobs[job] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: job, Epoch: 1}, Node: "machine-a"}
@@ -211,7 +216,7 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 		if successor == nil {
 			successor = escalateSuccessorRequest
 		}
-		jobs.records[predecessor] = map[string]any{"state": "lost", "end_reason": "quota_stop pool=claude handed_over_to=" + job, "profile": "sonnet", "effort": "high", "pool": "claude", "family": "anthropic", "owner_lane": "parent", "task_id": "42"}
+		jobs.records[predecessor] = map[string]any{"state": "lost", "end_reason": "quota_stop pool=claude handed_over_to=" + job, "profile": "sonnet", "effort": "high", "pool": "claude", "family": "anthropic", "owner_lane": "parent", "task_id": "42", "owner_node": "machine-a", "owner_epoch": float64(1)}
 		held, _, err = hub.inbox.store.claimHandoverSuccessor(t.Context(), successor(job, predecessor), job, "parent", held.Request.RequestID, predecessor, time.Now())
 		if err != nil {
 			t.Fatal(err)
@@ -250,6 +255,18 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 		<-done
 	})
 	return f
+}
+
+// setDurableOwner writes the durable HK owner a ladder close must prove
+// (hk 7934). A fixture that stages a close without a real hk server keeps the
+// record's owner in step with the hub's job epoch.
+func (f *escalateFixture) setDurableOwner(job, node string, epoch uint64) {
+	f.jobs.mu.Lock()
+	defer f.jobs.mu.Unlock()
+	if record := f.jobs.records[job]; record != nil {
+		record["owner_node"] = node
+		record["owner_epoch"] = float64(epoch)
+	}
 }
 
 // boundJob is the job hk's task names: the author until a successor has been

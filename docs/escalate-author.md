@@ -226,6 +226,45 @@ that does not settle it keeps the stage, files the decision event and answers
 author reads the K from the node through the fence (never `pane.ladder_close`,
 which would run a close the node has no record of) instead of reading the marker.
 
+## Close authority and bound recovery (hk 7934)
+
+The first acting close is admitted only for the current durable hub owner. The
+rule, its decision table and its invariants are in the split consult
+(`hk:doc reports/consult-7762-split/sha256/42378023049569fe7432281c3cfdacf58785008bb2289e5c8c480a8c745b6e41.md`,
+PR 3) and task hk 7934; this section records where the hub enforces them.
+
+- **Owner proof.** A fresh, positive HK owner is the only source of the epoch.
+  A saved assignment must agree when one exists, and only a completed author
+  may fall back to its ended assignment. A receipt, the active-job cache alone,
+  a partial or unreadable owner, an unresolved transfer intent and any read
+  error authorise nothing, and the step stays pending. The cache never supplies
+  an epoch; when it knows the job it must agree.
+- **First-bind boundary.** Capture and ordinary preparation stay outside the
+  per-job action lock. Under it the hub rereads the owner and transfer state,
+  refuses while another close action owns the job, rechecks the owed deadlines
+  and commits the binding before dispatch. The lock order is `ladderMu → job
+  action lock → h.mu`, and the job lock ends before the existing end and
+  activation code.
+- **Transfer interlock.** Reassignment admission, under the same per-job lock,
+  refuses while any staged ladder successor of the job carries a committed
+  binding, and fails closed when that row cannot be read. The binding is the
+  durable interlock across timeouts and restarts; settling it through its fence
+  unblocks the transfer.
+- **Timed, scoped first dispatch.** An owed first dispatch requires both the
+  deadline and request-fence capabilities, persists the original cutoff and the
+  scoped mode on the binding, and passes the cutoff to the hub's admission and
+  the node's final first-close gate. A missing extension, a downgrade or a
+  refused admission sends no acting frame and never strips the cutoff.
+- **Bound recovery never acts.** A committed binding is settled through its own
+  nonacting fence: the request-scoped fence for a scoped binding, the K-wide
+  fence for a pre-cutover one; recovery never captures the screen or sends
+  another close. A scoped fence that proves nothing acted withdraws an owed
+  stage and restores a live holder's role in one transaction, keeping the
+  original window and cutoff so a clean idle can restage the same K. At or
+  after the owed cutoff a committed binding ends as a bound refusal: it never
+  becomes `deferred_expired`, which belongs to a step with no committed
+  binding.
+
 ## Releasing an unresolved stage (hk 6115)
 
 `panewire hub ladder release STAGE_REQUEST_ID --reason TEXT` (operator token

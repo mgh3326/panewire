@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/fleet"
 )
 
 // Deferred ladder steps (hk 7483; docs/escalate-author.md §Deferred steps).
@@ -365,8 +367,54 @@ func (h *HubServer) withdrawExpiredOwedStage(ctx context.Context, deferral ladde
 	return h.withdrawUnboundOwedStage(ctx, deferral, stage, previousHolder, roleKey, deferReasonStageExpired)
 }
 
+// withdrawFencedBoundStage settles a scoped binding whose own request fence
+// proved that no acting close ran (hk 7934). A committed binding never becomes
+// deferred_expired: while the owed window is open the stage is withdrawn and
+// its role restored in the same transaction as the withdrawal note, so the
+// original window and cutoff stay and a clean idle restages the same K. At or
+// after the window's end the fence is a final refusal instead.
+func (h *HubServer) withdrawFencedBoundStage(ctx context.Context, app *fleet.App, request hubEscalateAuthorRequest, owner string, stage hubSpawnTask, bound fleet.LadderCloseBinding, deferral *ladderDeferral, previousID, roleKey string) (hubEscalateAuthorResult, error) {
+	// Explicit task supersession can discard a settled stage, whatever its
+	// verdict: the task moved to another job or closed.
+	if code, why := h.escalateAuthorTaskStop(ctx, app, request); code != "" {
+		if code == "pending" {
+			return hubEscalateAuthorResult{Code: code, Reason: why}, nil
+		}
+		if err := h.releaseStagedRow(ctx, stage.Request.RequestID, previousID, roleKey); err != nil {
+			return hubEscalateAuthorResult{}, fmt.Errorf("cannot cancel staged step: %w", err)
+		}
+		result, _ := h.escalateAuthorRefusal(ctx, request, owner, code, why, false)
+		if deferral != nil {
+			return h.settleOwedStep(ctx, *deferral, result)
+		}
+		return result, nil
+	}
+	if !bound.RequestOnly || deferral == nil {
+		if err := h.releaseStagedRow(ctx, stage.Request.RequestID, previousID, roleKey); err != nil {
+			return hubEscalateAuthorResult{}, fmt.Errorf("cannot cancel staged step: %w", err)
+		}
+		return h.escalateAuthorRefusal(ctx, request, owner, "pane_not_closed", "the author pane could not be closed", false)
+	}
+	if deferral.windowElapsed(h.now()) {
+		if err := h.releaseStagedRow(ctx, stage.Request.RequestID, previousID, roleKey); err != nil {
+			return hubEscalateAuthorResult{}, fmt.Errorf("cannot cancel staged step: %w", err)
+		}
+		return h.escalateAuthorRefusal(ctx, request, owner, "pane_not_closed", "the author pane could not be closed before the owed window ended", false)
+	}
+	reason := deferral.Reason
+	if !h.now().Before(stage.Deadline) {
+		reason = deferReasonStageExpired
+	}
+	result, err := h.withdrawUnboundOwedStage(ctx, *deferral, stage, previousID, roleKey, reason)
+	if err != nil {
+		return hubEscalateAuthorResult{}, err
+	}
+	return h.settleOwedStep(ctx, *deferral, result)
+}
+
 // withdrawUnboundOwedStage restores the role and notes why the step is still
-// owed in the same transaction. The caller has verified there is no binding.
+// owed in the same transaction. The caller has verified that no close can run
+// for the stage: it has no binding, or its request-scoped fence proved so.
 func (h *HubServer) withdrawUnboundOwedStage(ctx context.Context, deferral ladderDeferral, stage hubSpawnTask, previousHolder, roleKey, reason string) (hubEscalateAuthorResult, error) {
 	now := h.now().UnixMilli()
 	err := h.releaseStagedRowNoting(ctx, stage.Request.RequestID, previousHolder, roleKey, func(ctx context.Context, tx *sql.Tx) error {
