@@ -17,11 +17,12 @@ type Runner interface {
 	Run(context.Context, Command) Result
 }
 type Command struct {
-	Name  string
-	Args  []string
-	Input string
-	Env   []string
-	Dir   string
+	Name    string
+	Args    []string
+	Input   string
+	Env     []string
+	Dir     string
+	Timeout time.Duration
 }
 type Result struct {
 	Out, Err string
@@ -30,7 +31,10 @@ type Result struct {
 type ExecRunner struct{ Timeout time.Duration }
 
 func (r ExecRunner) Run(ctx context.Context, c Command) Result {
-	timeout := r.Timeout
+	timeout := c.Timeout
+	if timeout == 0 {
+		timeout = r.Timeout
+	}
 	if timeout == 0 {
 		timeout = 2 * time.Minute
 	}

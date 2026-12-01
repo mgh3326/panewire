@@ -2,7 +2,7 @@ name: panewire_hub
 desc: |
   Built with MySQL ${MYSQL_VERSION:-8.4} in CI (production is MySQL 26.10.0-cloud, CI is 8.4).
 
-  The hub's MySQL store: 34 tables in eight domains (viewpoints). Each table's comment says why it exists, its role, the store functions that read and write it (file.go:function), and its retention rule as the code has it. MySQL has no foreign keys here (hk 6128); the relations below name each join, lookup or sweep the code walks. Store-to-store copy (hub_store_copy.go) is a migration path and is not listed per table.
+  The hub's MySQL store: 35 tables in eight domains (viewpoints). Each table's comment says why it exists, its role, the store functions that read and write it (file.go:function), and its retention rule as the code has it. MySQL has no foreign keys here (hk 6128); the relations below name each join, lookup or sweep the code walks. Store-to-store copy (hub_store_copy.go) is a migration path and is not listed per table.
 
   Roles (one per table):
   - source of record: the row a fact is read from
@@ -14,7 +14,7 @@ desc: |
 
   | Domain (viewpoint) | Tables |
   |---|---|
-  | Lane inbox and digests | 7 |
+  | Lane inbox and digests | 8 |
   | Spawn operations | 5 |
   | Spawn notices, outboxes and placement records | 7 |
   | Supersede and pool actions | 4 |
@@ -489,6 +489,15 @@ comments:
       Retention: none: one row.
       Relations: none by design. singleton is always 1; nothing joins to it.
 
+  - table: hub_stop_nodes
+    tableComment: |
+      Why: identifies the node cohort that must reconnect for hub readiness.
+      Role: lock/fence/cursor.
+      Read: hub_ready.go:loadStopNodes consumes the prior cohort at startup.
+      Write: hub_ready.go:loadStopNodes marks the active instance; saveStopNodes atomically replaces the marker and node observations after a graceful stop.
+      Retention: each startup consumes the prior checkpoint.
+      Relations: none. The empty machine_id is reserved for the instance marker.
+
 # Domain viewpoints. Every table is in exactly one (lint: requireViewpoints).
 viewpoints:
   - id: inbox
@@ -500,6 +509,7 @@ viewpoints:
       - lane_inbox_batch_quarantine
       - lane_inbox_surfaces
       - drain_wake_lanes
+      - hub_stop_nodes
       - relay_stale_notice_rows
       - relay_stale_notice_lanes
   - id: spawn_ops

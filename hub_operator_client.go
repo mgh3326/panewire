@@ -30,6 +30,7 @@ var (
 // URL reaching the transport — fails closed.
 var hubOperatorAPIPaths = map[string]bool{
 	hubRestartGatePath:        true,
+	hubReadyNodesPath:         true,
 	"/v1/inbox":               true,
 	"/v1/inbox/count":         true,
 	"/v1/inbox/wait":          true,

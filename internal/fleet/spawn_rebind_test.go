@@ -428,7 +428,7 @@ func TestTakeoverFailureBeforeCommitKeepsParentBinding(t *testing.T) {
 			failed = true
 		}
 		if failed && c.Name == "herdr" && strings.Join(c.Args, " ") == "agent list" {
-			return Result{Out: `{"result":{"agents":[{"pane_id":"w:p1","name":"worker-a","agent":"cmd","agent_status":"idle","cwd":` + strconv.Quote(fx.s.CWD) + `,"state_change_seq":1}]}}`}
+			return Result{Out: `{"result":{"agents":[{"pane_id":"w:p1","name":"worker-a","agent":"cmd","agent_status":"idle","cwd":` + strconv.Quote(fx.s.CWD) + `,"state_change_seq":1,"agent_session":{"source":"herdr:cmd","agent":"cmd","kind":"id","value":"session-1"}}]}}`}
 		}
 		return original(c)
 	}

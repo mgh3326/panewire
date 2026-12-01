@@ -202,19 +202,9 @@ func runHubRestartGateCLI(args []string, stdout, stderr io.Writer, deps hubCLIDe
 
 func readHubRestartGate(deps hubCLIDeps) (restartGateResult, error) {
 	var result restartGateResult
-	token, err := loadHubTokenEnv(os.Getenv("PANEWIRE_HUB_TOKEN_ENV"))
-	if err != nil || token.MachineID != hubOperatorMachineID {
-		return result, fmt.Errorf("invalid operator token configuration")
-	}
-	var cf hubCFAccessEnv
-	if path := os.Getenv("PANEWIRE_HUB_CF_ENV"); path != "" {
-		if cf, err = loadHubCFAccessEnv(path); err != nil {
-			return result, fmt.Errorf("invalid Cloudflare Access configuration")
-		}
-	}
-	client, err := newHubOperatorClient(os.Getenv("PANEWIRE_HUB_URL"), token.Token, cf, deps, hubOperatorClientTimeout)
+	client, err := newConfiguredHubOperatorClient(deps)
 	if err != nil {
-		return result, fmt.Errorf("invalid hub URL configuration")
+		return result, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), hubOperatorClientTimeout)
 	defer cancel()
@@ -273,4 +263,22 @@ func printHubRestartGate(out io.Writer, result restartGateResult) error {
 	}
 	_, err := io.WriteString(out, text.String())
 	return err
+}
+
+func newConfiguredHubOperatorClient(deps hubCLIDeps) (*hubOperatorClient, error) {
+	token, err := loadHubTokenEnv(os.Getenv("PANEWIRE_HUB_TOKEN_ENV"))
+	if err != nil || token.MachineID != hubOperatorMachineID {
+		return nil, fmt.Errorf("invalid operator token configuration")
+	}
+	var cf hubCFAccessEnv
+	if path := os.Getenv("PANEWIRE_HUB_CF_ENV"); path != "" {
+		if cf, err = loadHubCFAccessEnv(path); err != nil {
+			return nil, fmt.Errorf("invalid Cloudflare Access configuration")
+		}
+	}
+	client, err := newHubOperatorClient(os.Getenv("PANEWIRE_HUB_URL"), token.Token, cf, deps, hubOperatorClientTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("invalid hub URL configuration")
+	}
+	return client, nil
 }

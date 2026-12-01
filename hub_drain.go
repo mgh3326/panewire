@@ -134,6 +134,11 @@ func (h *HubServer) Drain(timeout time.Duration) bool {
 	if !finished {
 		h.logger.Warn("hub drain budget spent; cutting work still in flight", "budget", timeout.String())
 	}
+	if h.inbox != nil {
+		if err := h.saveStopNodes(); err != nil {
+			h.logger.Error("hub stop node checkpoint failed", "error", err)
+		}
+	}
 	h.redialNodes()
 	return finished
 }

@@ -369,6 +369,9 @@ func parseHubAlertNodes(raw string, tokens map[string]string) (map[string]struct
 }
 
 func runHubCLI(args []string) int {
+	if len(args) > 0 && args[0] == "ready" {
+		return runHubReadyCLI(args[1:], os.Stdout, os.Stderr, hubCLIDeps{}, hubReadyInterval, hubReadyHealthURL, runHubReadyPlan)
+	}
 	if len(args) > 0 && args[0] == "restart-gate" {
 		return runHubRestartGateCLI(args[1:], os.Stdout, os.Stderr, hubCLIDeps{})
 	}
@@ -423,6 +426,12 @@ func runHubCLI(args []string) int {
 // maintenance loops and spawn workers run on their own context that ends after
 // the drain, so a dispatch in flight is not cancelled by the signal itself.
 func serveHub(ctx context.Context, hub *HubServer, listeners []net.Listener, drainTimeout time.Duration) int {
+	if hub.inbox != nil {
+		if err := hub.loadStopNodes(ctx); err != nil {
+			hub.logger.Error("hub stop node checkpoint unavailable", "error", err)
+			return ExitFailure
+		}
+	}
 	server := &http.Server{
 		Handler:           hub.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,

@@ -34,7 +34,7 @@ func TestHubStoreCopyOlderSourceReadsMissingTablesAsEmpty_t6486(t *testing.T) {
 	backend := &storeCopyDB{db: db, dialect: dialectSQLite, sqlite: true}
 	// Named here, not read from storeCopyOlderSourceTables, so dropping a table
 	// from that set cannot also drop it from this check.
-	for _, name := range []string{"supersede_lane_cause", "delivery_obligations", "delivery_incidents", "delivery_notice_slots", "delivery_reconciler_state"} {
+	for _, name := range []string{"supersede_lane_cause", "delivery_obligations", "delivery_incidents", "delivery_notice_slots", "delivery_reconciler_state", "hub_stop_nodes"} {
 		table, ok := storeCopyTableNamed(name)
 		if !ok {
 			t.Fatalf("%s is not a portable table", name)

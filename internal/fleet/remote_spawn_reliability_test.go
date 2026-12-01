@@ -294,7 +294,7 @@ func TestCodexTrustPromptFixtures(t *testing.T) {
 	}
 }
 
-func TestCodexTrustPromptStopsSpawnAndCleansResources(t *testing.T) {
+func TestCodexTrustPromptStopsSpawnAndKeepsUnidentifiedPane(t *testing.T) {
 	a, s, f, _ := cmdFixture(t)
 	s.Profile = "codex-sol"
 	q := a.Quota.(*fakeQuota)
@@ -314,7 +314,7 @@ func TestCodexTrustPromptStopsSpawnAndCleansResources(t *testing.T) {
 		}
 		if started && strings.HasPrefix(args, "agent list") {
 			seq := int64(1)
-			raw, _ := json.Marshal(map[string]any{"agents": []Agent{{Pane: "w:p1", Name: s.Label, Kind: "codex", Status: "idle", CWD: s.CWD, StateChangeSeq: &seq}}})
+			raw, _ := json.Marshal(map[string]any{"agents": []Agent{{Pane: "w:p1", Name: s.Label, Kind: "codex", Status: "idle", CWD: s.CWD, StateChangeSeq: &seq, Session: json.RawMessage(`{"source":"herdr:codex","agent":"codex","kind":"id","value":"replacement-session"}`)}}})
 			return Result{Out: string(raw)}
 		}
 		if started && strings.HasPrefix(args, "pane read") {
@@ -322,8 +322,9 @@ func TestCodexTrustPromptStopsSpawnAndCleansResources(t *testing.T) {
 		}
 		return original(c)
 	}
-	if err := a.Spawn(context.Background(), s); code(err) != exitTrustPrompt {
-		t.Fatalf("trust dialog did not stop spawn: %v", err)
+	spawnErr := a.Spawn(context.Background(), s)
+	if code(spawnErr) != exitTrustPrompt {
+		t.Fatalf("trust dialog did not stop spawn: %v", spawnErr)
 	}
 	closed := false
 	for _, c := range f.Calls {
@@ -336,11 +337,14 @@ func TestCodexTrustPromptStopsSpawnAndCleansResources(t *testing.T) {
 	if hkClaimed(t) {
 		t.Fatal("trust prompt claimed the task")
 	}
-	if !closed {
-		t.Fatal("failed pane not closed")
+	if closed {
+		t.Fatal("pane without a session captured from a successful start was closed")
 	}
-	if state, pools := ledgerState(t, a, s.Job); state != "released" || len(pools) != 0 {
-		t.Fatalf("trust failure leaked lease: %s %v", state, pools)
+	if !strings.Contains(spawnErr.Error(), "pane w:p1 was kept open") {
+		t.Fatalf("failure did not name the kept pane: %v", spawnErr)
+	}
+	if state, pools := ledgerState(t, a, s.Job); state != "leased" || len(pools) != 1 {
+		t.Fatalf("unidentified pane must retain its lease: %s %v", state, pools)
 	}
 	if slices.Contains(eventKindsOf(t, a, s.Job), "job.spawned") || strings.Contains(a.Out.(*bytes.Buffer).String(), "landed=yes") {
 		t.Fatal("trust failure reported success")

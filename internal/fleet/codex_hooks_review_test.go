@@ -33,7 +33,7 @@ func newCodexHooksFixture(t *testing.T, screen string) (*App, Spawn, *fakeRunner
 			return Result{Out: `{"result":{"process_info":{"shell_pid":1,"foreground_processes":[{"pid":2,"argv0":"codex"}]}}}`}
 		case started && strings.HasPrefix(args, "agent list"):
 			seq := int64(1)
-			raw, _ := json.Marshal(map[string]any{"agents": []Agent{{Pane: "w:p1", Name: s.Label, Kind: "codex", Status: "idle", CWD: s.CWD, StateChangeSeq: &seq}}})
+			raw, _ := json.Marshal(map[string]any{"agents": []Agent{{Pane: "w:p1", Name: s.Label, Kind: "codex", Status: "idle", CWD: s.CWD, StateChangeSeq: &seq, Session: json.RawMessage(`{"source":"herdr:codex","agent":"codex","kind":"id","value":"session-1"}`)}}})
 			return Result{Out: string(raw)}
 		case started && strings.HasPrefix(args, "pane read"):
 			reads++
