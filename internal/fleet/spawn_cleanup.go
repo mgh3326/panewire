@@ -230,7 +230,10 @@ func (a *App) closeFailedSpawnPane(ctx context.Context, s Spawn, pane, kind stri
 	if err != nil {
 		return err
 	}
-	if seqText(first.StateChangeSeq) != seqText(second.StateChangeSeq) ||
+	firstSession := FindHarnessSession([]Agent{first}, pane, kind)
+	secondSession := FindHarnessSession([]Agent{second}, pane, kind)
+	if firstSession != secondSession ||
+		seqText(first.StateChangeSeq) != seqText(second.StateChangeSeq) ||
 		first.Status != second.Status && first.StateChangeSeq == nil {
 		return fail(exitStateConflict, "failed spawn pane changed during settle; inspect panewire find %s before cleanup", s.Label)
 	}
@@ -272,8 +275,7 @@ func (a *App) failedSpawnPane(ctx context.Context, s Spawn, pane, kind string, e
 			}
 		}
 		if !matchesSpawnAgent(agent, s, kind) || agent.Focused ||
-			(!identityOnly && (agent.StateChangeSeq == nil || liveSession != expected)) ||
-			(identityOnly && liveSession.ID != "unknown") {
+			(!identityOnly && (agent.StateChangeSeq == nil || liveSession != expected)) {
 			return Agent{}, fail(exitStateConflict, "failed spawn %s; inspect panewire find %s on the executing host before cleanup", FailedSpawnUnconfirmed, s.Label)
 		}
 		matched = agent

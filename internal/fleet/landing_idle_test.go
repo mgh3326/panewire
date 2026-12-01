@@ -137,11 +137,18 @@ func TestCodexLandingReviewer(t *testing.T) {
 		name, status, mismatch     string
 		composerDelay, waitTimeout bool
 		recovers, closes           bool
+		startTimeout, lateSession  bool
+		screenOverride             string
 	}{
 		{name: "working_then_idle", status: "working", recovers: true},
 		{name: "unknown_then_idle", status: "unknown", recovers: true},
 		{name: "composer_then_ready", status: "done", recovers: true, composerDelay: true},
 		{name: "startup_timeout", status: "unknown", closes: true, waitTimeout: true},
+		{name: "agent_start_timeout", status: "working", closes: true, startTimeout: true},
+		{name: "working_session_appears", status: "working", closes: true, lateSession: true},
+		{name: "compact_composer_footer", status: "idle", recovers: true, screenOverride: codexScreenEmpty()},
+		{name: "occupied_composer", status: "idle", closes: true, screenOverride: "› finish my draft\n"},
+		{name: "transcript_without_composer", status: "idle", closes: true, screenOverride: "› Ask Codex to do anything\n\n• An earlier response.\n"},
 		{name: "working", status: "working", closes: true},
 		{name: "blocked", status: "blocked", closes: true},
 		{name: "wrong_label", status: "idle", mismatch: "label"},
@@ -180,6 +187,13 @@ func TestCodexLandingReviewer(t *testing.T) {
 					token = c.Args[len(c.Args)-1]
 				case strings.HasPrefix(args, "agent start"):
 					launched = true
+					if tc.startTimeout {
+						waitedAt = a.Now()
+						if err := a.Sleep(t.Context(), codexLandingIdleTimeout); err != nil {
+							t.Fatal(err)
+						}
+						return Result{Code: 1, Err: `{"id":"cli:agent:start","error":{"code":"timeout","message":"timed out waiting for agent startup"}}`}
+					}
 				case strings.HasPrefix(args, "agent wait"):
 					if pointer != "" {
 						return waitAnswer("working")
@@ -212,13 +226,20 @@ func TestCodexLandingReviewer(t *testing.T) {
 					if pointer != "" {
 						status = "working"
 					}
-					return Result{Out: fmt.Sprintf(`{"agents":[{"pane_id":%q,"name":%q,"cwd":%q,"agent":"codex","agent_status":%q,"state_change_seq":1,"agent_session":null}]}`, pane, label, liveCWD, status)}
+					session := "null"
+					if tc.lateSession && statusReads > 1 {
+						session = `{"source":"herdr:codex","agent":"codex","kind":"id","value":"session-1"}`
+					}
+					return Result{Out: fmt.Sprintf(`{"agents":[{"pane_id":%q,"name":%q,"cwd":%q,"agent":"codex","agent_status":%q,"state_change_seq":1,"agent_session":%s}]}`, pane, label, liveCWD, status, session)}
 				case strings.HasPrefix(args, "pane read"), strings.HasPrefix(args, "agent read"):
 					if !launched {
 						return Result{Out: token + "\n"}
 					}
 					if pointer != "" {
 						return Result{Out: "› " + pointer + "\n\n• Reading the brief.\n\n› Ask Codex to do anything\n"}
+					}
+					if tc.screenOverride != "" && waited {
+						return Result{Out: tc.screenOverride}
 					}
 					if tc.composerDelay && waited && statusReads == 0 {
 						return Result{Out: "example-model high · " + cwd + "\n"}
@@ -235,7 +256,7 @@ func TestCodexLandingReviewer(t *testing.T) {
 				return Result{}
 			}}
 			err := a.Spawn(t.Context(), s)
-			if !waited {
+			if waited == tc.startTimeout {
 				t.Fatalf("startup idle wait did not run: %v", err)
 			}
 			if tc.recovers {
@@ -250,7 +271,7 @@ func TestCodexLandingReviewer(t *testing.T) {
 			if tc.mismatch != "" && SpawnRefusalCode(err.Error(), code(err)) != "state_conflict" {
 				t.Fatalf("identity mismatch classified incorrectly: rc=%d err=%v", code(err), err)
 			}
-			if tc.closes && !tc.waitTimeout && SpawnRefusalCode(err.Error(), code(err)) != "submit_unconfirmed" {
+			if tc.closes && !tc.waitTimeout && !tc.startTimeout && SpawnRefusalCode(err.Error(), code(err)) != "submit_unconfirmed" {
 				t.Fatalf("readiness timeout classified incorrectly: rc=%d err=%v", code(err), err)
 			}
 			if tc.closes && a.Now().Sub(waitedAt) < codexLandingIdleTimeout {

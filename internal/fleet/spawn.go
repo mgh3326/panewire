@@ -1664,6 +1664,11 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 		_, unstarted = e.(unstartedError)
 		var cut agentStartCutError
 		agentStartCut = errors.As(e, &cut)
+		// Herdr can start Codex and return its own readiness timeout before
+		// the launch context expires. Let cleanup prove the created pane.
+		if seat.Kind == "codex" && strings.Contains(e.Error(), "timed out waiting for agent startup") {
+			harnessSession = FindHarnessSession(nil, pane, seat.Kind)
+		}
 		return a.launchBudgetSpent(launchCtx, ctx, e)
 	}
 	idleTimeout := landingIdleTimeout(seat.Kind, time.Duration(integer(a.Config.Local, "shell_ready_timeout_ms", 120000))*time.Millisecond)
@@ -1692,7 +1697,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	var initialScreen string
 	markPossiblySent := func() { briefMayHaveBeenSent = true }
 	if seat.Kind == "codex" {
-		initialScreen, e = a.codexInitialScreen(launchCtx, s, pane, idleDeadline)
+		initialScreen, e = a.codexInitialScreen(launchCtx, s, pane, idleDeadline, &harnessSession)
 		if e != nil {
 			return a.launchBudgetSpent(launchCtx, ctx, e)
 		}

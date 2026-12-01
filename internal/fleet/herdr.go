@@ -747,7 +747,7 @@ func (a *App) sendBrief(ctx context.Context, kind, pane, brief string) (string, 
 
 // codexInitialScreen waits for the composer and a fresh idle status on the
 // agent in the pane returned by this spawn's tab create.
-func (a *App) codexInitialScreen(ctx context.Context, s Spawn, pane string, deadline time.Time) (string, error) {
+func (a *App) codexInitialScreen(ctx context.Context, s Spawn, pane string, deadline time.Time, session *HarnessSession) (string, error) {
 	readCtx, cancel := context.WithTimeout(ctx, deadline.Sub(a.Now()))
 	defer cancel()
 	for readCtx.Err() == nil && a.Now().Before(deadline) {
@@ -785,6 +785,9 @@ func (a *App) codexInitialScreen(ctx context.Context, s Spawn, pane string, dead
 		if readCtx.Err() != nil || !a.Now().Before(deadline) {
 			break
 		}
+		if session.ID == "unknown" {
+			*session = FindHarnessSession([]Agent{*matched}, pane, "codex")
+		}
 		if (matched.Status == "idle" || matched.Status == "done") && codexComposerReady(screen) {
 			return screen, nil
 		}
@@ -798,12 +801,28 @@ func (a *App) codexInitialScreen(ctx context.Context, s Spawn, pane string, dead
 	return "", fail(exitSubmitUnconfirmed, "agent must be idle before initial brief and the Codex composer must be ready")
 }
 
+var codexContextFooter = regexp.MustCompile(`^Context [0-9]{1,3}%$`)
+
 func codexComposerReady(screen string) bool {
-	for _, line := range cleanScreen(screen) {
-		line = strings.TrimSpace(line)
-		if line == "›" || strings.HasPrefix(line, "› ") {
+	// Codex uses the same marker for old turns and current input. Check the
+	// last marker and reject an assistant response or wrapped input after it.
+	lines := cleanScreen(screen)
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(line, "• ") {
+			return false
+		}
+		if line != "›" && !strings.HasPrefix(line, "› ") {
+			continue
+		}
+		if line != "›" && line != "› Ask Codex to do anything" {
+			return false
+		}
+		if i+1 == len(lines) {
 			return true
 		}
+		next := strings.TrimSpace(lines[i+1])
+		return next == "" || codexContextFooter.MatchString(next)
 	}
 	return false
 }
