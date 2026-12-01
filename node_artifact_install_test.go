@@ -762,6 +762,56 @@ func TestArtifactInstallSupportsExcludedInTreeGitDirectory(t *testing.T) {
 	}
 }
 
+func TestArtifactInstallRefusesChangedConfiguredExcludesSymlink(t *testing.T) {
+	for _, tc := range []struct {
+		name, excludes, link, before, after string
+	}{
+		{"direct", "excludes", "excludes", "rules-a", "rules-b"},
+		{"intermediate", "excludes", "links/current", "../rules-a", "../rules-b"},
+		{"directory", "excludes/rules", "excludes", "a", "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newArtifactFixture(t)
+			f.write(f.origin, "rules-a", "/git-metadata/\n")
+			f.write(f.origin, "rules-b", "# no exclusion\n")
+			f.write(f.origin, "a/rules", "/git-metadata/\n")
+			f.write(f.origin, "b/rules", "# no exclusion\n")
+			link := filepath.Join(f.origin, tc.link)
+			if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(tc.before, link); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "intermediate" {
+				if err := os.Symlink(tc.link, filepath.Join(f.origin, tc.excludes)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.previous = f.commit("configure excludes symlink")
+			f.git(f.clone, "pull", "--ff-only")
+			f.git(f.clone, "init", "--separate-git-dir", filepath.Join(f.clone, "git-metadata"))
+			f.git(f.clone, "config", "core.excludesFile", tc.excludes)
+			f.git(f.clone, "check-ignore", "--quiet", "--", "git-metadata/")
+			if err := os.Remove(link); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(tc.after, link); err != nil {
+				t.Fatal(err)
+			}
+			target := f.commit("retarget excludes symlink")
+
+			report := f.install(target)
+			head := f.git(f.clone, "rev-parse", "HEAD")
+			_, intentErr := os.Stat(artifactIntentPath(panewireStateDir(), "rstack"))
+			_, hookErr := os.Stat(filepath.Join(f.clone, "installed"))
+			if report.State != "failed" || head != f.previous || !os.IsNotExist(intentErr) || !os.IsNotExist(hookErr) {
+				t.Fatalf("changing excludes symlink advanced install: head=%s want=%s report=%+v intent=%v hook=%v", head, f.previous, report, intentErr, hookErr)
+			}
+		})
+	}
+}
+
 func TestArtifactRollbackIgnoresTargetOutputMarker(t *testing.T) {
 	f := newArtifactFixture(t)
 	f.client.artifacts["rstack"].spec.PostInstall = `if test -f "$PANEWIRE_ARTIFACT_OUTPUT_DIR/deployed"; then exit 0; fi

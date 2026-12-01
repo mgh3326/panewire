@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -388,18 +389,12 @@ func checkArtifactTargetIgnore(ctx context.Context, intent artifactInstallIntent
 		}
 	} else if excludes != "" {
 		if !filepath.IsAbs(excludes) {
-			excludes = filepath.Join(intent.Checkout, excludes)
+			excludes = intent.Checkout + string(filepath.Separator) + excludes
 		}
-		// The scratch worktree changes Git's cwd. Keep the configured file
-		// anchored to the real checkout, provided the merge cannot change it.
-		if nodePathWithin(intent.Checkout, excludes) {
-			file, err := filepath.Rel(intent.Checkout, nodeResolvedPath(excludes))
-			if err != nil {
-				return err
-			}
-			if _, err := artifactGit(ctx, intent.Checkout, "--literal-pathspecs", "diff", "--quiet", intent.Previous, intent.Target, "--", filepath.ToSlash(file)); err != nil {
-				return errors.New("target changes the configured Git excludes file")
-			}
+		// Keep the real checkout as the base for the configured file. Git
+		// can reuse it only if the merge leaves the whole lookup unchanged.
+		if err := checkArtifactExcludesUnchanged(ctx, intent, excludes); err != nil {
+			return err
 		}
 		args = append(args, "-c", "core.excludesFile="+excludes)
 	}
@@ -407,6 +402,70 @@ func checkArtifactTargetIgnore(ctx context.Context, intent artifactInstallIntent
 		return errors.New("in-tree Git directory is not excluded by the target")
 	}
 	return nil
+}
+
+func checkArtifactExcludesUnchanged(ctx context.Context, intent artifactInstallIntent, excludes string) error {
+	paths, err := artifactExcludesCheckoutPaths(intent.Checkout, excludes)
+	if err != nil || len(paths) == 0 {
+		return err
+	}
+	args := []string{"--literal-pathspecs", "diff", "--name-only", "--no-renames", "-z", intent.Previous, intent.Target, "--"}
+	changes, err := artifactGit(ctx, intent.Checkout, append(args, paths...)...)
+	if err != nil {
+		return err
+	}
+	for changed := range strings.SplitSeq(changes, "\x00") {
+		if slices.Contains(paths, changed) {
+			return errors.New("target changes the configured Git excludes path")
+		}
+	}
+	return nil
+}
+
+// Record the directory entries traversed inside the checkout, including
+// intermediate symlinks. Resolving the path first loses those entries.
+func artifactExcludesCheckoutPaths(checkout, excludes string) ([]string, error) {
+	separator := string(filepath.Separator)
+	dir, remaining := separator, excludes
+	var paths []string
+	links := 0
+	for remaining != "" {
+		var part string
+		part, remaining, _ = strings.Cut(remaining, separator)
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			dir = filepath.Dir(dir)
+			continue
+		}
+		entry := filepath.Join(dir, part)
+		if relative, err := filepath.Rel(checkout, entry); err == nil && relative != "." &&
+			relative != ".." && !strings.HasPrefix(relative, ".."+separator) {
+			paths = append(paths, filepath.ToSlash(relative))
+		}
+		info, err := os.Lstat(entry)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			dir = entry
+			continue
+		}
+		links++
+		if links > 255 {
+			return nil, errors.New("too many symlinks in configured Git excludes path")
+		}
+		link, err := os.Readlink(entry)
+		if err != nil {
+			return nil, err
+		}
+		if filepath.IsAbs(link) {
+			dir = separator
+		}
+		remaining = link + separator + remaining
+	}
+	return paths, nil
 }
 
 func makeArtifactOutputDir(gitDir, attemptID, phase string) (string, error) {
