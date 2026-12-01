@@ -211,3 +211,74 @@ func TestNodePrepareSuccessorRefusesHolderDetach(t *testing.T) {
 		})
 	}
 }
+
+func TestNodePrepareSuccessorRechecksHolder(t *testing.T) {
+	for _, condition := range []string{"replacement clone", "late lock", "same commit switch", "second holder"} {
+		t.Run(condition, func(t *testing.T) {
+			fixture := newNodeWorktreeFixture(t)
+			client := fixture.client()
+			held := fixture.holdBranch(t, "repo.parent", "feat")
+			tip := successorHolderPush(t, fixture)
+			wantBranch, refusePath := "refs/heads/feat", held
+			if condition == "replacement clone" {
+				if err := os.RemoveAll(held); err != nil {
+					t.Fatal(err)
+				}
+				other := filepath.Join(fixture.root, "other")
+				nodeGit(t, fixture.root, "clone", "-q", fixture.origin, other)
+				nodeGit(t, other, "worktree", "add", "-q", "-b", "feat", held, fixture.feat)
+			}
+			if condition == "second holder" {
+				refusePath = filepath.Join(fixture.workRoot, "repo.second")
+				nodeGit(t, fixture.clone, "worktree", "add", "--force", "-q", refusePath, "feat")
+			}
+			git := client.nodeGitRunner()
+			var switchAttempted, switched bool
+			client.nodeGit = func(ctx context.Context, args ...string) ([]byte, error) {
+				out, err := git(ctx, args...)
+				if err != nil {
+					return out, err
+				}
+				if condition == "late lock" && slices.Equal(args, []string{"-C", held, "--no-optional-locks", "status", "--porcelain", "--ignored"}) {
+					nodeGit(t, fixture.clone, "worktree", "lock", held)
+				}
+				if condition == "same commit switch" && len(args) == 5 && args[2] == "symbolic-ref" {
+					switchAttempted = true
+					_, switchErr := git(ctx, "-C", held, "symbolic-ref", "HEAD", "refs/heads/other")
+					switched = switchErr == nil
+				}
+				return out, err
+			}
+			if condition == "same commit switch" {
+				nodeGit(t, fixture.clone, "branch", "other", fixture.feat)
+			}
+
+			args := fixture.prepareArgs(fleet.HubCheckoutSuccessor, "feat", tip, "", "repo.job")
+			result, code := nodeRun(t, client, nodeCommandWorktreePrepare, args)
+			if condition == "same commit switch" && !switchAttempted {
+				t.Fatal("did not attempt a same-commit switch after the symbolic HEAD read")
+			}
+			if condition == "same commit switch" && !switched {
+				if code != "" || result["outcome"] != nodePreparePrepared {
+					t.Fatalf("prepare=%v code=%q, want prepared when Git blocks the switch", result, code)
+				}
+				if got := nodeGit(t, held, "rev-parse", "--abbrev-ref", "HEAD"); got != "HEAD" {
+					t.Fatalf("holder branch=%s, want detached HEAD", got)
+				}
+				return
+			}
+			if code != "" || result["outcome"] != nodePrepareBranchInUse || result["reason"] != "worktree="+refusePath {
+				t.Fatalf("prepare=%v code=%q, want branch_in_use for %s", result, code, refusePath)
+			}
+			if switched {
+				wantBranch = "refs/heads/other"
+			}
+			if got := nodeGit(t, refusePath, "symbolic-ref", "HEAD"); got != wantBranch {
+				t.Fatalf("holder branch=%s, want %s", got, wantBranch)
+			}
+			if got := nodeGit(t, fixture.clone, "rev-parse", "refs/heads/feat"); got != fixture.feat {
+				t.Fatalf("feat advanced to %s despite refusal, want %s", got, fixture.feat)
+			}
+		})
+	}
+}
