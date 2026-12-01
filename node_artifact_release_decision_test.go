@@ -102,11 +102,44 @@ func TestReleaseBaselineFailureDefersOnlyTransientErrors(t *testing.T) {
 		{context.DeadlineExceeded, "node.release.deferred"},
 		{errReleaseServiceProfile, "node.release.refused"},
 	} {
-		store, intent := prepareReleaseSupervisorFixture(t)
+		store, intent := prepareReleaseStagedFixture(t)
 		client := &HubClient{machineID: intent.Grant.Order.Machine}
 		client.completeReleasePreparation(t.Context(), store, intent, func(context.Context, []releaseServiceTarget, string) ([]releaseServiceProcess, error) {
 			return nil, tc.err
 		})
 		assertReleaseDecision(t, store, intent.Grant, tc.kind)
 	}
+}
+
+func prepareReleaseStagedFixture(t *testing.T) (*releaseArtifactStore, releaseHostIntent) {
+	t.Helper()
+	store, root := releaseArtifactTestStore(t)
+	fixture := newReleaseArtifactTestFixture(t, releaseArtifactTestTag, releaseArtifactTestScript(releaseArtifactTestTag))
+	req := fixture.request()
+	candidate, err := store.stageReleaseCandidate(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(root, "incumbent")
+	if err := os.WriteFile(old, releaseArtifactTestScript("v1.2.2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("incumbent", filepath.Join(root, releaseHostSelector)); err != nil {
+		t.Fatal(err)
+	}
+	predecessor, err := store.stageReleasePredecessor(t.Context(), old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit := testReleaseActivationPermit("node-a", "attempt-a")
+	permit.Order.Release, permit.Order.Digest = candidate.Tag, candidate.Digest
+	permit.Incumbent = "v1.2.2"
+	intent := releaseHostIntent{
+		Grant: permit, Phase: releaseStaged, PreviousLink: "incumbent",
+		PreviousTag: "v1.2.2", Predecessor: predecessor, Candidate: candidate,
+	}
+	if err := store.writeHostIntent(intent); err != nil {
+		t.Fatal(err)
+	}
+	return store, intent
 }

@@ -71,7 +71,7 @@ func TestReleaseActivationPermitConcurrentReservations(t *testing.T) {
 	}
 }
 
-func TestReleaseActivationPermitRejectsSecondNodeDuringTrial(t *testing.T) {
+func TestReleaseActivationPermitRejectsSecondNodeWhileOccupied(t *testing.T) {
 	store, err := openReleaseActivationStore(filepath.Join(t.TempDir(), "release-activation"))
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +82,7 @@ func TestReleaseActivationPermitRejectsSecondNodeDuringTrial(t *testing.T) {
 	}
 	second := testReleaseActivationPermit("second-node", "attempt-b")
 	if err := store.reserve(second); !errors.Is(err, errReleasePermitBusy) {
-		t.Fatalf("second node gained a grant during trial: %v", err)
+		t.Fatalf("second node gained a grant while occupied: %v", err)
 	}
 	if active, err := store.active(); err != nil || active == nil || *active != first {
 		t.Fatalf("first trial lost its grant: %+v %v", active, err)
@@ -132,7 +132,7 @@ func TestReleaseOrderRequiresEveryBinding(t *testing.T) {
 	}
 }
 
-func TestReleaseActivationPermitRequiresFreshMatchingHello(t *testing.T) {
+func TestReleaseActivationPermitAcceptsOnlySealedPreSwitchResults(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "release-activation")
 	store, err := openReleaseActivationStore(path)
 	if err != nil {
@@ -143,7 +143,7 @@ func TestReleaseActivationPermitRequiresFreshMatchingHello(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := releasePermitReceipt{
-		Order: grant.Order, GrantSession: grant.Session, Event: "node.release.installed",
+		Order: grant.Order, GrantSession: grant.Session, Event: "node.release.current",
 		EventID: "attempt-a.2", Sealed: true, Version: grant.Order.Release,
 	}
 	proof := releasePermitPeer{
@@ -154,12 +154,17 @@ func TestReleaseActivationPermitRequiresFreshMatchingHello(t *testing.T) {
 		name string
 		edit func(*releasePermitReceipt, *releasePermitPeer)
 	}{
-		{"old hello", func(_ *releasePermitReceipt, p *releasePermitPeer) {
-			p.Session, p.ConnectedAt = grant.Session, grant.GrantedAt
+		{"old version even on grant session", func(_ *releasePermitReceipt, p *releasePermitPeer) {
+			p.Session, p.Version, p.ConnectedAt = grant.Session, grant.Incumbent, grant.GrantedAt
 		}},
-		{"disk version only", func(_ *releasePermitReceipt, p *releasePermitPeer) { p.Version = grant.Incumbent }},
 		{"lost session", func(_ *releasePermitReceipt, p *releasePermitPeer) { p.Current = false }},
-		{"restart exit only", func(r *releasePermitReceipt, _ *releasePermitPeer) { r.Event = "node.release.trial_started" }},
+		{"installed", func(r *releasePermitReceipt, _ *releasePermitPeer) { r.Event = "node.release.installed" }},
+		{"rolled back", func(r *releasePermitReceipt, p *releasePermitPeer) {
+			r.Event, r.Version, p.Version = "node.release.rolled_back", grant.Incumbent, grant.Incumbent
+		}},
+		{"unsealed defer", func(r *releasePermitReceipt, _ *releasePermitPeer) {
+			r.Event, r.Sealed = "node.release.deferred", false
+		}},
 		{"unsealed result", func(r *releasePermitReceipt, _ *releasePermitPeer) { r.Sealed = false }},
 		{"wrong attempt", func(r *releasePermitReceipt, _ *releasePermitPeer) { r.Order.Attempt = "attempt-other" }},
 		{"wrong digest", func(r *releasePermitReceipt, _ *releasePermitPeer) { r.Order.Digest = strings.Repeat("b", 64) }},

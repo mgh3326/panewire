@@ -12,21 +12,17 @@ const (
 	releaseCommandPrepare releaseCommandAction = "prepare"
 	releaseCommandGrant   releaseCommandAction = "grant"
 	releaseCommandStatus  releaseCommandAction = "status"
-	releaseCommandConfirm releaseCommandAction = "confirm"
 )
 
 type releaseCommandArgs struct {
-	Action   releaseCommandAction `json:"action"`
-	Permit   ActivationPermit     `json:"permit"`
-	Version  string               `json:"version,omitempty"`
-	HealthID string               `json:"health_id,omitempty"`
+	Action releaseCommandAction `json:"action"`
+	Permit ActivationPermit     `json:"permit"`
 }
 
 type releaseCommandResult struct {
-	Receipt releasePermitReceipt        `json:"receipt"`
-	State   string                      `json:"state"`
-	Health  *releaseServiceHealthRecord `json:"health,omitempty"`
-	Events  []releasePermitReceipt      `json:"events,omitempty"`
+	Receipt releasePermitReceipt   `json:"receipt"`
+	State   string                 `json:"state"`
+	Events  []releasePermitReceipt `json:"events,omitempty"`
 }
 
 func parseReleaseCommandArgs(raw json.RawMessage) (releaseCommandArgs, bool) {
@@ -36,9 +32,7 @@ func parseReleaseCommandArgs(raw json.RawMessage) (releaseCommandArgs, bool) {
 	}
 	switch args.Action {
 	case releaseCommandPrepare, releaseCommandGrant, releaseCommandStatus:
-		return args, args.Version == "" && args.HealthID == ""
-	case releaseCommandConfirm:
-		return args, (args.Version == args.Permit.Incumbent || args.Version == args.Permit.Order.Release) && releaseDigestPattern.MatchString(args.HealthID)
+		return args, true
 	default:
 		return args, false
 	}
@@ -58,7 +52,7 @@ func parseReleaseCommandResult(raw json.RawMessage) (releaseCommandResult, bool)
 		}
 	}
 	switch result.State {
-	case "refused", "deferred", "preparing", "prepared", "armed", "trial", "rollback", "rollback_local", "terminal", "recovery_blocked":
+	case "refused", "deferred", "preparing", "prepared", "terminal", "recovery_blocked":
 		return result, true
 	default:
 		return result, false
@@ -67,7 +61,7 @@ func parseReleaseCommandResult(raw json.RawMessage) (releaseCommandResult, bool)
 
 func releaseIntermediateKind(kind string) bool {
 	switch kind {
-	case "node.release.reviewer_wait_elapsed", "node.release.trial_started", "node.release.rollback_started", "node.release.deferred", "node.release.recovery_blocked":
+	case "node.release.reviewer_wait_elapsed", "node.release.deferred", "node.release.recovery_blocked":
 		return true
 	}
 	return false
@@ -108,14 +102,6 @@ func releaseEventReason(event string) string {
 		return "running executable already matches the admitted release"
 	case "node.release.reviewer_wait_elapsed":
 		return "reviewers still active at the bounded wait"
-	case "node.release.trial_started":
-		return "verified target selected for trial"
-	case "node.release.installed":
-		return "target passed local and authenticated health checks"
-	case "node.release.rollback_started":
-		return "target health could not be established in trial"
-	case "node.release.rolled_back":
-		return "predecessor passed local and authenticated health checks"
 	case "node.release.recovery_blocked":
 		return "executable or health evidence is uncertain"
 	default:
@@ -137,10 +123,7 @@ func (client *HubClient) runReleaseCommand(ctx context.Context, args releaseComm
 		return releaseWireResult(permit, "recovery_blocked", "node.release.recovery_blocked", "", 0, false), ""
 	}
 	if intent, err := store.hostIntent(); err == nil && intent != nil && intent.Grant == permit {
-		if !config.Accept && intent.Phase == releaseStaged && args.Action == releaseCommandGrant {
-			return client.closeUnstartedRelease(store, permit), ""
-		}
-		return client.handleKnownRelease(ctx, store, *intent, args), ""
+		return client.handleKnownRelease(store, *intent, args), ""
 	}
 	if saved, err := loadReleaseOutcome(store, permit); saved != nil {
 		return *saved, ""
@@ -158,4 +141,30 @@ func (client *HubClient) runReleaseCommand(ctx context.Context, args releaseComm
 
 func releaseAttemptRecordPath(store *releaseArtifactStore, attempt string) string {
 	return filepath.Join(store.releaseDir(), "outcomes", attempt+".json")
+}
+
+func (client *HubClient) handleKnownRelease(store *releaseArtifactStore, intent releaseHostIntent, args releaseCommandArgs) releaseCommandResult {
+	if intent.Phase == releaseStaged && (args.Action == releaseCommandStatus || args.Action == releaseCommandGrant) {
+		return client.closeUnstartedRelease(store, intent.Grant)
+	}
+	return client.releaseIntentResult(intent)
+}
+
+func (client *HubClient) releaseIntentResult(intent releaseHostIntent) releaseCommandResult {
+	var kind string
+	if n := len(intent.Events); n > 0 {
+		kind = intent.Events[n-1].Kind
+	}
+	state := string(intent.Phase)
+	if intent.Phase == releaseStaged {
+		state = "prepared"
+	}
+	result := releaseWireResult(intent.Grant, state, kind, "", len(intent.Events), intent.Phase == releaseTerminal)
+	for i, event := range intent.Events {
+		if i == len(intent.Events)-1 {
+			break
+		}
+		result.Events = append(result.Events, releaseWireResult(intent.Grant, state, event.Kind, "", i+1, false).Receipt)
+	}
+	return result
 }

@@ -74,11 +74,11 @@ func TestReleaseOutboxReplaysAfterSettlementAndPublicationFailure(t *testing.T) 
 	if err := store.reserve(p); err != nil {
 		t.Fatal(err)
 	}
-	history := releaseWireResult(p, "trial", "node.release.trial_started", "", 1, false).Receipt
+	history := releaseWireResult(p, "prepared", "node.release.reviewer_wait_elapsed", "", 1, false).Receipt
 	if err := store.queueReleaseEvent(history); err != nil {
 		t.Fatal(err)
 	}
-	receipt := releaseWireResult(p, "terminal", "node.release.installed", p.Order.Release, 2, true).Receipt
+	receipt := releaseWireResult(p, "terminal", "node.release.deferred", "", 2, true).Receipt
 	peer := releasePermitPeer{Machine: p.Order.Machine, Session: "new-peer", ConnectedAt: p.GrantedAt.Add(time.Second), Current: true, Version: p.Order.Release}
 	if ok, err := store.settle(receipt, peer); !ok || err != nil {
 		t.Fatalf("settlement: %t %v", ok, err)

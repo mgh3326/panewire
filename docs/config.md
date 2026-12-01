@@ -2894,46 +2894,35 @@ too, the pane is already running, so the spawn still commits, but it says so:
 
 ## Node release activation
 
-The hub and node each default to disabled. No service is enrolled by the
-activation change.
+This slice stages a verified release and records the outcome of preparation.
+A grant for a staged attempt records a deferral after confirming that the
+incumbent is selected. Live activation requires the later handoff slice
+(hk 7971).
 
-- `PANEWIRE_HUB_RELEASE_CONFIG` points to an absolute, mode-0600 JSON file on
-  the hub. `issue` defaults to `false`. `permit_dir` is the hub's private
-  durable state directory for the one fleet-wide activation permit. Optional
-  `nodes` maps a primary machine ID to its `platform` and complete
-  `machines` list for the shared executable. Keep issuing off until
-  Shiftgate provides the release-bound final success signal after hk 7813.
-- `PANEWIRE_NODE_RELEASE_CONFIG` points to an absolute, mode-0600 JSON file
-  shared by every daemon instance enrolled against one executable. `accept`
-  defaults to `false`. Keep the file and its `store` path in place when
-  switching off so an existing attempt can settle and the spawn fence
-  survives a restart.
+- `PANEWIRE_HUB_RELEASE_CONFIG` points to an absolute, mode-0600 JSON file.
+  `issue` defaults to `false`. `permit_dir` is the hub's private durable
+  directory for the fleet-wide permit. Optional `nodes` maps a primary
+  machine ID to its `platform` and complete `machines` roster. Keep issuing
+  off until Shiftgate provides the release-bound final success signal after
+  hk 7813. The production order pass currently has no commit provider.
+- `PANEWIRE_NODE_RELEASE_CONFIG` points to an absolute, mode-0600 JSON file.
+  `accept` defaults to `false`. Retain the profile and its `store` path when
+  turning acceptance off so a staged attempt can settle.
 
-Before enrolling, qualify the previous executable and ledger compatibility
-and record its tag in `compatible_tags`. Place a verified copy of the stable
-supervisor at `supervisor` outside the managed selector. Provision its own
-service with the profile in its environment and the
-`--internal-node-release-supervisor watch` entry point. The private `store`
-contains a `current` symlink to an immutable executable in the same tree.
-Point each enrolled service at that selector, and list the exact `manager`,
-`scope`, `name`, and authenticated `machine` in `services`. Give each
-entry its absolute `jobs` directory, `journal` file, and local daemon
-`socket`. Each daemon and the
-stable supervisor must use the same release profile and store.
+The private `store` contains a `current` symlink to the incumbent executable
+in the same tree. Preparation reads that selector and records a verified
+predecessor copy. An acceptance profile names the staged executable's trusted
+`origin`, the incumbent `compatible_tags`, and an absolute `supervisor` path
+reserved for the later handoff slice. The `services` roster identifies every
+instance sharing the executable by exact `manager`, `scope`, `name`, and
+authenticated `machine`, with absolute `jobs`, `journal`, and `socket` paths.
+Preparation verifies incumbent service identity and readiness.
 
-Keep the supervisor outside the managed services' process groups. On Linux,
-enroll the exact systemd user or system scope with `KillMode=process`,
-`OOMPolicy=continue`, and a 60-second stop timeout. On macOS, enroll the exact
-launchd GUI domain and label with `AbandonProcessGroup` and a 60-second exit
-timeout.
+Withdraw the complete roster from placement and finish the
+[close-ops rollback drain](node-commands.md) before preparation. The private
+`snapshot` and `close_ops_proof` JSON files bind `machine` and `at`. The close
+proof also records the complete sorted comma-separated `machines` roster
+and `settled: true` after checking hub inventory.
 
-Set `origin` to the trusted release origin. Withdraw every listed machine
-from hub placement and finish the [close-ops rollback drain](node-commands.md).
-The local `snapshot` and `close_ops_proof` files are private, operator-owned
-JSON evidence. Each binds the `machine` and the `at` timestamp. The close-ops
-proof also records `machines` as the complete sorted comma-separated roster
-and `settled: true` only after checking the hub inventory for that roster.
-Qualify every listed service before enabling acceptance.
-
-The enrollment requirements and version-skew limits are in the
-[activation consult](hk:doc/reports/consult-7676-split/sha256/2935de4afe9eeb96f015aea23d08d9425b2248e549faff4e01483269923e20ff.md).
+See the [split decision](hk:doc/decisions/2026-12-02/pw-7870-split-at-grant)
+and the [activation consult](hk:doc/reports/consult-7676-split/sha256/2935de4afe9eeb96f015aea23d08d9425b2248e549faff4e01483269923e20ff.md).

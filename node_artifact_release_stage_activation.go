@@ -68,8 +68,7 @@ func (client *HubClient) handleNewRelease(ctx context.Context, config nodeReleas
 		defer release()
 		return client.sealReleaseOutcome(store, p, "node.release.refused", "")
 	}
-	// Staging is private and cannot switch the selector. Only a later
-	// authenticated grant can hand a prepared transaction to the supervisor.
+	// Staging is private and cannot switch the selector.
 	go func() {
 		defer release()
 		staging, cancel := context.WithTimeout(context.Background(), releaseSpawnWaitMax+releaseReviewWaitMax+2*time.Minute)
@@ -111,14 +110,18 @@ func (client *HubClient) closeUnstartedRelease(store *releaseArtifactStore, perm
 	if intent.Phase != releaseStaged {
 		return client.releaseIntentResult(*intent)
 	}
-	s := releaseSupervisor{store: store}
 	phase, event := releaseTerminal, "node.release.deferred"
-	if store.selectorState(*intent) != releaseSelectorPrevious {
+	if !store.selectorMatchesIncumbent(*intent) {
 		phase, event = releaseRecoveryBlocked, "node.release.recovery_blocked"
 	}
-	if err := s.checkpoint(intent, phase, event); err != nil {
+	intent.Phase = phase
+	intent.Events = append(intent.Events, releaseActivationEvent{Kind: event, At: store.now().UTC()})
+	if err := store.writeHostIntent(*intent); err != nil {
 		return pending
 	}
+	slog.Info(event, "machine", intent.Grant.Order.Machine, "attempt", intent.Grant.Order.Attempt,
+		"release", intent.Grant.Order.Release, "event_id", releaseEventID(intent.Grant.Order.Attempt, len(intent.Events)),
+		"reason", releaseEventReason(event))
 	return client.releaseIntentResult(*intent)
 }
 
@@ -168,10 +171,7 @@ func (client *HubClient) prepareRelease(ctx context.Context, config nodeReleaseE
 		return
 	}
 	if current != nil {
-		if current.Grant.Order.Generation > p.Order.Generation ||
-			current.Grant.Order.Digest == p.Order.Digest && slices.ContainsFunc(current.Events, func(event releaseActivationEvent) bool {
-				return event.Kind == "node.release.rolled_back"
-			}) {
+		if current.Grant.Order.Generation > p.Order.Generation {
 			refuse()
 			return
 		}
@@ -221,12 +221,6 @@ func (client *HubClient) prepareRelease(ctx context.Context, config nodeReleaseE
 		deferRelease()
 		return
 	}
-	release, err := lockReleaseSpawnFence(store.releaseDir(), true)
-	if err != nil {
-		deferRelease()
-		return
-	}
-	defer release()
 	intent := releaseHostIntent{
 		Grant: p, Phase: releaseStaged, PreviousLink: old, PreviousTag: p.Incumbent,
 		Predecessor: predecessor, Candidate: candidate, Services: config.Services,

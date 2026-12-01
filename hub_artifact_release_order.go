@@ -126,21 +126,10 @@ func (h *HubServer) observeReleaseOrder(store releaseActivationStore, p Activati
 			return
 		}
 	}
-	if health := result.Health; health != nil && health.Grant == p && releaseDigestPattern.MatchString(health.HealthID) &&
-		(health.Version == p.Incumbent || health.Version == p.Order.Release) {
-		_, _ = h.callReleaseCommand(node, releaseCommandArgs{
-			Action: releaseCommandConfirm, Permit: p, Version: health.Version, HealthID: health.HealthID,
-		}, func() bool { return h.releaseFreshRosterLocked(p, roster, health.Version) })
-	}
 	receipt := result.Receipt
-	requiresRoster := receipt.Event == "node.release.installed" || receipt.Event == "node.release.rolled_back"
 	h.mu.Lock()
 	current := h.nodes[p.Order.Machine]
 	if current == nil || current != node || current.state != "connected" {
-		h.mu.Unlock()
-		return
-	}
-	if requiresRoster && !h.releaseFreshRosterLocked(p, roster, receipt.Version) {
 		h.mu.Unlock()
 		return
 	}
@@ -154,30 +143,10 @@ func (h *HubServer) observeReleaseOrder(store releaseActivationStore, p Activati
 			return
 		}
 	}
-	if !receipt.Sealed && releaseIntermediateEvent(result) {
+	if !receipt.Sealed && receipt.Event == "node.release.recovery_blocked" {
 		_ = store.queueReleaseEvent(receipt)
 	}
-	if receipt.Sealed && requiresRoster {
-		// History writes can take long enough for a new hello or disconnect.
-		// Keep the live roster stable from the final check through settlement.
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if h.nodes[p.Order.Machine] != current || !h.releaseFreshRosterLocked(p, roster, receipt.Version) {
-			return
-		}
-		peer.ObservedAt = h.now().UTC()
-	}
 	_, _ = store.settle(receipt, peer)
-}
-
-func releaseIntermediateEvent(result releaseCommandResult) bool {
-	switch result.Receipt.Event {
-	case "node.release.trial_started", "node.release.rollback_started", "node.release.recovery_blocked":
-		return true
-	case "node.release.deferred":
-		return result.State == string(releaseRollbackLocal)
-	}
-	return false
 }
 
 func (h *HubServer) publishReleaseEvent(event releasePermitReceipt) {
@@ -224,17 +193,4 @@ func (h *HubServer) releaseRosterLocked(roster []string, version string, since t
 		}
 	}
 	return len(roster) != 0
-}
-
-func (h *HubServer) releaseFreshRosterLocked(p ActivationPermit, roster []string, version string) bool {
-	previous := strings.Split(p.Sessions, ",")
-	if len(previous) != len(roster) || !h.releaseRosterLocked(roster, version, p.GrantedAt) {
-		return false
-	}
-	for i, machine := range roster {
-		if !validHubRequestID(previous[i]) || releaseHubSession(h, h.nodes[machine]) == previous[i] {
-			return false
-		}
-	}
-	return true
 }

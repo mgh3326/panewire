@@ -277,10 +277,6 @@ func (a *nodeSpawnAdmission) tryAdmitTarget(key string, limit int, target *spawn
 	if !ok || (target != nil && a.pinning) {
 		return nil, a.changed, false, recheck
 	}
-	releaseActivationFence, activationRetry := releaseSpawnAdmission()
-	if releaseActivationFence == nil {
-		return nil, a.changed, false, activationRetry
-	}
 	if target != nil {
 		if resolvedPin != (rootPin{}) {
 			a.root = resolvedPin
@@ -304,7 +300,6 @@ func (a *nodeSpawnAdmission) tryAdmitTarget(key string, limit int, target *spawn
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			defer releaseActivationFence()
 			a.mu.Lock()
 			defer a.mu.Unlock()
 			a.running--

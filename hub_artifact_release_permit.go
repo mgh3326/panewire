@@ -71,10 +71,8 @@ func (r releasePermitReceipt) binds(permit ActivationPermit) bool {
 	switch r.Event {
 	case "node.release.refused", "node.release.deferred":
 		return true
-	case "node.release.current", "node.release.installed":
+	case "node.release.current":
 		return r.Version == permit.Order.Release
-	case "node.release.rolled_back":
-		return r.Version == permit.Incumbent
 	}
 	return false
 }
@@ -85,14 +83,10 @@ func (r releasePermitReceipt) authorizesSettlement(permit ActivationPermit, peer
 	}
 	switch r.Event {
 	case "node.release.refused", "node.release.deferred":
-		// The supervisor sealed an immutable result that prevents this
-		// exact attempt from being armed again.
+		// The node sealed an immutable result for this exact attempt.
 		return true
 	case "node.release.current":
 		return (peer.Session == permit.Session || peer.ConnectedAt.After(permit.GrantedAt)) && peer.Version == r.Version
-	case "node.release.installed", "node.release.rolled_back":
-		return peer.ConnectedAt.After(permit.GrantedAt) && peer.Session != permit.Session &&
-			peer.Version == r.Version
 	}
 	return false
 }

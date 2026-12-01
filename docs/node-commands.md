@@ -1643,12 +1643,16 @@ platform, SHA-256 digest, generation, and attempt. The public node-command
 endpoint refuses this operation. The Git `artifact.install` command keeps its
 own wire format.
 
-The release order is disabled by default on both sides. A node can replay a
-durable disposition after a reconnect or acceptance switch-off. The hub holds
-the fleet permit until it has a sealed non-switch disposition or the expected
-running version on fresh authenticated sessions after every enrolled service
-passes its local checks. The hub queues release events durably before freeing
-the permit and replays pending events after restart. Consumers deduplicate
-publication retries by attempt and event ID. See the
+The release order is disabled by default on both sides. PREPARE stages the
+candidate and predecessor after checking release evidence and preparation
+gates. A GRANT or STATUS for a staged attempt seals `node.release.deferred`
+once the node proves the incumbent selector. The production hub has no
+commit provider for issuing new orders.
+
+A node replays a durable disposition after a reconnect or acceptance
+switch-off. Only sealed `refused`, `deferred`, and `current` receipts can
+settle the permit. The hub queues release events before freeing the permit
+and replays pending events after a restart. Consumers deduplicate publication
+retries by attempt and event ID. See the
 [configuration and enrollment prerequisites](config.md#node-release-activation)
-and the [activation consult](hk:doc/reports/consult-7676-split/sha256/2935de4afe9eeb96f015aea23d08d9425b2248e549faff4e01483269923e20ff.md).
+and the [split decision](hk:doc/decisions/2026-12-02/pw-7870-split-at-grant).

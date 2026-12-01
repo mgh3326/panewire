@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -62,20 +61,28 @@ func TestReleaseCommandDefaultOffAndHTTPDeniesOrder(t *testing.T) {
 }
 
 func TestReleaseCommandReplaysAfterHostSwitchOff(t *testing.T) {
-	store, root := releaseArtifactTestStore(t)
-	grant := testReleaseActivationPermit("machine-a", "attempt-a")
-	client := &HubClient{machineID: "machine-a"}
-	saved := client.sealReleaseOutcome(store, grant, "node.release.refused", "")
-	t.Setenv(nodeReleaseConfigEnv, writeReleaseDisabledConfig(t, root))
-	raw, err := json.Marshal(releaseCommandArgs{Action: releaseCommandStatus, Permit: grant})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		got, code := client.runNodeCommand(t.Context(), nodeCommandReleaseOrder, raw)
-		if code != "" || !reflect.DeepEqual(got, saved) || !saved.Receipt.Sealed {
-			t.Fatalf("replay after opt-out = %+v %q, want sealed %+v", got, code, saved)
-		}
+	for _, event := range []string{"node.release.refused", "node.release.deferred", "node.release.current"} {
+		t.Run(event, func(t *testing.T) {
+			store, root := releaseArtifactTestStore(t)
+			grant := testReleaseActivationPermit("machine-a", "attempt-a")
+			client := &HubClient{machineID: "machine-a"}
+			var version string
+			if event == "node.release.current" {
+				version = grant.Order.Release
+			}
+			saved := client.sealReleaseOutcome(store, grant, event, version)
+			t.Setenv(nodeReleaseConfigEnv, writeReleaseDisabledConfig(t, root))
+			raw, err := json.Marshal(releaseCommandArgs{Action: releaseCommandStatus, Permit: grant})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				got, code := client.runNodeCommand(t.Context(), nodeCommandReleaseOrder, raw)
+				if code != "" || !reflect.DeepEqual(got, saved) || !saved.Receipt.Sealed || saved.Receipt.Event != event {
+					t.Fatalf("replay after opt-out = %+v %q, want sealed %+v", got, code, saved)
+				}
+			}
+		})
 	}
 }
 
@@ -238,75 +245,6 @@ func writeReleaseDisabledConfig(t *testing.T, root string) string {
 	return path
 }
 
-func TestReleaseSpawnFenceAcrossDaemonProcesses(t *testing.T) {
-	store, root := releaseArtifactTestStore(t)
-	t.Setenv(nodeReleaseConfigEnv, writeReleaseDisabledConfig(t, root))
-	client := &HubClient{}
-	unlockSpawn, _ := client.nodeAdmission().tryAdmit("", 1)
-	if unlockSpawn == nil {
-		t.Fatal("idle node refused spawn")
-	}
-	if unlock, err := lockReleaseSpawnFence(store.releaseDir(), true); err == nil {
-		unlock()
-		t.Fatal("activation overlapped an admitted launch")
-	}
-	unlockSpawn()
-
-	store, intent := prepareReleaseSupervisorFixture(t)
-	t.Setenv(nodeReleaseConfigEnv, writeReleaseDisabledConfig(t, store.root))
-	unlock, err := lockReleaseSpawnFence(store.releaseDir(), true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertChildRefuses := func() {
-		t.Helper()
-		child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestReleaseSpawnFenceChild$")
-		child.Env = append(child.Environ(), "PANEWIRE_TEST_RELEASE_FENCE_CHILD=1")
-		if output, err := child.CombinedOutput(); err != nil {
-			t.Fatalf("second daemon observed no fence: %v %s", err, output)
-		}
-	}
-	assertChildRefuses()
-	unlock()
-	assertChildRefuses()
-	intent.Phase = releaseTerminal
-	if err := store.writeHostIntent(intent); err != nil {
-		t.Fatal(err)
-	}
-	reopened, _ := (&HubClient{}).nodeAdmission().tryAdmit("", 1)
-	if reopened == nil {
-		t.Fatal("settled intent still blocked spawn")
-	}
-	reopened()
-}
-
-func TestReleaseSpawnFenceChild(t *testing.T) {
-	if os.Getenv("PANEWIRE_TEST_RELEASE_FENCE_CHILD") != "1" {
-		t.Skip("spawn fence helper runs in a second test process")
-	}
-	if unlock, _ := (&HubClient{}).nodeAdmission().tryAdmit("", 1); unlock != nil {
-		unlock()
-		t.Fatal("spawn admitted while activation is fenced")
-	}
-}
-
-func TestReleaseCloseBarrierHoldsAcrossTrial(t *testing.T) {
-	jobs := t.TempDir()
-	if err := fleet.BeginCloseOpsDrain(t.Context(), jobs); err != nil {
-		t.Fatal(err)
-	}
-	unlock, err := lockReleaseCloseScopes(t.Context(), []releaseServiceTarget{{Jobs: jobs}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unlock()
-	ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
-	defer cancel()
-	if err := fleet.EnableCloseOps(ctx, jobs, nil, time.Now()); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("close admission escaped trial lock: %v", err)
-	}
-}
-
 func TestReleaseHubDisconnectDoesNotClearGrant(t *testing.T) {
 	hub, _ := t14Hub(t)
 	t.Cleanup(func() { _ = hub.Close() })
@@ -325,42 +263,25 @@ func TestReleaseHubDisconnectDoesNotClearGrant(t *testing.T) {
 	}
 }
 
-func TestReleaseFreshEnrollmentInitializesCommandAndSpawnLocks(t *testing.T) {
-	for _, action := range []string{"spawn", "prepare"} {
-		t.Run(action, func(t *testing.T) {
-			root := filepath.Join(t.TempDir(), "store")
-			if err := os.Mkdir(root, 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink("incumbent", filepath.Join(root, releaseHostSelector)); err != nil {
-				t.Fatal(err)
-			}
-			grant := testReleaseActivationPermit("machine-a", "attempt-a")
-			client := &HubClient{machineID: grant.Order.Machine}
-			cfg := testReleaseEnrollment(root)
-			if action == "spawn" {
-				cfg.Accept = false
-			}
-			path := filepath.Join(t.TempDir(), "profile.json")
-			if err := writeArtifactRecord(path, cfg); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv(nodeReleaseConfigEnv, path)
-			if action == "spawn" {
-				release, _ := client.nodeAdmission().tryAdmit("", 1)
-				if release == nil {
-					t.Fatal("fresh disabled enrollment blocked spawn")
-				}
-				release()
-			} else {
-				got, _ := client.runReleaseCommand(t.Context(), releaseCommandArgs{Action: releaseCommandPrepare, Permit: grant})
-				// This deliberately mismatched order must reach the eligibility
-				// check, which can safely seal a refusal on a fresh store.
-				if reply := got.(releaseCommandResult); !reply.Receipt.Sealed || reply.Receipt.Event != "node.release.refused" {
-					t.Fatalf("fresh prepare never reached the eligibility check: %+v", reply)
-				}
-			}
-		})
+func TestReleaseFreshEnrollmentInitializesPrepareLock(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "store")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("incumbent", filepath.Join(root, releaseHostSelector)); err != nil {
+		t.Fatal(err)
+	}
+	grant := testReleaseActivationPermit("machine-a", "attempt-a")
+	client := &HubClient{machineID: grant.Order.Machine}
+	path := filepath.Join(t.TempDir(), "profile.json")
+	if err := writeArtifactRecord(path, testReleaseEnrollment(root)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(nodeReleaseConfigEnv, path)
+	got, _ := client.runReleaseCommand(t.Context(), releaseCommandArgs{Action: releaseCommandPrepare, Permit: grant})
+	// A mismatched order must reach the eligibility check on a fresh store.
+	if reply := got.(releaseCommandResult); !reply.Receipt.Sealed || reply.Receipt.Event != "node.release.refused" {
+		t.Fatalf("fresh prepare never reached the eligibility check: %+v", reply)
 	}
 }
 
@@ -379,23 +300,16 @@ func testReleaseEnrollment(root string) nodeReleaseEnrollment {
 }
 
 func TestReleaseDisabledNodeSealsStagedGrantWithoutSwitching(t *testing.T) {
-	store, intent := prepareReleaseSupervisorFixture(t)
-	intent.Phase = releaseStaged
-	if err := store.writeHostIntent(intent); err != nil {
-		t.Fatal(err)
-	}
+	store, intent := prepareReleaseStagedFixture(t)
 	t.Setenv(nodeReleaseConfigEnv, writeReleaseDisabledConfig(t, store.root))
-	hold, err := lockReleaseSpawnFence(store.releaseDir(), true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hold()
 	client := &HubClient{machineID: intent.Grant.Order.Machine}
 	got, _ := client.runReleaseCommand(t.Context(), releaseCommandArgs{Action: releaseCommandGrant, Permit: intent.Grant})
 	if result := got.(releaseCommandResult); !result.Receipt.Sealed || result.Receipt.Event != "node.release.deferred" {
-		t.Fatalf("disabled staged grant did not seal without waiting on spawn: %+v", result)
+		t.Fatalf("disabled staged grant did not seal: %+v", result)
 	}
-	checkReleaseSupervisorResult(t, store, releaseSelectorPrevious, "node.release.deferred")
+	if !store.selectorMatchesIncumbent(intent) {
+		t.Fatal("staged grant changed the selector")
+	}
 }
 
 func TestReleaseCancelledPrepareDoesNotSealRefusal(t *testing.T) {
@@ -560,7 +474,7 @@ func TestReleaseEventWritesDoNotHoldHubMutex(t *testing.T) {
 	command := nodeCommandRead(t, conn)
 	result := releaseWireResult(p, "terminal", "node.release.deferred", "", 2, true)
 	result.Events = []releasePermitReceipt{
-		releaseWireResult(p, "trial", "node.release.trial_started", "", 1, false).Receipt,
+		releaseWireResult(p, "prepared", "node.release.reviewer_wait_elapsed", "", 1, false).Receipt,
 	}
 	nodeCommandReplyTo(t, conn, command, map[string]any{"result": result})
 	eventually(t, 3*time.Second, "release observation completed", func() bool {
@@ -573,109 +487,5 @@ func TestReleaseEventWritesDoNotHoldHubMutex(t *testing.T) {
 	})
 	if len(locked) != 2 || !<-locked || !<-locked {
 		t.Fatal("history or settlement event write held the hub mutex")
-	}
-}
-
-func TestReleaseRosterChangeDuringHistoryKeepsPermitOccupied(t *testing.T) {
-	hub, err := NewHubServer(HubServerConfig{Tokens: map[string]string{
-		"operator": t14OperatorToken, "machine-a": "node-token", "machine-b": "node-token",
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = hub.Close() })
-	server := httptest.NewServer(hub.Handler())
-	t.Cleanup(server.Close)
-
-	p := testReleaseActivationPermit("machine-a", "attempt-a")
-	p.GrantedAt = time.Now().Add(-time.Second)
-	p.Machines, p.Sessions = "machine-a,machine-b", p.Session+",original-secondary"
-	primary := t14Node(t, hub, server, false)
-	secondary := t14NamedNode(t, hub, server, "machine-b", false, false)
-	register := func(conn *websocket.Conn, machine, version string) {
-		t.Helper()
-		if err := wsjson.Write(t.Context(), conn, map[string]any{
-			"type": "hello", "machine_id": machine, "version": version,
-			"capabilities": []string{nodeReleaseCapability},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		eventually(t, time.Second, "node hello recorded at "+version, func() bool {
-			hub.mu.Lock()
-			defer hub.mu.Unlock()
-			node := hub.nodes[machine]
-			return node != nil && node.state == "connected" && node.remoteMeta["version"] == version
-		})
-	}
-	register(primary, p.Order.Machine, p.Order.Release)
-	register(secondary, "machine-b", p.Order.Release)
-
-	store, err := openReleaseActivationStore(filepath.Join(t.TempDir(), "permit"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.reserve(p); err != nil {
-		t.Fatal(err)
-	}
-	staging := make(chan struct{})
-	resume := make(chan struct{})
-	defer func() {
-		select {
-		case <-resume:
-		default:
-			close(resume)
-		}
-	}()
-	store.beforeEventWrite = func() {
-		select {
-		case <-staging:
-		default:
-			close(staging)
-			<-resume
-		}
-	}
-	result := releaseWireResult(p, "terminal", "node.release.installed", p.Order.Release, 2, true)
-	result.Events = []releasePermitReceipt{releaseWireResult(p, "trial", "node.release.trial_started", "", 1, false).Receipt}
-	observe := func() <-chan struct{} {
-		t.Helper()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			hub.observeReleaseOrder(store, p, false, nil)
-		}()
-		command := nodeCommandRead(t, primary)
-		nodeCommandReplyTo(t, primary, command, map[string]any{"result": result})
-		return done
-	}
-	await := func(signal <-chan struct{}, label string) {
-		t.Helper()
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-		defer cancel()
-		select {
-		case <-signal:
-		case <-ctx.Done():
-			t.Fatal(label)
-		}
-	}
-
-	done := observe()
-	await(staging, "hub did not start staging the release history")
-	register(secondary, "machine-b", p.Incumbent)
-	close(resume)
-	await(done, "release observation did not complete")
-	other := testReleaseActivationPermit("machine-c", "attempt-b")
-	if err := store.reserve(other); !errors.Is(err, errReleasePermitBusy) {
-		t.Fatalf("changed roster freed the fleet permit: reserve returned %v", err)
-	}
-	var published []string
-	store.drainReleaseEvents(func(event releasePermitReceipt) { published = append(published, event.Event) })
-	if !slices.Equal(published, []string{"node.release.trial_started"}) {
-		t.Fatalf("changed roster published an unauthorized outcome: %v", published)
-	}
-
-	register(secondary, "machine-b", p.Order.Release)
-	await(observe(), "release observation did not complete with the restored roster")
-	if err := store.reserve(other); err != nil {
-		t.Fatalf("restored roster did not free the fleet permit: %v", err)
 	}
 }
