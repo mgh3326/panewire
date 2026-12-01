@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,6 +24,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 // The MySQL migration files are one statement each. MySQL commits DDL as it
@@ -574,5 +577,28 @@ func TestMySQLStoredKeyHashesAKeyThatDoesNotFit(t *testing.T) {
 	prefixed := mysqlHashedKeyPrefix + "x"
 	if got := stored(prefixed); string(got) == prefixed {
 		t.Error("a raw key that starts like a hashed one was stored raw")
+	}
+}
+
+func TestHubMySQLLoggablePoolAction(t *testing.T) {
+	const plain = "hand-over held until the pane is idle"
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"reconcile", errors.New(plain), plain},
+		{"driver", fmt.Errorf("wrapped query body: %w", &mysql.MySQLError{Number: 1064, Message: "sensitive query body"}), "hub database pool action failed: MySQL error 1064"},
+		{"network", &net.OpError{Op: "read", Err: errors.New("sensitive server address")}, "hub database pool action failed (*net.OpError)"},
+		{"invalid connection", fmt.Errorf("sensitive connection detail: %w", mysql.ErrInvalidConn), "hub database pool action failed (*fmt.wrapError)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logs, nil))
+			logger.Warn("pool action pending", "error", (mysqlDialect{}).loggable("pool action", tc.err))
+			if got := logs.String(); !strings.Contains(got, "error="+strconv.Quote(tc.want)) || strings.Contains(got, "sensitive") || strings.Contains(got, "wrapped query body") {
+				t.Fatalf("warning = %q, want error %q", got, tc.want)
+			}
+		})
 	}
 }
