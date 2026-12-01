@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -46,8 +47,14 @@ func releaseServiceBaseline(ctx context.Context, targets []releaseServiceTarget,
 		if err != nil {
 			return nil, err
 		}
-		if instance.PID <= 0 || !instance.Ready || !releaseProcessMatches(ctx, service, instance.PID, selector) ||
-			!releaseLocalReadiness(ctx, target.Socket, instance.PID) {
+		if instance.PID <= 0 || !instance.Ready {
+			return nil, errors.New("incumbent service identity unavailable")
+		}
+		matches, err := releaseProcessMatches(ctx, service, instance.PID, selector)
+		if err != nil {
+			return nil, err
+		}
+		if !matches || !releaseLocalReadiness(ctx, target.Socket, instance.PID) {
 			return nil, errors.New("incumbent service identity unavailable")
 		}
 		baseline = append(baseline, instance)
@@ -97,7 +104,11 @@ func (s enrolledReleaseServices) Observe(ctx context.Context, intent releaseHost
 		if !instance.Ready || instance.PID <= 0 || instance.PID == baseline.PID && instance.Generation == baseline.Generation {
 			return proof, nil
 		}
-		if !releaseProcessMatches(ctx, service, instance.PID, expected) {
+		matches, err := releaseProcessMatches(ctx, service, instance.PID, expected)
+		if err != nil {
+			return proof, err
+		}
+		if !matches {
 			if target {
 				proof.Trial = releaseHealthFailed
 			} else if intent.RestoreRestart || intent.Phase == releaseRollbackLocal {
@@ -161,15 +172,20 @@ func releaseLocalReadiness(parent context.Context, socket string, pid int) bool 
 }
 
 func (s enrolledReleaseServices) Restart(ctx context.Context, intent releaseHostIntent, _ bool) error {
-	selector := filepath.Join(s.store.root, releaseHostSelector)
-	var failures error
-	for _, t := range intent.Services {
-		service := releaseManagedService{target: t, selector: selector, run: s.runner}
-		if err := service.restart(ctx); err != nil {
-			failures = errors.Join(failures, err)
-		}
+	if len(intent.Services) == 0 || len(intent.Services) > releaseMaxServices {
+		return errors.New("invalid release service count")
 	}
-	return failures
+	selector := filepath.Join(s.store.root, releaseHostSelector)
+	failures := make([]error, len(intent.Services))
+	var restarts sync.WaitGroup
+	for i, target := range intent.Services {
+		restarts.Go(func() {
+			service := releaseManagedService{target: target, selector: selector, run: s.runner}
+			failures[i] = service.restart(ctx)
+		})
+	}
+	restarts.Wait()
+	return errors.Join(failures...)
 }
 
 func (s *releaseArtifactStore) readReleaseHealth(name string) *releaseServiceHealthRecord {
@@ -198,26 +214,40 @@ func releaseProcessGeneration(ctx context.Context, service releaseManagedService
 	return process, nil
 }
 
-func releaseProcessMatches(ctx context.Context, service releaseManagedService, pid int, path string) bool {
+// A false result with no error requires a successful identity observation.
+func releaseProcessMatches(ctx context.Context, service releaseManagedService, pid int, path string) (bool, error) {
 	expected, err := os.Stat(path)
 	if err != nil {
-		return false
+		return false, err
 	}
 	if runtime.GOOS == "linux" {
 		process, err := os.Stat(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
-		return err == nil && os.SameFile(expected, process)
+		return err == nil && os.SameFile(expected, process), err
 	}
 	out, err := service.run(ctx, "/usr/sbin/lsof", "-a", "-p", strconv.Itoa(pid), "-d", "txt", "-Fn")
 	if err != nil {
-		return false
+		return false, err
 	}
+	var observed bool
+	var statErr error
 	for line := range strings.SplitSeq(string(out), "\n") {
 		if candidate, ok := strings.CutPrefix(line, "n"); ok {
 			actual, err := os.Stat(candidate)
-			if err == nil && os.SameFile(expected, actual) {
-				return true
+			if err != nil {
+				statErr = err
+				continue
 			}
+			if os.SameFile(expected, actual) {
+				return true, nil
+			}
+			observed = true
 		}
 	}
-	return false
+	if statErr != nil {
+		return false, statErr
+	}
+	if !observed {
+		return false, errors.New("running executable identity unavailable")
+	}
+	return false, nil
 }

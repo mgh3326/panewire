@@ -292,3 +292,25 @@ func TestReleaseRollbackRestartsWhileCandidateStillRunning(t *testing.T) {
 		t.Fatalf("persistent wrong executable was not fenced after restart: phase=%s restarts=%d err=%v", intent.Phase, restarts, err)
 	}
 }
+
+func TestReleaseRollbackRetriesInconclusiveProcessIdentity(t *testing.T) {
+	store, intent := prepareReleaseSupervisorFixture(t)
+	intent.Phase, intent.RollbackUntil = releaseRollback, store.now().Add(time.Minute)
+	intent.RestoreRestart = true
+	target := releaseServiceTarget{Manager: releaseSystemd, Scope: "user", Name: "fixture.service", Machine: "fixture-a"}
+	intent.Services = []releaseServiceTarget{target}
+	intent.Baseline = []releaseServiceProcess{{PID: 1, Generation: "original"}}
+	selector := filepath.Join(store.root, releaseHostSelector)
+	services := enrolledReleaseServices{store: store, runner: func(_ context.Context, binary string, _ ...string) ([]byte, error) {
+		if binary == "/usr/sbin/lsof" {
+			return nil, context.DeadlineExceeded
+		}
+		// This PID has no /proc entry on Linux, as when a process exits
+		// before its manager's previously sampled PID can be inspected.
+		return []byte(releaseTestSystemdProperties(target.Name, selector, 2147483647, "")), nil
+	}}
+	s := releaseSupervisor{store: store, services: services}
+	if wait, err := s.advance(t.Context(), &intent); !wait || err != nil || intent.Phase != releaseRollback || len(intent.Events) != 0 {
+		t.Fatalf("unavailable process identity fenced rollback: phase=%s events=%v wait=%t err=%v", intent.Phase, intent.Events, wait, err)
+	}
+}

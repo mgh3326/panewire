@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -80,6 +81,7 @@ func testReleaseServiceManager(t *testing.T, manager releaseServiceManager, scop
 		target := releaseServiceTarget{Manager: manager, Scope: scope, Name: name, Machine: fmt.Sprintf("fixture-%d", i),
 			Socket: filepath.Join(sockets, strconv.Itoa(i))}
 		target.Jobs = t.TempDir()
+		target.Journal = filepath.Join(target.Jobs, "spawn-inbox.sqlite3")
 		if err := fleet.BeginCloseOpsDrain(t.Context(), target.Jobs); err != nil {
 			t.Fatal(err)
 		}
@@ -191,8 +193,9 @@ func testReleaseServiceManager(t *testing.T, manager releaseServiceManager, scop
 	for i, target := range targets {
 		service := releaseManagedService{target: target, selector: selector, run: runReleaseManager}
 		current, err := service.process(t.Context())
-		if err != nil || current.PID == baseline[i].PID || !releaseProcessMatches(t.Context(), service, current.PID, old) {
-			t.Fatalf("fixture %s did not select a new healthy predecessor: %+v %v", target.Name, current, err)
+		matches, identityErr := releaseProcessMatches(t.Context(), service, current.PID, old)
+		if err != nil || identityErr != nil || current.PID == baseline[i].PID || !matches {
+			t.Fatalf("fixture %s did not select a new healthy predecessor: %+v %v %v", target.Name, current, err, identityErr)
 		}
 		raw, err := os.ReadFile(filepath.Join(root, fmt.Sprintf("watcher-%d.pid", i)))
 		if err != nil {
@@ -359,25 +362,36 @@ func stopReleaseFixtureService(t *testing.T, target releaseServiceTarget) {
 }
 
 func TestReleaseBootWatcherRecoversPreparedIntentWithoutManager(t *testing.T) {
-	store, intent := prepareReleaseSupervisorFixture(t)
-	jobs := t.TempDir()
-	if err := fleet.BeginCloseOpsDrain(t.Context(), jobs); err != nil {
-		t.Fatal(err)
+	for _, profileState := range []string{"unchanged", "disabled_without_services", "different_services"} {
+		t.Run(profileState, func(t *testing.T) {
+			store, intent := prepareReleaseSupervisorFixture(t)
+			profile := testReleaseEnrollment(store.root)
+			profile.Services[0].Jobs = t.TempDir()
+			if err := fleet.BeginCloseOpsDrain(t.Context(), profile.Services[0].Jobs); err != nil {
+				t.Fatal(err)
+			}
+			intent.Services = slices.Clone(profile.Services)
+			if err := store.writeHostIntent(intent); err != nil {
+				t.Fatal(err)
+			}
+			switch profileState {
+			case "disabled_without_services":
+				profile = nodeReleaseEnrollment{Store: store.root}
+			case "different_services":
+				profile.Services[0].Jobs = filepath.Join(store.root, "other-jobs")
+			}
+			path := filepath.Join(store.root, "profile.json")
+			if err := writeArtifactRecord(path, profile); err != nil {
+				t.Fatal(err)
+			}
+			startReleaseFixtureWatcher(t, path)
+			eventually(t, 5*time.Second, "watcher recovered using the saved roster", func() bool {
+				current, err := store.hostIntent()
+				return err == nil && current != nil && current.Phase == releaseTerminal
+			})
+			checkReleaseSupervisorResult(t, store, releaseSelectorPrevious, "node.release.deferred")
+		})
 	}
-	intent.Services = []releaseServiceTarget{{Jobs: jobs}}
-	if err := store.writeHostIntent(intent); err != nil {
-		t.Fatal(err)
-	}
-	profile := filepath.Join(store.root, "profile.json")
-	if err := writeArtifactRecord(profile, nodeReleaseEnrollment{Store: store.root, Services: intent.Services}); err != nil {
-		t.Fatal(err)
-	}
-	startReleaseFixtureWatcher(t, profile)
-	eventually(t, 10*time.Second, "watcher persisted cancellation with old selector", func() bool {
-		current, err := store.hostIntent()
-		return err == nil && current != nil && current.Phase == releaseTerminal
-	})
-	checkReleaseSupervisorResult(t, store, releaseSelectorPrevious, "node.release.deferred")
 }
 
 func TestReleaseManagerMissingEnrollmentIsDefinitive(t *testing.T) {
@@ -440,5 +454,64 @@ func TestReleaseSystemdHealthWaitsForTimedOutRestartJob(t *testing.T) {
 	job = ""
 	if process, err := service.process(t.Context()); err != nil || !process.Ready {
 		t.Fatalf("manager with no job did not report its running process: %+v %v", process, err)
+	}
+}
+
+func TestReleaseRestartsFullRosterWithinSharedBudget(t *testing.T) {
+	store, _ := releaseArtifactTestStore(t)
+	selector := filepath.Join(store.root, releaseHostSelector)
+	const rosterSize = 8
+	var intent releaseHostIntent
+	want := make(map[string]bool, rosterSize)
+	for i := range rosterSize {
+		machine := fmt.Sprintf("fixture-%d", i)
+		name := machine + ".service"
+		intent.Services = append(intent.Services, releaseServiceTarget{Manager: releaseSystemd, Scope: "user", Name: name, Machine: machine})
+		want[name] = true
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	dispatched := make(chan string, rosterSize)
+	releaseStops := make(chan struct{})
+	services := enrolledReleaseServices{store: store, runner: func(ctx context.Context, _ string, args ...string) ([]byte, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		name := args[len(args)-1]
+		if args[1] == "restart" {
+			dispatched <- name
+			select {
+			case <-releaseStops:
+				return nil, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return []byte(releaseTestSystemdProperties(name, selector, 42, "")), nil
+	}}
+	done := make(chan error, 1)
+	go func() { done <- services.Restart(ctx, intent, false) }()
+	t.Cleanup(func() {
+		cancel()
+		if done != nil {
+			<-done
+		}
+	})
+	for range rosterSize {
+		select {
+		case name := <-dispatched:
+			if !want[name] {
+				t.Fatalf("unexpected or repeated service restart %q", name)
+			}
+			delete(want, name)
+		case <-ctx.Done():
+			t.Fatalf("shared budget elapsed before all services received restart: %v", want)
+		}
+	}
+	close(releaseStops)
+	err := <-done
+	done = nil
+	if err != nil {
+		t.Fatalf("full roster restart failed: %v", err)
 	}
 }

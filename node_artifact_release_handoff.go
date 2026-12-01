@@ -185,27 +185,19 @@ func runReleaseSupervisorCLI(args []string, input io.Reader) (int, bool) {
 	defer stop()
 	if args[1] == "watch" {
 		for ctx.Err() == nil {
-			_ = superviseReleaseFromCLI(ctx, cfg, store, "recover", input)
+			_ = superviseReleaseFromCLI(ctx, store, "recover", input)
 			if sleepReleaseArtifact(ctx, 2*time.Second) != nil {
 				break
 			}
 		}
 		return ExitOK, true
 	}
-	return superviseReleaseFromCLI(ctx, cfg, store, args[1], input), true
+	return superviseReleaseFromCLI(ctx, store, args[1], input), true
 }
 
-func superviseReleaseFromCLI(ctx context.Context, cfg nodeReleaseEnrollment, store *releaseArtifactStore, mode string, input io.Reader) int {
-	intent, err := store.hostIntent()
-	if err != nil {
-		return ExitFailure
-	}
-	if intent == nil || intent.Phase == releaseStaged || intent.Phase == releaseTerminal || intent.Phase == releaseRecoveryBlocked {
-		return ExitOK
-	}
-	var lock *os.File
+func superviseReleaseFromCLI(ctx context.Context, store *releaseArtifactStore, mode string, input io.Reader) int {
 	if mode == "handoff" {
-		lock = os.NewFile(3, "release-activation-lock")
+		lock := os.NewFile(3, "release-activation-lock")
 		defer lock.Close()
 		expected, err := os.Lstat(filepath.Join(store.releaseDir(), releaseHostLockFile))
 		actual, fdErr := lock.Stat()
@@ -219,6 +211,18 @@ func superviseReleaseFromCLI(ctx context.Context, cfg nodeReleaseEnrollment, sto
 		}
 		defer release()
 	}
+	intent, err := store.hostIntent()
+	if err != nil {
+		return ExitFailure
+	}
+	if intent == nil || intent.Phase == releaseStaged || intent.Phase == releaseTerminal || intent.Phase == releaseRecoveryBlocked {
+		return ExitOK
+	}
+	// Recovery owns the roster saved by the armed attempt. Only a new
+	// handoff rechecks the current enrollment before arming.
+	if !validReleaseServiceRoster(intent.Services) {
+		return ExitFailure
+	}
 	// The durable close-ops marker remains in place when the runner exits.
 	lockCtx, cancel := context.WithTimeout(ctx, releaseObserveLimit)
 	unlock, err := lockReleaseCloseScopes(lockCtx, intent.Services)
@@ -227,9 +231,6 @@ func superviseReleaseFromCLI(ctx context.Context, cfg nodeReleaseEnrollment, sto
 		return ExitFailure
 	}
 	defer unlock()
-	if len(intent.Services) == 0 || !slices.Equal(cfg.Services, intent.Services) {
-		return ExitFailure
-	}
 	supervisor := releaseSupervisor{store: store, services: enrolledReleaseServices{store: store, runner: runReleaseManager}}
 	var recheck func(*releaseHostIntent) error
 	if mode == "handoff" {

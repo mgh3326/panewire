@@ -12,6 +12,7 @@ const (
 	nodeReleaseConfigEnv = "PANEWIRE_NODE_RELEASE_CONFIG"
 	hubReleaseConfigEnv  = "PANEWIRE_HUB_RELEASE_CONFIG"
 	releaseConfigLimit   = 32 << 10
+	releaseMaxServices   = 8
 )
 
 type nodeReleaseEnrollment struct {
@@ -33,19 +34,26 @@ func (c nodeReleaseEnrollment) valid() bool {
 		return true
 	}
 	if !validNodeCommandPath(c.Supervisor) || !validNodeCommandPath(c.Snapshot) ||
-		!validNodeCommandPath(c.CloseOpsProof) || len(c.Services) == 0 || len(c.Services) > 8 || len(c.CompatibleTags) == 0 {
+		!validNodeCommandPath(c.CloseOpsProof) || len(c.CompatibleTags) == 0 {
 		return false
 	}
 	if _, err := releaseArtifactOriginURL(c.Origin, "v0.0.0", "SHA256SUMS"); err != nil {
 		return false
 	}
-	for i, service := range c.Services {
+	return validReleaseServiceRoster(c.Services)
+}
+
+func validReleaseServiceRoster(services []releaseServiceTarget) bool {
+	if len(services) == 0 || len(services) > releaseMaxServices {
+		return false
+	}
+	for i, service := range services {
 		if !service.valid() || service.Manager == releaseLaunchd && runtime.GOOS != "darwin" ||
 			service.Manager == releaseSystemd && runtime.GOOS != "linux" ||
 			!validNodeCommandPath(service.Jobs) || !validNodeCommandPath(service.Journal) || !validNodeCommandPath(service.Socket) {
 			return false
 		}
-		if slices.ContainsFunc(c.Services[:i], func(other releaseServiceTarget) bool {
+		if slices.ContainsFunc(services[:i], func(other releaseServiceTarget) bool {
 			return other.Scope == service.Scope && other.Name == service.Name || other.Machine == service.Machine || other.Socket == service.Socket
 		}) {
 			return false
