@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -14,6 +15,9 @@ import (
 // waits on the owner: a question, a block, a finished pass or a READY. The
 // owner already holds such a question, so the stall net sends nothing for it.
 var stallAskNotifyTypes = map[string]bool{"decision": true, "blocked": true, "ready": true, "findings": true}
+var stallCompletionNotifyTypes = map[string]bool{"findings": true}
+
+var stallCompletionMarker = regexp.MustCompile(`^(\[[^\]]*\]\s*)?(READY|DONE)\b`)
 
 // laneOwnerAskAt is the newest lane event pane sent to owner that asks for
 // something (see stallAskNotifyTypes), read from the lane emit records under
@@ -21,14 +25,14 @@ var stallAskNotifyTypes = map[string]bool{"decision": true, "blocked": true, "re
 // lane, not a job id, so the pane is what ties one to a job. A record whose
 // created_at does not parse is not evidence, so the stall stays a stall.
 func laneOwnerAskAt(inboxRoot, pane, owner string) (time.Time, bool, error) {
-	return laneOwnerEventAt(inboxRoot, pane, owner, stallAskNotifyTypes, false)
+	return laneOwnerEventAt(inboxRoot, pane, owner, stallAskNotifyTypes, false, false)
 }
 
 func laneOwnerCompletionAt(inboxRoot, pane, owner string) (time.Time, bool, error) {
-	return laneOwnerEventAt(inboxRoot, pane, owner, map[string]bool{"ready": true, "findings": true}, true)
+	return laneOwnerEventAt(inboxRoot, pane, owner, stallCompletionNotifyTypes, true, true)
 }
 
-func laneOwnerEventAt(inboxRoot, pane, owner string, notifyTypes map[string]bool, publicationFallback bool) (time.Time, bool, error) {
+func laneOwnerEventAt(inboxRoot, pane, owner string, notifyTypes map[string]bool, publicationFallback, markerCompletion bool) (time.Time, bool, error) {
 	if pane == "" || owner == "" {
 		return time.Time{}, false, nil
 	}
@@ -58,7 +62,10 @@ func laneOwnerEventAt(inboxRoot, pane, owner string, notifyTypes map[string]bool
 		if json.Unmarshal(body, &record) != nil {
 			continue
 		}
-		if record.Type != "lane.event" || record.PaneID != pane || record.OwnerLane != owner || !notifyTypes[record.NotifyType] {
+		if record.Type != "lane.event" || record.PaneID != pane || record.OwnerLane != owner {
+			continue
+		}
+		if !notifyTypes[record.NotifyType] && !(markerCompletion && stallCompletionMarker.MatchString(record.Text)) {
 			continue
 		}
 		// The stall net's own notices carry the pane too, and a design-lane
