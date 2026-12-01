@@ -693,7 +693,7 @@ func TestArtifactOutputProvisioningPrecedesFastForward(t *testing.T) {
 }
 
 func TestArtifactInstallRefusesUnsupportedConfig(t *testing.T) {
-	for _, name := range []string{"in_tree_git_directory", "worktree_git_file", "configured_excludes", "empty_configured_excludes", "info_exclude_symlink", "case_variant_exclude_symlink"} {
+	for _, name := range []string{"in_tree_git_directory", "worktree_git_file", "configured_excludes", "empty_configured_excludes", "info_exclude_symlink", "case_variant_exclude_symlink", "info_exclude_via_tracked_symlink"} {
 		t.Run(name, func(t *testing.T) {
 			f := newArtifactFixture(t)
 			gitDir := filepath.Join(f.clone, ".git")
@@ -734,6 +734,29 @@ func TestArtifactInstallRefusesUnsupportedConfig(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := os.Symlink(excludes, infoExclude); err != nil {
+					t.Fatal(err)
+				}
+			case "info_exclude_via_tracked_symlink":
+				external := filepath.Join(t.TempDir(), "external-rules")
+				f.write(filepath.Dir(external), filepath.Base(external), "# external rules\n")
+				f.write(f.origin, "local-rules", "# tracked rules\n")
+				link := filepath.Join(f.origin, "rules-link")
+				if err := os.Symlink(external, link); err != nil {
+					t.Fatal(err)
+				}
+				f.previous = f.commit("tracked link to external excludes")
+				f.git(f.clone, "pull", "--ff-only")
+				exclude := filepath.Join(gitDir, "info", "exclude")
+				if err := os.Remove(exclude); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("../../rules-link", exclude); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(link); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("local-rules", link); err != nil {
 					t.Fatal(err)
 				}
 			}

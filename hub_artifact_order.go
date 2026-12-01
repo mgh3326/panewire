@@ -153,7 +153,12 @@ func (h *HubServer) sendArtifactOrder(key hubArtifactOrderKey, head string) {
 		case result := <-pending.done:
 			var report artifactReport
 			if result.Error == "" && json.Unmarshal(result.Result, &report) == nil {
-				retry = report.State == "refused:busy" || report.State == "refused:dirty" || report.State == "refused:branch"
+				switch report.State {
+				case "refused:busy", "refused:dirty", "refused:branch", artifactUnsupportedConfig:
+					retry = true
+				default:
+					retry = false
+				}
 				h.recordArtifactOrderResult(key, pending.agent, report)
 			}
 		case <-timer.C:

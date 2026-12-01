@@ -2201,12 +2201,15 @@ The hub orders installs on nodes that advertise support and report the
 artifact. The node requires a clean checkout on the configured branch and
 a fast-forward from the current head. Use a clone with its own `.git`
 directory and no `core.excludesFile` setting. Excludes files must resolve
-outside the working tree. The clone's standard `.git/info/exclude` in Git
-metadata is supported. An unsupported configuration returns
-`refused:unsupported_config` before fetching, writing an intent, or
-running the hook. A failed or timed-out post-install
-rewinds to the previous head and reruns the same command there. The
-report carries the installer and rollback exit codes.
+outside the working tree. When present, `.git/info` and `.git/info/exclude`
+must be an ordinary directory and file. An unsupported configuration returns
+`refused:unsupported_config` before fetching, writing an intent, or running
+the hook. The hub can retry the same release after the node reports its
+checkout again.
+
+A failed or timed-out post-install rewinds to the previous head and reruns
+the same command there. The report carries the installer and rollback exit
+codes.
 
 Before the fast-forward, the node saves an install intent in
 `$XDG_STATE_HOME/panewire/artifact-intents` (by default under

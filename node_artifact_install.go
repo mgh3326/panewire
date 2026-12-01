@@ -223,12 +223,19 @@ func (a *nodeArtifact) supportsInstallConfig(ctx context.Context) bool {
 	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
 		return false
 	}
-	root, err := os.Stat(checkout)
-	if err != nil {
+	// Keep Git's private excludes independent of the tracked worktree.
+	// A symlink can reach a tracked hop even when its final target is outside.
+	infoDir := filepath.Join(gitDir, "info")
+	info, err := os.Lstat(infoDir)
+	if !errors.Is(err, os.ErrNotExist) && (err != nil || !info.IsDir()) {
 		return false
 	}
-	infoExclude, err := artifactGit(ctx, checkout, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude")
-	if err != nil || !artifactExcludesOutsideWorktree(infoExclude, root, metadata) {
+	exclude, err := os.Lstat(filepath.Join(infoDir, "exclude"))
+	if !errors.Is(err, os.ErrNotExist) && (err != nil || !exclude.Mode().IsRegular()) {
+		return false
+	}
+	root, err := os.Stat(checkout)
+	if err != nil {
 		return false
 	}
 	configHome := os.Getenv("XDG_CONFIG_HOME")
@@ -242,12 +249,11 @@ func (a *nodeArtifact) supportsInstallConfig(ctx context.Context) bool {
 	if !filepath.IsAbs(configHome) {
 		configHome = filepath.Join(checkout, configHome)
 	}
-	return artifactExcludesOutsideWorktree(filepath.Join(configHome, "git", "ignore"), root, nil)
+	return artifactExcludesOutsideWorktree(filepath.Join(configHome, "git", "ignore"), root)
 }
 
-// The normal info/exclude under .git belongs to Git metadata. Excludes
-// reached through the working tree can change when an install moves HEAD.
-func artifactExcludesOutsideWorktree(name string, checkout, metadata os.FileInfo) bool {
+// Excludes reached through the working tree can change when an install moves HEAD.
+func artifactExcludesOutsideWorktree(name string, checkout os.FileInfo) bool {
 	resolved, err := filepath.EvalSymlinks(name)
 	if errors.Is(err, os.ErrNotExist) {
 		// Missing optional excludes are normal. Inspect their parent so a
@@ -256,7 +262,7 @@ func artifactExcludesOutsideWorktree(name string, checkout, metadata os.FileInfo
 			return false
 		}
 		parent := filepath.Dir(name)
-		return parent != name && artifactExcludesOutsideWorktree(parent, checkout, metadata)
+		return parent != name && artifactExcludesOutsideWorktree(parent, checkout)
 	}
 	if err != nil {
 		return false
@@ -267,9 +273,6 @@ func artifactExcludesOutsideWorktree(name string, checkout, metadata os.FileInfo
 			return false
 		}
 		// File identity follows the volume's case rules.
-		if metadata != nil && os.SameFile(info, metadata) {
-			return true
-		}
 		if os.SameFile(info, checkout) {
 			return false
 		}

@@ -241,6 +241,54 @@ func TestArtifactOrderRetriesAfterLostConnection(t *testing.T) {
 	nodeCommandReplyTo(t, conn, command, map[string]any{"result": f.install(head)})
 }
 
+func TestArtifactOrderRetriesUnsupportedConfigAfterCorrection(t *testing.T) {
+	artifactHostsConfig(t, "")
+	f := newArtifactFixture(t)
+	f.git(f.clone, "config", "core.excludesFile", "")
+	f.write(f.origin, "release", "target")
+	head := f.commit("target")
+	f.client.probeArtifacts(t.Context())
+	h, server := t14Hub(t)
+	t.Cleanup(func() { h.Close() })
+	conn := t14Node(t, h, server, false)
+	if err := wsjson.Write(t.Context(), conn, map[string]any{"type": "hello", "machine_id": "machine-a", "version": "test", "accepting": false, "capabilities": []string{artifactInstallCapability}}); err != nil {
+		t.Fatal(err)
+	}
+	sendArtifactHeartbeat(t, conn, f.client)
+	command := nodeCommandRead(t, conn)
+	refusal := f.install(head)
+	if refusal.State != "refused:unsupported_config" {
+		t.Fatalf("unsupported config report: %+v", refusal)
+	}
+	nodeCommandReplyTo(t, conn, command, map[string]any{"result": refusal})
+	key := hubArtifactOrderKey{"machine-a", "rstack"}
+	eventually(t, time.Second, "hub processed refusal", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		reports := h.nodes[key.machine].artifactReports
+		return len(reports) == 1 && reports[0].State == "refused:unsupported_config" && !h.artifactOrders[key].inFlight
+	})
+
+	f.git(f.clone, "config", "--unset", "core.excludesFile")
+	sendArtifactHeartbeat(t, conn, f.client)
+	command = nodeCommandRead(t, conn)
+	var retry artifactInstallArgs
+	if err := json.Unmarshal(command["args"], &retry); err != nil || retry != (artifactInstallArgs{Artifact: "rstack", Head: head}) {
+		t.Fatalf("retry order: %v (%v)", command, err)
+	}
+	result := f.install(head)
+	if result.State != "installed" || result.InstalledHead != head {
+		t.Fatalf("corrected configuration did not install: %+v", result)
+	}
+	nodeCommandReplyTo(t, conn, command, map[string]any{"result": result})
+	eventually(t, time.Second, "retry completed on the hub", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		order := h.artifactOrders[key]
+		return order.head == head && !order.inFlight && h.nodes[key.machine].artifactReports[0].InstalledHead == head
+	})
+}
+
 func TestArtifactCompletedRolloutDoesNotBackfillNewLane(t *testing.T) {
 	f := newArtifactFixture(t)
 	f.write(f.origin, "release", "new")
