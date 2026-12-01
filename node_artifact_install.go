@@ -98,6 +98,8 @@ type nodeArtifact struct {
 	reportMu          sync.Mutex
 	report            artifactReport
 	probedAt          time.Time
+
+	afterVersionExchange func() // Test hook before the displaced link is removed.
 }
 
 func (client *HubClient) initArtifacts(specs map[string]fleet.ArtifactInstall) {
