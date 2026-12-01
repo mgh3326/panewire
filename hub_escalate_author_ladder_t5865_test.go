@@ -1,6 +1,7 @@
 package panewire
 
 import (
+	"database/sql"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -270,7 +271,7 @@ func TestEscalateAuthorLadderCloseCompletedAfterHubRestart(t *testing.T) {
 }
 
 func TestEscalateAuthorLadderCloseRequiresAvailableOwnership(t *testing.T) {
-	for _, source := range []string{"missing owner", "cache", "job record", "assignment", "malformed job record", "reassigning", "pending transfer"} {
+	for _, source := range []string{"missing owner", "cache", "job record", "malformed job record", "reassigning"} {
 		t.Run(source, func(t *testing.T) {
 			f := newLadderCloseFixture(t, "pw-task-owner-moved", true)
 			f.completeAuthorRecord(t)
@@ -291,21 +292,11 @@ func TestEscalateAuthorLadderCloseRequiresAvailableOwnership(t *testing.T) {
 				}
 				f.jobs.mu.Unlock()
 			}
-			if source == "assignment" || source == "pending transfer" || source == "reassigning" {
+			if source == "reassigning" {
 				f.jobs.mu.Lock()
 				f.jobs.records[f.job]["owner_node"] = "machine-a"
 				f.jobs.records[f.job]["owner_epoch"] = float64(3)
 				f.jobs.mu.Unlock()
-			}
-			if source == "pending transfer" {
-				if err := f.hub.saveOwnerTransfer(hubOwnerTransfer{Job: f.job, From: "machine-a", To: "machine-b", Epoch: 3}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if source == "assignment" {
-				if err := f.hub.saveOwnerAssignment(hubOwnerAssignment{Job: f.job, Node: "machine-b", Epoch: 4}, false); err != nil {
-					t.Fatal(err)
-				}
 			}
 			f.answer = nodeLadderRefused
 			got, commands := f.escalate(t, nil)
@@ -317,80 +308,96 @@ func TestEscalateAuthorLadderCloseRequiresAvailableOwnership(t *testing.T) {
 	}
 }
 
-func TestEscalateAuthorDeferredExpiryKeepsCompletedAuthorsClosedStage(t *testing.T) {
-	f, clock := deferFixture(t)
-	f.completeAuthorRecord(t)
-	f.update(func() { f.paneStatus = "working" })
-	if got := f.call(t, 0); got.Code != deferredCode {
-		t.Fatalf("setup: want a deferred step, got %+v", got)
-	}
-	f.stageCompletedSuccessor(t, true)
-	f.update(func() { f.paneStatus, f.taskFailAfter, f.taskReads = "", 1, 1 })
-	clock.Advance(10 * time.Minute)
-	// agents.list still sees the pane, but the fence reports that an earlier
-	// close has since finished.
-	f.hub.expireStagedLadderSteps(t.Context())
-	next := f.job + "-l1"
-	stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
-	if err != nil || stage.Status != "staged" {
-		t.Fatalf("closed stage must survive an unreadable binding, got %s err=%v", stage.Status, err)
-	}
-	f.update(func() { f.paneAbsent, f.taskFailAfter = true, 0 })
-	f.sweep(t, &placedAnywhere)
-	if got := f.call(t, 0); got.Code != "" || got.Job != next {
-		t.Fatalf("the closed stage must land after the binding is readable, got %+v", got)
-	}
-}
+func TestEscalateAuthorDeferredDeadlineWhileSavingFirstBinding(t *testing.T) {
+	for _, limit := range []string{"stage", "owed window"} {
+		t.Run(limit, func(t *testing.T) {
+			f := newLadderCloseFixture(t, "pw-task-expired-bind", true)
+			clock := newDeferClock()
+			f.hub.now = clock.Now
+			f.update(func() { f.paneStatus = "working" })
+			first := f.call(t, 0)
+			if first.Code != deferredCode {
+				t.Fatalf("setup: want deferred, got %+v", first)
+			}
+			deadline, err := time.Parse(time.RFC3339Nano, first.ExpiresAt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if limit == "owed window" {
+				clock.Advance(deadline.Sub(clock.Now()) - time.Second)
+			}
+			f.update(func() { f.paneStatus = "" })
 
-func TestEscalateAuthorDeferredExpiredBoundStageStaysFinal(t *testing.T) {
-	f := newLadderCloseFixture(t, "pw-task-expired-bound", true)
-	clock := newDeferClock()
-	f.hub.now = clock.Now
-	f.update(func() { f.paneStatus = "working" })
-	if got := f.call(t, 0); got.Code != deferredCode {
-		t.Fatalf("setup: want deferred, got %+v", got)
-	}
-	f.update(func() { f.paneStatus = "" })
-	f.stageBoundCompletedSuccessor(t)
-	clock.Advance(10 * time.Minute)
-	got, commands := f.escalate(t, nil)
-	ops := commandOps(commands)
-	if got.Code != "staged_expired" || !slices.Contains(ops, nodeCommandLadderFence) || slices.Contains(ops, nodeCommandLadderClose) {
-		t.Fatalf("a bound stage with a fenced close stays final, got %+v ops=%v", got, ops)
-	}
-	if got := f.call(t, 0); got.Code != "staged_expired" {
-		t.Fatalf("a retry must replay the final result, got %+v", got)
-	}
-}
+			db := f.hub.inbox.store.db
+			type bindWait struct {
+				conn      *sql.Conn
+				waitCount int64
+				err       error
+			}
+			waiting := make(chan bindWait, 1)
+			reply := f.extraReply
+			f.extraReply = func(op string, command map[string]json.RawMessage) map[string]any {
+				if op == nodeCommandPaneCapture {
+					// Hold the only connection after capture. The next store
+					// operation is the first close binding.
+					conn, err := db.Conn(t.Context())
+					waiting <- bindWait{conn, db.Stats().WaitCount, err}
+				}
+				return reply(op, command)
+			}
+			result := make(chan hubEscalateAuthorResult, 1)
+			callErr := make(chan error, 1)
+			go func() {
+				got, err := f.hub.escalateAuthor(t.Context(), f.request())
+				result <- got
+				callErr <- err
+			}()
 
-func TestEscalateAuthorDeferredStageExpiresDuringCapture(t *testing.T) {
-	f := newLadderCloseFixture(t, "pw-task-expired-capture", true)
-	clock := newDeferClock()
-	f.hub.now = clock.Now
-	f.update(func() { f.paneStatus = "working" })
-	first := f.call(t, 0)
-	if first.Code != deferredCode {
-		t.Fatalf("setup: want deferred, got %+v", first)
-	}
-	f.update(func() { f.paneStatus = "" })
-	f.completeAuthorRecord(t)
-	f.stageCompletedSuccessor(t, false)
-	stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	clock.Advance(stage.Created.Sub(clock.Now()))
-	reply := f.extraReply
-	f.extraReply = func(op string, command map[string]json.RawMessage) map[string]any {
-		if op == nodeCommandPaneCapture {
-			clock.Advance(stage.Deadline.Sub(clock.Now()) + time.Millisecond)
-		}
-		return reply(op, command)
-	}
-	got, commands := f.escalate(t, nil)
-	ops := commandOps(commands)
-	if got.Code != deferredCode || got.Reason != deferReasonStageExpired || got.ExpiresAt != first.ExpiresAt ||
-		!slices.Contains(ops, nodeCommandPaneCapture) || slices.Contains(ops, nodeCommandLadderClose) || slices.Contains(ops, nodeCommandLadderFence) {
-		t.Fatalf("the late capture must leave the original step owed without binding a close, got %+v first=%+v ops=%v", got, first, ops)
+			var wait bindWait
+			select {
+			case wait = <-waiting:
+			case <-time.After(3 * time.Second):
+				t.Fatal("the stage did not reach capture")
+			}
+			if wait.err != nil {
+				t.Fatal(wait.err)
+			}
+			defer wait.conn.Close()
+			eventually(t, time.Second, "the close binding to wait for the store connection", func() bool {
+				return db.Stats().WaitCount > wait.waitCount
+			})
+			if limit == "stage" {
+				clock.Advance(10 * time.Minute)
+			} else {
+				clock.Advance(deadline.Sub(clock.Now()))
+			}
+			if err := wait.conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			var got hubEscalateAuthorResult
+			select {
+			case got = <-result:
+			case <-time.After(3 * time.Second):
+				t.Fatal("the escalation did not settle after the binding write")
+			}
+			if err := <-callErr; err != nil {
+				t.Fatal(err)
+			}
+			ops := commandOps(f.take())
+			if slices.Contains(ops, nodeCommandLadderClose) || slices.Contains(ops, nodeCommandLadderFence) {
+				t.Errorf("the unsent binding must be withdrawn without a close or fence, got ops=%v", ops)
+			}
+			if limit == "owed window" {
+				if got.Code != deferredExpiredCode {
+					t.Errorf("the exact owed cutoff must end the step, got %+v", got)
+				}
+			} else if got.Code != deferredCode || got.Reason != deferReasonStageExpired || got.ExpiresAt != first.ExpiresAt {
+				t.Errorf("the stage deadline must leave the step owed at %s, got %+v", first.ExpiresAt, got)
+			}
+			if _, job, _, err := f.hub.inbox.store.spawnRoleOwner(t.Context(), "42:implementer"); err != nil || job != f.job {
+				t.Fatalf("the author must regain the role, got %q err=%v", job, err)
+			}
+		})
 	}
 }

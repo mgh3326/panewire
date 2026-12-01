@@ -585,7 +585,7 @@ func TestEscalateAuthorDeferredPromptInFlightIsNotQueuedAgain(t *testing.T) {
 }
 
 func TestEscalateAuthorDeferredExpiredStage(t *testing.T) {
-	for _, mode := range []string{"call", "sweep", "window"} {
+	for _, mode := range []string{"call", "sweep", "window", "window_unknown_call", "window_unknown_sweep"} {
 		t.Run(mode, func(t *testing.T) {
 			f, clock := deferFixture(t)
 			clock.Advance(clock.Now().Truncate(time.Second).Add(500 * time.Millisecond).Sub(clock.Now()))
@@ -611,7 +611,7 @@ func TestEscalateAuthorDeferredExpiredStage(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if mode == "window" {
+			if strings.HasPrefix(mode, "window") {
 				deadline, err := time.Parse(time.RFC3339, first.ExpiresAt)
 				if err != nil {
 					t.Fatal(err)
@@ -627,7 +627,16 @@ func TestEscalateAuthorDeferredExpiredStage(t *testing.T) {
 				f.hub.expireStagedLadderSteps(t.Context())
 				f.sweep(t, nil)
 				f.update(func() { f.taskFailAfter = 0 })
-			case "window":
+			case "window", "window_unknown_call", "window_unknown_sweep":
+				if mode != "window" {
+					f.update(func() { f.panesUnknown = true })
+				}
+				if mode == "window_unknown_sweep" {
+					f.hub.expireStagedLadderSteps(t.Context())
+					if row, found := f.owed(t); !found || row.State != ladderDeferralEnded || row.FinalCode != deferredExpiredCode {
+						t.Fatalf("the sweep must settle the expired window despite the unknown pane, got %+v", row)
+					}
+				}
 				if got := f.call(t, 0); got.Code != "deferred_expired" || got.AuthorEnded {
 					t.Fatalf("at the window end, want deferred_expired, got %+v", got)
 				}
@@ -644,7 +653,7 @@ func TestEscalateAuthorDeferredExpiredStage(t *testing.T) {
 			if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next); err == nil {
 				t.Fatal("the expired stage remains")
 			}
-			if mode == "window" {
+			if strings.HasPrefix(mode, "window") {
 				f.sweep(t, nil)
 				if got := f.call(t, 0); got.Code != "deferred_expired" {
 					t.Fatalf("a clean idle after expiry must stay expired, got %+v", got)

@@ -354,32 +354,13 @@ func (deferral ladderDeferral) windowElapsed(now time.Time) bool {
 	return !now.Before(deferral.deadline())
 }
 
-// recoverExpiredOwedStage settles the frozen request before deciding whether
-// it can withdraw. A closed stage survives for normal placement recovery.
-func (h *HubServer) recoverExpiredOwedStage(ctx context.Context, deferral ladderDeferral, stage hubSpawnTask, probe heldPane, previousHolder, roleKey string) (hubEscalateAuthorResult, error) {
-	if probe == heldPaneUnknown {
-		return hubEscalateAuthorResult{Code: "pending", Reason: "the author pane state is unknown; retry"}, nil
-	}
-	if stagedLadderClose(stage) != nil {
-		// The legacy fence covers the whole pane identity. A replacement
-		// stage cannot retry that identity after the fence is recorded.
-		action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: stage})
-		switch {
-		case err != nil:
-			return hubEscalateAuthorResult{}, err
-		case action == ladderKeep:
-			return ladderStageKept, nil
-		case action == ladderActivate:
-			return hubEscalateAuthorResult{Code: "pending", Reason: "the close succeeded; retry to reconcile placement"}, nil
-		}
-		if err := h.releaseStagedRow(ctx, stage.Request.RequestID, previousHolder, roleKey); err != nil {
-			return hubEscalateAuthorResult{}, err
-		}
-		if deferral.windowElapsed(h.now()) {
-			return hubEscalateAuthorResult{Code: deferredExpiredCode, Reason: deferral.expiryReason()}, nil
-		}
-		return hubEscalateAuthorResult{Code: "staged_expired", Reason: "the staged step expired while the author remained present"}, nil
-	}
+func (deferral *ladderDeferral) unboundStageExpired(stage hubSpawnTask, now time.Time) bool {
+	return deferral != nil && stagedLadderClose(stage) == nil && (now.After(stage.Deadline) || deferral.windowElapsed(now))
+}
+
+// withdrawExpiredOwedStage releases a stage whose close was never sent.
+// The restored role and the original window commit together.
+func (h *HubServer) withdrawExpiredOwedStage(ctx context.Context, deferral ladderDeferral, stage hubSpawnTask, previousHolder, roleKey string) (hubEscalateAuthorResult, error) {
 	now := h.now().UnixMilli()
 	err := h.releaseStagedRowNoting(ctx, stage.Request.RequestID, previousHolder, roleKey, func(ctx context.Context, tx *sql.Tx) error {
 		return h.inbox.store.noteLadderStageExpiry(ctx, tx, deferral, now)

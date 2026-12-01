@@ -265,16 +265,19 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 	machine := spawnHolderHost(holder)
 	var probe heldProbe
 	probed := false
-	if deferral != nil && staged && !resume {
-		if (finished || state == "claimed" || state == "spawned") && (h.now().After(prior.Deadline) || deferral.windowElapsed(h.now())) {
+	if staged && !resume && deferral.unboundStageExpired(prior, h.now()) {
+		previousHolder := ""
+		if state == "claimed" || state == "spawned" {
+			previousHolder = holder.Request.RequestID
+		}
+		if deferral.windowElapsed(h.now()) {
+			return h.withdrawExpiredOwedStage(ctx, *deferral, prior, previousHolder, roleKey)
+		}
+		if finished || previousHolder != "" {
 			probe = h.probeHeldPane(ctx, machine, holder.Outcome.Pane, name)
 			probed = true
-			if probe.state != heldPaneAbsent {
-				previousHolder := holder.Request.RequestID
-				if finished {
-					previousHolder = ""
-				}
-				return h.recoverExpiredOwedStage(ctx, *deferral, prior, probe.state, previousHolder, roleKey)
+			if probe.state == heldPanePresent || deferral.windowElapsed(h.now()) {
+				return h.withdrawExpiredOwedStage(ctx, *deferral, prior, previousHolder, roleKey)
 			}
 		}
 	}
@@ -310,8 +313,10 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		return h.escalateAuthorRefusal(ctx, request, owner, "job_changed", "the author rung changed", false)
 	}
 	var next fleet.Submission
-	if !resume && !probed {
-		probe = h.probeHeldPane(ctx, machine, holder.Outcome.Pane, name)
+	if !resume {
+		if !probed {
+			probe = h.probeHeldPane(ctx, machine, holder.Outcome.Pane, name)
+		}
 		if probe.state == heldPaneUnknown {
 			return hubEscalateAuthorResult{Code: "pending", Reason: "the author pane state is unknown; retry"}, nil
 		}
@@ -467,8 +472,8 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			}
 			return h.deferLadderStep(ctx, request, reason, holder, prompt)
 		}
-		if deferral != nil && (h.now().After(prior.Deadline) || deferral.windowElapsed(h.now())) {
-			return h.recoverExpiredOwedStage(ctx, *deferral, prior, probe.state, previousHolder, roleKey)
+		if deferral.unboundStageExpired(prior, h.now()) {
+			return h.withdrawExpiredOwedStage(ctx, *deferral, prior, previousHolder, roleKey)
 		}
 		if h.now().After(prior.Deadline) {
 			return cancel("staged_expired", "the staged step expired while the author remained present")
@@ -520,10 +525,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			verdict, dispatch := h.closeStepLadder(ctx, holder, name, probe.row, prior, *bound, deferral)
 			switch dispatch {
 			case ladderDispatchExpired:
-				if deferral != nil {
-					return h.recoverExpiredOwedStage(ctx, *deferral, prior, probe.state, previousHolder, roleKey)
-				}
-				return cancel("staged_expired", "the staged step expired while the author remained present")
+				return h.withdrawExpiredOwedStage(ctx, *deferral, prior, previousHolder, roleKey)
 			case ladderDispatchRetry:
 				return hubEscalateAuthorResult{Code: "pending", Reason: "the close binding could not be stored; retry"}, nil
 			}
@@ -804,12 +806,6 @@ func (h *HubServer) expireStagedLadderSteps(ctx context.Context) {
 		// the task it holds (hk 5573).
 		taskID := firstNonempty(spawn.Task, hkRecordTaskID(record))
 		roleKey := fleet.SpawnRoleKey(taskID, spawn.Role, spawn.ReviewPass)
-		deferral, found, err := h.inbox.store.ladderDeferralFor(ctx, taskID, id.PR)
-		if err != nil {
-			h.logger.Warn("could not check whether the expired stage is owed", "task", taskID, "pr", id.PR, "error", err)
-			continue
-		}
-		owed := found && deferral.State == ladderDeferralWaiting && deferral.Job == id.Parent && deferral.Round == id.Round
 		state := escalateAuthorStr(record, "state")
 		if state == "lost" && escalateAuthorStr(record, "end_reason") == fleet.LadderStepEndReason(id.Round, task.Job) {
 			h.activateExpiredLadderStage(ctx, app, task, id.Parent, taskID, roleKey)
@@ -818,12 +814,20 @@ func (h *HubServer) expireStagedLadderSteps(ctx context.Context) {
 		var probe heldProbe
 		if state == "completed" || state == "claimed" || state == "spawned" {
 			probe = h.probeHeldPane(ctx, spawnHolderHost(holder), holder.Outcome.Pane, heldAgentName(holder, record))
-			if owed && probe.state != heldPaneAbsent {
-				previousHolder := holder.Request.RequestID
-				if state == "completed" {
-					previousHolder = ""
+		}
+		if stagedLadderClose(task) == nil {
+			deferral, found, err := h.inbox.store.ladderDeferralFor(ctx, taskID, id.PR)
+			if err != nil {
+				h.logger.Warn("could not check whether the expired stage is owed", "task", taskID, "pr", id.PR, "error", err)
+				continue
+			}
+			if found && deferral.State == ladderDeferralWaiting && deferral.Job == id.Parent && deferral.Round == id.Round &&
+				(probe.state == heldPanePresent || deferral.windowElapsed(h.now())) {
+				previousHolder := ""
+				if state == "claimed" || state == "spawned" {
+					previousHolder = holder.Request.RequestID
 				}
-				result, err := h.recoverExpiredOwedStage(ctx, deferral, task, probe.state, previousHolder, roleKey)
+				result, err := h.withdrawExpiredOwedStage(ctx, deferral, task, previousHolder, roleKey)
 				if err == nil {
 					_, err = h.settleOwedStep(ctx, deferral, result)
 				}

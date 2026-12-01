@@ -73,17 +73,6 @@ func (h *HubServer) ladderCloseOwnerEpoch(jobID, machine string, record map[stri
 		epoch = job.Epoch
 	}
 	h.mu.Unlock()
-	if epoch == 0 || h.ownerTransferDir == "" {
-		return epoch
-	}
-	assignment, found, err := h.ownerAssignment(jobID)
-	if err != nil || found && (assignment.Node != machine || assignment.Epoch != epoch) {
-		return 0
-	}
-	pending, err := h.hasPendingOwnerTransferFrom(jobID, fleet.JobOwner{Node: machine, Epoch: epoch})
-	if err != nil || pending {
-		return 0
-	}
 	return epoch
 }
 
@@ -115,7 +104,7 @@ const (
 func (h *HubServer) closeStepLadder(ctx context.Context, holder hubSpawnTask, name string, row nodeAgentRow, stage hubSpawnTask, bound fleet.LadderCloseBinding, deferral *ladderDeferral) (ladderVerdict, ladderDispatch) {
 	captured := h.captureHeldPane(ctx, bound.Node, name, row)
 	now := h.now()
-	if now.After(stage.Deadline) || deferral != nil && deferral.windowElapsed(now) {
+	if deferral.unboundStageExpired(stage, now) {
 		return ladderVerdict{}, ladderDispatchExpired
 	}
 	if !captured {
@@ -124,6 +113,11 @@ func (h *HubServer) closeStepLadder(ctx context.Context, holder hubSpawnTask, na
 	stored, err := h.inbox.store.bindStagedClose(ctx, stage.Request.RequestID, bound)
 	if err != nil || stored.Protocol != fleet.LadderCloseProtocolV1 {
 		return ladderVerdict{}, ladderDispatchRetry
+	}
+	// A newly saved binding is still unsent. The caller holds ladderMu
+	// and can withdraw this stage without fencing that unused request.
+	if stored == bound && deferral.unboundStageExpired(stage, h.now()) {
+		return ladderVerdict{}, ladderDispatchExpired
 	}
 	return h.askLadderClose(ctx, holder.Job, stored), ladderDispatchVerdict
 }
