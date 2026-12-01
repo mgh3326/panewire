@@ -3,6 +3,7 @@ package panewire
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -146,6 +147,47 @@ func (h *HubServer) fenceLadderClose(ctx context.Context, stage hubSpawnTask, bo
 		return ladderVerdict{}
 	}
 	return ladderVerdict{state: result.State, reason: result.Reason, answered: true}
+}
+
+// fenceLadderCloseRequest is the request-scoped fence (hk 7875): it fences just
+// the bound request, so a close for another request id of the same K still
+// acts. It is dark; no production caller selects it yet. The extension is sent
+// only on the exact connection that advertised ladder_close_recovery_v1, so an
+// old or reconnected agent never receives request_only. sent reports that the
+// extension was selected; an unreadable answer leaves the verdict unresolved.
+func (h *HubServer) fenceLadderCloseRequest(ctx context.Context, job string, bound fleet.LadderCloseBinding) (verdict ladderVerdict, sent bool) {
+	requestOnly := true
+	fence := nodeLadderFenceArgs{RequestID: bound.RequestID, Job: job, Node: bound.Node, Epoch: bound.Epoch, Attempt: bound.Attempt, PaneID: bound.Pane, RequestOnly: &requestOnly}
+	pending, id, _, sent := h.sendNodeCommandLadderFence(ctx, bound.Node, fence)
+	if !sent {
+		return ladderVerdict{}, false
+	}
+	defer h.forgetNodeCommand(id)
+	select {
+	case reply := <-pending.done:
+		var result nodeLadderCloseResult
+		if reply.Error != "" || json.Unmarshal(reply.Result, &result) != nil || !validNodeLadderCloseResult(result) {
+			return ladderVerdict{}, true
+		}
+		return ladderVerdict{state: result.State, reason: result.Reason, answered: true}, true
+	case <-ctx.Done():
+		return ladderVerdict{}, true
+	}
+}
+
+// sendNodeCommandLadderFence sends the request-scoped fence, selected under the
+// same lock that picks the connection: the capability is read from the exact
+// agent the frame would go to. A node without it gets nothing (the caller must
+// not fall back to a K-wide fence on this path).
+func (h *HubServer) sendNodeCommandLadderFence(ctx context.Context, machine string, args nodeLadderFenceArgs) (pending *hubNodeCommandPending, requestID, state string, sent bool) {
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return nil, "", hubNodeCommandInvalidArgs, false
+	}
+	return h.sendNodeCommandWhere(ctx, machine, nodeCommandLadderFence, raw, func() bool {
+		record := h.nodes[machine]
+		return record != nil && record.agent != nil && record.capabilities[hubCapabilityLadderRecovery]
+	})
 }
 
 // stagedCloseVerdict reads what the step's close did to the predecessor's pane.

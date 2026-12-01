@@ -298,6 +298,27 @@ func nodeLadderCloseFields(raw json.RawMessage) bool {
 	return true
 }
 
+// nodeLadderFenceFields accepts the request id alone (the legacy index
+// lookup), the full K (the legacy K-wide fence for a close the node never
+// received), or the full K with request_only:true (hk 7875). request_only must
+// be the JSON boolean true, travels with the full K, and is never a substitute
+// for it.
+func nodeLadderFenceFields(raw json.RawMessage) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return false
+	}
+	if value, found := fields["request_only"]; found {
+		var requestOnly bool
+		if isJSONNull(value) || json.Unmarshal(value, &requestOnly) != nil || !requestOnly {
+			return false
+		}
+	}
+	return nodeCommandHasFields(raw, []string{"request_id", "job", "node", "epoch", "attempt", "pane_id", "request_only"}) ||
+		nodeCommandHasFields(raw, []string{"request_id", "job", "node", "epoch", "attempt", "pane_id"}) ||
+		nodeCommandHasFields(raw, []string{"request_id"})
+}
+
 // nodeCommandHasFields reports whether raw is an object holding exactly the
 // named fields, none of them null.
 // nodeCommandPaneCloseFields accepts the required fields plus any subset of the
@@ -483,7 +504,7 @@ func parseNodeCommandArgs(op string, raw json.RawMessage) (any, bool) {
 	optionalQuestion := op == nodeCommandPaneClose && nodeCommandPaneCloseFields(raw)
 	optionalExpect := op == nodeCommandJobReap && nodeCommandHasFields(raw, append(append([]string(nil), names...), "expect"))
 	optionalAck := op == nodeCommandPaneCloseStatus && nodeCloseStatusFields(raw)
-	optionalFence := op == nodeCommandLadderFence && nodeCommandHasFields(raw, append(append([]string(nil), names...), "job", "node", "epoch", "attempt", "pane_id"))
+	optionalFence := op == nodeCommandLadderFence && nodeLadderFenceFields(raw)
 	optionalDeadline := op == nodeCommandLadderClose && nodeLadderCloseFields(raw)
 	optionalHandover := op == nodeCommandPaneCloseOp && nodePaneCloseOpFields(raw) || op == nodeCommandHandoverSnapshot && nodeHandoverSnapshotFields(raw)
 	if !known || len(raw) == 0 || len(raw) > nodeCommandMaxArgsBytes || (!nodeCommandHasFields(raw, names) && !optionalKind && !optionalRemove && !optionalUnnamed && !optionalList && !optionalInspect && !optionalEndReason && !optionalQuestion && !optionalSparse && !optionalExpect && !optionalAck && !optionalHandover && !optionalFence && !optionalDeadline) {
