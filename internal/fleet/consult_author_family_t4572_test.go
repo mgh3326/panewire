@@ -77,7 +77,7 @@ func TestConsultResolveFlagOverridesAuthorJob_t4572(t *testing.T) {
 	a, _, _ := consultAuthorFixture(t, "anthropic")
 	t.Setenv("ARBITER_JOB", "author-job")
 	out := captureOut(a)
-	if e := a.Run(context.Background(), []string{"resolve", "--role", "consult", "--t", "T1", "--grade", "A", "--author-family", "openai", "--json"}); e != nil {
+	if e := a.Run(context.Background(), []string{"resolve", "--role", "consult", "--grade", "A", "--author-family", "openai", "--json"}); e != nil {
 		t.Fatalf("resolve: %v", e)
 	}
 	var r map[string]any
@@ -86,6 +86,11 @@ func TestConsultResolveFlagOverridesAuthorJob_t4572(t *testing.T) {
 	}
 	if r["profile"] != "opus" {
 		t.Fatalf("--author-family openai chose %v, want opus", r["profile"])
+	}
+	selection, _ := r["selection"].(map[string]any)
+	consult, _ := selection["consult"].(map[string]any)
+	if consult["asker_family"] != "openai" {
+		t.Fatalf("consult stamp = %v, want asker_family openai", consult)
 	}
 }
 

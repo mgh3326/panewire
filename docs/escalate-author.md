@@ -127,7 +127,12 @@ The CLI reads the author's hk job record (`profile`, `effort`, `pool`,
 `family`, `owner_lane`) and the task's `(grade X, Tn)` title marker, then:
 
 1. resolves the consult seat: the consult floor of the policy (one grade above
-   the asker, capped at SS, another family, never unrated);
+   the asker, capped at SS, never unrated). A known author's family is excluded
+   while selecting through the ordinary pool order and quota gates. If no seat
+   of another family at the floor is admitted, panewire retries with the
+   author's family and records `fallback=same_family_no_other_admitted` in the
+   consult stamp and hub consult record. An unknown family does not exclude a
+   family and is stamped `asker_family=unknown`;
 2. computes the next ladder rung, in the policy's order:
    - the same model one effort step up, up to the family's ladder cap
      (`internal/fleet/families.json`, the policy's machine-readable block);

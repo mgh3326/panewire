@@ -6,10 +6,8 @@ import (
 	"testing"
 )
 
-// Operator decision 467 (hk 5917): a consult of the asker's own family is
-// allowed; family is only a tie-break after band and quota room, and
-// consult.family_rule "not_author" keeps the hard drop for rollback. The
-// reviewer role (decision 462) shares the helper; judge keeps its drop.
+// Consult seats exclude a known asker's family independently of the routing
+// table's family_rule. The reviewer role (decision 462) keeps its own rule.
 
 // consultBlock is routingBlockV1 with the consult role's family_rule set to
 // rule ("" leaves it unset).
@@ -35,31 +33,121 @@ func consultFamilySelect(t *testing.T, rule, family string, claude, codex PoolVi
 	return consultFloorSelectWith(t, o, consultFamilyRows(), consultFloorBothPools, "S", family)
 }
 
-// prefer_other keeps a same-family consult seat a candidate: Claude with the
-// most room serves a Claude asker. Fails on base, which drops it.
-func TestConsultSameFamilyChosenWithMostRoomT5917(t *testing.T) {
+// A known author family is excluded under every consult family_rule.
+func TestConsultExcludesKnownFamilyT5917(t *testing.T) {
 	for _, rule := range []string{"prefer_other", ""} {
 		t.Run("rule="+rule, func(t *testing.T) {
 			sel, e := consultFamilySelect(t, rule, "anthropic", spendPool(5), spendPool(90))
-			if e != nil || sel.chosen.seat.Canon != "opus" {
-				t.Fatalf("chosen=%v err=%v, want opus (same family, most room)", sel.chosen, e)
+			if e != nil || sel.chosen.seat.Canon != "codex-sol" {
+				t.Fatalf("chosen=%v err=%v, want codex-sol outside the author's family", sel.chosen, e)
 			}
-			if got := candOutcome(sel.record(), "opus", "high")["outcome"]; got == "dropped:family_excluded" {
-				t.Fatalf("same-family consult seat dropped under %q", rule)
+			if got := candOutcome(sel.record(), "opus", "high")["reason"]; got != "family_excluded" {
+				t.Fatalf("same-family consult seat reason = %v under %q, want family_excluded", got, rule)
 			}
 		})
 	}
 }
 
-// Equal band and room: the other family wins the tie. Without the family key
-// the claude pool's order and the top-profile rank would pick opus.
+func TestConsultExcludesOpenAIAndAnthropicAuthorsT7758(t *testing.T) {
+	for _, tc := range []struct {
+		family, want  string
+		claude, codex PoolView
+	}{
+		{"openai", "opus", spendPool(90), spendPool(5)},
+		{"anthropic", "codex-sol", spendPool(5), spendPool(90)},
+	} {
+		t.Run(tc.family, func(t *testing.T) {
+			sel, err := consultFamilySelect(t, "prefer_other", tc.family, tc.claude, tc.codex)
+			if err != nil {
+				t.Fatalf("select: %v", err)
+			}
+			if sel.chosen.seat.Family == tc.family || sel.chosen.seat.Canon != tc.want {
+				t.Fatalf("seat=%s family=%s, want %s outside %s", sel.chosen.seat.Canon, sel.chosen.seat.Family, tc.want, tc.family)
+			}
+		})
+	}
+}
+
+func TestConsultUnknownFamilyKeepsChoiceAndStampT7758(t *testing.T) {
+	sel, err := consultFamilySelect(t, "prefer_other", "", spendPool(5), spendPool(90))
+	if err != nil {
+		t.Fatalf("select: %v", err)
+	}
+	if sel.chosen.seat.Canon != "opus" {
+		t.Fatalf("unknown family choice = %s, want today's opus choice", sel.chosen.seat.Canon)
+	}
+	if got := consultFloorStamp(t, sel)["asker_family"]; got != "unknown" {
+		t.Fatalf("asker_family = %v, want unknown", got)
+	}
+}
+
+func TestConsultFallsBackWhenOtherFamilyGateRefusesT7758(t *testing.T) {
+	a, s, q := selFixture(t, "S", consultFamilyRows(), map[string]PoolView{"claude": spendPool(40), "codex": spendPool(40)}, consultFloorBothPools)
+	serveRouting(t, routingDoc(consultBlock("prefer_other")))
+	codexCalls := 0
+	q.GateDo = func(r QuotaRequest) (string, error) {
+		if r.Profile == "codex-sol" {
+			codexCalls++
+			if codexCalls == 1 {
+				return "", fail(3, "quota exhausted")
+			}
+		}
+		return gatePools(map[string]string{"opus": "claude", "codex-sol": "codex"})(r)
+	}
+	route, err := a.routeFor(context.Background(), "implementer", "consult")
+	if err != nil {
+		t.Fatalf("route: %v", err)
+	}
+	s.Role, s.RoutingRole = "implementer", "consult"
+	req := selReq{grade: "S", t: "T1", role: "implementer", authorFamily: "anthropic", route: route, urgency: urgencyNormal, urgencySource: "default"}
+	sel, err := a.selectFor(context.Background(), s, req)
+	if err != nil {
+		t.Fatalf("select with same-family fallback: %v", err)
+	}
+	if sel.chosen.seat.Canon != "opus" || sel.chosen.seat.Family != "anthropic" {
+		t.Fatalf("fallback seat = %s/%s, want same-family opus", sel.chosen.seat.Canon, sel.chosen.seat.Family)
+	}
+	if got := consultFloorStamp(t, sel)["fallback"]; got != "same_family_no_other_admitted" {
+		t.Fatalf("fallback stamp = %v", got)
+	}
+	if codexCalls != 1 {
+		t.Fatalf("other-family quota gate called %d times during fallback, want only the initial pass", codexCalls)
+	}
+}
+
+func TestConsultFallsBackWhenOtherFamilyRoleGateDeniesT7758(t *testing.T) {
+	a, s, q := selFixture(t, "S", consultFamilyRows(), map[string]PoolView{"claude": spendPool(40), "codex": spendPool(40)}, consultFloorBothPools)
+	serveRouting(t, routingDoc(consultBlock("prefer_other")))
+	q.GateDo = func(r QuotaRequest) (string, error) {
+		if r.Profile == "codex-sol" {
+			return "", &gateRefusal{cause: fail(exitSeatRefused, "role_restricted: consult denied"), outcome: outcomeNoRoleCandidate}
+		}
+		return gatePools(map[string]string{"opus": "claude"})(r)
+	}
+	route, err := a.routeFor(context.Background(), "implementer", "consult")
+	if err != nil {
+		t.Fatalf("route: %v", err)
+	}
+	s.Role, s.RoutingRole = "implementer", "consult"
+	req := selReq{grade: "S", t: "T1", role: "implementer", authorFamily: "anthropic", route: route, urgency: urgencyNormal, urgencySource: "default"}
+	sel, err := a.selectFor(context.Background(), s, req)
+	if err != nil || sel.chosen.seat.Canon != "opus" {
+		t.Fatalf("typed role-gate fallback = %v err=%v, want opus", sel, err)
+	}
+	if got := consultFloorStamp(t, sel)["fallback"]; got != "same_family_no_other_admitted" {
+		t.Fatalf("fallback stamp = %v", got)
+	}
+}
+
+// Equal band and room: the other family is selected, and the author's family
+// is excluded from the candidate record.
 func TestConsultOtherFamilyWinsTieT5917(t *testing.T) {
 	sel, e := consultFamilySelect(t, "prefer_other", "anthropic", spendPool(40), spendPool(40))
 	if e != nil || sel.chosen.seat.Canon != "codex-sol" {
 		t.Fatalf("chosen=%v err=%v, want codex-sol on the tie", sel.chosen, e)
 	}
-	if got := candOutcome(sel.record(), "opus", "high")["outcome"]; got == "dropped:family_excluded" {
-		t.Fatalf("the same-family seat stays a candidate: %v", got)
+	if got := candOutcome(sel.record(), "opus", "high")["reason"]; got != "family_excluded" {
+		t.Fatalf("same-family seat reason = %v, want family_excluded", got)
 	}
 }
 
