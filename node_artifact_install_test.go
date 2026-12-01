@@ -699,7 +699,7 @@ func TestArtifactOutputProvisioningPrecedesFastForward(t *testing.T) {
 }
 
 func TestArtifactInstallRefusesUnsupportedConfig(t *testing.T) {
-	for _, name := range []string{"in_tree_git_directory", "worktree_git_file", "configured_excludes", "empty_configured_excludes", "info_exclude_symlink", "case_variant_exclude_symlink", "info_exclude_via_tracked_symlink", "xdg_exclude_via_tracked_symlink", "xdg_directory_symlink", "local_config_include", "local_conditional_config_include", "other_home_alias"} {
+	for _, name := range []string{"in_tree_git_directory", "worktree_git_file", "configured_excludes", "empty_configured_excludes", "info_exclude_symlink", "case_variant_exclude_symlink", "info_exclude_via_tracked_symlink", "xdg_exclude_via_tracked_symlink", "xdg_directory_symlink", "local_config_include", "local_conditional_config_include", "other_home_alias", "worktree_config_enabled", "worktree_config", "global_config_include", "case_variant_global_config_include"} {
 		t.Run(name, func(t *testing.T) {
 			f := newArtifactFixture(t)
 			gitDir := filepath.Join(f.clone, ".git")
@@ -811,6 +811,34 @@ func TestArtifactInstallRefusesUnsupportedConfig(t *testing.T) {
 				}
 				t.Setenv("HOME", alias)
 				t.Setenv("XDG_CONFIG_HOME", "")
+			case "worktree_config_enabled":
+				f.git(f.clone, "config", "--local", "extensions.worktreeConfig", "true")
+			case "worktree_config", "global_config_include", "case_variant_global_config_include":
+				f.write(f.origin, "artifact.gitconfig", "# initially no excludes setting\n")
+				f.previous = f.commit("tracked config include")
+				f.git(f.clone, "pull", "--ff-only")
+				if name == "worktree_config" {
+					f.git(f.clone, "config", "--local", "extensions.worktreeConfig", "true")
+					f.git(f.clone, "config", "--worktree", "include.path", "../artifact.gitconfig")
+				} else {
+					home := nodeResolvedPath(t.TempDir())
+					t.Setenv("HOME", home)
+					includeDir := nodeResolvedPath(f.clone)
+					if name == "case_variant_global_config_include" {
+						includeDir = filepath.Join(filepath.Dir(includeDir), "CLONE")
+						if _, err := os.Stat(includeDir); os.IsNotExist(err) {
+							t.Skip("checkout filesystem does not resolve case-variant path")
+						} else if err != nil {
+							t.Fatal(err)
+						}
+					}
+					includePath, err := filepath.Rel(home, filepath.Join(includeDir, "artifact.gitconfig"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					f.write(home, ".gitconfig", fmt.Sprintf("[includeIf \"gitdir:%s/\"]\n path = %s\n", nodeResolvedPath(f.clone), includePath))
+				}
+				f.write(f.origin, "artifact.gitconfig", "[core]\n excludesFile = rules\n")
 			}
 			f.write(f.origin, "release", "target")
 			target := f.commit("target")

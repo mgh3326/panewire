@@ -32,6 +32,7 @@ const (
 	artifactAncestorLimit      = 16
 	artifactHeldTrackedChanged = "held:tracked_changed"
 	artifactUnsupportedConfig  = "refused:unsupported_config"
+	artifactConfigIncludeKeys  = `^(include\.path|includeif\..*\.path)$`
 	artifactChangedPathLimit   = 8
 )
 
@@ -220,8 +221,16 @@ func (a *nodeArtifact) supportsInstallConfig(ctx context.Context) bool {
 		}
 	}
 	var exit *exec.ExitError
+	worktreeConfig, err := artifactGit(ctx, checkout, "config", "--local", "--no-includes", "--type=bool", "--get", "extensions.worktreeConfig")
+	if err != nil {
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+			return false
+		}
+	} else if worktreeConfig != "false" {
+		return false
+	}
 	// A local include can source a tracked config file that changes at HEAD.
-	_, err = artifactGit(ctx, checkout, "config", "--local", "--no-includes", "--name-only", "--get-regexp", `^(include\.path|includeif\..*\.path)$`)
+	_, err = artifactGit(ctx, checkout, "config", "--local", "--no-includes", "--name-only", "--get-regexp", artifactConfigIncludeKeys)
 	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
 		return false
 	}
@@ -241,7 +250,7 @@ func (a *nodeArtifact) supportsInstallConfig(ctx context.Context) bool {
 		return false
 	}
 	root, err := os.Stat(checkout)
-	if err != nil {
+	if err != nil || !artifactIncludesOutsideCheckout(ctx, checkout, root) {
 		return false
 	}
 	configHome := os.Getenv("XDG_CONFIG_HOME")
@@ -262,6 +271,71 @@ func (a *nodeArtifact) supportsInstallConfig(ctx context.Context) bool {
 	}
 	excludes := artifactSystemExcludesPath(filepath.Join(configHome, "git", "ignore"))
 	return artifactExcludesOutsideWorktree(excludes, root)
+}
+
+// Ask Git to expand include paths and report their declaration origins.
+// --no-includes limits the inspection to the top-level config files.
+func artifactIncludesOutsideCheckout(ctx context.Context, checkout string, root os.FileInfo) bool {
+	output, err := artifactGit(ctx, checkout, "config", "--no-includes", "--show-origin", "--null", "--type=path", "--get-regexp", artifactConfigIncludeKeys)
+	if err != nil {
+		var exit *exec.ExitError
+		return errors.As(err, &exit) && exit.ExitCode() == 1
+	}
+	records := strings.Split(strings.TrimSuffix(output, "\x00"), "\x00")
+	if len(records)%2 != 0 {
+		return false
+	}
+	for i := 0; i < len(records); i += 2 {
+		_, name, ok := strings.Cut(records[i+1], "\n")
+		if !ok || name == "" {
+			return false
+		}
+		if !filepath.IsAbs(name) {
+			origin, ok := strings.CutPrefix(records[i], "file:")
+			if !ok {
+				return false
+			}
+			dir, _ := filepath.Split(origin)
+			// Keep ".." components until realpath resolves any preceding symlink.
+			name = dir + name
+			if !filepath.IsAbs(name) {
+				name = checkout + string(filepath.Separator) + name
+			}
+		}
+		if !artifactIncludeOutsideCheckout(name, root) {
+			return false
+		}
+	}
+	return true
+}
+
+func artifactIncludeOutsideCheckout(name string, root os.FileInfo) bool {
+	resolved, err := filepath.EvalSymlinks(name)
+	if errors.Is(err, os.ErrNotExist) {
+		// A target may create an absent include. Check the nearest existing
+		// parent. A dangling symlink has no resolved location to validate.
+		if _, err := os.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		dir, _ := filepath.Split(name)
+		parent := strings.TrimRight(dir, string(filepath.Separator))
+		if parent == "" {
+			parent = string(filepath.Separator)
+		}
+		return parent != name && artifactIncludeOutsideCheckout(parent, root)
+	}
+	if err != nil {
+		return false
+	}
+	for entry := resolved; ; entry = filepath.Dir(entry) {
+		info, err := os.Stat(entry)
+		if err != nil || os.SameFile(info, root) {
+			return false
+		}
+		if filepath.Dir(entry) == entry {
+			return true
+		}
+	}
 }
 
 // A stock macOS root service uses /var/root. Verify and expand only the

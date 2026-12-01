@@ -2200,10 +2200,11 @@ minutes. It reports the installed and remote heads in its heartbeat.
 The hub orders installs on nodes that advertise support and report the
 artifact. The node requires a clean checkout on the configured branch and
 a fast-forward from the current head. Use a clone with its own `.git`
-directory, no repository-local config includes, and no effective
-`core.excludesFile` setting. Excludes files must resolve outside the working
-tree. When present, `.git/info` and `.git/info/exclude` must be an ordinary
-directory and file. The default Git excludes path under `XDG_CONFIG_HOME`
+directory, worktree-specific configuration disabled, no repository-local
+config includes, and no effective `core.excludesFile` setting. Top-level
+Git include declarations from any scope and excludes files must resolve
+outside the working tree. When present, `.git/info` and `.git/info/exclude`
+must be an ordinary directory and file. The default Git excludes path under `XDG_CONFIG_HOME`
 or `~/.config` must contain no symlinks except the verified macOS system
 `/var` alias. An unsupported configuration returns
 `refused:unsupported_config` before fetching, writing an intent, or running
