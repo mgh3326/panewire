@@ -410,7 +410,7 @@ func (a *nodeArtifact) switchArtifactVersion(intent artifactInstallIntent, from,
 	if err := os.Symlink(version, tmp); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, dir); err != nil {
+	if err := a.publishArtifactLink(tmp, dir, from); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
