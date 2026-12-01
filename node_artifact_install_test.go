@@ -1605,6 +1605,42 @@ func TestArtifactAdoptionUsesFirstOriginURL(t *testing.T) {
 	}
 }
 
+func TestArtifactOriginSelectionUsesPrivateConfig(t *testing.T) {
+	f := newArtifactFixture(t)
+	first := f.origin + " # \"quoted\"\\path\tvalue\nnext"
+	f.git(f.clone, "config", "--local", "--replace-all", "remote.origin.url", first)
+	f.git(f.clone, "config", "--local", "--add", "remote.origin.url", "https://unused-origin.invalid/repo")
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	f.write(bin, "git", "#!/bin/sh\n"+`
+for arg do
+    case "$arg" in
+        *unused-origin.invalid*) exit 44 ;;
+        panewire-origin)
+            test -n "$(find "$GIT_CONFIG_GLOBAL" -type f -perm 0600 -print)" || exit 45
+            ;;
+    esac
+done
+`+"exec "+shellQuote(realGit)+" \"$@\"\n")
+	if err := os.Chmod(filepath.Join(bin, "git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	a := f.artifact()
+	if err := makePrivateArtifactDir(a.store); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.rawLegacyOrigin(t.Context()); err != nil || got != first {
+		t.Fatalf("private origin selection returned %q: %v", got, err)
+	}
+	if entries, err := os.ReadDir(filepath.Join(a.store, "tmp")); err != nil || len(entries) != 0 {
+		t.Fatalf("origin selection left temporary state: %v (%v)", entries, err)
+	}
+}
+
 func TestArtifactAdoptionHonorsOriginURLReset(t *testing.T) {
 	f := newArtifactFixture(t)
 	f.write(f.origin, "release", "target")

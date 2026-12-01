@@ -61,17 +61,32 @@ func (a *nodeArtifact) rawLegacyOrigin(ctx context.Context) (string, error) {
 		return urls[0], nil
 	}
 	// Select the raw URL with the installed Git's URL ordering and reset
-	// semantics, without loading the legacy checkout's rewrite rules.
-	const remote = "panewire-origin"
-	args := make([]string, 0, len(urls)*2+3)
-	for _, url := range urls {
-		args = append(args, "-c", "remote."+remote+".url="+url)
+	// semantics. The private config keeps unused URLs out of process args.
+	tmp := filepath.Join(a.store, "tmp")
+	if err := makePrivateArtifactDir(tmp); err != nil {
+		return "", err
 	}
-	args = append(args, "ls-remote", "--get-url", remote)
+	scratch := filepath.Join(tmp, uuid.NewString())
+	if err := os.Mkdir(scratch, 0700); err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(scratch)
+	config := filepath.Join(scratch, "config")
+	var content strings.Builder
+	content.WriteString("[remote \"panewire-origin\"]\n")
+	escape := strings.NewReplacer("\\", "\\\\", "\"", "\\\"", "\n", "\\n", "\t", "\\t", "\b", "\\b")
+	for _, url := range urls {
+		content.WriteString("\turl = \"")
+		content.WriteString(escape.Replace(url))
+		content.WriteString("\"\n")
+	}
+	if err := os.WriteFile(config, []byte(content.String()), 0600); err != nil {
+		return "", err
+	}
 	ctx, cancel := context.WithTimeout(ctx, artifactGitTimeout)
 	defer cancel()
-	cmd := artifactScratchGit(ctx, a.store, nil, args...)
-	cmd.Env = append(cmd.Env, "GIT_CEILING_DIRECTORIES="+filepath.Dir(a.store))
+	cmd := artifactScratchGit(ctx, scratch, nil, "ls-remote", "--get-url", "panewire-origin")
+	cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL="+config, "GIT_CEILING_DIRECTORIES="+tmp)
 	return artifactGitCommandOutput(cmd)
 }
 
