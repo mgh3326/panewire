@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"os/exec"
@@ -146,9 +147,12 @@ func (a *nodeArtifact) probe(ctx context.Context, now time.Time) {
 	a.reportMu.Lock()
 	defer a.reportMu.Unlock()
 	if a.report.InstalledHead != head || a.report.State == "" {
-		a.report = artifactReport{Artifact: a.report.Artifact, InstalledHead: head, State: "ready"}
+		a.report = artifactReport{Artifact: a.report.Artifact, InstalledHead: head, State: "ready", At: now}
+	} else if a.report.State == "refused:dirty" || a.report.State == "refused:branch" {
+		// A later probe opens another preflight after a checkout refusal.
+		a.report.AttemptedHead = ""
+		a.report.At = now
 	}
-	a.report.At = now
 	a.report.RemoteHead = remote
 }
 
@@ -184,6 +188,9 @@ func (client *HubClient) installArtifact(ctx context.Context, args artifactInsta
 	r.RemoteHead = a.report.RemoteHead
 	previousReport := a.report
 	a.reportMu.Unlock()
+	if previousReport.AttemptedHead == args.Head {
+		return previousReport
+	}
 	// Finish a rollback even if the connection disappears during post-install.
 	ctx = context.WithoutCancel(ctx)
 	r = a.install(ctx, args.Head, r)
@@ -197,6 +204,7 @@ func (client *HubClient) installArtifact(ctx context.Context, args artifactInsta
 	a.reportMu.Lock()
 	a.report = r
 	a.reportMu.Unlock()
+	slog.Info("artifact install", "artifact", r.Artifact, "state", r.State, "install_rc", r.InstallRC, "rollback_rc", r.RollbackRC)
 	return r
 }
 

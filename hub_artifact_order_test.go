@@ -205,3 +205,75 @@ func TestArtifactStatusView(t *testing.T) {
 		t.Fatal(out.String())
 	}
 }
+
+func TestArtifactOrderRetriesAfterLostConnection(t *testing.T) {
+	artifactHostsConfig(t, "")
+	f := newArtifactFixture(t)
+	f.write(f.origin, "release", "new")
+	head := f.commit("new")
+	f.client.probeArtifacts(t.Context())
+	h, server := t14Hub(t)
+	t.Cleanup(func() { h.Close() })
+	connect := func() *websocket.Conn {
+		conn := t14Node(t, h, server, false)
+		if err := wsjson.Write(t.Context(), conn, map[string]any{"type": "hello", "machine_id": "machine-a", "version": "test", "accepting": false, "capabilities": []string{artifactInstallCapability}}); err != nil {
+			t.Fatal(err)
+		}
+		sendArtifactHeartbeat(t, conn, f.client)
+		return conn
+	}
+	conn := connect()
+	nodeCommandRead(t, conn)
+	_ = conn.CloseNow()
+	eventually(t, time.Second, "settle lost command", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return !h.artifactOrders[hubArtifactOrderKey{"machine-a", "rstack"}].inFlight && h.nodes["machine-a"].agent == nil
+	})
+	conn = connect()
+	command := nodeCommandRead(t, conn)
+	if !strings.Contains(string(command["args"]), head) {
+		t.Fatalf("retry: %v", command)
+	}
+	nodeCommandReplyTo(t, conn, command, map[string]any{"result": f.install(head)})
+}
+
+func TestArtifactCompletedRolloutDoesNotBackfillNewLane(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "release", "new")
+	report := f.install(f.commit("new"))
+	h, _, _ := spawnNotifyHubLanes(t, "", "alpha-design")
+	var lanes []string
+	h.artifactNotify = func(event hubJobEventPayload) bool {
+		lanes = append(lanes, event.OwnerLane)
+		return true
+	}
+	h.mu.Lock()
+	h.observeArtifactsLocked(&hubNodeRecord{}, []artifactReport{report})
+	h.mu.Unlock()
+	h.deliverArtifactRollouts()
+	h.reportRelayPath = r20LanesFile(t, `{"lanes":{"alpha-design":{"machine":"machine-b","pane":"w1:p1"},"beta-design":{"machine":"machine-b","pane":"w1:p2"}}}`)
+	h.mu.Lock()
+	h.observeArtifactsLocked(&hubNodeRecord{}, []artifactReport{report})
+	h.mu.Unlock()
+	h.deliverArtifactRollouts()
+	if strings.Join(lanes, ",") != "alpha-design" {
+		t.Fatalf("delivered to %v", lanes)
+	}
+}
+
+func TestArtifactStatusShowsFailedRollback(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "install.sh", "exit 5\n")
+	head := f.commit("bad installer")
+	f.client.artifacts["rstack"].spec.PostInstall = "sh install.sh; exit 5"
+	report := f.install(head)
+	h, _ := t14Hub(t)
+	t.Cleanup(func() { h.Close() })
+	h.nodes["machine-a"] = &hubNodeRecord{machineID: "machine-a", artifactReports: []artifactReport{report}}
+	var out strings.Builder
+	renderHubStatus(&out, h.Nodes())
+	if !strings.Contains(out.String(), `"state":"rolled_back"`) || !strings.Contains(out.String(), `"rollback_rc":5`) {
+		t.Fatal(out.String())
+	}
+}

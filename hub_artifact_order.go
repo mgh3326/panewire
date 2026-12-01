@@ -30,8 +30,10 @@ type hubArtifactRolloutKey struct {
 }
 
 type hubArtifactRollout struct {
-	text      string
-	delivered map[string]bool
+	text       string
+	expires    time.Time
+	recipients []string
+	delivered  map[string]bool
 }
 
 func (h *HubServer) observeArtifactsLocked(record *hubNodeRecord, reports []artifactReport) {
@@ -51,13 +53,13 @@ func (h *HubServer) observeArtifactsLocked(record *hubNodeRecord, reports []arti
 				target.head = r.RemoteHead
 			}
 		}
-		if r.State == "installed" {
+		if h.inbox != nil && r.State == "installed" && h.now().UTC().Sub(r.At) < artifactRolloutRetention {
 			if h.artifactRollouts == nil {
 				h.artifactRollouts = map[hubArtifactRolloutKey]*hubArtifactRollout{}
 			}
 			key := hubArtifactRolloutKey{r.Artifact, r.InstalledHead}
 			if h.artifactRollouts[key] == nil {
-				h.artifactRollouts[key] = &hubArtifactRollout{text: r.Notice, delivered: map[string]bool{}}
+				h.artifactRollouts[key] = &hubArtifactRollout{text: r.Notice, expires: r.At.Add(artifactRolloutRetention), delivered: map[string]bool{}}
 			}
 		}
 	}
@@ -118,14 +120,17 @@ func (h *HubServer) sendArtifactOrder(key hubArtifactOrderKey, head string) {
 			})
 	})
 	cancel()
-	retry := !sent
+	retry := true
 	if sent {
 		timer := time.NewTimer(artifactOrderBudget)
 		defer timer.Stop()
 		select {
 		case result := <-pending.done:
 			var report artifactReport
-			retry = json.Unmarshal(result.Result, &report) == nil && report.State == "refused:busy"
+			if result.Error == "" && json.Unmarshal(result.Result, &report) == nil {
+				retry = report.State == "refused:busy" || report.State == "refused:dirty" || report.State == "refused:branch"
+				h.recordArtifactOrderResult(key, pending.agent, report)
+			}
 		case <-timer.C:
 		case <-h.closeCtx.Done():
 		}
@@ -139,6 +144,27 @@ func (h *HubServer) sendArtifactOrder(key hubArtifactOrderKey, head string) {
 	}
 	h.artifactOrders[key] = hubArtifactOrder{head: head}
 }
+
+// Preserve an acknowledged result until the next heartbeat confirms node state.
+func (h *HubServer) recordArtifactOrderResult(key hubArtifactOrderKey, agent *hubAgent, report artifactReport) {
+	if report.Artifact != key.artifact || report.State == "refused:busy" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if record := h.nodes[key.machine]; record != nil && record.agent == agent {
+		reports := slices.Clone(record.artifactReports)
+		for i, current := range reports {
+			if current.Artifact == report.Artifact && !current.At.After(report.At) {
+				reports[i] = report
+				h.observeArtifactsLocked(record, reports)
+				return
+			}
+		}
+	}
+}
+
+const artifactRolloutRetention = 24 * time.Hour
 
 func (h *HubServer) deliverArtifactRollouts() {
 	if h.inbox == nil {
@@ -157,10 +183,22 @@ func (h *HubServer) deliverArtifactRollouts() {
 		}
 	}
 	h.mu.Lock()
+	now := h.now().UTC()
+	for key, rollout := range h.artifactRollouts {
+		if !now.Before(rollout.expires) {
+			delete(h.artifactRollouts, key)
+		}
+	}
 	pending := maps.Clone(h.artifactRollouts)
 	h.mu.Unlock()
 	for key, rollout := range pending {
-		for _, lane := range slices.Sorted(maps.Keys(lanes)) {
+		if rollout.delivered == nil {
+			continue
+		}
+		if rollout.recipients == nil {
+			rollout.recipients = slices.Sorted(maps.Keys(lanes))
+		}
+		for _, lane := range rollout.recipients {
 			if rollout.delivered[lane] {
 				continue
 			}
@@ -171,6 +209,11 @@ func (h *HubServer) deliverArtifactRollouts() {
 			} else {
 				rollout.delivered[lane] = h.relayLaneEventContext(h.closeCtx, event, nil).ID != 0
 			}
+		}
+		if !slices.ContainsFunc(rollout.recipients, func(lane string) bool { return !rollout.delivered[lane] }) {
+			rollout.text = ""
+			rollout.delivered = nil
+			rollout.recipients = nil
 		}
 	}
 }

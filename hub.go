@@ -218,7 +218,8 @@ type HubNode struct {
 	// heartbeat (node_checkout_pull.go); nil when the node reported none.
 	Checkouts map[string]HubCheckoutRev `json:"checkouts,omitempty"`
 	// Artifacts maps each declared artifact to its last reported installed head.
-	Artifacts map[string]string `json:"artifacts,omitempty"`
+	Artifacts       map[string]string `json:"artifacts,omitempty"`
+	ArtifactReports []artifactReport  `json:"artifact_reports,omitempty"`
 }
 
 // HubNodeLoad is the CPU-only console projection of a heartbeat host_load.
@@ -2921,6 +2922,7 @@ func (h *HubServer) Nodes() []HubNode {
 			SessionSnapshot: hubSessionSnapshotView(record.sessionSnapshot, record.state == "stale" || record.state == "disconnected"),
 			Checkouts:       cloneHubCheckoutRevs(record.checkouts),
 			Artifacts:       artifactInstalledHeads(record.artifactReports),
+			ArtifactReports: slices.Clone(record.artifactReports),
 		})
 	}
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].MachineID < nodes[j].MachineID })
