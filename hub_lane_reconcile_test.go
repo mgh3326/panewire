@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -57,6 +58,51 @@ func TestLaneReconcileHubAnswerAndPendingReceipt(t *testing.T) {
 	r.pass(context.Background(), job, now.Add(5*time.Minute))
 	if calls != 1 {
 		t.Fatalf("attempts = %d, want one", calls)
+	}
+}
+
+func TestLaneReconcileRegistersUnregisteredLandingAfterListFailure(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	eventsDir := filepath.Join(root, "jobs", "job", "events")
+	if err := os.MkdirAll(eventsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	spawned := `{"kind":"job.spawned","payload":{"lane_unregistered":true}}`
+	if err := os.WriteFile(filepath.Join(eventsDir, "000001.json"), []byte(spawned), 0600); err != nil {
+		t.Fatal(err)
+	}
+	listCalls, registerCalls := 0, 0
+	r := laneReconciler{
+		list: func(context.Context) (map[string]hubLaneProjection, error) {
+			listCalls++
+			if listCalls == 1 {
+				return nil, errors.New("transient hub outage")
+			}
+			return map[string]hubLaneProjection{}, nil
+		},
+		pending: func(job HubActiveJob) bool {
+			return pendingLaneRegistration(filepath.Join(root, "jobs", job.JobID, "events"))
+		},
+		register: func(context.Context, HubActiveJob) error {
+			registerCalls++
+			if registerCalls == 1 {
+				return errors.New("transient registration refusal")
+			}
+			return nil
+		},
+	}
+	job := []HubActiveJob{{JobID: "job", AgentLabel: "lane", Pane: "pane"}}
+	r.pass(context.Background(), job, now)
+	if registerCalls != 1 {
+		t.Fatalf("registrations after list failure = %d, want first attempt", registerCalls)
+	}
+	if retry := r.retries["job"]; retry.failures != 1 || !retry.next.IsZero() {
+		t.Fatalf("retry after failed registration = %+v, want one retained failure before backoff", retry)
+	}
+	r.pass(context.Background(), job, now.Add(laneReconcileInterval))
+	if registerCalls != 2 {
+		t.Fatalf("registrations after list recovers = %d, want retry on second pass", registerCalls)
 	}
 }
 
