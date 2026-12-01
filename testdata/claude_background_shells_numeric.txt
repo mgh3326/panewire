@@ -1,0 +1,3 @@
+ordinary output
+Progress · 2 checks passed
+❯
