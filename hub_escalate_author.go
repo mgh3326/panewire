@@ -167,10 +167,10 @@ func (r hubEscalateAuthorRequest) refusal() string {
 // A refusal after the close (a successor that does not place, a claim the store
 // refuses, a record that cannot be written) has ended the author; it carries
 // AuthorEnded, and a replay of the same (job, round) finishes a step that
-// stopped half way. owed is true when the request already has a deferred row:
+// stopped half way. deferral is set when the request already has a deferred row:
 // an author whose pane is gone then ends the owed step (job_not_live).
 // The caller holds ladderMu.
-func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateAuthorRequest, owed bool) (hubEscalateAuthorResult, error) {
+func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateAuthorRequest, deferral *ladderDeferral) (hubEscalateAuthorResult, error) {
 	holder, err := h.inbox.store.latestSpawnForJob(ctx, request.Job)
 	if err != nil {
 		return h.escalateAuthorRefusal(ctx, request, "", "job_unknown", "no spawn operation for "+request.Job, false)
@@ -334,7 +334,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		next = prior.Request
 	} else {
 		if resume || probe.state != heldPanePresent {
-			if owed && !resume {
+			if deferral != nil && !resume {
 				// An owed step whose author's pane ended before any close: the step
 				// has no author left, so it ends rather than refusing.
 				return h.escalateAuthorRefusal(ctx, request, owner, jobNotLiveCode, "the author's pane is gone", false)
@@ -450,8 +450,8 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			return h.deferLadderStep(ctx, request, reason, holder, prompt)
 		}
 		if h.now().After(prior.Deadline) {
-			if owed {
-				return h.expireOwedLadderStage(ctx, request, holder, prior, previousHolder, roleKey)
+			if deferral != nil {
+				return h.expireOwedLadderStage(ctx, *deferral, prior, previousHolder, roleKey)
 			}
 			return cancel("staged_expired", "the staged step expired while the author remained present")
 		}
@@ -802,7 +802,7 @@ func (h *HubServer) expireStagedLadderSteps(ctx context.Context) {
 				if state == "completed" {
 					previousHolder = ""
 				}
-				result, err := h.expireOwedLadderStage(ctx, deferral.Request, holder, task, previousHolder, roleKey)
+				result, err := h.expireOwedLadderStage(ctx, deferral, task, previousHolder, roleKey)
 				if err == nil {
 					_, err = h.settleOwedStep(ctx, deferral, result)
 				}

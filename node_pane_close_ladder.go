@@ -53,6 +53,8 @@ const (
 	// pane.ladder_close_fence (hk 5865). The hub calls them only on a node that
 	// advertises it; any other node keeps pane.close plus the close marker.
 	hubCapabilityLadderClose = fleet.LadderCloseProtocolV1
+	// Recovery adds request-scoped fences and the close-status receipt epoch.
+	hubCapabilityLadderCloseRecovery = "ladder_close_recovery_v1"
 
 	// States of a ladder close record. closing is the intent written before
 	// the pane close is asked for; every other state is final.

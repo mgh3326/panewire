@@ -41,17 +41,9 @@ func (h *HubServer) ladderCloseCandidate(ctx context.Context, holder hubSpawnTas
 	if !h.nodeHasCapability(machine, hubCapabilityLadderClose) {
 		return nil
 	}
-	h.mu.Lock()
-	var epoch uint64
-	if job := h.jobs[holder.Job]; job != nil && job.Node == machine {
-		epoch = job.Epoch
-	}
-	h.mu.Unlock()
-	if epoch == 0 {
-		// Completed authors are absent from active-job reports after a restart.
-		if owner, _, err := fleet.JobOwnerFromRecord(record); err == nil && owner.Node == machine {
-			epoch = owner.Epoch
-		}
+	epoch, allowed := h.ladderCloseOwnerEpoch(holder.Job, machine, record)
+	if !allowed || epoch == 0 && !h.nodeHasCapability(machine, hubCapabilityLadderCloseRecovery) {
+		return nil
 	}
 	statusID, idErr := fleet.NewRequestID()
 	requestID, requestErr := fleet.NewRequestID()
@@ -68,6 +60,36 @@ func (h *HubServer) ladderCloseCandidate(ctx context.Context, holder hubSpawnTas
 		return nil
 	}
 	return bound
+}
+
+// ladderCloseOwnerEpoch accepts a receipt fallback only when the hub has no
+// recorded epoch and none of its sources contradicts the holder node.
+func (h *HubServer) ladderCloseOwnerEpoch(jobID, machine string, record map[string]any) (uint64, bool) {
+	owner, _, err := fleet.JobOwnerFromRecord(record)
+	if err != nil || owner.Node != "" && owner.Node != machine {
+		return 0, false
+	}
+	epoch := owner.Epoch
+	if h.ownerTransferDir != "" {
+		assignment, found, err := h.ownerAssignment(jobID)
+		if err != nil || found && (assignment.Node != machine || epoch != 0 && assignment.Epoch != epoch) {
+			return 0, false
+		}
+		if found {
+			epoch = assignment.Epoch
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if job := h.jobs[jobID]; job != nil {
+		if job.Reassigning || job.Node != machine || epoch != 0 && job.Epoch != 0 && job.Epoch != epoch {
+			return 0, false
+		}
+		if epoch == 0 {
+			epoch = job.Epoch
+		}
+	}
+	return epoch, true
 }
 
 func ladderCloseArgs(job string, b fleet.LadderCloseBinding) nodeLadderCloseArgs {
@@ -226,22 +248,12 @@ func (h *HubServer) withdrawStage(ctx context.Context, id, previousID, roleKey s
 		return false, err
 	}
 	if err == nil {
-		_, stop, err := h.withdrawStagedLadder(ctx, ladderStageCall{stage: stage, cancel: true}, previousID, roleKey)
-		return stop && err == nil, err
+		action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: stage, cancel: true})
+		if err != nil || action == ladderKeep {
+			return err == nil, err
+		}
 	}
 	return false, h.releaseStagedRow(ctx, id, previousID, roleKey)
-}
-
-func (h *HubServer) withdrawStagedLadder(ctx context.Context, call ladderStageCall, previousID, roleKey string) (result hubEscalateAuthorResult, stop bool, err error) {
-	action, err := h.reconcileLadderStage(ctx, call)
-	if err != nil {
-		return hubEscalateAuthorResult{}, true, err
-	}
-	if action == ladderKeep {
-		return ladderStageKept, true, nil
-	}
-	err = h.releaseStagedRow(ctx, call.stage.Request.RequestID, previousID, roleKey)
-	return hubEscalateAuthorResult{}, err != nil, err
 }
 
 // withdrawStageResult is withdrawStage for a handler step: stop is true when the

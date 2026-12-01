@@ -177,7 +177,9 @@ compare; the hub sends `pane.ladder_close` with exactly that. The first binding
 written wins, so a second step for the same stage reuses it. The node's record
 answers every replay. A node without the capability gets no close and no marker;
 the step retries (hk 5867). After a hub restart, a completed author can supply
-its epoch through the durable job record or the node’s spawn receipt. A stage
+its epoch through the durable job record or hub assignment. The hub asks a node
+with `ladder_close_recovery_v1` for its spawn receipt epoch if those sources and
+the active-job cache have no epoch and do not contradict the holder. A stage
 persisted with the legacy `marker` protocol
 reconciles as ambiguous (`unknown`). A legacy marker stage stays staged and files
 the unresolved decision once; the operator releases it with
@@ -204,8 +206,12 @@ that does not settle it keeps the stage, files the decision event and answers
 `pending`; it is never a hub error. A replay or the expiry pass of a completed
 author reads the K from the node through the fence (never `pane.ladder_close`,
 which would run a close the node has no record of) instead of reading the marker.
-When an owed stage expires, the fence applies to its request ID so a new stage
-can retry against the same pane. Recorded close outcomes still apply to K.
+When an owed stage expires, a node with `ladder_close_recovery_v1` fences only
+its request ID so a new stage can retry against the same pane. A recorded
+`closed` result keeps the stage for placement recovery. A bound stage on an
+older node waits for that capability during the owed window. At the window’s
+end the hub can use the original K-wide fence, since the step can no longer
+restage.
 
 ## Releasing an unresolved stage (hk 6115)
 

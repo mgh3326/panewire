@@ -26,7 +26,7 @@ func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseF
 	t.Helper()
 	f := &ladderCloseFixture{escalateFixture: newEscalateFixture(t, job), fenceAnswer: nodeLadderFenced}
 	f.hub.mu.Lock()
-	f.hub.nodes["machine-a"].capabilities = map[string]bool{hubCapabilityCloseQuestion: true, hubCapabilityLadderClose: capable}
+	f.hub.nodes["machine-a"].capabilities = map[string]bool{hubCapabilityCloseQuestion: true, hubCapabilityLadderClose: capable, hubCapabilityLadderCloseRecovery: capable}
 	f.hub.jobs[job] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: job, Epoch: 3}, Node: "machine-a"}
 	f.hub.mu.Unlock()
 	f.extraReply = func(op string, command map[string]json.RawMessage) map[string]any {
@@ -335,5 +335,100 @@ func TestEscalateAuthorDeferredRestagesAfterFencingOldClose(t *testing.T) {
 	wantLadder(t, result, code, nodeLadderFenced, true)
 	if closes := fake.called("pane", "close"); closes != 1 {
 		t.Fatalf("only the new request may close the pane, got %d closes", closes)
+	}
+}
+
+func TestEscalateAuthorLadderCloseRejectsContradictoryOwnership(t *testing.T) {
+	for _, source := range []string{"cache", "job record", "assignment", "malformed job record"} {
+		t.Run(source, func(t *testing.T) {
+			f := newLadderCloseFixture(t, "pw-task-owner-moved", true)
+			f.completeAuthorRecord(t)
+			f.hub.mu.Lock()
+			delete(f.hub.jobs, f.job)
+			if source == "cache" {
+				f.hub.jobs[f.job] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: f.job, Epoch: 4}, Node: "machine-b"}
+			}
+			f.hub.mu.Unlock()
+			if source == "job record" || source == "malformed job record" {
+				f.jobs.mu.Lock()
+				f.jobs.records[f.job]["owner_node"] = "machine-b"
+				if source == "job record" {
+					f.jobs.records[f.job]["owner_epoch"] = float64(4)
+				}
+				f.jobs.mu.Unlock()
+			}
+			if source == "assignment" {
+				if err := f.hub.saveOwnerAssignment(hubOwnerAssignment{Job: f.job, Node: "machine-b", Epoch: 4}, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.answer = nodeLadderRefused
+			got, commands := f.escalate(t, nil)
+			ops := commandOps(commands)
+			if got.Code != "pending" || slices.Contains(ops, nodeCommandPaneCloseStatus) || slices.Contains(ops, nodeCommandLadderClose) {
+				t.Fatalf("contradictory ownership must stop before requesting a close binding, got %+v ops=%v", got, ops)
+			}
+		})
+	}
+}
+
+func TestEscalateAuthorDeferredExpiryKeepsCompletedAuthorsClosedStage(t *testing.T) {
+	f, clock := deferFixture(t)
+	f.completeAuthorRecord(t)
+	f.update(func() { f.paneStatus = "working" })
+	if got := f.call(t, 0); got.Code != deferredCode {
+		t.Fatalf("setup: want a deferred step, got %+v", got)
+	}
+	f.stageCompletedSuccessor(t, true)
+	f.update(func() { f.paneStatus, f.taskFailAfter, f.taskReads = "", 1, 1 })
+	clock.Advance(10 * time.Minute)
+	// agents.list still sees the pane, but the fence reports that an earlier
+	// close has since finished.
+	f.hub.expireStagedLadderSteps(t.Context())
+	next := f.job + "-l1"
+	stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+	if err != nil || stage.Status != "staged" {
+		t.Fatalf("closed stage must survive an unreadable binding, got %s err=%v", stage.Status, err)
+	}
+	f.update(func() { f.paneAbsent, f.taskFailAfter = true, 0 })
+	f.sweep(t, &placedAnywhere)
+	if got := f.call(t, 0); got.Code != "" || got.Job != next {
+		t.Fatalf("the closed stage must land after the binding is readable, got %+v", got)
+	}
+}
+
+func TestEscalateAuthorDeferredExpiryWithPreviousNodeParser(t *testing.T) {
+	f, clock := deferFixture(t)
+	f.hub.mu.Lock()
+	delete(f.hub.nodes["machine-a"].capabilities, hubCapabilityLadderCloseRecovery)
+	f.hub.mu.Unlock()
+	f.extraReply = func(op string, command map[string]json.RawMessage) map[string]any {
+		if op != nodeCommandLadderFence {
+			return nil
+		}
+		if !nodeCommandHasFields(command["args"], []string{"request_id", "job", "node", "epoch", "attempt", "pane_id"}) {
+			return map[string]any{"error": "invalid_args"}
+		}
+		return map[string]any{"result": nodeLadderCloseResult{State: nodeLadderFenced}}
+	}
+	f.completeAuthorRecord(t)
+	f.update(func() { f.paneStatus = "working" })
+	if got := f.call(t, 0); got.Code != deferredCode {
+		t.Fatalf("setup: want a deferred step, got %+v", got)
+	}
+	f.stageCompletedSuccessor(t, true)
+	f.update(func() { f.paneStatus = "" })
+	clock.Advance(10 * time.Minute)
+	f.take()
+	if got := f.call(t, 0); got.Code != "pending" || !strings.Contains(got.Reason, "upgrade") {
+		t.Errorf("within the window, the old node must explicitly wait for upgrade, got %+v", got)
+	}
+	if ops := commandOps(f.take()); slices.Contains(ops, nodeCommandLadderFence) {
+		t.Errorf("an old node must receive no K-wide fence inside the window, got %v", ops)
+	}
+	clock.Advance(24 * time.Hour)
+	f.hub.expireStagedLadderSteps(t.Context())
+	if got := f.call(t, 0); got.Code != deferredExpiredCode {
+		t.Fatalf("at expiry a legacy fence can end the step, got %+v", got)
 	}
 }

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/fleet"
 )
 
 // Deferred ladder steps (hk 7483; docs/escalate-author.md §Deferred steps).
@@ -65,7 +67,7 @@ func (h *HubServer) escalateAuthor(ctx context.Context, request hubEscalateAutho
 		return hubEscalateAuthorResult{}, err
 	}
 	if !found {
-		return h.escalateAuthorStep(ctx, request, false)
+		return h.escalateAuthorStep(ctx, request, nil)
 	}
 	if deferral.State == ladderDeferralNotice {
 		// The end was decided but its owner notice is owed: send it now.
@@ -94,7 +96,7 @@ func (h *HubServer) escalateAuthor(ctx context.Context, request hubEscalateAutho
 				return hubEscalateAuthorResult{}, err
 			}
 			if !found {
-				return h.escalateAuthorStep(ctx, request, false)
+				return h.escalateAuthorStep(ctx, request, nil)
 			}
 		}
 	}
@@ -119,7 +121,7 @@ func (h *HubServer) endedRowOtherJob(ctx context.Context, request hubEscalateAut
 		if err := h.inbox.store.deleteLadderDeferral(ctx, request.Task, request.PR); err != nil {
 			return hubEscalateAuthorResult{}, err
 		}
-		return h.escalateAuthorStep(ctx, request, false)
+		return h.escalateAuthorStep(ctx, request, nil)
 	case "pending":
 		return hubEscalateAuthorResult{Code: code, Reason: why}, nil
 	}
@@ -211,7 +213,7 @@ func (h *HubServer) escalateAuthorOwed(ctx context.Context, request hubEscalateA
 			}
 		}
 	}
-	result, err := h.escalateAuthorStep(ctx, step, true)
+	result, err := h.escalateAuthorStep(ctx, step, &deferral)
 	if err != nil {
 		return result, err
 	}
@@ -354,12 +356,34 @@ func (deferral ladderDeferral) windowElapsed(now time.Time) bool {
 	return !now.Before(deferral.deadline())
 }
 
-func (h *HubServer) expireOwedLadderStage(ctx context.Context, request hubEscalateAuthorRequest, holder, stage hubSpawnTask, previousHolder, roleKey string) (hubEscalateAuthorResult, error) {
-	result, stop, err := h.withdrawStagedLadder(ctx, ladderStageCall{stage: stage, cancel: true, requestOnly: true}, previousHolder, roleKey)
-	if stop {
-		return result, err
+// expireOwedLadderStage releases only a settled close that did not close the
+// pane. A surviving closed stage lets the next probe recover the landing
+// through the normal task-binding and activation checks.
+func (h *HubServer) expireOwedLadderStage(ctx context.Context, deferral ladderDeferral, stage hubSpawnTask, previousHolder, roleKey string) (hubEscalateAuthorResult, error) {
+	requestOnly := false
+	if bound := stagedLadderClose(stage); bound != nil && bound.Protocol == fleet.LadderCloseProtocolV1 {
+		requestOnly = h.nodeHasCapability(bound.Node, hubCapabilityLadderCloseRecovery)
+		if !requestOnly && !deferral.windowElapsed(h.now()) {
+			return hubEscalateAuthorResult{Code: "pending", Reason: "the node needs an upgrade to fence this close and retry within the window"}, nil
+		}
 	}
-	return h.deferLadderStep(ctx, request, deferReasonStageExpired, holder, false)
+	action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: stage, requestOnly: requestOnly})
+	switch {
+	case err != nil:
+		return hubEscalateAuthorResult{}, err
+	case action == ladderActivate:
+		return hubEscalateAuthorResult{Code: "pending", Reason: "the close succeeded; retry to reconcile placement"}, nil
+	case action == ladderKeep:
+		return ladderStageKept, nil
+	}
+	now := h.now().UnixMilli()
+	err = h.releaseStagedRowNoting(ctx, stage.Request.RequestID, previousHolder, roleKey, func(ctx context.Context, tx *sql.Tx) error {
+		return h.inbox.store.noteLadderStageExpiry(ctx, tx, deferral, now)
+	})
+	if err != nil {
+		return hubEscalateAuthorResult{}, err
+	}
+	return hubEscalateAuthorResult{Code: deferredCode, Reason: deferReasonStageExpired, ExpiresAt: deferral.deadline().Format(time.RFC3339Nano), Notified: escalateAuthorNotNotified}, nil
 }
 
 func (h *HubServer) expireLadderDeferral(ctx context.Context, deferral ladderDeferral) (hubEscalateAuthorResult, error) {

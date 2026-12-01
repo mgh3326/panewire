@@ -666,3 +666,36 @@ func TestEscalateAuthorDeferredExpiredStage(t *testing.T) {
 		})
 	}
 }
+
+func TestEscalateAuthorDeferredExpiryRollsBackIfReasonWriteFails(t *testing.T) {
+	f, clock := deferFixture(t)
+	f.completeAuthorRecord(t)
+	f.update(func() { f.paneStatus = "working" })
+	if got := f.call(t, 0); got.Code != deferredCode {
+		t.Fatalf("setup: want a deferred step, got %+v", got)
+	}
+	before, _ := f.owed(t)
+	f.stageCompletedSuccessor(t, false)
+	f.update(func() { f.paneStatus = "" })
+	clock.Advance(10 * time.Minute)
+	db := f.hub.inbox.store.db
+	if _, err := db.Exec(`CREATE TRIGGER reject_expiry_reason BEFORE UPDATE ON ladder_deferred_steps WHEN NEW.reason = 'stage_expired' BEGIN SELECT RAISE(ABORT, 'expiry write failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.hub.escalateAuthor(t.Context(), f.request()); err == nil {
+		t.Fatal("the deferral update must fail")
+	}
+	next := f.job + "-l1"
+	if stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next); err != nil || stage.Status != "staged" {
+		t.Fatalf("stage withdrawal must roll back, got %q err=%v", stage.Status, err)
+	}
+	if _, err := db.Exec(`DROP TRIGGER reject_expiry_reason`); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.call(t, 0); got.Code != deferredCode || got.Reason != "stage_expired" {
+		t.Fatalf("retry must settle the expiry, got %+v", got)
+	}
+	if after, found := f.owed(t); !found || after.FirstMS != before.FirstMS || after.Reason != "stage_expired" {
+		t.Fatalf("retry must persist stage_expired within the original window, got %+v", after)
+	}
+}
