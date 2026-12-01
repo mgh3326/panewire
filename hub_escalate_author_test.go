@@ -202,6 +202,7 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 	// bind its timed, scoped close (hk 7934).
 	hub.nodes["machine-a"].capabilities[hubCapabilityLadderDeadline] = true
 	hub.nodes["machine-a"].capabilities[hubCapabilityLadderRecovery] = true
+	hub.nodes["machine-a"].capabilities[hubCapabilityLadderFenceScope] = true
 	hub.jobs[first] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: first, Epoch: 1}, Node: "machine-a"}
 	if predecessor != "" {
 		hub.jobs[job] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: job, Epoch: 1}, Node: "machine-a"}

@@ -66,6 +66,13 @@ const (
 	// from the deadline capability so each dark change is selected alone.
 	hubCapabilityLadderRecovery = "ladder_close_recovery_v1"
 
+	// hubCapabilityLadderFenceScope: the node names what a fenced verdict
+	// settled (scope: key or request) on ladder_close_fence answers. A hub
+	// binds a timed owed close only on a node that can prove the scope, so a
+	// hub-first rollout does not record a request tombstone as a K-wide final
+	// fence (hk 7934 review).
+	hubCapabilityLadderFenceScope = "ladder_close_fence_scope_v1"
+
 	// ladderActBeforeClockBound is the conservative allowance for how far this
 	// node's clock may lag the clock that defined the cutoff: the gate treats
 	// the frame as arriving as late as nowUTC plus this bound, so a node clock

@@ -41,6 +41,9 @@ type ladderCloseFixture struct {
 	// fenceScope forces what a fenced answer settled; empty derives the
 	// request scope a fresh request tombstone has.
 	fenceScope string
+	// omitFenceScope models an older recovery release that does not name the
+	// scope on a request tombstone.
+	omitFenceScope bool
 }
 
 func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseFixture {
@@ -48,7 +51,7 @@ func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseF
 	f := &ladderCloseFixture{escalateFixture: newEscalateFixture(t, job)}
 	f.hub.mu.Lock()
 	f.hub.nodes["machine-a"].capabilities = map[string]bool{hubCapabilityCloseQuestion: true, hubCapabilityLadderClose: capable,
-		hubCapabilityLadderDeadline: capable, hubCapabilityLadderRecovery: capable}
+		hubCapabilityLadderDeadline: capable, hubCapabilityLadderRecovery: capable, hubCapabilityLadderFenceScope: capable}
 	f.hub.jobs[job] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: job, Epoch: 3}, Node: "machine-a"}
 	f.hub.mu.Unlock()
 	f.setDurableOwner(job, "machine-a", 3)
@@ -110,7 +113,7 @@ func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseF
 			scope := ""
 			if state == nodeLadderFenced {
 				scope = f.fenceScope
-				if scope == "" {
+				if scope == "" && !f.omitFenceScope {
 					scope = nodeLadderFenceScopeRequest
 				}
 				if fence.RequestOnly != nil && *fence.RequestOnly && scope == nodeLadderFenceScopeRequest {

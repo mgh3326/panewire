@@ -252,10 +252,10 @@ PR 3) and task hk 7934; this section records where the hub enforces them.
   durable interlock across timeouts and restarts; settling it through its fence
   unblocks the transfer.
 - **Timed, scoped first dispatch.** An owed first dispatch requires the base
-  close and both extensions on the exact connection selected for the send, and
-  again before the bind, persists the original cutoff and the scoped mode on
-  the binding, and passes the cutoff to the hub's admission and the node's
-  final first-close gate. A missing extension, a downgrade or a refused
+  close, both extensions and scope-aware recovery on the exact connection
+  selected for the send, and again before the bind; it persists the original
+  cutoff and the scoped mode on the binding, and passes the cutoff to the hub's
+  admission and the node's final first-close gate. A missing extension, a downgrade or a refused
   admission sends no acting frame and never strips the cutoff.
 - **Bound recovery never acts.** A committed binding is settled through its own
   nonacting fence before any inventory-dependent handling, including an absent
@@ -264,14 +264,19 @@ PR 3) and task hk 7934; this section records where the hub enforces them.
   another close. A scoped fence that the node reports as request-scoped
   withdraws an owed stage and restores a live holder's role in one transaction,
   keeping the original window and cutoff so a clean idle can restage the same
-  K; a K-wide tombstone, or a node that does not name the scope, is final and
-  is never restaged. A holder that completed while the fence was in flight is
-  not handed its role back. At
+  K; a K-wide tombstone is final and is never restaged. An unclassified fence
+  (an older recovery release) waits for a scope-aware node instead of ending or
+  restaging, and a hub binds a new owed dispatch only when the selected
+  connection advertises scope-aware recovery. A holder that completed while
+  the fence was in flight is not handed its role back. At
   or after the owed cutoff a committed binding ends as a bound refusal: it
   never becomes `deferred_expired`, which belongs to a step with no committed
   binding. The expiry sweep runs the same settlement: it marks a live
   predecessor lost before activating, refuses a settled fence at the cutoff,
-  and commits the terminal owed notice together with the stage release.
+  and commits the terminal owed notice together with the stage release. The
+  owed row survives activation, so the deferred sweep runs the placement
+  through the successor outcome: it confirms the inherited task rebind, files
+  the ladder notice, and only then clears the row.
 - **Ordinary expiry is verdict-led.** Every committed binding, owed or not,
   settles through its fence during expiry and cancellation: a proven `closed`
   still activates, and only explicit task supersession may discard a settled

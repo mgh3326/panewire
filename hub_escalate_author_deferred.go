@@ -396,25 +396,24 @@ func (h *HubServer) withdrawFencedBoundStage(ctx context.Context, app *fleet.App
 		}
 		return h.escalateAuthorRefusal(ctx, request, owner, code, why, false)
 	}
-	// Inventory alone never decides a committed binding: an unreadable probe
-	// keeps the stage and the owed row for a retry.
-	if probeState == heldPaneUnknown {
-		return hubEscalateAuthorResult{Code: "pending", Reason: "the author pane state is unknown; retry"}, nil
+	// A fenced K and a passed cutoff are final without any inventory read: the
+	// request is retired and no same-window retry exists.
+	if bound.RequestOnly && fencedScope == nodeLadderFenceScopeKey {
+		return h.endFencedBoundStage(ctx, request, owner, stage, deferral, previousID, roleKey)
 	}
-	if bound.RequestOnly && fencedScope != nodeLadderFenceScopeRequest {
-		// The fence settled the K or an old node did not name the scope: a
-		// K-wide tombstone is final and must never be restaged. Only a
-		// confirmed request tombstone may retry under a fresh request id.
-		if deferral != nil {
-			return h.endBoundOwedStage(ctx, *deferral, stage, previousID, roleKey, "pane_not_closed", "the close key is fenced; the stage cannot be restaged")
-		}
-		if err := h.releaseStagedRow(ctx, stage.Request.RequestID, previousID, roleKey); err != nil {
-			return hubEscalateAuthorResult{}, fmt.Errorf("cannot cancel staged step: %w", err)
-		}
-		return h.escalateAuthorRefusal(ctx, request, owner, "pane_not_closed", "the close key is fenced", false)
+	// A node that did not classify the fence may be an older recovery release:
+	// an unclassified tombstone is not proof of a K, so the stage waits for a
+	// compatible node instead of ending or restaging.
+	if bound.RequestOnly && fencedScope == "" {
+		return hubEscalateAuthorResult{Code: "pending", Reason: "the fence scope is not known; retry on a compatible node"}, nil
 	}
 	if deferral != nil && deferral.windowElapsed(h.now()) {
 		return h.endBoundOwedStage(ctx, *deferral, stage, previousID, roleKey, "pane_not_closed", "the author pane could not be closed before the owed window ended")
+	}
+	// Inventory alone never decides an open-window committed binding: an
+	// unreadable probe keeps the stage and the owed row for a retry.
+	if probeState == heldPaneUnknown {
+		return hubEscalateAuthorResult{Code: "pending", Reason: "the author pane state is unknown; retry"}, nil
 	}
 	if probeState == heldPaneAbsent {
 		// A fence proved the close did not run and the pane is gone: the author
@@ -469,6 +468,18 @@ func (h *HubServer) withdrawOwedStageBeforeCutoff(ctx context.Context, deferral 
 		return hubEscalateAuthorResult{}, false, err
 	}
 	return hubEscalateAuthorResult{Code: deferredCode, Reason: reason, ExpiresAt: deferral.deadline().Format(time.RFC3339Nano), Notified: escalateAuthorNotNotified}, false, nil
+}
+
+// endFencedBoundStage settles a K-wide fenced close: the stage is released
+// (owing id) or refused. A confirmed K tombstone is final at any window.
+func (h *HubServer) endFencedBoundStage(ctx context.Context, request hubEscalateAuthorRequest, owner string, stage hubSpawnTask, deferral *ladderDeferral, previousID, roleKey string) (hubEscalateAuthorResult, error) {
+	if deferral != nil {
+		return h.endBoundOwedStage(ctx, *deferral, stage, previousID, roleKey, "pane_not_closed", "the close key is fenced; the stage cannot be restaged")
+	}
+	if err := h.releaseStagedRow(ctx, stage.Request.RequestID, previousID, roleKey); err != nil {
+		return hubEscalateAuthorResult{}, fmt.Errorf("cannot cancel staged step: %w", err)
+	}
+	return h.escalateAuthorRefusal(ctx, request, owner, "pane_not_closed", "the close key is fenced", false)
 }
 
 // endBoundOwedStage ends an owed step whose committed binding settled without

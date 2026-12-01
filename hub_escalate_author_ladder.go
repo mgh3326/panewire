@@ -93,7 +93,8 @@ func (h *HubServer) ladderOwedCapable(machine string) bool {
 	defer h.mu.Unlock()
 	record := h.nodes[machine]
 	return record != nil && record.agent != nil && record.capabilities[hubCapabilityLadderClose] &&
-		record.capabilities[hubCapabilityLadderDeadline] && record.capabilities[hubCapabilityLadderRecovery]
+		record.capabilities[hubCapabilityLadderDeadline] && record.capabilities[hubCapabilityLadderRecovery] &&
+		record.capabilities[hubCapabilityLadderFenceScope]
 }
 
 // ladderCloseOwner proves the durable owner a first ladder close may act for
@@ -185,7 +186,8 @@ func (h *HubServer) askLadderCloseBefore(ctx context.Context, job string, b flee
 	pending, id, state, sent := h.sendNodeCommandActBeforeWhere(waitCtx, b.Node, nodeCommandLadderClose, raw, *b.ActBeforeMS, func() bool {
 		record := h.nodes[b.Node]
 		return record != nil && record.agent != nil && record.capabilities[hubCapabilityLadderClose] &&
-			record.capabilities[hubCapabilityLadderDeadline] && record.capabilities[hubCapabilityLadderRecovery]
+			record.capabilities[hubCapabilityLadderDeadline] && record.capabilities[hubCapabilityLadderRecovery] &&
+			record.capabilities[hubCapabilityLadderFenceScope]
 	})
 	if !sent {
 		if state == hubNodeCommandInvalidArgs {
