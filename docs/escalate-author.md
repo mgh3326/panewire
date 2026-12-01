@@ -265,10 +265,14 @@ PR 3) and task hk 7934; this section records where the hub enforces them.
   withdraws an owed stage and restores a live holder's role in one transaction,
   keeping the original window and cutoff so a clean idle can restage the same
   K; a K-wide tombstone is final and is never restaged. An unclassified fence
-  (an older recovery release) waits for a scope-aware node instead of ending or
-  restaging, and a hub binds a new owed dispatch only when the selected
-  connection advertises scope-aware recovery. A holder that completed while
-  the fence was in flight is not handed its role back. At
+  on a request-scoped binding (an older recovery release) waits for a
+  scope-aware node instead of ending or restaging, and a hub binds a new owed
+  dispatch only when the selected connection advertises scope-aware recovery;
+  a base binding asked for the K-wide fence, so its unscoped answer is
+  conclusive. The holder is reread after the fence and before any terminal
+  release, so a job that completed in flight is not handed its role back. In the
+  expiry sweep a completed predecessor on a proven closed verdict still
+  activates; an unrelated terminal end releases and reports `parent_ended`. At
   or after the owed cutoff a committed binding ends as a bound refusal: it
   never becomes `deferred_expired`, which belongs to a step with no committed
   binding. The expiry sweep runs the same settlement: it marks a live

@@ -939,6 +939,17 @@ func (h *HubServer) settleExpiredBoundStage(ctx context.Context, app *fleet.App,
 	if err != nil || action == ladderKeep {
 		return
 	}
+	// The holder is read before the fence round trip; revalidate it before any
+	// terminal release or activation so a completion during the fence is never
+	// handed its role back. An unreadable holder keeps the stage.
+	var holderOK bool
+	previousHolder, holderOK = h.ladderLivePreviousID(ctx, app, id.Parent, previousHolder)
+	if !holderOK {
+		return
+	}
+	// A predecessor that completed during the fence changes a gone verdict
+	// from activation to an independent end; closed still activates.
+	action = decideLadder(verdict, previousHolder != "", false)
 	// Inventory alone never decides a committed binding: a closed verdict with
 	// an unreadable pane list waits for a readable probe, as the base replay
 	// path does, and files its one decision event.
@@ -978,7 +989,7 @@ func (h *HubServer) settleExpiredBoundStage(ctx context.Context, app *fleet.App,
 				}
 				currentState := escalateAuthorStr(current, "state")
 				if hkTerminalState(currentState) && !(currentState == "lost" && escalateAuthorStr(current, "end_reason") == endReason) {
-					if verdict.state != nodeLadderClosed {
+					if currentState != "completed" || verdict.state != nodeLadderClosed {
 						// The predecessor ended independently after the mark
 						// was in flight: release the stage before telling the
 						// owner, and never restore a completed holder's role.
@@ -1041,15 +1052,15 @@ func (h *HubServer) settleExpiredBoundStage(ctx context.Context, app *fleet.App,
 		return
 	}
 	if verdict.state == nodeLadderFenced {
-		switch verdict.scope {
-		case nodeLadderFenceScopeKey:
-			if deferral != nil {
-				_, _ = h.endBoundOwedStage(ctx, *deferral, task, previousHolder, roleKey, "pane_not_closed", "the close key is fenced; the stage cannot be restaged")
-			} else if err := h.releaseStagedRow(ctx, task.Request.RequestID, previousHolder, roleKey); err == nil {
-				_, _ = h.escalateAuthorRefusal(ctx, request, task.Owner, "pane_not_closed", "the close key is fenced", false)
-			}
+		// A base (pre-cutover) binding asked for the K-wide fence, so an
+		// unscoped answer is conclusive; only a request-scoped binding needs the
+		// node's scope to decide between final and restage.
+		final := !bound.RequestOnly || verdict.scope == nodeLadderFenceScopeKey
+		if final {
+			_, _ = h.endFencedBoundStage(ctx, request, task.Owner, task, deferral, previousHolder, roleKey, probe.state)
 			return
-		case "":
+		}
+		if verdict.scope == "" {
 			// An older recovery release does not classify the fence: wait for a
 			// compatible node rather than ending or restaging.
 			return
@@ -1062,11 +1073,6 @@ func (h *HubServer) settleExpiredBoundStage(ctx context.Context, app *fleet.App,
 	// An unreadable probe keeps a settled open-window release for a retry, as
 	// the handler does: inventory alone cannot invent an end.
 	if probe.state == heldPaneUnknown {
-		return
-	}
-	var holderOK bool
-	previousHolder, holderOK = h.ladderLivePreviousID(ctx, app, id.Parent, previousHolder)
-	if !holderOK {
 		return
 	}
 	if deferral != nil {

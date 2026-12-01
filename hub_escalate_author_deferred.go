@@ -399,7 +399,7 @@ func (h *HubServer) withdrawFencedBoundStage(ctx context.Context, app *fleet.App
 	// A fenced K and a passed cutoff are final without any inventory read: the
 	// request is retired and no same-window retry exists.
 	if bound.RequestOnly && fencedScope == nodeLadderFenceScopeKey {
-		return h.endFencedBoundStage(ctx, request, owner, stage, deferral, previousID, roleKey)
+		return h.endFencedBoundStage(ctx, request, owner, stage, deferral, previousID, roleKey, probeState)
 	}
 	// A node that did not classify the fence may be an older recovery release:
 	// an unclassified tombstone is not proof of a K, so the stage waits for a
@@ -472,14 +472,19 @@ func (h *HubServer) withdrawOwedStageBeforeCutoff(ctx context.Context, deferral 
 
 // endFencedBoundStage settles a K-wide fenced close: the stage is released
 // (owing id) or refused. A confirmed K tombstone is final at any window.
-func (h *HubServer) endFencedBoundStage(ctx context.Context, request hubEscalateAuthorRequest, owner string, stage hubSpawnTask, deferral *ladderDeferral, previousID, roleKey string) (hubEscalateAuthorResult, error) {
+func (h *HubServer) endFencedBoundStage(ctx context.Context, request hubEscalateAuthorRequest, owner string, stage hubSpawnTask, deferral *ladderDeferral, previousID, roleKey string, probeState heldPane) (hubEscalateAuthorResult, error) {
 	if deferral != nil {
 		return h.endBoundOwedStage(ctx, *deferral, stage, previousID, roleKey, "pane_not_closed", "the close key is fenced; the stage cannot be restaged")
 	}
 	if err := h.releaseStagedRow(ctx, stage.Request.RequestID, previousID, roleKey); err != nil {
 		return hubEscalateAuthorResult{}, fmt.Errorf("cannot cancel staged step: %w", err)
 	}
-	return h.escalateAuthorRefusal(ctx, request, owner, "pane_not_closed", "the close key is fenced", false)
+	// A base binding follows the base expiry outcome: the author who remained
+	// present sees the staged expiry, a gone one the parent end.
+	if probeState == heldPanePresent {
+		return h.escalateAuthorRefusal(ctx, request, owner, "staged_expired", "the staged step expired while the author remained present", false)
+	}
+	return h.escalateAuthorParentEnded(ctx, request, owner), nil
 }
 
 // endBoundOwedStage ends an owed step whose committed binding settled without

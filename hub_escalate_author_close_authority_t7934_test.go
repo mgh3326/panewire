@@ -1629,6 +1629,95 @@ func TestLadderCutoffFenceSettlesWithUnknownInventory(t *testing.T) {
 	})
 }
 
+// The closed-verdict exception is only for a completed predecessor: an
+// unrelated terminal mark while the closed verdict is in flight releases.
+func TestLadderSweepUnrelatedLostDuringMarkReleases(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-7934-lost-during-mark", true)
+	f.update(func() { f.paneStatus = "working" })
+	if first := f.call(t, 0); first.Code != deferredCode {
+		t.Fatalf("setup: want deferred, got %+v", first)
+	}
+	first, _ := f.owed(t)
+	f.update(func() { f.paneStatus = "" })
+	f.stageBoundSuccessor(t, time.Now().Add(-10*time.Minute), f.scopedBinding(t, first.deadline()))
+	f.take()
+	f.fenceAnswer = nodeLadderClosed
+	f.markLostState = "lost"
+	f.markLostEndReason = "quota_stop replaced_by=other"
+	f.hub.expireStagedLadderSteps(t.Context())
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("an unrelated end must release the stage, err=%v", err)
+	}
+	f.awaitInfo(t, "predecessor ended independently")
+}
+
+// A base (pre-cutover) binding asked for the K-wide fence, so an unscoped
+// fenced answer is conclusive even on an older node.
+func TestLadderSweepBaseFenceWithoutScopeIsFinal(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-7934-base-fence", true)
+	f.update(func() { f.paneStatus = "working" })
+	if first := f.call(t, 0); first.Code != deferredCode {
+		t.Fatalf("setup: want deferred, got %+v", first)
+	}
+	f.update(func() { f.paneStatus = "" })
+	id, err := fleet.NewRequestID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.stageBoundSuccessor(t, time.Now().Add(-10*time.Minute), fleet.LadderCloseBinding{Protocol: fleet.LadderCloseProtocolV1,
+		RequestID: id, Node: "machine-a", Epoch: 3, Attempt: "attempt-1", Pane: roleHeldPane, Name: f.job, AgentStatus: "idle", Cwd: "/work/" + f.job + "-checkout"})
+	f.take()
+	f.fenceAnswer = nodeLadderFenced
+	f.hub.expireStagedLadderSteps(t.Context())
+	row, found := f.owed(t)
+	if !found || row.State != ladderDeferralEnded || row.FinalCode != "pane_not_closed" {
+		t.Fatalf("row=%+v found=%v, want the bound refusal", row, found)
+	}
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("the fenced stage must be released, err=%v", err)
+	}
+}
+
+// A predecessor that completes during the fence is not restored by the final
+// cutoff settlement: the release uses the discard path.
+func TestLadderSweepCutoffFenceAfterHolderCompletes(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-7934-fence-completes", true)
+	clock := newDeferClock()
+	f.hub.now = clock.Now
+	f.update(func() { f.paneStatus = "working" })
+	first := f.call(t, 0)
+	if first.Code != deferredCode {
+		t.Fatalf("setup: want deferred, got %+v", first)
+	}
+	deadline, err := time.Parse(time.RFC3339Nano, first.ExpiresAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.update(func() { f.paneStatus = "" })
+	f.stageBoundSuccessor(t, time.Now().Add(-10*time.Minute), f.scopedBinding(t, deadline))
+	f.take()
+	clock.Advance(deadline.Sub(clock.Now()))
+	f.fenceAnswer = nodeLadderFenced
+	f.hub.ladderBeforeFence = func() {
+		// The author's READY lands while the fence is in flight; the role is
+		// already held by the staged successor.
+		f.jobs.mu.Lock()
+		f.jobs.records[f.job]["state"] = "completed"
+		f.jobs.mu.Unlock()
+	}
+	f.hub.expireStagedLadderSteps(t.Context())
+	row, found := f.owed(t)
+	if !found || row.State != ladderDeferralEnded || row.FinalCode != "pane_not_closed" {
+		t.Fatalf("row=%+v found=%v, want the bound refusal", row, found)
+	}
+	if _, job, _, err := f.hub.inbox.store.spawnRoleOwner(t.Context(), "42:implementer"); err == nil {
+		t.Fatalf("role restored to the completed holder %q", job)
+	}
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("the fenced stage must be released, err=%v", err)
+	}
+}
+
 // A transfer that wins during capture is seen by the locked reread: the step
 // binds nothing and the former owner receives no acting close.
 func TestLadderTransferWinningDuringCaptureVetoesTheBind(t *testing.T) {

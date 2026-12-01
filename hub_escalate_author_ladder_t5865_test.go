@@ -112,9 +112,15 @@ func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseF
 			replayed := f.fencedRequests[fence.RequestID]
 			scope := ""
 			if state == nodeLadderFenced {
-				scope = f.fenceScope
-				if scope == "" && !f.omitFenceScope {
-					scope = nodeLadderFenceScopeRequest
+				if fence.RequestOnly == nil {
+					// A base K-wide fence is conclusive without a scope; older
+					// nodes omit it (the older response shape).
+					scope = ""
+				} else {
+					scope = f.fenceScope
+					if scope == "" && !f.omitFenceScope {
+						scope = nodeLadderFenceScopeRequest
+					}
 				}
 				if fence.RequestOnly != nil && *fence.RequestOnly && scope == nodeLadderFenceScopeRequest {
 					if f.fencedRequests == nil {
