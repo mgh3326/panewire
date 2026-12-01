@@ -22,7 +22,11 @@ func (a *nodeArtifact) version(head string) string {
 }
 
 func (a *nodeArtifact) installedHead() string {
-	link, err := os.Readlink(a.directory())
+	return a.artifactHeadAt(a.directory())
+}
+
+func (a *nodeArtifact) artifactHeadAt(path string) string {
+	link, err := os.Readlink(path)
 	if err != nil || a.store == "" {
 		return ""
 	}
@@ -262,6 +266,11 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 	}
 	if err := a.switchArtifactVersion(intent, previous, target); err != nil {
 		r.InstalledHead = a.installedHead()
+		var deferred *artifactSwitchDeferral
+		if errors.As(err, &deferred) {
+			clearArtifactIntent(a.intentPath)
+			r.State = "refused:busy"
+		}
 		return r
 	}
 	r.Previous, r.InstalledHead = previous, target
@@ -406,11 +415,14 @@ func (a *nodeArtifact) switchArtifactVersion(intent artifactInstallIntent, from,
 	if info, err := os.Lstat(version); err != nil || !info.IsDir() {
 		return errors.New("artifact switch target does not exist")
 	}
-	tmp := dir + ".panewire-" + intent.Attempt
+	return a.publishArtifactLink(dir+".panewire-"+intent.Attempt, dir, from, to)
+}
+
+func replaceArtifactLink(tmp, dir, version string) error {
 	if err := os.Symlink(version, tmp); err != nil {
 		return err
 	}
-	if err := a.publishArtifactLink(tmp, dir, from); err != nil {
+	if err := os.Rename(tmp, dir); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
@@ -431,6 +443,7 @@ func (a *nodeArtifact) retainArtifactVersions(current, previous string) error {
 		return err
 	}
 	var older []os.FileInfo
+	displaced := a.displacedArtifactHead()
 	for _, entry := range versions {
 		name := entry.Name()
 		if !entry.IsDir() || !artifactHeadPattern.MatchString(name) || name == current || name == previous {
@@ -446,6 +459,9 @@ func (a *nodeArtifact) retainArtifactVersions(current, previous string) error {
 		return b.ModTime().Compare(a.ModTime())
 	})
 	for _, info := range older[min(2, len(older)):] {
+		if info.Name() == displaced {
+			continue
+		}
 		if err := removeArtifactVersion(filepath.Join(dir, info.Name())); err != nil {
 			return err
 		}

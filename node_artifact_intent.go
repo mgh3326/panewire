@@ -14,6 +14,14 @@ import (
 
 type artifactInstallPhase string
 
+type artifactSwitchDeferral struct {
+	retryAt time.Time
+}
+
+func (e *artifactSwitchDeferral) Error() string {
+	return "artifact displaced link retained until " + e.retryAt.Format(time.RFC3339Nano)
+}
+
 const (
 	artifactAdopting         artifactInstallPhase = "adopting"
 	artifactPrepared         artifactInstallPhase = "prepared"
@@ -168,6 +176,9 @@ func (a *nodeArtifact) recoverInstall(ctx context.Context, name string, now time
 	}
 	a.cleanArtifactSwitch(intent)
 	r.InstalledHead = a.installedHead()
+	if err := a.recoverArtifactLinkExchange(r.InstalledHead); err != nil {
+		return r
+	}
 	if intent.Phase == artifactAdopting {
 		return a.recoverArtifactAdoption(intent, r)
 	}
@@ -400,6 +411,10 @@ func (a *nodeArtifact) rollbackInstall(ctx context.Context, intent artifactInsta
 	if r.InstalledHead != intent.Previous {
 		if err := a.switchArtifactVersion(intent, intent.Target, intent.Previous); err != nil {
 			r.InstalledHead = a.installedHead()
+			var deferred *artifactSwitchDeferral
+			if errors.As(err, &deferred) {
+				r.State = "refused:busy"
+			}
 			return r
 		}
 	}
