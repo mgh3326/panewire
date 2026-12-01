@@ -1,0 +1,149 @@
+package panewire
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+)
+
+type releaseCommandAction string
+
+const (
+	releaseCommandPrepare releaseCommandAction = "prepare"
+	releaseCommandGrant   releaseCommandAction = "grant"
+	releaseCommandStatus  releaseCommandAction = "status"
+	releaseCommandConfirm releaseCommandAction = "confirm"
+)
+
+type releaseCommandArgs struct {
+	Action   releaseCommandAction `json:"action"`
+	Permit   ActivationPermit     `json:"permit"`
+	Version  string               `json:"version,omitempty"`
+	HealthID string               `json:"health_id,omitempty"`
+}
+
+type releaseCommandResult struct {
+	Receipt releasePermitReceipt        `json:"receipt"`
+	State   string                      `json:"state"`
+	Health  *releaseServiceHealthRecord `json:"health,omitempty"`
+	Events  []releasePermitReceipt      `json:"events,omitempty"`
+}
+
+func parseReleaseCommandArgs(raw json.RawMessage) (releaseCommandArgs, bool) {
+	var args releaseCommandArgs
+	if len(raw) > nodeCommandMaxArgsBytes || !decodeNodeCommandStrict(raw, &args) || !args.Permit.valid() {
+		return args, false
+	}
+	switch args.Action {
+	case releaseCommandPrepare, releaseCommandGrant, releaseCommandStatus:
+		return args, args.Version == "" && args.HealthID == ""
+	case releaseCommandConfirm:
+		return args, (args.Version == args.Permit.Incumbent || args.Version == args.Permit.Order.Release) && releaseDigestPattern.MatchString(args.HealthID)
+	default:
+		return args, false
+	}
+}
+
+func parseReleaseCommandResult(raw json.RawMessage) (releaseCommandResult, bool) {
+	var result releaseCommandResult
+	if !decodeNodeCommandStrict(raw, &result) || !result.Receipt.Order.valid() ||
+		!validHubRequestID(result.Receipt.GrantSession) || !validHubRequestID(result.Receipt.EventID) || len(result.Events) > 8 {
+		return result, false
+	}
+	for i, event := range result.Events {
+		if event.Order != result.Receipt.Order || event.GrantSession != result.Receipt.GrantSession ||
+			event.Sealed || !releaseIntermediateKind(event.Event) || event.EventID != releaseEventID(event.Order.Attempt, i+1) ||
+			event.Reason != releaseEventReason(event.Event) {
+			return result, false
+		}
+	}
+	switch result.State {
+	case "refused", "deferred", "preparing", "prepared", "armed", "trial", "rollback", "rollback_local", "terminal", "recovery_blocked":
+		return result, true
+	default:
+		return result, false
+	}
+}
+
+func releaseIntermediateKind(kind string) bool {
+	switch kind {
+	case "node.release.reviewer_wait_elapsed", "node.release.trial_started", "node.release.rollback_started", "node.release.deferred", "node.release.recovery_blocked":
+		return true
+	}
+	return false
+}
+
+func releasePublicNodeCommand(op string) bool {
+	return op != nodeCommandReleaseOrder && op != nodeCommandArtifactInstall
+}
+
+func (client *HubClient) releaseHelloCapabilities(base []string) []string {
+	config, err := loadNodeReleaseEnrollment()
+	if err != nil || config.Store == "" {
+		return base
+	}
+	return append(append([]string(nil), base...), nodeReleaseCapability)
+}
+
+func releaseWireResult(permit ActivationPermit, state, event, version string, sequence int, sealed bool) releaseCommandResult {
+	return releaseCommandResult{State: state, Receipt: releasePermitReceipt{
+		Order: permit.Order, GrantSession: permit.Session, Event: event, Version: version,
+		EventID: releaseEventID(permit.Order.Attempt, sequence), Sealed: sealed, Reason: releaseEventReason(event),
+	}}
+}
+
+func releaseEventReason(event string) string {
+	switch event {
+	case "node.release.refused":
+		return "activation or candidate ineligible"
+	case "node.release.deferred":
+		return "a required gate or authenticated receipt is pending"
+	case "node.release.current":
+		return "running executable already matches the admitted release"
+	case "node.release.reviewer_wait_elapsed":
+		return "reviewers still active at the bounded wait"
+	case "node.release.trial_started":
+		return "verified target selected for trial"
+	case "node.release.installed":
+		return "target passed local and authenticated health checks"
+	case "node.release.rollback_started":
+		return "target health could not be established in trial"
+	case "node.release.rolled_back":
+		return "predecessor passed local and authenticated health checks"
+	case "node.release.recovery_blocked":
+		return "executable or health evidence is uncertain"
+	default:
+		return ""
+	}
+}
+
+func (client *HubClient) runReleaseCommand(ctx context.Context, args releaseCommandArgs) (any, string) {
+	permit := args.Permit
+	if permit.Order.Machine != client.machineID {
+		return releaseWireResult(permit, "refused", "node.release.refused", "", 0, false), ""
+	}
+	config, err := loadNodeReleaseEnrollment()
+	if err != nil || config.Store == "" {
+		return releaseWireResult(permit, "refused", "node.release.refused", "", 0, false), ""
+	}
+	store := &releaseArtifactStore{root: config.Store, now: client.nowUTC}
+	if intent, err := store.hostIntent(); err == nil && intent != nil && intent.Grant == permit {
+		return client.handleKnownRelease(ctx, store, *intent, args), ""
+	}
+	if saved, err := loadReleaseOutcome(store, permit); saved != nil {
+		return *saved, ""
+	} else if err != nil {
+		return releaseWireResult(permit, "recovery_blocked", "node.release.recovery_blocked", "", 0, false), ""
+	}
+	if args.Action == releaseCommandStatus {
+		return client.closeUnstartedRelease(store, permit), ""
+	}
+	if !config.Accept {
+		return releaseWireResult(permit, "refused", "node.release.refused", "", 0, false), ""
+	}
+	return client.handleNewRelease(ctx, config, args), ""
+}
+
+func releaseAttemptRecordPath(store *releaseArtifactStore, attempt string) string {
+	return filepath.Join(store.releaseDir(), "outcomes", attempt+".json")
+}

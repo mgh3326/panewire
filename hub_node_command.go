@@ -264,7 +264,7 @@ func (h *HubServer) handleNodeCommand(writer http.ResponseWriter, request *http.
 	}
 	machine := request.PathValue("machine")
 	var body hubNodeCommandRequest
-	if !machineIDPattern.MatchString(machine) || !decodeHubJSON(writer, request, hubNodeCommandMaxBytes, &body) || !knownNodeCommandOp(body.Op) || body.Op == nodeCommandArtifactInstall {
+	if !machineIDPattern.MatchString(machine) || !decodeHubJSON(writer, request, hubNodeCommandMaxBytes, &body) || !knownNodeCommandOp(body.Op) || !releasePublicNodeCommand(body.Op) {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return
 	}

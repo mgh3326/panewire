@@ -1634,3 +1634,18 @@ directory exists. It is omitted when the node has no store attached or predates
 the field; a caller reads that as unknown, never as 0. The hub's pool sweep
 counts it against the one-resume limit and reads unknown as one resume taken
 ([quota-stop.md](quota-stop.md#an-exhausted-pool)).
+
+## Node release order
+
+The authenticated hub sends `node.release.order` only to nodes advertising
+`node_release_v1`. The `NodeReleaseOrder` binds the machine, release tag,
+platform, SHA-256 digest, generation, and attempt. The public node-command
+endpoint refuses this operation. The Git `artifact.install` command keeps its
+own wire format.
+
+The release order is disabled by default on both sides. A node can replay a
+durable disposition after a reconnect or acceptance switch-off. The hub holds
+the fleet permit until it has a sealed non-switch disposition or the expected
+running version on fresh authenticated sessions after every enrolled service
+passes its local checks. See the [configuration and enrollment prerequisites](config.md#node-release-activation)
+and the [activation consult](hk:doc/reports/consult-7676-split/sha256/2935de4afe9eeb96f015aea23d08d9425b2248e549faff4e01483269923e20ff.md).

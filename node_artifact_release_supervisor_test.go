@@ -1,0 +1,221 @@
+package panewire
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+)
+
+func TestReleaseSupervisorRejectsMissingVerifiedPredecessor(t *testing.T) {
+	store, intent := prepareReleaseSupervisorFixture(t)
+	if err := os.Remove(store.stagedPredecessorPath(intent)); err != nil {
+		t.Fatal(err)
+	}
+	services := &releaseSupervisorTestServices{}
+	s := releaseSupervisor{store: store, services: services}
+	if err := s.run(t.Context(), func(*releaseHostIntent) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	checkReleaseSupervisorResult(t, store, releaseSelectorPrevious, "node.release.recovery_blocked")
+	if len(services.restarts) != 0 {
+		t.Fatalf("service restarted without predecessor bytes: %v", services.restarts)
+	}
+}
+
+type releaseSupervisorTestServices struct {
+	trial, predecessor releaseHealth
+	failCandidate      bool
+	restarts           []bool
+}
+
+func (s *releaseSupervisorTestServices) Observe(context.Context, releaseHostIntent) (releaseRecoveryObservation, error) {
+	return releaseRecoveryObservation{Trial: s.trial, Rollback: s.predecessor}, nil
+}
+
+func (s *releaseSupervisorTestServices) Restart(_ context.Context, _ releaseHostIntent, target bool) error {
+	s.restarts = append(s.restarts, target)
+	if target {
+		if s.failCandidate {
+			s.predecessor = releaseHealthPending
+			return errors.New("candidate could not exec")
+		}
+		s.trial, s.predecessor = releaseHealthConfirmed, releaseHealthPending
+	} else {
+		s.trial, s.predecessor = releaseHealthPending, releaseHealthConfirmed
+	}
+	return nil
+}
+
+func prepareReleaseSupervisorFixture(t *testing.T) (*releaseArtifactStore, releaseHostIntent) {
+	t.Helper()
+	store, root := releaseArtifactTestStore(t)
+	fixture := newReleaseArtifactTestFixture(t, releaseArtifactTestTag, releaseArtifactTestScript(releaseArtifactTestTag))
+	req := fixture.request()
+	candidate, err := store.stageReleaseCandidate(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(root, "incumbent")
+	if err := os.WriteFile(old, releaseArtifactTestScript("v1.2.2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("incumbent", filepath.Join(root, releaseHostSelector)); err != nil {
+		t.Fatal(err)
+	}
+	predecessor, err := store.stageReleasePredecessor(t.Context(), old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit := testReleaseActivationPermit("node-a", "attempt-a")
+	permit.Order.Release, permit.Order.Digest = candidate.Tag, candidate.Digest
+	permit.Incumbent = "v1.2.2"
+	intent := releaseHostIntent{
+		Grant: permit, Phase: releasePrepared, PreviousLink: "incumbent",
+		PreviousTag: "v1.2.2", Predecessor: predecessor, Candidate: candidate,
+	}
+	if err := store.writeHostIntent(intent); err != nil {
+		t.Fatal(err)
+	}
+	return store, intent
+}
+
+func checkReleaseSupervisorResult(t *testing.T, store *releaseArtifactStore, selector releaseSelectorState, events ...string) {
+	t.Helper()
+	intent, err := store.hostIntent()
+	if err != nil || intent == nil {
+		t.Fatalf("read activation intent: %v, %+v", err, intent)
+	}
+	var actual []string
+	for _, event := range intent.Events {
+		actual = append(actual, event.Kind)
+	}
+	if !slices.Equal(actual, events) || store.selectorState(*intent) != selector {
+		t.Fatalf("selector=%v, events=%v, want %v, %v", store.selectorState(*intent), actual, selector, events)
+	}
+}
+
+func TestReleaseSupervisorFinalGuardDefersBeforeSwitch(t *testing.T) {
+	store, _ := prepareReleaseSupervisorFixture(t)
+	services := &releaseSupervisorTestServices{}
+	s := releaseSupervisor{store: store, services: services}
+	if err := s.run(t.Context(), func(*releaseHostIntent) error {
+		return errors.New("work raced the handoff")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkReleaseSupervisorResult(t, store, releaseSelectorPrevious, "node.release.deferred")
+	if len(services.restarts) != 0 {
+		t.Fatalf("service restarted after guard failure: %v", services.restarts)
+	}
+}
+
+func TestReleaseSupervisorRecoversKnownOldSelector(t *testing.T) {
+	store, _ := prepareReleaseSupervisorFixture(t)
+	services := &releaseSupervisorTestServices{}
+	s := releaseSupervisor{store: store, services: services}
+	if err := s.run(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	checkReleaseSupervisorResult(t, store, releaseSelectorPrevious, "node.release.deferred")
+	if len(services.restarts) != 0 {
+		t.Fatalf("recovery of an unarmed attempt restarted a service: %v", services.restarts)
+	}
+}
+
+func TestReleaseSupervisorRestartRecoveryUsesActualSelector(t *testing.T) {
+	for _, tc := range []struct {
+		killAt string
+		where  releaseSelectorState
+		events []string
+	}{
+		{"armed", releaseSelectorPrevious, []string{"node.release.deferred"}},
+		{"forward_switch", releaseSelectorTarget, []string{"node.release.trial_started", "node.release.installed"}},
+		{"trial", releaseSelectorTarget, []string{"node.release.trial_started", "node.release.installed"}},
+		{"trial_restart", releaseSelectorTarget, []string{"node.release.trial_started", "node.release.installed"}},
+		{"terminal", releaseSelectorTarget, []string{"node.release.trial_started", "node.release.installed"}},
+	} {
+		t.Run(tc.killAt, func(t *testing.T) {
+			store, _ := prepareReleaseSupervisorFixture(t)
+			services := &releaseSupervisorTestServices{predecessor: releaseHealthConfirmed}
+			lost := errors.New("supervisor interrupted at durable boundary")
+			s := releaseSupervisor{store: store, services: services, boundary: func(boundary string) error {
+				if boundary == tc.killAt {
+					return lost
+				}
+				return nil
+			}}
+			if err := s.run(t.Context(), func(*releaseHostIntent) error { return nil }); !errors.Is(err, lost) {
+				t.Fatalf("supervisor interruption = %v, want injected failure", err)
+			}
+			restarted, err := openReleaseArtifactStore(store.root, store.now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recovery := releaseSupervisor{store: restarted, services: services}
+			if err := recovery.run(t.Context(), nil); err != nil {
+				t.Fatal(err)
+			}
+			checkReleaseSupervisorResult(t, restarted, tc.where, tc.events...)
+			if len(services.restarts) > 1 {
+				t.Fatalf("ambiguous restart replayed: %v", services.restarts)
+			}
+		})
+	}
+}
+
+func TestReleaseSupervisorCandidateExecFailureRestoresHealthyPredecessor(t *testing.T) {
+	store, _ := prepareReleaseSupervisorFixture(t)
+	services := &releaseSupervisorTestServices{failCandidate: true}
+	s := releaseSupervisor{store: store, services: services}
+	if err := s.run(t.Context(), func(*releaseHostIntent) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	checkReleaseSupervisorResult(t, store, releaseSelectorPrevious,
+		"node.release.trial_started", "node.release.rollback_started", "node.release.rolled_back")
+	if !slices.Equal(services.restarts, []bool{true, false}) {
+		t.Fatalf("restart sequence %v, want candidate then predecessor", services.restarts)
+	}
+}
+
+func TestReleaseRecoveryDecisionsFenceFailedPredecessor(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	proof := releaseRecoveryObservation{Selector: releaseSelectorPrevious, PredecessorVerified: true, Rollback: releaseHealthFailed}
+	actual := releaseRecoveryDecision(releaseRollback, proof, now, time.Time{}, now.Add(time.Minute))
+	if actual.Action != releaseFence || actual.Event != "node.release.recovery_blocked" {
+		t.Fatalf("failed rollback decision = %+v, want fenced recovery_blocked", actual)
+	}
+}
+
+func TestReleaseSupervisorDoesNotReplayAmbiguousRestart(t *testing.T) {
+	store, intent := prepareReleaseSupervisorFixture(t)
+	intent.Phase, intent.TrialUntil, intent.TrialRestart = releaseArmed, store.now().Add(time.Minute), true
+	if err := store.writeHostIntent(intent); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.switchReleaseSelector(t.Context(), intent, releaseSelectorPrevious, releaseSelectorTarget); err != nil {
+		t.Fatal(err)
+	}
+	intent.Phase = releaseTrial
+	if err := store.writeHostIntent(intent); err != nil {
+		t.Fatal(err)
+	}
+	services := &releaseSupervisorTestServices{}
+	s := releaseSupervisor{store: store, services: services}
+	wait, err := s.advance(t.Context(), &intent)
+	if err != nil || !wait || len(services.restarts) != 0 {
+		t.Fatalf("ambiguous restart was replayed: restarts=%v wait=%t err=%v", services.restarts, wait, err)
+	}
+}
+
+func TestReleaseRecoveryDecisionsDeferLocalRollbackUntilHubEvidence(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	proof := releaseRecoveryObservation{Selector: releaseSelectorPrevious, PredecessorVerified: true, Rollback: releaseHealthLocal}
+	actual := releaseRecoveryDecision(releaseRollback, proof, now, time.Time{}, now.Add(time.Minute))
+	if actual.Action != releaseWait || actual.Phase != releaseRollbackLocal || actual.Event != "node.release.deferred" {
+		t.Fatalf("local-only rollback decision = %+v, want deferred with permit held", actual)
+	}
+}

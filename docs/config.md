@@ -2891,3 +2891,49 @@ too, the pane is already running, so the spawn still commits, but it says so:
 - The exit status is 0, unless `PANEWIRE_LANE_STRICT=1` is set: then it is 82.
   A success receipt (`landed=yes`) is authoritative even with exit 82; do not
   spawn again.
+
+## Node release activation
+
+The hub and node each default to disabled. No service is enrolled by the
+activation change.
+
+- `PANEWIRE_HUB_RELEASE_CONFIG` points to an absolute, mode-0600 JSON file on
+  the hub. `issue` defaults to `false`. `permit_dir` is the hub's private
+  durable state directory for the one fleet-wide activation permit. Optional
+  `nodes` maps a primary machine ID to its `platform` and complete
+  `machines` list for the shared executable. Keep issuing off until
+  Shiftgate provides the release-bound final success signal after hk 7813.
+- `PANEWIRE_NODE_RELEASE_CONFIG` points to an absolute, mode-0600 JSON file
+  shared by every daemon instance enrolled against one executable. `accept`
+  defaults to `false`. Keep the file and its `store` path in place when
+  switching off so an existing attempt can settle and the spawn fence
+  survives a restart.
+
+Before enrolling, qualify the previous executable and ledger compatibility
+and record its tag in `compatible_tags`. Place a verified copy of the stable
+supervisor at `supervisor` outside the managed selector. Provision its own
+service with the profile in its environment and the
+`--internal-node-release-supervisor watch` entry point. The private `store`
+contains a `current` symlink to an immutable executable in the same tree.
+Point each enrolled service at that selector, and list the exact `manager`,
+`scope`, `name`, and authenticated `machine` in `services`. Give each
+entry its absolute `jobs` directory, `journal` file, and local daemon
+`socket`. Each daemon and the
+stable supervisor must use the same release profile and store.
+
+Keep the supervisor outside the managed services' process groups. On Linux,
+enroll the exact systemd user or system scope with `KillMode=process`,
+`OOMPolicy=continue`, and a 60-second stop timeout. On macOS, enroll the exact
+launchd GUI domain and label with `AbandonProcessGroup` and a 60-second exit
+timeout.
+
+Set `origin` to the trusted release origin. Withdraw every listed machine
+from hub placement and finish the [close-ops rollback drain](node-commands.md).
+The local `snapshot` and `close_ops_proof` files are private, operator-owned
+JSON evidence. Each binds the `machine` and the `at` timestamp. The close-ops
+proof also records `machines` as the complete sorted comma-separated roster
+and `settled: true` only after checking the hub inventory for that roster.
+Qualify every listed service before enabling acceptance.
+
+The enrollment requirements and version-skew limits are in the
+[activation consult](hk:doc/reports/consult-7676-split/sha256/2935de4afe9eeb96f015aea23d08d9425b2248e549faff4e01483269923e20ff.md).

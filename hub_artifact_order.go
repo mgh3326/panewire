@@ -89,6 +89,9 @@ func (h *HubServer) observeArtifactsLocked(record *hubNodeRecord, reports []arti
 }
 
 func (h *HubServer) startArtifactPass(order bool) {
+	if order && releaseOrderPassConfigured() && h.closeCtx.Err() == nil {
+		go h.runConfiguredReleaseOrders()
+	}
 	h.mu.Lock()
 	active := order && len(h.artifactTargets) > 0 || len(h.artifactRollouts) > 0
 	h.mu.Unlock()

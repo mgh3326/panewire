@@ -1,0 +1,94 @@
+package panewire
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func currentReleaseDecisionFixture(t *testing.T) (*releaseArtifactStore, *HubClient, ActivationPermit) {
+	t.Helper()
+	store, root := releaseArtifactTestStore(t)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "incumbent")
+	if err := os.Link(self, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("incumbent", filepath.Join(root, releaseHostSelector)); err != nil {
+		t.Fatal(err)
+	}
+	grant := testReleaseActivationPermit("machine-a", "attempt-a")
+	client := &HubClient{machineID: grant.Order.Machine, version: grant.Incumbent, now: store.now}
+	return store, client, grant
+}
+
+func TestReleaseDecisionCurrentRequiresRunningDigest(t *testing.T) {
+	store, client, grant := currentReleaseDecisionFixture(t)
+	grant.Order.Release = grant.Incumbent
+	digest, _, err := releaseExecutableDigest(t.Context(), filepath.Join(store.root, "incumbent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant.Order.Digest = digest
+	client.prepareRelease(t.Context(), nodeReleaseEnrollment{Store: store.root}, grant)
+	assertReleaseDecision(t, store, grant, "node.release.current")
+}
+
+func TestReleaseDecisionMissingIntentRequiresProvenIncumbent(t *testing.T) {
+	store, client, grant := currentReleaseDecisionFixture(t)
+	client.version = grant.Order.Release
+	result := client.closeUnstartedRelease(store, grant)
+	if result.Receipt.Sealed || result.Receipt.Event != "node.release.recovery_blocked" {
+		t.Fatalf("missing intent with changed process = %+v", result)
+	}
+	client.version = grant.Incumbent
+	result = client.closeUnstartedRelease(store, grant)
+	if !result.Receipt.Sealed || result.Receipt.Event != "node.release.deferred" {
+		t.Fatalf("missing intent with proven incumbent = %+v", result)
+	}
+}
+
+func TestReleaseDecisionUnavailableOriginDefers(t *testing.T) {
+	store, client, grant := currentReleaseDecisionFixture(t)
+	origin := newReleaseArtifactTestFixture(t, grant.Order.Release, releaseArtifactTestScript(grant.Order.Release))
+	origin.manifestStatus = 503
+	grant.Order.Digest = origin.request().Digest
+	client.prepareRelease(t.Context(), nodeReleaseEnrollment{Store: store.root, Origin: origin.origin()}, grant)
+	assertReleaseDecision(t, store, grant, "node.release.deferred")
+}
+
+func TestReleaseDecisionIneligibleDigestRefusedAndNeverRetried(t *testing.T) {
+	store, client, grant := currentReleaseDecisionFixture(t)
+	origin := newReleaseArtifactTestFixture(t, grant.Order.Release, releaseArtifactTestScript(grant.Order.Release))
+	grant.Order.Digest = origin.request().Digest
+	origin.manifest = strings.Repeat(releaseArtifactTestManifestLine(origin.asset, origin.body), 2)
+	config := nodeReleaseEnrollment{Store: store.root, Origin: origin.origin()}
+	client.prepareRelease(t.Context(), config, grant)
+	assertReleaseDecision(t, store, grant, "node.release.refused")
+	_, requests := origin.requestCounts()
+	if requests == 0 {
+		t.Fatal("candidate was never inspected")
+	}
+	grant.Order.Attempt = "attempt-b"
+	client.prepareRelease(t.Context(), config, grant)
+	assertReleaseDecision(t, store, grant, "node.release.refused")
+	if _, after := origin.requestCounts(); after != requests {
+		t.Fatalf("definitively failed digest fetched again: earlier=%d now=%d", requests, after)
+	}
+}
+
+func assertReleaseDecision(t *testing.T, store *releaseArtifactStore, grant ActivationPermit, event string) {
+	t.Helper()
+	result, err := loadReleaseOutcome(store, grant)
+	if err != nil || result == nil || result.Receipt.Event != event || !result.Receipt.Sealed {
+		t.Fatalf("release action=%+v error=%v, want sealed %s", result, err, event)
+	}
+	target, err := activeReleaseExecutable(store.root)
+	if err != nil || target != "incumbent" {
+		t.Fatalf("selector changed after %s: %q %v", event, target, err)
+	}
+}
