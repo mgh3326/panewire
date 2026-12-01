@@ -1,6 +1,7 @@
 package panewire
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -60,7 +61,10 @@ func TestEscalateAuthorCompletedAuthorWithoutPaneStartsAtPRHead(t *testing.T) {
 	f := newEscalateFixture(t, "pw-task-61")
 	f.completeAuthorRecord(t)
 	f.pr = "example/project#77"
-	f.update(func() { f.paneAbsent = true })
+	f.jobs.mu.Lock()
+	f.jobs.records[f.job]["worktree"] = map[string]any{"origin": "https://github.com/example/project.git", "branch": "wk/author-local"}
+	f.jobs.mu.Unlock()
+	f.update(func() { f.paneAbsent, f.prHeadRepo = true, "fork/project" })
 	result, commands := f.escalate(t, &placedAnywhere)
 	next := f.job + "-l1"
 	if result.Code != "" || result.Job != next || result.AuthorEnded {
@@ -75,7 +79,7 @@ func TestEscalateAuthorCompletedAuthorWithoutPaneStartsAtPRHead(t *testing.T) {
 	}
 	checkout := placed.Request.Repository.Checkout
 	if checkout == nil || checkout.Mode != fleet.HubCheckoutSuccessor || checkout.Sha != escalatePushedHead ||
-		checkout.Branch != "wk/task" || checkout.Origin != "https://github.com/example/project.git" || checkout.Dir != fleet.CheckoutWorktreeName(next) {
+		checkout.Branch != "wk/task" || checkout.Origin != "https://github.com/fork/project.git" || checkout.Dir != fleet.CheckoutWorktreeName(next) {
 		t.Fatalf("want the pushed PR branch in a spec checkout, got %+v", checkout)
 	}
 	spawn, err := fleet.ValidateSubmission(placed.Request)
@@ -433,7 +437,7 @@ func TestEscalateAuthorReplayRechecksTheTaskAfterThePaneProbe(t *testing.T) {
 }
 
 func TestEscalateAuthorRechecksStagedPRBeforeActivation(t *testing.T) {
-	for _, state := range []string{"advanced", "closed"} {
+	for _, state := range []string{"advanced", "closed", "unavailable"} {
 		t.Run(state, func(t *testing.T) {
 			f := newEscalateFixture(t, "pw-staged-pr")
 			f.completeAuthorRecord(t)
@@ -444,9 +448,12 @@ func TestEscalateAuthorRechecksStagedPRBeforeActivation(t *testing.T) {
 			}
 			f.update(func() {
 				f.taskFailAfter = 0
-				if state == "closed" {
+				switch state {
+				case "closed":
 					f.prState = "closed"
-				} else {
+				case "unavailable":
+					f.prReadCode = 503
+				case "advanced":
 					f.prHead = strings.Repeat("d", 40)
 				}
 			})
@@ -461,7 +468,14 @@ func TestEscalateAuthorRechecksStagedPRBeforeActivation(t *testing.T) {
 				t.Fatalf("want %s for the %s PR, got %+v", want, state, got)
 			}
 			next := f.job + "-l1"
-			if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next); err == nil {
+			staged, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+			if state == "unavailable" {
+				if err != nil || staged.Status != "staged" {
+					t.Fatalf("want unavailable PR to keep the stage, got %s err=%v", staged.Status, err)
+				}
+				return
+			}
+			if err == nil {
 				t.Fatal("the stale stage remains")
 			}
 			if state == "advanced" {
@@ -499,8 +513,73 @@ func TestEscalateAuthorDeferredPRCheckoutStaleAtNodeCanRestage(t *testing.T) {
 	}
 	f.update(func() { f.prHead = strings.Repeat("d", 40) })
 	got, _ = f.escalate(t, &placedAnywhere)
-	stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1")
+	stage, err := f.hub.inbox.store.latestLadderSpawnForJob(t.Context(), f.job+"-l1")
 	if got.Job != f.job+"-l1" || err != nil || stage.Request.Repository.Checkout.Sha != f.prHead {
 		t.Fatalf("want a landing at the new PR head, got %+v, err=%v", got, err)
+	}
+}
+
+func TestEscalateAuthorLateStaleCheckoutReleasesReservationAndKeepsOperation(t *testing.T) {
+	for _, mode := range []string{"role_held", "role_already_cleared"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newEscalateFixture(t, "pw-late-stale")
+			f.completeAuthorRecord(t)
+			f.pr = "example/project#77"
+			f.update(func() { f.paneAbsent, f.taskFailAfter = true, 1 })
+			if got, _ := f.escalate(t, nil); got.Code != "pending" {
+				t.Fatalf("want a stage pending the binding read, got %+v", got)
+			}
+			store := f.hub.inbox.store
+			next := f.job + "-l1"
+			stage, err := store.latestSpawnForJob(t.Context(), next)
+			if err != nil || stage.Status != "staged" {
+				t.Fatalf("want staged successor, got %q err=%v", stage.Status, err)
+			}
+			if err := f.hub.activateStagedRow(t.Context(), stage.Request.RequestID, stage.Request.DeadlineSeconds); err != nil {
+				t.Fatal(err)
+			}
+			active, err := store.spawnTask(t.Context(), stage.Request.RequestID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.saveSpawnPlacementSnapshot(t.Context(), active.Request.RequestID, active.Attempt, []byte("{}"), ""); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "role_already_cleared" {
+				// Ordinary admission may already have cleared the role. The stale
+				// attempt still owns its job reservation until the outcome commits.
+				if _, err := store.db.ExecContext(t.Context(), "UPDATE spawn_reservations SET task_role=NULL WHERE request_id=?", active.Request.RequestID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stale := hubSpawnOutcome{RC: 81, Stage: "checkout", Reason: "checkout_refused:successor_stale", NodeResult: true}
+			if changed, err := store.completeSpawn(t.Context(), active, stale, f.hub.now()); err != nil || !changed {
+				t.Fatalf("commit late node result: changed=%v err=%v", changed, err)
+			}
+			if _, _, _, err := store.spawnRoleOwner(t.Context(), "42:implementer"); err == nil {
+				t.Fatal("late stale reply kept the role without an escalate-author caller")
+			}
+			if reserved, err := store.spawnJobReserved(t.Context(), next); err != nil || reserved {
+				t.Fatalf("late stale reply kept the job reservation: reserved=%v err=%v", reserved, err)
+			}
+			f.update(func() { f.taskFailAfter = 0; f.prHead = strings.Repeat("d", 40) })
+			request := f.request()
+			request.Round++
+			got := f.runDeferCall(t, &placedAnywhere, func(ctx context.Context) (hubEscalateAuthorResult, error) {
+				return f.hub.escalateAuthor(ctx, request)
+			})
+			if got.Job != next {
+				t.Fatalf("a subsequent round must be able to land %s, got %+v", next, got)
+			}
+			if old, err := store.spawnTask(t.Context(), active.Request.RequestID); err != nil || old.Status != "failed" || old.Outcome.Reason != stale.Reason {
+				t.Fatalf("want audit operation with the pre-launch refusal, got %q %+v err=%v", old.Status, old.Outcome, err)
+			}
+			pending, err := store.pendingPlacementSnapshots(t.Context())
+			if err != nil || !slices.ContainsFunc(pending, func(p pendingPlacementSnapshot) bool {
+				return p.RequestID == active.Request.RequestID && p.Attempt == active.Attempt && p.attemptOver()
+			}) {
+				t.Fatalf("want the terminal attempt visible to the placement recorder, got %v err=%v", pending, err)
+			}
+		})
 	}
 }

@@ -145,7 +145,8 @@ type hubSpawnTask struct {
 	// ReplacedReason is "claim" when the claim itself wrote replaced_from (a
 	// quota-stop or hand-over successor), and empty for a row whose replaced_from
 	// was derived from its name by the startup backfill: a derived lineage is no
-	// proof that the job replaced anything (hk 5690).
+	// proof that the job replaced anything (hk 5690). A terminal pane-less
+	// ladder checkout can carry ladderCheckoutStaleReason without lineage.
 	ReplacedReason string
 	// OpenDispatches and QueuedSpawns are the node's queue as this attempt's
 	// first scheduling pass counted it (hk 7125): the in-flight dispatches, and
@@ -744,12 +745,6 @@ func (s *laneInboxStore) discardStagedSpawn(parent context.Context, id, roleKey 
 // discardStagedSpawnNoting is discardStagedSpawn with a note written in the same
 // transaction (hk 6115).
 func (s *laneInboxStore) discardStagedSpawnNoting(parent context.Context, id, roleKey string, note stagedNote) error {
-	return s.discardLadderSpawnNoting(parent, id, roleKey, "staged", 0, note)
-}
-
-// discardLadderSpawnNoting also handles a fresh spec conclusively refused
-// before launch. The attempt and absence of a claim are checked at deletion.
-func (s *laneInboxStore) discardLadderSpawnNoting(parent context.Context, id, roleKey, status string, attempt int, note stagedNote) error {
 	ctx, done := s.op(parent)
 	defer done()
 	tx, err := s.beginTx(ctx)
@@ -757,7 +752,7 @@ func (s *laneInboxStore) discardLadderSpawnNoting(parent context.Context, id, ro
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, s.q(`DELETE FROM spawn_operations WHERE request_id=? AND status=? AND (?=0 OR (attempt=? AND claimed_host='' AND claim_result=''))`), id, status, attempt, attempt)
+	result, err := tx.ExecContext(ctx, s.q(`DELETE FROM spawn_operations WHERE request_id=? AND status='staged'`), id)
 	if err != nil {
 		return err
 	}
@@ -916,12 +911,25 @@ func (s *laneInboxStore) writeSpawnOutcome(parent context.Context, task hubSpawn
 		// this transaction, so no crash leaves an ended operation queued or
 		// an unqueued one running (hk 5299).
 		if status == "failed" && proof == "" && staleLadderPRCheckout(task, outcome) {
-			// The ladder will discard this refused spec and retry at the PR
-			// head. Persist the outcome for its waiter without a final notice.
-			if err = s.dequeueSpawn(ctx, tx, task.Request.RequestID); err != nil {
+			// Keep the terminal operation for the placement recorder. Release
+			// its claim and mark it supersedable even if no caller is waiting.
+			marked, err := tx.ExecContext(ctx, s.q(`UPDATE spawn_operations SET replaced_reason=? WHERE request_id=? AND attempt=? AND claimed_host='' AND claim_result=''`), ladderCheckoutStaleReason, task.Request.RequestID, task.Attempt)
+			if err != nil {
 				return false, err
 			}
-			return true, tx.Commit()
+			n, err := s.dialect.rowsMatched(marked)
+			if err != nil {
+				return false, err
+			}
+			if n == 1 {
+				if _, err = tx.ExecContext(ctx, s.q(`DELETE FROM spawn_reservations WHERE request_id=?`), task.Request.RequestID); err != nil {
+					return false, err
+				}
+				if err = s.dequeueSpawn(ctx, tx, task.Request.RequestID); err != nil {
+					return false, err
+				}
+				return true, tx.Commit()
+			}
 		}
 		if err = s.endSpawnQueue(ctx, tx, task.Request.RequestID, status); err != nil {
 			return false, err
@@ -1265,6 +1273,16 @@ func (s *laneInboxStore) latestSpawnForJob(parent context.Context, job string) (
 	ctx, done := s.op(parent)
 	defer done()
 	return scanSpawnTask(s.db.QueryRowContext(ctx, s.q(`SELECT `+spawnTaskColumns+` FROM spawn_operations WHERE job=? ORDER BY created_ms DESC,request_id DESC LIMIT 1`), job))
+}
+
+const ladderCheckoutStaleReason = "ladder_checkout_stale"
+
+// latestLadderSpawnForJob excludes pre-claim stale attempts, which retain
+// their operation for placement reporting but no longer own the successor.
+func (s *laneInboxStore) latestLadderSpawnForJob(parent context.Context, job string) (hubSpawnTask, error) {
+	ctx, done := s.op(parent)
+	defer done()
+	return scanSpawnTask(s.db.QueryRowContext(ctx, s.q(`SELECT `+spawnTaskColumns+` FROM spawn_operations WHERE job=? AND replaced_reason<>? ORDER BY created_ms DESC,request_id DESC LIMIT 1`), job, ladderCheckoutStaleReason))
 }
 
 // latestSpawnForJobBefore is latestSpawnForJob over the spawns created no later

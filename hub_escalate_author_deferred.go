@@ -227,7 +227,7 @@ func (h *HubServer) ladderStepSuccessor(ctx context.Context, request hubEscalate
 	if !ok {
 		return false, nil
 	}
-	successor, err := h.inbox.store.latestSpawnForJob(ctx, next)
+	successor, err := h.inbox.store.latestLadderSpawnForJob(ctx, next)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -369,15 +369,9 @@ func (h *HubServer) withdrawExpiredOwedStage(ctx context.Context, deferral ladde
 // owed in the same transaction. The caller has verified there is no binding.
 func (h *HubServer) withdrawUnboundOwedStage(ctx context.Context, deferral ladderDeferral, stage hubSpawnTask, previousHolder, roleKey, reason string) (hubEscalateAuthorResult, error) {
 	now := h.now().UnixMilli()
-	note := func(ctx context.Context, tx *sql.Tx) error {
+	err := h.releaseStagedRowNoting(ctx, stage.Request.RequestID, previousHolder, roleKey, func(ctx context.Context, tx *sql.Tx) error {
 		return h.inbox.store.noteLadderStageWithdrawal(ctx, tx, deferral, reason, now)
-	}
-	var err error
-	if stage.Status == "failed" && staleLadderPRCheckout(stage, stage.Outcome) {
-		err = h.discardLadderPRCheckout(ctx, stage, roleKey, note)
-	} else {
-		err = h.releaseStagedRowNoting(ctx, stage.Request.RequestID, previousHolder, roleKey, note)
-	}
+	})
 	if err != nil {
 		return hubEscalateAuthorResult{}, err
 	}

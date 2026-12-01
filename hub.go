@@ -670,6 +670,7 @@ type HubServer struct {
 	heldLoopMu        sync.Mutex
 	ladderMu          sync.Mutex
 	ladderPlan        func(context.Context, fleet.Submission) error
+	ladderPRTransport http.RoundTripper
 	heldLoop          map[string]*spawnHeldLoop
 	heldLoopOrder     lruIndex[string]
 	consultTimeout    time.Duration

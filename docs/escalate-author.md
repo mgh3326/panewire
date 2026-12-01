@@ -89,9 +89,11 @@ event). So the step looks at the pane, not at the record's state:
 - `completed` record, pane gone: stage a spec checkout of the PR branch at its
   pushed head. The successor rebinds the task through `--parent-job` and starts
   without a pane close.
-  Activation rechecks that the PR is open at the pinned head. A definitive
-  pre-launch `successor_stale` refusal releases the spec so the next call can
-  stage the current head.
+  The hub gets the PR state, head repository, branch and commit directly from
+  GitHub before staging or activating. Private PRs require a GitHub read token
+  in the hub's `GH_TOKEN` or `GITHUB_TOKEN`. If GitHub is unavailable, the step
+  stays pending. A definitive pre-launch `successor_stale` refusal releases the
+  reservations and retains the terminal operation for placement reporting.
 - hk keeps a completed record terminal, so it cannot show who closed the pane.
   A stage that reuses the author's checkout carries a close marker, written
   after the screen is saved and just before the close is requested. A retry, a restart or the

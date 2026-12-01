@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
@@ -52,6 +53,8 @@ type escalateFixture struct {
 	job         string
 	pr          string
 	prHead      string
+	prHeadRepo  string
+	prReadCode  int
 	prState     string
 	// prepareOutcome is what the holder's node answers worktree.prepare;
 	// empty means the worktree is reusable.
@@ -165,9 +168,7 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 			bound, state, err := fx.boundJob(ctx, job)
 			return fleet.TaskStatus{JobID: bound, State: state}, err
 		}, PR: func(context.Context, string) ([]fleet.PRChange, error) {
-			fx.mu.Lock()
-			defer fx.mu.Unlock()
-			return []fleet.PRChange{{Repo: "example/project", Number: 77, State: firstNonempty(fx.prState, "open"), Head: firstNonempty(fx.prHead, escalatePushedHead)}}, nil
+			return []fleet.PRChange{{Repo: "example/project", Number: 77, State: "open", Head: escalatePushedHead}}, nil
 		}, Quota: escalateQuota{rows: []fleet.CatalogRow{
 			{Profile: "sonnet", Effort: "high", Grade: "A", Pool: "claude", Gate: "default", ModelID: "sonnet-m"},
 			{Profile: "sonnet", Effort: "xhigh", Grade: "A+", Pool: "claude", Gate: "escalation", ModelID: "sonnet-m"},
@@ -209,6 +210,22 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 	}
 	f := &escalateFixture{hub: hub, server: server, node: node, jobs: jobs, destination: destination, job: job}
 	fx = f
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	hub.ladderPRTransport = hubRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet || req.URL.String() != "https://api.github.com/repos/example/project/pulls/77" {
+			return nil, fmt.Errorf("unexpected request %s %s", req.Method, req.URL)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		body := fmt.Sprintf(`{"number":77,"state":%q,"head":{"sha":%q,"ref":"wk/task","repo":{"full_name":%q}}}`,
+			firstNonempty(f.prState, "open"), firstNonempty(f.prHead, escalatePushedHead), firstNonempty(f.prHeadRepo, "example/project"))
+		status := f.prReadCode
+		if status == 0 {
+			status = http.StatusOK
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
 	hub.ladderPlan = func(context.Context, fleet.Submission) error { return nil }
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
@@ -239,7 +256,7 @@ func (f *escalateFixture) boundJob(ctx context.Context, job string) (bound, stat
 	if override != "" {
 		return override, state, nil
 	}
-	if successor, err := f.hub.inbox.store.latestSpawnForJob(ctx, job+"-l1"); err == nil && successor.Status != "staged" {
+	if successor, err := f.hub.inbox.store.latestLadderSpawnForJob(ctx, job+"-l1"); err == nil && successor.Status != "staged" {
 		return job + "-l1", state, nil
 	}
 	return job, state, nil
@@ -422,7 +439,7 @@ func (f *escalateFixture) escalate(t *testing.T, placed *hubSpawnOutcome) (hubEs
 			default:
 			}
 			var err error
-			successor, err = f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+			successor, err = f.hub.inbox.store.latestLadderSpawnForJob(t.Context(), next)
 			return err == nil && successor.Status != "staged"
 		})
 		if early != nil {

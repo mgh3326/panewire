@@ -69,7 +69,7 @@ func (f *escalateFixture) runDeferCall(t *testing.T, placed *hubSpawnOutcome, ca
 		var successor hubSpawnTask
 		eventually(t, 3*time.Second, "the successor to be claimed", func() bool {
 			var err error
-			successor, err = f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+			successor, err = f.hub.inbox.store.latestLadderSpawnForJob(t.Context(), next)
 			return err == nil && successor.Status != "staged"
 		})
 		if _, err := f.hub.inbox.store.completeSpawn(t.Context(), successor, *placed, time.Now()); err != nil {

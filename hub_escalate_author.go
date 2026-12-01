@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -198,7 +199,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 	if len(endReason) > 128 || !validNodeEndReason(endReason) {
 		return h.escalateAuthorRefusal(ctx, request, owner, "successor_invalid", "invalid ladder end reason", false)
 	}
-	prior, priorErr := h.inbox.store.latestSpawnForJob(ctx, newJob)
+	prior, priorErr := h.inbox.store.latestLadderSpawnForJob(ctx, newJob)
 	if priorErr != nil && !errors.Is(priorErr, sql.ErrNoRows) {
 		return hubEscalateAuthorResult{}, priorErr
 	}
@@ -253,7 +254,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			return h.escalateAuthorRefusal(ctx, request, owner, "job_changed", "a different ladder step already owns the successor", probe.state == heldPaneAbsent)
 		}
 		if prior.Status != "staged" {
-			return h.escalateAuthorOutcome(ctx, app, request, owner, newJob, prior, deferral, roleKey)
+			return h.escalateAuthorOutcome(ctx, app, request, owner, newJob, prior, deferral)
 		}
 	}
 	state := escalateAuthorStr(record, "state")
@@ -407,7 +408,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			return hubEscalateAuthorResult{}, err
 		}
 		if paneLess {
-			if code, why := setLadderPRCheckout(ctx, app, request, newJob, record, &next); code != "" {
+			if code, why := h.setLadderPRCheckout(ctx, app, request, newJob, &next); code != "" {
 				if code == "pending" {
 					return hubEscalateAuthorResult{Code: code, Reason: why}, nil
 				}
@@ -618,7 +619,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		}
 	}
 	if paneLessLadderStage(prior) {
-		head, code, why := ladderPRHead(ctx, app, request)
+		head, code, why := h.ladderPRHead(ctx, request.PR)
 		if deferral.unboundStageExpired(prior, h.now()) {
 			return h.withdrawExpiredOwedStage(ctx, *deferral, prior, "", roleKey)
 		}
@@ -630,7 +631,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 				return hubEscalateAuthorResult{}, err
 			}
 			return h.escalateAuthorRefusal(ctx, request, owner, code, why, false)
-		case head != next.Repository.Checkout.Sha:
+		case head.Sha != next.Repository.Checkout.Sha || head.Branch != next.Repository.Checkout.Branch || !strings.EqualFold(head.Origin, next.Repository.Checkout.Origin):
 			return h.retryLadderPRCheckout(ctx, deferral, prior, roleKey)
 		}
 	}
@@ -649,7 +650,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 	}
 	if err := h.activateStagedRow(ctx, next.RequestID, next.DeadlineSeconds); err != nil {
 		if current, readErr := h.inbox.store.spawnTask(ctx, next.RequestID); readErr == nil && current.Status != "staged" {
-			return h.escalateAuthorOutcome(ctx, app, request, owner, newJob, current, deferral, roleKey)
+			return h.escalateAuthorOutcome(ctx, app, request, owner, newJob, current, deferral)
 		}
 		return h.escalateAuthorRefusal(ctx, request, owner, "claim_refused", err.Error(), true)
 	}
@@ -661,7 +662,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 	if err != nil {
 		return hubEscalateAuthorResult{Code: "pending", Reason: "successor operation unavailable; retry"}, nil
 	}
-	return h.escalateAuthorOutcome(ctx, app, request, owner, newJob, prior, deferral, roleKey)
+	return h.escalateAuthorOutcome(ctx, app, request, owner, newJob, prior, deferral)
 }
 
 // escalateAuthorTaskStop reads the task's live binding (hk refs.job_id) and
@@ -747,7 +748,7 @@ func escalateAuthorPlanRefusal(err error) (code, reason string) {
 	return firstNonempty(fleet.SpawnRefusalCode(err.Error(), fleet.ErrorCode(err)), "placement"), err.Error()
 }
 
-func (h *HubServer) escalateAuthorOutcome(ctx context.Context, app *fleet.App, request hubEscalateAuthorRequest, owner, job string, task hubSpawnTask, deferral *ladderDeferral, roleKey string) (hubEscalateAuthorResult, error) {
+func (h *HubServer) escalateAuthorOutcome(ctx context.Context, app *fleet.App, request hubEscalateAuthorRequest, owner, job string, task hubSpawnTask, deferral *ladderDeferral) (hubEscalateAuthorResult, error) {
 	if task.Status == "waiting" {
 		// A conditioned successor is queued, not refused: waiting is not a
 		// placement outcome, and the queue ends or releases it.
@@ -760,8 +761,11 @@ func (h *HubServer) escalateAuthorOutcome(ctx context.Context, app *fleet.App, r
 			return hubEscalateAuthorResult{Code: "pending", Reason: "successor placement is pending; retry"}, nil
 		}
 	}
-	if task.Status == "failed" && staleLadderPRCheckout(task, task.Outcome) {
-		return h.retryLadderPRCheckout(ctx, deferral, task, roleKey)
+	if task.ReplacedReason == ladderCheckoutStaleReason {
+		if deferral != nil {
+			return h.deferLadderStep(ctx, request, deferReasonHeadMoved, hubSpawnTask{}, false)
+		}
+		return pendingLadderPRHeadMove(), nil
 	}
 	if task.Status != "succeeded" || task.Outcome.RC != 0 {
 		return h.escalateAuthorRefusal(ctx, request, owner, "quota_refused", firstNonempty(task.Outcome.Reason, "the successor did not place"), true)
@@ -1138,71 +1142,89 @@ func (h *HubServer) retryLadderPRCheckout(ctx context.Context, deferral *ladderD
 	if deferral != nil {
 		return h.withdrawUnboundOwedStage(ctx, *deferral, task, "", roleKey, deferReasonHeadMoved)
 	}
-	if err := h.discardLadderPRCheckout(ctx, task, roleKey, nil); err != nil {
+	if err := h.releaseStagedRow(ctx, task.Request.RequestID, "", roleKey); err != nil {
 		return hubEscalateAuthorResult{}, err
 	}
-	return hubEscalateAuthorResult{Code: "pending", Reason: "the PR head changed; retry"}, nil
+	return pendingLadderPRHeadMove(), nil
 }
 
-func (h *HubServer) discardLadderPRCheckout(ctx context.Context, task hubSpawnTask, roleKey string, note stagedNote) error {
-	if task.Status == "failed" && staleLadderPRCheckout(task, task.Outcome) {
-		return h.inbox.store.discardLadderSpawnNoting(ctx, task.Request.RequestID, roleKey, "failed", task.Attempt, note)
-	}
-	return h.releaseStagedRowNoting(ctx, task.Request.RequestID, "", roleKey, note)
+func pendingLadderPRHeadMove() hubEscalateAuthorResult {
+	return hubEscalateAuthorResult{Code: "pending", Reason: "the PR head changed; retry"}
 }
 
-func setLadderPRCheckout(ctx context.Context, app *fleet.App, request hubEscalateAuthorRequest, newJob string, record map[string]any, next *fleet.Submission) (code, reason string) {
-	repo, _, _ := strings.Cut(request.PR, "#")
-	checkout := next.Repository.Checkout
-	if checkout == nil {
-		return "worktree_unreadable", "the author has no branch checkout"
+func (h *HubServer) setLadderPRCheckout(ctx context.Context, app *fleet.App, request hubEscalateAuthorRequest, newJob string, next *fleet.Submission) (code, reason string) {
+	repo, number, _ := strings.Cut(request.PR, "#")
+	changes, err := app.PRs(ctx, request.Task)
+	if err != nil || !slices.ContainsFunc(changes, func(change fleet.PRChange) bool {
+		return strings.EqualFold(change.Repo, repo) && strconv.Itoa(change.Number) == number
+	}) {
+		return "pending", "the PR is not yet confirmed for this task; retry"
 	}
-	originRepo, ok := nodeOriginRepo(checkout.Origin)
-	if !ok || !strings.EqualFold(originRepo, repo) {
-		return "worktree_unreadable", "the author checkout does not name the PR repository"
-	}
-	branch := checkout.Branch
-	if worktree, ok := record["worktree"].(map[string]any); ok {
-		if repo, ok := nodeOriginRepo(escalateAuthorStr(worktree, "origin")); ok && strings.EqualFold(repo, originRepo) {
-			branch = firstNonempty(escalateAuthorStr(worktree, "branch"), branch)
-		}
-	}
-	if !validNodeFetchRef("refs/heads/" + branch) {
-		return "worktree_unreadable", "the author has no branch checkout"
-	}
-	head, code, why := ladderPRHead(ctx, app, request)
+	head, code, why := h.ladderPRHead(ctx, request.PR)
 	if code != "" {
 		return code, why
 	}
 	// The node checks that origin still has the pinned head before preparing.
-	dir := fleet.CheckoutWorktreeName(newJob)
+	head.Dir = fleet.CheckoutWorktreeName(newJob)
+	head.Mode = fleet.HubCheckoutSuccessor
+	repo, _ = nodeOriginRepo(head.Origin)
+	_, name, _ := strings.Cut(repo, "/")
 	next.Args = withoutEscalateAuthorFlags(next.Args, "c", "checkout-origin", "checkout-ref", "checkout-commit")
-	next.Repository = fleet.Repository{Name: next.Repository.Name, Origin: checkout.Origin, Worktree: dir, Checkout: &fleet.HubCheckout{
-		Origin: checkout.Origin, Branch: branch, Sha: head, Dir: dir, Mode: fleet.HubCheckoutSuccessor,
-	}}
+	next.Repository = fleet.Repository{Name: name, Origin: head.Origin, Worktree: head.Dir, Checkout: &head}
 	next.CheckoutSpec = true
 	return "", ""
 }
 
-func ladderPRHead(ctx context.Context, app *fleet.App, request hubEscalateAuthorRequest) (head, code, reason string) {
-	repo, number, _ := strings.Cut(request.PR, "#")
-	changes, err := app.PRs(ctx, request.Task)
-	if err == nil {
-		for _, change := range changes {
-			if !strings.EqualFold(change.Repo, repo) || strconv.Itoa(change.Number) != number {
-				continue
-			}
-			if change.State == "closed" || change.State == "merged" {
-				return "", taskClosedCode, "the PR is no longer open"
-			}
-			head := strings.ToLower(change.Head)
-			if change.State == "open" && nodeShaPattern.MatchString(head) {
-				return head, "", ""
-			}
-			break
-		}
+func (h *HubServer) ladderPRHead(ctx context.Context, pr string) (fleet.HubCheckout, string, string) {
+	const unavailable = "the PR head is unavailable; retry"
+	var checkout fleet.HubCheckout
+	repo, number, ok := strings.Cut(pr, "#")
+	id, err := strconv.Atoi(number)
+	if !ok || !validPRStatusRepo(repo) || err != nil || id < 1 {
+		return checkout, "pending", unavailable
 	}
-	return "", "pending", "the PR head is unavailable; retry"
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/"+repo+"/pulls/"+strconv.Itoa(id), nil)
+	if err != nil {
+		return checkout, "pending", unavailable
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Cache-Control", "no-cache")
+	if token := firstNonempty(os.Getenv("GH_TOKEN"), os.Getenv("GITHUB_TOKEN")); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	client := http.Client{Transport: h.ladderPRTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return checkout, "pending", unavailable
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return checkout, "pending", unavailable
+	}
+	var pull struct {
+		Number int    `json:"number"`
+		State  string `json:"state"`
+		Head   struct {
+			Sha  string `json:"sha"`
+			Ref  string `json:"ref"`
+			Repo struct {
+				Name string `json:"full_name"`
+			} `json:"repo"`
+		} `json:"head"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, prStatusGHMaxOutput)).Decode(&pull); err != nil || pull.Number != id {
+		return checkout, "pending", unavailable
+	}
+	if pull.State == "closed" {
+		return checkout, taskClosedCode, "the PR is no longer open"
+	}
+	sha := strings.ToLower(pull.Head.Sha)
+	if pull.State != "open" || !validPRStatusRepo(pull.Head.Repo.Name) || !validNodeFetchRef("refs/heads/"+pull.Head.Ref) || !nodeShaPattern.MatchString(sha) {
+		return checkout, "pending", unavailable
+	}
+	return fleet.HubCheckout{Origin: "https://github.com/" + pull.Head.Repo.Name + ".git", Branch: pull.Head.Ref, Sha: sha}, "", ""
 }
 
 // withoutEscalateAuthorFlags drops value flags from stored spawn argv. Walk
