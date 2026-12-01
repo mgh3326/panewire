@@ -307,6 +307,12 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 		return r
 	}
 	intent := artifactInstallIntent{Phase: artifactPrepared, Attempt: uuid.NewString(), Artifact: r.Artifact, Previous: r.InstalledHead, Target: target, Ref: branch, Checkout: nodeResolvedPath(a.spec.Dir)}
+	for _, phase := range []string{"target", "rollback"} {
+		if _, err := a.artifactOutputDir(ctx, intent, phase); err != nil {
+			slog.Warn("artifact output could not be provisioned", "artifact", r.Artifact, "error", err)
+			return r
+		}
+	}
 	if err := writeArtifactRecord(a.intentPath, intent); err != nil {
 		slog.Warn("artifact install intent could not be saved", "artifact", r.Artifact, "error", err)
 		return r

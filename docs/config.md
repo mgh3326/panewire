@@ -2220,8 +2220,9 @@ and pair of heads.
 
 The installer runs from the configured checkout. Write attempt-specific
 output to the absolute path in `PANEWIRE_ARTIFACT_OUTPUT_DIR`, under the
-worktree's private Git metadata. An interrupted hook can run again in the
-same directory, so it must be safe to retry. Recovery protects tracked
+worktree's private Git metadata. The node provisions separate target and
+rollback directories before it fast-forwards. An interrupted hook can run
+again in its phase's directory, so it must be safe to retry. Recovery protects tracked
 and staged work and leaves noncolliding untracked files in place. When
 the rollback installer returns at the previous head, the node records
 both exit codes and retires the intent even if the rollback code is

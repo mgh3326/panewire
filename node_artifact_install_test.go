@@ -557,7 +557,7 @@ exec sleep 30
 		f.client.recoverArtifactInstalls(ctx)
 		close(done)
 	}()
-	marker := filepath.Join(f.clone, ".git", "panewire-artifact-output", "active", "started")
+	marker := filepath.Join(f.clone, ".git", "panewire-artifact-output", "active", "target", "started")
 	started := waitUntil(time.Second, func() bool {
 		if _, err := os.Stat(marker); err == nil {
 			return true
@@ -670,5 +670,50 @@ func TestArtifactRecordedTargetResultDoesNotRepeatHook(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(f.clone, "repeated")); !os.IsNotExist(err) {
 		t.Fatalf("recorded successful hook ran again: %v", err)
+	}
+}
+
+func TestArtifactOutputProvisioningPrecedesFastForward(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	outputParent := filepath.Join(f.clone, ".git", "panewire-artifact-output")
+	if err := os.Mkdir(outputParent, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(outputParent, 0755); err != nil {
+		t.Fatal(err)
+	}
+	report := f.install(target)
+	head := f.git(f.clone, "rev-parse", "HEAD")
+	_, intentErr := os.Stat(artifactIntentPath(panewireStateDir(), "rstack"))
+	if report.State != "failed" || head != f.previous || !os.IsNotExist(intentErr) {
+		t.Fatalf("unsafe output moved HEAD or left intent: head=%s report=%+v intent=%v", head, report, intentErr)
+	}
+}
+
+func TestArtifactInstallSupportsExcludedInTreeGitDirectory(t *testing.T) {
+	f := newArtifactFixture(t)
+	gitDir := filepath.Join(f.clone, "git-metadata")
+	f.git(f.clone, "init", "--separate-git-dir", gitDir)
+	f.write(gitDir, "info/exclude", "/git-metadata/\n")
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	if report := f.install(target); report.State != "installed" || report.InstalledHead != target {
+		t.Fatalf("excluded Git directory prevented install: %+v", report)
+	}
+}
+
+func TestArtifactRollbackIgnoresTargetOutputMarker(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.client.artifacts["rstack"].spec.PostInstall = `if test -f "$PANEWIRE_ARTIFACT_OUTPUT_DIR/deployed"; then exit 0; fi
+touch "$PANEWIRE_ARTIFACT_OUTPUT_DIR/deployed"
+sh install.sh`
+	f.write(f.origin, "install.sh", "exit 7\n")
+	target := f.commit("target")
+	report := f.install(target)
+	marker, err := os.ReadFile(filepath.Join(f.clone, "installed"))
+	if report.State != "rolled_back" || report.RollbackRC == nil || *report.RollbackRC != 0 || err != nil || string(marker) != "previous\n" {
+		t.Fatalf("rollback skipped previous hook after seeing target marker: report=%+v marker=%q (%v)", report, marker, err)
 	}
 }

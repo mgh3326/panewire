@@ -278,21 +278,36 @@ func (a *nodeArtifact) persistCompletedArtifact(intent artifactInstallIntent) ar
 }
 
 // Git's per-worktree metadata is outside the tracked worktree namespace.
-// This keeps attempt output away from every revision's paths. Refuse a
-// custom Git directory nested under a trackable checkout path.
-func (a *nodeArtifact) artifactOutputDir(ctx context.Context, intent artifactInstallIntent) (string, error) {
+// For custom in-tree metadata, check that it is excluded from the worktree
+// and has no tracked paths in either revision before using it.
+func (a *nodeArtifact) artifactOutputDir(ctx context.Context, intent artifactInstallIntent, phase string) (string, error) {
 	gitDir, err := artifactGit(ctx, a.spec.Dir, "rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return "", err
 	}
 	gitDir = nodeResolvedPath(gitDir)
-	if !filepath.IsAbs(gitDir) || !validNodeJobName(intent.Attempt) ||
-		(nodePathWithin(intent.Checkout, gitDir) && gitDir != filepath.Join(intent.Checkout, ".git")) {
+	if !filepath.IsAbs(gitDir) || !validNodeJobName(intent.Attempt) {
 		return "", errors.New("invalid artifact output namespace")
 	}
+	if nodePathWithin(intent.Checkout, gitDir) && gitDir != filepath.Join(intent.Checkout, ".git") {
+		rel, err := filepath.Rel(intent.Checkout, gitDir)
+		if err != nil || rel == "." {
+			return "", errors.New("invalid in-tree Git directory")
+		}
+		if _, err := artifactGit(ctx, a.spec.Dir, "check-ignore", "--quiet", "--", rel+"/"); err != nil {
+			return "", errors.New("in-tree Git directory is not excluded")
+		}
+		for _, head := range []string{intent.Previous, intent.Target} {
+			tracked, err := artifactGit(ctx, a.spec.Dir, "--literal-pathspecs", "ls-tree", head, "--", rel)
+			if err != nil || tracked != "" {
+				return "", errors.New("in-tree Git directory overlaps tracked paths")
+			}
+		}
+	}
 	parent := filepath.Join(gitDir, "panewire-artifact-output")
-	dir := filepath.Join(parent, intent.Attempt)
-	for _, path := range []string{parent, dir} {
+	attempt := filepath.Join(parent, intent.Attempt)
+	dir := filepath.Join(attempt, phase)
+	for _, path := range []string{parent, attempt, dir} {
 		if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 			return "", err
 		}
@@ -305,13 +320,13 @@ func (a *nodeArtifact) artifactOutputDir(ctx context.Context, intent artifactIns
 }
 
 func (a *nodeArtifact) finishInstall(ctx context.Context, intent artifactInstallIntent, r artifactReport, success string) artifactReport {
-	intent.Phase = artifactTargetStarted
-	if !a.checkpoint(intent) {
-		return r
-	}
-	output, err := a.artifactOutputDir(ctx, intent)
+	output, err := a.artifactOutputDir(ctx, intent, "target")
 	if err != nil {
 		r.State = "failed"
+		return r
+	}
+	intent.Phase = artifactTargetStarted
+	if !a.checkpoint(intent) {
 		return r
 	}
 	rc := a.postInstall(ctx, output)
@@ -368,6 +383,10 @@ func (a *nodeArtifact) rollbackInstall(ctx context.Context, intent artifactInsta
 	if err != nil || status != "" {
 		return r
 	}
+	output, err := a.artifactOutputDir(ctx, intent, "rollback")
+	if err != nil {
+		return r
+	}
 	intent.Phase = artifactRollbackStarted
 	if !a.checkpoint(intent) {
 		return r
@@ -382,10 +401,6 @@ func (a *nodeArtifact) rollbackInstall(ctx context.Context, intent artifactInsta
 		}
 	}
 	r.InstalledHead = intent.Previous
-	output, err := a.artifactOutputDir(ctx, intent)
-	if err != nil {
-		return r
-	}
 	rc := a.postInstall(ctx, output)
 	r.RollbackRC = &rc
 	if ctx.Err() != nil || !a.artifactStillAt(ctx, intent.Ref, intent.Previous) {
