@@ -3,6 +3,7 @@ package panewire
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -146,6 +147,61 @@ func (h *HubServer) fenceLadderClose(ctx context.Context, stage hubSpawnTask, bo
 		return ladderVerdict{}
 	}
 	return ladderVerdict{state: result.State, reason: result.Reason, answered: true}
+}
+
+// ladderFenceDispatch is what a request-scoped fence dispatch established.
+// selected is false only when no frame could be written (no capable
+// connection). resolved is true when a readable node verdict arrived;
+// selected without resolved is an admitted but unanswered frame, which may
+// already have durably fenced the request and must stay unresolved.
+type ladderFenceDispatch struct {
+	selected bool
+	resolved bool
+}
+
+// fenceLadderCloseRequest is the request-scoped fence (hk 7875): it fences just
+// the bound request, so a close for another request id of the same K still
+// acts. It is dark; no production caller selects it yet. The extension is sent
+// only on the exact connection that advertised ladder_close_recovery_v1, so an
+// old or reconnected agent never receives request_only.
+func (h *HubServer) fenceLadderCloseRequest(ctx context.Context, job string, bound fleet.LadderCloseBinding) (verdict ladderVerdict, dispatch ladderFenceDispatch) {
+	requestOnly := true
+	fence := nodeLadderFenceArgs{RequestID: bound.RequestID, Job: job, Node: bound.Node, Epoch: bound.Epoch, Attempt: bound.Attempt, PaneID: bound.Pane, RequestOnly: &requestOnly}
+	pending, id, _, sent, admitted := h.sendNodeCommandLadderFence(ctx, bound.Node, fence)
+	if !sent && !admitted {
+		return ladderVerdict{}, ladderFenceDispatch{}
+	}
+	defer h.forgetNodeCommand(id)
+	dispatch = ladderFenceDispatch{selected: true}
+	select {
+	case reply := <-pending.done:
+		var result nodeLadderCloseResult
+		if reply.Error != "" || json.Unmarshal(reply.Result, &result) != nil || !validNodeLadderCloseResult(result) {
+			return ladderVerdict{}, dispatch
+		}
+		dispatch.resolved = true
+		return ladderVerdict{state: result.State, reason: result.Reason, answered: true}, dispatch
+	case <-ctx.Done():
+		// An admitted frame keeps writing after the caller's deadline
+		// (hub_writer.go), so this is possibly delivered, not unsupported.
+		return ladderVerdict{}, dispatch
+	}
+}
+
+// sendNodeCommandLadderFence sends the request-scoped fence, selected under the
+// same lock that picks the connection: the capability is read from the exact
+// agent the frame would go to. A node without it gets nothing (the caller must
+// not fall back to a K-wide fence on this path). admitted is true once the
+// writer took the frame, even when the caller's deadline then expired.
+func (h *HubServer) sendNodeCommandLadderFence(ctx context.Context, machine string, args nodeLadderFenceArgs) (pending *hubNodeCommandPending, requestID, state string, sent, admitted bool) {
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return nil, "", hubNodeCommandInvalidArgs, false, false
+	}
+	return h.sendNodeCommandWhereAdmitted(ctx, machine, nodeCommandLadderFence, raw, func() bool {
+		record := h.nodes[machine]
+		return record != nil && record.agent != nil && record.capabilities[hubCapabilityLadderRecovery]
+	})
 }
 
 // stagedCloseVerdict reads what the step's close did to the predecessor's pane.

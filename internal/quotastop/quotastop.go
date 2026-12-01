@@ -45,7 +45,17 @@ var (
 	devin = regexp.MustCompile(`(?i)reached free model rate limit(?:\s|[·.…:]|$)`)
 	// devinPaid is the paid Devin weekly window spent (hk 4545). It is the devin
 	// pool, not devin-free: paid devin-ds41 spends the account's paid window.
-	devinPaid = regexp.MustCompile(`(?i)quota exhausted\s*[—–-]\s*your weekly usage quota has been exhausted(?:\s|[·.…:]|$)`)
+	// The dash between the head and the weekly sentence is optional so the
+	// two-row banner (hk 7922) reads the same once statusBlock joins its body:
+	// the anchor row carries "Quota exhausted" alone and the next body row
+	// starts the weekly sentence.
+	devinPaid = regexp.MustCompile(`(?i)quota exhausted\s*(?:[—–-]\s*)?your weekly usage quota has been exhausted(?:\s|[·.…:]|$)`)
+	// devinPaidAnchor is the first row of the two-row paid banner (hk 7922):
+	// the head row reads exactly "Quota exhausted" after its glyph and spaces.
+	// It is never a stop alone; statusBlock joins the wrapped body (the
+	// devinRequest wrap pattern) and devinPaid reads the weekly sentence from
+	// the joined text.
+	devinPaidAnchor = regexp.MustCompile(`(?i)^(?:▲\s*)?quota exhausted$`)
 	// devinRequest is Devin's short request-rate-limit stop (hk 4644). Its
 	// message wraps across rows, so only the first row is matched here;
 	// statusBlock joins the continuation.
@@ -350,10 +360,13 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 			status += " " + line
 			tail = nil
 			limitOpen = !requestLimitComplete(status)
-		case open && !promptChrome(line) && !userTurn(line) && !(gap && !strings.HasPrefix(raw, " ") && !strings.HasPrefix(raw, "\t") && isStatus(strings.TrimLeft(line, statusPrefixes))):
+		case open && !promptChrome(line) && !userTurn(line) && !freshLimitAfterTurn(raw, line, gap, isStatus):
 			// Under a user turn with no rule yet: agent output or a message
 			// row of unknown ownership. A flush-left status after a blank row
-			// is the exception: it is how a new limit follows a user turn.
+			// is the exception: it is how a new limit follows a user turn. The
+			// two-row paid anchor is indented like every Devin banner, so it is
+			// the second exception: the weekly sentence still has to follow in
+			// the joined text, and every other limit row stays gated (hk 7922).
 			later = true
 		case promptChrome(line) || !open && footerLine(line):
 			tail = append(tail, line)
@@ -366,7 +379,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 			if isStatus(line) {
 				status, tail, found, later, open = line, nil, true, false, false
 				retry = ""
-				limitOpen, limitIndent = (devin.MatchString(line) || devinRequest.MatchString(line)) && !requestLimitComplete(line), indent
+				limitOpen, limitIndent = (devin.MatchString(line) || devinRequest.MatchString(line) || devinPaidAnchor.MatchString(line)) && !requestLimitComplete(line), indent
 			} else if found && limitCommandcodeStart.MatchString(status) && !limitMessageDone(status) && limitMessagePrefix(status+" "+line) {
 				// omp's window-limit row wraps, at a word or inside one; its
 				// next rows join it while the whole still reads as the
@@ -400,6 +413,26 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 	return status, status + "\n" + strings.Join(tail, "\n"), true
 }
 
+// freshLimitAfterTurn reports whether line is a new limit row following a
+// user turn after a blank row: how a new limit follows the user's message.
+// Any pool's row counts when flush-left. The two-row paid anchor counts too
+// although it is indented like every Devin banner; the anchored row alone is
+// never a stop, so the weekly sentence still has to follow in the joined
+// text, and every other limit row stays gated (hk 7922).
+func freshLimitAfterTurn(raw, line string, gap bool, isStatus func(string) bool) bool {
+	if !gap {
+		return false
+	}
+	stripped := strings.TrimLeft(line, statusPrefixes)
+	if !isStatus(stripped) {
+		return false
+	}
+	if !strings.HasPrefix(raw, " ") && !strings.HasPrefix(raw, "\t") {
+		return true
+	}
+	return devinPaidAnchor.MatchString(stripped)
+}
+
 // requestLimitComplete reports whether the joined Devin request-rate-limit
 // banner has reached its closing sentence. Until then its message may wrap
 // onto the next banner-body rows; after it no row can be a continuation.
@@ -411,7 +444,7 @@ func requestLimitComplete(text string) bool {
 // credit-exhausted rejection: both are a stop on the pool they name.
 func limitRow(line string) bool {
 	line = strings.TrimLeft(line, statusPrefixes)
-	return devin.MatchString(line) || devinPaid.MatchString(line) || devinRequest.MatchString(line) || claude.MatchString(line) || codexSignal.MatchString(line) || creditRow(line) || limitCommandcodeRow(line)
+	return devin.MatchString(line) || devinPaid.MatchString(line) || devinPaidAnchor.MatchString(line) || devinRequest.MatchString(line) || claude.MatchString(line) || codexSignal.MatchString(line) || creditRow(line) || limitCommandcodeRow(line)
 }
 
 // limitCommandcodeFull reports a screen block that opens with the whole

@@ -792,6 +792,29 @@ across the cutoff writes no frame. A frame admitted before it keeps the
 existing dead-peer write timeout. No production ladder caller sends the field
 yet (hk 7874).
 
+### `pane.ladder_close_fence`
+
+`args: {request_id[, job, node, epoch, attempt, pane_id][, request_only:true]}`
+(hk 7875). The legacy shapes are the request id alone, whose K is read from the
+node's request index, or the request id with the complete K for a close the
+node never received. `request_only:true` is the extended shape: it requires the
+complete K, and the hub sends it only to a connection that advertised
+`ladder_close_recovery_v1`. That capability is independent of
+`ladder_close_deadline_v1`, so each dark extension is selected alone; it is
+advertised wherever the node admits close ops, not only with a usable
+clock bound.
+
+Under the node's acting lock the request-scoped fence validates or binds the
+request index, answers an existing K record first (a legacy K-wide fence
+included, or `unknown` for an interrupted intent), and otherwise writes a
+durable tombstone for that request alone. A later `pane.ladder_close` under
+that request id finds the tombstone and never runs; another request id for the
+same K is unaffected. A request tombstone never overrides an existing K
+verdict, and an unreadable or failed journal answers `journal_failed` rather
+than a conclusive fence. A call without `request_only` keeps the K-wide
+tombstone and its existing behavior. No production hub caller sends
+`request_only` yet (hk 7875).
+
 ### `pane.capture`
 
 `args: {pane_id, name, cwd, merged_after, write}`. Saves a pane's output into
