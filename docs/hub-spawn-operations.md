@@ -1359,6 +1359,25 @@ once and waits up to 5 s (`spawnNotStartedProbe`) before writing
 `deadline_exceeded`. Past the deadline a node never launches a request, so the
 replay cannot start a second one. For a grant-required attempt, see [Start proof](#start-proof).
 
+### Initial brief landing
+
+After herdr starts a harness, panewire waits for the pane to reach `idle` or
+`done` before sending the initial brief. Herdr's default wait also wakes for
+`blocked`, so panewire names the accepted states explicitly. Codex gets a
+bounded 300 s idle wait for its animated cold start; other harnesses use
+`shell_ready_timeout_ms` (default 120 s). The Codex bound matches herdr's
+maximum agent-start wait and leaves the brief withheld if neither ready state
+arrives.
+
+If landing fails before the brief is sent, cleanup closes the created pane only
+when its pane id, label, harness kind, cwd, recorded harness session, and stable
+state are confirmed across the cleanup settle. A working or blocked status is
+still the failed spawn's pane and may be closed with that proof. Unknown status,
+missing identity, or a changed session keeps the pane; the failed-spawn notice
+names the pane so its owner can inspect it. Once the brief has been sent, a
+working or blocked pane stays open; cleanup retains the previous idle/done-only
+close rule for those failures.
+
 ### Start proof
 
 A request the hub sends to a node that advertises `spawn_grant_v1` is

@@ -63,7 +63,7 @@ func agentStartCutRig(t *testing.T, change string) (*App, Spawn, *fakeRunner) {
 	case "own unknown row":
 		agents = []string{fmt.Sprintf(`{"pane_id":"w:p1","tab_id":"w:t1","name":%q,"agent_status":"unknown","cwd":%q}`, label, cwd)}
 	case "working row":
-		agents = []string{fmt.Sprintf(`{"pane_id":"w:p1","tab_id":"w:t1","name":%q,"agent_status":"working","cwd":%q,"state_change_seq":1}`, label, cwd)}
+		agents = []string{fmt.Sprintf(`{"pane_id":"w:p1","tab_id":"w:t1","name":%q,"agent":"claude","agent_status":"working","cwd":%q,"state_change_seq":1,"agent_session":{"source":"herdr:claude","agent":"claude","kind":"id","value":"session-1"}}`, label, cwd)}
 	case "blocked row":
 		agents = []string{fmt.Sprintf(`{"pane_id":"w:p1","tab_id":"w:t1","name":%q,"agent_status":"blocked","cwd":%q,"state_change_seq":1}`, label, cwd)}
 	case "focused row":
@@ -90,7 +90,16 @@ func agentStartCutRig(t *testing.T, change string) (*App, Spawn, *fakeRunner) {
 	original := f.Do
 	f.Do = func(c Command) Result {
 		args := strings.Join(c.Args, " ")
+		if strings.HasPrefix(args, "agent start") {
+			cut = true
+			return Result{}
+		}
 		switch args {
+		case "pane process-info --pane w:p1":
+			if cut {
+				return Result{Out: `{"result":{"process_info":{"shell_pid":1,"foreground_processes":[{"pid":2,"argv0":"claude"}]}}}`}
+			}
+			return Result{Out: `{"result":{"process_info":{"shell_pid":1,"foreground_processes":[{"pid":1,"argv0":"zsh"}]}}}`}
 		case "agent list":
 			if cut {
 				return Result{Out: fmt.Sprintf(`{"result":{"agents":[%s]}}`, strings.Join(agents, ","))}
@@ -111,6 +120,32 @@ func agentStartCutRig(t *testing.T, change string) (*App, Spawn, *fakeRunner) {
 	}
 	a.Runner = agentStartCutRunner{f: f, cut: &cut}
 	return a, s, f
+}
+
+type readinessCutRunner struct{ f *fakeRunner }
+
+func (r readinessCutRunner) Run(ctx context.Context, c Command) Result {
+	if strings.HasPrefix(strings.Join(c.Args, " "), "agent wait") {
+		<-ctx.Done()
+		return Result{Code: exitTimeout, Err: "readiness wait interrupted"}
+	}
+	return r.f.Run(ctx, c)
+}
+
+// A launch cutoff during readiness (after agent start returned) follows the
+// session-aware cleanup path and closes only the confirmed, pre-brief pane.
+func TestSpawnClosesConfirmedPaneWhenLaunchCutoffExpiresDuringReadiness(t *testing.T) {
+	a, s, f := agentStartCutRig(t, "working row")
+	a.Runner = readinessCutRunner{f: f}
+	ctx, cancel := context.WithTimeout(t.Context(), cutBudget())
+	defer cancel()
+	e := a.Spawn(ctx, s)
+	if code(e) != exitConfig || !strings.Contains(errText(e), "SUBMIT_WINDOW_UNAVAILABLE") {
+		t.Fatalf("err=%v", e)
+	}
+	if !slices.Contains(callsOf(f), "pane close w:p1") {
+		t.Fatalf("confirmed pane was not closed after readiness cutoff: %v", callsOf(f))
+	}
 }
 
 // cutBudget is the node budget that puts the launch cutoff cutMargin after the

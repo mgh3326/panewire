@@ -1424,11 +1424,13 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	pane := ""
 	tab := ""
 	pool := ""
+	harnessSession := HarnessSession{Kind: seat.Kind, ID: "unknown", Source: "unavailable"}
+	briefMayHaveBeenSent := false
 	// unstarted: the launch failed before a harness started in pane, so the
 	// pane has no agent record and its cleanup closes the tab this attempt made.
 	unstarted := false
-	// agentStartCut: the launch cutoff ended herdr agent start after it began,
-	// so the pane may hold a half-made agent row (hk 7409).
+	// agentStartCut: the launch cutoff interrupted the agent-start command
+	// itself. A cutoff during its later readiness proof uses session-aware cleanup.
 	agentStartCut := false
 	// The row records the grant this attempt starts under, so its release
 	// finds the row whatever grant the job holds by then (hk 5294).
@@ -1449,15 +1451,13 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 				case agentStartCut:
 					closeErr = a.closeKilledAgentStart(cleanup, s, tab, pane, seat.Kind)
 				default:
-					closeErr = a.closeFailedSpawn(cleanup, s, pane, seat.Kind)
+					closeErr = a.closeFailedSpawn(cleanup, s, pane, seat.Kind, harnessSession, briefMayHaveBeenSent)
 				}
 				if closeErr != nil {
 					retrySafe = false
 					keptPane = pane
 					a.warn("pane cleanup failed; inspect with panewire find %s before retry: %v", s.Label, closeErr)
-					if agentStartCut {
-						err = keepPaneNotice(err, pane)
-					}
+					err = keepPaneNotice(err, pane)
 				}
 			}
 			if pool != "" && retrySafe {
@@ -1658,11 +1658,12 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 		}
 		return e
 	}
-	if e = a.start(launchCtx, s, seat, launch, pane, argv); e != nil {
+	if e = a.start(launchCtx, s, seat, launch, pane, argv, func() {
+		harnessSession = a.harnessSession(ctx, pane, seat.Kind)
+	}); e != nil {
 		_, unstarted = e.(unstartedError)
-		// A start the launch cutoff ended (herdr kill, hk 7409) may have left a
-		// half-made agent row that closeFailedSpawn cannot prove.
-		agentStartCut = !unstarted && launchCtx.Err() != nil
+		var cut agentStartCutError
+		agentStartCut = errors.As(e, &cut)
 		return a.launchBudgetSpent(launchCtx, ctx, e)
 	}
 	a.stage("launch", startedLaunch)
@@ -1680,7 +1681,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	if e != nil {
 		return e
 	}
-	initialScreen, e := a.sendBrief(ctx, seat.Kind, pane, pointer)
+	initialScreen, e := a.sendBriefTracking(ctx, seat.Kind, pane, pointer, func() { briefMayHaveBeenSent = true })
 	if e != nil {
 		return e
 	}
