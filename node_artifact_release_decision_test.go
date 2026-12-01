@@ -42,12 +42,12 @@ func TestReleaseDecisionCurrentRequiresRunningDigest(t *testing.T) {
 func TestReleaseDecisionMissingIntentRequiresProvenIncumbent(t *testing.T) {
 	store, client, grant := currentReleaseDecisionFixture(t)
 	client.version = grant.Order.Release
-	result := client.closeUnstartedRelease(store, grant)
+	result := client.closeUnstartedRelease(t.Context(), store, grant)
 	if result.Receipt.Sealed || result.Receipt.Event != "node.release.recovery_blocked" {
 		t.Fatalf("missing intent with changed process = %+v", result)
 	}
 	client.version = grant.Incumbent
-	result = client.closeUnstartedRelease(store, grant)
+	result = client.closeUnstartedRelease(t.Context(), store, grant)
 	if !result.Receipt.Sealed || result.Receipt.Event != "node.release.deferred" {
 		t.Fatalf("missing intent with proven incumbent = %+v", result)
 	}

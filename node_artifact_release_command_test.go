@@ -307,8 +307,112 @@ func TestReleaseDisabledNodeSealsStagedGrantWithoutSwitching(t *testing.T) {
 	if result := got.(releaseCommandResult); !result.Receipt.Sealed || result.Receipt.Event != "node.release.deferred" {
 		t.Fatalf("disabled staged grant did not seal: %+v", result)
 	}
-	if !store.selectorMatchesIncumbent(intent) {
+	if !store.selectorMatchesIncumbent(t.Context(), intent) {
 		t.Fatal("staged grant changed the selector")
+	}
+}
+
+func TestReleaseStagedGrantRequiresSelectedPredecessor(t *testing.T) {
+	for _, change := range []string{"dangling", "different bytes", "not executable", "symlink outside store"} {
+		t.Run(change, func(t *testing.T) {
+			store, intent := prepareReleaseStagedFixture(t)
+			path := filepath.Join(store.root, intent.PreviousLink)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch change {
+			case "dangling":
+				err = os.Remove(path)
+			case "different bytes":
+				changed := slices.Clone(before)
+				changed[len(changed)-1] ^= 1
+				err = os.WriteFile(path, changed, 0700)
+			case "not executable":
+				err = os.Chmod(path, 0600)
+			case "symlink outside store":
+				outside := filepath.Join(t.TempDir(), "other")
+				if err := os.WriteFile(outside, before, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				err = os.Symlink(outside, path)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkReleaseStagedGrantWaitsForProof(t, store, intent, func() {
+				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, before, 0700); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
+func TestReleaseStagedGrantRetriesSelectorReadFailure(t *testing.T) {
+	store, intent := prepareReleaseStagedFixture(t)
+	selector := filepath.Join(store.root, releaseHostSelector)
+	if err := os.Remove(selector); err != nil {
+		t.Fatal(err)
+	}
+	// Readlink fails while the rest of the store remains writable.
+	if err := os.WriteFile(selector, []byte(intent.PreviousLink), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkReleaseStagedGrantWaitsForProof(t, store, intent, func() {
+		if err := os.Remove(selector); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(intent.PreviousLink, selector); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func checkReleaseStagedGrantWaitsForProof(t *testing.T, store *releaseArtifactStore, intent releaseHostIntent, repair func()) {
+	t.Helper()
+	profile := filepath.Join(t.TempDir(), "release.json")
+	if err := writeArtifactRecord(profile, testReleaseEnrollment(store.root)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(nodeReleaseConfigEnv, profile)
+	client := &HubClient{machineID: intent.Grant.Order.Machine}
+	permit, err := openReleaseActivationStore(filepath.Join(t.TempDir(), "permit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := permit.reserve(intent.Grant); err != nil {
+		t.Fatal(err)
+	}
+	peer := releasePermitPeer{Machine: intent.Grant.Order.Machine, Session: intent.Grant.Session, Current: true}
+	got, _ := client.runReleaseCommand(t.Context(), releaseCommandArgs{Action: releaseCommandGrant, Permit: intent.Grant})
+	result := got.(releaseCommandResult)
+	if result.Receipt.Sealed || result.Receipt.Event != "node.release.recovery_blocked" {
+		t.Fatalf("GRANT without incumbent proof = %+v", result)
+	}
+	if ok, err := permit.settle(result.Receipt, peer); err != nil || ok {
+		t.Fatalf("unproven GRANT settled permit: %t %v", ok, err)
+	}
+	if saved, err := store.hostIntent(); err != nil || !reflect.DeepEqual(saved, &intent) {
+		t.Fatalf("failed verification rewrote staged intent: %+v %v", saved, err)
+	}
+	repair()
+	got, _ = client.runReleaseCommand(t.Context(), releaseCommandArgs{Action: releaseCommandStatus, Permit: intent.Grant})
+	result = got.(releaseCommandResult)
+	if !result.Receipt.Sealed || result.Receipt.Event != "node.release.deferred" {
+		t.Fatalf("STATUS after repair = %+v", result)
+	}
+	if ok, err := permit.settle(result.Receipt, peer); err != nil || !ok {
+		t.Fatalf("verified STATUS did not settle permit: %t %v", ok, err)
+	}
+	if active, err := permit.active(); err != nil || active != nil {
+		t.Fatalf("permit remained active after repair: %+v %v", active, err)
 	}
 }
 

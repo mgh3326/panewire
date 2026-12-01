@@ -78,7 +78,7 @@ func (client *HubClient) handleNewRelease(ctx context.Context, config nodeReleas
 	return releaseWireResult(p, "preparing", "", "", 0, false)
 }
 
-func (client *HubClient) closeUnstartedRelease(store *releaseArtifactStore, permit ActivationPermit) releaseCommandResult {
+func (client *HubClient) closeUnstartedRelease(ctx context.Context, store *releaseArtifactStore, permit ActivationPermit) releaseCommandResult {
 	pending := releaseWireResult(permit, "preparing", "", "", 0, false)
 	_, release, err := tryArtifactStoreLock(filepath.Join(store.releaseDir(), releasePrepareLock))
 	if err != nil {
@@ -110,11 +110,12 @@ func (client *HubClient) closeUnstartedRelease(store *releaseArtifactStore, perm
 	if intent.Phase != releaseStaged {
 		return client.releaseIntentResult(*intent)
 	}
-	phase, event := releaseTerminal, "node.release.deferred"
-	if !store.selectorMatchesIncumbent(*intent) {
-		phase, event = releaseRecoveryBlocked, "node.release.recovery_blocked"
+	if !store.selectorMatchesIncumbent(ctx, *intent) {
+		// Leave the staged intent available for GRANT or STATUS to recheck.
+		return releaseWireResult(permit, "recovery_blocked", "node.release.recovery_blocked", "", 0, false)
 	}
-	intent.Phase = phase
+	const event = "node.release.deferred"
+	intent.Phase = releaseTerminal
 	intent.Events = append(intent.Events, releaseActivationEvent{Kind: event, At: store.now().UTC()})
 	if err := store.writeHostIntent(*intent); err != nil {
 		return pending

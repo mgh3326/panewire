@@ -1,11 +1,15 @@
 package panewire
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -19,9 +23,8 @@ const (
 type releaseActivationPhase string
 
 const (
-	releaseStaged          releaseActivationPhase = "staged"
-	releaseTerminal        releaseActivationPhase = "terminal"
-	releaseRecoveryBlocked releaseActivationPhase = "recovery_blocked"
+	releaseStaged   releaseActivationPhase = "staged"
+	releaseTerminal releaseActivationPhase = "terminal"
 )
 
 var errReleaseUnknownSelector = errors.New("release selector does not select the expected executable")
@@ -127,12 +130,36 @@ func readPrivateReleaseRecord(root *os.Root, name string, limit int64, target an
 	return true, nil
 }
 
-func (s *releaseArtifactStore) selectorMatchesIncumbent(intent releaseHostIntent) bool {
+func (s *releaseArtifactStore) selectorMatchesIncumbent(ctx context.Context, intent releaseHostIntent) bool {
 	root, err := os.OpenRoot(s.root)
 	if err != nil {
 		return false
 	}
 	defer root.Close()
 	path, err := root.Readlink(releaseHostSelector)
-	return err == nil && path == intent.PreviousLink
+	if err != nil || path != intent.PreviousLink {
+		return false
+	}
+	file, err := root.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	before, err := file.Stat()
+	if err != nil || !before.Mode().IsRegular() || before.Mode().Perm()&0100 == 0 || before.Size() != intent.Predecessor.Size {
+		return false
+	}
+	hash := sha256.New()
+	reader := &releaseContextReader{ctx: ctx, reader: file}
+	if _, err := io.CopyN(hash, reader, before.Size()); err != nil || hex.EncodeToString(hash.Sum(nil)) != intent.Predecessor.Digest {
+		return false
+	}
+	// The verified bytes must still belong to the entry selected by current.
+	after, err := root.Lstat(path)
+	if err != nil || !os.SameFile(before, after) || before.Mode() != after.Mode() ||
+		before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return false
+	}
+	selected, err := root.Readlink(releaseHostSelector)
+	return err == nil && selected == path && ctx.Err() == nil
 }

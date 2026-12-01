@@ -64,7 +64,12 @@ func TestReleasePrepareThenGrantSealsDeferred(t *testing.T) {
 		}
 		return
 	}
+	t.Run("quiet", func(t *testing.T) { testReleasePrepareThenGrant(t, false) })
+	t.Run("live_reviewer_cap", func(t *testing.T) { testReleasePrepareThenGrant(t, true) })
+}
 
+func testReleasePrepareThenGrant(t *testing.T, reviewerCapped bool) {
+	t.Helper()
 	store, client, grant := currentReleaseDecisionFixture(t)
 	config := testReleaseEnrollment(store.root)
 	grant.Order.Platform = runtime.GOOS + "/" + runtime.GOARCH
@@ -94,6 +99,11 @@ func TestReleasePrepareThenGrantSealsDeferred(t *testing.T) {
 	}
 	if err := fleet.BeginCloseOpsDrain(t.Context(), service.Jobs); err != nil {
 		t.Fatal(err)
+	}
+	if reviewerCapped {
+		job := daemonReviewerJobPrefix + "fixture"
+		writeJobEvent(t, client.jobsInboxRoot, job, 1, "job.claim", map[string]any{"role": "reviewer", "agent_label": job}, store.now())
+		writeJobEvent(t, client.jobsInboxRoot, job, 2, "job.spawned", map[string]any{"pane_id": "review:pane", "label": job}, store.now())
 	}
 	snapshotAt := store.now().Add(-releaseSnapshotAgeMin)
 	for path, record := range map[string]any{
@@ -188,6 +198,14 @@ func TestReleasePrepareThenGrantSealsDeferred(t *testing.T) {
 			}
 		})
 	}
+	if reviewerCapped {
+		// Advance the fixture clock by one reviewer budget per wall-clock
+		// tick while leaving the production census and wait loop intact.
+		base, start := store.now(), time.Now()
+		client.now = func() time.Time {
+			return base.Add(time.Since(start) / (2 * time.Second) * releaseReviewWaitMax)
+		}
+	}
 	done := pass()
 	if got := exchange(releaseCommandPrepare); got.State != "preparing" || got.Receipt.Sealed {
 		t.Fatalf("fresh PREPARE = %+v", got)
@@ -205,6 +223,16 @@ func TestReleasePrepareThenGrantSealsDeferred(t *testing.T) {
 		release()
 		return true
 	})
+	if reviewerCapped {
+		staged, err := store.hostIntent()
+		if err != nil || staged == nil || staged.ReviewWaitFrom.IsZero() {
+			t.Fatalf("PREPARE did not wait for the live reviewer: %+v %v", staged, err)
+		}
+		evidence := client.releaseCensus(t.Context(), config, staged.ReviewWaitFrom)
+		if reason, event := evidence.gate(client.nowUTC()); reason != "" || event != "node.release.reviewer_wait_elapsed" || !evidence.ReviewersLive {
+			t.Fatalf("fixture did not reach row 8 before GRANT: reason=%q event=%q live=%t", reason, event, evidence.ReviewersLive)
+		}
+	}
 	done = pass()
 	if got := exchange(releaseCommandPrepare); got.State != "prepared" || got.Receipt.Sealed {
 		t.Fatalf("staged PREPARE replay = %+v", got)
@@ -215,7 +243,7 @@ func TestReleasePrepareThenGrantSealsDeferred(t *testing.T) {
 	}
 	awaitPass(done)
 	intent, err := store.hostIntent()
-	if err != nil || intent == nil || intent.Phase != releaseTerminal || !store.selectorMatchesIncumbent(*intent) {
+	if err != nil || intent == nil || intent.Phase != releaseTerminal || !store.selectorMatchesIncumbent(t.Context(), *intent) {
 		t.Fatalf("GRANT changed the incumbent or did not seal intent: %+v %v", intent, err)
 	}
 	replay, _ := client.runReleaseCommand(t.Context(), releaseCommandArgs{Action: releaseCommandStatus, Permit: intent.Grant})

@@ -123,7 +123,7 @@ func (client *HubClient) runReleaseCommand(ctx context.Context, args releaseComm
 		return releaseWireResult(permit, "recovery_blocked", "node.release.recovery_blocked", "", 0, false), ""
 	}
 	if intent, err := store.hostIntent(); err == nil && intent != nil && intent.Grant == permit {
-		return client.handleKnownRelease(store, *intent, args), ""
+		return client.handleKnownRelease(ctx, store, *intent, args), ""
 	}
 	if saved, err := loadReleaseOutcome(store, permit); saved != nil {
 		return *saved, ""
@@ -131,7 +131,7 @@ func (client *HubClient) runReleaseCommand(ctx context.Context, args releaseComm
 		return releaseWireResult(permit, "recovery_blocked", "node.release.recovery_blocked", "", 0, false), ""
 	}
 	if args.Action == releaseCommandStatus {
-		return client.closeUnstartedRelease(store, permit), ""
+		return client.closeUnstartedRelease(ctx, store, permit), ""
 	}
 	if !config.Accept {
 		return releaseWireResult(permit, "refused", "node.release.refused", "", 0, false), ""
@@ -143,9 +143,9 @@ func releaseAttemptRecordPath(store *releaseArtifactStore, attempt string) strin
 	return filepath.Join(store.releaseDir(), "outcomes", attempt+".json")
 }
 
-func (client *HubClient) handleKnownRelease(store *releaseArtifactStore, intent releaseHostIntent, args releaseCommandArgs) releaseCommandResult {
+func (client *HubClient) handleKnownRelease(ctx context.Context, store *releaseArtifactStore, intent releaseHostIntent, args releaseCommandArgs) releaseCommandResult {
 	if intent.Phase == releaseStaged && (args.Action == releaseCommandStatus || args.Action == releaseCommandGrant) {
-		return client.closeUnstartedRelease(store, intent.Grant)
+		return client.closeUnstartedRelease(ctx, store, intent.Grant)
 	}
 	return client.releaseIntentResult(intent)
 }
