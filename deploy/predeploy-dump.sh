@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+
+if [[ $# != 1 || ! $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    printf '%s\n' 'Usage: predeploy-dump.sh vMAJOR.MINOR.PATCH' >&2
+    exit 2
+fi
+
+umask 077
+cd "$HOME/panewire-hub" || exit 1
+tag=$1
+dump="var/pre-$tag.mysql.sql.gz"
+inbox="var/hub-inbox.sqlite3"
+[[ ! -d $dump && ! -d $inbox.pre-$tag ]] || exit 1
+dump_tmp=$(mktemp "$dump.XXXXXXXX.mysql.sql.gz") || exit 1
+inbox_tmp=
+trap 'rm -f -- "$dump_tmp" "$inbox_tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+
+sync_file() {
+    if [[ $(uname -s) == Darwin ]]; then
+        # macOS sync(8) has no per-file mode. IO::Handle::sync calls fsync(2).
+        perl -MIO::Handle -e 'open my $fh, "+<", $ARGV[0] or die $!; defined($fh->sync) or die $!;' "$1"
+    else
+        sync -- "$1"
+    fi
+}
+
+dump_script="$PWD/bin/pw-hub-mysqldump.sh"
+if [[ ! -f $dump_script ]]; then
+    dump_script=$(command -v pw-hub-mysqldump.sh) || exit 1
+fi
+# Suppress the injector banner and all output from the secret-bearing command.
+if ! hk-infisical run /panewire-hub -- bash "$dump_script" "$dump_tmp" >/dev/null 2>&1 ||
+    [[ ! -s $dump_tmp ]]; then
+    printf '%s\n' 'predeploy-dump: failed to produce a non-empty MySQL dump' >&2
+    exit 1
+fi
+
+sync_file "$dump_tmp" || exit 1
+if [[ -f $inbox ]]; then
+    inbox_tmp=$(mktemp "$inbox.pre-$tag.XXXXXXXX") || exit 1
+    cp -- "$inbox" "$inbox_tmp" && sync_file "$inbox_tmp" &&
+        mv -f -- "$inbox_tmp" "$inbox.pre-$tag" || exit 1
+fi
+mv -f -- "$dump_tmp" "$dump" && [[ -f $dump && -s $dump ]]

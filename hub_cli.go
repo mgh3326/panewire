@@ -369,6 +369,9 @@ func parseHubAlertNodes(raw string, tokens map[string]string) (map[string]struct
 }
 
 func runHubCLI(args []string) int {
+	if len(args) > 0 && args[0] == "ready" {
+		return runHubReadyCLI(args[1:], os.Stdout, os.Stderr, hubCLIDeps{}, hubReadyInterval, hubReadyHealthURL, runHubReadyPlan)
+	}
 	if len(args) > 0 && args[0] == "restart-gate" {
 		return runHubRestartGateCLI(args[1:], os.Stdout, os.Stderr, hubCLIDeps{})
 	}

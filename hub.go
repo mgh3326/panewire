@@ -1268,6 +1268,7 @@ func (h *HubServer) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/state", h.handleFleetStateSnapshot)
 	mux.HandleFunc("GET /v1/state/account-credit", h.handleAccountCreditMarks)
 	mux.HandleFunc("GET "+hubRestartGatePath, h.handleRestartGate)
+	mux.HandleFunc("GET "+hubReadyNodesPath, h.handleReadyNodes)
 	mux.HandleFunc("GET /v1/jobs", h.handleJobs)
 	mux.HandleFunc("GET /v1/jobs/mine", h.handleMyJobs)
 	mux.HandleFunc("POST /v1/jobs/reap", h.handleJobReap)

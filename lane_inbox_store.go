@@ -189,6 +189,7 @@ func openLaneInboxStore(path string) (*laneInboxStore, error) {
 		// (hk 7117). Idempotent; the Postgres and MySQL twin is migration 0047/0044.
 		`UPDATE lane_inbox_batches SET sent=2 WHERE sent=0 AND id IN (SELECT batch_id FROM lane_inbox_batch_quarantine)`,
 		`CREATE TABLE IF NOT EXISTS drain_wake_lanes (lane TEXT PRIMARY KEY, pending INTEGER NOT NULL DEFAULT 0, last_sent INTEGER NOT NULL DEFAULT 0)`,
+		`CREATE TABLE IF NOT EXISTS hub_stop_nodes (machine_id TEXT PRIMARY KEY, last_seen INTEGER NOT NULL)`,
 		poolActionSchema,
 		`CREATE INDEX IF NOT EXISTS pool_actions_job ON pool_actions(job, phase)`,
 		`CREATE INDEX IF NOT EXISTS pool_actions_phase ON pool_actions(phase, id)`,
