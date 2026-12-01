@@ -1506,6 +1506,63 @@ func TestArtifactAdoptsCleanSplitIndex(t *testing.T) {
 	}
 }
 
+func TestArtifactAdoptionRetriesAfterMergeConflict(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.git(f.clone, "switch", "-c", "conflicting")
+	f.write(f.clone, "skills/desk/SKILL.md", "local branch\n")
+	f.git(f.clone, "commit", "-am", "local branch edit")
+	f.git(f.clone, "switch", "main")
+	f.write(f.origin, "skills/desk/SKILL.md", "main branch\n")
+	previous := f.commit("main branch edit")
+	f.git(f.clone, "pull", "--ff-only")
+	if _, err := artifactGit(t.Context(), f.clone, "merge", "conflicting"); err == nil || f.git(f.clone, "ls-files", "--unmerged") == "" {
+		t.Fatal("fixture did not create unmerged index entries")
+	}
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	before := artifactSnapshot(t, f.clone)
+	if r := f.install(target); r.State != "refused:dirty" || r.InstalledHead != previous {
+		t.Fatalf("merge conflict was not a retryable dirty checkout: %+v", r)
+	}
+	if artifactSnapshot(t, f.clone) != before {
+		t.Fatal("the refusal changed the conflicted clone")
+	}
+	f.git(f.clone, "merge", "--abort")
+	f.client.probeArtifacts(t.Context())
+	if reports := f.client.artifactReports(); len(reports) != 1 || reports[0].AttemptedHead != "" || reports[0].RemoteHead != target {
+		t.Fatalf("checkout probe did not reopen the refused release: %+v", reports)
+	}
+	if r := f.install(target); r.State != "installed" || r.InstalledHead != target {
+		t.Fatalf("same release did not install after aborting merge: %+v", r)
+	}
+}
+
+func TestArtifactAdoptionCompletesInterruptedStoreInit(t *testing.T) {
+	f := newArtifactFixture(t)
+	repo := filepath.Join(f.artifact().store, "repo.git")
+	if err := os.MkdirAll(filepath.Join(repo, "objects"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	if r := f.install(target); r.State != "installed" || r.InstalledHead != target {
+		t.Fatalf("partial bare repository blocked adoption: %+v", r)
+	}
+}
+
+func TestArtifactAdoptionUsesIncludedOrigin(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.git(f.clone, "config", "--local", "--unset", "remote.origin.url")
+	config := filepath.Join(f.clone, ".git", "origin-config")
+	f.git(f.clone, "config", "--file", config, "remote.origin.url", f.origin)
+	f.git(f.clone, "config", "--local", "include.path", "origin-config")
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	if r := f.install(target); r.State != "installed" || r.InstalledHead != target {
+		t.Fatalf("included origin blocked adoption: %+v", r)
+	}
+}
+
 func TestArtifactLocalTransportRefusalIsRetryable(t *testing.T) {
 	f := newArtifactFixture(t)
 	home := t.TempDir()

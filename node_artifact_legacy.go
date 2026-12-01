@@ -80,6 +80,12 @@ func artifactLegacyClean(ctx context.Context, dir, head, scratchParent string) (
 	}
 	ctx, cancel := context.WithTimeout(ctx, artifactGitTimeout)
 	defer cancel()
+	// update-index needs stage-zero entries. Merge conflicts have only
+	// higher stages and already make the checkout dirty.
+	unmerged, err := artifactGitCommandOutput(artifactScratchGit(ctx, dir, args, "ls-files", "--unmerged", "-z"))
+	if err != nil || unmerged != "" {
+		return false, err
+	}
 	for _, flag := range []string{"--no-assume-unchanged", "--no-skip-worktree"} {
 		if err := clearArtifactScratchIndexFlag(ctx, dir, args, flag); err != nil {
 			return false, err

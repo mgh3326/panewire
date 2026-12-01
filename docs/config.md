@@ -2204,10 +2204,18 @@ keeps that directory intact. A dirty clone, another branch, local commits,
 or registered linked worktrees must be reconciled before adoption. An absent path, a file, an
 unowned symlink, or a checkout with a Git metadata file returns
 `refused:unsupported_config`. The hub can retry the same release after
-the node reports its checkout again. Move repository-local SSH, credential, HTTP, URL rewrite,
-or origin transport settings to the node user's applicable global Git or
-SSH configuration before retrying. The bare repository uses that global
-configuration for fetching.
+the node reports its checkout again. Move repository-local transport
+settings to the node user's applicable global Git or SSH configuration
+before retrying. The bare repository uses that configuration for fetching.
+Scope migrated HTTP credentials and headers to the artifact origin URL,
+using the narrowest matching scheme, host, and repository path. When
+adding an authorization header, replace the example URL and token in
+this global Git configuration section.
+
+```gitconfig
+[http "https://git.example.invalid/team/artifact.git"]
+    extraHeader = Authorization: Bearer <artifact-token>
+```
 
 The executor keeps a bare repository, read-only exports, and per-attempt
 hook output under `$XDG_STATE_HOME/panewire/artifacts/<artifact>`, which

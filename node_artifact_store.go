@@ -69,16 +69,36 @@ func (a *nodeArtifact) storeGitArgs(args ...string) []string {
 
 func (a *nodeArtifact) prepareStore(ctx context.Context, origin, head string) error {
 	repo := filepath.Join(a.store, "repo.git")
-	if info, err := os.Lstat(repo); errors.Is(err, os.ErrNotExist) {
-		format := "sha1"
-		if len(head) == 64 {
-			format = "sha256"
-		}
-		if _, err := artifactGit(ctx, a.store, "init", "--bare", "--template=", "--object-format="+format, repo); err != nil {
+	entry, err := os.Lstat(repo)
+	if err != nil && !errors.Is(err, os.ErrNotExist) || err == nil && !entry.IsDir() {
+		return errors.New("unsafe artifact Git directory")
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		tmp := filepath.Join(a.store, "tmp")
+		if err := makePrivateArtifactDir(tmp); err != nil {
 			return err
 		}
-	} else if err != nil || !info.IsDir() {
-		return errors.New("unsafe artifact Git directory")
+		// The export cleanup also reclaims abandoned attempt directories.
+		staging := filepath.Join(tmp, uuid.NewString())
+		if err := os.Mkdir(staging, 0700); err != nil {
+			return err
+		}
+		defer os.RemoveAll(staging)
+		if err := a.initArtifactRepo(ctx, staging, head); err != nil {
+			return err
+		}
+		if err := os.Rename(staging, repo); err != nil {
+			return err
+		}
+		if err := errors.Join(syncArtifactDirectory(a.store), syncArtifactDirectory(tmp)); err != nil {
+			return err
+		}
+	} else if _, err := a.storeGit(ctx, "rev-parse", "--is-bare-repository"); err != nil {
+		// Complete initialization interrupted before the staged publish was
+		// introduced. The store lock excludes another adoption attempt.
+		if err := a.initArtifactRepo(ctx, repo, head); err != nil {
+			return err
+		}
 	}
 	// A failed adoption can be retried against the current legacy origin.
 	if _, err := a.storeGit(ctx, "config", "--local", "remote.origin.url", origin); err != nil {
@@ -91,6 +111,15 @@ func (a *nodeArtifact) prepareStore(ctx context.Context, origin, head string) er
 	// Private attributes override export rules in commits. The installation
 	// uses the complete tree and does not substitute file contents.
 	return replaceFileAtomically(filepath.Join(info, "attributes"), ".attributes-*", []byte("* -export-ignore -export-subst\n"), 0600)
+}
+
+func (a *nodeArtifact) initArtifactRepo(ctx context.Context, repo, head string) error {
+	format := "sha1"
+	if len(head) == 64 {
+		format = "sha256"
+	}
+	_, err := artifactGit(ctx, a.store, "init", "--bare", "--template=", "--object-format="+format, repo)
+	return err
 }
 
 func (a *nodeArtifact) artifactLock() (func(), error) {
@@ -272,7 +301,7 @@ func (a *nodeArtifact) checkArtifactAdoption(ctx context.Context, intent artifac
 	if !clean {
 		return "refused:dirty"
 	}
-	origin, err := artifactLegacyGit(ctx, dir, "config", "--local", "--get", "remote.origin.url")
+	origin, err := artifactLegacyGit(ctx, dir, "config", "--local", "--includes", "--get", "remote.origin.url")
 	if err != nil || origin == "" {
 		return "failed"
 	}
