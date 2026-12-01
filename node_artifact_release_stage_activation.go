@@ -19,7 +19,10 @@ import (
 	"github.com/mgh3326/panewire/internal/fleet"
 )
 
-const releasePrepareLock = "prepare.lock"
+const (
+	releasePrepareLock       = "prepare.lock"
+	releasePreparationBudget = releaseSpawnWaitMax + releaseReviewWaitMax + 2*time.Minute
+)
 
 func releaseEventID(attempt string, sequence int) string {
 	return fmt.Sprintf("%x-%d", sha256.Sum256([]byte(attempt)), sequence)
@@ -71,7 +74,7 @@ func (client *HubClient) handleNewRelease(ctx context.Context, config nodeReleas
 	// Staging is private and cannot switch the selector.
 	go func() {
 		defer release()
-		staging, cancel := context.WithTimeout(context.Background(), releaseSpawnWaitMax+releaseReviewWaitMax+2*time.Minute)
+		staging, cancel := context.WithTimeout(context.Background(), releasePreparationBudget)
 		defer cancel()
 		client.prepareRelease(staging, config, p)
 	}()
@@ -84,12 +87,22 @@ func (client *HubClient) closeUnstartedRelease(ctx context.Context, store *relea
 	if err != nil {
 		return pending
 	}
-	defer release()
 	_, releaseHost, err := tryArtifactStoreLock(filepath.Join(store.releaseDir(), releaseHostLockFile))
 	if err != nil {
+		release()
 		return pending
 	}
-	defer releaseHost()
+	unlock := func() {
+		releaseHost()
+		release()
+	}
+	// The staged verifier takes over both locks until publication finishes.
+	verifying := false
+	defer func() {
+		if !verifying {
+			unlock()
+		}
+	}()
 	if saved, err := loadReleaseOutcome(store, permit); saved != nil || err != nil {
 		if saved != nil {
 			return *saved
@@ -102,7 +115,11 @@ func (client *HubClient) closeUnstartedRelease(ctx context.Context, store *relea
 	}
 	if intent == nil || intent.Grant != permit {
 		previous, err := activeReleaseExecutable(store.root)
-		if err != nil || client.version != permit.Incumbent || !client.runningReleaseExecutable(filepath.Join(store.root, previous)) {
+		if err != nil || client.version != permit.Incumbent {
+			return releaseWireResult(permit, "recovery_blocked", "node.release.recovery_blocked", "", 0, false)
+		}
+		match, err := client.runningReleaseExecutable(filepath.Join(store.root, previous))
+		if err != nil || !match {
 			return releaseWireResult(permit, "recovery_blocked", "node.release.recovery_blocked", "", 0, false)
 		}
 		return client.sealReleaseOutcome(store, permit, "node.release.deferred", "")
@@ -110,20 +127,39 @@ func (client *HubClient) closeUnstartedRelease(ctx context.Context, store *relea
 	if intent.Phase != releaseStaged {
 		return client.releaseIntentResult(*intent)
 	}
-	if !store.selectorMatchesIncumbent(ctx, *intent) {
+	verifying = true
+	var result releaseCommandResult
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer unlock()
+		verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releasePreparationBudget)
+		defer cancel()
+		result = client.verifyStagedRelease(verifyCtx, store, *intent)
+	}()
+	select {
+	case <-ctx.Done():
+		return pending
+	case <-done:
+		return result
+	}
+}
+
+func (client *HubClient) verifyStagedRelease(ctx context.Context, store *releaseArtifactStore, intent releaseHostIntent) releaseCommandResult {
+	if !store.selectorMatchesIncumbent(ctx, intent) {
 		// Leave the staged intent available for GRANT or STATUS to recheck.
-		return releaseWireResult(permit, "recovery_blocked", "node.release.recovery_blocked", "", 0, false)
+		return releaseWireResult(intent.Grant, "recovery_blocked", "node.release.recovery_blocked", "", 0, false)
 	}
 	const event = "node.release.deferred"
 	intent.Phase = releaseTerminal
 	intent.Events = append(intent.Events, releaseActivationEvent{Kind: event, At: store.now().UTC()})
-	if err := store.writeHostIntent(*intent); err != nil {
-		return pending
+	if err := store.writeHostIntent(intent); err != nil {
+		return releaseWireResult(intent.Grant, "preparing", "", "", 0, false)
 	}
 	slog.Info(event, "machine", intent.Grant.Order.Machine, "attempt", intent.Grant.Order.Attempt,
 		"release", intent.Grant.Order.Release, "event_id", releaseEventID(intent.Grant.Order.Attempt, len(intent.Events)),
 		"reason", releaseEventReason(event))
-	return client.releaseIntentResult(*intent)
+	return client.releaseIntentResult(intent)
 }
 
 func loadReleaseOutcome(store *releaseArtifactStore, permit ActivationPermit) (*releaseCommandResult, error) {
@@ -182,14 +218,29 @@ func (client *HubClient) prepareRelease(ctx context.Context, config nodeReleaseE
 		}
 	}
 	old, err := activeReleaseExecutable(store.root)
-	if err != nil || !client.runningReleaseExecutable(filepath.Join(store.root, old)) {
-		refuse()
+	if err != nil {
+		if errors.Is(err, errReleaseUnknownSelector) {
+			refuse()
+		} else {
+			deferRelease()
+		}
 		return
 	}
 	oldPath := filepath.Join(store.root, old)
+	match, err := client.runningReleaseExecutable(oldPath)
+	if err != nil {
+		deferRelease()
+		return
+	}
+	if !match {
+		refuse()
+		return
+	}
 	if p.Order.Release == p.Incumbent {
 		digest, _, err := releaseExecutableDigest(ctx, oldPath)
-		if err == nil && digest == p.Order.Digest {
+		if err != nil {
+			deferRelease()
+		} else if digest == p.Order.Digest {
 			client.sealReleaseOutcome(store, p, "node.release.current", p.Incumbent)
 		} else {
 			refuse()
@@ -270,24 +321,33 @@ func activeReleaseExecutable(path string) (string, error) {
 	}
 	defer root.Close()
 	link, err := root.Readlink(releaseHostSelector)
-	if err != nil || !fs.ValidPath(link) || link == "." || link == releaseHostSelector {
+	if err != nil {
+		return "", err
+	}
+	if !fs.ValidPath(link) || link == "." || link == releaseHostSelector {
 		return "", errReleaseUnknownSelector
 	}
 	info, err := root.Lstat(link)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0100 == 0 {
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0100 == 0 {
 		return "", errReleaseUnknownSelector
 	}
 	return link, nil
 }
 
-func (client *HubClient) runningReleaseExecutable(path string) bool {
+func (client *HubClient) runningReleaseExecutable(path string) (bool, error) {
 	self, err := os.Executable()
 	if err != nil {
-		return false
+		return false, err
 	}
-	actual, actualErr := os.Stat(self)
-	expected, expectedErr := os.Lstat(path)
-	return actualErr == nil && expectedErr == nil && os.SameFile(actual, expected)
+	actual, err := os.Stat(self)
+	if err != nil {
+		return false, err
+	}
+	expected, err := os.Lstat(path)
+	return err == nil && os.SameFile(actual, expected), err
 }
 
 func (client *HubClient) waitReleaseQuiescence(ctx context.Context, cfg nodeReleaseEnrollment) (releaseQuietEvidence, error) {

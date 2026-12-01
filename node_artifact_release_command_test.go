@@ -185,6 +185,75 @@ func TestReleaseHubKeepsAndSettlesPermitAfterIssuingDisabled(t *testing.T) {
 	}
 }
 
+func TestReleaseHubSettlesAcceptanceDisabledBeforePrepare(t *testing.T) {
+	nodeStore, client, grant := currentReleaseDecisionFixture(t)
+	t.Setenv(nodeReleaseConfigEnv, writeReleaseDisabledConfig(t, nodeStore.root))
+	t.Setenv(hubReleaseConfigEnv, "")
+	previous := fleet.BuildVersion
+	fleet.BuildVersion = grant.Order.Release
+	t.Cleanup(func() { fleet.BuildVersion = previous })
+	hub, server := t14Hub(t)
+	t.Cleanup(func() { _ = hub.Close() })
+	conn := t14Node(t, hub, server, false)
+	if err := wsjson.Write(t.Context(), conn, map[string]any{
+		"type": "hello", "machine_id": client.machineID, "version": grant.Incumbent,
+		"accepting": false, "capabilities": []string{nodeReleaseCapability},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	roster := []string{client.machineID}
+	eventually(t, time.Second, "withdrawn release node registered", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		node := hub.nodes[client.machineID]
+		return node != nil && node.capabilities[nodeReleaseCapability] && hub.releaseRosterLocked(roster, grant.Incumbent, time.Time{})
+	})
+	settings := hubReleaseEnrollment{Issue: true, PermitDir: filepath.Join(t.TempDir(), "permit"),
+		Nodes: map[string]hubReleaseTarget{client.machineID: {Platform: grant.Order.Platform, Machines: roster}}}
+	commit := &committedNodeRelease{Tag: grant.Order.Release, Generation: grant.Order.Generation,
+		Digests: map[string]string{grant.Order.Platform: grant.Order.Digest}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		hub.runReleaseOrders(settings, func() *committedNodeRelease { return commit })
+	}()
+	for _, phase := range []struct {
+		action releaseCommandAction
+		event  string
+		sealed bool
+	}{
+		{releaseCommandPrepare, "node.release.refused", false},
+		{releaseCommandStatus, "node.release.deferred", true},
+	} {
+		command := nodeCommandRead(t, conn)
+		args, ok := parseReleaseCommandArgs(command["args"])
+		if !ok || args.Action != phase.action {
+			t.Fatalf("wire action = %+v, want %s", args, phase.action)
+		}
+		got, code := client.runNodeCommand(t.Context(), nodeCommandReleaseOrder, command["args"])
+		result, ok := got.(releaseCommandResult)
+		if !ok || code != "" || result.Receipt.Event != phase.event || result.Receipt.Sealed != phase.sealed {
+			t.Fatalf("%s returned %+v (%s), want %s sealed=%t", phase.action, got, code, phase.event, phase.sealed)
+		}
+		nodeCommandReplyTo(t, conn, command, map[string]any{"result": result})
+	}
+	select {
+	case <-done:
+	case <-t.Context().Done():
+		t.Fatal(t.Context().Err())
+	}
+	store, err := openReleaseActivationStore(settings.PermitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active, err := store.active(); err != nil || active != nil {
+		t.Fatalf("disabled PREPARE stranded the permit: %+v %v", active, err)
+	}
+	if intent, err := nodeStore.hostIntent(); err != nil || intent != nil {
+		t.Fatalf("disabled PREPARE wrote a stage: %+v %v", intent, err)
+	}
+}
+
 func TestReleaseHubRechecksIssuingBeforeFirstGrant(t *testing.T) {
 	grant := testReleaseActivationPermit("machine-a", "attempt-a")
 	previous := fleet.BuildVersion
@@ -373,6 +442,62 @@ func TestReleaseStagedGrantRetriesSelectorReadFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestReleaseStagedSettlementOutlivesCommandDeadline(t *testing.T) {
+	for _, action := range []releaseCommandAction{releaseCommandGrant, releaseCommandStatus} {
+		t.Run(string(action), func(t *testing.T) {
+			store, intent := prepareReleaseStagedFixture(t)
+			t.Setenv(nodeReleaseConfigEnv, writeReleaseDisabledConfig(t, store.root))
+			client := &HubClient{machineID: intent.Grant.Order.Machine}
+			ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+			defer cancel()
+			client.runReleaseCommand(ctx, releaseCommandArgs{Action: action, Permit: intent.Grant})
+			eventually(t, 3*time.Second, "staged settlement persisted without another command", func() bool {
+				_, unlock, err := tryArtifactStoreLock(filepath.Join(store.releaseDir(), releasePrepareLock))
+				if err != nil {
+					return false
+				}
+				defer unlock()
+				saved, err := store.hostIntent()
+				return err == nil && saved != nil && saved.Phase == releaseTerminal
+			})
+			got, _ := client.runReleaseCommand(t.Context(), releaseCommandArgs{Action: releaseCommandStatus, Permit: intent.Grant})
+			result := got.(releaseCommandResult)
+			if !result.Receipt.Sealed || result.Receipt.Event != "node.release.deferred" {
+				t.Fatalf("STATUS after original deadline = %+v", result)
+			}
+		})
+	}
+}
+
+func TestReleaseTerminalReplayWaitsForPublication(t *testing.T) {
+	store, intent := prepareReleaseStagedFixture(t)
+	t.Setenv(nodeReleaseConfigEnv, writeReleaseDisabledConfig(t, store.root))
+	client := &HubClient{machineID: intent.Grant.Order.Machine}
+	args := releaseCommandArgs{Action: releaseCommandPrepare, Permit: intent.Grant}
+	func() {
+		_, unlock, err := tryArtifactStoreLock(filepath.Join(store.releaseDir(), releasePrepareLock))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		// Model a terminal record visible by rename while the publisher
+		// still owns its lock and has yet to finish syncing the directory.
+		intent.Phase = releaseTerminal
+		intent.Events = []releaseActivationEvent{{Kind: "node.release.deferred", At: store.now()}}
+		if err := store.writeHostIntent(intent); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := client.runReleaseCommand(t.Context(), args)
+		if result := got.(releaseCommandResult); result.Receipt.Sealed || result.State != "preparing" {
+			t.Fatalf("terminal reply bypassed the publication lock: %+v", result)
+		}
+	}()
+	got, _ := client.runReleaseCommand(t.Context(), args)
+	if result := got.(releaseCommandResult); !result.Receipt.Sealed || result.Receipt.Event != "node.release.deferred" {
+		t.Fatalf("terminal replay after publisher finished = %+v", result)
+	}
 }
 
 func checkReleaseStagedGrantWaitsForProof(t *testing.T, store *releaseArtifactStore, intent releaseHostIntent, repair func()) {

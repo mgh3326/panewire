@@ -115,15 +115,25 @@ func (h *HubServer) observeReleaseOrder(store releaseActivationStore, p Activati
 		args.Action = releaseCommandPrepare
 	}
 	h.mu.Unlock()
-	result, ok := h.callReleaseCommand(node, args, func() bool { return args.Action == releaseCommandStatus || grantCurrent() })
+	allowed := func() bool { return args.Action == releaseCommandStatus || grantCurrent() }
+	result, ok := h.callReleaseCommand(node, args, allowed)
 	if !ok {
 		return
 	}
-	if result.State == "prepared" && args.Action == releaseCommandPrepare {
-		args.Action = releaseCommandGrant
-		result, ok = h.callReleaseCommand(node, args, grantCurrent)
-		if !ok {
-			return
+	if args.Action == releaseCommandPrepare {
+		switch {
+		case result.State == "prepared":
+			args.Action = releaseCommandGrant
+		case result.State == "refused" && result.Receipt.Event == "node.release.refused" && !result.Receipt.Sealed:
+			// Acceptance can be disabled after reservation. STATUS can
+			// settle the existing permit without requesting preparation.
+			args.Action = releaseCommandStatus
+		}
+		if args.Action != releaseCommandPrepare {
+			result, ok = h.callReleaseCommand(node, args, allowed)
+			if !ok {
+				return
+			}
 		}
 	}
 	receipt := result.Receipt

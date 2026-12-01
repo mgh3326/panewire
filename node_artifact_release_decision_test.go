@@ -62,6 +62,35 @@ func TestReleaseDecisionUnavailableOriginDefers(t *testing.T) {
 	assertReleaseDecision(t, store, grant, "node.release.deferred")
 }
 
+func TestReleasePrepareDefersUnavailableIncumbentRead(t *testing.T) {
+	store, client, grant := currentReleaseDecisionFixture(t)
+	grant.Order.Release = grant.Incumbent
+	digest, _, err := releaseExecutableDigest(t.Context(), filepath.Join(store.root, "incumbent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant.Order.Digest = digest
+	selector := filepath.Join(store.root, releaseHostSelector)
+	if err := os.Remove(selector); err != nil {
+		t.Fatal(err)
+	}
+	// Readlink fails while the private outcome directory is writable.
+	if err := os.WriteFile(selector, []byte("incumbent"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client.prepareRelease(t.Context(), nodeReleaseEnrollment{Store: store.root}, grant)
+	if err := os.Remove(selector); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("incumbent", selector); err != nil {
+		t.Fatal(err)
+	}
+	assertReleaseDecision(t, store, grant, "node.release.deferred")
+	grant.Order.Attempt = "attempt-after-repair"
+	client.prepareRelease(t.Context(), nodeReleaseEnrollment{Store: store.root}, grant)
+	assertReleaseDecision(t, store, grant, "node.release.current")
+}
+
 func TestReleaseDecisionIneligibleDigestRefusedAndNeverRetried(t *testing.T) {
 	store, client, grant := currentReleaseDecisionFixture(t)
 	origin := newReleaseArtifactTestFixture(t, grant.Order.Release, releaseArtifactTestScript(grant.Order.Release))

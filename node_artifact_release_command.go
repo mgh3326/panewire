@@ -144,7 +144,7 @@ func releaseAttemptRecordPath(store *releaseArtifactStore, attempt string) strin
 }
 
 func (client *HubClient) handleKnownRelease(ctx context.Context, store *releaseArtifactStore, intent releaseHostIntent, args releaseCommandArgs) releaseCommandResult {
-	if intent.Phase == releaseStaged && (args.Action == releaseCommandStatus || args.Action == releaseCommandGrant) {
+	if intent.Phase == releaseTerminal || intent.Phase == releaseStaged && (args.Action == releaseCommandStatus || args.Action == releaseCommandGrant) {
 		return client.closeUnstartedRelease(ctx, store, intent.Grant)
 	}
 	return client.releaseIntentResult(intent)
