@@ -26,6 +26,10 @@ func newStallSafetyState(store *Store) (*stallSafetyState, error) {
 }
 
 func (s *stallSafetyState) observe(ctx context.Context, job, pane, attempt string, working, busy bool, seq int64, now time.Time, limit time.Duration) (bool, error) {
+	return s.observeFrom(ctx, job, pane, attempt, working, busy, seq, now, now, limit)
+}
+
+func (s *stallSafetyState) observeFrom(ctx context.Context, job, pane, attempt string, working, busy bool, seq int64, now, started time.Time, limit time.Duration) (bool, error) {
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	if working {
@@ -41,15 +45,19 @@ func (s *stallSafetyState) observe(ctx context.Context, job, pane, attempt strin
 	var examined int
 	err := s.store.db.QueryRowContext(ctx, `SELECT since_ms,state_seq,examined,attempt FROM stall_safety_episodes WHERE job=? AND pane=?`, job, pane).Scan(&since, &previousSeq, &examined, &previousAttempt)
 	if err == sql.ErrNoRows {
-		_, err = s.store.db.ExecContext(ctx, `INSERT INTO stall_safety_episodes(job,pane,attempt,since_ms,state_seq) VALUES(?,?,?,?,?)`, job, pane, attempt, now.UnixMilli(), seq)
-		return false, err
+		_, err = s.store.db.ExecContext(ctx, `INSERT INTO stall_safety_episodes(job,pane,attempt,since_ms,state_seq) VALUES(?,?,?,?,?)`, job, pane, attempt, started.UnixMilli(), seq)
+		return err == nil && now.After(started.Add(limit)), err
 	}
 	if err != nil {
 		return false, err
 	}
 	if attempt != previousAttempt || (seq != previousSeq && examined == 0) {
-		_, err := s.store.db.ExecContext(ctx, `UPDATE stall_safety_episodes SET attempt=?,since_ms=?,state_seq=?,examined=0 WHERE job=? AND pane=?`, attempt, now.UnixMilli(), seq, job, pane)
-		return false, err
+		_, err := s.store.db.ExecContext(ctx, `UPDATE stall_safety_episodes SET attempt=?,since_ms=?,state_seq=?,examined=0 WHERE job=? AND pane=?`, attempt, started.UnixMilli(), seq, job, pane)
+		return err == nil && now.After(started.Add(limit)), err
+	}
+	if started.Before(now) && started.UnixMilli() > since {
+		_, err := s.store.db.ExecContext(ctx, `UPDATE stall_safety_episodes SET since_ms=?,state_seq=?,examined=0 WHERE job=? AND pane=?`, started.UnixMilli(), seq, job, pane)
+		return err == nil && now.After(started.Add(limit)), err
 	}
 	if seq != previousSeq {
 		_, err := s.store.db.ExecContext(ctx, `UPDATE stall_safety_episodes SET state_seq=? WHERE job=? AND pane=?`, seq, job, pane)

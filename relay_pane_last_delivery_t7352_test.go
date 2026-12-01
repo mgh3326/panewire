@@ -24,6 +24,9 @@ func TestRelayDeliveredLastAtSurvivesPrune(t *testing.T) {
 	if _, found, err := store.RelayDeliveredByKey(ctx, "lane-a", 1); err != nil || found {
 		t.Fatalf("replay retention changed: row kept=%t err=%v", found, err)
 	}
+	if got, ok, err := store.RelayFirstDeliveredLastAt(ctx, "pane-a"); err != nil || !ok || got.UnixMilli() != base.UnixMilli() {
+		t.Fatalf("pane-a first delivery after prune = %v ok=%t err=%v, want %v", got, ok, err, base)
+	}
 	got, ok, err := store.RelayDeliveredLastAt(ctx, "pane-a")
 	if err != nil || !ok || got.UnixMilli() != base.UnixMilli() {
 		t.Fatalf("pane-a last delivery after prune = %v ok=%t err=%v, want %v", got, ok, err, base)
@@ -32,6 +35,9 @@ func TestRelayDeliveredLastAtSurvivesPrune(t *testing.T) {
 	later := base.Add(5 * 24 * time.Hour)
 	if err := store.RecordRelayDelivered(ctx, "lane-a", 3, "pane-a", "sha-a2", later); err != nil {
 		t.Fatal(err)
+	}
+	if got, ok, err := store.RelayFirstDeliveredLastAt(ctx, "pane-a"); err != nil || !ok || got.UnixMilli() != later.UnixMilli() {
+		t.Fatalf("pane-a first delivery after new event = %v ok=%t err=%v, want %v", got, ok, err, later)
 	}
 	if got, ok, err := store.RelayDeliveredLastAt(ctx, "pane-a"); err != nil || !ok || got.UnixMilli() != later.UnixMilli() {
 		t.Fatalf("pane-a after newer delivery = %v ok=%t err=%v", got, ok, err)
@@ -63,6 +69,9 @@ func TestRelayPaneLastDeliverySeededOnOpen(t *testing.T) {
 	if _, err := store.db.Exec(`DELETE FROM relay_pane_last_delivery`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.db.Exec(`DELETE FROM relay_pane_first_delivery`); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -77,5 +86,8 @@ func TestRelayPaneLastDeliverySeededOnOpen(t *testing.T) {
 	}
 	if got, ok, err := reopened.RelayDeliveredLastAt(context.Background(), "pane-b"); err != nil || !ok || got.UnixMilli() != base.UnixMilli() {
 		t.Fatalf("pane-b seeded last delivery = %v ok=%t err=%v", got, ok, err)
+	}
+	if got, ok, err := reopened.RelayFirstDeliveredLastAt(context.Background(), "pane-a"); err != nil || !ok || got.UnixMilli() != base.Add(time.Hour).UnixMilli() {
+		t.Fatalf("pane-a seeded first delivery = %v ok=%t err=%v", got, ok, err)
 	}
 }

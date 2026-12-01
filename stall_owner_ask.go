@@ -21,6 +21,14 @@ var stallAskNotifyTypes = map[string]bool{"decision": true, "blocked": true, "re
 // lane, not a job id, so the pane is what ties one to a job. A record whose
 // created_at does not parse is not evidence, so the stall stays a stall.
 func laneOwnerAskAt(inboxRoot, pane, owner string) (time.Time, bool, error) {
+	return laneOwnerEventAt(inboxRoot, pane, owner, stallAskNotifyTypes, false)
+}
+
+func laneOwnerCompletionAt(inboxRoot, pane, owner string) (time.Time, bool, error) {
+	return laneOwnerEventAt(inboxRoot, pane, owner, map[string]bool{"ready": true, "findings": true}, true)
+}
+
+func laneOwnerEventAt(inboxRoot, pane, owner string, notifyTypes map[string]bool, publicationFallback bool) (time.Time, bool, error) {
 	if pane == "" || owner == "" {
 		return time.Time{}, false, nil
 	}
@@ -50,7 +58,7 @@ func laneOwnerAskAt(inboxRoot, pane, owner string) (time.Time, bool, error) {
 		if json.Unmarshal(body, &record) != nil {
 			continue
 		}
-		if record.Type != "lane.event" || record.PaneID != pane || record.OwnerLane != owner || !stallAskNotifyTypes[record.NotifyType] {
+		if record.Type != "lane.event" || record.PaneID != pane || record.OwnerLane != owner || !notifyTypes[record.NotifyType] {
 			continue
 		}
 		// The stall net's own notices carry the pane too, and a design-lane
@@ -62,6 +70,12 @@ func laneOwnerAskAt(inboxRoot, pane, owner string) (time.Time, bool, error) {
 		at, err := time.Parse(time.RFC3339Nano, record.CreatedAt)
 		if err != nil {
 			continue
+		}
+		// Legacy emitters wrote whole-second timestamps. The file's publication
+		// time provides the precision needed to order an emit against a relay
+		// first-delivery recorded in the same second.
+		if publicationFallback && at.Nanosecond() == 0 {
+			at = info.ModTime()
 		}
 		if !found || at.After(newest) {
 			newest, found = at, true

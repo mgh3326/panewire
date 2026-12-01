@@ -637,8 +637,14 @@ gates every other role.
 
 The node also examines an active job after its pane has stayed outside the
 working state for `--stall-safety-limit` (default `30m`). A foreground
-command other than the agent or shell resets that interval. A READY or ESC
-suppresses the examination for the current attempt. Each examination records
+command other than the agent or shell resets that interval. Under decision
+559 A, a worker ends its turn after READY and after each findings reply, so an
+idle pane after either event is normal. Those events suppress a stall while no
+new order has been first delivered to the pane after the event. A replay keeps
+the event's original first-delivery time and does not count as a new order. A
+new order first delivered after READY or a findings reply reopens examination;
+an idle pane past the limit can then be raised as a stall. ESC suppresses the
+examination for the current attempt. Each examination records
 bounded, redacted screen and herdr state excerpts in hk. A recognised quota stop uses
 the role's quota-stop path. Any other stall goes to the design lane named by
 `--stall-design-lane` (default `panewire-design`) as one blocked event naming the
