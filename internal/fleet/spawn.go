@@ -1424,7 +1424,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	pane := ""
 	tab := ""
 	pool := ""
-	harnessSession := HarnessSession{Kind: seat.Kind, ID: "unknown", Source: "unavailable"}
+	var harnessSession HarnessSession
 	briefMayHaveBeenSent := false
 	// unstarted: the launch failed before a harness started in pane, so the
 	// pane has no agent record and its cleanup closes the tab this attempt made.
@@ -1666,6 +1666,14 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 		agentStartCut = errors.As(e, &cut)
 		return a.launchBudgetSpent(launchCtx, ctx, e)
 	}
+	idleTimeout := landingIdleTimeout(seat.Kind, time.Duration(integer(a.Config.Local, "shell_ready_timeout_ms", 120000))*time.Millisecond)
+	idleDeadline := a.Now().Add(idleTimeout)
+	if e = a.waitAgentIdle(launchCtx, pane, idleTimeout); e != nil {
+		if trustErr := a.checkTrustPrompt(launchCtx, seat.Kind, pane, s.CWD); trustErr != nil {
+			e = trustErr
+		}
+		return a.launchBudgetSpent(launchCtx, ctx, e)
+	}
 	a.stage("launch", startedLaunch)
 	launchRecorded = true
 	// Brief submit (hk 5585): the pointer is written, typed into the pane and
@@ -1681,7 +1689,17 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	if e != nil {
 		return e
 	}
-	initialScreen, e := a.sendBriefTracking(ctx, seat.Kind, pane, pointer, func() { briefMayHaveBeenSent = true })
+	var initialScreen string
+	markPossiblySent := func() { briefMayHaveBeenSent = true }
+	if seat.Kind == "codex" {
+		initialScreen, e = a.codexInitialScreen(launchCtx, s, pane, idleDeadline)
+		if e != nil {
+			return a.launchBudgetSpent(launchCtx, ctx, e)
+		}
+		e = a.submitInitialBrief(ctx, seat.Kind, pane, pointer, markPossiblySent)
+	} else {
+		initialScreen, e = a.sendBriefTracking(ctx, seat.Kind, pane, pointer, markPossiblySent)
+	}
 	if e != nil {
 		return e
 	}

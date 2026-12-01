@@ -3,6 +3,8 @@ package fleet
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -127,5 +129,133 @@ func TestCodexLandingTimeoutClosesItsConfirmedPane(t *testing.T) {
 	}
 	if !closed {
 		t.Fatalf("closed=%v", closed)
+	}
+}
+
+func TestCodexLandingReviewer(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, mismatch     string
+		composerDelay, waitTimeout bool
+		recovers, closes           bool
+	}{
+		{name: "working_then_idle", status: "working", recovers: true},
+		{name: "unknown_then_idle", status: "unknown", recovers: true},
+		{name: "composer_then_ready", status: "done", recovers: true, composerDelay: true},
+		{name: "startup_timeout", status: "unknown", closes: true, waitTimeout: true},
+		{name: "working", status: "working", closes: true},
+		{name: "blocked", status: "blocked", closes: true},
+		{name: "wrong_label", status: "idle", mismatch: "label"},
+		{name: "wrong_cwd", status: "idle", mismatch: "cwd"},
+		{name: "wrong_pane", status: "idle", mismatch: "pane"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := testApp(t)
+			cwd := filepath.Join(a.Home, "tree")
+			if err := os.MkdirAll(cwd, 0700); err != nil {
+				t.Fatal(err)
+			}
+			prompt := filepath.Join(a.Home, "brief")
+			if err := os.WriteFile(prompt, []byte(strings.Repeat("Please review the submitted change.\n", 20)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			s := Spawn{CWD: cwd, Profile: "codex-sol", Prompt: prompt, Workspace: "workspace", Label: "review-a", Job: "review-a", Task: "42", T: "T1", Role: "reviewer", Host: "local", OverrideReason: "fixture", Containment: "hk:12"}
+			a.Quota = &fakeQuota{LaunchValue: Launch{Profile: "codex-sol", ModelID: "example-model", Effort: "high", Grade: "A+", Gate: "default"}, GateDo: func(QuotaRequest) (string, error) { return "pool=example profile=codex-sol\n", nil }}
+			useFakeHK(t).SetTask("42", `{"id":42,"title":"review (grade B, T1)","state":"ready","refs":{}}`).Handle(hkClaimAnswer)
+			launched, waited, closed := false, false, false
+			token, pointer := "", ""
+			var waitedAt time.Time
+			statusReads := 0
+			a.Runner = &fakeRunner{Do: func(c Command) Result {
+				args := strings.Join(c.Args, " ")
+				switch {
+				case strings.HasPrefix(args, "tab create"):
+					return Result{Out: `{"result":{"tab":{"tab_id":"w:t1"},"root_pane":{"pane_id":"w:p1"}}}`}
+				case strings.HasPrefix(args, "pane process-info"):
+					exe := "zsh"
+					if launched {
+						exe = "codex"
+					}
+					return Result{Out: fmt.Sprintf(`{"result":{"process_info":{"shell_pid":1,"foreground_processes":[{"pid":1,"argv0":%q}]}}}`, exe)}
+				case strings.HasPrefix(args, "pane run"):
+					token = c.Args[len(c.Args)-1]
+				case strings.HasPrefix(args, "agent start"):
+					launched = true
+				case strings.HasPrefix(args, "agent wait"):
+					if pointer != "" {
+						return waitAnswer("working")
+					}
+					waited, waitedAt = true, a.Now()
+					if tc.waitTimeout {
+						if err := a.Sleep(t.Context(), codexLandingIdleTimeout); err != nil {
+							t.Fatal(err)
+						}
+						return Result{Code: 1, Err: "timed out"}
+					}
+					return waitAnswer("idle")
+				case args == "agent list":
+					pane, label, liveCWD := "w:p1", s.Label, cwd
+					status := tc.status
+					if waited {
+						statusReads++
+						if tc.recovers && !tc.composerDelay && statusReads > 1 {
+							status = "idle"
+						}
+						switch tc.mismatch {
+						case "pane":
+							pane = "w:p2"
+						case "label":
+							label = "other"
+						case "cwd":
+							liveCWD = a.Home
+						}
+					}
+					if pointer != "" {
+						status = "working"
+					}
+					return Result{Out: fmt.Sprintf(`{"agents":[{"pane_id":%q,"name":%q,"cwd":%q,"agent":"codex","agent_status":%q,"state_change_seq":1,"agent_session":null}]}`, pane, label, liveCWD, status)}
+				case strings.HasPrefix(args, "pane read"), strings.HasPrefix(args, "agent read"):
+					if !launched {
+						return Result{Out: token + "\n"}
+					}
+					if pointer != "" {
+						return Result{Out: "› " + pointer + "\n\n• Reading the brief.\n\n› Ask Codex to do anything\n"}
+					}
+					if tc.composerDelay && waited && statusReads == 0 {
+						return Result{Out: "example-model high · " + cwd + "\n"}
+					}
+					return Result{Out: "› Ask Codex to do anything\n\nexample-model high · " + cwd + "\n"}
+				case strings.HasPrefix(args, "agent prompt"):
+					if tc.composerDelay && statusReads < 2 {
+						t.Fatal("submitted before the composer appeared")
+					}
+					pointer = c.Args[len(c.Args)-1]
+				case args == "pane close w:p1":
+					closed = true
+				}
+				return Result{}
+			}}
+			err := a.Spawn(t.Context(), s)
+			if !waited {
+				t.Fatalf("startup idle wait did not run: %v", err)
+			}
+			if tc.recovers {
+				if err != nil || pointer == "" || closed {
+					t.Fatalf("ready reviewer: rc=%d submitted=%v closed=%v err=%v", code(err), pointer != "", closed, err)
+				}
+				return
+			}
+			if pointer != "" || err == nil || closed != tc.closes {
+				t.Fatalf("failed landing: submitted=%v closed=%v want closed=%v err=%v", pointer != "", closed, tc.closes, err)
+			}
+			if tc.mismatch != "" && SpawnRefusalCode(err.Error(), code(err)) != "state_conflict" {
+				t.Fatalf("identity mismatch classified incorrectly: rc=%d err=%v", code(err), err)
+			}
+			if tc.closes && !tc.waitTimeout && SpawnRefusalCode(err.Error(), code(err)) != "submit_unconfirmed" {
+				t.Fatalf("readiness timeout classified incorrectly: rc=%d err=%v", code(err), err)
+			}
+			if tc.closes && a.Now().Sub(waitedAt) < codexLandingIdleTimeout {
+				t.Fatalf("landing stopped before the readiness bound: %s", a.Now().Sub(waitedAt))
+			}
+		})
 	}
 }
