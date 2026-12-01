@@ -34,9 +34,12 @@ type restartGateReviewer struct {
 
 type restartGateResult struct {
 	Decision        string                `json:"decision"`
+	Reason          string                `json:"reason,omitempty"`
 	ExecutingSpawns []restartGateSpawn    `json:"executing_spawns"`
 	LiveReviewers   []restartGateReviewer `json:"live_reviewers"`
 	OverdueReviewer []restartGateReviewer `json:"overdue_reviewer"`
+	UnreportedNodes []string              `json:"unreported_nodes"`
+	Offline         []string              `json:"offline"`
 }
 
 func (h *HubServer) handleRestartGate(w http.ResponseWriter, r *http.Request) {
@@ -59,15 +62,22 @@ func (h *HubServer) handleRestartGate(w http.ResponseWriter, r *http.Request) {
 		ExecutingSpawns: spawns,
 		LiveReviewers:   []restartGateReviewer{},
 		OverdueReviewer: []restartGateReviewer{},
+		UnreportedNodes: []string{},
+		Offline:         []string{},
 	}
-	for _, job := range h.restartGateReviewers(now) {
+	var reviewers []restartGateReviewerState
+	result.UnreportedNodes, result.Offline, reviewers = h.restartGateSnapshot(now)
+	for _, job := range reviewers {
 		if job.overdue {
 			result.OverdueReviewer = append(result.OverdueReviewer, job.reviewer)
 		} else {
 			result.LiveReviewers = append(result.LiveReviewers, job.reviewer)
 		}
 	}
-	if len(result.ExecutingSpawns) != 0 || len(result.LiveReviewers) != 0 {
+	if len(result.UnreportedNodes) != 0 {
+		result.Decision = "wait"
+		result.Reason = "nodes_unreported"
+	} else if len(result.ExecutingSpawns) != 0 || len(result.LiveReviewers) != 0 {
 		result.Decision = "wait"
 	}
 	writeJSON(w, http.StatusOK, result)
@@ -105,28 +115,62 @@ type restartGateReviewerState struct {
 	overdue  bool
 }
 
-func (h *HubServer) restartGateReviewers(now time.Time) []restartGateReviewerState {
+// restartGateSnapshot reads node report state and reviewer jobs under one
+// lock so a registration or report update cannot split the gate's view.
+func (h *HubServer) restartGateSnapshot(now time.Time) (unreported, offline []string, reviewers []restartGateReviewerState) {
+	auth := h.auth.Load()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	unreported, offline = h.drainWakeNodeReportStatusLocked(auth)
+	reviewers = h.restartGateReviewersLocked(now)
+	return unreported, offline, reviewers
+}
+
+func (h *HubServer) restartGateReviewersLocked(now time.Time) []restartGateReviewerState {
 	var reviewers []restartGateReviewerState
+	seen := make(map[string]struct{}, len(h.jobs))
 	for _, job := range h.jobs {
 		if hubJobState(job) != "active" || h.jobRecordStaleLocked(job, now) {
 			continue
 		}
-		if job.Role != reviewerRole && !strings.HasPrefix(job.AgentLabel, "mwr-") && !strings.HasPrefix(job.JobID, "mwr-") {
+		if !isRestartGateReviewer(job.HubActiveJob) {
 			continue
 		}
-		state := restartGateReviewerState{reviewer: restartGateReviewer{Job: job.JobID, Host: job.Node}}
-		if started, err := time.Parse(time.RFC3339, job.StartedAt); err == nil {
-			age := max(now.Sub(started), 0)
-			seconds := int64(age / time.Second)
-			state.reviewer.AgeSeconds = &seconds
-			state.overdue = age > restartGateReviewerLimit
+		seen[job.JobID] = struct{}{}
+		reviewers = append(reviewers, restartGateReviewerFor(job.HubActiveJob, job.Node, now))
+	}
+	for machineID, node := range h.nodes {
+		if node.state != "connected" || !node.activeReported {
+			continue
 		}
-		reviewers = append(reviewers, state)
+		for jobID, active := range node.activeJobs {
+			if _, indexed := h.jobs[jobID]; indexed {
+				continue
+			}
+			if _, alreadySeen := seen[jobID]; alreadySeen || !isRestartGateReviewer(active) {
+				continue
+			}
+			seen[jobID] = struct{}{}
+			reviewers = append(reviewers, restartGateReviewerFor(active, machineID, now))
+		}
 	}
 	sort.Slice(reviewers, func(i, j int) bool { return reviewers[i].reviewer.Job < reviewers[j].reviewer.Job })
 	return reviewers
+}
+
+func isRestartGateReviewer(job HubActiveJob) bool {
+	return job.Role == reviewerRole || strings.HasPrefix(job.AgentLabel, "mwr-") || strings.HasPrefix(job.JobID, "mwr-")
+}
+
+func restartGateReviewerFor(job HubActiveJob, host string, now time.Time) restartGateReviewerState {
+	state := restartGateReviewerState{reviewer: restartGateReviewer{Job: job.JobID, Host: host}}
+	if started, err := time.Parse(time.RFC3339, job.StartedAt); err == nil {
+		age := max(now.Sub(started), 0)
+		seconds := int64(age / time.Second)
+		state.reviewer.AgeSeconds = &seconds
+		state.overdue = age > restartGateReviewerLimit
+	}
+	return state
 }
 
 func runHubRestartGateCLI(args []string, stdout, stderr io.Writer, deps hubCLIDeps) int {
@@ -184,12 +228,17 @@ func readHubRestartGate(deps hubCLIDeps) (restartGateResult, error) {
 	}
 	decoder := json.NewDecoder(response.Body)
 	if decoder.Decode(&result) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF ||
-		result.ExecutingSpawns == nil || result.LiveReviewers == nil || result.OverdueReviewer == nil {
+		result.ExecutingSpawns == nil || result.LiveReviewers == nil || result.OverdueReviewer == nil ||
+		result.UnreportedNodes == nil || result.Offline == nil {
 		return result, fmt.Errorf("invalid hub response")
 	}
-	wait := len(result.ExecutingSpawns) != 0 || len(result.LiveReviewers) != 0
+	wait := len(result.ExecutingSpawns) != 0 || len(result.LiveReviewers) != 0 || len(result.UnreportedNodes) != 0
 	if (wait && result.Decision != "wait") || (!wait && result.Decision != "go") {
 		return result, fmt.Errorf("invalid hub decision")
+	}
+	if (len(result.UnreportedNodes) != 0 && result.Reason != "nodes_unreported") ||
+		(len(result.UnreportedNodes) == 0 && result.Reason != "") {
+		return result, fmt.Errorf("invalid hub decision reason")
 	}
 	return result, nil
 }
@@ -197,6 +246,15 @@ func readHubRestartGate(deps hubCLIDeps) (restartGateResult, error) {
 func printHubRestartGate(out io.Writer, result restartGateResult) error {
 	var text strings.Builder
 	fmt.Fprintln(&text, result.Decision)
+	if result.Reason != "" {
+		fmt.Fprintf(&text, "reason=%q\n", result.Reason)
+	}
+	for _, node := range result.UnreportedNodes {
+		fmt.Fprintf(&text, "unreported_node machine=%q\n", node)
+	}
+	for _, node := range result.Offline {
+		fmt.Fprintf(&text, "offline machine=%q\n", node)
+	}
 	for _, spawn := range result.ExecutingSpawns {
 		fmt.Fprintf(&text, "executing_spawn request_id=%q job=%q host=%q state=%q deadline=%s\n",
 			spawn.RequestID, spawn.Job, spawn.Host, spawn.State, spawn.Deadline.Format(time.RFC3339Nano))
