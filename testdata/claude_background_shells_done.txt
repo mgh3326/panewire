@@ -1,4 +1,3 @@
 ordinary output
 ✻ Churned for 2m 9s · done 1:25 PM · 2 shells still running
-⏵⏵ bypass permissions on · PR #1003 · 2 shells · ↓ to manage
 ❯

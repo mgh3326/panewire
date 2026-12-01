@@ -504,21 +504,25 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		if err != nil {
 			screen = "screen unavailable"
 		}
+		expiredShellCount := 0
 		if agent.Harness == "claude" {
-			if count, found := claudeRunningShells(nodeScreenTail(nodeScreenPlain(screen), 4)); found && now.Sub(time.UnixMilli(since)) <= stallBackgroundShellLimit {
+			if count, found := claudeRunningShells(nodeScreenTail(nodeScreenPlain(screen), 3)); found && now.Sub(time.UnixMilli(since)) <= stallBackgroundShellLimit {
 				m.logger.Info("stall safety kept pane waiting on background shells", "job", job.JobID, "pane", agent.PaneID, "reason", "background_shells", "shells", count)
 				cancel()
 				continue
 			} else if found {
-				screen += fmt.Sprintf("\n[stall reason: %d background shells still running for more than 6h]", count)
+				expiredShellCount = count
 			}
 		}
 		explanation, err := m.explain(readCtx, agent.PaneID)
 		if err != nil {
 			explanation = "herdr explanation unavailable"
 		}
+		stop, quota := m.detect(readCtx, job.JobID, agent, screen, explanation, now)
 		cancel()
-		stop, quota := m.detect(ctx, job.JobID, agent, screen, explanation, now)
+		if expiredShellCount > 0 {
+			screen += fmt.Sprintf("\n[stall reason: %d background shells still running for more than 6h]", expiredShellCount)
+		}
 		details, err := json.Marshal(stallSafetyDetails{Job: job, Agent: agent, Stop: stop, Quota: quota, Attempt: attempt, Observed: now})
 		if err != nil {
 			return err
@@ -530,22 +534,28 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 	return m.drain(ctx, now)
 }
 
-// claudeRunningShells recognizes Claude Code's running-shell marker only in
-// the bottom two screen rows, where its turn and footer status are rendered.
+// claudeRunningShells recognizes complete Claude Code running-shell markers
+// only in the bottom footer rows, where its turn and footer status are rendered.
 func claudeRunningShells(screen string) (int, bool) {
 	lines := strings.Split(strings.TrimRight(screen, "\n"), "\n")
-	start := len(lines) - 2
+	start := len(lines) - 3
 	if start < 0 {
 		start = 0
 	}
 	for _, line := range lines[start:] {
-		for _, rest := range strings.Split(line, "· ")[1:] {
-			var count int
-			if n, _ := fmt.Sscanf(rest, "%d shells still running", &count); n == 1 && count > 0 {
-				return count, true
+		segments := strings.Split(line, "· ")[1:]
+		for i, segment := range segments {
+			if strings.HasSuffix(segment, " shells still running") {
+				count, err := strconv.Atoi(strings.TrimSuffix(segment, " shells still running"))
+				if err == nil && count > 0 {
+					return count, true
+				}
 			}
-			if n, _ := fmt.Sscanf(rest, "%d shells · ↓ to manage", &count); n == 1 && count > 0 {
-				return count, true
+			if i+1 < len(segments) && strings.HasSuffix(segment, " shells ") && strings.HasPrefix(segments[i+1], "↓ to manage") {
+				count, err := strconv.Atoi(strings.TrimSuffix(segment, " shells "))
+				if err == nil && count > 0 {
+					return count, true
+				}
 			}
 		}
 	}
