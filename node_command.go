@@ -313,10 +313,46 @@ func nodeLadderFenceFields(raw json.RawMessage) bool {
 		if isJSONNull(value) || json.Unmarshal(value, &requestOnly) != nil || !requestOnly {
 			return false
 		}
+		// The map and the typed decoder keep the last value of a repeated
+		// name, which could silently select a different K or request_only.
+		if nodeCommandRepeatedField(raw) {
+			return false
+		}
 	}
 	return nodeCommandHasFields(raw, []string{"request_id", "job", "node", "epoch", "attempt", "pane_id", "request_only"}) ||
 		nodeCommandHasFields(raw, []string{"request_id", "job", "node", "epoch", "attempt", "pane_id"}) ||
 		nodeCommandHasFields(raw, []string{"request_id"})
+}
+
+// nodeCommandRepeatedField reports whether raw's top-level object names a
+// field more than once. Only the extended fence shape consults it, so the
+// legacy decoders keep their existing behavior.
+func nodeCommandRepeatedField(raw json.RawMessage) bool {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := decoder.Token(); err != nil || tok != json.Delim('{') {
+		return true
+	}
+	seen := make(map[string]bool)
+	for decoder.More() {
+		tok, err := decoder.Token()
+		if err != nil {
+			return true
+		}
+		name, ok := tok.(string)
+		if !ok || seen[name] {
+			return true
+		}
+		seen[name] = true
+		var value json.RawMessage
+		if decoder.Decode(&value) != nil {
+			return true
+		}
+	}
+	if tok, err := decoder.Token(); err != nil || tok != json.Delim('}') {
+		return true
+	}
+	var trailing any
+	return decoder.Decode(&trailing) != io.EOF
 }
 
 // nodeCommandHasFields reports whether raw is an object holding exactly the

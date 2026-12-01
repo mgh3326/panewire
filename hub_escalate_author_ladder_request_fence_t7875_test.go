@@ -38,14 +38,15 @@ func requestFenceArgs() nodeLadderFenceArgs {
 }
 
 type requestFenceSend struct {
-	state string
-	sent  bool
+	state    string
+	sent     bool
+	admitted bool
 }
 
 func sendRequestFenceAsync(h *HubServer, queue chan<- requestFenceSend) {
 	go func() {
-		_, _, state, sent := h.sendNodeCommandLadderFence(context.Background(), "machine-a", requestFenceArgs())
-		queue <- requestFenceSend{state: state, sent: sent}
+		_, _, state, sent, admitted := h.sendNodeCommandLadderFence(context.Background(), "machine-a", requestFenceArgs())
+		queue <- requestFenceSend{state: state, sent: sent, admitted: admitted}
 	}()
 }
 
@@ -147,8 +148,22 @@ func TestHubLadderRequestFenceExtensionIsPerConnection(t *testing.T) {
 		t.Fatal("the downgraded connection received a frame")
 	}
 	// The production selection path refuses too.
-	if _, ok := h.fenceLadderCloseRequest(t.Context(), closeOpJob, requestFenceBound()); ok {
+	if _, dispatch := h.fenceLadderCloseRequest(t.Context(), closeOpJob, requestFenceBound()); dispatch.selected {
 		t.Fatal("the request fence was selected for a downgraded connection")
+	}
+}
+
+// A frame admitted before the caller's deadline is possibly delivered: the
+// dispatch reports it selected but unresolved, never unsupported.
+func TestHubLadderRequestFenceAdmittedButUnansweredIsUnresolved(t *testing.T) {
+	h := hubLadderRequestFenceServer(t)
+	agent, _ := hubWriterPipe(t)
+	h.connect("machine-a", "v", "addr", agent, true, []string{hubCapabilityLadderRecovery})
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	verdict, dispatch := h.fenceLadderCloseRequest(ctx, closeOpJob, requestFenceBound())
+	if !dispatch.selected || dispatch.resolved || verdict.answered {
+		t.Fatalf("verdict=%+v dispatch=%+v, want selected and unresolved", verdict, dispatch)
 	}
 }
 

@@ -294,15 +294,40 @@ func (r nodeLadderRecord) sameKey(other nodeLadderRecord) bool {
 	return r.Job == other.Job && r.Node == other.Node && r.Epoch == other.Epoch && r.Attempt == other.Attempt && r.PaneID == other.PaneID
 }
 
+// validRequestIndex reports a request index a fence or a close may use: the
+// legacy empty state, or the request-only tombstone (hk 7875). Any other
+// state is an unreadable entry, never a usable binding.
+func (r nodeLadderRecord) validRequestIndex() bool {
+	return r.State == "" || r.State == nodeLadderFenced
+}
+
+// validLadderVerdict reports a stored K record that names binding and holds a
+// state the journal may keep. A parseable record under K's name that names
+// another K, or a malformed state, is unreadable, never a verdict.
+func (r nodeLadderRecord) validLadderVerdict(binding nodeLadderRecord) bool {
+	if !r.sameKey(binding) {
+		return false
+	}
+	switch r.State {
+	case nodeLadderClosing, nodeLadderClosed, nodeLadderGone, nodeLadderUnknown, nodeLadderFenced:
+		return true
+	}
+	return false
+}
+
 // bindRequest records which K a request id names, or reports that it already
 // names another one. It returns the stored record so a caller sees a request
-// tombstone an earlier request-scoped fence wrote.
+// tombstone an earlier request-scoped fence wrote. A stored state outside the
+// index schema is a journal error, not a usable binding.
 func (s *ladderStore) bindRequest(id string, binding nodeLadderRecord) (stored nodeLadderRecord, ok bool, err error) {
 	found, err := s.read(ladderRequestName(id), &stored)
 	if err != nil {
 		return stored, false, err
 	}
 	if found {
+		if !stored.validRequestIndex() {
+			return stored, false, errors.New("unreadable ladder request record")
+		}
 		return stored, stored.sameKey(binding), nil
 	}
 	if err := s.write(ladderRequestName(id), binding); err != nil {

@@ -147,6 +147,8 @@ func (client *HubClient) nodeLadderFence(_ context.Context, args nodeLadderFence
 		case !found:
 			// No K to fence: the request id was never seen and names none.
 			return nil, "invalid_args"
+		case !request.validRequestIndex():
+			return nil, "journal_failed"
 		}
 		binding = request
 	} else {
@@ -167,6 +169,11 @@ func (client *HubClient) nodeLadderFence(_ context.Context, args nodeLadderFence
 		return nil, "journal_failed"
 	}
 	if found {
+		// The filename is not proof of identity: the record must name this K
+		// and hold a state the journal keeps, or the answer is unreadable.
+		if !record.validLadderVerdict(binding) {
+			return nil, "journal_failed"
+		}
 		if record, err = store.settle(name, record); err != nil {
 			return nil, "journal_failed"
 		}
