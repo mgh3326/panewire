@@ -1,9 +1,12 @@
 package fleet
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/quota/shared"
 )
 
 func devinPaidWeeklyInputs(weekly *float64, free *admissionFree) admissionInputs {
@@ -49,29 +52,62 @@ func TestDevinFreeRungAdmitsBelowPaidWeeklyCutoff_hk7958(t *testing.T) {
 	}
 }
 
-func TestDevinFreeRungIgnoresMissingOrStalePaidWeeklyBucket_hk7958(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		weekly *float64
-	}{
-		{name: "missing"},
-		// Stale paid observations are omitted from admission inputs by the
-		// freshness boundary; the current free-bucket state remains available.
-		{name: "stale"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			in := devinPaidWeeklyInputs(tc.weekly, &admissionFree{State: "available"})
-			d := in.judge(admissionRequest{Profile: "devin-swe2-medium", Effort: "medium", Role: "implementer"})
-			if !d.OK || d.Exit != gateAdmitted {
-				t.Fatalf("free rung with %s paid weekly reading must retain today's admission: %+v", tc.name, d)
-			}
-		})
+func TestDevinFreeRungIgnoresMissingPaidWeeklyBucket_hk7958(t *testing.T) {
+	in := devinPaidWeeklyInputs(nil, &admissionFree{State: "available"})
+	d := in.judge(admissionRequest{Profile: "devin-swe2-medium", Effort: "medium", Role: "implementer"})
+	if !d.OK || d.Exit != gateAdmitted {
+		t.Fatalf("free rung with a missing paid weekly bucket must retain today's admission: %+v", d)
 	}
 
 	reset := switchNow.Add(2 * time.Hour)
-	in := devinPaidWeeklyInputs(nil, &admissionFree{State: "exhausted", Reset: &reset})
-	d := in.judge(admissionRequest{Profile: "devin-swe2-medium", Effort: "medium", Role: "implementer"})
+	in = devinPaidWeeklyInputs(nil, &admissionFree{State: "exhausted", Reset: &reset})
+	d = in.judge(admissionRequest{Profile: "devin-swe2-medium", Effort: "medium", Role: "implementer"})
 	if d.OK || d.Exit != gateBlocked || !strings.HasPrefix(d.Reason, "free limit exceeded until ") {
 		t.Fatalf("free bucket exhaustion must still refuse the free rung: %+v", d)
 	}
+}
+
+func devinAccountGate(t *testing.T, observation *shared.Observation) *App {
+	t.Helper()
+	a, _, _ := switchApp(t, gateModeNative, observation, Result{Code: 99})
+	a.BenchCatalog = func(context.Context) ([]CatalogRow, error) {
+		return []CatalogRow{
+			{Profile: "devin-swe2-medium", Effort: "medium", ModelID: "swe-2-medium", Pool: "devin", Grade: "A", Gate: defaultGate},
+			{Profile: "devin-ds41", Effort: "high", ModelID: "deepseek-v4-1-flash-high", Pool: "devin", Grade: "A+", Gate: defaultGate},
+		}, nil
+	}
+	return a
+}
+
+func TestDevinAccountGateUsesPerWindowFreshness_hk7958(t *testing.T) {
+	request := QuotaRequest{Profile: "devin-swe2-medium", Effort: "medium", Role: "implementer", AccountKey: "devin:0123456789abcdef"}
+	free := &shared.FreeBucket{State: shared.FreeAvailable}
+
+	t.Run("expired weekly bucket leaves free bucket available", func(t *testing.T) {
+		reset := switchNow.Add(-time.Minute)
+		observation := &shared.Observation{
+			Kind: shared.KindAuto, MeasuredAt: switchNow.Add(-time.Minute), FreeBucket: free,
+			Buckets: []shared.Bucket{{Window: "7d", UsedPct: 100, Scope: "account", ResetsAt: &reset}},
+		}
+		a := devinAccountGate(t, observation)
+		if _, err := a.Quota.Gate(context.Background(), request); err != nil {
+			t.Fatalf("stale paid weekly value must not block the available free bucket: %v", err)
+		}
+	})
+
+	t.Run("expired short window does not mask exhausted weekly bucket", func(t *testing.T) {
+		staleReset, weeklyReset := switchNow.Add(-time.Minute), switchNow.Add(5*24*time.Hour)
+		observation := &shared.Observation{
+			Kind: shared.KindAuto, MeasuredAt: switchNow.Add(-time.Minute), FreeBucket: free,
+			Buckets: []shared.Bucket{
+				{Window: "5h", UsedPct: 10, Scope: "account", ResetsAt: &staleReset},
+				{Window: "7d", UsedPct: 100, Scope: "account", ResetsAt: &weeklyReset},
+			},
+		}
+		a := devinAccountGate(t, observation)
+		_, err := a.Quota.Gate(context.Background(), request)
+		if err == nil || !strings.Contains(err.Error(), "quota exhausted window=7d cutoff=99") {
+			t.Fatalf("fresh exhausted paid weekly bucket must refuse despite an expired short window: %v", err)
+		}
+	})
 }

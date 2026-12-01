@@ -433,6 +433,12 @@ func admissionAuto(x *shared.Observation, pool, key string, now time.Time, ttl t
 		if b.ResetsAt != nil {
 			if !b.ResetsAt.After(now) {
 				if !anyAge {
+					if pool == "devin" {
+						// Devin's free bucket and each paid window have distinct
+						// freshness. Keep usable data from this observation even
+						// when another paid window has passed its reset (hk 7958).
+						continue
+					}
 					return admissionReading{}, false
 				}
 				bucket.Used = admissionPct(0)
