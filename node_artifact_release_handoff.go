@@ -232,7 +232,7 @@ func superviseReleaseFromCLI(ctx context.Context, store *releaseArtifactStore, m
 	}
 	defer unlock()
 	supervisor := releaseSupervisor{store: store, services: enrolledReleaseServices{store: store, runner: runReleaseManager}}
-	var recheck func(*releaseHostIntent) error
+	var recheck func(*releaseHostIntent) releaseArmGate
 	if mode == "handoff" {
 		ack := os.NewFile(releaseHandoffAckFD, "release-activation-ack")
 		defer ack.Close()
@@ -245,18 +245,24 @@ func superviseReleaseFromCLI(ctx context.Context, store *releaseArtifactStore, m
 		if err != nil || len(raw) > releaseConfigLimit || !decodeNodeCommandStrict(raw, &handoff) || handoff.Grant != intent.Grant {
 			return ExitConditionInvalid
 		}
-		recheck = func(i *releaseHostIntent) error {
+		recheck = func(i *releaseHostIntent) releaseArmGate {
 			if i.Grant != handoff.Grant {
-				return errors.New("prepared attempt changed")
+				return releaseArmUnavailable
 			}
 			current, err := loadNodeReleaseEnrollment()
-			if err != nil || !current.Accept || current.Store != store.root || !slices.Equal(current.Services, i.Services) {
-				return errors.New("release acceptance changed before arming")
+			if err != nil {
+				return releaseArmUnavailable
+			}
+			if !current.Accept {
+				return releaseArmDisabled
+			}
+			if current.Store != store.root || !slices.Equal(current.Services, i.Services) {
+				return releaseArmRosterChanged
 			}
 			if handoff.ReviewerCapped {
 				i.Events = append(i.Events, releaseActivationEvent{Kind: "node.release.reviewer_wait_elapsed", At: store.now().UTC()})
 			}
-			return nil
+			return releaseArmEligible
 		}
 		supervisor.boundary = func(point string) error {
 			if point == string(releaseArmed) {

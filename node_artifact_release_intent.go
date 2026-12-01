@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -141,12 +142,15 @@ func (s *releaseArtifactStore) stagedPredecessorPath(intent releaseHostIntent) s
 func (s *releaseArtifactStore) selectorState(intent releaseHostIntent) releaseSelectorState {
 	root, err := os.OpenRoot(s.root)
 	if err != nil {
-		return releaseSelectorUnknown
+		return releaseSelectorUnreadable
 	}
 	defer root.Close()
 	path, err := root.Readlink(releaseHostSelector)
 	if err != nil {
-		return releaseSelectorUnknown
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.EINVAL) {
+			return releaseSelectorUnknown
+		}
+		return releaseSelectorUnreadable
 	}
 	switch path {
 	case intent.PreviousLink:
@@ -163,8 +167,15 @@ func (s *releaseArtifactStore) selectorState(intent releaseHostIntent) releaseSe
 	}
 }
 
-func (s *releaseArtifactStore) verifyReleasePredecessor(intent releaseHostIntent) bool {
-	return verifyReleaseArtifactFile(s.stagedPredecessorPath(intent), intent.Predecessor) == nil
+func releaseExecutableObservation(err error) releaseExecutableProof {
+	if err == nil {
+		return releaseExecutableVerified
+	}
+	var access *os.PathError
+	if errors.As(err, &access) && !errors.Is(err, fs.ErrNotExist) {
+		return releaseExecutableUnreadable
+	}
+	return releaseExecutableInvalid
 }
 
 func (s *releaseArtifactStore) switchReleaseSelector(ctx context.Context, intent releaseHostIntent, from, to releaseSelectorState) error {
@@ -178,7 +189,7 @@ func (s *releaseArtifactStore) switchReleaseSelector(ctx context.Context, intent
 			return err
 		}
 	} else {
-		if !s.verifyReleasePredecessor(intent) {
+		if err := verifyReleaseArtifactFile(s.stagedPredecessorPath(intent), intent.Predecessor); err != nil {
 			return errors.New("staged release predecessor cannot be verified")
 		}
 		digest, size, err := releaseExecutableDigest(ctx, filepath.Join(s.root, link))

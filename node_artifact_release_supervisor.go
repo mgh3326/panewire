@@ -26,6 +26,7 @@ type releaseSupervisor struct {
 	store    *releaseArtifactStore
 	services releaseServiceController
 	boundary func(string) error
+	arm      func(*releaseHostIntent) releaseArmGate
 }
 
 func (s releaseSupervisor) checkpoint(intent *releaseHostIntent, phase releaseActivationPhase, event string) error {
@@ -59,7 +60,7 @@ func (s releaseSupervisor) afterBoundary(name string) error {
 // run holds the host mutation lock through settlement. Resume passes no
 // start callback. The only way to switch from a prepared, old selector is a
 // live handoff that rechecks admission under all enrollment fences.
-func (s releaseSupervisor) run(ctx context.Context, start func(*releaseHostIntent) error) error {
+func (s releaseSupervisor) run(ctx context.Context, start func(*releaseHostIntent) releaseArmGate) error {
 	_, unlock, err := tryArtifactStoreLock(filepath.Join(s.store.releaseDir(), releaseHostLockFile))
 	if err != nil {
 		return err
@@ -68,7 +69,7 @@ func (s releaseSupervisor) run(ctx context.Context, start func(*releaseHostInten
 	return s.runLocked(ctx, start)
 }
 
-func (s releaseSupervisor) runLocked(ctx context.Context, start func(*releaseHostIntent) error) error {
+func (s releaseSupervisor) runLocked(ctx context.Context, start func(*releaseHostIntent) releaseArmGate) error {
 	intent, err := s.store.hostIntent()
 	if err != nil || intent == nil {
 		return err
@@ -76,11 +77,7 @@ func (s releaseSupervisor) runLocked(ctx context.Context, start func(*releaseHos
 	if intent.Phase == releaseStaged {
 		return nil
 	}
-	if intent.Phase == releasePrepared && start != nil {
-		if err := s.startTrial(ctx, intent, start); err != nil {
-			return err
-		}
-	}
+	s.arm = start
 	for intent.Phase != releaseTerminal && intent.Phase != releaseRecoveryBlocked {
 		wait, err := s.advance(ctx, intent)
 		if err != nil {
@@ -99,48 +96,41 @@ func (s releaseSupervisor) runLocked(ctx context.Context, start func(*releaseHos
 	return nil
 }
 
-func (s releaseSupervisor) startTrial(ctx context.Context, intent *releaseHostIntent, recheck func(*releaseHostIntent) error) error {
-	if s.store.selectorState(*intent) != releaseSelectorPrevious || !s.store.verifyReleasePredecessor(*intent) {
-		return s.checkpoint(intent, releaseRecoveryBlocked, "node.release.recovery_blocked")
-	}
-	if err := recheck(intent); err != nil {
-		return s.checkpoint(intent, releaseTerminal, "node.release.deferred")
-	}
-	intent.TrialUntil = s.store.now().UTC().Add(releaseSupervisorTrialBudget)
-	if err := s.checkpoint(intent, releaseArmed, ""); err != nil {
-		return err
-	}
-	if err := s.store.switchReleaseSelector(ctx, *intent, releaseSelectorPrevious, releaseSelectorTarget); err != nil {
-		// A directory sync can fail after rename. Recovery uses the actual
-		// selector before deciding whether to cancel or initiate rollback.
-		return err
-	}
-	return s.afterBoundary("forward_switch")
-}
-
-func (s releaseSupervisor) advance(ctx context.Context, intent *releaseHostIntent) (wait bool, err error) {
+func (s *releaseSupervisor) advance(ctx context.Context, intent *releaseHostIntent) (wait bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	observed := releaseRecoveryObservation{
-		Selector: s.store.selectorState(*intent), PredecessorVerified: s.store.verifyReleasePredecessor(*intent),
+		Selector:    s.store.selectorState(*intent),
+		Predecessor: releaseExecutableObservation(verifyReleaseArtifactFile(s.store.stagedPredecessorPath(*intent), intent.Predecessor)),
 	}
-	observedServices := false
-	if intent.Phase == releaseArmed || intent.Phase == releaseTrial || intent.Phase == releaseRollback || intent.Phase == releaseRollbackLocal {
+	if intent.Phase == releasePrepared && s.arm != nil {
+		observed.Handoff = true
+		if observed.Selector == releaseSelectorPrevious && observed.Predecessor == releaseExecutableVerified {
+			observed.ArmGate = s.arm(intent)
+		}
+		// A later pass recovers the saved attempt. It has no live handoff.
+		s.arm = nil
+	}
+	if observed.Predecessor == releaseExecutableVerified &&
+		(intent.Phase == releaseTrial && observed.Selector == releaseSelectorTarget ||
+			(intent.Phase == releaseRollback || intent.Phase == releaseRollbackLocal) && observed.Selector == releaseSelectorPrevious) {
+		observed.RestartJournaled = intent.RestoreRestart
+		observed.RestartFailed = intent.RestoreFailed
+		if intent.Phase == releaseTrial {
+			observed.RestartJournaled = intent.TrialRestart
+			observed.RestartFailed = intent.TrialFailed
+		}
 		proof, err := s.services.Observe(ctx, *intent)
 		if err == nil {
-			observedServices = true
 			observed.Trial, observed.Rollback = proof.Trial, proof.Rollback
-		}
-		if intent.TrialFailed {
-			observed.Trial = releaseHealthFailed
-		}
-		if intent.RestoreFailed {
-			observed.Rollback = releaseHealthFailed
 		}
 	}
 	step := releaseRecoveryDecision(intent.Phase, observed, s.store.now().UTC(), intent.TrialUntil, intent.RollbackUntil)
 	if step.Phase != intent.Phase || step.Event != "" {
+		if step.Phase == releaseArmed {
+			intent.TrialUntil = s.store.now().UTC().Add(releaseSupervisorTrialBudget)
+		}
 		if step.Phase == releaseRollback {
 			intent.RollbackUntil = s.store.now().UTC().Add(releaseSupervisorRollbackBudget)
 		}
@@ -149,21 +139,21 @@ func (s releaseSupervisor) advance(ctx context.Context, intent *releaseHostInten
 		}
 	}
 	switch step.Action {
+	case releaseSwitch:
+		if err := s.store.switchReleaseSelector(ctx, *intent, releaseSelectorPrevious, releaseSelectorTarget); err != nil {
+			// A rename may have landed before a directory sync error.
+			return false, err
+		}
+		return false, s.afterBoundary("forward_switch")
 	case releaseRestore:
 		if err := s.store.switchReleaseSelector(ctx, *intent, releaseSelectorTarget, releaseSelectorPrevious); err != nil {
 			return false, err
 		}
 		return false, s.afterBoundary("rollback_switch")
-	case releaseProbeTrial:
-		if observedServices && observed.Trial == releaseHealthPending && !intent.TrialRestart {
-			return false, s.restart(ctx, intent, true)
-		}
-		return true, nil
-	case releaseProbeRollback:
-		if observedServices && !intent.RestoreRestart {
-			return false, s.restart(ctx, intent, false)
-		}
-		return true, nil
+	case releaseRestartTrial:
+		return false, s.restart(ctx, intent, true)
+	case releaseRestartRollback:
+		return false, s.restart(ctx, intent, false)
 	default:
 		return step.Action == releaseWait, nil
 	}
@@ -191,7 +181,7 @@ func (s releaseSupervisor) restart(ctx context.Context, intent *releaseHostInten
 	if boundaryErr := s.afterBoundary(name); boundaryErr != nil {
 		return boundaryErr
 	}
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if err == nil || errors.Is(err, errReleaseRestartUnconfirmed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return nil
 	}
 	if target {

@@ -34,7 +34,7 @@ func (s releaseCrashServices) load() (releaseCrashEvidence, error) {
 		return releaseCrashEvidence{}, err
 	}
 	defer root.Close()
-	evidence := releaseCrashEvidence{Previous: releaseHealthConfirmed}
+	evidence := releaseCrashEvidence{Trial: releaseHealthPending, Previous: releaseHealthConfirmed}
 	_, err = readPrivateReleaseRecord(root, "fixture-manager.json", releaseConfigLimit, &evidence)
 	return evidence, err
 }
@@ -209,7 +209,7 @@ func TestReleaseActivationCrashChild(t *testing.T) {
 	}, newAttempt: uuid.NewString}
 	fixture := releaseCrashServices{root: root, fail: strings.HasPrefix(boundary, "rollback"), local: boundary == "rollback_local"}
 	s := releaseSupervisor{store: store, services: fixture, boundary: killAt}
-	if err := s.run(t.Context(), func(*releaseHostIntent) error { return nil }); err != nil {
+	if err := s.run(t.Context(), allowReleaseTestArm); err != nil {
 		t.Fatal(err)
 	}
 }

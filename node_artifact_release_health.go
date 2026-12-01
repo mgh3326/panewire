@@ -23,6 +23,8 @@ const (
 	releaseObserveLimit = 12 * time.Second
 )
 
+var errReleaseRestartUnconfirmed = errors.New("release service restart outcome is unconfirmed")
+
 type releaseServiceHealthRecord struct {
 	Grant    ActivationPermit `json:"grant"`
 	Version  string           `json:"version"`
@@ -74,34 +76,59 @@ func (s enrolledReleaseServices) Observe(ctx context.Context, intent releaseHost
 	target := s.store.selectorState(intent) == releaseSelectorTarget
 	if target {
 		version, expected = intent.Grant.Order.Release, filepath.Join(s.store.root, s.store.targetReleaseLink(intent))
-		if verifyReleaseArtifactFile(expected, intent.Candidate) != nil {
-			proof.Trial = releaseHealthFailed
+		if err := verifyReleaseArtifactFile(expected, intent.Candidate); err != nil {
+			if releaseExecutableObservation(err) == releaseExecutableInvalid {
+				proof.Trial = releaseHealthFailed
+			}
 			return proof, nil
 		}
 	} else {
 		// The original immutable path may still be selected. Verify its
 		// bytes against the staged predecessor before accepting the inode.
-		if link, err := activeReleaseExecutable(s.store.root); err == nil {
-			expected = filepath.Join(s.store.root, link)
+		link, err := activeReleaseExecutable(s.store.root)
+		if err != nil {
+			return proof, err
 		}
+		expected = filepath.Join(s.store.root, link)
 		digest, size, err := releaseExecutableDigest(ctx, expected)
-		if err != nil || digest != intent.Predecessor.Digest || size != intent.Predecessor.Size {
+		if err != nil {
+			return proof, err
+		}
+		if digest != intent.Predecessor.Digest || size != intent.Predecessor.Size {
 			proof.Rollback = releaseHealthFailed
 			return proof, nil
 		}
 	}
-	instances := make([]releaseServiceProcess, 0, len(intent.Services))
-	for i, t := range intent.Services {
-		service := releaseManagedService{target: t, selector: selector, run: s.runner}
+	// Sample manager state across the full roster before a pending process
+	// can authorize a restart. A later unit may still have a queued job.
+	instances := make([]releaseServiceProcess, len(intent.Services))
+	inactive := false
+	for i, enrolled := range intent.Services {
+		service := releaseManagedService{target: enrolled, selector: selector, run: s.runner}
 		instance, err := service.process(ctx)
-		if err == nil {
-			instance, err = releaseProcessGeneration(ctx, service, instance)
+		if err != nil {
+			return proof, err
 		}
+		inactive = inactive || instance.PID == 0
+		instances[i] = instance
+	}
+	health := &proof.Rollback
+	if target {
+		health = &proof.Trial
+	}
+	if inactive {
+		*health = releaseHealthInactive
+		return proof, nil
+	}
+	for i, enrolled := range intent.Services {
+		service := releaseManagedService{target: enrolled, selector: selector, run: s.runner}
+		instance, err := releaseProcessGeneration(ctx, service, instances[i])
 		if err != nil {
 			return proof, err
 		}
 		baseline := intent.Baseline[i]
-		if !instance.Ready || instance.PID <= 0 || instance.PID == baseline.PID && instance.Generation == baseline.Generation {
+		if instance.PID == baseline.PID && instance.Generation == baseline.Generation {
+			*health = releaseHealthPending
 			return proof, nil
 		}
 		matches, err := releaseProcessMatches(ctx, service, instance.PID, expected)
@@ -109,17 +136,13 @@ func (s enrolledReleaseServices) Observe(ctx context.Context, intent releaseHost
 			return proof, err
 		}
 		if !matches {
-			if target {
-				proof.Trial = releaseHealthFailed
-			} else if intent.RestoreRestart || intent.Phase == releaseRollbackLocal {
-				proof.Rollback = releaseHealthFailed
-			}
+			*health = releaseHealthWrongExecutable
 			return proof, nil
 		}
-		if !releaseLocalReadiness(ctx, t.Socket, instance.PID) {
+		if !instance.Ready || !releaseLocalReadiness(ctx, enrolled.Socket, instance.PID) {
 			return proof, nil
 		}
-		instances = append(instances, instance)
+		instances[i] = instance
 	}
 	raw, err := json.Marshal(instances)
 	if err != nil {
@@ -137,11 +160,7 @@ func (s enrolledReleaseServices) Observe(ctx context.Context, intent releaseHost
 			return proof, err
 		}
 	}
-	if target {
-		proof.Trial = result
-	} else {
-		proof.Rollback = result
-	}
+	*health = result
 	return proof, nil
 }
 
@@ -175,17 +194,44 @@ func (s enrolledReleaseServices) Restart(ctx context.Context, intent releaseHost
 	if len(intent.Services) == 0 || len(intent.Services) > releaseMaxServices {
 		return errors.New("invalid release service count")
 	}
-	selector := filepath.Join(s.store.root, releaseHostSelector)
-	failures := make([]error, len(intent.Services))
+	type managerCommand struct {
+		binary string
+		args   []string
+	}
+	commands := make([]managerCommand, 0, len(intent.Services))
+	systemdUnits := make(map[string][]string)
+	for _, target := range intent.Services {
+		if !target.valid() {
+			return errors.New("invalid release service target")
+		}
+		if target.Manager == releaseSystemd {
+			systemdUnits[target.Scope] = append(systemdUnits[target.Scope], target.Name)
+		} else {
+			commands = append(commands, managerCommand{"/bin/launchctl", []string{"kickstart", "-k", target.Scope + "/" + target.Name}})
+		}
+	}
+	for _, scope := range []string{"system", "user"} {
+		if units := systemdUnits[scope]; len(units) != 0 {
+			commands = append(commands, managerCommand{"/usr/bin/systemctl", append([]string{"--" + scope, "restart", "--"}, units...)})
+		}
+	}
+	// Observe validated the entire roster before the restart checkpoint.
+	// Checking jobs again here could see work caused by a sibling unit's
+	// PartOf relationship and skip a restart that has already been journaled.
+	failures := make([]error, len(commands))
 	var restarts sync.WaitGroup
-	for i, target := range intent.Services {
+	for i, command := range commands {
 		restarts.Go(func() {
-			service := releaseManagedService{target: target, selector: selector, run: s.runner}
-			failures[i] = service.restart(ctx)
+			_, failures[i] = s.runner(ctx, command.binary, command.args...)
 		})
 	}
 	restarts.Wait()
-	return errors.Join(failures...)
+	if err := errors.Join(failures...); err != nil {
+		// Command exit does not establish whether the manager finished or
+		// handed work to related units. Reconcile via the next observation.
+		return errors.Join(errReleaseRestartUnconfirmed, err)
+	}
+	return nil
 }
 
 func (s *releaseArtifactStore) readReleaseHealth(name string) *releaseServiceHealthRecord {

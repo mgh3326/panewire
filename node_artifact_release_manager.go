@@ -115,18 +115,6 @@ func (s releaseManagedService) process(ctx context.Context) (releaseServiceProce
 	return s.launchdProcess(string(out))
 }
 
-func (s releaseManagedService) restart(ctx context.Context) error {
-	if _, err := s.process(ctx); err != nil {
-		return err
-	}
-	if s.target.Manager == releaseSystemd {
-		_, err := s.run(ctx, "/usr/bin/systemctl", "--"+s.target.Scope, "restart", "--", s.target.Name)
-		return err
-	}
-	_, err := s.run(ctx, "/bin/launchctl", "kickstart", "-k", s.target.Scope+"/"+s.target.Name)
-	return err
-}
-
 var errReleaseServiceNotFound = errors.New("service manager reports unit not found")
 
 func (s releaseManagedService) systemdProcess(output string) (releaseServiceProcess, error) {
@@ -159,6 +147,9 @@ func (s releaseManagedService) systemdProcess(output string) (releaseServiceProc
 	// A timed-out restart command may have left one queued in the manager.
 	if job, ok := properties["Job"]; !ok || job != "" {
 		return releaseServiceProcess{}, errors.New("systemd unit has no confirmed idle job state")
+	}
+	if properties["ActiveState"] == "" || properties["SubState"] == "" {
+		return releaseServiceProcess{}, errors.New("systemd unit activity state unavailable")
 	}
 	pid, err := strconv.Atoi(properties["MainPID"])
 	if err != nil || pid < 0 || pid > 0 && properties["InvocationID"] == "" {
@@ -202,6 +193,9 @@ func (s releaseManagedService) launchdProcess(output string) (releaseServiceProc
 	}
 	if program != s.selector || !strings.Contains(properties, "abandon process group") {
 		return releaseServiceProcess{}, errReleaseServiceProfile
+	}
+	if state == "" || state == "running" && pidText == "" {
+		return releaseServiceProcess{}, errors.New("launchd process state unavailable")
 	}
 	if pidText == "" {
 		return releaseServiceProcess{}, nil

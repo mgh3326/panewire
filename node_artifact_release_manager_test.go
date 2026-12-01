@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -53,11 +54,14 @@ func TestReleaseLaunchdServiceFixture(t *testing.T) {
 }
 
 func testReleaseServiceManagerCases(t *testing.T, manager releaseServiceManager, scope string) {
-	t.Run("expired_boot", func(t *testing.T) { testReleaseServiceManager(t, manager, scope, false) })
-	t.Run("candidate_exit", func(t *testing.T) { testReleaseServiceManager(t, manager, scope, true) })
+	t.Run("expired_boot", func(t *testing.T) { testReleaseServiceManager(t, manager, scope, false, false) })
+	t.Run("candidate_exit", func(t *testing.T) { testReleaseServiceManager(t, manager, scope, true, false) })
+	if manager == releaseSystemd {
+		t.Run("dependent_live_rollback", func(t *testing.T) { testReleaseServiceManager(t, manager, scope, false, true) })
+	}
 }
 
-func testReleaseServiceManager(t *testing.T, manager releaseServiceManager, scope string, liveTrial bool) {
+func testReleaseServiceManager(t *testing.T, manager releaseServiceManager, scope string, liveTrial, dependent bool) {
 	t.Helper()
 	store, root := releaseArtifactTestStore(t)
 	store.now = time.Now
@@ -93,7 +97,11 @@ func testReleaseServiceManager(t *testing.T, manager releaseServiceManager, scop
 				}
 			}
 		})
-		startReleaseManagerFixture(t, target, selector, watcher)
+		var partOf string
+		if dependent && i == 1 {
+			partOf = targets[0].Name
+		}
+		startReleaseManagerFixture(t, target, selector, watcher, partOf)
 		targets = append(targets, target)
 	}
 	var baseline []releaseServiceProcess
@@ -159,6 +167,24 @@ func testReleaseServiceManager(t *testing.T, manager releaseServiceManager, scop
 		}
 	}
 	first.stop(t)
+
+	if dependent {
+		// Both units must already be active when restart of the first unit
+		// propagates through PartOf to the second unit.
+		args := []string{"--user", "start", "--", targets[0].Name, targets[1].Name}
+		ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+		out, err := exec.CommandContext(ctx, "/usr/bin/systemctl", args...).CombinedOutput()
+		cancel()
+		if err != nil {
+			t.Fatalf("start isolated dependent services: %v %s", err, out)
+		}
+		eventually(t, 25*time.Second, "dependent fixture units running before selector change", func() bool {
+			var err error
+			baseline, err = releaseServiceBaseline(t.Context(), targets, selector)
+			return err == nil
+		})
+		intent.Baseline = baseline
+	}
 
 	// Simulate boot after the forward rename and loss of its supervisor.
 	intent.Phase, intent.TrialUntil, intent.Events = releaseArmed, time.Now().Add(-time.Minute), nil
@@ -250,7 +276,7 @@ func buildReleaseManagerFixture(t *testing.T, path, version string) {
 	}
 }
 
-func startReleaseManagerFixture(t *testing.T, target releaseServiceTarget, selector, watcher string) {
+func startReleaseManagerFixture(t *testing.T, target releaseServiceTarget, selector, watcher, partOf string) {
 	t.Helper()
 	run := func(binary string, args ...string) {
 		t.Helper()
@@ -268,6 +294,9 @@ func startReleaseManagerFixture(t *testing.T, target releaseServiceTarget, selec
 	path := filepath.Join(t.TempDir(), target.Name)
 	if target.Manager == releaseSystemd {
 		unit := "[Service]\nExecStart=" + selector + " daemon " + watcher + " " + target.Socket + "\nKillMode=process\nOOMPolicy=continue\nTimeoutStopSec=60s\n"
+		if partOf != "" {
+			unit = "[Unit]\nPartOf=" + partOf + "\n" + unit
+		}
 		if err := os.WriteFile(path, []byte(unit), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -445,7 +474,8 @@ func TestReleaseSystemdHealthWaitsForTimedOutRestartJob(t *testing.T) {
 		}
 		return []byte(releaseTestSystemdProperties(target.Name, selector, 42, job)), nil
 	}}
-	if err := service.restart(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+	services := enrolledReleaseServices{runner: service.run}
+	if err := services.Restart(t.Context(), releaseHostIntent{Services: []releaseServiceTarget{target}}, true); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("restart = %v, want an ambiguous timeout", err)
 	}
 	if process, err := service.process(t.Context()); err == nil || process.Ready {
@@ -458,36 +488,39 @@ func TestReleaseSystemdHealthWaitsForTimedOutRestartJob(t *testing.T) {
 }
 
 func TestReleaseRestartsFullRosterWithinSharedBudget(t *testing.T) {
-	store, _ := releaseArtifactTestStore(t)
-	selector := filepath.Join(store.root, releaseHostSelector)
 	const rosterSize = 8
 	var intent releaseHostIntent
 	want := make(map[string]bool, rosterSize)
 	for i := range rosterSize {
 		machine := fmt.Sprintf("fixture-%d", i)
 		name := machine + ".service"
-		intent.Services = append(intent.Services, releaseServiceTarget{Manager: releaseSystemd, Scope: "user", Name: name, Machine: machine})
+		scope := "user"
+		if i%2 == 0 {
+			scope = "system"
+		}
+		intent.Services = append(intent.Services, releaseServiceTarget{Manager: releaseSystemd, Scope: scope, Name: name, Machine: machine})
 		want[name] = true
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	dispatched := make(chan string, rosterSize)
 	releaseStops := make(chan struct{})
-	services := enrolledReleaseServices{store: store, runner: func(ctx context.Context, _ string, args ...string) ([]byte, error) {
+	services := enrolledReleaseServices{runner: func(ctx context.Context, _ string, args ...string) ([]byte, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		name := args[len(args)-1]
-		if args[1] == "restart" {
-			dispatched <- name
-			select {
-			case <-releaseStops:
-				return nil, nil
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
+		if args[1] != "restart" {
+			return nil, fmt.Errorf("unexpected manager call %v", args)
 		}
-		return []byte(releaseTestSystemdProperties(name, selector, 42, "")), nil
+		for _, name := range args[3:] {
+			dispatched <- name
+		}
+		select {
+		case <-releaseStops:
+			return nil, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}}
 	done := make(chan error, 1)
 	go func() { done <- services.Restart(ctx, intent, false) }()
@@ -514,4 +547,108 @@ func TestReleaseRestartsFullRosterWithinSharedBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("full roster restart failed: %v", err)
 	}
+}
+
+func TestReleaseRollbackWaitsForLaterSystemdJob(t *testing.T) {
+	testReleaseSystemdRollbackJobs(t, true)
+}
+
+func TestReleaseRollbackDispatchesDependentUnitsTogether(t *testing.T) {
+	testReleaseSystemdRollbackJobs(t, false)
+}
+
+func testReleaseSystemdRollbackJobs(t *testing.T, busyBeforeDispatch bool) {
+	t.Helper()
+	store, intent := prepareReleaseSupervisorFixture(t)
+	intent.Phase, intent.RollbackUntil = releaseRollback, store.now().Add(time.Minute)
+	for _, name := range []string{"fixture-a", "fixture-b"} {
+		intent.Services = append(intent.Services, releaseServiceTarget{Manager: releaseSystemd, Scope: "user", Name: name + ".service", Machine: name})
+		intent.Baseline = append(intent.Baseline, releaseServiceProcess{PID: 1, Generation: "old"})
+	}
+	if err := store.writeHostIntent(intent); err != nil {
+		t.Fatal(err)
+	}
+	selector := filepath.Join(store.root, releaseHostSelector)
+	var mu sync.Mutex
+	var restarted [][]string
+	firstRestart := make(chan struct{})
+	services := enrolledReleaseServices{store: store, runner: func(ctx context.Context, _ string, args ...string) ([]byte, error) {
+		if args[1] == "restart" {
+			mu.Lock()
+			defer mu.Unlock()
+			if args[3] == "fixture-a.service" {
+				close(firstRestart)
+			}
+			restarted = append(restarted, slices.Clone(args[3:]))
+			return nil, errors.New("manager reply lost after accepting restart")
+		}
+		name, job := args[len(args)-1], ""
+		if name == "fixture-b.service" {
+			if busyBeforeDispatch {
+				job = "41"
+			} else {
+				journal, err := store.hostIntent()
+				if err != nil {
+					return nil, err
+				}
+				if journal.RestoreRestart {
+					// PartOf propagates A's restart to B. Its job becomes observable
+					// only after A's command is in flight.
+					select {
+					case <-firstRestart:
+						job = "42"
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+			}
+		}
+		return []byte(releaseTestSystemdProperties(name, selector, 0, job)), nil
+	}}
+	s := releaseSupervisor{store: store, services: services}
+	wait, err := s.advance(t.Context(), &intent)
+	if busyBeforeDispatch {
+		if !wait || err != nil || intent.RestoreRestart || len(restarted) != 0 {
+			t.Fatalf("later queued job consumed restart: wait=%t saved=%t restarts=%v err=%v", wait, intent.RestoreRestart, restarted, err)
+		}
+		busyBeforeDispatch = false
+		wait, err = s.advance(t.Context(), &intent)
+	}
+	if wait || err != nil || !intent.RestoreRestart || intent.RestoreFailed || len(restarted) != 1 ||
+		!slices.Equal(restarted[0], []string{"fixture-a.service", "fixture-b.service"}) {
+		t.Fatalf("dependent roster did not receive one exact scoped restart: restarts=%v intent=(%t,%t) wait=%t err=%v",
+			restarted, intent.RestoreRestart, intent.RestoreFailed, wait, err)
+	}
+	if wait, err := s.advance(t.Context(), &intent); !wait || err != nil || intent.Phase != releaseRollback || len(restarted) != 1 {
+		t.Fatalf("ambiguous restart did not wait for manager evidence: phase=%s restarts=%v wait=%t err=%v", intent.Phase, restarted, wait, err)
+	}
+}
+
+func TestReleaseLocalRollbackFencesPersistentInactiveService(t *testing.T) {
+	store, intent := prepareReleaseSupervisorFixture(t)
+	intent.Phase, intent.RollbackUntil, intent.RestoreRestart = releaseRollbackLocal, store.now().Add(time.Minute), true
+	intent.Events = []releaseActivationEvent{{Kind: "node.release.deferred", At: store.now()}}
+	target := releaseServiceTarget{Manager: releaseSystemd, Scope: "user", Name: "fixture.service", Machine: "fixture-a"}
+	intent.Services = []releaseServiceTarget{target}
+	intent.Baseline = []releaseServiceProcess{{PID: 1, Generation: "old"}}
+	if err := store.writeHostIntent(intent); err != nil {
+		t.Fatal(err)
+	}
+	selector := filepath.Join(store.root, releaseHostSelector)
+	services := enrolledReleaseServices{store: store, runner: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if args[1] != "show" {
+			t.Fatalf("rollback-local unexpectedly dispatched a service command: %q", args)
+		}
+		inactive := strings.NewReplacer("ActiveState=active", "ActiveState=inactive", "SubState=running", "SubState=dead")
+		return []byte(inactive.Replace(releaseTestSystemdProperties(target.Name, selector, 0, ""))), nil
+	}}
+	s := releaseSupervisor{store: store, services: services}
+	if wait, err := s.advance(t.Context(), &intent); !wait || err != nil || intent.Phase != releaseRollbackLocal {
+		t.Fatalf("brief local outage fenced: phase=%s wait=%t err=%v", intent.Phase, wait, err)
+	}
+	store.now = func() time.Time { return intent.RollbackUntil.Add(time.Second) }
+	if wait, err := s.advance(t.Context(), &intent); wait || err != nil || intent.Phase != releaseRecoveryBlocked {
+		t.Fatalf("confirmed inactive service outlasted the deadline without a fence: phase=%s wait=%t err=%v", intent.Phase, wait, err)
+	}
+	checkReleaseSupervisorResult(t, store, releaseSelectorPrevious, "node.release.deferred", "node.release.recovery_blocked")
 }

@@ -18,7 +18,7 @@ func TestReleaseSupervisorRejectsMissingVerifiedPredecessor(t *testing.T) {
 	}
 	services := &releaseSupervisorTestServices{}
 	s := releaseSupervisor{store: store, services: services}
-	if err := s.run(t.Context(), func(*releaseHostIntent) error { return nil }); err != nil {
+	if err := s.run(t.Context(), allowReleaseTestArm); err != nil {
 		t.Fatal(err)
 	}
 	checkReleaseSupervisorResult(t, store, releaseSelectorPrevious, "node.release.recovery_blocked")
@@ -33,6 +33,8 @@ type releaseSupervisorTestServices struct {
 	observeError       error
 	restarts           []bool
 }
+
+func allowReleaseTestArm(*releaseHostIntent) releaseArmGate { return releaseArmEligible }
 
 func (s *releaseSupervisorTestServices) Observe(context.Context, releaseHostIntent) (releaseRecoveryObservation, error) {
 	return releaseRecoveryObservation{Trial: s.trial, Rollback: s.predecessor}, s.observeError
@@ -104,8 +106,8 @@ func TestReleaseSupervisorFinalGuardDefersBeforeSwitch(t *testing.T) {
 	store, _ := prepareReleaseSupervisorFixture(t)
 	services := &releaseSupervisorTestServices{}
 	s := releaseSupervisor{store: store, services: services}
-	if err := s.run(t.Context(), func(*releaseHostIntent) error {
-		return errors.New("work raced the handoff")
+	if err := s.run(t.Context(), func(*releaseHostIntent) releaseArmGate {
+		return releaseArmUnavailable
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +144,7 @@ func TestReleaseSupervisorRestartRecoveryUsesActualSelector(t *testing.T) {
 	} {
 		t.Run(tc.killAt, func(t *testing.T) {
 			store, _ := prepareReleaseSupervisorFixture(t)
-			services := &releaseSupervisorTestServices{predecessor: releaseHealthConfirmed}
+			services := &releaseSupervisorTestServices{trial: releaseHealthPending, predecessor: releaseHealthConfirmed}
 			lost := errors.New("supervisor interrupted at durable boundary")
 			s := releaseSupervisor{store: store, services: services, boundary: func(boundary string) error {
 				if boundary == tc.killAt {
@@ -150,7 +152,7 @@ func TestReleaseSupervisorRestartRecoveryUsesActualSelector(t *testing.T) {
 				}
 				return nil
 			}}
-			if err := s.run(t.Context(), func(*releaseHostIntent) error { return nil }); !errors.Is(err, lost) {
+			if err := s.run(t.Context(), allowReleaseTestArm); !errors.Is(err, lost) {
 				t.Fatalf("supervisor interruption = %v, want injected failure", err)
 			}
 			restarted, err := openReleaseArtifactStore(store.root, store.now)
@@ -171,9 +173,9 @@ func TestReleaseSupervisorRestartRecoveryUsesActualSelector(t *testing.T) {
 
 func TestReleaseSupervisorCandidateExecFailureRestoresHealthyPredecessor(t *testing.T) {
 	store, _ := prepareReleaseSupervisorFixture(t)
-	services := &releaseSupervisorTestServices{failCandidate: true}
+	services := &releaseSupervisorTestServices{trial: releaseHealthPending, failCandidate: true}
 	s := releaseSupervisor{store: store, services: services}
-	if err := s.run(t.Context(), func(*releaseHostIntent) error { return nil }); err != nil {
+	if err := s.run(t.Context(), allowReleaseTestArm); err != nil {
 		t.Fatal(err)
 	}
 	checkReleaseSupervisorResult(t, store, releaseSelectorPrevious,
@@ -185,7 +187,7 @@ func TestReleaseSupervisorCandidateExecFailureRestoresHealthyPredecessor(t *test
 
 func TestReleaseRecoveryDecisionsFenceFailedPredecessor(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	proof := releaseRecoveryObservation{Selector: releaseSelectorPrevious, PredecessorVerified: true, Rollback: releaseHealthFailed}
+	proof := releaseRecoveryObservation{Selector: releaseSelectorPrevious, Predecessor: releaseExecutableVerified, Rollback: releaseHealthFailed}
 	actual := releaseRecoveryDecision(releaseRollback, proof, now, time.Time{}, now.Add(time.Minute))
 	if actual.Action != releaseFence || actual.Event != "node.release.recovery_blocked" {
 		t.Fatalf("failed rollback decision = %+v, want fenced recovery_blocked", actual)
@@ -215,7 +217,7 @@ func TestReleaseSupervisorDoesNotReplayAmbiguousRestart(t *testing.T) {
 
 func TestReleaseRecoveryDecisionsDeferLocalRollbackUntilHubEvidence(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	proof := releaseRecoveryObservation{Selector: releaseSelectorPrevious, PredecessorVerified: true, Rollback: releaseHealthLocal}
+	proof := releaseRecoveryObservation{Selector: releaseSelectorPrevious, Predecessor: releaseExecutableVerified, Rollback: releaseHealthLocal}
 	actual := releaseRecoveryDecision(releaseRollback, proof, now, time.Time{}, now.Add(time.Minute))
 	if actual.Action != releaseWait || actual.Phase != releaseRollbackLocal || actual.Event != "node.release.deferred" {
 		t.Fatalf("local-only rollback decision = %+v, want deferred with permit held", actual)
@@ -224,7 +226,7 @@ func TestReleaseRecoveryDecisionsDeferLocalRollbackUntilHubEvidence(t *testing.T
 
 func TestReleaseLocalRollbackRetriesInconclusiveReadiness(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	proof := releaseRecoveryObservation{Selector: releaseSelectorPrevious, PredecessorVerified: true}
+	proof := releaseRecoveryObservation{Selector: releaseSelectorPrevious, Predecessor: releaseExecutableVerified}
 	deadline := now.Add(-time.Minute)
 	missed := releaseRecoveryDecision(releaseRollbackLocal, proof, now, time.Time{}, deadline)
 	if missed.Phase != releaseRollbackLocal || missed.Action != releaseWait || missed.Event != "" {
@@ -234,6 +236,86 @@ func TestReleaseLocalRollbackRetriesInconclusiveReadiness(t *testing.T) {
 	confirmed := releaseRecoveryDecision(missed.Phase, proof, now, time.Time{}, deadline)
 	if confirmed.Phase != releaseTerminal || confirmed.Action != releaseFinalize || confirmed.Event != "node.release.rolled_back" {
 		t.Fatalf("recovered readiness and confirmation did not settle: %+v", confirmed)
+	}
+}
+
+func TestReleaseRecoveryTransitionTable(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	verified := releaseExecutableVerified
+	old := releaseRecoveryObservation{Selector: releaseSelectorPrevious, Predecessor: verified}
+	target := releaseRecoveryObservation{Selector: releaseSelectorTarget, Predecessor: verified}
+	arm := func(gate releaseArmGate, predecessor releaseExecutableProof) releaseRecoveryObservation {
+		return releaseRecoveryObservation{Selector: releaseSelectorPrevious, Predecessor: predecessor, Handoff: true, ArmGate: gate}
+	}
+	trial := func(health releaseHealth, sent bool) releaseRecoveryObservation {
+		return releaseRecoveryObservation{Selector: releaseSelectorTarget, Predecessor: verified, Trial: health, RestartJournaled: sent}
+	}
+	rollback := func(health releaseHealth, sent bool) releaseRecoveryObservation {
+		return releaseRecoveryObservation{Selector: releaseSelectorPrevious, Predecessor: verified, Rollback: health, RestartJournaled: sent}
+	}
+	fenced := releaseRecoveryStep{releaseRecoveryBlocked, releaseFence, "node.release.recovery_blocked"}
+	cancel := releaseRecoveryStep{releaseTerminal, releaseCancel, "node.release.deferred"}
+	restore := releaseRecoveryStep{releaseRollback, releaseRestore, "node.release.rollback_started"}
+	for _, row := range []struct {
+		name    string
+		phase   releaseActivationPhase
+		proof   releaseRecoveryObservation
+		expired bool
+		want    releaseRecoveryStep
+	}{
+		{"terminal_is_immutable", releaseTerminal, old, true, releaseRecoveryStep{releaseTerminal, releaseWait, ""}},
+		{"unexpected_selector", releaseTrial, releaseRecoveryObservation{Predecessor: verified}, false, fenced},
+		{"unreadable_selector", releaseRollback, releaseRecoveryObservation{Selector: releaseSelectorUnreadable}, true, releaseRecoveryStep{releaseRollback, releaseWait, ""}},
+		{"prepared_target_without_arm", releasePrepared, target, false, fenced},
+		{"prepared_without_live_handoff", releasePrepared, old, false, cancel},
+		{"prepared_profile_unknown", releasePrepared, arm(releaseArmUnavailable, verified), false, cancel},
+		{"prepared_roster_changed", releasePrepared, arm(releaseArmRosterChanged, verified), false, cancel},
+		{"prepared_acceptance_disabled", releasePrepared, arm(releaseArmDisabled, verified), false, cancel},
+		{"prepared_predecessor_unreadable", releasePrepared, arm(releaseArmEligible, releaseExecutableUnreadable), false, cancel},
+		{"prepared_predecessor_invalid", releasePrepared, arm(releaseArmEligible, releaseExecutableInvalid), false, fenced},
+		{"prepared_current_roster_eligible", releasePrepared, arm(releaseArmEligible, verified), false, releaseRecoveryStep{releaseArmed, releaseSwitch, ""}},
+		{"armed_rename_did_not_land", releaseArmed, old, false, cancel},
+		{"armed_target_observed", releaseArmed, target, false, releaseRecoveryStep{releaseTrial, releaseAdvance, "node.release.trial_started"}},
+		{"armed_target_predecessor_unreadable", releaseArmed, releaseRecoveryObservation{Selector: releaseSelectorTarget}, true, releaseRecoveryStep{releaseArmed, releaseWait, ""}},
+		{"armed_target_predecessor_invalid", releaseArmed, releaseRecoveryObservation{Selector: releaseSelectorTarget, Predecessor: releaseExecutableInvalid}, false, fenced},
+		{"trial_wrong_selector", releaseTrial, old, false, fenced},
+		{"trial_process_unknown", releaseTrial, trial(releaseHealthUnknown, false), false, releaseRecoveryStep{releaseTrial, releaseWait, ""}},
+		{"trial_locally_ready_hub_absent", releaseTrial, trial(releaseHealthLocal, true), false, releaseRecoveryStep{releaseTrial, releaseWait, ""}},
+		{"trial_locally_ready_hub_absent_at_deadline", releaseTrial, trial(releaseHealthLocal, true), true, restore},
+		{"trial_process_unknown_at_deadline", releaseTrial, trial(releaseHealthUnknown, true), true, restore},
+		{"trial_failed", releaseTrial, trial(releaseHealthFailed, true), false, restore},
+		{"trial_wrong_executable", releaseTrial, trial(releaseHealthWrongExecutable, true), false, restore},
+		{"trial_start_failed_with_pending_process", releaseTrial, releaseRecoveryObservation{Selector: releaseSelectorTarget, Predecessor: verified, RestartFailed: true, Trial: releaseHealthPending}, false, restore},
+		{"trial_requires_restart", releaseTrial, trial(releaseHealthPending, false), false, releaseRecoveryStep{releaseTrial, releaseRestartTrial, ""}},
+		{"trial_restart_is_ambiguous", releaseTrial, trial(releaseHealthInactive, true), false, releaseRecoveryStep{releaseTrial, releaseWait, ""}},
+		{"trial_hub_confirmed", releaseTrial, trial(releaseHealthConfirmed, true), false, releaseRecoveryStep{releaseTerminal, releaseFinalize, "node.release.installed"}},
+		{"rollback_rename_pending", releaseRollback, target, false, releaseRecoveryStep{releaseRollback, releaseRestore, ""}},
+		{"rollback_rename_expired", releaseRollback, target, true, fenced},
+		{"rollback_manager_inconclusive_at_deadline", releaseRollback, rollback(releaseHealthUnknown, true), true, releaseRecoveryStep{releaseRollback, releaseWait, ""}},
+		{"rollback_requires_restart", releaseRollback, rollback(releaseHealthInactive, false), false, releaseRecoveryStep{releaseRollback, releaseRestartRollback, ""}},
+		{"rollback_restart_is_ambiguous", releaseRollback, rollback(releaseHealthInactive, true), false, releaseRecoveryStep{releaseRollback, releaseWait, ""}},
+		{"rollback_inactive_at_deadline", releaseRollback, rollback(releaseHealthInactive, true), true, fenced},
+		{"rollback_invalid_artifact", releaseRollback, rollback(releaseHealthFailed, true), false, fenced},
+		{"rollback_wrong_executable_before_restart", releaseRollback, rollback(releaseHealthWrongExecutable, false), false, releaseRecoveryStep{releaseRollback, releaseRestartRollback, ""}},
+		{"rollback_wrong_executable_after_restart", releaseRollback, rollback(releaseHealthWrongExecutable, true), false, fenced},
+		{"rollback_restart_failed_with_pending_process", releaseRollback, releaseRecoveryObservation{Selector: releaseSelectorPrevious, Predecessor: verified, RestartFailed: true, Rollback: releaseHealthPending}, false, fenced},
+		{"rollback_ready_without_hub", releaseRollback, rollback(releaseHealthLocal, true), false, releaseRecoveryStep{releaseRollbackLocal, releaseWait, "node.release.deferred"}},
+		{"rollback_local_lost_selector", releaseRollbackLocal, target, false, fenced},
+		{"rollback_local_unknown_process_at_deadline", releaseRollbackLocal, rollback(releaseHealthUnknown, true), true, releaseRecoveryStep{releaseRollbackLocal, releaseWait, ""}},
+		{"rollback_local_healthy_after_deadline", releaseRollbackLocal, rollback(releaseHealthLocal, true), true, releaseRecoveryStep{releaseRollbackLocal, releaseWait, ""}},
+		{"rollback_local_inactive_within_budget", releaseRollbackLocal, rollback(releaseHealthInactive, true), false, releaseRecoveryStep{releaseRollbackLocal, releaseWait, ""}},
+		{"rollback_local_inactive_at_deadline", releaseRollbackLocal, rollback(releaseHealthInactive, true), true, fenced},
+		{"rollback_local_hub_confirmed_after_deadline", releaseRollbackLocal, rollback(releaseHealthConfirmed, true), true, releaseRecoveryStep{releaseTerminal, releaseFinalize, "node.release.rolled_back"}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			until := now.Add(time.Minute)
+			if row.expired {
+				until = now
+			}
+			if got := releaseRecoveryDecision(row.phase, row.proof, now, until, until); got != row.want {
+				t.Fatalf("transition = %+v, want %+v", got, row.want)
+			}
+		})
 	}
 }
 
@@ -249,7 +331,8 @@ func TestReleaseSupervisorRetriesObservationErrorBeforeRestart(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			services := &releaseSupervisorTestServices{observeError: errors.New("manager observation unavailable")}
+			services := &releaseSupervisorTestServices{trial: releaseHealthPending, predecessor: releaseHealthPending,
+				observeError: errors.New("manager observation unavailable")}
 			s := releaseSupervisor{store: store, services: services}
 			if wait, err := s.advance(t.Context(), &intent); !wait || err != nil || len(services.restarts) != 0 {
 				t.Fatalf("failed observation requested restart: wait=%t restarts=%v err=%v", wait, services.restarts, err)
