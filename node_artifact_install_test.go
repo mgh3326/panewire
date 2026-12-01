@@ -293,6 +293,9 @@ func TestArtifactStartupRecoversInstallIntent(t *testing.T) {
 			restarted, err := NewHubClient(HubClientConfig{
 				URL: "ws://127.0.0.1:1", AllowInsecureForTests: true, MachineID: "machine-a", Token: "test-token",
 				SpawnConfigPath: filepath.Join(t.TempDir(), "missing.json"),
+				// Disable the unrelated spawn journal. Its asynchronous
+				// startup can outlive Run and race TempDir cleanup.
+				SpawnJournalDir: os.DevNull,
 				Dial: func(context.Context, string, *websocket.DialOptions) (*websocket.Conn, *http.Response, error) {
 					dialed = true
 					if unlock != nil {
