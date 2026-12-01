@@ -248,6 +248,20 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_last_delivery.delive
 		db.Close()
 		return nil, err
 	}
+	// relay_pane_first_delivery preserves the newest first-delivery timestamp
+	// per pane after the bounded per-event replay ledger prunes old rows.
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS relay_pane_first_delivery (
+	 pane TEXT PRIMARY KEY, delivered_at INTEGER NOT NULL
+	)`); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if _, err := db.Exec(`INSERT INTO relay_pane_first_delivery(pane,delivered_at)
+SELECT pane, MAX(delivered_at) FROM relay_delivered WHERE 1 GROUP BY pane
+ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_first_delivery.delivered_at, excluded.delivered_at)`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	// ROB-1353 keeps its observation sequence and settle candidates in the
 	// node journal.  These tables are deliberately separate from relay_sent:
 	// observation is not durable delivery, and only the existing R21 outbox may

@@ -64,28 +64,31 @@ type stallSafetyConfirmation struct {
 }
 
 type stallSafetyManager struct {
-	state     *stallSafetyState
-	root      string
-	limit     time.Duration
-	now       func() time.Time
-	logger    *slog.Logger
-	lookup    func(context.Context, string) (HubActiveJob, bool)
-	oldJobs   func(context.Context, time.Time) map[string]HubActiveJob
-	hkJob     func(context.Context, string) (map[string]any, error)
-	hkTask    func(context.Context, string) ([]byte, error)
-	session   func(context.Context, string, string) fleet.HarnessSession
-	signalled func(context.Context, HubActiveJob) (string, bool, error)
-	busy      func(context.Context, HubActiveJob, HerdrAgentState) (bool, error)
-	sequence  func(context.Context, string) (int64, string, error)
-	read      func(context.Context, string) (string, error)
-	explain   func(context.Context, string) (string, error)
-	detect    func(context.Context, string, HerdrAgentState, string, string, time.Time) (quotastop.Stop, bool)
-	record    func(context.Context, string, string, string) error
-	act       func(context.Context, stallSafetyExamination, stallSafetyDetails, string, time.Time) (string, error)
+	state        *stallSafetyState
+	root         string
+	limit        time.Duration
+	now          func() time.Time
+	logger       *slog.Logger
+	lookup       func(context.Context, string) (HubActiveJob, bool)
+	oldJobs      func(context.Context, time.Time) map[string]HubActiveJob
+	completedJob func(context.Context, string) (HubActiveJob, bool, error)
+	hkJob        func(context.Context, string) (map[string]any, error)
+	hkTask       func(context.Context, string) ([]byte, error)
+	session      func(context.Context, string, string) fleet.HarnessSession
+	signalled    func(context.Context, HubActiveJob) (string, bool, error)
+	escalated    func(context.Context, HubActiveJob) (bool, error)
+	busy         func(context.Context, HubActiveJob, HerdrAgentState) (bool, error)
+	sequence     func(context.Context, string) (int64, string, error)
+	read         func(context.Context, string) (string, error)
+	explain      func(context.Context, string) (string, error)
+	detect       func(context.Context, string, HerdrAgentState, string, string, time.Time) (quotastop.Stop, bool)
+	record       func(context.Context, string, string, string) error
+	act          func(context.Context, stallSafetyExamination, stallSafetyDetails, string, time.Time) (string, error)
 	// lastAsk is the newest lane event the pane sent its owner lane that asks
 	// for something; lastDelivery is the newest prompt or order delivered to the
 	// job's pane. A worker that asked after its last delivery is waiting.
 	lastAsk      func(context.Context, string, string) (time.Time, bool, error)
+	lastComplete func(context.Context, string, string) (time.Time, bool, error)
 	lastDelivery func(context.Context, HubActiveJob, string) (time.Time, error)
 	// designLane receives every unrecognised stall (--stall-design-lane).
 	designLane string
@@ -151,6 +154,9 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 	m.lastAsk = func(_ context.Context, pane, owner string) (time.Time, bool, error) {
 		return laneOwnerAskAt(q.root, pane, owner)
 	}
+	m.lastComplete = func(_ context.Context, pane, owner string) (time.Time, bool, error) {
+		return laneOwnerCompletionAt(q.root, pane, owner)
+	}
 	m.lastDelivery = func(ctx context.Context, job HubActiveJob, pane string) (time.Time, error) {
 		a := &fleet.App{Jobs: filepath.Join(q.root, "jobs")}
 		last, _, err := a.StallLastDelivery(job.JobID)
@@ -160,7 +166,7 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 		// The pane's last delivery is the newest of the job's own prompts, the
 		// proven prompt submissions to the pane (an owner's answer included) and
 		// the relay deliveries to it.
-		for _, source := range []func(context.Context, string) (time.Time, bool, error){q.store.ProvenDeliveryLastAt, q.store.RelayDeliveredLastAt} {
+		for _, source := range []func(context.Context, string) (time.Time, bool, error){q.store.ProvenDeliveryLastAt, q.store.RelayFirstDeliveredLastAt} {
 			at, ok, err := source(ctx, pane)
 			if err != nil {
 				return time.Time{}, err
@@ -172,6 +178,14 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 		return last, nil
 	}
 	m.oldJobs = q.oldJobsByPane
+	m.completedJob = func(ctx context.Context, pane string) (HubActiveJob, bool, error) {
+		jobs, err := hubIndexFor(q.root).completedJobsByPane(ctx)
+		if err != nil {
+			return HubActiveJob{}, false, err
+		}
+		job, ok := jobs[pane]
+		return job, ok, nil
+	}
 	m.hkJob = q.hk.job
 	m.hkTask = q.hk.task
 	if m.hkJob == nil {
@@ -195,6 +209,11 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 	m.signalled = func(ctx context.Context, job HubActiveJob) (string, bool, error) {
 		a := &fleet.App{Jobs: filepath.Join(q.root, "jobs")}
 		return a.StallAttemptState(job.JobID)
+	}
+	m.escalated = func(ctx context.Context, job HubActiveJob) (bool, error) {
+		a := &fleet.App{Jobs: filepath.Join(q.root, "jobs")}
+		_, _, escalated, err := a.StallAttemptSignals(job.JobID)
+		return escalated, err
 	}
 	m.busy = func(ctx context.Context, job HubActiveJob, agent HerdrAgentState) (bool, error) {
 		a := &fleet.App{Runner: fleet.ExecRunner{Timeout: 5 * time.Second}, HerdrSession: q.session(job.JobID, agent.PaneID)}
@@ -221,6 +240,11 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 		defer idle.mu.Unlock()
 		current, ok := m.lookup(ctx, r.pane)
 		if !ok {
+			if completed, found, err := m.completedJob(ctx, r.pane); err == nil && found && completed.JobID == r.job {
+				current, ok = completed, true
+			}
+		}
+		if !ok {
 			// The examination may belong to a job older than the active
 			// window. hk must still vouch for it before the net acts on it.
 			if old, found := m.oldJobs(ctx, now)[r.pane]; found && old.JobID == r.job && m.vouched(ctx, old, detail.Agent, now, false) {
@@ -234,7 +258,18 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 		if err != nil {
 			return "", err
 		}
-		if signalled {
+		escalated, err := m.escalated(ctx, current)
+		if err != nil {
+			return "", err
+		}
+		if escalated {
+			return "job signalled ESC", nil
+		}
+		completionFound, newOrder, _, err := m.completedTurnOrder(ctx, current, r.pane)
+		if err != nil {
+			return "", err
+		}
+		if (signalled && !completionFound) || (completionFound && !newOrder) {
 			return "job signalled READY or ESC", nil
 		}
 		if attempt != detail.Attempt {
@@ -321,6 +356,25 @@ func (m *stallSafetyManager) askedOwner(ctx context.Context, job HubActiveJob, p
 	return asked.After(delivered), nil
 }
 
+func (m *stallSafetyManager) completedTurnOrder(ctx context.Context, job HubActiveJob, pane string) (found, newOrder bool, orderAt time.Time, err error) {
+	completeAt, found, err := m.lastComplete(ctx, pane, job.OwnerLane)
+	if err != nil {
+		return false, false, time.Time{}, err
+	}
+	if !found && job.LastEventKind == "job.completed" {
+		completeAt, err = time.Parse(time.RFC3339Nano, job.LastEventAt)
+		found = err == nil && !completeAt.IsZero()
+	}
+	if !found {
+		return false, false, time.Time{}, nil
+	}
+	delivered, err := m.lastDelivery(ctx, job, pane)
+	if err != nil {
+		return true, false, time.Time{}, err
+	}
+	return true, delivered.After(completeAt), delivered, nil
+}
+
 // idleMinutes is the whole minutes the pane had been idle when the examination
 // observed it. A detail with no observation time falls back to the limit.
 func (m *stallSafetyManager) idleMinutes(detail stallSafetyDetails, since int64) int {
@@ -362,14 +416,27 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 			if agent.Status == "working" || agent.Status == "unknown" {
 				continue
 			}
-			if !oldRead {
-				old, oldRead = m.oldJobs(ctx, now), true
-			}
-			candidate, found := old[agent.PaneID]
-			if !found || !m.vouched(ctx, candidate, agent, now, true) {
+			if completed, found, err := m.completedJob(ctx, agent.PaneID); err != nil {
 				continue
+			} else if found {
+				_, newOrder, _, err := m.completedTurnOrder(ctx, completed, agent.PaneID)
+				if err == nil && newOrder {
+					job, ok = completed, true
+				}
 			}
-			job, ok = candidate, true
+			if ok {
+				// A completed run is eligible only when a new order reached its
+				// pane after the completed turn.
+			} else {
+				if !oldRead {
+					old, oldRead = m.oldJobs(ctx, now), true
+				}
+				candidate, found := old[agent.PaneID]
+				if !found || !m.vouched(ctx, candidate, agent, now, true) {
+					continue
+				}
+				job, ok = candidate, true
+			}
 		}
 		if !ok || job.OwnerLane == "" {
 			continue
@@ -380,11 +447,25 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 			}
 			continue
 		}
-		attempt, signalled, err := m.signalled(ctx, job)
+		attempt, _, err := m.signalled(ctx, job)
 		if err != nil {
 			continue
 		}
-		if signalled {
+		escalated, err := m.escalated(ctx, job)
+		if err != nil {
+			continue
+		}
+		if escalated {
+			if _, err := m.state.observe(ctx, job.JobID, agent.PaneID, attempt, true, false, 0, now, m.limit); err != nil {
+				return err
+			}
+			continue
+		}
+		completionFound, newOrder, orderAt, err := m.completedTurnOrder(ctx, job, agent.PaneID)
+		if err != nil {
+			continue
+		}
+		if completionFound && !newOrder {
 			if _, err := m.state.observe(ctx, job.JobID, agent.PaneID, attempt, true, false, 0, now, m.limit); err != nil {
 				return err
 			}
@@ -398,7 +479,11 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		if err != nil {
 			continue
 		}
-		due, err := m.state.observe(ctx, job.JobID, agent.PaneID, attempt, false, busy, seq, now, m.limit)
+		startAt := now
+		if completionFound && newOrder {
+			startAt = orderAt
+		}
+		due, err := m.state.observeFrom(ctx, job.JobID, agent.PaneID, attempt, false, busy, seq, now, startAt, m.limit)
 		if err != nil {
 			return err
 		}
@@ -465,7 +550,8 @@ func (m *stallSafetyManager) drain(ctx context.Context, now time.Time) error {
 		sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d", r.job, r.pane, r.attempt, r.since)))
 		key := hex.EncodeToString(sum[:])
 		if r.actionDone == 0 {
-			if result, err := m.act(ctx, r, details, key, now); err == nil {
+			result, actErr := m.act(ctx, r, details, key, now)
+			if actErr == nil {
 				r.actionResult = result
 				if err := m.mark(ctx, r, "action_done"); err != nil {
 					return err

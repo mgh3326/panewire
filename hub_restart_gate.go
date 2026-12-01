@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -47,6 +48,11 @@ func (h *HubServer) handleRestartGate(w http.ResponseWriter, r *http.Request) {
 		hubUnauthorized(w)
 		return
 	}
+	operation := r.URL.Query().Get("operation")
+	if r.Method == http.MethodPost && !hubDeployOperationID.MatchString(operation) {
+		http.Error(w, "invalid operation", http.StatusBadRequest)
+		return
+	}
 	if h.inbox == nil {
 		http.Error(w, "spawn operations unavailable", http.StatusServiceUnavailable)
 		return
@@ -79,6 +85,12 @@ func (h *HubServer) handleRestartGate(w http.ResponseWriter, r *http.Request) {
 		result.Reason = "nodes_unreported"
 	} else if len(result.ExecutingSpawns) != 0 || len(result.LiveReviewers) != 0 {
 		result.Decision = "wait"
+	}
+	if r.Method == http.MethodPost && result.Decision == "go" {
+		if err := h.captureDeployInstance(r.Context(), operation); err != nil {
+			http.Error(w, "cannot capture running instance", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, result)
 }
@@ -177,10 +189,14 @@ func runHubRestartGateCLI(args []string, stdout, stderr io.Writer, deps hubCLIDe
 	flags := flag.NewFlagSet("panewire hub restart-gate", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	asJSON := flags.Bool("json", false, "write the decision and blocking items as JSON")
-	if flags.Parse(args) != nil || flags.NArg() != 0 {
-		return writeHubCLIUsage(stderr, "hub restart-gate: invalid arguments", "Usage: panewire hub restart-gate [--json]")
+	operation := flags.String("operation", "", "deploy operation ID")
+	parseErr := flags.Parse(args)
+	var strict bool
+	flags.Visit(func(f *flag.Flag) { strict = strict || f.Name == "operation" })
+	if parseErr != nil || flags.NArg() != 0 || (strict && !hubDeployOperationID.MatchString(*operation)) {
+		return writeHubCLIUsage(stderr, "hub restart-gate: invalid arguments", "Usage: panewire hub restart-gate [--json] [--operation ID]")
 	}
-	result, err := readHubRestartGate(deps)
+	result, err := readHubRestartGate(deps, *operation)
 	if err != nil {
 		fmt.Fprintln(stderr, "hub restart-gate:", err)
 		return ExitFailure
@@ -200,7 +216,7 @@ func runHubRestartGateCLI(args []string, stdout, stderr io.Writer, deps hubCLIDe
 	return ExitOK
 }
 
-func readHubRestartGate(deps hubCLIDeps) (restartGateResult, error) {
+func readHubRestartGate(deps hubCLIDeps, operation string) (restartGateResult, error) {
 	var result restartGateResult
 	client, err := newConfiguredHubOperatorClient(deps)
 	if err != nil {
@@ -208,7 +224,13 @@ func readHubRestartGate(deps hubCLIDeps) (restartGateResult, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), hubOperatorClientTimeout)
 	defer cancel()
-	response, err := client.do(ctx, http.MethodGet, hubRestartGatePath, nil, nil)
+	method := http.MethodGet
+	var query url.Values
+	if operation != "" {
+		method = http.MethodPost
+		query = url.Values{"operation": {operation}}
+	}
+	response, err := client.do(ctx, method, hubRestartGatePath, query, nil)
 	if err != nil {
 		return result, fmt.Errorf("hub unavailable")
 	}

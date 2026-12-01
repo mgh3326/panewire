@@ -34,9 +34,20 @@ func (s *Store) RecordRelayDelivered(ctx context.Context, lane string, eventID i
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO relay_delivered(lane,event_id,pane,payload_sha,delivered_at) VALUES(?,?,?,?,?)`,
-		lane, eventID, pane, payloadSHA, at.UnixMilli()); err != nil {
+	result, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO relay_delivered(lane,event_id,pane,payload_sha,delivered_at) VALUES(?,?,?,?,?)`,
+		lane, eventID, pane, payloadSHA, at.UnixMilli())
+	if err != nil {
 		return err
+	}
+	inserted, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if inserted == 1 {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO relay_pane_first_delivery(pane,delivered_at) VALUES(?,?)
+ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_first_delivery.delivered_at, excluded.delivered_at)`, pane, at.UnixMilli()); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO relay_pane_last_delivery(pane,delivered_at) VALUES(?,?)
 ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_last_delivery.delivered_at, excluded.delivered_at)`, pane, at.UnixMilli()); err != nil {
@@ -63,6 +74,24 @@ func (s *Store) RelayDeliveredLastAt(ctx context.Context, pane string) (time.Tim
 		return time.Time{}, false, err
 	}
 	return time.UnixMilli(last), true, nil
+}
+
+// RelayFirstDeliveredLastAt is the newest first-delivery time for pane.
+// Replays do not advance it, and the per-pane maximum survives replay-row
+// pruning.
+func (s *Store) RelayFirstDeliveredLastAt(ctx context.Context, pane string) (time.Time, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var last sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT delivered_at FROM relay_pane_first_delivery WHERE pane=?`, pane).Scan(&last); err == sql.ErrNoRows {
+		return time.Time{}, false, nil
+	} else if err != nil {
+		return time.Time{}, false, err
+	}
+	if !last.Valid {
+		return time.Time{}, false, nil
+	}
+	return time.UnixMilli(last.Int64), true, nil
 }
 
 func (s *Store) RelayDeliveredByKey(ctx context.Context, lane string, eventID int64) (relayDelivered, bool, error) {

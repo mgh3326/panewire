@@ -375,6 +375,9 @@ func runHubCLI(args []string) int {
 	if len(args) > 0 && args[0] == "restart-gate" {
 		return runHubRestartGateCLI(args[1:], os.Stdout, os.Stderr, hubCLIDeps{})
 	}
+	if len(args) > 0 && args[0] == "pin-stop" {
+		return runHubPinStopCLI(args[1:], os.Stderr)
+	}
 	if len(args) > 0 && args[0] == "store-copy" {
 		return runHubStoreCopyCLI(args[1:], os.Stdout, os.Stderr)
 	}

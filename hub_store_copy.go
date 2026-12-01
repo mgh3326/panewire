@@ -41,6 +41,7 @@ var storeCopyTables = []storeCopyTable{
 	{"relay_stale_notice_rows", "relay_id"}, {"relay_stale_notice_lanes", "worker_lane,first_ms"},
 	{"launch_fault_episodes", "machine,reason,generation"}, {"launch_fault_episode_locks", "machine"},
 	{"hub_stop_nodes", "machine_id"},
+	{"hub_running_instance", "slot"}, {"hub_stop_checkpoints", "instance_id"}, {"hub_deploy_operations", "operation_id"},
 }
 
 // storeCopyHubKeyTables hold a hub key in event_key, which each backend stores
@@ -66,7 +67,7 @@ var storeCopyOlderSourceTables = map[string]bool{
 	"supersede_lane_cause": true, "delivery_obligations": true, "delivery_incidents": true,
 	"delivery_notice_slots": true, "delivery_reconciler_state": true, "relay_stale_notice_rows": true,
 	"relay_stale_notice_lanes": true, "launch_fault_episodes": true, "launch_fault_episode_locks": true,
-	"hub_stop_nodes": true,
+	"hub_stop_nodes": true, "hub_running_instance": true, "hub_stop_checkpoints": true, "hub_deploy_operations": true,
 }
 
 // storeCopyOlderSourceColumns are columns a source's table may lack: a store

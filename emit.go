@@ -255,7 +255,7 @@ func runEmitCLI(args []string, stdout, stderr io.Writer, cfg CLIConfig) int {
 		if paneID == "" {
 			paneID = os.Getenv("HERDR_PANE_ID")
 		}
-		record := emitRecord{DeliveryClass: *deliver, NotifyType: *notifyType, Priority: *priority, Type: *kind, Cause: *cause, Notice: notice, PR: *pr, Head: *head, Epoch: *epoch, CreatedAt: time.Now().UTC().Format(time.RFC3339), OwnerLane: *lane, Label: *label, Host: *host, PaneID: paneID, EventID: *eventID, Text: finalText, Truncated: truncated, Sink: *sink, Ceiling: !*sink}
+		record := emitRecord{DeliveryClass: *deliver, NotifyType: *notifyType, Priority: *priority, Type: *kind, Cause: *cause, Notice: notice, PR: *pr, Head: *head, Epoch: *epoch, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), OwnerLane: *lane, Label: *label, Host: *host, PaneID: paneID, EventID: *eventID, Text: finalText, Truncated: truncated, Sink: *sink, Ceiling: !*sink}
 		if record.Epoch == 0 {
 			record.Epoch = 1
 		}
