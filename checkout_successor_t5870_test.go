@@ -291,3 +291,71 @@ func TestLadderCheckoutKeepsBehindHolderWithMaskedEdits(t *testing.T) {
 		})
 	}
 }
+
+func TestLadderCheckoutKeepsBehindHolderWithHiddenUntrackedFiles(t *testing.T) {
+	fixture := newNodeWorktreeFixture(t)
+	held := fixture.holdBranch(t, "repo.parent", "feat")
+	fixture.pushFixtureBranch(t, "feat", fixture.feat)
+	head := nodeGit(t, fixture.origin, "rev-parse", "feat")
+	nodeGit(t, held, "config", "status.showUntrackedFiles", "no")
+	nodeGit(t, held, "config", "core.excludesFile", filepath.Join(fixture.root, "ignore"))
+	if err := os.WriteFile(filepath.Join(fixture.root, "ignore"), []byte("ignored.txt\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const contents = "local work\n"
+	files := []string{filepath.Join(held, "untracked.txt"), filepath.Join(held, "ignored.txt")}
+	for _, file := range files {
+		if err := os.WriteFile(file, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if status := nodeGit(t, held, "status", "--porcelain", "--ignored"); status != "" {
+		t.Fatalf("fixture files are visible to status: %q", status)
+	}
+
+	args := fixture.prepareArgs(fleet.HubCheckoutSuccessor, "feat", head, "", "repo.job")
+	result, code := nodeRun(t, fixture.client(), nodeCommandWorktreePrepare, args)
+	if code != "" || result["outcome"] != nodePrepareBranchInUse {
+		t.Errorf("want branch_in_use, got %v code=%q", result, code)
+	}
+	for _, file := range files {
+		saved, err := os.ReadFile(file)
+		if err != nil || string(saved) != contents {
+			t.Errorf("want preserved %s, got %q err=%v", filepath.Base(file), saved, err)
+		}
+	}
+}
+
+func TestLadderCheckoutReleasesCleanSparseHolder(t *testing.T) {
+	fixture := newNodeWorktreeFixture(t)
+	held := fixture.holdBranch(t, "repo.parent", "feat")
+	for _, name := range []string{"kept.txt", "omitted.txt"} {
+		if err := os.WriteFile(filepath.Join(held, name), []byte(name+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nodeGit(t, held, "add", "--", "kept.txt", "omitted.txt")
+	nodeGit(t, held, "commit", "-qm", "track sparse paths")
+	nodeGit(t, held, "push", "-q", "origin", "feat")
+	head := nodeGit(t, held, "rev-parse", "HEAD")
+	nodeGit(t, held, "sparse-checkout", "set", "--no-cone", "/kept.txt")
+	if entries := nodeGit(t, held, "ls-files", "-v", "--", "omitted.txt"); entries != "S omitted.txt" {
+		t.Fatalf("want skipped fixture path, got %q", entries)
+	}
+	if _, err := os.Lstat(filepath.Join(held, "omitted.txt")); !os.IsNotExist(err) {
+		t.Fatalf("sparse fixture path must be absent, got %v", err)
+	}
+
+	const successor = "repo.job"
+	args := fixture.prepareArgs(fleet.HubCheckoutSuccessor, "feat", head, "", successor)
+	result, code := nodeRun(t, fixture.client(), nodeCommandWorktreePrepare, args)
+	if code != "" || result["outcome"] != nodePreparePrepared {
+		t.Fatalf("want preparation from a clean sparse holder, got %v code=%q", result, code)
+	}
+	if _, err := os.Stat(held); !os.IsNotExist(err) {
+		t.Fatalf("clean sparse holder survived: %v", err)
+	}
+	if got := nodeGit(t, filepath.Join(fixture.workRoot, successor), "rev-parse", "HEAD"); got != head {
+		t.Fatalf("want successor at %s, got %s", head, got)
+	}
+}

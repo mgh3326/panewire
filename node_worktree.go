@@ -1576,8 +1576,9 @@ func (client *HubClient) nodeReleaseHeldBranch(ctx context.Context, git relayCom
 			return false
 		}
 	}
-	// --ignored: `git worktree remove` deletes ignored files without --force.
-	status, err := git(ctx, "-C", held.Path, "status", "--porcelain", "--ignored")
+	// Removal can delete ignored files and can honor a config that hides
+	// untracked files. Require an explicit scan before removing anything.
+	status, err := git(ctx, "-C", held.Path, "status", "--porcelain", "--untracked-files=all", "--ignored")
 	if err != nil || strings.TrimSpace(string(status)) != "" {
 		return false
 	}
@@ -1586,11 +1587,39 @@ func (client *HubClient) nodeReleaseHeldBranch(ctx context.Context, git relayCom
 	}
 	// Both status and non-forced worktree removal can miss masked edits.
 	files, err := git(ctx, "-C", held.Path, "ls-files", "-v", "-z")
-	if err != nil || nodeIndexMasksWorktreeEdits(string(files)) {
+	if err != nil {
+		return false
+	}
+	worktree, err := os.OpenRoot(held.Path)
+	if err != nil {
+		return false
+	}
+	defer worktree.Close()
+	if nodeIndexMasksWorktreeEdits(string(files), worktree) {
 		return false
 	}
 	_, err = git(ctx, "-C", clone, "worktree", "remove", held.Path)
 	return err == nil
+}
+
+// Walk without following symlinks. A missing component proves absence, but a
+// symlink or other non-directory in the path leaves the checkout ambiguous.
+func nodeWorktreePathAbsent(worktree *os.Root, name string) bool {
+	if !filepath.IsLocal(name) || path.Clean(name) != name || name == "." {
+		return false
+	}
+	prefix := ""
+	for component := range strings.SplitSeq(name, "/") {
+		prefix = filepath.Join(prefix, component)
+		info, err := worktree.Lstat(prefix)
+		if err != nil {
+			return errors.Is(err, fs.ErrNotExist)
+		}
+		if !info.IsDir() {
+			return false
+		}
+	}
+	return false
 }
 
 // nodeSetSuccessorUpstream makes the successor's local branch track
