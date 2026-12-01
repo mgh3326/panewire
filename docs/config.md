@@ -2197,55 +2197,44 @@ minutes. It reports the installed and remote heads in its heartbeat.
 `panewire hub-status` shows installed heads by artifact in the
 `ARTIFACTS` column.
 
-The hub orders installs on nodes that advertise support and report the
-artifact. The node requires a clean checkout on the configured branch and
-a fast-forward from the current head. Use a clone with its own `.git`
-directory, worktree-specific configuration disabled, no repository-local
-config includes, and no effective `core.excludesFile` setting. Top-level
-Git include declarations from any scope and excludes files must resolve
-outside the working tree. When present, `.git/info` and `.git/info/exclude`
-must be an ordinary directory and file. The default Git excludes path under `XDG_CONFIG_HOME`
-or `~/.config` must contain no symlinks except the verified macOS system
-`/var` alias. An unsupported configuration returns
-`refused:unsupported_config` before fetching, writing an intent, or running
-the hook. The hub can retry the same release after the node reports its
-checkout again.
+The first install order adopts a clean plain clone on the configured
+branch. It verifies that the ordered head is a descendant of the clone's
+head, then renames the clone to `<dir>.legacy-<attempt>`. The executor
+keeps that directory intact. A dirty clone, another branch, or local
+commits must be reconciled before adoption. An absent path, a file, an
+unowned symlink, or a checkout with a Git metadata file returns
+`refused:unsupported_config`. The hub can retry the same release after
+the node reports its checkout again.
 
-A failed or timed-out post-install rewinds to the previous head and reruns
-the same command there. The report carries the installer and rollback exit
-codes.
+The executor keeps a bare repository, read-only exports, and per-attempt
+hook output under `$XDG_STATE_HOME/panewire/artifacts/<artifact>`, which
+defaults to `~/.local/state/panewire/artifacts/<artifact>`. Files in this
+store belong to the executor. The configured `dir` becomes a symlink to
+`versions/<head>`. After adoption, updating the symlink by rename keeps
+the configured path available throughout the switch. The node keeps the
+current and previous heads and up to two older exports. Commands that
+need a Git checkout, including `panewire fleet checkout-pull rstack`,
+should use a separate clone.
 
-Before the fast-forward, the node saves an install intent in
-`$XDG_STATE_HOME/panewire/artifact-intents` (by default under
-`~/.local/state`). At startup, the target head makes the node rerun
-post-install and report `recovered` on success. A failure follows the
-same rollback procedure and reports `rolled_back` when the checkout
-returns to the previous head. An interrupted rollback resumes from the
-saved intent. If the fast-forward never happened, the node clears the
-intent without an install report. An unexpected head is left in place
-and reported as `refused:unexpected_head`. Recovery checks the original
-checkout and branch and refuses to overwrite local work. The node retries
-unresolved intents after the checkout becomes available or clean. It
-records each phase and saves the install result before generating the
-notice. The completed outcome belongs to one attempt, checkout, branch,
-and pair of heads.
+An update exports the target, durably records the intent, switches the
+symlink, and runs `post_install` from the new version. The hook gets the
+stable configured path in `PANEWIRE_ARTIFACT_DIR` and a writable
+per-phase directory in `PANEWIRE_ARTIFACT_OUTPUT_DIR`. A failed or timed-out
+hook switches the link back and runs the same command at the previous
+version. The report records both exit codes. The hook must be safe to
+retry and must use the stable path for links it creates. Configure rstack
+on a host after both the symlink-aware rstack hook and this executor are
+installed.
 
-The installer runs from the configured checkout. The `post_install`
-command must leave tracked files unchanged. It may write to the absolute
-path in `PANEWIRE_ARTIFACT_OUTPUT_DIR`, under the worktree's private Git
-metadata, and to paths outside the checkout. If the hook leaves tracked
-changes, the node reports `held:tracked_changed` with a bounded list of
-path names. It leaves the checkout in place and the hub stops ordering
-that artifact on that node. Clear the tracked changes to let the next
-probe resume the recorded attempt.
-
-The node provisions separate target and rollback directories before it
-fast-forwards. An interrupted hook can run again in its phase's directory,
-so it must be safe to retry. Recovery protects tracked and staged work
-and leaves noncolliding untracked files in place. When
-the rollback installer returns at the previous head, the node records
-both exit codes and retires the intent even if the rollback code is
-nonzero.
+The journal lives under `panewire/artifact-intents` in the state directory.
+On restart, the journal and the raw link target determine whether to
+resume adoption, run an interrupted hook, finish rollback, or replay a
+recorded result. The node clears an intent if the switch never happened.
+An unrecognized link target returns `refused:unexpected_head`. The node
+keeps an interrupted adoption's legacy clone and restores the configured
+link if the first rename already happened. To return to a legacy executor,
+stop the node and move the managed link aside before renaming
+`<dir>.legacy-<attempt>` back to `<dir>`.
 
 The first installed or recovered report for a head starts a rollout
 notice for registered design lanes. The notice remains owed for up to

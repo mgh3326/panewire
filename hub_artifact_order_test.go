@@ -244,10 +244,13 @@ func TestArtifactOrderRetriesAfterLostConnection(t *testing.T) {
 func TestArtifactOrderRetriesUnsupportedConfigAfterCorrection(t *testing.T) {
 	artifactHostsConfig(t, "")
 	f := newArtifactFixture(t)
-	f.git(f.clone, "config", "core.excludesFile", "")
 	f.write(f.origin, "release", "target")
 	head := f.commit("target")
 	f.client.probeArtifacts(t.Context())
+	saved := f.clone + "-fixture"
+	if err := os.Rename(f.clone, saved); err != nil {
+		t.Fatal(err)
+	}
 	h, server := t14Hub(t)
 	t.Cleanup(func() { h.Close() })
 	conn := t14Node(t, h, server, false)
@@ -269,7 +272,9 @@ func TestArtifactOrderRetriesUnsupportedConfigAfterCorrection(t *testing.T) {
 		return len(reports) == 1 && reports[0].State == "refused:unsupported_config" && !h.artifactOrders[key].inFlight
 	})
 
-	f.git(f.clone, "config", "--unset", "core.excludesFile")
+	if err := os.Rename(saved, f.clone); err != nil {
+		t.Fatal(err)
+	}
 	sendArtifactHeartbeat(t, conn, f.client)
 	command = nodeCommandRead(t, conn)
 	var retry artifactInstallArgs
@@ -603,7 +608,7 @@ func TestArtifactRolloutAcrossSkippedInstalls(t *testing.T) {
 				h.deliverArtifactRollouts()
 			}
 			observe(f.client)
-			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			artifactTestStateDir(t)
 			second := &HubClient{now: time.Now}
 			spec := f.client.artifacts["rstack"].spec
 			spec.Dir = clone
@@ -745,73 +750,4 @@ func TestArtifactPreExpiryRegistrationRetriesFailedDelivery(t *testing.T) {
 func TestArtifactEnrollmentWithoutDeliveryPolicy(t *testing.T) {
 	h := &HubServer{inbox: &hubInbox{}}
 	h.enrollArtifactLane("alpha-design", time.Now())
-}
-
-func TestArtifactTrackedHookChangeHoldsNodeOrders(t *testing.T) {
-	artifactHostsConfig(t, "")
-	f := newArtifactFixture(t)
-	f.write(f.origin, "install.sh", "echo modified > alpha/SKILL.md\nexit 7\n")
-	target := f.commit("tracked output")
-	f.client.probeArtifacts(t.Context())
-	h, server := t14Hub(t)
-	t.Cleanup(func() { h.Close() })
-	conn := t14Node(t, h, server, false)
-	if err := wsjson.Write(t.Context(), conn, map[string]any{"type": "hello", "machine_id": "machine-a", "version": "test",
-		"accepting": false, "capabilities": f.client.helloCapabilities([]string{"spawn_v2"})}); err != nil {
-		t.Fatal(err)
-	}
-	sendArtifactHeartbeat(t, conn, f.client)
-	command := nodeCommandRead(t, conn)
-	report := f.install(target)
-	path := filepath.Join(f.clone, "alpha", "SKILL.md")
-	contents, err := os.ReadFile(path)
-	names := artifactTestChangedPaths(t, report)
-	if report.State != "held:tracked_changed" || strings.Join(names, ",") != "alpha/SKILL.md" ||
-		f.git(f.clone, "rev-parse", "HEAD") != target || err != nil || string(contents) != "modified\n" {
-		t.Fatalf("tracked hook change was not held in place: %+v files=%v contents=%q (%v)", report, names, contents, err)
-	}
-	nodeCommandReplyTo(t, conn, command, map[string]any{"result": report})
-	key := hubArtifactOrderKey{"machine-a", "rstack"}
-	eventually(t, time.Second, "held result stored from the WebSocket", func() bool {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		node := h.nodes[key.machine]
-		return len(node.artifactReports) == 1 && node.artifactReports[0].State == "held:tracked_changed" &&
-			!h.artifactOrders[key].inFlight
-	})
-	f.write(f.origin, "release", "newer")
-	next := f.commit("newer")
-	h.mu.Lock()
-	h.observeArtifactsLocked(&hubNodeRecord{}, []artifactReport{{Artifact: "rstack", RemoteHead: next}})
-	h.mu.Unlock()
-	h.orderArtifacts()
-	h.mu.Lock()
-	order := h.artifactOrders[key]
-	h.mu.Unlock()
-	if order.inFlight || order.head == next {
-		t.Fatalf("hub ordered a newer head despite the hold: %+v", order)
-	}
-	f.git(f.clone, "restore", "--", "alpha/SKILL.md")
-	f.client.probeArtifacts(t.Context())
-	sendArtifactHeartbeat(t, conn, f.client)
-	command = nodeCommandRead(t, conn)
-	var args artifactInstallArgs
-	if err := json.Unmarshal(command["args"], &args); err != nil || args.Head != next {
-		t.Fatalf("cleared hold did not admit the newer order: %s (%v)", command["args"], err)
-	}
-}
-
-func artifactTestChangedPaths(t *testing.T, report artifactReport) []string {
-	t.Helper()
-	raw, err := json.Marshal(report)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var wire struct {
-		ChangedPaths []string `json:"changed_paths"`
-	}
-	if err := json.Unmarshal(raw, &wire); err != nil {
-		t.Fatal(err)
-	}
-	return wire.ChangedPaths
 }

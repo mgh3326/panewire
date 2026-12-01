@@ -1,0 +1,312 @@
+package panewire
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/google/uuid"
+)
+
+func (a *nodeArtifact) directory() string {
+	return filepath.Clean(a.spec.Dir)
+}
+
+func (a *nodeArtifact) version(head string) string {
+	return filepath.Join(a.store, "versions", head)
+}
+
+func (a *nodeArtifact) installedHead() string {
+	link, err := os.Readlink(a.directory())
+	if err != nil || a.store == "" {
+		return ""
+	}
+	head := filepath.Base(link)
+	if !artifactHeadPattern.MatchString(head) || link != a.version(head) {
+		return ""
+	}
+	info, err := os.Lstat(link)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	return head
+}
+
+func (a *nodeArtifact) legacyLayout() bool {
+	info, err := os.Lstat(a.directory())
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	info, err = os.Lstat(filepath.Join(a.directory(), ".git"))
+	return err == nil && info.IsDir()
+}
+
+func artifactLegacyGit(ctx context.Context, dir string, args ...string) (string, error) {
+	options := []string{"--git-dir=" + filepath.Join(dir, ".git"), "--work-tree=" + dir, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"}
+	return artifactGit(ctx, dir, append(options, args...)...)
+}
+
+func (a *nodeArtifact) legacyHead(ctx context.Context) string {
+	head, err := artifactLegacyGit(ctx, a.directory(), "rev-parse", "--verify", "HEAD")
+	if err != nil || !artifactHeadPattern.MatchString(head) {
+		return ""
+	}
+	return head
+}
+
+func (a *nodeArtifact) storeGit(ctx context.Context, args ...string) (string, error) {
+	return artifactGit(ctx, a.store, a.storeGitArgs(args...)...)
+}
+
+func (a *nodeArtifact) storeGitArgs(args ...string) []string {
+	return append([]string{"--git-dir=" + filepath.Join(a.store, "repo.git"), "-c", "core.hooksPath=/dev/null"}, args...)
+}
+
+func (a *nodeArtifact) prepareStore(ctx context.Context, origin, head string) error {
+	repo := filepath.Join(a.store, "repo.git")
+	if info, err := os.Lstat(repo); errors.Is(err, os.ErrNotExist) {
+		format := "sha1"
+		if len(head) == 64 {
+			format = "sha256"
+		}
+		if _, err := artifactGit(ctx, a.store, "init", "--bare", "--template=", "--object-format="+format, repo); err != nil {
+			return err
+		}
+	} else if err != nil || !info.IsDir() {
+		return errors.New("unsafe artifact Git directory")
+	}
+	// A failed adoption can be retried against the current legacy origin.
+	if _, err := a.storeGit(ctx, "config", "--local", "remote.origin.url", origin); err != nil {
+		return err
+	}
+	info := filepath.Join(repo, "info")
+	if err := os.MkdirAll(info, 0700); err != nil {
+		return err
+	}
+	// Private attributes override export rules in commits. The installation
+	// uses the complete tree and does not substitute file contents.
+	return replaceFileAtomically(filepath.Join(info, "attributes"), ".attributes-*", []byte("* -export-ignore -export-subst\n"), 0600)
+}
+
+func (a *nodeArtifact) artifactLock() (func(), error) {
+	return tryNodeGitOpLock(filepath.Join(a.store, "install.lock"))
+}
+
+func (a *nodeArtifact) install(ctx context.Context, target string, r artifactReport) artifactReport {
+	r.State = "failed"
+	dir := a.directory()
+	legacy := a.legacyLayout()
+	r.InstalledHead = a.installedHead()
+	if !legacy && r.InstalledHead == "" {
+		r.State = artifactUnsupportedConfig
+		return r
+	}
+	if legacy {
+		r.InstalledHead = a.legacyHead(ctx)
+	}
+	if r.InstalledHead == "" {
+		return r
+	}
+	if r.InstalledHead == target {
+		r.State = "current"
+		return r
+	}
+	if a.store == "" || a.intentPath == "" || (legacy && (nodePathWithin(dir, a.store) || nodePathWithin(dir, a.intentPath))) {
+		return r
+	}
+	if err := makePrivateArtifactDir(a.store); err != nil {
+		return r
+	}
+	release, err := a.artifactLock()
+	if errors.Is(err, errNodeGitOpBusy) {
+		r.State = "refused:busy"
+		return r
+	}
+	if err != nil {
+		return r
+	}
+	defer release()
+	if a.hasArtifactIntent() {
+		r.State = "refused:busy"
+		return r
+	}
+	previous := r.InstalledHead
+	intent := artifactInstallIntent{Phase: artifactPrepared, Attempt: uuid.NewString(), Artifact: r.Artifact, Previous: previous, Target: target, Ref: a.spec.Ref, Checkout: dir}
+	if legacy {
+		releaseLegacy, state := a.prepareArtifactAdoption(ctx, intent)
+		if state != "" {
+			r.State = state
+			return r
+		}
+		defer releaseLegacy()
+	} else if a.installedHead() != previous {
+		r.State = "refused:unexpected_head"
+		return r
+	}
+	if _, err := a.storeGit(ctx, "fetch", "--no-tags", "origin", a.spec.Ref); err != nil {
+		return r
+	}
+	fetched, err := a.storeGit(ctx, "rev-parse", "--verify", "FETCH_HEAD")
+	if err != nil || fetched != target {
+		return r
+	}
+	if _, err := a.storeGit(ctx, "merge-base", "--is-ancestor", previous, target); err != nil {
+		r.State = "refused:not_fast_forward"
+		return r
+	}
+	if legacy && !a.adoptArtifact(ctx, intent) {
+		return r
+	}
+	if err := a.exportArtifactVersion(ctx, target, intent.Attempt); err != nil {
+		slog.Warn("artifact export failed", "artifact", r.Artifact, "error", err)
+		return r
+	}
+	for _, phase := range []string{"target", "rollback"} {
+		if _, err := a.makeArtifactOutputDir(intent, phase); err != nil {
+			return r
+		}
+	}
+	if !a.checkpoint(intent) {
+		return r
+	}
+	if err := a.switchArtifactVersion(intent, previous, target); err != nil {
+		r.InstalledHead = a.installedHead()
+		return r
+	}
+	r.Previous, r.InstalledHead = previous, target
+	return a.finishInstall(ctx, intent, r, "installed")
+}
+
+func (a *nodeArtifact) prepareArtifactAdoption(ctx context.Context, intent artifactInstallIntent) (func(), string) {
+	dir := a.directory()
+	// Honor the checkout writer's existing lock without creating an extra
+	// entry alongside D. All artifact writers share the private store lock.
+	lock, err := nodeGitOpLockPath(dir)
+	if err != nil {
+		return nil, "failed"
+	}
+	release, err := tryExistingNodeGitOpLock(lock)
+	if errors.Is(err, errNodeGitOpBusy) {
+		return nil, "refused:busy"
+	}
+	if err != nil {
+		return nil, "failed"
+	}
+	if state := a.checkArtifactAdoption(ctx, intent); state != "" {
+		release()
+		return nil, state
+	}
+	return release, ""
+}
+
+func (a *nodeArtifact) checkArtifactAdoption(ctx context.Context, intent artifactInstallIntent) string {
+	dir := a.directory()
+	if !a.legacyLayout() || a.legacyHead(ctx) != intent.Previous {
+		return "refused:unexpected_head"
+	}
+	branch, err := artifactLegacyGit(ctx, dir, "symbolic-ref", "-q", "HEAD")
+	if err != nil || branch != a.spec.Ref {
+		return "refused:branch"
+	}
+	status, err := artifactLegacyGit(ctx, dir, "status", "--porcelain", "--untracked-files=all")
+	if err != nil {
+		return "failed"
+	}
+	if status != "" {
+		return "refused:dirty"
+	}
+	origin, err := artifactLegacyGit(ctx, dir, "config", "--local", "--get", "remote.origin.url")
+	if err != nil || origin == "" {
+		return "failed"
+	}
+	if !filepath.IsAbs(origin) && !strings.Contains(origin, ":") {
+		origin = filepath.Join(dir, origin)
+	}
+	if err := a.prepareStore(ctx, origin, intent.Previous); err != nil {
+		return "failed"
+	}
+	return ""
+}
+
+func (a *nodeArtifact) adoptArtifact(ctx context.Context, intent artifactInstallIntent) bool {
+	if err := a.exportArtifactVersion(ctx, intent.Previous, intent.Attempt); err != nil {
+		return false
+	}
+	intent.Phase = artifactAdopting
+	intent.Legacy = a.directory() + ".legacy-" + intent.Attempt
+	if _, err := os.Lstat(intent.Legacy); !errors.Is(err, os.ErrNotExist) || !a.legacyLayout() || !a.checkpoint(intent) {
+		return false
+	}
+	if err := os.Rename(a.directory(), intent.Legacy); err != nil {
+		return false
+	}
+	if err := a.switchArtifactVersion(intent, "", intent.Previous); err != nil {
+		return false
+	}
+	clearArtifactIntent(a.intentPath)
+	return !a.hasArtifactIntent()
+}
+
+func (a *nodeArtifact) switchArtifactVersion(intent artifactInstallIntent, from, to string) error {
+	dir := a.directory()
+	if from == "" {
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("artifact adoption path is occupied")
+		}
+	} else if a.installedHead() != from {
+		return errors.New("artifact link changed before switch")
+	}
+	version := a.version(to)
+	if info, err := os.Lstat(version); err != nil || !info.IsDir() {
+		return errors.New("artifact switch target does not exist")
+	}
+	tmp := dir + ".panewire-" + intent.Attempt
+	if err := os.Symlink(version, tmp); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dir); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return syncArtifactDirectory(filepath.Dir(dir))
+}
+
+func (a *nodeArtifact) cleanArtifactSwitch(intent artifactInstallIntent) {
+	tmp := a.directory() + ".panewire-" + intent.Attempt
+	if link, err := os.Readlink(tmp); err == nil && (link == a.version(intent.Previous) || link == a.version(intent.Target)) {
+		_ = os.Remove(tmp)
+	}
+}
+
+func (a *nodeArtifact) retainArtifactVersions(intent artifactInstallIntent) error {
+	dir := filepath.Join(a.store, "versions")
+	versions, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var older []os.FileInfo
+	for _, entry := range versions {
+		name := entry.Name()
+		if !entry.IsDir() || !artifactHeadPattern.MatchString(name) || name == intent.Previous || name == intent.Target {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		older = append(older, info)
+	}
+	slices.SortStableFunc(older, func(a, b os.FileInfo) int {
+		return b.ModTime().Compare(a.ModTime())
+	})
+	for _, info := range older[min(2, len(older)):] {
+		if err := removeArtifactVersion(filepath.Join(dir, info.Name())); err != nil {
+			return err
+		}
+	}
+	return syncArtifactDirectory(dir)
+}

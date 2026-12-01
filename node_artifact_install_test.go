@@ -1,21 +1,26 @@
 package panewire
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/mgh3326/panewire/internal/fleet"
+	"github.com/mgh3326/panewire/internal/teststate"
 )
 
 type artifactFixture struct {
@@ -26,10 +31,7 @@ type artifactFixture struct {
 
 func newArtifactFixture(t *testing.T) *artifactFixture {
 	t.Helper()
-	dir := t.TempDir()
-	t.Setenv("XDG_STATE_HOME", dir)
-	// The fixture uses a physical config path even when TMPDIR is symlinked.
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(nodeResolvedPath(dir), "config"))
+	dir := artifactTestStateDir(t)
 	f := &artifactFixture{t: t, origin: filepath.Join(dir, "origin"), clone: filepath.Join(dir, "clone"), client: &HubClient{now: time.Now}}
 	if err := os.Mkdir(f.origin, 0700); err != nil {
 		t.Fatal(err)
@@ -37,7 +39,8 @@ func newArtifactFixture(t *testing.T) *artifactFixture {
 	f.git(f.origin, "init", "-b", "main")
 	f.git(f.origin, "config", "user.email", "artifact@example.invalid")
 	f.git(f.origin, "config", "user.name", "Artifact Fixture")
-	f.write(f.origin, "install.sh", "echo previous > installed\n")
+	f.write(f.origin, "install.sh", "echo previous > \"$PANEWIRE_ARTIFACT_OUTPUT_DIR/installed\"\n")
+	f.write(f.origin, "skills/desk/SKILL.md", "# Desk\n")
 	f.write(f.origin, "alpha/SKILL.md", "# Alpha\n\n## First section\nBefore.\n\n## Second section\nBefore.\n")
 	f.previous = f.commit("initial")
 	f.git(dir, "clone", f.origin, f.clone)
@@ -120,65 +123,6 @@ func TestArtifactI2RefusesLocalWork(t *testing.T) {
 	}
 }
 
-func TestArtifactI3FastForward(t *testing.T) {
-	t.Run("descendant", func(t *testing.T) {
-		f := newArtifactFixture(t)
-		f.write(f.origin, "new", "next")
-		head := f.commit("next")
-		hooks := filepath.Join(f.clone, ".git", "hooks")
-		f.git(f.clone, "config", "core.hooksPath", hooks)
-		hook := filepath.Join(hooks, "post-merge")
-		if err := os.WriteFile(hook, []byte("#!/bin/sh\ncp \"$XDG_STATE_HOME/panewire/artifact-intents/rstack.json\" \"$XDG_STATE_HOME/intent-at-merge\"\n"), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if got := f.install(head); got.State != "installed" || f.git(f.clone, "rev-parse", "HEAD") != head {
-			t.Fatalf("install: %+v", got)
-		}
-		data, err := os.ReadFile(filepath.Join(os.Getenv("XDG_STATE_HOME"), "intent-at-merge"))
-		var intent artifactInstallIntent
-		if err != nil || json.Unmarshal(data, &intent) != nil || intent.Artifact != "rstack" || intent.Previous != f.previous || intent.Target != head {
-			t.Fatalf("intent at merge: %s (%v)", data, err)
-		}
-		if _, err := os.Stat(artifactIntentPath(panewireStateDir(), "rstack")); !os.IsNotExist(err) {
-			t.Fatalf("completed install intent: %v", err)
-		}
-	})
-	t.Run("divergent", func(t *testing.T) {
-		f := newArtifactFixture(t)
-		f.write(f.origin, "remote", "remote")
-		head := f.commit("remote")
-		f.write(f.clone, "local", "local")
-		f.git(f.clone, "add", ".")
-		f.git(f.clone, "commit", "-m", "local")
-		local := f.git(f.clone, "rev-parse", "HEAD")
-		if got := f.install(head); got.State != "refused:not_fast_forward" || f.git(f.clone, "rev-parse", "HEAD") != local {
-			t.Fatalf("divergent install: %+v", got)
-		}
-	})
-}
-
-func TestArtifactI4Rollback(t *testing.T) {
-	for _, tc := range []struct {
-		script string
-		rc     int
-	}{
-		{"exit 7\n", 7},
-		{"sleep 60\n", -1},
-	} {
-		t.Run(fmt.Sprint(tc.rc), func(t *testing.T) {
-			f := newArtifactFixture(t)
-			f.client.artifacts["rstack"].spec.Timeout = time.Second
-			f.write(f.origin, "install.sh", tc.script)
-			head := f.commit("broken")
-			got := f.install(head)
-			marker, err := os.ReadFile(filepath.Join(f.clone, "installed"))
-			if got.State != "rolled_back" || got.InstallRC == nil || *got.InstallRC != tc.rc || got.RollbackRC == nil || *got.RollbackRC != 0 || got.InstalledHead != f.previous || f.git(f.clone, "rev-parse", "HEAD") != f.previous || err != nil || string(marker) != "previous\n" {
-				t.Fatalf("rollback: %+v, marker %q (%v)", got, marker, err)
-			}
-		})
-	}
-}
-
 func TestArtifactI8RolloutGolden(t *testing.T) {
 	f := newArtifactFixture(t)
 	f.write(f.origin, "alpha/SKILL.md", "# Alpha\n\n## First section\nAfter.\n\n## Second section\nAfter.\n")
@@ -207,78 +151,370 @@ func TestArtifactI9KeepsCommandOutputOffWire(t *testing.T) {
 	}
 }
 
-func TestArtifactStartupRecoversInstallIntent(t *testing.T) {
-	for _, tc := range []struct {
-		name, state, marker           string
-		fastForward, fail, unexpected bool
-		interruptedRollback           bool
-		dirty, switched, busy         bool
-		writesOutput                  bool
-	}{
-		{name: "after_fast_forward", state: "recovered", marker: "target\n", fastForward: true},
-		{name: "failed_post_install", state: "rolled_back", marker: "previous\n", fastForward: true, fail: true},
-		{name: "failed_installer_output", state: "rolled_back", marker: "previous\n", fastForward: true, fail: true, writesOutput: true},
-		{name: "resume_rollback_with_output", state: "rolled_back", marker: "previous\n", fastForward: true, fail: true, writesOutput: true, interruptedRollback: true},
-		{name: "before_fast_forward"},
-		{name: "interrupted_rollback", state: "rolled_back", marker: "previous\n", interruptedRollback: true},
-		{name: "unexpected_head", state: "refused:unexpected_head", unexpected: true},
-		{name: "dirty_target", state: "refused:dirty", fastForward: true, dirty: true},
-		{name: "different_branch", state: "refused:branch", fastForward: true, switched: true},
-		{name: "busy_then_released", state: "recovered", marker: "target\n", fastForward: true, busy: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+func artifactTestStateDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", dir)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+	t.Cleanup(func() {
+		if err := teststate.RemoveAll(filepath.Join(dir, "panewire", "artifacts")); err != nil {
+			t.Error(err)
+		}
+	})
+	return dir
+}
+
+func (f *artifactFixture) artifact() *nodeArtifact {
+	return f.client.artifacts["rstack"]
+}
+
+// prepareVersions simulates the durable state immediately before a switch.
+func (f *artifactFixture) prepareVersions(target string) artifactInstallIntent {
+	f.t.Helper()
+	a := f.artifact()
+	ctx := f.t.Context()
+	if err := makePrivateArtifactDir(a.store); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := a.prepareStore(ctx, f.origin, f.previous); err != nil {
+		f.t.Fatal(err)
+	}
+	if _, err := a.storeGit(ctx, "fetch", "--no-tags", "origin", a.spec.Ref); err != nil {
+		f.t.Fatal(err)
+	}
+	intent := artifactInstallIntent{Artifact: "rstack", Attempt: "test-attempt", Previous: f.previous, Target: target, Checkout: a.directory(), Ref: a.spec.Ref, Phase: artifactPrepared}
+	for _, head := range []string{intent.Previous, intent.Target} {
+		if err := a.exportArtifactVersion(ctx, head, intent.Attempt); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	return intent
+}
+
+func (f *artifactFixture) prepareSwitch(target string) artifactInstallIntent {
+	f.t.Helper()
+	intent := f.prepareVersions(target)
+	if !f.artifact().adoptArtifact(f.t.Context(), intent) {
+		f.t.Fatal("adoption fixture failed")
+	}
+	// Model a different transaction from first adoption.
+	intent.Attempt = "test-update"
+	return intent
+}
+
+func (f *artifactFixture) saveIntent(intent artifactInstallIntent) {
+	f.t.Helper()
+	if err := writeArtifactRecord(f.artifact().intentPath, intent); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *artifactFixture) restarted() *HubClient {
+	f.t.Helper()
+	c := &HubClient{now: time.Now}
+	c.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": f.artifact().spec})
+	return c
+}
+
+func artifactSnapshot(t *testing.T, root string) string {
+	t.Helper()
+	hash := sha256.New()
+	err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, name)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(hash, "%q %v\n", rel, info.Mode())
+		switch {
+		case info.Mode().IsRegular():
+			data, err := os.ReadFile(name)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(hash, "%x\n", sha256.Sum256(data))
+		case info.Mode()&os.ModeSymlink != 0:
+			link, err := os.Readlink(name)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(hash, "%q\n", link)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%x", hash.Sum(nil))
+}
+
+func artifactLegacyPath(t *testing.T, dir string) string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Dir(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved []string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), filepath.Base(dir)+".legacy-") && entry.IsDir() {
+			saved = append(saved, entry.Name())
+		}
+		if strings.HasPrefix(entry.Name(), filepath.Base(dir)+".panewire-") {
+			t.Fatalf("temporary switch link remains: %s", entry.Name())
+		}
+	}
+	if len(saved) != 1 {
+		t.Fatalf("legacy copies: %v", saved)
+	}
+	return filepath.Join(filepath.Dir(dir), saved[0])
+}
+
+func TestArtifactWriteConfinement(t *testing.T) {
+	for _, name := range []string{"clean", "tracked", "staged", "untracked", "ignored", "excludes", "include", "worktree_config", "assume_unchanged"} {
+		t.Run(name, func(t *testing.T) {
 			f := newArtifactFixture(t)
-			script := "echo target > installed\n"
-			if tc.fail {
-				script = "exit 7\n"
-			}
-			if tc.writesOutput {
-				script = "echo diagnostic > build.log\n" + script
-			}
-			f.write(f.origin, "install.sh", script)
+			f.write(f.origin, "release", "target")
 			target := f.commit("target")
-			f.git(f.clone, "fetch", "origin", "main")
-			intentFields := map[string]any{"artifact": "rstack", "previous": f.previous, "target": target,
-				"ref": "refs/heads/main", "checkout": nodeResolvedPath(f.clone)}
-			if tc.interruptedRollback {
-				intentFields["install_rc"] = 7
+			switch name {
+			case "tracked":
+				f.write(f.clone, "install.sh", "# keep unstaged\n")
+			case "staged":
+				f.write(f.clone, "install.sh", "# keep staged\n")
+				f.git(f.clone, "add", "install.sh")
+			case "untracked":
+				f.write(f.clone, "operator.txt", "keep\n")
+			case "ignored":
+				f.write(f.clone, ".git/info/exclude", "/operator.txt\n")
+				f.write(f.clone, "operator.txt", "keep\n")
+			case "excludes":
+				f.git(f.clone, "config", "core.excludesFile", "alpha/SKILL.md")
+			case "include":
+				f.write(f.origin, "identity.gitconfig", "# fixture\n")
+				f.previous = f.commit("tracked config")
+				f.git(f.clone, "pull", "--ff-only")
+				f.git(f.clone, "config", "include.path", "../identity.gitconfig")
+				f.write(f.origin, "release", "new\n")
+				target = f.commit("target")
+			case "worktree_config":
+				f.git(f.clone, "config", "extensions.worktreeConfig", "true")
+				f.git(f.clone, "config", "--worktree", "user.name", "Operator")
+			case "assume_unchanged":
+				f.git(f.clone, "update-index", "--assume-unchanged", "install.sh")
+				f.write(f.clone, "install.sh", "# keep hidden edit\n")
 			}
-			raw, err := json.Marshal(intentFields)
+			before := artifactSnapshot(t, f.clone)
+			parent, err := os.ReadDir(filepath.Dir(f.clone))
 			if err != nil {
 				t.Fatal(err)
 			}
-			intent := string(raw)
-			intentDir := filepath.Join(panewireStateDir(), "artifact-intents")
-			f.write(intentDir, "rstack.json", intent)
-			wantHead := f.previous
-			if tc.fastForward {
-				f.git(f.clone, "merge", "--ff-only", target)
-				wantHead = target
-				if tc.fail {
-					wantHead = f.previous
+			baseline := make(map[string]bool)
+			for _, entry := range parent {
+				baseline[entry.Name()] = true
+			}
+			r := f.install(target)
+			f.restarted().recoverArtifactInstalls(t.Context())
+			legacy := f.clone
+			if r.State == "installed" {
+				legacy = artifactLegacyPath(t, f.clone)
+			}
+			after, err := os.ReadDir(filepath.Dir(f.clone))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range after {
+				if !baseline[entry.Name()] && entry.Name() != "panewire" && entry.Name() != filepath.Base(legacy) {
+					t.Fatalf("unexpected path outside state: %s", entry.Name())
 				}
 			}
-			if tc.writesOutput && tc.interruptedRollback {
-				f.write(f.clone, "build.log", "diagnostic\n")
+			if current := artifactSnapshot(t, legacy); current != before {
+				t.Fatalf("legacy tree changed: %s != %s", current, before)
 			}
-			if tc.unexpected {
-				f.git(f.clone, "commit", "--allow-empty", "-m", "local")
-				wantHead = f.git(f.clone, "rev-parse", "HEAD")
-				f.write(f.clone, "local", "keep")
+			if name == "clean" && r.State != "installed" {
+				t.Fatalf("clean legacy clone did not adopt: %+v", r)
 			}
-			if tc.dirty {
-				f.write(f.clone, "install.sh", "exit 7 # keep this local edit\n")
+		})
+	}
+}
+
+func TestArtifactLayoutRefusals(t *testing.T) {
+	for _, name := range []string{"absent", "file", "foreign_link", "git_file"} {
+		t.Run(name, func(t *testing.T) {
+			f := newArtifactFixture(t)
+			if err := os.Rename(f.clone, f.clone+"-fixture"); err != nil {
+				t.Fatal(err)
 			}
-			if tc.switched {
-				f.git(f.clone, "checkout", "-b", "operator")
-			}
-			var unlock func()
-			if tc.busy {
-				path, err := nodeGitOpLockPath(f.clone)
-				if err != nil {
+			switch name {
+			case "file":
+				f.write(filepath.Dir(f.clone), filepath.Base(f.clone), "operator file")
+			case "foreign_link":
+				if err := os.Symlink(f.clone+"-fixture", f.clone); err != nil {
 					t.Fatal(err)
 				}
-				unlock, err = tryNodeGitOpLock(path)
+			case "git_file":
+				f.write(f.clone, ".git", "gitdir: ../clone-fixture/.git\n")
+			}
+			f.write(f.origin, "release", "release")
+			target := f.commit("target")
+			root := filepath.Dir(f.clone)
+			before := artifactSnapshot(t, root)
+			if r := f.install(target); r.State != "refused:unsupported_config" || artifactSnapshot(t, root) != before {
+				t.Fatalf("invalid layout changed: %+v", r)
+			}
+		})
+	}
+}
+
+func TestArtifactAdoptsLegacyClone(t *testing.T) {
+	f := newArtifactFixture(t)
+	link := filepath.Join(t.TempDir(), "desk")
+	if err := os.Symlink(filepath.Join(f.clone, "skills", "desk"), link); err != nil {
+		t.Fatal(err)
+	}
+	before := artifactSnapshot(t, f.clone)
+	f.write(f.origin, "release", "target")
+	head := f.commit("target")
+	r := f.install(head)
+	if r.State != "installed" || f.artifact().installedHead() != head {
+		t.Fatalf("install: %+v", r)
+	}
+	legacy := artifactLegacyPath(t, f.clone)
+	if artifactSnapshot(t, legacy) != before {
+		t.Fatal("legacy bytes changed")
+	}
+	if data, err := os.ReadFile(filepath.Join(link, "SKILL.md")); err != nil || string(data) != "# Desk\n" {
+		t.Fatalf("existing stable link: %q %v", data, err)
+	}
+}
+
+func TestArtifactAdoptionRefusesDivergentCommit(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "remote", "new")
+	target := f.commit("target")
+	f.write(f.clone, "local", "keep")
+	f.git(f.clone, "add", ".")
+	f.git(f.clone, "commit", "-m", "local work")
+	before := artifactSnapshot(t, f.clone)
+	if r := f.install(target); r.State != "refused:not_fast_forward" || artifactSnapshot(t, f.clone) != before {
+		t.Fatalf("divergence: %+v", r)
+	}
+}
+
+func TestArtifactAdoptionRespectsExistingCheckoutLock(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	lock, err := nodeGitOpLockPath(f.clone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := tryNodeGitOpLock(lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := artifactSnapshot(t, f.clone)
+	report := f.install(target)
+	release()
+	if report.State != "refused:busy" || artifactSnapshot(t, f.clone) != before {
+		t.Fatalf("adoption ignored legacy lock: %+v", report)
+	}
+	if report := f.install(target); report.State != "installed" {
+		t.Fatalf("adoption after lock release: %+v", report)
+	}
+}
+
+func TestArtifactAdoptionRecoversBetweenRenames(t *testing.T) {
+	for _, stage := range []string{"before_rename", "between_renames", "after_link"} {
+		t.Run(stage, func(t *testing.T) {
+			f := newArtifactFixture(t)
+			f.write(f.origin, "release", "target")
+			intent := f.prepareVersions(f.commit("target"))
+			a := f.artifact()
+			before := artifactSnapshot(t, f.clone)
+			intent.Phase = artifactAdopting
+			intent.Legacy = f.clone + ".legacy-" + intent.Attempt
+			f.saveIntent(intent)
+			saved := f.clone
+			if stage != "before_rename" {
+				if err := os.Rename(f.clone, intent.Legacy); err != nil {
+					t.Fatal(err)
+				}
+				saved = intent.Legacy
+			}
+			if stage == "after_link" {
+				if err := a.switchArtifactVersion(intent, "", intent.Previous); err != nil {
+					t.Fatal(err)
+				}
+			}
+			client := f.restarted()
+			client.recoverArtifactInstalls(t.Context())
+			if a.hasArtifactIntent() || artifactSnapshot(t, saved) != before || len(client.artifactReports()) != 0 {
+				t.Fatalf("adoption recovery: pending=%v reports=%+v", a.hasArtifactIntent(), client.artifactReports())
+			}
+			if stage != "before_rename" && a.installedHead() != intent.Previous {
+				t.Fatal("missing installed link after adoption recovery")
+			}
+		})
+	}
+}
+
+func TestArtifactStartupRecoversInstallIntent(t *testing.T) {
+	ok, failed := 0, 7
+	for _, tc := range []struct {
+		name, want, hook string
+		phase            artifactInstallPhase
+		target, busy     bool
+		install, roll    *int
+	}{
+		{name: "before_switch", phase: artifactPrepared},
+		{name: "after_switch", phase: artifactPrepared, target: true, want: "recovered", hook: "target"},
+		{name: "during_hook", phase: artifactTargetStarted, target: true, want: "recovered", hook: "target"},
+		{name: "after_hook_recorded", phase: artifactTargetRecorded, target: true, install: &ok, want: "recovered"},
+		{name: "failed_hook_recorded", phase: artifactTargetRecorded, target: true, install: &failed, want: "rolled_back", hook: "previous"},
+		{name: "during_rollback_switch", phase: artifactRollbackStarted, target: true, install: &failed, want: "rolled_back", hook: "previous"},
+		{name: "after_rollback_switch", phase: artifactRollbackStarted, install: &failed, want: "rolled_back", hook: "previous"},
+		{name: "after_rollback_hook", phase: artifactRollbackRecorded, install: &failed, roll: &ok, want: "rolled_back"},
+		{name: "unexpected_head", phase: artifactPrepared, want: "refused:unexpected_head"},
+		{name: "busy_then_released", phase: artifactPrepared, target: true, busy: true, want: "recovered", hook: "target"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newArtifactFixture(t)
+			f.write(f.origin, "install.sh", "echo target > \"$PANEWIRE_ARTIFACT_OUTPUT_DIR/installed\"\n")
+			target := f.commit("target")
+			legacyBefore := artifactSnapshot(t, f.clone)
+			intent := f.prepareSwitch(target)
+			a := f.artifact()
+			intent.Phase, intent.InstallRC, intent.RollbackRC = tc.phase, tc.install, tc.roll
+			f.saveIntent(intent)
+			if tc.target {
+				if err := a.switchArtifactVersion(intent, intent.Previous, intent.Target); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name == "during_rollback_switch" {
+				if err := os.Symlink(a.version(intent.Previous), f.clone+".panewire-"+intent.Attempt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name == "unexpected_head" {
+				if err := os.Remove(f.clone); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(f.origin, f.clone); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var unlock func()
+			if tc.busy {
+				var err error
+				unlock, err = a.artifactLock()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -288,23 +524,19 @@ func TestArtifactStartupRecoversInstallIntent(t *testing.T) {
 					}
 				}()
 			}
-			artifactHostsConfig(t, "")
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
 			var reports []artifactReport
 			dialed := false
 			restarted, err := NewHubClient(HubClientConfig{
 				URL: "ws://127.0.0.1:1", AllowInsecureForTests: true, MachineID: "machine-a", Token: "test-token",
 				SpawnConfigPath: filepath.Join(t.TempDir(), "missing.json"),
-				// Disable the unrelated spawn journal. Its asynchronous
-				// startup can outlive Run and race TempDir cleanup.
+				// The artifact fixture has no spawn journal to recover.
 				SpawnJournalDir: os.DevNull,
 				Dial: func(context.Context, string, *websocket.DialOptions) (*websocket.Conn, *http.Response, error) {
 					dialed = true
 					if unlock != nil {
 						unlock()
 						unlock = nil
-						eventually(t, time.Second, "busy startup recovery", func() bool {
+						eventually(t, time.Second, "busy install recovered", func() bool {
 							f.client.probeArtifacts(ctx)
 							reports := f.client.artifactReports()
 							return len(reports) == 1 && reports[0].State == "recovered"
@@ -318,258 +550,367 @@ func TestArtifactStartupRecoversInstallIntent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			spec := f.client.artifacts["rstack"].spec
+			restarted.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": a.spec})
 			f.client = restarted
-			restarted.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": spec})
 			restarted.Run(ctx)
 			if !dialed {
-				t.Fatal("startup did not reach the fake hub")
+				t.Fatal("startup did not reach fake hub")
 			}
-			if tc.state != "" {
-				if len(reports) != 1 || reports[0].State != tc.state || reports[0].InstalledHead != wantHead || !validArtifactReport(reports[0]) {
-					t.Fatalf("startup reports %+v, want %s at %s", reports, tc.state, wantHead)
-				}
-			} else if len(reports) != 0 && (len(reports) != 1 || reports[0].State != "ready") {
-				t.Fatalf("startup reported an install that did not start: %+v", reports)
+			if tc.want != "" && (len(reports) != 1 || reports[0].State != tc.want || !validArtifactReport(reports[0])) {
+				t.Fatalf("startup reports %+v, want %s", reports, tc.want)
 			}
-			if got := f.git(f.clone, "rev-parse", "HEAD"); got != wantHead {
-				t.Fatalf("checkout HEAD %s, want %s", got, wantHead)
+			if tc.want == "" && len(reports) != 0 && (len(reports) != 1 || reports[0].State != "ready") {
+				t.Fatalf("pre-switch interruption reported an install: %+v", reports)
 			}
-			if marker, err := os.ReadFile(filepath.Join(f.clone, "installed")); tc.marker == "" && !os.IsNotExist(err) || tc.marker != "" && (err != nil || string(marker) != tc.marker) {
-				t.Fatalf("install marker %q (%v), want %q", marker, err, tc.marker)
+			wantHead := intent.Previous
+			if tc.want == "recovered" {
+				wantHead = intent.Target
 			}
-			if tc.writesOutput {
-				output, err := os.ReadFile(filepath.Join(f.clone, "build.log"))
-				if err != nil || string(output) != "diagnostic\n" {
-					t.Fatalf("rollback changed its noncolliding output: %q (%v)", output, err)
+			if tc.name == "unexpected_head" {
+				wantHead = ""
+				if path, err := os.Readlink(f.clone); err != nil || path != f.origin {
+					t.Fatalf("unexpected link changed: %q %v", path, err)
 				}
 			}
-			contents, err := os.ReadFile(filepath.Join(intentDir, "rstack.json"))
-			if tc.unexpected {
-				local, localErr := os.ReadFile(filepath.Join(f.clone, "local"))
-				if err != nil || string(contents) != intent || localErr != nil || string(local) != "keep" {
-					t.Fatalf("unexpected HEAD changed intent or local work: %q (%v), %q (%v)", contents, err, local, localErr)
+			if a.installedHead() != wantHead || a.hasArtifactIntent() != (tc.name == "unexpected_head") {
+				t.Fatalf("head=%s want=%s pending=%v", a.installedHead(), wantHead, a.hasArtifactIntent())
+			}
+			for _, phase := range []string{"target", "rollback"} {
+				want := ""
+				if phase == "target" && tc.hook == "target" || phase == "rollback" && tc.hook == "previous" {
+					want = tc.hook + "\n"
 				}
-			} else if tc.dirty || tc.switched {
-				if err != nil || string(contents) != intent {
-					t.Fatalf("refusal altered intent: %q (%v)", contents, err)
+				output := filepath.Join(a.store, "attempts", intent.Attempt, phase, "installed")
+				data, err := os.ReadFile(output)
+				if string(data) != want || want == "" && !os.IsNotExist(err) || want != "" && err != nil {
+					t.Fatalf("%s hook output: %q (%v), want %q", phase, data, err, want)
 				}
-				if tc.dirty && !strings.Contains(f.git(f.clone, "diff", "--", "install.sh"), "keep this local edit") {
-					t.Fatal("recovery discarded a local edit")
-				}
-				if tc.switched && f.git(f.clone, "symbolic-ref", "HEAD") != "refs/heads/operator" {
-					t.Fatal("recovery changed the operator branch")
-				}
-			} else if !os.IsNotExist(err) {
-				t.Fatalf("intent was not cleared: %q (%v)", contents, err)
+			}
+			if artifactSnapshot(t, artifactLegacyPath(t, f.clone)) != legacyBefore {
+				t.Fatal("recovery changed the saved legacy clone")
+			}
+			if _, err := os.Lstat(f.clone + ".panewire-" + intent.Attempt); !os.IsNotExist(err) {
+				t.Fatalf("abandoned switch link: %v", err)
 			}
 		})
 	}
 }
 
-func TestArtifactStartupReplaysCompletedReport(t *testing.T) {
-	f := newArtifactFixture(t)
-	f.write(f.origin, "install.sh", "echo installed >> installed\n")
-	target := f.commit("target")
-	installed := f.install(target)
-	if installed.State != "installed" {
-		t.Fatalf("first installation: %+v", installed)
-	}
-	for _, active := range []bool{false, true} {
-		if active {
-			// Crash after the report is published and before intent cleanup.
-			completedPath := artifactIntentPath(panewireStateDir(), "rstack") + ".report"
-			saved, err := os.ReadFile(completedPath)
-			if err != nil {
+func TestArtifactRecoveryUsesJournalAndLink(t *testing.T) {
+	for _, scenario := range []string{"nested_include", "tracked_symlink_hop"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newArtifactFixture(t)
+			home := nodeResolvedPath(t.TempDir())
+			t.Setenv("HOME", home)
+			f.write(f.origin, "rules/identity.gitconfig", "# initially no excludes setting\n")
+			if scenario == "nested_include" {
+				f.write(home, ".gitconfig", "[include]\n path = identity.gitconfig\n")
+				f.write(home, "identity.gitconfig", fmt.Sprintf("[include]\n path = %s\n", filepath.Join(f.clone, "rules", "identity.gitconfig")))
+			} else {
+				external := nodeResolvedPath(t.TempDir())
+				f.write(external, "identity.gitconfig", "# outside excludes\n")
+				if err := os.Symlink(external, filepath.Join(f.origin, "rules-link")); err != nil {
+					t.Fatal(err)
+				}
+				f.write(home, ".gitconfig", fmt.Sprintf("[include]\n path = %s\n", filepath.Join(f.clone, "rules-link", "identity.gitconfig")))
+			}
+			f.previous = f.commit("initial include")
+			f.git(f.clone, "pull", "--ff-only")
+			f.write(f.origin, "rules/identity.gitconfig", "[core]\n excludesFile = rules\n")
+			if scenario == "tracked_symlink_hop" {
+				link := filepath.Join(f.origin, "rules-link")
+				if err := os.Remove(link); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("rules", link); err != nil {
+					t.Fatal(err)
+				}
+			}
+			intent := f.prepareSwitch(f.commit("change include dependency"))
+			a := f.artifact()
+			f.saveIntent(intent)
+			if err := a.switchArtifactVersion(intent, intent.Previous, intent.Target); err != nil {
 				t.Fatal(err)
 			}
-			var completed struct {
-				Attempt string `json:"attempt"`
+			if value, err := a.storeGit(t.Context(), "config", "--get", "core.excludesFile"); err != nil || value != "rules" {
+				t.Fatalf("fixture did not change Git configuration: %q (%v)", value, err)
 			}
-			if err := json.Unmarshal(saved, &completed); err != nil {
-				t.Fatal(err)
+			legacy := artifactLegacyPath(t, f.clone)
+			before := artifactSnapshot(t, legacy)
+			client := f.restarted()
+			client.recoverArtifactInstalls(t.Context())
+			reports := client.artifactReports()
+			if len(reports) != 1 || reports[0].State != "recovered" || reports[0].InstalledHead != intent.Target || a.hasArtifactIntent() ||
+				artifactSnapshot(t, legacy) != before {
+				t.Fatalf("recovery depended on Git configuration: %+v pending=%v", reports, a.hasArtifactIntent())
 			}
-			data, err := json.Marshal(map[string]string{"artifact": "rstack", "previous": f.previous,
-				"target": target, "ref": "refs/heads/main", "checkout": nodeResolvedPath(f.clone), "attempt": completed.Attempt})
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.write(filepath.Join(panewireStateDir(), "artifact-intents"), "rstack.json", string(data))
-		}
-		spec := f.client.artifacts["rstack"].spec
-		f.client.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": spec})
-		f.client.recoverArtifactInstalls(t.Context())
-		reports := f.client.artifactReports()
-		if len(reports) != 1 || reports[0].State != installed.State || reports[0].Notice != installed.Notice || reports[0].InstalledHead != target {
-			t.Fatalf("completed report was not replayed (active=%v): %+v", active, reports)
-		}
-		marker, err := os.ReadFile(filepath.Join(f.clone, "installed"))
-		if err != nil || string(marker) != "installed\n" {
-			t.Fatalf("completed installer ran again: %q (%v)", marker, err)
-		}
+		})
 	}
 }
 
-func TestArtifactStartupDoesNotReplayAnotherAttempt(t *testing.T) {
-	f := newArtifactFixture(t)
-	f.write(f.origin, "install.sh", "echo run >> installed\n")
-	target := f.commit("target")
-	if r := f.install(target); r.State != "installed" {
-		t.Fatalf("first install: %+v", r)
-	}
-	if err := os.Remove(filepath.Join(f.clone, "installed")); err != nil {
-		t.Fatal(err)
-	}
-	f.git(f.clone, "reset", "--hard", f.previous)
-	data, err := json.Marshal(map[string]string{"artifact": "rstack", "previous": f.previous,
-		"target": target, "ref": "refs/heads/main", "checkout": nodeResolvedPath(f.clone), "attempt": "second-attempt"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.write(filepath.Join(panewireStateDir(), "artifact-intents"), "rstack.json", string(data))
-	f.git(f.clone, "merge", "--ff-only", target)
-	spec := f.client.artifacts["rstack"].spec
-	f.client.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": spec})
-	f.client.recoverArtifactInstalls(t.Context())
-	reports := f.client.artifactReports()
-	marker, err := os.ReadFile(filepath.Join(f.clone, "installed"))
-	if len(reports) != 1 || reports[0].State != "recovered" || err != nil || string(marker) != "run\n" {
-		t.Fatalf("second attempt did not run: %+v, marker %q (%v)", reports, marker, err)
-	}
-}
-
-func TestArtifactStartupDoesNotReplayAnotherCheckout(t *testing.T) {
+func TestArtifactSwitchAtomic(t *testing.T) {
 	f := newArtifactFixture(t)
 	f.write(f.origin, "release", "target")
-	target := f.commit("target")
-	if r := f.install(target); r.State != "installed" {
-		t.Fatalf("first install: %+v", r)
-	}
-	spec := f.client.artifacts["rstack"].spec
-	spec.Dir = filepath.Join(t.TempDir(), "replacement")
-	f.git(filepath.Dir(spec.Dir), "clone", f.origin, spec.Dir)
-	f.client.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": spec})
-	f.client.recoverArtifactInstalls(t.Context())
-	if reports := f.client.artifactReports(); len(reports) != 0 {
-		t.Fatalf("old checkout result replayed onto replacement: %+v", reports)
-	}
-}
-
-func TestArtifactPendingIntentRetriesAfterWorktreeClears(t *testing.T) {
-	f := newArtifactFixture(t)
-	f.write(f.origin, "install.sh", "echo target > installed\n")
-	target := f.commit("target")
-	f.git(f.clone, "fetch", "origin", "main")
-	f.git(f.clone, "merge", "--ff-only", target)
-	data, err := json.Marshal(map[string]string{"artifact": "rstack", "previous": f.previous,
-		"target": target, "ref": "refs/heads/main", "checkout": nodeResolvedPath(f.clone), "attempt": "active"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.write(filepath.Join(panewireStateDir(), "artifact-intents"), "rstack.json", string(data))
-	f.write(f.clone, "local", "keep")
-	f.client.recoverArtifactInstalls(t.Context())
-	f.write(f.origin, "release", "next")
-	next := f.commit("next")
-	busy := f.install(next)
-	if r := f.client.artifactReports()[0]; r.State != "refused:dirty" {
-		t.Fatalf("new order replaced the recovery report: %+v", r)
-	}
-	if err := os.Remove(filepath.Join(f.clone, "local")); err != nil {
-		t.Fatal(err)
-	}
-	f.client.probeArtifacts(t.Context())
-	reports := f.client.artifactReports()
-	if len(reports) != 1 || reports[0].State != "recovered" || reports[0].InstalledHead != target {
-		t.Errorf("probe did not retry cleared recovery: %+v", reports)
-	}
-	if busy.State != "refused:busy" || busy.AttemptedHead != next {
-		t.Errorf("new order was settled while intent remained: %+v", busy)
-	}
-}
-
-func TestArtifactPendingWriteRetriesWithoutRepeatingInstaller(t *testing.T) {
-	for _, fail := range []bool{false, true} {
-		t.Run(fmt.Sprint(fail), func(t *testing.T) {
-			f := newArtifactFixture(t)
-			script := `journal="$XDG_STATE_HOME/panewire/artifact-intents"
-mv "$journal" "$journal.saved"
-touch "$journal"
-echo run >> runs
-`
-			if fail {
-				script += "exit 7\n"
-			}
-			f.write(f.origin, "install.sh", script)
-			target := f.commit("target")
-			got := f.install(target)
-			if fail && (got.State != "rollback_failed" || f.git(f.clone, "rev-parse", "HEAD") != target) {
-				t.Fatalf("reset before rollback phase was durable: %+v", got)
-			}
-			journal := filepath.Join(panewireStateDir(), "artifact-intents")
-			if err := os.Remove(journal); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Rename(journal+".saved", journal); err != nil {
-				t.Fatal(err)
-			}
-			f.client.probeArtifacts(t.Context())
-			if _, err := os.Stat(filepath.Join(journal, "rstack.json")); !os.IsNotExist(err) {
-				t.Fatalf("retry left its intent pending: %v", err)
-			}
-			wantState := "installed"
-			if fail {
-				wantState = "rolled_back"
-			}
-			if reports := f.client.artifactReports(); len(reports) != 1 || reports[0].State != wantState {
-				t.Fatalf("write retry: %+v", reports)
-			}
-			if data, err := os.ReadFile(filepath.Join(f.clone, "runs")); err != nil || string(data) != "run\n" {
-				t.Fatalf("installer repeated: %q (%v)", data, err)
+	intent := f.prepareSwitch(f.commit("target"))
+	a := f.artifact()
+	stop := make(chan struct{})
+	started := make(chan struct{}, 3)
+	failures := make(chan error, 3)
+	var readers sync.WaitGroup
+	for range cap(started) {
+		readers.Go(func() {
+			started <- struct{}{}
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if _, err := os.Stat(filepath.Join(f.clone, "install.sh")); err != nil {
+						failures <- err
+						return
+					}
+				}
 			}
 		})
 	}
+	defer func() {
+		close(stop)
+		readers.Wait()
+	}()
+	for range cap(started) {
+		<-started
+	}
+	from, to := intent.Previous, intent.Target
+	for range 100 {
+		if err := a.switchArtifactVersion(intent, from, to); err != nil {
+			t.Fatal(err)
+		}
+		from, to = to, from
+		select {
+		case err := <-failures:
+			t.Fatalf("reader lost installed version: %v", err)
+		default:
+		}
+	}
 }
 
-func TestArtifactCurrentDoesNotNeedIntentDirectory(t *testing.T) {
+func TestArtifactExportMatchesGitTree(t *testing.T) {
 	f := newArtifactFixture(t)
-	f.client.artifacts["rstack"].intentPath = ""
-	if report := f.install(f.previous); report.State != "current" {
-		t.Fatalf("current head requires an intent directory: %+v", report)
+	f.write(f.origin, ".gitattributes", "skipped export-ignore\nsubst export-subst\n")
+	f.write(f.origin, "skipped", "must be exported\n")
+	f.write(f.origin, "subst", "$Format:%H$\n")
+	f.write(f.origin, "bin/tool", "#!/bin/sh\n")
+	if err := os.Chmod(filepath.Join(f.origin, "bin/tool"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../bin/tool", filepath.Join(f.origin, "alpha", "tool")); err != nil {
+		t.Fatal(err)
+	}
+	target := f.commit("tree with modes")
+	f.prepareVersions(target)
+	want := make(map[string]string)
+	for row := range strings.SplitSeq(f.git(f.origin, "ls-tree", "-r", "-z", target), "\x00") {
+		meta, name, ok := strings.Cut(row, "\t")
+		if ok {
+			mode, _, _ := strings.Cut(meta, " ")
+			want[name] = mode
+		}
+	}
+	version := f.artifact().version(target)
+	if err := filepath.WalkDir(version, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(version, name)
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if info.Mode().Perm() != 0555 || entry.Name() == ".git" {
+				return fmt.Errorf("export directory %s mode %v", rel, info.Mode())
+			}
+			return nil
+		}
+		mode := want[rel]
+		delete(want, rel)
+		switch mode {
+		case "100644", "100755":
+			perm := os.FileMode(0444)
+			if mode == "100755" {
+				perm = 0555
+			}
+			if !info.Mode().IsRegular() || info.Mode().Perm() != perm {
+				return fmt.Errorf("export file %s mode %v, want %o", rel, info.Mode(), perm)
+			}
+		case "120000":
+			link, err := os.Readlink(name)
+			if err != nil || link != f.git(f.origin, "show", target+":"+rel) {
+				return fmt.Errorf("export symlink %s = %q (%v)", rel, link, err)
+			}
+		default:
+			return fmt.Errorf("unexpected export entry %s", rel)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing archive entries: %v", want)
+	}
+	if data, err := os.ReadFile(filepath.Join(version, "subst")); err != nil || string(data) != "$Format:%H$\n" {
+		t.Fatalf("archive substituted contents: %q (%v)", data, err)
+	}
+}
+
+func TestArtifactCanceledExportDoesNotPublishVersion(t *testing.T) {
+	f := newArtifactFixture(t)
+	a := f.artifact()
+	if err := makePrivateArtifactDir(a.store); err != nil {
+		t.Fatal(err)
+	}
+	var fragment bytes.Buffer
+	writer := tar.NewWriter(&fragment)
+	if err := writer.WriteHeader(&tar.Header{Name: "install.sh", Mode: 0644, Size: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	f.write(a.store, "archive-fragment", fragment.String())
+	f.write(a.store, "git", "#!/bin/sh\ncat archive-fragment\nexec sleep 30\n")
+	if err := os.Chmod(filepath.Join(a.store, "git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", a.store+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.exportArtifactVersion(ctx, f.previous, "interrupted") }()
+	started := waitUntil(time.Second, func() bool {
+		_, err := os.Stat(filepath.Join(a.store, "tmp", "interrupted", "install.sh"))
+		return err == nil
+	})
+	cancel()
+	err := <-done
+	if !started || err == nil {
+		t.Fatalf("export interruption: started=%v error=%v", started, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(a.store, "versions"))
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("incomplete archive published: %v (%v)", entries, err)
+	}
+}
+
+func TestArtifactHookEnvironment(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "install.sh", `test -L "$PANEWIRE_ARTIFACT_DIR" || exit 2
+printf '%s\n' "$(pwd -P)" "$PANEWIRE_ARTIFACT_DIR" "$PANEWIRE_ARTIFACT_OUTPUT_DIR" > "$PANEWIRE_ARTIFACT_OUTPUT_DIR/result"
+`)
+	target := f.commit("hook paths")
+	if r := f.install(target); r.State != "installed" {
+		t.Fatalf("install: %+v", r)
+	}
+	a := f.artifact()
+	matches, err := filepath.Glob(filepath.Join(a.store, "attempts", "*", "target", "result"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("hook output: %v (%v)", matches, err)
+	}
+	data, err := os.ReadFile(matches[0])
+	want := []string{nodeResolvedPath(a.version(target)), f.clone, filepath.Dir(matches[0]), ""}
+	if err != nil || !slices.Equal(strings.Split(string(data), "\n"), want) {
+		t.Fatalf("hook environment: %q (%v), want %v", data, err, want)
+	}
+}
+
+func TestArtifactRetainsCurrentPreviousAndTwoOlder(t *testing.T) {
+	f := newArtifactFixture(t)
+	heads := []string{f.previous}
+	for i := 1; i <= 6; i++ {
+		f.write(f.origin, "release", fmt.Sprint(i))
+		head := f.commit(fmt.Sprintf("release %d", i))
+		if r := f.install(head); r.State != "installed" || r.Previous != heads[len(heads)-1] {
+			t.Fatalf("release %d: %+v", i, r)
+		}
+		heads = append(heads, head)
+	}
+	a := f.artifact()
+	versions, err := os.ReadDir(filepath.Join(a.store, "versions"))
+	if err != nil || len(versions) != 4 {
+		t.Fatalf("retained %d versions: %v", len(versions), err)
+	}
+	for i, head := range heads {
+		_, err := os.Lstat(a.version(head))
+		if i < len(heads)-4 && !os.IsNotExist(err) || i >= len(heads)-4 && err != nil {
+			t.Fatalf("retention for release %d: %v", i, err)
+		}
+	}
+}
+
+func TestArtifactDoubleFailureFinalizesAndAllowsNewOrder(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "install.sh", "exit 5\n")
+	f.previous = f.commit("failed rollback hook")
+	f.git(f.clone, "pull", "--ff-only")
+	f.write(f.origin, "install.sh", "exit 7\n")
+	target := f.commit("failed target hook")
+	got := f.install(target)
+	if got.State != "rolled_back" || got.InstallRC == nil || *got.InstallRC != 7 || got.RollbackRC == nil || *got.RollbackRC != 5 || f.artifact().installedHead() != f.previous {
+		t.Fatalf("rollback outcome: %+v", got)
+	}
+	f.client = f.restarted()
+	f.client.recoverArtifactInstalls(t.Context())
+	reports := f.client.artifactReports()
+	if len(reports) != 1 || reports[0].State != "rolled_back" || reports[0].RollbackRC == nil || *reports[0].RollbackRC != 5 {
+		t.Fatalf("replayed outcome: %+v", reports)
+	}
+	f.write(f.origin, "install.sh", "exit 0\n")
+	if r := f.install(f.commit("fixed hook")); r.State != "installed" {
+		t.Fatalf("new order: %+v", r)
+	}
+}
+
+func TestArtifactI4RollbackOnDeadline(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.artifact().spec.Timeout = time.Second
+	f.write(f.origin, "install.sh", "exec sleep 60\n")
+	head := f.commit("slow hook")
+	r := f.install(head)
+	if r.State != "rolled_back" || r.InstallRC == nil || *r.InstallRC != -1 || r.RollbackRC == nil || *r.RollbackRC != 0 || f.artifact().installedHead() != f.previous {
+		t.Fatalf("deadline rollback: %+v", r)
 	}
 }
 
 func TestArtifactStartupRecoveryStopsOnCancellation(t *testing.T) {
 	f := newArtifactFixture(t)
-	f.client.artifacts["rstack"].spec.Timeout = 3 * time.Second
-	f.write(f.origin, "install.sh", `output="${PANEWIRE_ARTIFACT_OUTPUT_DIR:-.}"
+	f.artifact().spec.Timeout = 3 * time.Second
+	f.write(f.origin, "install.sh", `output="$PANEWIRE_ARTIFACT_OUTPUT_DIR"
 if test -f "$output/started"; then exit 0; fi
 echo started > "$output/started"
 exec sleep 30
 `)
-	target := f.commit("target")
-	f.git(f.clone, "fetch", "origin", "main")
-	f.git(f.clone, "merge", "--ff-only", target)
-	data, err := json.Marshal(map[string]string{"artifact": "rstack", "previous": f.previous,
-		"target": target, "ref": "refs/heads/main", "checkout": nodeResolvedPath(f.clone), "attempt": "active"})
-	if err != nil {
+	intent := f.prepareSwitch(f.commit("slow target"))
+	a := f.artifact()
+	if err := a.switchArtifactVersion(intent, intent.Previous, intent.Target); err != nil {
 		t.Fatal(err)
 	}
-	f.write(filepath.Join(panewireStateDir(), "artifact-intents"), "rstack.json", string(data))
+	f.saveIntent(intent)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		f.client.recoverArtifactInstalls(ctx)
-		close(done)
 	}()
-	marker := filepath.Join(f.clone, ".git", "panewire-artifact-output", "active", "target", "started")
+	marker := filepath.Join(a.store, "attempts", intent.Attempt, "target", "started")
 	started := waitUntil(time.Second, func() bool {
-		if _, err := os.Stat(marker); err == nil {
-			return true
-		}
-		// The reviewed head put the same marker in the checkout.
-		_, err := os.Stat(filepath.Join(f.clone, "started"))
+		_, err := os.Stat(marker)
 		return err == nil
 	})
 	cancel()
@@ -581,424 +922,88 @@ exec sleep 30
 			return false
 		}
 	})
-	// The reviewed head can continue until its installer timeout. Let the
-	// fixture exit cleanly before failing the prompt-cancellation assertion.
 	<-done
-	if !started || !prompt {
-		t.Fatalf("startup recovery did not stop on cancellation (started=%v, prompt=%v)", started, prompt)
+	if !started || !prompt || !a.hasArtifactIntent() || a.installedHead() != intent.Target {
+		t.Fatalf("canceled recovery: started=%v prompt=%v pending=%v head=%s", started, prompt, a.hasArtifactIntent(), a.installedHead())
 	}
-	if f.git(f.clone, "rev-parse", "HEAD") != target {
-		t.Fatal("canceled startup changed the checkout head")
+	restarted := f.restarted()
+	restarted.recoverArtifactInstalls(t.Context())
+	if reports := restarted.artifactReports(); len(reports) != 1 || reports[0].State != "recovered" || a.hasArtifactIntent() {
+		t.Fatalf("second recovery: %+v", reports)
 	}
-	if _, err := os.Stat(artifactIntentPath(panewireStateDir(), "rstack")); err != nil {
-		t.Fatalf("canceled startup lost the intent: %v", err)
-	}
-	spec := f.client.artifacts["rstack"].spec
-	f.client.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": spec})
-	f.client.recoverArtifactInstalls(t.Context())
-	if reports := f.client.artifactReports(); len(reports) != 1 || reports[0].State != "recovered" {
-		t.Fatalf("second startup did not recover the interrupted hook: %+v", reports)
-	}
-	if marker, err := os.ReadFile(marker); err != nil || string(marker) != "started\n" {
-		t.Fatalf("attempt marker did not survive recovery: %q (%v)", marker, err)
-	}
-
 }
 
-func TestArtifactRollbackPreservesStagedOnlyOperatorChange(t *testing.T) {
+func TestArtifactPendingWriteRetriesWithoutRepeatingInstaller(t *testing.T) {
+	f := newArtifactFixture(t)
+	a := f.artifact()
+	f.write(f.origin, "install.sh", "echo called >> \"$PANEWIRE_ARTIFACT_OUTPUT_DIR/calls\"\n")
+	target := f.commit("target")
+	if err := os.MkdirAll(a.intentPath+".report", 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := f.install(target)
+	if r.State != "installed" || !a.hasArtifactIntent() {
+		t.Fatalf("report failure lost intent: %+v", r)
+	}
+	if err := os.Remove(a.intentPath + ".report"); err != nil {
+		t.Fatal(err)
+	}
+	client := f.restarted()
+	client.recoverArtifactInstalls(t.Context())
+	reports := client.artifactReports()
+	if len(reports) != 1 || reports[0].State != "installed" || a.hasArtifactIntent() {
+		t.Fatalf("report retry: %+v", reports)
+	}
+	paths, err := filepath.Glob(filepath.Join(a.store, "attempts", "*", "target", "calls"))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("installer calls: %v (%v)", paths, err)
+	}
+	if data, err := os.ReadFile(paths[0]); err != nil || string(data) != "called\n" {
+		t.Fatalf("installer repeated: %q (%v)", data, err)
+	}
+}
+
+func TestArtifactStartupDoesNotReplayAnotherAttempt(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "install.sh", "echo called > \"$PANEWIRE_ARTIFACT_OUTPUT_DIR/calls\"\n")
+	target := f.commit("target")
+	if r := f.install(target); r.State != "installed" {
+		t.Fatalf("initial install: %+v", r)
+	}
+	a := f.artifact()
+	intent := artifactInstallIntent{Artifact: "rstack", Attempt: "second", Previous: f.previous, Target: target, Checkout: a.directory(), Ref: a.spec.Ref, Phase: artifactPrepared}
+	f.saveIntent(intent)
+	f.restarted().recoverArtifactInstalls(t.Context())
+	if calls, err := os.ReadFile(filepath.Join(a.store, "attempts", intent.Attempt, "target", "calls")); err != nil || string(calls) != "called\n" {
+		t.Fatalf("different attempt did not run: %q (%v)", calls, err)
+	}
+}
+
+func TestArtifactStartupDoesNotReplayAnotherCheckout(t *testing.T) {
 	f := newArtifactFixture(t)
 	f.write(f.origin, "release", "target")
-	target := f.commit("target")
-	f.git(f.clone, "fetch", "origin", "main")
-	f.git(f.clone, "merge", "--ff-only", target)
-	original, err := os.ReadFile(filepath.Join(f.clone, "install.sh"))
-	if err != nil {
+	head := f.commit("target")
+	if r := f.install(head); r.State != "installed" {
+		t.Fatalf("initial install: %+v", r)
+	}
+	a := f.artifact()
+	spec := a.spec
+	spec.Dir = filepath.Join(t.TempDir(), "another")
+	if err := os.Symlink(a.version(head), spec.Dir); err != nil {
 		t.Fatal(err)
 	}
-	f.write(f.clone, "install.sh", "echo staged-only\n")
-	f.git(f.clone, "add", "--", "install.sh")
-	f.write(f.clone, "install.sh", string(original))
-	data, err := json.Marshal(map[string]any{"artifact": "rstack", "previous": f.previous, "target": target,
-		"ref": "refs/heads/main", "checkout": nodeResolvedPath(f.clone), "attempt": "active",
-		"phase": "target_recorded", "install_rc": 7})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.write(filepath.Join(panewireStateDir(), "artifact-intents"), "rstack.json", string(data))
-	f.client.recoverArtifactInstalls(t.Context())
-	if head := f.git(f.clone, "rev-parse", "HEAD"); head != target || f.git(f.clone, "show", ":install.sh") != "echo staged-only" {
-		t.Fatalf("rollback lost an operator's staged-only change (HEAD %s)", head)
-	}
-	if reports := f.client.artifactReports(); len(reports) != 1 || reports[0].State != "held:tracked_changed" {
-		t.Fatalf("rollback refusal: %+v", reports)
+	client := &HubClient{now: time.Now}
+	client.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": spec})
+	client.recoverArtifactInstalls(t.Context())
+	if reports := client.artifactReports(); len(reports) != 0 {
+		t.Fatalf("replayed another checkout's report: %+v", reports)
 	}
 }
 
-func TestArtifactDoubleFailureFinalizesAndAllowsNewOrder(t *testing.T) {
+func TestArtifactCurrentDoesNotNeedIntentDirectory(t *testing.T) {
 	f := newArtifactFixture(t)
-	spec := f.client.artifacts["rstack"].spec
-	spec.PostInstall = "test -f good"
-	f.client.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": spec})
-	f.write(f.origin, "release", "bad")
-	bad := f.commit("bad")
-	if r := f.install(bad); r.State != "rolled_back" || r.InstallRC == nil || *r.InstallRC != 1 || r.RollbackRC == nil || *r.RollbackRC != 1 || r.InstalledHead != f.previous {
-		t.Fatalf("failed installers did not record both results: %+v", r)
-	}
-	f.client.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": spec})
-	f.client.recoverArtifactInstalls(t.Context())
-	if reports := f.client.artifactReports(); len(reports) != 1 || reports[0].State != "rolled_back" ||
-		reports[0].InstallRC == nil || *reports[0].InstallRC != 1 || reports[0].RollbackRC == nil || *reports[0].RollbackRC != 1 {
-		t.Fatalf("completed rollback did not replay both codes: %+v", reports)
-	}
-	f.write(f.origin, "good", "")
-	good := f.commit("good")
-	if r := f.install(good); r.State != "installed" || r.InstalledHead != good {
-		t.Fatalf("prior rollback blocked a newer order: %+v", r)
-	}
-}
-
-func TestArtifactRecordedTargetResultDoesNotRepeatHook(t *testing.T) {
-	f := newArtifactFixture(t)
-	f.write(f.origin, "install.sh", "echo repeated > repeated\n")
-	target := f.commit("target")
-	f.git(f.clone, "fetch", "origin", "main")
-	f.git(f.clone, "merge", "--ff-only", target)
-	data, err := json.Marshal(map[string]any{"artifact": "rstack", "previous": f.previous, "target": target,
-		"ref": "refs/heads/main", "checkout": nodeResolvedPath(f.clone), "attempt": "active",
-		"phase": "target_recorded", "install_rc": 0})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.write(filepath.Join(panewireStateDir(), "artifact-intents"), "rstack.json", string(data))
-	f.client.recoverArtifactInstalls(t.Context())
-	if reports := f.client.artifactReports(); len(reports) != 1 || reports[0].State != "recovered" || reports[0].Notice == "" {
-		t.Fatalf("recorded result did not finish its notice: %+v", reports)
-	}
-	if _, err := os.Stat(filepath.Join(f.clone, "repeated")); !os.IsNotExist(err) {
-		t.Fatalf("recorded successful hook ran again: %v", err)
-	}
-}
-
-func TestArtifactOutputProvisioningPrecedesFastForward(t *testing.T) {
-	f := newArtifactFixture(t)
-	f.write(f.origin, "release", "target")
-	target := f.commit("target")
-	outputParent := filepath.Join(f.clone, ".git", "panewire-artifact-output")
-	if err := os.Mkdir(outputParent, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(outputParent, 0755); err != nil {
-		t.Fatal(err)
-	}
-	report := f.install(target)
-	head := f.git(f.clone, "rev-parse", "HEAD")
-	_, intentErr := os.Stat(artifactIntentPath(panewireStateDir(), "rstack"))
-	if report.State != "failed" || head != f.previous || !os.IsNotExist(intentErr) {
-		t.Fatalf("unsafe output moved HEAD or left intent: head=%s report=%+v intent=%v", head, report, intentErr)
-	}
-}
-
-func TestArtifactInstallRefusesUnsupportedConfig(t *testing.T) {
-	for _, name := range []string{"in_tree_git_directory", "worktree_git_file", "configured_excludes", "empty_configured_excludes", "info_exclude_symlink", "case_variant_exclude_symlink", "info_exclude_via_tracked_symlink", "xdg_exclude_via_tracked_symlink", "xdg_directory_symlink", "local_config_include", "local_conditional_config_include", "other_home_alias", "worktree_config_enabled", "worktree_config", "global_config_include", "case_variant_global_config_include"} {
-		t.Run(name, func(t *testing.T) {
-			f := newArtifactFixture(t)
-			gitDir := filepath.Join(f.clone, ".git")
-			switch name {
-			case "in_tree_git_directory":
-				gitDir = filepath.Join(f.clone, "git-metadata")
-				f.git(f.clone, "init", "--separate-git-dir", gitDir)
-				f.write(gitDir, "info/exclude", "/git-metadata/\n")
-			case "worktree_git_file":
-				linked := filepath.Join(t.TempDir(), "linked")
-				f.git(f.clone, "worktree", "add", "-b", "linked", linked)
-				f.clone = linked
-				f.client.artifacts["rstack"].spec.Dir = f.clone
-				f.client.artifacts["rstack"].spec.Ref = "refs/heads/linked"
-				gitDir = f.git(f.clone, "rev-parse", "--absolute-git-dir")
-			case "configured_excludes", "empty_configured_excludes":
-				var excludes string
-				if name == "configured_excludes" {
-					excludes = filepath.Join(t.TempDir(), "rules")
-					f.write(filepath.Dir(excludes), filepath.Base(excludes), "# external rules\n")
-				}
-				f.git(f.clone, "config", "core.excludesFile", excludes)
-			case "info_exclude_symlink", "case_variant_exclude_symlink":
-				f.write(f.origin, "local-rules", "# tracked rules\n")
-				f.previous = f.commit("tracked excludes")
-				f.git(f.clone, "pull", "--ff-only")
-				excludes := filepath.Join(f.clone, "local-rules")
-				if name == "case_variant_exclude_symlink" {
-					excludes = filepath.Join(filepath.Dir(f.clone), "CLONE", "local-rules")
-					if _, err := os.Stat(excludes); os.IsNotExist(err) {
-						t.Skip("checkout filesystem does not resolve case-variant path")
-					} else if err != nil {
-						t.Fatal(err)
-					}
-				}
-				infoExclude := filepath.Join(gitDir, "info", "exclude")
-				if err := os.Remove(infoExclude); err != nil && !os.IsNotExist(err) {
-					t.Fatal(err)
-				}
-				if err := os.Symlink(excludes, infoExclude); err != nil {
-					t.Fatal(err)
-				}
-			case "info_exclude_via_tracked_symlink":
-				external := filepath.Join(t.TempDir(), "external-rules")
-				f.write(filepath.Dir(external), filepath.Base(external), "# external rules\n")
-				f.write(f.origin, "local-rules", "# tracked rules\n")
-				link := filepath.Join(f.origin, "rules-link")
-				if err := os.Symlink(external, link); err != nil {
-					t.Fatal(err)
-				}
-				f.previous = f.commit("tracked link to external excludes")
-				f.git(f.clone, "pull", "--ff-only")
-				exclude := filepath.Join(gitDir, "info", "exclude")
-				if err := os.Remove(exclude); err != nil && !os.IsNotExist(err) {
-					t.Fatal(err)
-				}
-				if err := os.Symlink("../../rules-link", exclude); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Remove(link); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink("local-rules", link); err != nil {
-					t.Fatal(err)
-				}
-			case "xdg_exclude_via_tracked_symlink", "xdg_directory_symlink":
-				config := nodeResolvedPath(t.TempDir())
-				t.Setenv("XDG_CONFIG_HOME", config)
-				external := nodeResolvedPath(t.TempDir())
-				f.write(external, "ignore", "# external rules\n")
-				f.write(f.origin, "local-rules/ignore", "# tracked rules\n")
-				link := filepath.Join(f.origin, "rules-link")
-				if err := os.Symlink(external, link); err != nil {
-					t.Fatal(err)
-				}
-				f.previous = f.commit("tracked link to external excludes")
-				f.git(f.clone, "pull", "--ff-only")
-				if name == "xdg_exclude_via_tracked_symlink" {
-					if err := os.Mkdir(filepath.Join(config, "git"), 0700); err != nil {
-						t.Fatal(err)
-					}
-					if err := os.Symlink(filepath.Join(f.clone, "rules-link", "ignore"), filepath.Join(config, "git", "ignore")); err != nil {
-						t.Fatal(err)
-					}
-				} else if err := os.Symlink(filepath.Join(f.clone, "rules-link"), filepath.Join(config, "git")); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Remove(link); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink("local-rules", link); err != nil {
-					t.Fatal(err)
-				}
-			case "local_config_include", "local_conditional_config_include":
-				f.write(f.origin, "artifact.gitconfig", "# initially no excludes setting\n")
-				f.previous = f.commit("tracked config include")
-				f.git(f.clone, "pull", "--ff-only")
-				key := "include.path"
-				if name == "local_conditional_config_include" {
-					key = "includeIf.onbranch:main.path"
-				}
-				f.git(f.clone, "config", "--local", key, "../artifact.gitconfig")
-				f.write(f.origin, "artifact.gitconfig", "[core]\n excludesFile = rules\n")
-			case "other_home_alias":
-				home := nodeResolvedPath(t.TempDir())
-				alias := filepath.Join(nodeResolvedPath(t.TempDir()), "home")
-				if err := os.Symlink(home, alias); err != nil {
-					t.Fatal(err)
-				}
-				t.Setenv("HOME", alias)
-				t.Setenv("XDG_CONFIG_HOME", "")
-			case "worktree_config_enabled":
-				f.git(f.clone, "config", "--local", "extensions.worktreeConfig", "true")
-			case "worktree_config", "global_config_include", "case_variant_global_config_include":
-				f.write(f.origin, "artifact.gitconfig", "# initially no excludes setting\n")
-				f.previous = f.commit("tracked config include")
-				f.git(f.clone, "pull", "--ff-only")
-				if name == "worktree_config" {
-					f.git(f.clone, "config", "--local", "extensions.worktreeConfig", "true")
-					f.git(f.clone, "config", "--worktree", "include.path", "../artifact.gitconfig")
-				} else {
-					home := nodeResolvedPath(t.TempDir())
-					t.Setenv("HOME", home)
-					includeDir := nodeResolvedPath(f.clone)
-					if name == "case_variant_global_config_include" {
-						includeDir = filepath.Join(filepath.Dir(includeDir), "CLONE")
-						if _, err := os.Stat(includeDir); os.IsNotExist(err) {
-							t.Skip("checkout filesystem does not resolve case-variant path")
-						} else if err != nil {
-							t.Fatal(err)
-						}
-					}
-					includePath, err := filepath.Rel(home, filepath.Join(includeDir, "artifact.gitconfig"))
-					if err != nil {
-						t.Fatal(err)
-					}
-					f.write(home, ".gitconfig", fmt.Sprintf("[includeIf \"gitdir:%s/\"]\n path = %s\n", nodeResolvedPath(f.clone), includePath))
-				}
-				f.write(f.origin, "artifact.gitconfig", "[core]\n excludesFile = rules\n")
-			}
-			f.write(f.origin, "release", "target")
-			target := f.commit("target")
-			if name == "worktree_git_file" {
-				f.git(f.origin, "update-ref", "refs/heads/linked", target)
-			}
-			beforeFetch, beforeFetchErr := os.ReadFile(filepath.Join(gitDir, "FETCH_HEAD"))
-
-			report := f.install(target)
-			head := f.git(f.clone, "rev-parse", "HEAD")
-			_, intentErr := os.Stat(artifactIntentPath(panewireStateDir(), "rstack"))
-			_, hookErr := os.Stat(filepath.Join(f.clone, "installed"))
-			_, outputErr := os.Stat(filepath.Join(gitDir, "panewire-artifact-output"))
-			afterFetch, afterFetchErr := os.ReadFile(filepath.Join(gitDir, "FETCH_HEAD"))
-			if report.State != "refused:unsupported_config" || !validArtifactReport(report) ||
-				head != f.previous || !os.IsNotExist(intentErr) || !os.IsNotExist(hookErr) || !os.IsNotExist(outputErr) ||
-				os.IsNotExist(beforeFetchErr) != os.IsNotExist(afterFetchErr) || !bytes.Equal(beforeFetch, afterFetch) {
-				t.Fatalf("unsupported config changed install state: head=%s want=%s report=%+v intent=%v hook=%v output=%v fetch=%q → %q",
-					head, f.previous, report, intentErr, hookErr, outputErr, beforeFetch, afterFetch)
-			}
-		})
-	}
-}
-
-func TestArtifactInstallAllowsOrdinaryXDGExcludes(t *testing.T) {
-	f := newArtifactFixture(t)
-	config := nodeResolvedPath(t.TempDir())
-	t.Setenv("XDG_CONFIG_HOME", config)
-	f.write(config, "git/ignore", "/ignored.log\n")
-	f.write(f.clone, "ignored.log", "keep\n")
-	f.write(f.origin, "release", "target")
-	target := f.commit("target")
-
-	report := f.install(target)
-	data, err := os.ReadFile(filepath.Join(f.clone, "ignored.log"))
-	if report.State != "installed" || report.InstalledHead != target || err != nil || string(data) != "keep\n" {
-		t.Fatalf("ordinary XDG excludes affected install: report=%+v ignored=%q (%v)", report, data, err)
-	}
-}
-
-func TestArtifactInstallAllowsGlobalConditionalConfigInclude(t *testing.T) {
-	f := newArtifactFixture(t)
-	home := nodeResolvedPath(t.TempDir())
-	t.Setenv("HOME", home)
-	f.write(home, ".gitconfig", fmt.Sprintf("[includeIf \"gitdir:%s/\"]\n path = identity.gitconfig\n", nodeResolvedPath(f.clone)))
-	f.write(home, "identity.gitconfig", "[user]\n signingKey = fixture\n")
-	if value := f.git(f.clone, "config", "--get", "user.signingKey"); value != "fixture" {
-		t.Fatalf("conditional Git include did not match the fixture: %q", value)
-	}
-	f.write(f.origin, "release", "target")
-	target := f.commit("target")
-	if report := f.install(target); report.State != "installed" || report.InstalledHead != target {
-		t.Fatalf("global Git config include prevented install: %+v", report)
-	}
-}
-
-func TestArtifactInstallAllowsMacOSSystemVarAlias(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS system /var alias")
-	}
-	link, err := os.Readlink("/var")
-	if err != nil || (link != "private/var" && link != "/private/var") {
-		t.Skip("host lacks the standard macOS /var alias")
-	}
-	if path := artifactSystemExcludesPath("/var/root/.config/git/ignore"); path != "/private/var/root/.config/git/ignore" {
-		t.Fatalf("stock root excludes path: %q", path)
-	}
-	// Use the real system alias with an isolated HOME and no optional excludes.
-	// The test never reads the real root user's Git configuration.
-	home, ok := strings.CutPrefix(nodeResolvedPath(t.TempDir()), "/private/var/")
-	if !ok {
-		t.Skip("temporary directory is outside the macOS system /var alias")
-	}
-	f := newArtifactFixture(t)
-	t.Setenv("HOME", "/var/"+home)
-	t.Setenv("XDG_CONFIG_HOME", "")
-	f.write(f.origin, "release", "target")
-	target := f.commit("target")
-	if report := f.install(target); report.State != "installed" || report.InstalledHead != target {
-		t.Fatalf("macOS system /var alias prevented install: %+v", report)
-	}
-}
-
-func TestArtifactStartupRefusesUnsupportedConfigWithoutChangingIntent(t *testing.T) {
-	f := newArtifactFixture(t)
-	f.write(f.origin, "release", "target")
-	target := f.commit("target")
-	f.git(f.clone, "pull", "--ff-only")
-	f.git(f.clone, "config", "core.excludesFile", "")
-	a := f.client.artifacts["rstack"]
-	intent := artifactInstallIntent{
-		Phase: artifactPrepared, Artifact: "rstack", Attempt: "test-attempt",
-		Previous: f.previous, Target: target, Ref: a.spec.Ref, Checkout: nodeResolvedPath(f.clone),
-	}
-	if err := writeArtifactRecord(a.intentPath, intent); err != nil {
-		t.Fatal(err)
-	}
-	before, err := os.ReadFile(a.intentPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	f.client.recoverArtifactInstalls(t.Context())
-	reports := f.client.artifactReports()
-	after, err := os.ReadFile(a.intentPath)
-	head := f.git(f.clone, "rev-parse", "HEAD")
-	_, hookErr := os.Stat(filepath.Join(f.clone, "installed"))
-	if len(reports) != 1 || reports[0].State != "refused:unsupported_config" || !validArtifactReport(reports[0]) ||
-		err != nil || !bytes.Equal(before, after) || head != target || !os.IsNotExist(hookErr) {
-		t.Fatalf("unsupported recovery changed install state: head=%s reports=%+v intent=%v hook=%v", head, reports, err, hookErr)
-	}
-}
-
-func TestArtifactRollbackIgnoresTargetOutputMarker(t *testing.T) {
-	f := newArtifactFixture(t)
-	f.client.artifacts["rstack"].spec.PostInstall = `if test -f "$PANEWIRE_ARTIFACT_OUTPUT_DIR/deployed"; then exit 0; fi
-touch "$PANEWIRE_ARTIFACT_OUTPUT_DIR/deployed"
-sh install.sh`
-	f.write(f.origin, "install.sh", "exit 7\n")
-	target := f.commit("target")
-	report := f.install(target)
-	marker, err := os.ReadFile(filepath.Join(f.clone, "installed"))
-	if report.State != "rolled_back" || report.RollbackRC == nil || *report.RollbackRC != 0 || err != nil || string(marker) != "previous\n" {
-		t.Fatalf("rollback skipped previous hook after seeing target marker: report=%+v marker=%q (%v)", report, marker, err)
-	}
-}
-
-func TestArtifactHookCanWriteAttemptOutput(t *testing.T) {
-	f := newArtifactFixture(t)
-	f.write(f.origin, "install.sh", "echo done > \"$PANEWIRE_ARTIFACT_OUTPUT_DIR/result\"\n")
-	target := f.commit("output only")
-	report := f.install(target)
-	if status := f.git(f.clone, "status", "--porcelain", "--untracked-files=all"); report.State != "installed" || status != "" {
-		t.Fatalf("attempt-owned output prevented installation: report=%+v status=%q", report, status)
-	}
-	matches, err := filepath.Glob(filepath.Join(f.clone, ".git", "panewire-artifact-output", "*", "target", "result"))
-	if err != nil || len(matches) != 1 {
-		t.Fatalf("attempt output: %v (%v)", matches, err)
-	}
-}
-
-func TestArtifactRollbackHookTrackedChangeHoldsRecordedResult(t *testing.T) {
-	f := newArtifactFixture(t)
-	f.client.artifacts["rstack"].spec.PostInstall = `if test -f target-only; then exit 7; fi
-echo restored > alpha/SKILL.md
-exit 5`
-	f.write(f.origin, "target-only", "target")
-	target := f.commit("target")
-	report := f.install(target)
-	if report.State != "held:tracked_changed" || report.InstalledHead != f.previous ||
-		strings.Join(artifactTestChangedPaths(t, report), ",") != "alpha/SKILL.md" || report.RollbackRC == nil || *report.RollbackRC != 5 {
-		t.Fatalf("rollback output did not hold the attempt: %+v", report)
-	}
-	f.git(f.clone, "restore", "--", "alpha/SKILL.md")
-	f.client.probeArtifacts(t.Context())
-	reports := f.client.artifactReports()
-	if len(reports) != 1 || reports[0].State != "rolled_back" || reports[0].RollbackRC == nil || *reports[0].RollbackRC != 5 {
-		t.Fatalf("cleared hold did not finalize the recorded rollback: %+v", reports)
-	}
-	if status := f.git(f.clone, "status", "--porcelain"); status != "" {
-		t.Fatalf("clearing hold reran the rollback hook: %s", status)
+	f.artifact().intentPath = ""
+	if report := f.install(f.previous); report.State != "current" {
+		t.Fatalf("current head requires an intent directory: %+v", report)
 	}
 }

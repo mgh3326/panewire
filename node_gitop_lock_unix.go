@@ -11,7 +11,21 @@ import (
 // tryNodeGitOpLock takes the clone's git-op lock once. A held lock reports
 // errNodeGitOpBusy; the flock releases itself if the process dies.
 func tryNodeGitOpLock(path string) (func(), error) {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	return tryNodeGitFileLock(path, os.O_CREATE|os.O_RDWR)
+}
+
+// Legacy adoption observes an existing checkout lock without creating a new
+// file next to the configured path.
+func tryExistingNodeGitOpLock(path string) (func(), error) {
+	release, err := tryNodeGitFileLock(path, os.O_RDWR)
+	if errors.Is(err, os.ErrNotExist) {
+		return func() {}, nil
+	}
+	return release, err
+}
+
+func tryNodeGitFileLock(path string, flags int) (func(), error) {
+	file, err := os.OpenFile(path, flags, 0600)
 	if err != nil {
 		return nil, err
 	}
