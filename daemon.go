@@ -53,6 +53,8 @@ type Daemon struct {
 	stall           *stallDetectManager
 	stallSafety     *stallSafetyManager
 	paneMeta        *paneMetadataPublisher
+	zombies         *zombieGuard
+	zombiesDone     chan struct{}
 	caps            GuardResult
 	eventDone       chan struct{}
 	idleDone        chan struct{}
@@ -77,7 +79,7 @@ func NewDaemon(cfg Config) *Daemon {
 	if cfg.Hub.Client != nil && cfg.Hub.Client.spawnJournalDir == "" && filepath.IsAbs(cfg.DBPath) {
 		cfg.Hub.Client.spawnJournalDir = filepath.Join(filepath.Dir(cfg.DBPath), "spawn")
 	}
-	return &Daemon{cfg: cfg, store: cfg.Store}
+	return &Daemon{cfg: cfg, store: cfg.Store, zombies: newZombieGuard(cfg.Logger)}
 }
 func (d *Daemon) RecordSchemaGuard(ctx context.Context, g GuardResult, phase string) error {
 	payload, _ := json.Marshal(map[string]any{"phase": phase, "protocol": g.Protocol, "schema_version": g.Schema, "events": g.Events, "agent_wait": g.AgentWait, "agent_read": g.AgentRead, "prompt": g.Prompt, "warnings": g.Warnings, "unavailable": g.Unavailable})
@@ -261,6 +263,13 @@ func (d *Daemon) Start(ctx context.Context) error {
 		go func() {
 			defer close(d.paneMetaDone)
 			d.paneMeta.Run(runCtx)
+		}()
+	}
+	if d.zombies != nil {
+		d.zombiesDone = make(chan struct{})
+		go func() {
+			defer close(d.zombiesDone)
+			d.zombies.Run(runCtx)
 		}()
 	}
 	return nil
@@ -861,6 +870,10 @@ func (d *Daemon) Stop() error {
 	if d.paneMetaDone != nil {
 		<-d.paneMetaDone
 		d.paneMetaDone = nil
+	}
+	if d.zombiesDone != nil {
+		<-d.zombiesDone
+		d.zombiesDone = nil
 	}
 	if d.listener != nil {
 		_ = d.listener.Close()
