@@ -128,24 +128,49 @@ func (h *HubServer) restartGateSnapshot(now time.Time) (unreported, offline []st
 
 func (h *HubServer) restartGateReviewersLocked(now time.Time) []restartGateReviewerState {
 	var reviewers []restartGateReviewerState
+	seen := make(map[string]struct{}, len(h.jobs))
 	for _, job := range h.jobs {
 		if hubJobState(job) != "active" || h.jobRecordStaleLocked(job, now) {
 			continue
 		}
-		if job.Role != reviewerRole && !strings.HasPrefix(job.AgentLabel, "mwr-") && !strings.HasPrefix(job.JobID, "mwr-") {
+		if !isRestartGateReviewer(job.HubActiveJob) {
 			continue
 		}
-		state := restartGateReviewerState{reviewer: restartGateReviewer{Job: job.JobID, Host: job.Node}}
-		if started, err := time.Parse(time.RFC3339, job.StartedAt); err == nil {
-			age := max(now.Sub(started), 0)
-			seconds := int64(age / time.Second)
-			state.reviewer.AgeSeconds = &seconds
-			state.overdue = age > restartGateReviewerLimit
+		seen[job.JobID] = struct{}{}
+		reviewers = append(reviewers, restartGateReviewerFor(job.HubActiveJob, job.Node, now))
+	}
+	for machineID, node := range h.nodes {
+		if node.state != "connected" || !node.activeReported {
+			continue
 		}
-		reviewers = append(reviewers, state)
+		for jobID, active := range node.activeJobs {
+			if _, indexed := h.jobs[jobID]; indexed {
+				continue
+			}
+			if _, alreadySeen := seen[jobID]; alreadySeen || !isRestartGateReviewer(active) {
+				continue
+			}
+			seen[jobID] = struct{}{}
+			reviewers = append(reviewers, restartGateReviewerFor(active, machineID, now))
+		}
 	}
 	sort.Slice(reviewers, func(i, j int) bool { return reviewers[i].reviewer.Job < reviewers[j].reviewer.Job })
 	return reviewers
+}
+
+func isRestartGateReviewer(job HubActiveJob) bool {
+	return job.Role == reviewerRole || strings.HasPrefix(job.AgentLabel, "mwr-") || strings.HasPrefix(job.JobID, "mwr-")
+}
+
+func restartGateReviewerFor(job HubActiveJob, host string, now time.Time) restartGateReviewerState {
+	state := restartGateReviewerState{reviewer: restartGateReviewer{Job: job.JobID, Host: host}}
+	if started, err := time.Parse(time.RFC3339, job.StartedAt); err == nil {
+		age := max(now.Sub(started), 0)
+		seconds := int64(age / time.Second)
+		state.reviewer.AgeSeconds = &seconds
+		state.overdue = age > restartGateReviewerLimit
+	}
+	return state
 }
 
 func runHubRestartGateCLI(args []string, stdout, stderr io.Writer, deps hubCLIDeps) int {

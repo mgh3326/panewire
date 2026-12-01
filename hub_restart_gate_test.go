@@ -20,6 +20,7 @@ func TestRestartGate(t *testing.T) {
 		nodeState                                string
 		nodeConfigured                           bool
 		nodeReported                             bool
+		unresolvedReviewer                       bool
 		age                                      time.Duration
 		ended, unreadable                        bool
 		args                                     []string
@@ -32,6 +33,7 @@ func TestRestartGate(t *testing.T) {
 		{name: "connected node unreported", nodeState: "connected", nodeConfigured: true, code: ExitTimeout, wantReason: "nodes_unreported", wantUnreported: []string{"node-a"}},
 		{name: "connected node reported", nodeState: "connected", nodeConfigured: true, nodeReported: true},
 		{name: "reported node with reviewer", nodeState: "connected", nodeConfigured: true, nodeReported: true, reviewerRole: "reviewer", age: 5 * time.Minute, code: ExitTimeout},
+		{name: "reported unresolved reviewer", nodeState: "connected", nodeConfigured: true, nodeReported: true, unresolvedReviewer: true, reviewerRole: "reviewer", age: 5 * time.Minute, code: ExitTimeout},
 		{name: "offline node", nodeConfigured: true, wantOffline: []string{"node-a"}},
 		{name: "spawn-in-deadline", state: "dispatching_grant", age: 5 * time.Minute, code: ExitTimeout},
 		{name: "spawn-past-deadline", state: "dispatching_grant", age: 11 * time.Minute},
@@ -79,12 +81,17 @@ func TestRestartGate(t *testing.T) {
 					StartedAt: start.Format(time.RFC3339),
 				}
 				normalizeHubActiveJobMetadata(&job)
-				h.jobs[job.JobID] = &hubJobRecord{HubActiveJob: job, Node: "node-a", Completed: tc.ended}
-				if tc.nodeReported {
+				if tc.unresolvedReviewer {
+					h.nodes["node-a"].activeJobs = map[string]HubActiveJob{job.JobID: job}
+					h.nodes["node-a"].activeReported = true
+				} else {
+					h.jobs[job.JobID] = &hubJobRecord{HubActiveJob: job, Node: "node-a", Completed: tc.ended}
+				}
+				if tc.nodeReported && !tc.unresolvedReviewer {
 					active = append(active, job)
 				}
 			}
-			if tc.nodeReported {
+			if tc.nodeReported && !tc.unresolvedReviewer {
 				h.observeActiveJobs("node-a", active, start)
 			}
 			server := httptest.NewServer(h.Handler())
@@ -144,7 +151,7 @@ func TestRestartGate(t *testing.T) {
 				if got.RequestID != "req-1" || got.Job != "build" || got.Host != "node-a" || got.State != "dispatching" || !got.Deadline.Equal(deadline) {
 					t.Fatalf("unexpected spawn: %+v", got)
 				}
-			case "reviewer-role", "reviewer-label":
+			case "reviewer-role", "reviewer-label", "reported unresolved reviewer":
 				checkRestartGateReviewer(t, result.LiveReviewers, 300)
 			case "reviewer-overdue":
 				checkRestartGateReviewer(t, result.OverdueReviewer, 960)
