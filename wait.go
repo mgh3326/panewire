@@ -15,6 +15,7 @@ import (
 
 const (
 	ExitOK      = 0
+	ExitFailure = 1
 	ExitUsage   = 2
 	ExitTimeout = 3
 	// ExitDaemonUnavailable is the local socket response code for an op the

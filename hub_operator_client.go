@@ -29,6 +29,7 @@ var (
 // operator request may target. Anything else — including a mutated request
 // URL reaching the transport — fails closed.
 var hubOperatorAPIPaths = map[string]bool{
+	hubRestartGatePath:        true,
 	"/v1/inbox":               true,
 	"/v1/inbox/count":         true,
 	"/v1/inbox/wait":          true,

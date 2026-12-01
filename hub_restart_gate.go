@@ -1,0 +1,218 @@
+package panewire
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	hubRestartGatePath       = "/v1/hub/restart-gate"
+	restartGateReviewerLimit = 15 * time.Minute
+)
+
+type restartGateSpawn struct {
+	RequestID string    `json:"request_id"`
+	Job       string    `json:"job"`
+	Host      string    `json:"host"`
+	State     string    `json:"state"`
+	Deadline  time.Time `json:"deadline"`
+}
+
+type restartGateReviewer struct {
+	Job        string `json:"job"`
+	Host       string `json:"host"`
+	AgeSeconds *int64 `json:"age_seconds"`
+}
+
+type restartGateResult struct {
+	Decision        string                `json:"decision"`
+	ExecutingSpawns []restartGateSpawn    `json:"executing_spawns"`
+	LiveReviewers   []restartGateReviewer `json:"live_reviewers"`
+	OverdueReviewer []restartGateReviewer `json:"overdue_reviewer"`
+}
+
+func (h *HubServer) handleRestartGate(w http.ResponseWriter, r *http.Request) {
+	if !h.authorizeOperator(r) {
+		hubUnauthorized(w)
+		return
+	}
+	if h.inbox == nil {
+		http.Error(w, "spawn operations unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	now := h.now().UTC()
+	spawns, err := h.inbox.store.restartGateSpawns(r.Context(), now)
+	if err != nil {
+		http.Error(w, "spawn operations unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	result := restartGateResult{
+		Decision:        "go",
+		ExecutingSpawns: spawns,
+		LiveReviewers:   []restartGateReviewer{},
+		OverdueReviewer: []restartGateReviewer{},
+	}
+	for _, job := range h.restartGateReviewers(now) {
+		if job.overdue {
+			result.OverdueReviewer = append(result.OverdueReviewer, job.reviewer)
+		} else {
+			result.LiveReviewers = append(result.LiveReviewers, job.reviewer)
+		}
+	}
+	if len(result.ExecutingSpawns) != 0 || len(result.LiveReviewers) != 0 {
+		result.Decision = "wait"
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *laneInboxStore) restartGateSpawns(parent context.Context, now time.Time) ([]restartGateSpawn, error) {
+	ctx, done := s.op(parent)
+	defer done()
+	// An accepted operation can be in placement without a node binding.
+	// A parked operation becomes eligible again when its next check is due.
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+spawnTaskColumns+` FROM spawn_operations
+		WHERE deadline_ms>? AND status NOT IN (`+spawnQueueExcludedStatuses+`,'waiting','staged')
+		AND (status<>'accepted' OR next_check_ms<=?)
+		ORDER BY request_id`), now.UnixMilli(), now.UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	spawns := []restartGateSpawn{}
+	for rows.Next() {
+		task, err := scanSpawnTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		spawns = append(spawns, restartGateSpawn{
+			RequestID: task.Request.RequestID, Job: task.Job, Host: spawnTaskHost(task),
+			State: task.Status, Deadline: task.Deadline.UTC(),
+		})
+	}
+	return spawns, rows.Err()
+}
+
+type restartGateReviewerState struct {
+	reviewer restartGateReviewer
+	overdue  bool
+}
+
+func (h *HubServer) restartGateReviewers(now time.Time) []restartGateReviewerState {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var reviewers []restartGateReviewerState
+	for _, job := range h.jobs {
+		if hubJobState(job) != "active" || h.jobRecordStaleLocked(job, now) {
+			continue
+		}
+		if job.Role != reviewerRole && !strings.HasPrefix(job.AgentLabel, "mwr-") && !strings.HasPrefix(job.JobID, "mwr-") {
+			continue
+		}
+		state := restartGateReviewerState{reviewer: restartGateReviewer{Job: job.JobID, Host: job.Node}}
+		if started, err := time.Parse(time.RFC3339, job.StartedAt); err == nil {
+			age := max(now.Sub(started), 0)
+			seconds := int64(age / time.Second)
+			state.reviewer.AgeSeconds = &seconds
+			state.overdue = age > restartGateReviewerLimit
+		}
+		reviewers = append(reviewers, state)
+	}
+	sort.Slice(reviewers, func(i, j int) bool { return reviewers[i].reviewer.Job < reviewers[j].reviewer.Job })
+	return reviewers
+}
+
+func runHubRestartGateCLI(args []string, stdout, stderr io.Writer, deps hubCLIDeps) int {
+	flags := flag.NewFlagSet("panewire hub restart-gate", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	asJSON := flags.Bool("json", false, "write the decision and blocking items as JSON")
+	if flags.Parse(args) != nil || flags.NArg() != 0 {
+		return writeHubCLIUsage(stderr, "hub restart-gate: invalid arguments", "Usage: panewire hub restart-gate [--json]")
+	}
+	result, err := readHubRestartGate(deps)
+	if err != nil {
+		fmt.Fprintln(stderr, "hub restart-gate:", err)
+		return ExitFailure
+	}
+	if *asJSON {
+		err = json.NewEncoder(stdout).Encode(result)
+	} else {
+		err = printHubRestartGate(stdout, result)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "hub restart-gate: cannot write decision")
+		return ExitFailure
+	}
+	if result.Decision == "wait" {
+		return ExitTimeout
+	}
+	return ExitOK
+}
+
+func readHubRestartGate(deps hubCLIDeps) (restartGateResult, error) {
+	var result restartGateResult
+	token, err := loadHubTokenEnv(os.Getenv("PANEWIRE_HUB_TOKEN_ENV"))
+	if err != nil || token.MachineID != hubOperatorMachineID {
+		return result, fmt.Errorf("invalid operator token configuration")
+	}
+	var cf hubCFAccessEnv
+	if path := os.Getenv("PANEWIRE_HUB_CF_ENV"); path != "" {
+		if cf, err = loadHubCFAccessEnv(path); err != nil {
+			return result, fmt.Errorf("invalid Cloudflare Access configuration")
+		}
+	}
+	client, err := newHubOperatorClient(os.Getenv("PANEWIRE_HUB_URL"), token.Token, cf, deps, hubOperatorClientTimeout)
+	if err != nil {
+		return result, fmt.Errorf("invalid hub URL configuration")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), hubOperatorClientTimeout)
+	defer cancel()
+	response, err := client.do(ctx, http.MethodGet, hubRestartGatePath, nil, nil)
+	if err != nil {
+		return result, fmt.Errorf("hub unavailable")
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return result, fmt.Errorf("hub returned HTTP %d", response.StatusCode)
+	}
+	decoder := json.NewDecoder(response.Body)
+	if decoder.Decode(&result) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF ||
+		result.ExecutingSpawns == nil || result.LiveReviewers == nil || result.OverdueReviewer == nil {
+		return result, fmt.Errorf("invalid hub response")
+	}
+	wait := len(result.ExecutingSpawns) != 0 || len(result.LiveReviewers) != 0
+	if (wait && result.Decision != "wait") || (!wait && result.Decision != "go") {
+		return result, fmt.Errorf("invalid hub decision")
+	}
+	return result, nil
+}
+
+func printHubRestartGate(out io.Writer, result restartGateResult) error {
+	var text strings.Builder
+	fmt.Fprintln(&text, result.Decision)
+	for _, spawn := range result.ExecutingSpawns {
+		fmt.Fprintf(&text, "executing_spawn request_id=%q job=%q host=%q state=%q deadline=%s\n",
+			spawn.RequestID, spawn.Job, spawn.Host, spawn.State, spawn.Deadline.Format(time.RFC3339Nano))
+	}
+	for _, group := range []struct {
+		kind string
+		jobs []restartGateReviewer
+	}{{"live_reviewer", result.LiveReviewers}, {"overdue_reviewer", result.OverdueReviewer}} {
+		for _, job := range group.jobs {
+			age := "unknown"
+			if job.AgeSeconds != nil {
+				age = fmt.Sprintf("%ds", *job.AgeSeconds)
+			}
+			fmt.Fprintf(&text, "%s job=%q host=%q age=%s\n", group.kind, job.Job, job.Host, age)
+		}
+	}
+	_, err := io.WriteString(out, text.String())
+	return err
+}
