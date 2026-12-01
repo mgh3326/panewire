@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -44,7 +45,20 @@ func artifactLegacyClean(ctx context.Context, dir, head, scratchParent string) (
 			return false, err
 		}
 	}
-	for _, name := range []string{"index", "info/attributes", "info/exclude"} {
+	files := []string{"index", "info/attributes", "info/exclude"}
+	// Split-index entries name a sharedindex file next to the copied index.
+	// Copy the backing files without opening the index through Git in D,
+	// where even a read can freshen a backing file's timestamp.
+	entries, err := os.ReadDir(legacyGit)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if hash, ok := strings.CutPrefix(entry.Name(), "sharedindex."); ok && artifactHeadPattern.MatchString(hash) {
+			files = append(files, entry.Name())
+		}
+	}
+	for _, name := range files {
 		if err := copyArtifactLegacyMetadata(filepath.Join(legacyGit, name), filepath.Join(scratch, name)); err != nil {
 			return false, err
 		}
@@ -66,10 +80,42 @@ func artifactLegacyClean(ctx context.Context, dir, head, scratchParent string) (
 	}
 	ctx, cancel := context.WithTimeout(ctx, artifactGitTimeout)
 	defer cancel()
-	cmd := newArtifactGitCommand(ctx, dir, append(args, "status", "--porcelain", "--untracked-files=all")...)
-	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	for _, flag := range []string{"--no-assume-unchanged", "--no-skip-worktree"} {
+		if err := clearArtifactScratchIndexFlag(ctx, dir, args, flag); err != nil {
+			return false, err
+		}
+	}
+	cmd := artifactScratchGit(ctx, dir, args, "status", "--porcelain", "--untracked-files=all")
 	status, err := artifactGitCommandOutput(cmd)
 	return err == nil && status == "", err
+}
+
+func artifactScratchGit(ctx context.Context, dir string, options []string, args ...string) *exec.Cmd {
+	cmd := newArtifactGitCommand(ctx, dir, slices.Concat(options, args)...)
+	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	return cmd
+}
+
+func clearArtifactScratchIndexFlag(ctx context.Context, dir string, args []string, flag string) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	list := artifactScratchGit(ctx, dir, args, "ls-files", "--cached", "-z")
+	paths, err := list.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := list.Start(); err != nil {
+		return err
+	}
+	update := artifactScratchGit(ctx, dir, args, "update-index", flag, "-z", "--stdin")
+	update.Stdin = paths
+	if err := update.Run(); err != nil {
+		cancel()
+		_ = paths.Close()
+		_ = list.Wait()
+		return err
+	}
+	return list.Wait()
 }
 
 func copyArtifactLegacyMetadata(source, target string) error {

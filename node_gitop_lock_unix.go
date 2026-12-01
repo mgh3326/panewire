@@ -59,3 +59,12 @@ func openNodeGitFileLock(path string, flags int) (*os.File, error) {
 	}
 	return file, nil
 }
+
+func prepareArtifactHookLock() bool {
+	var info syscall.Stat_t
+	if err := syscall.Fstat(3, &info); err != nil || info.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return false
+	}
+	syscall.CloseOnExec(3)
+	return true
+}

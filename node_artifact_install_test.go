@@ -341,6 +341,9 @@ func TestArtifactWriteConfinement(t *testing.T) {
 			if name == "clean" && r.State != "installed" {
 				t.Fatalf("clean legacy clone did not adopt: %+v", r)
 			}
+			if name == "assume_unchanged" && (r.State != "refused:dirty" || !f.artifact().legacyLayout()) {
+				t.Fatalf("adoption hid an assume-unchanged edit: %+v", r)
+			}
 		})
 	}
 }
@@ -1198,6 +1201,28 @@ while ! test -f "$PANEWIRE_ARTIFACT_OUTPUT_DIR/release"; do sleep 0.02; done
 `)
 	intent := f.prepareSwitch(f.commit("hook with a deliberate pause"))
 	a := f.artifact()
+	output, hookFinished := startArtifactHookAndCrashNode(t, f, intent, 15*time.Second)
+	marker := filepath.Join(output, "invocations")
+
+	restarted := f.restarted()
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	restarted.recoverArtifactInstalls(ctx)
+	if data, err := os.ReadFile(marker); err != nil || strings.Count(string(data), "\n") != 1 {
+		t.Fatalf("recovery overlapped a live hook: %q (%v)", data, err)
+	}
+	f.write(output, "release", "")
+	eventually(t, 3*time.Second, "recovery after surviving hook exited", func() bool {
+		restarted.recoverArtifactInstalls(t.Context())
+		reports := restarted.artifactReports()
+		return len(reports) == 1 && reports[0].State == "recovered" && !a.hasArtifactIntent()
+	})
+	hookFinished()
+}
+
+func startArtifactHookAndCrashNode(t *testing.T, f *artifactFixture, intent artifactInstallIntent, timeout time.Duration) (string, func()) {
+	t.Helper()
+	a := f.artifact()
 	if err := a.switchArtifactVersion(intent, intent.Previous, intent.Target); err != nil {
 		t.Fatal(err)
 	}
@@ -1207,7 +1232,7 @@ while ! test -f "$PANEWIRE_ARTIFACT_OUTPUT_DIR/release"; do sleep 0.02; done
 		t.Fatal(err)
 	}
 	child := exec.Command(bin, "-test.run=^TestArtifactHookRecoveryCrashChild$")
-	child.Env = append(os.Environ(), "PANEWIRE_TEST_CRASH_ARTIFACT="+f.clone, "PANEWIRE_TEST_CRASH_STATE="+os.Getenv("XDG_STATE_HOME"))
+	child.Env = append(os.Environ(), "PANEWIRE_TEST_CRASH_ARTIFACT="+f.clone, "PANEWIRE_TEST_CRASH_STATE="+os.Getenv("XDG_STATE_HOME"), "PANEWIRE_TEST_CRASH_TIMEOUT="+timeout.String())
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -1233,9 +1258,9 @@ while ! test -f "$PANEWIRE_ARTIFACT_OUTPUT_DIR/release"; do sleep 0.02; done
 	if err != nil {
 		t.Fatal(err)
 	}
-	hookFinished := false
+	finished := false
 	t.Cleanup(func() {
-		if !hookFinished {
+		if !finished {
 			_ = hook.Kill()
 		}
 	})
@@ -1245,20 +1270,28 @@ while ! test -f "$PANEWIRE_ARTIFACT_OUTPUT_DIR/release"; do sleep 0.02; done
 	_ = child.Wait()
 	waited = true
 
-	restarted := f.restarted()
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	defer cancel()
-	restarted.recoverArtifactInstalls(ctx)
-	if data, err := os.ReadFile(marker); err != nil || strings.Count(string(data), "\n") != 1 {
-		t.Fatalf("recovery overlapped a live hook: %q (%v)", data, err)
+	return output, func() { finished = true }
+}
+
+func TestArtifactHookDeadlineSurvivesNodeCrash(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("hook lifetime relies on inherited flock")
 	}
-	f.write(output, "release", "")
-	eventually(t, 3*time.Second, "recovery after surviving hook exited", func() bool {
-		restarted.recoverArtifactInstalls(t.Context())
-		reports := restarted.artifactReports()
-		return len(reports) == 1 && reports[0].State == "recovered" && !a.hasArtifactIntent()
+	f := newArtifactFixture(t)
+	f.write(f.origin, "install.sh", `if test -f "$PANEWIRE_ARTIFACT_OUTPUT_DIR/invocations"; then exit 0; fi
+printf '%s
+' "$$" > "$PANEWIRE_ARTIFACT_OUTPUT_DIR/invocations"
+exec sleep 30
+`)
+	intent := f.prepareSwitch(f.commit("hang the first hook"))
+	_, hookFinished := startArtifactHookAndCrashNode(t, f, intent, 700*time.Millisecond)
+	client := f.restarted()
+	eventually(t, 3*time.Second, "supervisor deadline releases recovery", func() bool {
+		client.recoverArtifactInstalls(t.Context())
+		reports := client.artifactReports()
+		return len(reports) == 1 && reports[0].State == "recovered" && !f.artifact().hasArtifactIntent()
 	})
-	hookFinished = true
+	hookFinished()
 }
 
 func TestArtifactHookRecoveryCrashChild(t *testing.T) {
@@ -1267,8 +1300,12 @@ func TestArtifactHookRecoveryCrashChild(t *testing.T) {
 		t.Skip("subprocess fixture")
 	}
 	t.Setenv("XDG_STATE_HOME", os.Getenv("PANEWIRE_TEST_CRASH_STATE"))
+	timeout, err := time.ParseDuration(os.Getenv("PANEWIRE_TEST_CRASH_TIMEOUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	client := &HubClient{now: time.Now}
-	client.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": {Dir: dir, Ref: "refs/heads/main", PostInstall: "sh install.sh", Timeout: 15 * time.Second}})
+	client.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": {Dir: dir, Ref: "refs/heads/main", PostInstall: "sh install.sh", Timeout: timeout}})
 	client.recoverArtifactInstalls(t.Context())
 }
 
@@ -1448,5 +1485,60 @@ func TestArtifactWorktreeRegistrationUsesAdoptionLock(t *testing.T) {
 	result, code := nodeRun(t, client, nodeCommandWorktreePrepare, args)
 	if code != "" || result["outcome"] != nodeOutcomeBusy {
 		t.Fatalf("worktree registered under adoption lock: %v code=%q", result, code)
+	}
+}
+
+func TestArtifactAdoptsCleanSplitIndex(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.git(f.clone, "update-index", "--split-index")
+	if index := f.git(f.clone, "rev-parse", "--shared-index-path"); index == "" {
+		t.Fatal("fixture did not enable split index")
+	}
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	before := artifactSnapshot(t, f.clone)
+	r := f.install(target)
+	if r.State != "installed" || r.InstalledHead != target {
+		t.Fatalf("split index blocked adoption: %+v", r)
+	}
+	if artifactSnapshot(t, artifactLegacyPath(t, f.clone)) != before {
+		t.Fatal("adoption changed the legacy split index")
+	}
+}
+
+func TestArtifactLocalTransportRefusalIsRetryable(t *testing.T) {
+	f := newArtifactFixture(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	bin := t.TempDir()
+	helper := filepath.Join(bin, "legacy-ssh")
+	// These helpers provide a real local Git object exchange without
+	// dialing any hostname.
+	f.write(bin, "legacy-ssh", "#!/bin/sh\nexec git-upload-pack '"+strings.ReplaceAll(f.origin, "'", "'\"'\"'")+"'\n")
+	f.write(bin, "ssh", "#!/bin/sh\nexit 27\n")
+	for _, name := range []string{helper, filepath.Join(bin, "ssh")} {
+		if err := os.Chmod(name, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	f.git(f.clone, "config", "--global", "ssh.variant", "simple")
+	f.git(f.clone, "remote", "set-url", "origin", "ssh://fixture.invalid/repo")
+	f.git(f.clone, "config", "--local", "core.sshCommand", helper)
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	f.client.probeArtifacts(t.Context())
+	if reports := f.client.artifactReports(); len(reports) != 1 || reports[0].RemoteHead != target {
+		t.Fatalf("legacy transport could not advertise target: %+v", reports)
+	}
+	before := artifactSnapshot(t, f.clone)
+	r := f.install(target)
+	if r.State != "refused:unsupported_config" || artifactSnapshot(t, f.clone) != before {
+		t.Fatalf("local transport was not a retryable refusal: %+v", r)
+	}
+	f.git(f.clone, "config", "--local", "--unset", "core.sshCommand")
+	f.git(f.clone, "config", "--global", "core.sshCommand", helper)
+	if r := f.install(target); r.State != "installed" || r.InstalledHead != target {
+		t.Fatalf("same release did not retry with global transport: %+v", r)
 	}
 }

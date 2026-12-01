@@ -237,32 +237,6 @@ func (client *HubClient) installArtifact(ctx context.Context, args artifactInsta
 	return r
 }
 
-func (a *nodeArtifact) postInstall(ctx context.Context, output string) int {
-	ctx, cancel := context.WithTimeout(ctx, a.spec.Timeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", a.spec.PostInstall)
-	if a.hookLock != nil {
-		// The supervisor keeps the flock while the foreground hook runs.
-		// Close the descriptor in the hook before it can start services.
-		const supervise = `/bin/sh -c "$1" 3>&-
-result=$?
-exit "$result"`
-		cmd = exec.CommandContext(ctx, "/bin/sh", "-c", supervise, "panewire-artifact-hook", a.spec.PostInstall)
-		cmd.ExtraFiles = []*os.File{a.hookLock}
-	}
-	cmd.Dir = a.directory()
-	cmd.Env = append(os.Environ(), "PANEWIRE_ARTIFACT_DIR="+a.directory(), "PANEWIRE_ARTIFACT_OUTPUT_DIR="+output)
-	nodeSetProcessGroup(cmd)
-	if err := cmd.Run(); err != nil {
-		var failure *exec.ExitError
-		if errors.As(err, &failure) && ctx.Err() == nil {
-			return failure.ExitCode()
-		}
-		return -1
-	}
-	return 0
-}
-
 type artifactGitOutput struct{ bytes.Buffer }
 
 func (b *artifactGitOutput) Write(p []byte) (int, error) {

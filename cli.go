@@ -330,6 +330,9 @@ func Main(args []string) int {
 // MainWithVersion is called by the command package so release builds can pass
 // their ldflags-injected version into both `panewire version` and node hello.
 func MainWithVersion(args []string, version string) int {
+	if rc, handled := artifactHookSupervisor(args, os.Stdout); handled {
+		return rc
+	}
 	if version == "" || !hubVersionPattern.MatchString(version) {
 		version = "panewire-dev"
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -251,6 +252,18 @@ func (a *nodeArtifact) checkArtifactAdoption(ctx context.Context, intent artifac
 	}
 	if len(worktrees) != 0 {
 		return artifactUnsupportedConfig
+	}
+	// The private repo uses global transport settings. Silently dropping
+	// checkout-local settings can turn a working origin into a terminal
+	// fetch failure, or change how credentials and TLS are handled.
+	const localTransport = `^(core\.sshcommand|ssh\.variant|credential\..*|http\..*|url\..*\.insteadof|remote\.origin\.(proxy|proxyauthmethod|uploadpack|serveroption))$`
+	_, err = artifactLegacyGit(ctx, dir, "config", "--local", "--includes", "--name-only", "--get-regexp", localTransport)
+	if err == nil {
+		return artifactUnsupportedConfig
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		return "failed"
 	}
 	clean, err := artifactLegacyClean(ctx, dir, intent.Previous, filepath.Join(a.store, "tmp"))
 	if err != nil {

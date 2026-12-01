@@ -2204,7 +2204,10 @@ keeps that directory intact. A dirty clone, another branch, local commits,
 or registered linked worktrees must be reconciled before adoption. An absent path, a file, an
 unowned symlink, or a checkout with a Git metadata file returns
 `refused:unsupported_config`. The hub can retry the same release after
-the node reports its checkout again.
+the node reports its checkout again. Move repository-local SSH, credential, HTTP, URL rewrite,
+or origin transport settings to the node user's applicable global Git or
+SSH configuration before retrying. The bare repository uses that global
+configuration for fetching.
 
 The executor keeps a bare repository, read-only exports, and per-attempt
 hook output under `$XDG_STATE_HOME/panewire/artifacts/<artifact>`, which
@@ -2223,7 +2226,8 @@ stable configured path in `PANEWIRE_ARTIFACT_DIR` and a writable
 per-phase directory in `PANEWIRE_ARTIFACT_OUTPUT_DIR`. A failed or timed-out
 hook switches the link back and runs the same command at the previous
 version. The report records both exit codes. If the node exits, a
-supervisor keeps the install lock until the foreground hook returns. The hook must be safe to retry
+supervisor enforces the hook deadline and keeps the install lock until the
+foreground hook stops. The hook must be safe to retry
 and must use the stable path for links it creates. Configure rstack
 on a host after both the symlink-aware rstack hook and this executor are
 installed.

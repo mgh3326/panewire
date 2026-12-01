@@ -48,3 +48,5 @@ func tryArtifactStoreLock(path string) (*os.File, func(), error) {
 	release, err := tryNodeGitOpLock(path)
 	return nil, release, err
 }
+
+func prepareArtifactHookLock() bool { return false }
