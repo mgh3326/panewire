@@ -2,103 +2,96 @@ package panewire
 
 import (
 	"context"
-	"crypto/sha1"
-	"crypto/sha256"
 	"errors"
-	"fmt"
-	"hash"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
-// Compare the raw legacy files with the index. Git's status refresh invokes
-// clean and process filters, which can write into the clone. Adoption's
-// cleanliness check is advisory, so refuse content that needs conversion.
-func artifactLegacyClean(ctx context.Context, dir, head string) (bool, error) {
-	if _, err := artifactLegacyGit(ctx, dir, "diff-index", "--cached", "--quiet", "--no-ext-diff", "--no-textconv", head, "--"); err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 1 {
-			return false, nil
-		}
+// Give Git the real index and worktree with private repository metadata and
+// no executable filters. Git can handle its built-in conversions and large
+// indexes without touching the legacy clone's Git directory.
+func artifactLegacyClean(ctx context.Context, dir, head, scratchParent string) (bool, error) {
+	if !artifactHeadPattern.MatchString(head) || strings.ContainsRune(dir, '\n') {
+		return false, errors.New("invalid legacy checkout identity")
+	}
+	if err := makePrivateArtifactDir(scratchParent); err != nil {
 		return false, err
 	}
-	untracked, err := artifactLegacyGit(ctx, dir, "ls-files", "--others", "--exclude-standard", "-z")
-	if err != nil || untracked != "" {
-		return false, err
-	}
-	index, err := artifactLegacyGit(ctx, dir, "ls-files", "--stage", "-z")
+	scratch, err := os.MkdirTemp(scratchParent, "legacy-check-")
 	if err != nil {
 		return false, err
 	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
+	defer os.RemoveAll(scratch)
+	format := "sha1"
+	if len(head) == 64 {
+		format = "sha256"
+	}
+	if _, err := artifactGit(ctx, scratch, "init", "--bare", "--template=", "--object-format="+format, scratch); err != nil {
 		return false, err
 	}
-	defer root.Close()
-	for entry := range strings.SplitSeq(index, "\x00") {
-		if entry == "" {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
+	legacyGit := filepath.Join(dir, ".git")
+	if err := os.MkdirAll(filepath.Join(scratch, "info"), 0700); err != nil {
+		return false, err
+	}
+	for path, data := range map[string]string{
+		"HEAD":                    head + "\n",
+		"objects/info/alternates": filepath.Join(legacyGit, "objects") + "\n",
+	} {
+		if err := os.WriteFile(filepath.Join(scratch, path), []byte(data), 0600); err != nil {
 			return false, err
 		}
-		fields, name, ok := strings.Cut(entry, "\t")
-		metadata := strings.Fields(fields)
-		if !ok || len(metadata) != 3 || metadata[2] != "0" {
-			return false, nil
-		}
-		if !artifactLegacyBlobMatches(root, name, metadata[0], metadata[1]) {
-			return false, nil
+	}
+	for _, name := range []string{"index", "info/attributes", "info/exclude"} {
+		if err := copyArtifactLegacyMetadata(filepath.Join(legacyGit, name), filepath.Join(scratch, name)); err != nil {
+			return false, err
 		}
 	}
-	return true, nil
+	// These scalar settings only change Git's built-in comparisons. They
+	// cannot enable an external process.
+	settings, err := artifactLegacyGit(ctx, dir, "config", "--null", "--get-regexp", `^core\.(autocrlf|eol|filemode|ignorecase|precomposeunicode|symlinks)$`)
+	if err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+			return false, err
+		}
+	}
+	args := []string{"--git-dir=" + scratch, "--work-tree=" + dir, "-c", "core.bare=false", "-c", "core.fsmonitor=false"}
+	for record := range strings.SplitSeq(settings, "\x00") {
+		if key, value, ok := strings.Cut(record, "\n"); ok {
+			args = append(args, "-c", key+"="+value)
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, artifactGitTimeout)
+	defer cancel()
+	cmd := newArtifactGitCommand(ctx, dir, append(args, "status", "--porcelain", "--untracked-files=all")...)
+	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	status, err := artifactGitCommandOutput(cmd)
+	return err == nil && status == "", err
 }
 
-func artifactLegacyBlobMatches(root *os.Root, name, mode, expected string) bool {
-	info, err := root.Lstat(name)
+func copyArtifactLegacyMetadata(source, target string) error {
+	info, err := os.Lstat(source)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		return false
+		return err
 	}
-	var digest hash.Hash
-	switch len(expected) {
-	case 40:
-		digest = sha1.New()
-	case 64:
-		digest = sha256.New()
-	default:
-		return false
+	if !info.Mode().IsRegular() {
+		return errors.New("legacy metadata is not a regular file")
 	}
-	switch mode {
-	case "100644", "100755":
-		if !info.Mode().IsRegular() || (info.Mode()&0100 != 0) != (mode == "100755") {
-			return false
-		}
-		file, err := root.Open(name)
-		if err != nil {
-			return false
-		}
-		defer file.Close()
-		current, err := file.Stat()
-		if err != nil || !os.SameFile(info, current) {
-			return false
-		}
-		fmt.Fprintf(digest, "blob %d\x00", info.Size())
-		if n, err := io.Copy(digest, file); err != nil || n != info.Size() {
-			return false
-		}
-	case "120000":
-		if info.Mode()&os.ModeSymlink == 0 {
-			return false
-		}
-		target, err := root.Readlink(name)
-		if err != nil {
-			return false
-		}
-		fmt.Fprintf(digest, "blob %d\x00%s", len(target), target)
-	default:
-		return false
+	from, err := os.Open(source)
+	if err != nil {
+		return err
 	}
-	return fmt.Sprintf("%x", digest.Sum(nil)) == expected
+	defer from.Close()
+	to, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(to, from)
+	return errors.Join(err, to.Close())
 }

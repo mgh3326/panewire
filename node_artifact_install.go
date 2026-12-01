@@ -241,11 +241,17 @@ func (a *nodeArtifact) postInstall(ctx context.Context, output string) int {
 	ctx, cancel := context.WithTimeout(ctx, a.spec.Timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", a.spec.PostInstall)
-	cmd.Dir = a.directory()
-	cmd.Env = append(os.Environ(), "PANEWIRE_ARTIFACT_DIR="+a.directory(), "PANEWIRE_ARTIFACT_OUTPUT_DIR="+output)
 	if a.hookLock != nil {
+		// The supervisor keeps the flock while the foreground hook runs.
+		// Close the descriptor in the hook before it can start services.
+		const supervise = `/bin/sh -c "$1" 3>&-
+result=$?
+exit "$result"`
+		cmd = exec.CommandContext(ctx, "/bin/sh", "-c", supervise, "panewire-artifact-hook", a.spec.PostInstall)
 		cmd.ExtraFiles = []*os.File{a.hookLock}
 	}
+	cmd.Dir = a.directory()
+	cmd.Env = append(os.Environ(), "PANEWIRE_ARTIFACT_DIR="+a.directory(), "PANEWIRE_ARTIFACT_OUTPUT_DIR="+output)
 	nodeSetProcessGroup(cmd)
 	if err := cmd.Run(); err != nil {
 		var failure *exec.ExitError
@@ -279,7 +285,10 @@ func artifactAncestors(ctx context.Context, dir, head string) []string {
 func artifactGit(ctx context.Context, dir string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, artifactGitTimeout)
 	defer cancel()
-	cmd := newArtifactGitCommand(ctx, dir, args...)
+	return artifactGitCommandOutput(newArtifactGitCommand(ctx, dir, args...))
+}
+
+func artifactGitCommandOutput(cmd *exec.Cmd) (string, error) {
 	var output artifactGitOutput
 	cmd.Stdout = &output
 	cmd.WaitDelay = 100 * time.Millisecond

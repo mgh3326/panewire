@@ -209,7 +209,7 @@ func writeArtifactArchive(staging string, input io.Reader) error {
 	return nil
 }
 
-func (a *nodeArtifact) reclaimArtifactExportsAtStartup() {
+func (a *nodeArtifact) reconcileArtifactExportsAtStartup(name string) {
 	if a.store == "" || (a.legacyLayout() && !statePathsOutsideCheckout(a.directory(), a.store, a.intentPath)) {
 		return
 	}
@@ -223,6 +223,15 @@ func (a *nodeArtifact) reclaimArtifactExportsAtStartup() {
 	defer release()
 	if err := a.reclaimArtifactExports(); err != nil {
 		slog.Warn("artifact export staging cleanup failed", "error", err)
+	}
+	if a.hasArtifactIntent() {
+		return
+	}
+	if head := a.installedHead(); head != "" {
+		completed := a.completedArtifactReport(name, head)
+		if err := a.retainArtifactVersions(head, completed.retainedPredecessor()); err != nil {
+			slog.Warn("artifact startup retention failed", "artifact", name, "error", err)
+		}
 	}
 }
 

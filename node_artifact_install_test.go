@@ -1271,3 +1271,182 @@ func TestArtifactHookRecoveryCrashChild(t *testing.T) {
 	client.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": {Dir: dir, Ref: "refs/heads/main", PostInstall: "sh install.sh", Timeout: 15 * time.Second}})
 	client.recoverArtifactInstalls(t.Context())
 }
+
+func TestArtifactRefusesStatePathThroughLegacyClone(t *testing.T) {
+	f := newArtifactFixture(t)
+	external := t.TempDir()
+	if err := os.Symlink(external, filepath.Join(f.clone, "state-link")); err != nil {
+		t.Fatal(err)
+	}
+	f.write(f.clone, ".git/info/exclude", "/state-link\n")
+	t.Setenv("XDG_STATE_HOME", filepath.Join(f.clone, "state-link"))
+	f.client = f.restarted()
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	before := artifactSnapshot(t, f.clone)
+	// After the broken adoption the externally owned fixture may contain
+	// read-only exports. Remove only the test's temporary state.
+	t.Cleanup(func() {
+		if err := teststate.RemoveAll(external); err != nil {
+			t.Error(err)
+		}
+	})
+	if r := f.install(target); r.State != "refused:unsupported_config" || artifactSnapshot(t, f.clone) != before {
+		t.Fatalf("state path depended on displaced checkout: %+v", r)
+	}
+}
+
+func TestArtifactAdoptionPreservesLinkedWorktree(t *testing.T) {
+	f := newArtifactFixture(t)
+	linked := filepath.Join(t.TempDir(), "linked")
+	f.git(f.clone, "worktree", "add", "--detach", linked)
+	f.write(linked, "install.sh", "operator edit\n")
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	before := artifactSnapshot(t, f.clone)
+	r := f.install(target)
+	if r.State != "refused:unsupported_config" || artifactSnapshot(t, f.clone) != before {
+		t.Fatalf("adoption displaced linked worktree metadata: %+v", r)
+	}
+	if head := f.git(linked, "rev-parse", "HEAD"); head != f.previous {
+		t.Fatalf("linked HEAD = %s, want %s", head, f.previous)
+	}
+	if data, err := os.ReadFile(filepath.Join(linked, "install.sh")); err != nil || string(data) != "operator edit\n" {
+		t.Fatalf("linked operator edit changed: %q (%v)", data, err)
+	}
+}
+
+func TestArtifactHookServiceDoesNotRetainStoreLock(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("fixture requires inherited flock and POSIX subprocesses")
+	}
+	f := newArtifactFixture(t)
+	f.write(f.origin, "install.sh", `sleep 30 </dev/null >/dev/null 2>&1 &
+echo "$!" > "$PANEWIRE_ARTIFACT_OUTPUT_DIR/service-pid"
+`)
+	first := f.commit("start background service")
+	if r := f.install(first); r.State != "installed" {
+		t.Fatalf("initial install: %+v", r)
+	}
+	markers, err := filepath.Glob(filepath.Join(f.artifact().store, "attempts", "*", "target", "service-pid"))
+	if err != nil || len(markers) != 1 {
+		t.Fatalf("service markers: %v (%v)", markers, err)
+	}
+	data, err := os.ReadFile(markers[0])
+	pid, pidErr := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pidErr != nil {
+		t.Fatalf("service PID: %q (%v, %v)", data, err, pidErr)
+	}
+	service, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = service.Kill() })
+	f.client = f.restarted()
+	f.client.recoverArtifactInstalls(t.Context())
+	f.write(f.origin, "install.sh", "exit 0\n")
+	if r := f.install(f.commit("next release")); r.State != "installed" {
+		t.Fatalf("background service retained install lock: %+v", r)
+	}
+}
+
+func TestArtifactStartupPrunesUnswitchedExports(t *testing.T) {
+	for _, name := range []string{"before_intent", "prepared"} {
+		t.Run(name, func(t *testing.T) {
+			f := newArtifactFixture(t)
+			heads := []string{f.previous}
+			for i := 1; i <= 3; i++ {
+				f.write(f.origin, "release", fmt.Sprint(i))
+				target := f.commit("install")
+				if r := f.install(target); r.State != "installed" {
+					t.Fatalf("install %d: %+v", i, r)
+				}
+				heads = append(heads, target)
+			}
+			current := heads[len(heads)-1]
+			f.write(f.origin, "release", "unswitched")
+			target := f.commit("unswitched")
+			a := f.artifact()
+			if _, err := a.storeGit(t.Context(), "fetch", "--no-tags", "origin", a.spec.Ref); err != nil {
+				t.Fatal(err)
+			}
+			intent := artifactInstallIntent{
+				Artifact: "rstack", Attempt: "unswitched", Previous: current, Target: target,
+				Checkout: a.directory(), Ref: a.spec.Ref, Phase: artifactPrepared,
+			}
+			if err := a.exportArtifactVersion(t.Context(), target, intent.Attempt); err != nil {
+				t.Fatal(err)
+			}
+			if name == "prepared" {
+				f.saveIntent(intent)
+			}
+			f.restarted().recoverArtifactInstalls(t.Context())
+			entries, err := os.ReadDir(filepath.Join(a.store, "versions"))
+			if err != nil || len(entries) != 4 || a.hasArtifactIntent() || a.installedHead() != current {
+				t.Fatalf("startup left excess unswitched exports: count=%d intent=%v current=%s (%v)", len(entries), a.hasArtifactIntent(), a.installedHead(), err)
+			}
+			for _, head := range heads[2:] {
+				if _, err := os.Stat(a.version(head)); err != nil {
+					t.Fatalf("protected export %s was pruned: %v", head, err)
+				}
+			}
+		})
+	}
+}
+
+func TestArtifactAdoptionAllowsCleanCRLFConversion(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, ".gitattributes", "lines.txt text eol=crlf\n")
+	f.write(f.origin, "lines.txt", "fixture\n")
+	f.previous = f.commit("normalized text")
+	f.git(f.clone, "pull", "--ff-only")
+	if data, err := os.ReadFile(filepath.Join(f.clone, "lines.txt")); err != nil || string(data) != "fixture\r\n" {
+		t.Fatalf("fixture lacks CRLF checkout: %q (%v)", data, err)
+	}
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	if r := f.install(target); r.State != "installed" {
+		t.Fatalf("clean converted checkout was refused: %+v", r)
+	}
+}
+
+func TestArtifactLegacyCleanWithLargeIndex(t *testing.T) {
+	f := newArtifactFixture(t)
+	// Long ordinary names exceed the old 1 MiB cap without a 16,000-file fixture.
+	for i := range 4200 {
+		f.write(f.origin, fmt.Sprintf("large/%04d-%s", i, strings.Repeat("a", 205)), "fixture\n")
+	}
+	f.previous = f.commit("large index")
+	f.git(f.clone, "pull", "--ff-only")
+	listing := f.git(f.clone, "ls-files", "--stage", "-z")
+	if len(listing) <= 1<<20 {
+		t.Fatalf("fixture stage listing has only %d bytes", len(listing))
+	}
+	t.Logf("Git stage listing is %d bytes", len(listing))
+	clean, err := artifactLegacyClean(t.Context(), f.clone, f.previous, filepath.Join(f.artifact().store, "tmp"))
+	if err != nil || !clean {
+		t.Fatalf("clean large index was refused: clean=%v error=%v", clean, err)
+	}
+}
+
+func TestArtifactWorktreeRegistrationUsesAdoptionLock(t *testing.T) {
+	artifactTestStateDir(t)
+	fixture := newNodeWorktreeFixture(t)
+	fixture.cloneRepo(t)
+	lock, err := nodeCheckoutWriterLockPath(panewireStateDir(), fixture.clone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := tryNodeGitOpLock(lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	client := fixture.client()
+	client.nodeGitLockWait = time.Millisecond
+	args := fixture.prepareArgs("detached", "", fixture.feat, "pull/1/head", "repo.job")
+	result, code := nodeRun(t, client, nodeCommandWorktreePrepare, args)
+	if code != "" || result["outcome"] != nodeOutcomeBusy {
+		t.Fatalf("worktree registered under adoption lock: %v code=%q", result, code)
+	}
+}

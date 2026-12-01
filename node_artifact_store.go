@@ -245,7 +245,14 @@ func (a *nodeArtifact) checkArtifactAdoption(ctx context.Context, intent artifac
 	if err != nil || branch != a.spec.Ref {
 		return "refused:branch"
 	}
-	clean, err := artifactLegacyClean(ctx, dir, intent.Previous)
+	worktrees, err := os.ReadDir(filepath.Join(dir, ".git", "worktrees"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "failed"
+	}
+	if len(worktrees) != 0 {
+		return artifactUnsupportedConfig
+	}
+	clean, err := artifactLegacyClean(ctx, dir, intent.Previous, filepath.Join(a.store, "tmp"))
 	if err != nil {
 		return "failed"
 	}

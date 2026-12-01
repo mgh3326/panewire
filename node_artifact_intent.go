@@ -112,7 +112,7 @@ func (client *HubClient) recoverArtifactInstalls(ctx context.Context) {
 		}
 		artifact.mu.Lock()
 		artifact.recoverPending(ctx, name, client.nowUTC())
-		artifact.reclaimArtifactExportsAtStartup()
+		artifact.reconcileArtifactExportsAtStartup(name)
 		artifact.mu.Unlock()
 	}
 }
@@ -192,6 +192,10 @@ func (a *nodeArtifact) recoverInstall(ctx context.Context, name string, now time
 	switch intent.Phase {
 	case artifactPrepared, artifactTargetStarted:
 		if r.InstalledHead == intent.Previous && intent.Phase == artifactPrepared {
+			if err := a.retainArtifactVersions(r.InstalledHead, completed.retainedPredecessor()); err != nil {
+				slog.Warn("unswitched artifact export retention failed", "artifact", name, "error", err)
+				return r
+			}
 			clearArtifactIntent(a.intentPath)
 			return artifactReport{}
 		}

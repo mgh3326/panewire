@@ -258,11 +258,7 @@ func (client *HubClient) nodeCheckoutPullRun(ctx context.Context, name, dir, rev
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return refuse(nodeCheckoutReasonNotCheckout)
 	}
-	writerPath, err := nodeCheckoutWriterLockPath(panewireStateDir(), dir)
-	if err != nil {
-		return refuse(nodeCheckoutReasonLockFailed)
-	}
-	releaseWriter, err := acquireNodeGitOpLock(ctx, writerPath, client.nodeGitOpWait())
+	releaseWriter, err := acquireNodeCheckoutWriterLock(ctx, dir, client.nodeGitOpWait())
 	switch {
 	case errors.Is(err, errNodeGitOpBusy):
 		return refuse(nodeCheckoutReasonBusy)

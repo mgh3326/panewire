@@ -2200,8 +2200,8 @@ minutes. It reports the installed and remote heads in its heartbeat.
 The first install order adopts a clean plain clone on the configured
 branch. It verifies that the ordered head is a descendant of the clone's
 head, then renames the clone to `<dir>.legacy-<attempt>`. The executor
-keeps that directory intact. A dirty clone, another branch, or local
-commits must be reconciled before adoption. An absent path, a file, an
+keeps that directory intact. A dirty clone, another branch, local commits,
+or registered linked worktrees must be reconciled before adoption. An absent path, a file, an
 unowned symlink, or a checkout with a Git metadata file returns
 `refused:unsupported_config`. The hub can retry the same release after
 the node reports its checkout again.
@@ -2222,8 +2222,8 @@ symlink, and runs `post_install` from the new version. The hook gets the
 stable configured path in `PANEWIRE_ARTIFACT_DIR` and a writable
 per-phase directory in `PANEWIRE_ARTIFACT_OUTPUT_DIR`. A failed or timed-out
 hook switches the link back and runs the same command at the previous
-version. The report records both exit codes. A hook that survives a node
-exit holds the install lock until it exits. The hook must be safe to retry
+version. The report records both exit codes. If the node exits, a
+supervisor keeps the install lock until the foreground hook returns. The hook must be safe to retry
 and must use the stable path for links it creates. Configure rstack
 on a host after both the symlink-aware rstack hook and this executor are
 installed.

@@ -942,7 +942,12 @@ func (client *HubClient) nodeWorktreePrepareRun(ctx context.Context, tracker *no
 	}
 	wait := client.nodeGitOpWait()
 	lockStarted := time.Now()
-	release, err := acquireNodeGitOpLock(ctx, lockPath, wait)
+	releaseWriter, err := acquireNodeCheckoutWriterLock(ctx, clone, wait)
+	var release func()
+	if err == nil {
+		defer releaseWriter()
+		release, err = acquireNodeGitOpLock(ctx, lockPath, wait)
+	}
 	addCheckoutStage(ctx, checkoutStageLockWait, time.Since(lockStarted))
 	if err != nil {
 		switch {
