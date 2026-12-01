@@ -266,9 +266,6 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 	var probe heldProbe
 	probed := false
 	if deferral != nil && staged && !resume {
-		if bound := stagedLadderClose(prior); bound != nil && bound.Protocol == fleet.LadderCloseProtocolV1 && !h.nodeHasCapability(bound.Node, hubCapabilityLadderCloseRecovery) {
-			return h.owedStageUpgrade(ctx, *deferral, prior), nil
-		}
 		if (finished || state == "claimed" || state == "spawned") && (h.now().After(prior.Deadline) || deferral.windowElapsed(h.now())) {
 			probe = h.probeHeldPane(ctx, machine, holder.Outcome.Pane, name)
 			probed = true
@@ -294,7 +291,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		if state == "claimed" || state == "spawned" {
 			liveHolder = holder.Request.RequestID
 		}
-		if result, stop, err := h.reconcileStagedLadderStage(ctx, app, request, owner, stageID, roleKey, liveHolder, deferral != nil); err != nil {
+		if result, stop, err := h.reconcileStagedLadderStage(ctx, app, request, owner, stageID, roleKey, liveHolder); err != nil {
 			return hubEscalateAuthorResult{}, err
 		} else if stop {
 			return result, nil
@@ -302,7 +299,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 	}
 	if state != "claimed" && state != "spawned" && !resume && !finished {
 		if staged && hkTerminalState(state) {
-			if result, stop, err := h.withdrawStageResult(ctx, prior.Request.RequestID, "", roleKey, deferral != nil); stop {
+			if result, stop, err := h.withdrawStageResult(ctx, prior.Request.RequestID, "", roleKey); stop {
 				return result, err
 			}
 			return h.escalateAuthorParentEnded(ctx, request, owner), nil
@@ -327,7 +324,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		// the pane. The reconciler reads the stage's close verdict through the
 		// fence: a closed pane goes on to activation, a pane that was never
 		// closed, or was gone already, lost its author independently.
-		action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: prior, requestOnly: deferral != nil})
+		action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: prior})
 		switch {
 		case err != nil:
 			return hubEscalateAuthorResult{}, err
@@ -342,7 +339,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		// The pane probe may have waited while the task was rebound or closed:
 		// read the binding again before a closed stage is activated. A moved or
 		// closed task releases the stage; an unreadable one keeps it pending.
-		if result, stop, err := h.reconcileStagedLadderStage(ctx, app, request, owner, prior.Request.RequestID, roleKey, "", deferral != nil); err != nil {
+		if result, stop, err := h.reconcileStagedLadderStage(ctx, app, request, owner, prior.Request.RequestID, roleKey, ""); err != nil {
 			return hubEscalateAuthorResult{}, err
 		} else if stop {
 			return result, nil
@@ -406,17 +403,6 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		if _, err := fleet.ValidateSubmission(next); err != nil {
 			return h.escalateAuthorRefusal(ctx, request, owner, "successor_invalid", err.Error(), false)
 		}
-		if deferral != nil {
-			if deferral.windowElapsed(h.now()) {
-				return hubEscalateAuthorResult{Code: deferredExpiredCode, Reason: deferral.expiryReason()}, nil
-			}
-			if connected, capable := h.nodeCapability(machine, hubCapabilityLadderCloseRecovery); !capable {
-				if connected {
-					return h.deferLadderStep(ctx, request, deferReasonNodeUpgrade, holder, false)
-				}
-				return hubEscalateAuthorResult{Code: "pending", Reason: "the author node is disconnected; retry"}, nil
-			}
-		}
 		previousID, previousRole := holder.Request.RequestID, roleKey
 		if finished {
 			// The completed author's role is free already (or is freed now): the
@@ -440,6 +426,9 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 				previousID = ""
 			}
 		}
+		if deferral != nil && deferral.windowElapsed(h.now()) {
+			return hubEscalateAuthorResult{Code: deferredExpiredCode, Reason: deferral.expiryReason()}, nil
+		}
 		prior, _, err = h.inbox.store.claimSpawnReplacing(ctx, next, newJob, owner, h.now().UTC(), previousID, previousRole, "staged", "")
 		if err != nil {
 			return h.escalateAuthorRefusal(ctx, request, owner, "claim_refused", err.Error(), false)
@@ -454,7 +443,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			previousHolder = ""
 		}
 		cancel := func(code, why string) (hubEscalateAuthorResult, error) {
-			result, stop, err := h.withdrawStageResult(ctx, prior.Request.RequestID, previousHolder, roleKey, deferral != nil)
+			result, stop, err := h.withdrawStageResult(ctx, prior.Request.RequestID, previousHolder, roleKey)
 			if err != nil {
 				return hubEscalateAuthorResult{}, fmt.Errorf("cannot cancel staged step: %w", err)
 			}
@@ -469,7 +458,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		// deferCancel withdraws the stage (the holder's role is restored) and then
 		// owes the step: a deferred request never keeps the stage.
 		deferCancel := func(reason string, prompt bool) (hubEscalateAuthorResult, error) {
-			result, stop, err := h.withdrawStageResult(ctx, prior.Request.RequestID, previousHolder, roleKey, deferral != nil)
+			result, stop, err := h.withdrawStageResult(ctx, prior.Request.RequestID, previousHolder, roleKey)
 			if err != nil {
 				return hubEscalateAuthorResult{}, fmt.Errorf("cannot cancel staged step: %w", err)
 			}
@@ -528,9 +517,15 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			}
 		}
 		if bound.Protocol == fleet.LadderCloseProtocolV1 {
-			verdict, retry := h.closeStepLadder(ctx, holder, name, probe.row, prior, *bound, deferral)
-			if retry {
-				return hubEscalateAuthorResult{Code: "pending", Reason: "the close could not be dispatched; retry"}, nil
+			verdict, dispatch := h.closeStepLadder(ctx, holder, name, probe.row, prior, *bound, deferral)
+			switch dispatch {
+			case ladderDispatchExpired:
+				if deferral != nil {
+					return h.recoverExpiredOwedStage(ctx, *deferral, prior, probe.state, previousHolder, roleKey)
+				}
+				return cancel("staged_expired", "the staged step expired while the author remained present")
+			case ladderDispatchRetry:
+				return hubEscalateAuthorResult{Code: "pending", Reason: "the close binding could not be stored; retry"}, nil
 			}
 			action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: prior, verdict: &verdict, predecessorLive: !finished})
 			if err != nil {
@@ -556,7 +551,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 				return h.escalateAuthorRefusal(ctx, request, owner, "pane_not_closed", "the author pane could not be closed: "+firstNonempty(verdict.reason, verdict.state), false)
 			}
 		} else {
-			action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: prior, predecessorLive: !finished, requestOnly: deferral != nil})
+			action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: prior, predecessorLive: !finished})
 			if err != nil {
 				return hubEscalateAuthorResult{}, err
 			}
@@ -582,7 +577,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 				return hubEscalateAuthorResult{Code: "pending", Reason: "the predecessor's end reason is unconfirmed; retry"}, nil
 			}
 			if hkTerminalState(escalateAuthorStr(current, "state")) && !(escalateAuthorStr(current, "state") == "lost" && escalateAuthorStr(current, "end_reason") == endReason) {
-				if result, stop, err := h.withdrawStageResult(ctx, prior.Request.RequestID, "", roleKey, deferral != nil); stop {
+				if result, stop, err := h.withdrawStageResult(ctx, prior.Request.RequestID, "", roleKey); stop {
 					return result, err
 				}
 				return h.escalateAuthorParentEnded(ctx, request, owner), nil
@@ -597,7 +592,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 	// moved to another job or closed releases the stage, never dispatches it;
 	// an unreadable one keeps it (hk 5631). The predecessor has ended on this
 	// path, so the stage is discarded, not handed back.
-	if result, stop, err := h.reconcileStagedLadderStage(ctx, app, request, owner, next.RequestID, roleKey, "", deferral != nil); err != nil {
+	if result, stop, err := h.reconcileStagedLadderStage(ctx, app, request, owner, next.RequestID, roleKey, ""); err != nil {
 		return hubEscalateAuthorResult{}, err
 	} else if stop {
 		return result, nil
@@ -651,7 +646,7 @@ func (h *HubServer) escalateAuthorTaskStop(ctx context.Context, app *fleet.App, 
 // liveHolder names the predecessor whose live reservation the stage took, or
 // "" when it ended. Only a live holder gets its role back: a terminal job is
 // never handed a reservation again.
-func (h *HubServer) reconcileStagedLadderStage(ctx context.Context, app *fleet.App, request hubEscalateAuthorRequest, owner, stageID, roleKey, liveHolder string, requestOnly bool) (hubEscalateAuthorResult, bool, error) {
+func (h *HubServer) reconcileStagedLadderStage(ctx context.Context, app *fleet.App, request hubEscalateAuthorRequest, owner, stageID, roleKey, liveHolder string) (hubEscalateAuthorResult, bool, error) {
 	code, why := h.escalateAuthorTaskStop(ctx, app, request)
 	switch code {
 	case "":
@@ -660,7 +655,7 @@ func (h *HubServer) reconcileStagedLadderStage(ctx context.Context, app *fleet.A
 		return hubEscalateAuthorResult{Code: code, Reason: why}, true, nil
 	}
 	if stageID != "" {
-		if result, stop, err := h.withdrawStageResult(ctx, stageID, liveHolder, roleKey, requestOnly); err != nil {
+		if result, stop, err := h.withdrawStageResult(ctx, stageID, liveHolder, roleKey); err != nil {
 			return hubEscalateAuthorResult{}, false, fmt.Errorf("cannot release staged step: %w", err)
 		} else if stop {
 			return result, true, nil
@@ -745,13 +740,13 @@ func setEscalateAuthorHost(next *fleet.Submission, host string) {
 // is activated. Either store call notes the stage's exit (activateStagedRow,
 // releaseStagedRowNoting). An unreadable binding or a failed release leaves it
 // staged for the next pass.
-func (h *HubServer) activateExpiredLadderStage(ctx context.Context, app *fleet.App, task hubSpawnTask, parent, taskID, roleKey string, requestOnly bool) {
+func (h *HubServer) activateExpiredLadderStage(ctx context.Context, app *fleet.App, task hubSpawnTask, parent, taskID, roleKey string) {
 	id := task.Request.LadderStep
 	if id == nil {
 		return
 	}
 	request := hubEscalateAuthorRequest{Task: taskID, Job: parent, Round: id.Round, PR: id.PR}
-	_, stop, err := h.reconcileStagedLadderStage(ctx, app, request, task.Owner, task.Request.RequestID, roleKey, "", requestOnly)
+	_, stop, err := h.reconcileStagedLadderStage(ctx, app, request, task.Owner, task.Request.RequestID, roleKey, "")
 	if err != nil {
 		return
 	}
@@ -817,7 +812,7 @@ func (h *HubServer) expireStagedLadderSteps(ctx context.Context) {
 		owed := found && deferral.State == ladderDeferralWaiting && deferral.Job == id.Parent && deferral.Round == id.Round
 		state := escalateAuthorStr(record, "state")
 		if state == "lost" && escalateAuthorStr(record, "end_reason") == fleet.LadderStepEndReason(id.Round, task.Job) {
-			h.activateExpiredLadderStage(ctx, app, task, id.Parent, taskID, roleKey, owed)
+			h.activateExpiredLadderStage(ctx, app, task, id.Parent, taskID, roleKey)
 			continue
 		}
 		var probe heldProbe
@@ -845,7 +840,7 @@ func (h *HubServer) expireStagedLadderSteps(ctx context.Context) {
 			// be fixing the PR (hk 5521). Only a probe that finds the pane gone
 			// makes the predecessor's end independent; a pane still there is an
 			// author the expired stage never touched, which cancels the stage.
-			action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: task, cancel: probe.state == heldPanePresent, requestOnly: owed})
+			action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: task, cancel: probe.state == heldPanePresent})
 			if err != nil || action == ladderKeep {
 				continue
 			}
@@ -861,7 +856,7 @@ func (h *HubServer) expireStagedLadderSteps(ctx context.Context) {
 				// while the task still names this author and is open. A task
 				// another job took over, or closed, supersedes the stage
 				// (released, never dispatched); an unreadable one keeps it.
-				h.activateExpiredLadderStage(ctx, app, task, id.Parent, taskID, roleKey, owed)
+				h.activateExpiredLadderStage(ctx, app, task, id.Parent, taskID, roleKey)
 			case h.releaseStagedRow(ctx, task.Request.RequestID, "", roleKey) == nil:
 				if probe.state == heldPanePresent {
 					_, _ = h.escalateAuthorRefusal(ctx, request, task.Owner, "staged_expired", "the staged step expired while the author remained present", false)
@@ -872,7 +867,7 @@ func (h *HubServer) expireStagedLadderSteps(ctx context.Context) {
 			continue
 		}
 		if hkTerminalState(state) {
-			if kept, err := h.withdrawStage(ctx, task.Request.RequestID, "", roleKey, owed); err == nil && !kept {
+			if kept, err := h.withdrawStage(ctx, task.Request.RequestID, "", roleKey); err == nil && !kept {
 				h.escalateAuthorParentEnded(ctx, request, task.Owner)
 			}
 			continue
@@ -883,7 +878,7 @@ func (h *HubServer) expireStagedLadderSteps(ctx context.Context) {
 		if probe.state != heldPanePresent {
 			continue
 		}
-		if kept, err := h.withdrawStage(ctx, task.Request.RequestID, holder.Request.RequestID, roleKey, owed); err != nil || kept {
+		if kept, err := h.withdrawStage(ctx, task.Request.RequestID, holder.Request.RequestID, roleKey); err != nil || kept {
 			continue
 		}
 		_, _ = h.escalateAuthorRefusal(ctx, request, task.Owner, "staged_expired", "the staged step expired while the author remained present", false)

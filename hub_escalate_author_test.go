@@ -169,7 +169,6 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 	node := t14Node(t, hub, server, true)
 	hub.mu.Lock()
 	hub.nodes["machine-a"].capabilities[hubCapabilityLadderClose] = true
-	hub.nodes["machine-a"].capabilities[hubCapabilityLadderCloseRecovery] = true
 	hub.jobs[first] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: first, Epoch: 1}, Node: "machine-a"}
 	if predecessor != "" {
 		hub.jobs[job] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: job, Epoch: 1}, Node: "machine-a"}

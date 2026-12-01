@@ -102,7 +102,7 @@ func (h *HubServer) releaseLadderStage(ctx context.Context, id, reason string) (
 	// the fence, which sends no close and settles the K. A legacy marker stage
 	// has no K to fence and reads as unknown; a stage with no close binding reads
 	// as refused, as the reconciler reads it.
-	verdict, err := h.stagedCloseVerdict(ctx, stage, false)
+	verdict, err := h.stagedCloseVerdict(ctx, stage)
 	if err != nil {
 		return hubLadderReleaseBody{RequestID: id, Job: step.Parent, Error: "hub_error"}, http.StatusServiceUnavailable
 	}

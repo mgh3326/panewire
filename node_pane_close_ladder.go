@@ -53,8 +53,6 @@ const (
 	// pane.ladder_close_fence (hk 5865). The hub calls them only on a node that
 	// advertises it; any other node keeps pane.close plus the close marker.
 	hubCapabilityLadderClose = fleet.LadderCloseProtocolV1
-	// Recovery adds request-scoped fences and the close-status receipt epoch.
-	hubCapabilityLadderCloseRecovery = "ladder_close_recovery_v1"
 
 	// States of a ladder close record. closing is the intent written before
 	// the pane close is asked for; every other state is final.
@@ -219,21 +217,18 @@ func ladderKName(k string) string { return "k-" + k + ".json" }
 // fence by request id finds its K.
 func ladderRequestName(id string) string { return "r-" + id + ".json" }
 
-// bindRequest records which K a request id names, or returns its existing
-// binding with any request-only fence.
-func (s *ladderStore) bindRequest(id string, binding nodeLadderRecord) (stored nodeLadderRecord, ok bool, err error) {
+// bindRequest records which K a request id names, or reports that it already
+// names another one.
+func (s *ladderStore) bindRequest(id string, binding nodeLadderRecord) (ok bool, err error) {
+	var stored nodeLadderRecord
 	found, err := s.read(ladderRequestName(id), &stored)
 	if err != nil {
-		return nodeLadderRecord{}, false, err
+		return false, err
 	}
 	if found {
-		if stored.State != "" && stored.State != nodeLadderFenced {
-			return nodeLadderRecord{}, false, errors.New("unreadable ladder request state")
-		}
-		binding.State = stored.State
-		return stored, stored == binding, nil
+		return stored == binding, nil
 	}
-	return binding, true, s.write(ladderRequestName(id), binding)
+	return true, s.write(ladderRequestName(id), binding)
 }
 
 func answerLadder(state, reason string, replayed bool) nodeLadderCloseResult {
@@ -269,14 +264,10 @@ func (client *HubClient) nodeLadderClose(ctx context.Context, args nodeLadderClo
 	defer store.close()
 	k := ladderKey(args)
 	binding := nodeLadderRecord{Job: args.Job, Node: args.Node, Epoch: args.Epoch, Attempt: args.Attempt, PaneID: args.PaneID}
-	request, same, err := store.bindRequest(args.RequestID, binding)
-	if err != nil {
+	if same, err := store.bindRequest(args.RequestID, binding); err != nil {
 		return nil, "journal_failed"
 	} else if !same {
 		return nil, "invalid_args"
-	}
-	if request.State == nodeLadderFenced {
-		return answerLadder(nodeLadderFenced, "", true), ""
 	}
 	var record nodeLadderRecord
 	found, err := store.read(ladderKName(k), &record)

@@ -176,11 +176,7 @@ epoch, attempt, pane), the request id and the pane row the node's guards
 compare; the hub sends `pane.ladder_close` with exactly that. The first binding
 written wins, so a second step for the same stage reuses it. The node's record
 answers every replay. A node without the capability gets no close and no marker;
-the step retries (hk 5867). After a hub restart, a completed author can supply
-its epoch through the durable job record or hub assignment. The hub asks a node
-with `ladder_close_recovery_v1` for its spawn receipt epoch if those sources and
-the active-job cache have no epoch and do not contradict the holder. A stage
-persisted with the legacy `marker` protocol
+the step retries (hk 5867). A completed author can use its durable job owner epoch after a hub restart. A stage persisted with the legacy `marker` protocol
 reconciles as ambiguous (`unknown`). A legacy marker stage stays staged and files
 the unresolved decision once; the operator releases it with
 `panewire hub ladder release` (see "Releasing an unresolved stage").
@@ -206,14 +202,6 @@ that does not settle it keeps the stage, files the decision event and answers
 `pending`; it is never a hub error. A replay or the expiry pass of a completed
 author reads the K from the node through the fence (never `pane.ladder_close`,
 which would run a close the node has no record of) instead of reading the marker.
-An owed step requires `ladder_close_recovery_v1` before it reserves a successor.
-That capability lets the hub fence only the frozen request ID. A later request
-can still close the same pane. A recorded `closed` result keeps the stage for
-placement recovery, and an unreadable pane probe keeps it until the next probe.
-An existing bound stage on an older node returns `deferred` with reason
-`node_upgrade` and the original deadline while the window is open. After that
-it stays in recovery. Upgrade that node in place with its journal intact so
-the hub can settle the frozen request.
 
 ## Releasing an unresolved stage (hk 6115)
 
@@ -367,8 +355,7 @@ without that token keeps mergewake's own bound.
 
 - **Not staged.** An owed request holds no successor and no reservation. The
   author keeps its role while the step is owed. A deferral that happens after a
-  stage was built withdraws it first, which restores the role.
-  An expired stage returns to owed with reason `stage_expired` and the original `expires_at` while the window remains open.
+  stage was built withdraws it first, which restores the role. Within the original window, a stage that expires before binding a close returns to owed with reason `stage_expired` and the same `expires_at`.
 - **Window.** 24 h after the first call for the (task, PR). A later round for
   the same PR replaces the owed request (the step runs once per PR), but keeps
   the window, so repeats cannot extend it. An earlier round is refused with

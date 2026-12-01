@@ -345,7 +345,7 @@ func nodeHandoverSnapshotFields(raw json.RawMessage) bool {
 }
 
 // nodeCloseStatusFields accepts pane.close_status's required fields plus any
-// subset of the optional ack, missing-job epoch and attempt-epoch request.
+// subset of the optional ack (hk 5073) and epoch (hk 5296).
 func nodeCloseStatusFields(raw json.RawMessage) bool {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil || fields == nil {
@@ -362,7 +362,7 @@ func nodeCloseStatusFields(raw json.RawMessage) bool {
 		return false
 	}
 	for key, value := range fields {
-		if (key != "ack" && key != "epoch" && key != "include_attempt_epoch") || isJSONNull(value) {
+		if (key != "ack" && key != "epoch") || isJSONNull(value) {
 			return false
 		}
 	}
@@ -461,8 +461,7 @@ func parseNodeCommandArgs(op string, raw json.RawMessage) (any, bool) {
 	optionalQuestion := op == nodeCommandPaneClose && nodeCommandPaneCloseFields(raw)
 	optionalExpect := op == nodeCommandJobReap && nodeCommandHasFields(raw, append(append([]string(nil), names...), "expect"))
 	optionalAck := op == nodeCommandPaneCloseStatus && nodeCloseStatusFields(raw)
-	optionalFence := op == nodeCommandLadderFence && (nodeCommandHasFields(raw, []string{"request_id", "job", "node", "epoch", "attempt", "pane_id"}) ||
-		nodeCommandHasFields(raw, []string{"request_id", "job", "node", "epoch", "attempt", "pane_id", "request_only"}))
+	optionalFence := op == nodeCommandLadderFence && nodeCommandHasFields(raw, append(append([]string(nil), names...), "job", "node", "epoch", "attempt", "pane_id"))
 	optionalHandover := op == nodeCommandPaneCloseOp && nodePaneCloseOpFields(raw) || op == nodeCommandHandoverSnapshot && nodeHandoverSnapshotFields(raw)
 	if !known || len(raw) == 0 || len(raw) > nodeCommandMaxArgsBytes || (!nodeCommandHasFields(raw, names) && !optionalKind && !optionalRemove && !optionalUnnamed && !optionalList && !optionalInspect && !optionalEndReason && !optionalQuestion && !optionalSparse && !optionalExpect && !optionalAck && !optionalHandover && !optionalFence) {
 		return nil, false

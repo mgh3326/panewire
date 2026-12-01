@@ -275,6 +275,12 @@ func (h *HubServer) restoreAssignmentFencesLocked(job *hubJobRecord, assignment 
 // intent prevents an old durable assignment from authorizing an outage fallback.
 // The caller holds the per-job action lock while checking and admitting it.
 func (h *HubServer) hasPendingOwnerTransfer(job string) (bool, error) {
+	return h.hasPendingOwnerTransferFrom(job, fleet.JobOwner{})
+}
+
+// hasPendingOwnerTransferFrom can restrict the journal check to the owner
+// whose epoch would authorize a pane close.
+func (h *HubServer) hasPendingOwnerTransferFrom(job string, owner fleet.JobOwner) (bool, error) {
 	entries, err := os.ReadDir(h.ownerTransferDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -299,7 +305,7 @@ func (h *HubServer) hasPendingOwnerTransfer(job string) (bool, error) {
 			if err != nil {
 				return false, err
 			}
-			if intent.Job == job {
+			if intent.Job == job && (owner == (fleet.JobOwner{}) || intent.From == owner.Node && intent.Epoch == owner.Epoch) {
 				return true, nil
 			}
 		}

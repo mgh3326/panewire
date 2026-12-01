@@ -55,7 +55,7 @@ func (client *HubClient) spawnHelloCapabilities(ctx context.Context) []string {
 	client.closeOpsAdvertised.Store(ready)
 	capabilities := slices.Clone(hubSpawnCapabilities)
 	if ready {
-		capabilities = append(capabilities, hubCapabilityCloseOps, hubCapabilityHandoverCheck, hubCapabilityCloseMissing, hubCapabilityHandoverSnapshot, hubCapabilitySnapshotStopSeq, hubCapabilityLadderClose, hubCapabilityLadderCloseRecovery)
+		capabilities = append(capabilities, hubCapabilityCloseOps, hubCapabilityHandoverCheck, hubCapabilityCloseMissing, hubCapabilityHandoverSnapshot, hubCapabilitySnapshotStopSeq, hubCapabilityLadderClose)
 	}
 	if client.checkoutSparseReady(ctx) {
 		capabilities = append(capabilities, hubCapabilityCheckoutSparse)
@@ -165,8 +165,6 @@ type nodeCloseOpRefArgs struct {
 	// job directory is gone; the hub sends it only to a node that advertises
 	// close_missing_v1, since an older node refuses an unknown argument.
 	Epoch uint64 `json:"epoch,omitempty"`
-	// IncludeAttemptEpoch asks for the epoch in the node's spawn receipt.
-	IncludeAttemptEpoch bool `json:"include_attempt_epoch,omitempty"`
 }
 
 // nodeCloseOpReleaseArgs is pane.close_release's decoded arguments, a distinct
@@ -181,9 +179,8 @@ type nodeCloseOpStatusResult struct {
 	Settled bool `json:"settled"`
 	// Attempt is the job's current attempt token, the value a pane.close_op
 	// for it must name; empty when the job has no readable attempt.
-	Attempt      string `json:"attempt"`
-	AttemptEpoch uint64 `json:"attempt_epoch,omitempty"`
-	Reason       string `json:"reason,omitempty"`
+	Attempt string `json:"attempt"`
+	Reason  string `json:"reason,omitempty"`
 	// MissingEpoch is the missing-job proof (hk 5296): the job's directory is
 	// gone, and the node holds a durable tombstone for this request that
 	// fences it, so a delayed pane.close_op under the id can never act on a
@@ -227,9 +224,6 @@ func validNodePaneCloseOpResult(result nodePaneCloseOpResult) bool {
 }
 
 func validNodeCloseOpStatusResult(result nodeCloseOpStatusResult) bool {
-	if result.AttemptEpoch != 0 && (result.State != nodeCloseOpNone || result.Attempt == "") {
-		return false
-	}
 	if result.MissingEpoch != 0 && (result.State != nodeCloseOpNone || result.Attempt != "" || result.Released || result.Settled || result.Reason != "") {
 		return false
 	}
@@ -1315,15 +1309,7 @@ func (client *HubClient) runCloseOpRef(args nodeCloseOpRefArgs, release bool) (a
 			}
 			return nodeCloseOpStatusResult{State: fleet.CloseOpCancelled, Released: true, Attempt: currentAttempt(job)}, ""
 		}
-		status := nodeCloseOpStatusResult{State: nodeCloseOpNone}
-		target, err := readNodeCloseTarget(job)
-		if err == nil {
-			status.Attempt = target.attempt
-			if args.IncludeAttemptEpoch && target.receipt {
-				status.AttemptEpoch = max(1, target.receiptEpoch)
-			}
-		}
-		return status, ""
+		return nodeCloseOpStatusResult{State: nodeCloseOpNone, Attempt: currentAttempt(job)}, ""
 	}
 	if release && (op.Final() || op.State == fleet.CloseOpRegistered) && op.Released == nil {
 		now := client.nowUTC()

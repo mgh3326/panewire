@@ -260,9 +260,7 @@ a new id. Reusing an id for another pane is `invalid_args`.
 `pane.close_status` (`request_id`, `job`) answers
 `{"state":"none"|"superseded"|"intent_cancelled"|<state>,"released":<bool>,"settled":<bool>,"attempt":"<token>"}`, where
 `attempt` is the job's current attempt token (empty when its ledger cannot be
-read). With `include_attempt_epoch: true`, a status probe for an unused
-request ID also returns `attempt_epoch` when the job has a readable spawn
-receipt. `settled` proves a synced final `job.lost` closed this request's
+read). `settled` proves a synced final `job.lost` closed this request's
 intent; it also covers an older unknown intent closed by a later request on
 the same attempt. A visible hk `lost` record alone does not prove settlement.
 For an unknown, gone, or closed operation, `superseded` proves that a different

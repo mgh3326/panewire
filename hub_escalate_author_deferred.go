@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"io"
 	"time"
-
-	"github.com/mgh3326/panewire/internal/fleet"
 )
 
 // Deferred ladder steps (hk 7483; docs/escalate-author.md §Deferred steps).
@@ -42,7 +40,6 @@ const (
 	deferReasonPaneChanged  = "pane_changed"
 	deferReasonPlacement    = "placement"
 	deferReasonStageExpired = "stage_expired"
-	deferReasonNodeUpgrade  = "node_upgrade"
 
 	// deferredCode is the result code of an owed step (rc 124, pending).
 	deferredCode = "deferred"
@@ -357,35 +354,34 @@ func (deferral ladderDeferral) windowElapsed(now time.Time) bool {
 	return !now.Before(deferral.deadline())
 }
 
-// owedStageUpgrade keeps an existing binding recoverable until the node can
-// fence its request. The window bounds admission, not recovery of a close.
-func (h *HubServer) owedStageUpgrade(ctx context.Context, deferral ladderDeferral, stage hubSpawnTask) hubEscalateAuthorResult {
-	if deferral.windowElapsed(h.now()) {
-		h.escalateAuthorUnresolved(ctx, stage.Request.LadderStep, stage.Owner)
-		return hubEscalateAuthorResult{Code: "pending", Reason: "the node needs an upgrade to settle the expired close"}
-	}
-	return hubEscalateAuthorResult{Code: deferredCode, Reason: deferReasonNodeUpgrade, ExpiresAt: deferral.deadline().Format(time.RFC3339Nano), Notified: escalateAuthorNotNotified}
-}
-
 // recoverExpiredOwedStage settles the frozen request before deciding whether
 // it can withdraw. A closed stage survives for normal placement recovery.
 func (h *HubServer) recoverExpiredOwedStage(ctx context.Context, deferral ladderDeferral, stage hubSpawnTask, probe heldPane, previousHolder, roleKey string) (hubEscalateAuthorResult, error) {
-	if bound := stagedLadderClose(stage); bound != nil && bound.Protocol == fleet.LadderCloseProtocolV1 && !h.nodeHasCapability(bound.Node, hubCapabilityLadderCloseRecovery) {
-		return h.owedStageUpgrade(ctx, deferral, stage), nil
-	}
-	action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: stage, requestOnly: true})
-	switch {
-	case err != nil:
-		return hubEscalateAuthorResult{}, err
-	case action == ladderKeep:
-		return ladderStageKept, nil
-	case probe == heldPaneUnknown:
+	if probe == heldPaneUnknown {
 		return hubEscalateAuthorResult{Code: "pending", Reason: "the author pane state is unknown; retry"}, nil
-	case action == ladderActivate:
-		return hubEscalateAuthorResult{Code: "pending", Reason: "the close succeeded; retry to reconcile placement"}, nil
+	}
+	if stagedLadderClose(stage) != nil {
+		// The legacy fence covers the whole pane identity. A replacement
+		// stage cannot retry that identity after the fence is recorded.
+		action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: stage})
+		switch {
+		case err != nil:
+			return hubEscalateAuthorResult{}, err
+		case action == ladderKeep:
+			return ladderStageKept, nil
+		case action == ladderActivate:
+			return hubEscalateAuthorResult{Code: "pending", Reason: "the close succeeded; retry to reconcile placement"}, nil
+		}
+		if err := h.releaseStagedRow(ctx, stage.Request.RequestID, previousHolder, roleKey); err != nil {
+			return hubEscalateAuthorResult{}, err
+		}
+		if deferral.windowElapsed(h.now()) {
+			return hubEscalateAuthorResult{Code: deferredExpiredCode, Reason: deferral.expiryReason()}, nil
+		}
+		return hubEscalateAuthorResult{Code: "staged_expired", Reason: "the staged step expired while the author remained present"}, nil
 	}
 	now := h.now().UnixMilli()
-	err = h.releaseStagedRowNoting(ctx, stage.Request.RequestID, previousHolder, roleKey, func(ctx context.Context, tx *sql.Tx) error {
+	err := h.releaseStagedRowNoting(ctx, stage.Request.RequestID, previousHolder, roleKey, func(ctx context.Context, tx *sql.Tx) error {
 		return h.inbox.store.noteLadderStageExpiry(ctx, tx, deferral, now)
 	})
 	if err != nil {
