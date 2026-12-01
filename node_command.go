@@ -276,6 +276,28 @@ var nodeCommandArgFields = map[string][]string{
 	nodeCommandLadderFence:      {"request_id"},
 }
 
+// nodeLadderCloseFields accepts the required fields plus an optional
+// act_before_ms (hk 7874); the legacy shape without it stays exact.
+func nodeLadderCloseFields(raw json.RawMessage) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return false
+	}
+	for _, name := range nodeCommandArgFields[nodeCommandLadderClose] {
+		value, found := fields[name]
+		if !found || isJSONNull(value) {
+			return false
+		}
+		delete(fields, name)
+	}
+	for key, value := range fields {
+		if key != "act_before_ms" || isJSONNull(value) {
+			return false
+		}
+	}
+	return true
+}
+
 // nodeCommandHasFields reports whether raw is an object holding exactly the
 // named fields, none of them null.
 // nodeCommandPaneCloseFields accepts the required fields plus any subset of the
@@ -462,8 +484,9 @@ func parseNodeCommandArgs(op string, raw json.RawMessage) (any, bool) {
 	optionalExpect := op == nodeCommandJobReap && nodeCommandHasFields(raw, append(append([]string(nil), names...), "expect"))
 	optionalAck := op == nodeCommandPaneCloseStatus && nodeCloseStatusFields(raw)
 	optionalFence := op == nodeCommandLadderFence && nodeCommandHasFields(raw, append(append([]string(nil), names...), "job", "node", "epoch", "attempt", "pane_id"))
+	optionalDeadline := op == nodeCommandLadderClose && nodeLadderCloseFields(raw)
 	optionalHandover := op == nodeCommandPaneCloseOp && nodePaneCloseOpFields(raw) || op == nodeCommandHandoverSnapshot && nodeHandoverSnapshotFields(raw)
-	if !known || len(raw) == 0 || len(raw) > nodeCommandMaxArgsBytes || (!nodeCommandHasFields(raw, names) && !optionalKind && !optionalRemove && !optionalUnnamed && !optionalList && !optionalInspect && !optionalEndReason && !optionalQuestion && !optionalSparse && !optionalExpect && !optionalAck && !optionalHandover && !optionalFence) {
+	if !known || len(raw) == 0 || len(raw) > nodeCommandMaxArgsBytes || (!nodeCommandHasFields(raw, names) && !optionalKind && !optionalRemove && !optionalUnnamed && !optionalList && !optionalInspect && !optionalEndReason && !optionalQuestion && !optionalSparse && !optionalExpect && !optionalAck && !optionalHandover && !optionalFence && !optionalDeadline) {
 		return nil, false
 	}
 	switch op {

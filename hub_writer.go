@@ -57,6 +57,15 @@ func (agent *hubAgent) writeJSON(value any) error {
 // one slow command must never drop it. A caller that gives up may still have
 // its frame delivered; callers already treat that as an unknown outcome.
 func (agent *hubAgent) writeJSONContext(ctx context.Context, value any) error {
+	return agent.writeJSONContextAdmitted(ctx, value, nil)
+}
+
+// writeJSONContextAdmitted is writeJSONContext with admit run after the writer
+// slot is acquired and before the frame is written. A refusal returns admit's
+// error and writes nothing; it never reaches the socket. Once admitted, the
+// frame is written under the existing hubWriteTimeout, never the caller's
+// deadline or a later cutoff.
+func (agent *hubAgent) writeJSONContextAdmitted(ctx context.Context, value any, admit func() error) error {
 	// The frame is encoded here, in the caller's goroutine, so the writer never
 	// reads a value the caller may still own after it has returned. Encode
 	// matches wsjson.Write: one text message holding the JSON and a newline.
@@ -66,6 +75,12 @@ func (agent *hubAgent) writeJSONContext(ctx context.Context, value any) error {
 	}
 	if err := agent.writeMu.lockContext(ctx); err != nil {
 		return err
+	}
+	if admit != nil {
+		if err := admit(); err != nil {
+			agent.writeMu.Unlock()
+			return err
+		}
 	}
 	written := make(chan error, 1)
 	go func() {

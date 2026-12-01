@@ -75,6 +75,13 @@ func (client *HubClient) ladderFenceCheck(args nodeLadderCloseArgs, held *func()
 			target.session != client.herdrSessionFor(args.Name, args.PaneID) || receiptEpoch != args.Epoch:
 			return nodeCloseHookStop{outcome: ladderUnbound}
 		}
+		// The final first-close admission gate (hk 7874): after every blocking
+		// guard, with the ownership lock held, and immediately before the
+		// pane-close runner. A settled K was answered before this point, so a
+		// replay of closed or unknown is unaffected by the cutoff.
+		if client.ladderActBeforeExpired(args) {
+			return nodeCloseHookStop{outcome: ladderDeadlinePassed}
+		}
 		return nil
 	}
 }
