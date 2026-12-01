@@ -85,7 +85,7 @@ func TestSpawnFailedInjectsOneEventIntoOwnerLane(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	outcome := hubSpawnOutcome{RC: 2, Stage: "placement", Reason: "spawn_failed: cwd is not a directory", Fix: "Check the checkout.", Host: "machine-a"}
+	outcome := hubSpawnOutcome{RC: 2, Stage: "landing", Reason: "spawn_failed: pane w1:p9 was kept open after cleanup could not confirm its status", Fix: "Inspect the named pane before retry.", Host: "machine-a", Pane: "w1:p9"}
 	for range 2 { // A repeated outcome is the same transition, not a second event.
 		if _, err = h.inbox.store.completeSpawn(t.Context(), task, outcome, time.Now()); err != nil {
 			t.Fatal(err)
@@ -98,7 +98,7 @@ func TestSpawnFailedInjectsOneEventIntoOwnerLane(t *testing.T) {
 	if len(injected) != 1 {
 		t.Fatalf("owner lane received %d SPAWN_FAILED injections, want exactly 1: %+v", len(injected), injected)
 	}
-	for _, want := range []string{"SPAWN_FAILED", "test-job", "request=" + req.RequestID, "stage=placement", "cwd is not a directory", "Check the checkout."} {
+	for _, want := range []string{"SPAWN_FAILED", "test-job", "request=" + req.RequestID, "stage=landing", "pane w1:p9", "Inspect the named pane before retry."} {
 		if !strings.Contains(injected[0].Text, want) {
 			t.Fatalf("injection omits %q: %q", want, injected[0].Text)
 		}

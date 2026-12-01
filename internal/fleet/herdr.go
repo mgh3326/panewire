@@ -513,6 +513,7 @@ func (e unstartedError) Unwrap() error { return e.err }
 
 func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane string, argv []string) error {
 	timeout := time.Duration(integer(a.Config.Local, "shell_ready_timeout_ms", 120000)) * time.Millisecond
+	startTimeout := landingIdleTimeout(seat.Kind, timeout)
 	if e := a.proveShellReady(ctx, seat, pane, timeout); e != nil {
 		return unstartedError{e}
 	}
@@ -520,7 +521,7 @@ func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane stri
 	if seat.Kind == "devin" || seat.Kind == "cmd" {
 		args = append([]string{"pane", "run", pane, seat.Kind}, argv...)
 	} else {
-		args = append([]string{"agent", "start", s.Label, "--kind", seat.Kind, "--pane", pane, "--timeout", fmt.Sprint(timeout.Milliseconds()), "--"}, argv...)
+		args = append([]string{"agent", "start", s.Label, "--kind", seat.Kind, "--pane", pane, "--timeout", fmt.Sprint(startTimeout.Milliseconds()), "--"}, argv...)
 	}
 	if e := a.must(ctx, "herdr", args...); e != nil {
 		if trustErr := a.checkTrustPrompt(ctx, seat.Kind, pane, s.CWD); trustErr != nil {
@@ -590,7 +591,7 @@ func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane stri
 		// single read right after launch sees only the banner. Re-read until
 		// the footer proves the launch or the launch deadline passes.
 		proven := false
-		for deadline := a.Now().Add(timeout); ; {
+		for deadline := a.Now().Add(startTimeout); ; {
 			screen, e := a.visible(ctx, pane)
 			if e != nil {
 				return e
@@ -616,7 +617,7 @@ func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane stri
 			return &launchProofError{&ExitError{Code: exitConfig, Message: "Codex model/effort footer not proven"}}
 		}
 	}
-	if e := a.waitAgentIdle(ctx, pane, timeout); e != nil {
+	if e := a.waitAgentIdle(ctx, pane, startTimeout); e != nil {
 		if trustErr := a.checkTrustPrompt(ctx, seat.Kind, pane, s.CWD); trustErr != nil {
 			return trustErr
 		}
@@ -625,9 +626,10 @@ func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane stri
 	return nil
 }
 
-// waitAgentIdle waits for the pane's agent to go idle. herdr answers
-// agent_not_found at once for a pane whose agent it has not detected yet
-// (a CLI started with pane run is recognised a moment later), so that one
+// waitAgentIdle waits for the pane's agent to be ready (idle or done). Herdr's
+// default also wakes on blocked, which is not ready for an initial brief. Herdr
+// answers agent_not_found at once for a pane whose agent it has not detected
+// yet (a CLI started with pane run is recognised a moment later), so that one
 // answer is retried until the deadline instead of failing the spawn.
 func (a *App) waitAgentIdle(ctx context.Context, pane string, timeout time.Duration) error {
 	deadline := a.Now().Add(timeout)
@@ -636,7 +638,9 @@ func (a *App) waitAgentIdle(ctx context.Context, pane string, timeout time.Durat
 		if left < time.Second {
 			left = time.Second
 		}
-		r := a.call(ctx, "herdr", "agent", "wait", pane, "--timeout", fmt.Sprint(left.Milliseconds()))
+		// Herdr's default wait also returns for blocked; only idle or done may
+		// pass the initial brief gate.
+		r := a.call(ctx, "herdr", "agent", "wait", pane, "--until", "idle", "--until", "done", "--timeout", fmt.Sprint(left.Milliseconds()))
 		if r.Code == 0 || !strings.Contains(r.Out+r.Err, "agent_not_found") || !a.Now().Before(deadline) {
 			return check(r, "herdr")
 		}
@@ -645,6 +649,14 @@ func (a *App) waitAgentIdle(ctx context.Context, pane string, timeout time.Durat
 		}
 	}
 }
+
+func landingIdleTimeout(kind string, shellReadyTimeout time.Duration) time.Duration {
+	if kind == "codex" {
+		return codexLandingIdleTimeout
+	}
+	return shellReadyTimeout
+}
+
 func CodexFooterProof(screen, model, effort, cwd, home string) bool {
 	lines := cleanScreen(screen)
 	expected := strings.ToLower(strings.ReplaceAll(model, "-", " "))
@@ -691,7 +703,10 @@ func executables(kind string) []string {
 const (
 	defaultBriefSubmitTimeoutMS = 120000
 	defaultBriefSubmitRetryMS   = 15000
-	briefSubmitWaitSlice        = 5 * time.Second
+	// Codex can keep its animated first-run splash active while herdr reports
+	// working. Give startup and the initial brief gate a bounded cold-start window.
+	codexLandingIdleTimeout = 5 * time.Minute
+	briefSubmitWaitSlice    = 5 * time.Second
 	// briefSubmitSettle is the pause between a landing proof and the single
 	// composer re-read that follows it (hk 6483). A loaded host reports working
 	// before its TUI draws the typed text; three seconds is a few draw frames,

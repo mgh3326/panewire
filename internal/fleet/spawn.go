@@ -1424,6 +1424,8 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	pane := ""
 	tab := ""
 	pool := ""
+	harnessSession := HarnessSession{Kind: seat.Kind, ID: "unknown", Source: "unavailable"}
+	briefSent := false
 	// unstarted: the launch failed before a harness started in pane, so the
 	// pane has no agent record and its cleanup closes the tab this attempt made.
 	unstarted := false
@@ -1449,15 +1451,13 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 				case agentStartCut:
 					closeErr = a.closeKilledAgentStart(cleanup, s, tab, pane, seat.Kind)
 				default:
-					closeErr = a.closeFailedSpawn(cleanup, s, pane, seat.Kind)
+					closeErr = a.closeFailedSpawn(cleanup, s, pane, seat.Kind, harnessSession, briefSent)
 				}
 				if closeErr != nil {
 					retrySafe = false
 					keptPane = pane
 					a.warn("pane cleanup failed; inspect with panewire find %s before retry: %v", s.Label, closeErr)
-					if agentStartCut {
-						err = keepPaneNotice(err, pane)
-					}
+					err = keepPaneNotice(err, pane)
 				}
 			}
 			if pool != "" && retrySafe {
@@ -1663,8 +1663,12 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 		// A start the launch cutoff ended (herdr kill, hk 7409) may have left a
 		// half-made agent row that closeFailedSpawn cannot prove.
 		agentStartCut = !unstarted && launchCtx.Err() != nil
+		if !unstarted && !agentStartCut {
+			harnessSession = a.harnessSession(ctx, pane, seat.Kind)
+		}
 		return a.launchBudgetSpent(launchCtx, ctx, e)
 	}
+	harnessSession = a.harnessSession(ctx, pane, seat.Kind)
 	a.stage("launch", startedLaunch)
 	launchRecorded = true
 	// Brief submit (hk 5585): the pointer is written, typed into the pane and
@@ -1684,6 +1688,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	if e != nil {
 		return e
 	}
+	briefSent = true
 	// The brief is in the pane. Record that before waiting on the submit
 	// window, so a pane that runs after a 76 can still complete (hk 5174).
 	if e = a.recordBriefSent(ctx, s, seat, launch, pane, tab, pool, owner, payload); e != nil {
