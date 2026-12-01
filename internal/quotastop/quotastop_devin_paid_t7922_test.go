@@ -22,7 +22,10 @@ const paidTwoRowBanner = "   ▲ Quota exhausted\n" +
 	"     on-demand usage or turn on auto-reload.\n"
 
 // The paid two-row screen classifies as the paid devin pool stop, with the
-// same fields as the one-row dash form over the same composer.
+// same fields as the one-row dash form over the same composer. That holds
+// with a relay event row above the banner too: like every limit, the banner
+// is a new limit after the blank row that follows the turn (hk 4507), and
+// the anchor is the only indented row that exception takes.
 func TestClassifyPaidWeeklyTwoRowIsDevinPoolStop(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	const prompt = "──────────\n❭ Ask Devin to build features, fix bugs, or work on your code\n──────────\n  SWE-2 max\n"
@@ -30,8 +33,14 @@ func TestClassifyPaidWeeklyTwoRowIsDevinPoolStop(t *testing.T) {
 		name   string
 		screen string
 	}{
-		{"banner and idle composer", paidTwoRowBanner + prompt},
 		{"banner alone", paidTwoRowBanner},
+		{"banner and idle composer", paidTwoRowBanner + prompt},
+		{
+			"banner after relay event row",
+			"❭ [relay] reviewer asks: check the weekly window\n" +
+				"  wrapped event detail\n" +
+				"\n" + paidTwoRowBanner + prompt,
+		},
 		{
 			"banner above injected directive",
 			paidTwoRowBanner + "\n❭ [relay] reviewer asks: check the weekly window\n\n" + prompt,

@@ -360,10 +360,13 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 			status += " " + line
 			tail = nil
 			limitOpen = !requestLimitComplete(status)
-		case open && !promptChrome(line) && !userTurn(line) && !(gap && !strings.HasPrefix(raw, " ") && !strings.HasPrefix(raw, "\t") && isStatus(strings.TrimLeft(line, statusPrefixes))):
+		case open && !promptChrome(line) && !userTurn(line) && !freshLimitAfterTurn(raw, line, gap, isStatus):
 			// Under a user turn with no rule yet: agent output or a message
 			// row of unknown ownership. A flush-left status after a blank row
-			// is the exception: it is how a new limit follows a user turn.
+			// is the exception: it is how a new limit follows a user turn. The
+			// two-row paid anchor is indented like every Devin banner, so it is
+			// the second exception: the weekly sentence still has to follow in
+			// the joined text, and every other limit row stays gated (hk 7922).
 			later = true
 		case promptChrome(line) || !open && footerLine(line):
 			tail = append(tail, line)
@@ -408,6 +411,26 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 		return "", "", false
 	}
 	return status, status + "\n" + strings.Join(tail, "\n"), true
+}
+
+// freshLimitAfterTurn reports whether line is a new limit row following a
+// user turn after a blank row: how a new limit follows the user's message.
+// Any pool's row counts when flush-left. The two-row paid anchor counts too
+// although it is indented like every Devin banner; the anchored row alone is
+// never a stop, so the weekly sentence still has to follow in the joined
+// text, and every other limit row stays gated (hk 7922).
+func freshLimitAfterTurn(raw, line string, gap bool, isStatus func(string) bool) bool {
+	if !gap {
+		return false
+	}
+	stripped := strings.TrimLeft(line, statusPrefixes)
+	if !isStatus(stripped) {
+		return false
+	}
+	if !strings.HasPrefix(raw, " ") && !strings.HasPrefix(raw, "\t") {
+		return true
+	}
+	return devinPaidAnchor.MatchString(stripped)
 }
 
 // requestLimitComplete reports whether the joined Devin request-rate-limit
