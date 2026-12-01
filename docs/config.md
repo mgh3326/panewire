@@ -2202,10 +2202,11 @@ artifact. The node requires a clean checkout on the configured branch and
 a fast-forward from the current head. Use a clone with its own `.git`
 directory and no `core.excludesFile` setting. Excludes files must resolve
 outside the working tree. When present, `.git/info` and `.git/info/exclude`
-must be an ordinary directory and file. An unsupported configuration returns
-`refused:unsupported_config` before fetching, writing an intent, or running
-the hook. The hub can retry the same release after the node reports its
-checkout again.
+must be an ordinary directory and file. The default Git excludes path
+under `XDG_CONFIG_HOME` or `~/.config` must contain no symlinks. An unsupported
+configuration returns `refused:unsupported_config` before fetching, writing
+an intent, or running the hook. The hub can retry the same release after the
+node reports its checkout again.
 
 A failed or timed-out post-install rewinds to the previous head and reruns
 the same command there. The report carries the installer and rollback exit

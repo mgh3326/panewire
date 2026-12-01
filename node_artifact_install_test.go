@@ -27,6 +27,8 @@ func newArtifactFixture(t *testing.T) *artifactFixture {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", dir)
+	// The fixture uses a physical config path even when TMPDIR is symlinked.
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(nodeResolvedPath(dir), "config"))
 	f := &artifactFixture{t: t, origin: filepath.Join(dir, "origin"), clone: filepath.Join(dir, "clone"), client: &HubClient{now: time.Now}}
 	if err := os.Mkdir(f.origin, 0700); err != nil {
 		t.Fatal(err)
@@ -696,7 +698,7 @@ func TestArtifactOutputProvisioningPrecedesFastForward(t *testing.T) {
 }
 
 func TestArtifactInstallRefusesUnsupportedConfig(t *testing.T) {
-	for _, name := range []string{"in_tree_git_directory", "worktree_git_file", "configured_excludes", "empty_configured_excludes", "info_exclude_symlink", "case_variant_exclude_symlink", "info_exclude_via_tracked_symlink"} {
+	for _, name := range []string{"in_tree_git_directory", "worktree_git_file", "configured_excludes", "empty_configured_excludes", "info_exclude_symlink", "case_variant_exclude_symlink", "info_exclude_via_tracked_symlink", "xdg_exclude_via_tracked_symlink", "xdg_directory_symlink"} {
 		t.Run(name, func(t *testing.T) {
 			f := newArtifactFixture(t)
 			gitDir := filepath.Join(f.clone, ".git")
@@ -762,6 +764,34 @@ func TestArtifactInstallRefusesUnsupportedConfig(t *testing.T) {
 				if err := os.Symlink("local-rules", link); err != nil {
 					t.Fatal(err)
 				}
+			case "xdg_exclude_via_tracked_symlink", "xdg_directory_symlink":
+				config := nodeResolvedPath(t.TempDir())
+				t.Setenv("XDG_CONFIG_HOME", config)
+				external := nodeResolvedPath(t.TempDir())
+				f.write(external, "ignore", "# external rules\n")
+				f.write(f.origin, "local-rules/ignore", "# tracked rules\n")
+				link := filepath.Join(f.origin, "rules-link")
+				if err := os.Symlink(external, link); err != nil {
+					t.Fatal(err)
+				}
+				f.previous = f.commit("tracked link to external excludes")
+				f.git(f.clone, "pull", "--ff-only")
+				if name == "xdg_exclude_via_tracked_symlink" {
+					if err := os.Mkdir(filepath.Join(config, "git"), 0700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(filepath.Join(f.clone, "rules-link", "ignore"), filepath.Join(config, "git", "ignore")); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.Symlink(filepath.Join(f.clone, "rules-link"), filepath.Join(config, "git")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(link); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("local-rules", link); err != nil {
+					t.Fatal(err)
+				}
 			}
 			f.write(f.origin, "release", "target")
 			target := f.commit("target")
@@ -783,6 +813,22 @@ func TestArtifactInstallRefusesUnsupportedConfig(t *testing.T) {
 					head, f.previous, report, intentErr, hookErr, outputErr, beforeFetch, afterFetch)
 			}
 		})
+	}
+}
+
+func TestArtifactInstallAllowsOrdinaryXDGExcludes(t *testing.T) {
+	f := newArtifactFixture(t)
+	config := nodeResolvedPath(t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", config)
+	f.write(config, "git/ignore", "/ignored.log\n")
+	f.write(f.clone, "ignored.log", "keep\n")
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+
+	report := f.install(target)
+	data, err := os.ReadFile(filepath.Join(f.clone, "ignored.log"))
+	if report.State != "installed" || report.InstalledHead != target || err != nil || string(data) != "keep\n" {
+		t.Fatalf("ordinary XDG excludes affected install: report=%+v ignored=%q (%v)", report, data, err)
 	}
 }
 

@@ -244,7 +244,12 @@ func (a *nodeArtifact) supportsInstallConfig(ctx context.Context) bool {
 		if err != nil {
 			return false
 		}
-		configHome = filepath.Join(home, ".config")
+		configHome = home + string(filepath.Separator) + ".config"
+	}
+	// Joining a path containing ".." would discard components before we
+	// could check them, even if Git would visit them through a symlink.
+	if slices.Contains(strings.Split(configHome, string(filepath.Separator)), "..") {
+		return false
 	}
 	if !filepath.IsAbs(configHome) {
 		configHome = filepath.Join(checkout, configHome)
@@ -252,34 +257,14 @@ func (a *nodeArtifact) supportsInstallConfig(ctx context.Context) bool {
 	return artifactExcludesOutsideWorktree(filepath.Join(configHome, "git", "ignore"), root)
 }
 
-// Excludes reached through the working tree can change when an install moves HEAD.
+// Check parents first, so Lstat never follows a symlink in an ancestor. File
+// identity detects the checkout even on a case-insensitive volume.
 func artifactExcludesOutsideWorktree(name string, checkout os.FileInfo) bool {
-	resolved, err := filepath.EvalSymlinks(name)
-	if errors.Is(err, os.ErrNotExist) {
-		// Missing optional excludes are normal. Inspect their parent so a
-		// missing file in a symlinked directory still counts as in-tree.
-		if _, err := os.Lstat(name); !errors.Is(err, os.ErrNotExist) {
-			return false
-		}
-		parent := filepath.Dir(name)
-		return parent != name && artifactExcludesOutsideWorktree(parent, checkout)
-	}
-	if err != nil {
+	if parent := filepath.Dir(name); parent != name && !artifactExcludesOutsideWorktree(parent, checkout) {
 		return false
 	}
-	for entry := resolved; ; entry = filepath.Dir(entry) {
-		info, err := os.Stat(entry)
-		if err != nil {
-			return false
-		}
-		// File identity follows the volume's case rules.
-		if os.SameFile(info, checkout) {
-			return false
-		}
-		if filepath.Dir(entry) == entry {
-			return true
-		}
-	}
+	info, err := os.Lstat(name)
+	return errors.Is(err, os.ErrNotExist) || err == nil && info.Mode()&os.ModeSymlink == 0 && !os.SameFile(info, checkout)
 }
 
 func (a *nodeArtifact) head(ctx context.Context) string {
