@@ -81,6 +81,11 @@ On oci, configure these hooks for the `opc` user with the host's panewire
 credentials. Shiftgate replaces `{candidate}` with the absolute path of the
 versioned binary and `{tag}` with the release tag.
 
+Bootstrap with a release that supports `hub ready` before enabling these
+hooks. Shiftgate runs the same readiness hook after restoring the previous
+release, so the current hub and its retained rollback target must both serve
+the readiness API.
+
 ```yaml
 preflight:
   - ["{candidate}", "catalog", "list"]
@@ -96,8 +101,9 @@ health: ["/usr/bin/curl", "-fsS", "http://127.0.0.1:9377/healthz"]
 - H2 runs both candidate commands before install.
 - H3 and H4 check the current hub's spawn operations and job index before stop.
   Shiftgate runs `restart-gate` early, then runs it again under its host lock
-  immediately before `systemctl stop`. After a hub restart, the gate returns exit 3 with reason `nodes_unreported`
-  until every connected node has reported active jobs. Exit 0 returns
+  immediately before `systemctl stop`. After a hub restart, the gate returns
+  exit 3 with reason `nodes_unreported` until every connected node has
+  reported active jobs. Exit 0 returns
   `"decision":"go"`. Exit 3 returns `"decision":"wait"` with
   `executing_spawns` and `live_reviewers`. Spawn entries include request ID,
   job, host, state, and deadline. Reviewer entries include job, host, and age
@@ -110,7 +116,8 @@ health: ["/usr/bin/curl", "-fsS", "http://127.0.0.1:9377/healthz"]
 - H5 runs after stop and before start. The wrapper publishes a non-empty
   `var/pre-<tag>.mysql.sql.gz` and copies `var/hub-inbox.sqlite3` to
   `var/hub-inbox.sqlite3.pre-<tag>` if present. The hook fails if either
-  required backup cannot be written.
+  required backup cannot be written. Install `sqlite3` on the host for the
+  inbox backup, which includes committed WAL entries.
 - H6 restores the installed candidate's SELinux file context with
   `/usr/sbin/restorecon` on the candidate's absolute path.
 - H8 and H9 run once after start. The ready hook requires six consecutive
@@ -119,12 +126,12 @@ health: ["/usr/bin/curl", "-fsS", "http://127.0.0.1:9377/healthz"]
   in the ten minutes before the previous stop. Graceful shutdown records that
   cohort in the hub store before it redials the nodes. The first upgrade
   from a hub without the checkpoint starts with an empty cohort. Abrupt
-  termination cannot take a new checkpoint. Shiftgate runs the health hook
-  at each interval of the health window.
+  termination or a failed checkpoint leaves readiness unavailable on the
+  next start. Shiftgate runs the health hook at each interval of the window.
 - H10 runs as `after_ready` immediately after `panewire hub ready` passes
   and before the health window begins. The hook waits 20 seconds, then counts
-  journal lines containing ` ERROR ` since the current `panewire-hub` activation. It
-  appends the count, release tag, and UTC observation time to
+  journal lines containing ` ERROR ` since the current `panewire-hub` activation.
+  It appends the count, release tag, and UTC observation time to
   `/home/opc/panewire-hub/var/postdeploy-errors.log`. The `opc` user needs
   read access to the unit journal. Any recorded count returns exit 0.
   A journal read or log write failure surfaces as a shiftgate warning.

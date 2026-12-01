@@ -35,15 +35,6 @@ func (h *HubServer) saveStopNodes() error {
 	seen := make(map[string]time.Time, len(h.nodes))
 	for machine, record := range h.nodes {
 		lastSeen := record.lastPing
-		switch record.state {
-		case "connected":
-			lastSeen = now
-		case "stale", "disconnected":
-			// A session was connected up to its stale/disconnect transition.
-			if record.stateSince.After(lastSeen) {
-				lastSeen = record.stateSince
-			}
-		}
 		if !lastSeen.Before(now.Add(-hubReadyNodeWindow)) && !lastSeen.After(now) {
 			seen[machine] = lastSeen
 		}
@@ -61,6 +52,9 @@ func (h *HubServer) saveStopNodes() error {
 	if _, err := tx.ExecContext(ctx, "DELETE FROM hub_stop_nodes"); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, s.q("INSERT INTO hub_stop_nodes (machine_id, last_seen) VALUES ('', ?)"), now.UnixNano()); err != nil {
+		return err
+	}
 	for machine, lastSeen := range seen {
 		if _, err := tx.ExecContext(ctx, s.q("INSERT INTO hub_stop_nodes (machine_id, last_seen) VALUES (?, ?)"), machine, lastSeen.UnixNano()); err != nil {
 			return err
@@ -74,19 +68,14 @@ func (h *HubServer) handleReadyNodes(w http.ResponseWriter, r *http.Request) {
 		hubUnauthorized(w)
 		return
 	}
-	if h.inbox == nil {
-		http.Error(w, "stop nodes unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	expected, err := h.inbox.store.readStopNodes(r.Context())
-	if err != nil {
+	if !h.stopNodesValid {
 		http.Error(w, "stop nodes unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	missing := []string{}
 	h.mu.Lock()
 	now := h.now().UTC()
-	for _, machine := range expected {
+	for _, machine := range h.stopNodes {
 		record := h.nodes[machine]
 		if record == nil || record.agent == nil || record.state != "connected" || now.Sub(record.lastPing) >= h.staleAfter {
 			missing = append(missing, machine)
@@ -97,23 +86,53 @@ func (h *HubServer) handleReadyNodes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, hubReadyNodes{Missing: missing})
 }
 
-func (s *laneInboxStore) readStopNodes(parent context.Context) ([]string, error) {
+// loadStopNodes consumes the previous checkpoint and records this instance as
+// running in one transaction. A running marker left by a crash or failed save
+// must never be interpreted as an empty successful checkpoint. The empty key
+// cannot be a machine ID. No rows at all indicates the legacy bootstrap.
+func (h *HubServer) loadStopNodes(parent context.Context) error {
+	s := h.inbox.store
 	ctx, cancel := s.op(parent)
 	defer cancel()
-	rows, err := s.db.QueryContext(ctx, "SELECT machine_id FROM hub_stop_nodes")
+	tx, err := s.beginTx(ctx)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, "SELECT machine_id, last_seen FROM hub_stop_nodes")
+	if err != nil {
+		return err
 	}
 	defer rows.Close()
+	legacy, complete := true, false
 	var machines []string
 	for rows.Next() {
 		var machine string
-		if err := rows.Scan(&machine); err != nil {
-			return nil, err
+		var lastSeen int64
+		if err := rows.Scan(&machine, &lastSeen); err != nil {
+			return err
 		}
-		machines = append(machines, machine)
+		legacy = false
+		if machine == "" {
+			complete = lastSeen != 0
+		} else {
+			machines = append(machines, machine)
+		}
 	}
-	return machines, rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM hub_stop_nodes"); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO hub_stop_nodes (machine_id, last_seen) VALUES ('', 0)"); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	h.stopNodes, h.stopNodesValid = machines, legacy || complete
+	return nil
 }
 
 func readHubReadyNodes(ctx context.Context, client *hubOperatorClient) ([]string, error) {
@@ -223,7 +242,9 @@ func waitHubReady(ctx context.Context, client *hubOperatorClient, interval time.
 		if streak >= hubReadyHealthChecks {
 			outcome, err := plan(ctx)
 			if ctx.Err() != nil {
-				placement = ""
+				if placement == "ADMITTED" && len(hosts) == 0 {
+					placement = ""
+				}
 				break
 			}
 			if err != nil {

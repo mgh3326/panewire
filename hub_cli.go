@@ -426,6 +426,12 @@ func runHubCLI(args []string) int {
 // maintenance loops and spawn workers run on their own context that ends after
 // the drain, so a dispatch in flight is not cancelled by the signal itself.
 func serveHub(ctx context.Context, hub *HubServer, listeners []net.Listener, drainTimeout time.Duration) int {
+	if hub.inbox != nil {
+		if err := hub.loadStopNodes(ctx); err != nil {
+			hub.logger.Error("hub stop node checkpoint unavailable", "error", err)
+			return ExitFailure
+		}
+	}
 	server := &http.Server{
 		Handler:           hub.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,

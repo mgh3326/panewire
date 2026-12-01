@@ -19,7 +19,7 @@ exec "$@"
 FAKE
 cat > "$HOME/fakes/pw-hub-mysqldump.sh" <<'FAKE'
 #!/usr/bin/env bash
-[[ -n $MYSQL_PWD && $1 == var/pre-v1.2.3.mysql.sql.gz.* ]] || exit 91
+[[ -n $MYSQL_PWD && $1 == var/*mysql.sql.gz ]] || exit 91
 printf 'MYSQL_PWD=%s\n' "$MYSQL_PWD" >&2
 printf '%s' "${FAKE_DUMP_BYTES:-}" > "$1"
 FAKE
@@ -34,26 +34,45 @@ check() {
     fi
 }
 
-printf 'inbox' > var/hub-inbox.sqlite3
+sqlite3 var/hub-inbox.sqlite3 "CREATE TABLE inbox (message TEXT); INSERT INTO inbox VALUES ('inbox');"
 FAKE_DUMP_BYTES=first check 0 v1.2.3
 [[ $(cat var/pre-v1.2.3.mysql.sql.gz) == first ]]
-cmp var/hub-inbox.sqlite3 var/hub-inbox.sqlite3.pre-v1.2.3
+[[ $(sqlite3 var/hub-inbox.sqlite3.pre-v1.2.3 'SELECT message FROM inbox') == inbox ]]
 FAKE_DUMP_BYTES=second check 0 v1.2.3
 [[ $(cat var/pre-v1.2.3.mysql.sql.gz) == second ]]
 check 1 v1.2.3
 [[ $(cat var/pre-v1.2.3.mysql.sql.gz) == second ]]
 mkdir "$HOME/copy-failure"
-cat > "$HOME/copy-failure/cp" <<'FAKE'
+cat > "$HOME/copy-failure/sqlite3" <<'FAKE'
 #!/usr/bin/env bash
-[[ $1 == -- && $2 == var/hub-inbox.sqlite3 ]] || exit 90
-printf 'partial copy' > "$3"
+[[ $1 == -batch && $2 == -bail && $3 == -readonly && $4 == var/hub-inbox.sqlite3 && $5 == '.backup '* ]] || exit 90
+printf 'partial copy' > "${5#'.backup '}"
 exit 91
 FAKE
-chmod +x "$HOME/copy-failure/cp"
-printf 'updated inbox' > var/hub-inbox.sqlite3
+chmod +x "$HOME/copy-failure/sqlite3"
+sqlite3 var/hub-inbox.sqlite3 "UPDATE inbox SET message='updated inbox';"
 PATH="$HOME/copy-failure:$PATH" FAKE_DUMP_BYTES=third check 1 v1.2.3
 [[ $(cat var/pre-v1.2.3.mysql.sql.gz) == second ]]
-[[ $(cat var/hub-inbox.sqlite3.pre-v1.2.3) == inbox ]]
+[[ $(sqlite3 var/hub-inbox.sqlite3.pre-v1.2.3 'SELECT message FROM inbox') == inbox ]]
 check 2 '../v1.2.3'
 [[ $(find var -type f | wc -l) -eq 3 ]]
+python3 - "$script" <<'PYWAL'
+import os
+import pathlib
+import sqlite3
+import subprocess
+import sys
+
+with sqlite3.connect("var/hub-inbox.sqlite3") as db:
+    assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    db.execute("PRAGMA wal_autocheckpoint=0")
+    db.execute("INSERT INTO inbox VALUES ('committed in WAL only')")
+    db.commit()
+    assert pathlib.Path("var/hub-inbox.sqlite3-wal").stat().st_size > 32
+    result = subprocess.run([sys.argv[1], "v1.2.3"], capture_output=True,
+                            env={**os.environ, "FAKE_DUMP_BYTES": "wal"})
+    assert result.returncode == 0, result.stderr
+    with sqlite3.connect("var/hub-inbox.sqlite3.pre-v1.2.3") as backup:
+        assert backup.execute("SELECT count(*) FROM inbox WHERE message='committed in WAL only'").fetchone() == (1,)
+PYWAL
 printf '%s\n' 'predeploy-dump tests passed'

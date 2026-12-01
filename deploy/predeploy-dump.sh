@@ -11,9 +11,10 @@ tag=$1
 dump="var/pre-$tag.mysql.sql.gz"
 inbox="var/hub-inbox.sqlite3"
 [[ ! -d $dump && ! -d $inbox.pre-$tag ]] || exit 1
-dump_tmp=$(mktemp "$dump.XXXXXXXX.mysql.sql.gz") || exit 1
-inbox_tmp=
-trap 'rm -f -- "$dump_tmp" "$inbox_tmp"' EXIT
+tmp_dir=$(mktemp -d "var/.pre-$tag.XXXXXXXX") || exit 1
+dump_tmp="$tmp_dir/mysql.sql.gz"
+inbox_tmp="$tmp_dir/inbox.sqlite3"
+trap 'rm -f -- "$dump_tmp" "$inbox_tmp"; rmdir -- "$tmp_dir"' EXIT
 trap 'exit 1' HUP INT TERM
 
 sync_file() {
@@ -38,8 +39,9 @@ fi
 
 sync_file "$dump_tmp" || exit 1
 if [[ -f $inbox ]]; then
-    inbox_tmp=$(mktemp "$inbox.pre-$tag.XXXXXXXX") || exit 1
-    cp -- "$inbox" "$inbox_tmp" && sync_file "$inbox_tmp" &&
+    # SQLite includes committed WAL frames in this standalone backup.
+    sqlite3 -batch -bail -readonly "$inbox" ".backup $inbox_tmp" && [[ -s $inbox_tmp ]] &&
+        sync_file "$inbox_tmp" &&
         mv -f -- "$inbox_tmp" "$inbox.pre-$tag" || exit 1
 fi
 mv -f -- "$dump_tmp" "$dump" && [[ -f $dump && -s $dump ]]

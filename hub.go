@@ -521,6 +521,10 @@ type hubSubscriptionMessage struct {
 // HubServer relays presence and events. Accepted spawns and lane inbox work
 // live in the configured durable store; presence and legacy job fences do not.
 type HubServer struct {
+	// Set before listeners serve. A failed prior checkpoint leaves it false.
+	stopNodesValid bool
+	stopNodes      []string
+
 	artifactPassMu   sync.Mutex
 	artifactTargets  map[string]*hubArtifactTarget
 	artifactOrders   map[hubArtifactOrderKey]hubArtifactOrder
