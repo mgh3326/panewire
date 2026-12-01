@@ -785,6 +785,30 @@ func TestLadderBoundClosedStageTaskMovedIsNotActivated(t *testing.T) {
 	}
 }
 
+// A pane probe that flipped to absent while a binding is committed must not
+// capture the screen or send an acting close: the successor places through the
+// ordinary absent-pane path.
+func TestLadderBoundStageWithFlippedProbeNeverCaptures(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-task-7934-flip", true)
+	f.update(func() { f.paneStatus = "working" })
+	if first := f.call(t, 0); first.Code != deferredCode {
+		t.Fatalf("setup: want deferred, got %+v", first)
+	}
+	first, _ := f.owed(t)
+	f.update(func() { f.paneStatus = "" })
+	f.stageBoundSuccessor(t, time.Now().Add(-10*time.Minute), f.scopedBinding(t, first.deadline()))
+	f.update(func() { f.paneAbsent = true })
+	f.take()
+	result, commands := f.escalate(t, &placedAnywhere)
+	if result.Code != "" || result.Job != f.job+"-l1" {
+		t.Fatalf("the successor must place, got %+v", result)
+	}
+	ops := commandOps(commands)
+	if ladderActingCloseSent(ops) || slices.Contains(ops, nodeCommandPaneCapture) {
+		t.Fatalf("an absent pane needs no capture and no close: %v", ops)
+	}
+}
+
 // A committed, fenced stage blocks ownership transfer durably, across a
 // restart, and the settled withdrawal unblocks it.
 func TestLadderBoundStageBlocksReassignmentUntilWithdrawn(t *testing.T) {
