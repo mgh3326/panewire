@@ -2236,6 +2236,13 @@ two older exports. Commands that
 need a Git checkout, including `panewire fleet checkout-pull rstack`,
 should use a separate clone.
 
+Release binary staging keeps its own store at `release/candidates/<digest>`
+and `release/predecessor/<digest>` beneath that executor directory, with one
+typed record beside each file rather than the Git head, checkout or ancestry
+records above. It is dark: the release origin comes from configuration and
+defaults to empty, which refuses every staging request, and nothing calls the
+stager yet. Its rules are the ticket `ticket/2026-12-01/hk-7869` (hk 7869).
+
 An update exports the target, durably records the intent, switches the
 symlink, and runs `post_install` from the new version. The hook gets the
 stable configured path in `PANEWIRE_ARTIFACT_DIR` and a writable
