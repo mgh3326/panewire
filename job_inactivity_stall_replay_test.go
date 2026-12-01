@@ -167,6 +167,36 @@ func TestStallLegacyWholeSecondEmitUsesPublicationTime(t *testing.T) {
 	}
 }
 
+func TestStallCompletionAcceptsMarkersRegardlessOfNotifyType(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		notifyType string
+		text       string
+		complete   bool
+	}{
+		{name: "empty READY", text: "READY review", complete: true},
+		{name: "info DONE", notifyType: "info", text: "DONE complete", complete: true},
+		{name: "findings reply", notifyType: "findings", text: "review posted", complete: true},
+		{name: "ordinary info", notifyType: "info", text: "progress update"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			_, err := writeLaneEmitRecord(root, emitRecord{
+				Type: "lane.event", NotifyType: tc.notifyType, OwnerLane: "owner",
+				PaneID: "pane", EventID: "worker-event", Text: tc.text, Epoch: 1,
+				CreatedAt: time.Date(2026, 11, 30, 12, 0, 0, 1, time.UTC).Format(time.RFC3339Nano),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, found, err := laneOwnerCompletionAt(root, "pane", "owner")
+			if err != nil || found != tc.complete {
+				t.Fatalf("completion found=%t err=%v, want %t", found, err, tc.complete)
+			}
+		})
+	}
+}
+
 func writeStallCompletedRecord(t *testing.T, rig *roleStopRig, at time.Time) {
 	t.Helper()
 	path := filepath.Join(rig.q.root, "jobs", "job-active", "events", "99999-job.completed.json")
