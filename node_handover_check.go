@@ -184,10 +184,8 @@ func (client *HubClient) handoverCheckLocal(ctx context.Context, prepared nodeHa
 		if !ok {
 			return refuse(handoverGitFailed)
 		}
-		for _, entry := range strings.Split(files, "\x00") {
-			if len(entry) >= 2 && (entry[0] >= 'a' && entry[0] <= 'z' || entry[0] == 'S') {
-				return refuse(handoverDirty)
-			}
+		if nodeIndexMasksWorktreeEdits(files) {
+			return refuse(handoverDirty)
 		}
 	}
 	head, ok := read(top, "rev-parse", "--verify", "HEAD^{commit}")
@@ -199,6 +197,17 @@ func (client *HubClient) handoverCheckLocal(ctx context.Context, prepared nodeHa
 		return refuse(handoverUnpushed)
 	}
 	return nodeHandoverCheckResult{Outcome: handoverCheckOK, Top: top, Branch: args.Branch, Pushed: prepared.tip}
+}
+
+// In git ls-files -v -z, lowercase tags mark assume-unchanged entries,
+// and S marks skip-worktree.
+func nodeIndexMasksWorktreeEdits(files string) bool {
+	for _, entry := range strings.Split(files, "\x00") {
+		if len(entry) >= 2 && (entry[0] >= 'a' && entry[0] <= 'z' || entry[0] == 'S') {
+			return true
+		}
+	}
+	return false
 }
 
 func (client *HubClient) handoverCheck(ctx context.Context, args nodeHandoverCheckArgs) nodeHandoverCheckResult {

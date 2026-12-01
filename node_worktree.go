@@ -1366,8 +1366,8 @@ func (client *HubClient) nodePrepareBranch(ctx context.Context, tracker *nodeGit
 // `successor_stale want=<sha> origin=<sha>`. The branch is never forced or
 // stolen: a worktree of the clone that already holds it refuses with
 // `branch_in_use worktree=<dir>`, unless it is a finished predecessor's clean
-// checkout at the pushed tip, which is removed first (nodeReleaseHeldBranch,
-// hk 5870). A worktree at dir is reused only on that
+// checkout at or behind the pushed tip, which is removed first
+// (nodeReleaseHeldBranch, hk 5870). A worktree at dir is reused only on that
 // branch, clean, at the commit; a local branch behind it is fast-forwarded
 // and one ahead or diverged is someone else's work.
 func (client *HubClient) nodePrepareSuccessor(ctx context.Context, tracker *nodeGitTracker, clone, dir string, jobDir nodeJobDirID, args nodeWorktreePrepareArgs, result *nodeWorktreePrepareResult) string {
@@ -1552,9 +1552,10 @@ func nodeBranchHolder(entries []nodeWorktreeEntry, dir, branch string) *nodeWork
 // still holds the branch a successor continues, so the successor can check the
 // branch out on this node (hk 5870). It goes only when nothing in the worktree
 // would be lost: unlocked, on the branch, no tracked, untracked or ignored
-// change, and every commit already on origin. A pinned branch spec may
-// release a holder behind origin because prepare advances the branch with a
-// compare-and-swap before creating the successor worktree.
+// change, no index flags masking edits, and every commit already on origin.
+// A pinned branch spec may release a holder behind origin because prepare
+// advances the branch with a compare-and-swap before creating the successor
+// worktree.
 // It also goes only when no live pane sits inside it (a fresh `herdr pane
 // list`): a job still working there would lose its cwd. A pane read that fails
 // keeps the holder. The removal is `git worktree remove` without --force; the
@@ -1581,6 +1582,11 @@ func (client *HubClient) nodeReleaseHeldBranch(ctx context.Context, git relayCom
 		return false
 	}
 	if inUse, err := client.nodePaneInUse(ctx, held.Path); err != nil || inUse {
+		return false
+	}
+	// Both status and non-forced worktree removal can miss masked edits.
+	files, err := git(ctx, "-C", held.Path, "ls-files", "-v", "-z")
+	if err != nil || nodeIndexMasksWorktreeEdits(string(files)) {
 		return false
 	}
 	_, err = git(ctx, "-C", clone, "worktree", "remove", held.Path)

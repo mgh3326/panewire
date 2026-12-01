@@ -254,3 +254,40 @@ func TestLadderCheckoutRestagesAfterOriginAdvancesWithHolder(t *testing.T) {
 		})
 	}
 }
+
+func TestLadderCheckoutKeepsBehindHolderWithMaskedEdits(t *testing.T) {
+	for _, flag := range []string{"assume-unchanged", "skip-worktree"} {
+		t.Run(flag, func(t *testing.T) {
+			fixture := newNodeWorktreeFixture(t)
+			held := fixture.holdBranch(t, "repo.parent", "feat")
+			path := filepath.Join(held, "tracked.txt")
+			if err := os.WriteFile(path, []byte("pushed\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			nodeGit(t, held, "add", "tracked.txt")
+			nodeGit(t, held, "commit", "-qm", "track file")
+			nodeGit(t, held, "push", "-q", "origin", "feat")
+			oldHead := nodeGit(t, held, "rev-parse", "HEAD")
+			fixture.pushFixtureBranch(t, "feat", oldHead)
+			newHead := nodeGit(t, fixture.origin, "rev-parse", "feat")
+			nodeGit(t, held, "update-index", "--"+flag, "tracked.txt")
+			const edit = "uncommitted edit\n"
+			if err := os.WriteFile(path, []byte(edit), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if status := nodeGit(t, held, "status", "--porcelain", "--ignored"); status != "" {
+				t.Fatalf("fixture edit is visible to status: %q", status)
+			}
+
+			args := fixture.prepareArgs(fleet.HubCheckoutSuccessor, "feat", newHead, "", "repo.job")
+			result, code := nodeRun(t, fixture.client(), nodeCommandWorktreePrepare, args)
+			saved, err := os.ReadFile(path)
+			if code != "" || result["outcome"] != nodePrepareBranchInUse || err != nil || string(saved) != edit {
+				t.Fatalf("want branch_in_use and preserved edit, got %v code=%q edit=%q err=%v", result, code, saved, err)
+			}
+			if got := nodeGit(t, held, "rev-parse", "HEAD"); got != oldHead {
+				t.Fatalf("holder moved to %s, want %s", got, oldHead)
+			}
+		})
+	}
+}
