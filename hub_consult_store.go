@@ -2,6 +2,7 @@ package panewire
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
 )
@@ -24,6 +25,7 @@ type hubConsult struct {
 	ID, IdemKey, Task, PR, Head, Requester, QuestionDoc, AuthorJob, AuthorFamily string
 	Machine, CallerPane                                                          string
 	State, SeatProfile, SeatFamily, SeatGrade, Job, RequestID, Reason, AnswerDoc string
+	Consult                                                                      map[string]string
 	Created, Updated, Answered, Deadline                                         time.Time
 	ClaimUntil                                                                   time.Time
 	ExcludeProfiles                                                              []string
@@ -71,6 +73,7 @@ func (s *laneInboxStore) ensureConsults() error {
 			seat_profile TEXT NOT NULL DEFAULT '',
 			seat_family TEXT NOT NULL DEFAULT '',
 			seat_grade TEXT NOT NULL DEFAULT '',
+			consult_stamp TEXT NOT NULL DEFAULT '',
 			job TEXT NOT NULL DEFAULT '',
 			request_id TEXT NOT NULL DEFAULT '',
 			reason TEXT NOT NULL DEFAULT '',
@@ -97,6 +100,7 @@ func (s *laneInboxStore) ensureConsults() error {
 		`machine TEXT NOT NULL DEFAULT ''`,
 		`caller_pane TEXT NOT NULL DEFAULT ''`,
 		`owner TEXT NOT NULL DEFAULT ''`,
+		`consult_stamp TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := s.db.ExecContext(ctx, `ALTER TABLE consult_requests ADD COLUMN `+column); err != nil {
 			if err := ignoreDuplicateColumn(err); err != nil {
@@ -113,10 +117,10 @@ func (s *laneInboxStore) insertConsult(parent context.Context, c hubConsult) (hu
 	ctx, done := s.op(parent)
 	defer done()
 	fresh, err := s.insertOnce(ctx, s.db, `INSERT INTO consult_requests
-		(id,idem_key,task,pr,head,requester,machine,caller_pane,question_doc,author_job,author_family,state,seat_profile,seat_family,seat_grade,job,request_id,reason,answer_doc,created_ms,updated_ms,claim_until_ms,exclude_profiles,answered_ms,deadline_ms,respawns,notified,owner)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, "idem_key",
+		(id,idem_key,task,pr,head,requester,machine,caller_pane,question_doc,author_job,author_family,state,seat_profile,seat_family,seat_grade,consult_stamp,job,request_id,reason,answer_doc,created_ms,updated_ms,claim_until_ms,exclude_profiles,answered_ms,deadline_ms,respawns,notified,owner)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, "idem_key",
 		c.ID, c.IdemKey, c.Task, c.PR, c.Head, c.Requester, c.Machine, c.CallerPane, c.QuestionDoc, c.AuthorJob, c.AuthorFamily, c.State,
-		c.SeatProfile, c.SeatFamily, c.SeatGrade, c.Job, c.RequestID, c.Reason, c.AnswerDoc,
+		c.SeatProfile, c.SeatFamily, c.SeatGrade, consultStampDB(c.Consult), c.Job, c.RequestID, c.Reason, c.AnswerDoc,
 		c.Created.UnixMilli(), consultUpdatedMillis(c), consultMs(c.ClaimUntil), strings.Join(c.ExcludeProfiles, ","), c.Answered.UnixMilli(), c.Deadline.UnixMilli(), c.Respawns, consultBoolInt(c.Notified), c.Owner)
 	if err != nil {
 		return hubConsult{}, false, err
@@ -138,7 +142,7 @@ func (s *laneInboxStore) consultByID(parent context.Context, id string) (hubCons
 	return s.scanConsult(parent, `SELECT `+consultColumns+` FROM consult_requests WHERE id=?`, id)
 }
 
-const consultColumns = `id,idem_key,task,pr,head,requester,machine,caller_pane,question_doc,author_job,author_family,state,seat_profile,seat_family,seat_grade,job,request_id,reason,answer_doc,created_ms,updated_ms,claim_until_ms,exclude_profiles,answered_ms,deadline_ms,respawns,notified,owner`
+const consultColumns = `id,idem_key,task,pr,head,requester,machine,caller_pane,question_doc,author_job,author_family,state,seat_profile,seat_family,seat_grade,consult_stamp,job,request_id,reason,answer_doc,created_ms,updated_ms,claim_until_ms,exclude_profiles,answered_ms,deadline_ms,respawns,notified,owner`
 
 func (s *laneInboxStore) scanConsult(parent context.Context, query string, args ...any) (hubConsult, error) {
 	ctx, done := s.op(parent)
@@ -147,9 +151,15 @@ func (s *laneInboxStore) scanConsult(parent context.Context, query string, args 
 	var created, updated, claimUntil, answered, deadline int64
 	var notified int
 	var exclude string
-	err := s.db.QueryRowContext(ctx, s.q(query), args...).Scan(&c.ID, &c.IdemKey, &c.Task, &c.PR, &c.Head, &c.Requester, &c.Machine, &c.CallerPane, &c.QuestionDoc, &c.AuthorJob, &c.AuthorFamily, &c.State, &c.SeatProfile, &c.SeatFamily, &c.SeatGrade, &c.Job, &c.RequestID, &c.Reason, &c.AnswerDoc, &created, &updated, &claimUntil, &exclude, &answered, &deadline, &c.Respawns, &notified, &c.Owner)
+	var consultStamp string
+	err := s.db.QueryRowContext(ctx, s.q(query), args...).Scan(&c.ID, &c.IdemKey, &c.Task, &c.PR, &c.Head, &c.Requester, &c.Machine, &c.CallerPane, &c.QuestionDoc, &c.AuthorJob, &c.AuthorFamily, &c.State, &c.SeatProfile, &c.SeatFamily, &c.SeatGrade, &consultStamp, &c.Job, &c.RequestID, &c.Reason, &c.AnswerDoc, &created, &updated, &claimUntil, &exclude, &answered, &deadline, &c.Respawns, &notified, &c.Owner)
 	if err != nil {
 		return hubConsult{}, err
+	}
+	if consultStamp != "" {
+		if err := json.Unmarshal([]byte(consultStamp), &c.Consult); err != nil {
+			return hubConsult{}, err
+		}
 	}
 	c.Created = time.UnixMilli(created).UTC()
 	if updated != 0 {
@@ -215,8 +225,14 @@ func (s *laneInboxStore) consultsWhere(ctx context.Context, where string) ([]hub
 		var created, updated, claimUntil, answered, deadline int64
 		var notified int
 		var exclude string
-		if err := rows.Scan(&c.ID, &c.IdemKey, &c.Task, &c.PR, &c.Head, &c.Requester, &c.Machine, &c.CallerPane, &c.QuestionDoc, &c.AuthorJob, &c.AuthorFamily, &c.State, &c.SeatProfile, &c.SeatFamily, &c.SeatGrade, &c.Job, &c.RequestID, &c.Reason, &c.AnswerDoc, &created, &updated, &claimUntil, &exclude, &answered, &deadline, &c.Respawns, &notified, &c.Owner); err != nil {
+		var consultStamp string
+		if err := rows.Scan(&c.ID, &c.IdemKey, &c.Task, &c.PR, &c.Head, &c.Requester, &c.Machine, &c.CallerPane, &c.QuestionDoc, &c.AuthorJob, &c.AuthorFamily, &c.State, &c.SeatProfile, &c.SeatFamily, &c.SeatGrade, &consultStamp, &c.Job, &c.RequestID, &c.Reason, &c.AnswerDoc, &created, &updated, &claimUntil, &exclude, &answered, &deadline, &c.Respawns, &notified, &c.Owner); err != nil {
 			return nil, err
+		}
+		if consultStamp != "" {
+			if err := json.Unmarshal([]byte(consultStamp), &c.Consult); err != nil {
+				return nil, err
+			}
 		}
 		c.Created = time.UnixMilli(created).UTC()
 		if updated != 0 {
@@ -253,8 +269,8 @@ func (s *laneInboxStore) replaceConsult(parent context.Context, c hubConsult) (b
 func (s *laneInboxStore) updateConsult(parent context.Context, c hubConsult, guard string) (int64, error) {
 	ctx, done := s.op(parent)
 	defer done()
-	result, err := s.db.ExecContext(ctx, s.q(`UPDATE consult_requests SET requester=?,machine=?,caller_pane=?,question_doc=?,author_job=?,author_family=?,state=?,seat_profile=?,seat_family=?,seat_grade=?,job=?,request_id=?,reason=?,answer_doc=?,answered_ms=?,deadline_ms=?,updated_ms=?,claim_until_ms=?,exclude_profiles=?,respawns=?,notified=?,owner=? WHERE id=?`+guard),
-		c.Requester, c.Machine, c.CallerPane, c.QuestionDoc, c.AuthorJob, c.AuthorFamily, c.State, c.SeatProfile, c.SeatFamily, c.SeatGrade, c.Job, c.RequestID, c.Reason, c.AnswerDoc, c.Answered.UnixMilli(), c.Deadline.UnixMilli(), consultUpdatedMillis(c), consultMs(c.ClaimUntil), strings.Join(c.ExcludeProfiles, ","), c.Respawns, consultBoolInt(c.Notified), c.Owner, c.ID)
+	result, err := s.db.ExecContext(ctx, s.q(`UPDATE consult_requests SET requester=?,machine=?,caller_pane=?,question_doc=?,author_job=?,author_family=?,state=?,seat_profile=?,seat_family=?,seat_grade=?,consult_stamp=?,job=?,request_id=?,reason=?,answer_doc=?,answered_ms=?,deadline_ms=?,updated_ms=?,claim_until_ms=?,exclude_profiles=?,respawns=?,notified=?,owner=? WHERE id=?`+guard),
+		c.Requester, c.Machine, c.CallerPane, c.QuestionDoc, c.AuthorJob, c.AuthorFamily, c.State, c.SeatProfile, c.SeatFamily, c.SeatGrade, consultStampDB(c.Consult), c.Job, c.RequestID, c.Reason, c.AnswerDoc, c.Answered.UnixMilli(), c.Deadline.UnixMilli(), consultUpdatedMillis(c), consultMs(c.ClaimUntil), strings.Join(c.ExcludeProfiles, ","), c.Respawns, consultBoolInt(c.Notified), c.Owner, c.ID)
 	if err != nil {
 		return 0, err
 	}
@@ -265,6 +281,29 @@ func (s *laneInboxStore) updateConsult(parent context.Context, c hubConsult, gua
 		s.noteWork(readConsult)
 	}
 	return n, err
+}
+
+func consultStampDB(stamp map[string]string) string {
+	if len(stamp) == 0 {
+		return ""
+	}
+	encoded, _ := json.Marshal(stamp)
+	return string(encoded)
+}
+
+func consultStringStamp(stamp map[string]any) map[string]string {
+	if len(stamp) == 0 {
+		return nil
+	}
+	values := make(map[string]string, len(stamp))
+	for key, value := range stamp {
+		text, ok := value.(string)
+		if !ok {
+			return nil
+		}
+		values[key] = text
+	}
+	return values
 }
 
 // consultUpdatedMillis is the row's last write; a row written before the

@@ -43,7 +43,10 @@ func consultPlanFixture(job string) fleet.ConsultPlan {
 		OriginMachine: "hub", DeadlineSeconds: 600,
 	}
 	return fleet.ConsultPlan{
-		Seat:    fleet.SeatChoice{Profile: "codex-astra", Effort: "high", Family: "openai", Grade: "SS"},
+		Seat: fleet.SeatChoice{
+			Profile: "codex-astra", Effort: "high", Family: "openai", Grade: "SS",
+			Consult: map[string]any{"asker_grade": "A", "asker_family": "anthropic", "grade_source": "flag", "floor": "A+", "used_floor": "A+", "fallback": "same_family_no_other_admitted"},
+		},
 		Job:     job,
 		Request: request,
 	}
@@ -193,6 +196,24 @@ func TestConsultSameKeyReturnsExistingConsult(t *testing.T) {
 	changed := consultRequestBody("42", "example/project#7", strings.Repeat("d", 40))
 	if code, next := f.post(t, "", t14OperatorToken, changed); code != http.StatusCreated || next["id"] == first["id"] {
 		t.Fatalf("new head = %d %v, want a new consult", code, next)
+	}
+}
+
+func TestConsultRecordCarriesSelectionStamp(t *testing.T) {
+	f := newConsultFixture(t)
+	body := consultRequestBody("42", "example/project#7", strings.Repeat("a", 40))
+	code, created := f.post(t, "", t14OperatorToken, body)
+	if code != http.StatusCreated {
+		t.Fatalf("create = %d %v, want 201", code, created)
+	}
+	consult, _ := created["consult"].(map[string]any)
+	if consult["fallback"] != "same_family_no_other_admitted" {
+		t.Fatalf("created consult stamp = %v", consult)
+	}
+	stored := f.get(t, fmt.Sprint(created["id"]))
+	storedConsult, _ := stored["consult"].(map[string]any)
+	if storedConsult["asker_family"] != "anthropic" || storedConsult["fallback"] != "same_family_no_other_admitted" {
+		t.Fatalf("stored consult stamp = %v", storedConsult)
 	}
 }
 

@@ -66,16 +66,17 @@ type hubConsultSeat struct {
 }
 
 type hubConsultView struct {
-	ID         string          `json:"id"`
-	State      string          `json:"state"`
-	Seat       *hubConsultSeat `json:"seat,omitempty"`
-	Job        string          `json:"job,omitempty"`
-	AnswerDoc  string          `json:"answer_doc,omitempty"`
-	Reason     string          `json:"reason,omitempty"`
-	RequestID  string          `json:"request_id,omitempty"`
-	Requester  string          `json:"requester,omitempty"`
-	CreatedAt  string          `json:"created_at"`
-	AnsweredAt string          `json:"answered_at,omitempty"`
+	ID         string            `json:"id"`
+	State      string            `json:"state"`
+	Seat       *hubConsultSeat   `json:"seat,omitempty"`
+	Consult    map[string]string `json:"consult,omitempty"`
+	Job        string            `json:"job,omitempty"`
+	AnswerDoc  string            `json:"answer_doc,omitempty"`
+	Reason     string            `json:"reason,omitempty"`
+	RequestID  string            `json:"request_id,omitempty"`
+	Requester  string            `json:"requester,omitempty"`
+	CreatedAt  string            `json:"created_at"`
+	AnsweredAt string            `json:"answered_at,omitempty"`
 }
 
 // consultAccess admits the operator, the calling node's own credential, and a
@@ -168,6 +169,7 @@ func (h *HubServer) handleConsultRequest(w http.ResponseWriter, r *http.Request)
 		c.Requester, c.QuestionDoc, c.AuthorJob, c.AuthorFamily = request.Requester, request.QuestionDoc, request.AuthorJob, request.AuthorFamily
 		c.Machine, c.CallerPane = caller.id, request.CallerPane
 		c.State, c.SeatProfile, c.SeatFamily, c.SeatGrade = consultQueued, "", "", ""
+		c.Consult = nil
 		c.Job, c.RequestID, c.Reason, c.AnswerDoc = "", "", "", ""
 		c.Answered, c.Notified, c.Respawns = time.Time{}, false, 0
 		c.ExcludeProfiles = nil
@@ -205,6 +207,7 @@ func (h *HubServer) handleConsultRequest(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	c.SeatProfile, c.SeatFamily, c.SeatGrade = plan.Seat.Profile, plan.Seat.Family, plan.Seat.Grade
+	c.Consult = consultStringStamp(plan.Seat.Consult)
 	c.Job, c.RequestID = plan.Job, plan.Request.RequestID
 	if conflict, err := h.storeConsult(ctx, c, replace); err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "store_unavailable"})
@@ -485,7 +488,7 @@ func (h *HubServer) consultOrEmpty(ctx context.Context, c hubConsult) hubConsult
 func consultView(c hubConsult) hubConsultView {
 	view := hubConsultView{
 		ID: c.ID, State: c.State, Job: c.Job, AnswerDoc: c.AnswerDoc, Reason: c.Reason,
-		RequestID: c.RequestID, Requester: c.Requester, CreatedAt: c.Created.UTC().Format(time.RFC3339),
+		Consult: c.Consult, RequestID: c.RequestID, Requester: c.Requester, CreatedAt: c.Created.UTC().Format(time.RFC3339),
 	}
 	if c.SeatProfile != "" {
 		view.Seat = &hubConsultSeat{Profile: c.SeatProfile, Family: c.SeatFamily, Grade: c.SeatGrade}
@@ -710,6 +713,7 @@ func (h *HubServer) recoverConsult(ctx context.Context, c hubConsult) {
 	}
 	c.State, c.Job, c.RequestID = consultQueued, plan.Job, plan.Request.RequestID
 	c.SeatProfile, c.SeatFamily, c.SeatGrade = plan.Seat.Profile, plan.Seat.Family, plan.Seat.Grade
+	c.Consult = consultStringStamp(plan.Seat.Consult)
 	c.Reason = ""
 	c.Owner = owner
 	c.ClaimUntil = h.now().Add(consultLease(h.now(), c.Deadline))
@@ -752,6 +756,7 @@ func (h *HubServer) respawnConsult(ctx context.Context, c hubConsult, reason str
 	// seat while the row still names the failed one.
 	c.State, c.Job, c.RequestID = consultQueued, plan.Job, plan.Request.RequestID
 	c.SeatProfile, c.SeatFamily, c.SeatGrade = plan.Seat.Profile, plan.Seat.Family, plan.Seat.Grade
+	c.Consult = consultStringStamp(plan.Seat.Consult)
 	c.Respawns, c.Reason = c.Respawns+1, ""
 	c.Owner = owner
 	c.ClaimUntil = h.now().Add(consultLease(h.now(), c.Deadline))

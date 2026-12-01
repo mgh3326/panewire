@@ -261,3 +261,14 @@ func (p *selPlan) consultStamp() map[string]any {
 		"fallback":     p.req.fallback,
 	}
 }
+
+// excludeConsultAuthorFamily applies the consult rule that a known asker
+// family is excluded unless no seat of another family is admitted. An
+// explicit exclusion of the same family remains hard and does not fall back.
+func (req *selReq) excludeConsultAuthorFamily() {
+	if req.route == nil || req.route.role != "consult" || req.authorFamily == "" || req.consultFamilyFallbackUsed || slices.Contains(req.excludeFamilies, req.authorFamily) {
+		return
+	}
+	req.excludeFamilies = append(req.excludeFamilies, req.authorFamily)
+	req.consultFallbackFamily = req.authorFamily
+}
