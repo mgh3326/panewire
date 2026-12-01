@@ -361,6 +361,8 @@ without that token keeps mergewake's own bound.
   the window, so repeats cannot extend it. An earlier round is refused with
   `deferred_superseded` (rc 2, one event). A repeat call with the same request
   keeps the stored first call time and never creates a second request.
+  The `expires_at` timestamp is a soft cutoff for retrying stale steps, so a
+  first close may start just after it if the binding commit was already in progress.
 - **Dirty or unpushed.** The hub queues one relay line to the author,
   `[panewire] commit and push your work; the ladder step to <rung> follows`,
   through the node's relay queue, never by typing into the pane. The flag is
