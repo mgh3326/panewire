@@ -86,6 +86,7 @@ type stallSafetyManager struct {
 	// for something; lastDelivery is the newest prompt or order delivered to the
 	// job's pane. A worker that asked after its last delivery is waiting.
 	lastAsk      func(context.Context, string, string) (time.Time, bool, error)
+	lastReady    func(context.Context, string, string) (time.Time, bool, error)
 	lastDelivery func(context.Context, HubActiveJob, string) (time.Time, error)
 	// designLane receives every unrecognised stall (--stall-design-lane).
 	designLane string
@@ -151,6 +152,9 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 	m.lastAsk = func(_ context.Context, pane, owner string) (time.Time, bool, error) {
 		return laneOwnerAskAt(q.root, pane, owner)
 	}
+	m.lastReady = func(_ context.Context, pane, owner string) (time.Time, bool, error) {
+		return laneOwnerReadyAt(q.root, pane, owner)
+	}
 	m.lastDelivery = func(ctx context.Context, job HubActiveJob, pane string) (time.Time, error) {
 		a := &fleet.App{Jobs: filepath.Join(q.root, "jobs")}
 		last, _, err := a.StallLastDelivery(job.JobID)
@@ -160,7 +164,7 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 		// The pane's last delivery is the newest of the job's own prompts, the
 		// proven prompt submissions to the pane (an owner's answer included) and
 		// the relay deliveries to it.
-		for _, source := range []func(context.Context, string) (time.Time, bool, error){q.store.ProvenDeliveryLastAt, q.store.RelayDeliveredLastAt} {
+		for _, source := range []func(context.Context, string) (time.Time, bool, error){q.store.ProvenDeliveryLastAt, q.store.RelayFirstDeliveredLastAt} {
 			at, ok, err := source(ctx, pane)
 			if err != nil {
 				return time.Time{}, err
@@ -235,7 +239,13 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 			return "", err
 		}
 		if signalled {
-			return "job signalled READY or ESC", nil
+			readyOrder, err := m.readyHasNewOrder(ctx, current, r.pane)
+			if err != nil {
+				return "", err
+			}
+			if !readyOrder {
+				return "job signalled READY or ESC", nil
+			}
 		}
 		if attempt != detail.Attempt {
 			return "job attempt changed", nil
@@ -321,6 +331,18 @@ func (m *stallSafetyManager) askedOwner(ctx context.Context, job HubActiveJob, p
 	return asked.After(delivered), nil
 }
 
+func (m *stallSafetyManager) readyHasNewOrder(ctx context.Context, job HubActiveJob, pane string) (bool, error) {
+	ready, found, err := m.lastReady(ctx, pane, job.OwnerLane)
+	if err != nil || !found {
+		return false, err
+	}
+	delivered, err := m.lastDelivery(ctx, job, pane)
+	if err != nil {
+		return false, err
+	}
+	return delivered.After(ready), nil
+}
+
 // idleMinutes is the whole minutes the pane had been idle when the examination
 // observed it. A detail with no observation time falls back to the limit.
 func (m *stallSafetyManager) idleMinutes(detail stallSafetyDetails, since int64) int {
@@ -385,10 +407,16 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 			continue
 		}
 		if signalled {
-			if _, err := m.state.observe(ctx, job.JobID, agent.PaneID, attempt, true, false, 0, now, m.limit); err != nil {
-				return err
+			readyOrder, err := m.readyHasNewOrder(ctx, job, agent.PaneID)
+			if err != nil {
+				continue
 			}
-			continue
+			if !readyOrder {
+				if _, err := m.state.observe(ctx, job.JobID, agent.PaneID, attempt, true, false, 0, now, m.limit); err != nil {
+					return err
+				}
+				continue
+			}
 		}
 		seq, status, err := m.sequence(ctx, agent.PaneID)
 		if err != nil || seq <= 0 || status != agent.Status {

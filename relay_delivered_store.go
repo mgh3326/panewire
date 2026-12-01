@@ -65,6 +65,22 @@ func (s *Store) RelayDeliveredLastAt(ctx context.Context, pane string) (time.Tim
 	return time.UnixMilli(last), true, nil
 }
 
+// RelayFirstDeliveredLastAt is the newest relay row's first delivery time for
+// pane. Replaying an existing row advances relay_pane_last_delivery, but its
+// first-writer-wins delivered_at remains the time the worker first received it.
+func (s *Store) RelayFirstDeliveredLastAt(ctx context.Context, pane string) (time.Time, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var last sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(delivered_at) FROM relay_delivered WHERE pane=?`, pane).Scan(&last); err != nil {
+		return time.Time{}, false, err
+	}
+	if !last.Valid {
+		return time.Time{}, false, nil
+	}
+	return time.UnixMilli(last.Int64), true, nil
+}
+
 func (s *Store) RelayDeliveredByKey(ctx context.Context, lane string, eventID int64) (relayDelivered, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
