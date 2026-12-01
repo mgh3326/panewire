@@ -1366,8 +1366,8 @@ func (client *HubClient) nodePrepareBranch(ctx context.Context, tracker *nodeGit
 // `successor_stale want=<sha> origin=<sha>`. The branch is never forced or
 // stolen: a worktree of the clone that already holds it refuses with
 // `branch_in_use worktree=<dir>`, unless it is a finished predecessor's clean
-// checkout at or behind the pushed tip, which is removed first
-// (nodeReleaseHeldBranch, hk 5870). A worktree at dir is reused only on that
+// checkout at the pushed tip, which is removed first (nodeReleaseHeldBranch,
+// hk 5870). A worktree at dir is reused only on that
 // branch, clean, at the commit; a local branch behind it is fast-forwarded
 // and one ahead or diverged is someone else's work.
 func (client *HubClient) nodePrepareSuccessor(ctx context.Context, tracker *nodeGitTracker, clone, dir string, jobDir nodeJobDirID, args nodeWorktreePrepareArgs, result *nodeWorktreePrepareResult) string {
@@ -1420,7 +1420,7 @@ func (client *HubClient) nodePrepareSuccessor(ctx context.Context, tracker *node
 		// Another worktree of this clone holds the branch. The node never
 		// forces or steals it; only a finished predecessor's clean, pushed
 		// checkout is released (hk 5870).
-		if !client.nodeReleaseHeldBranch(ctx, git, clone, *held, originTip, args.Fetch == "") {
+		if !client.nodeReleaseHeldBranch(ctx, git, clone, *held, originTip) {
 			result.Reason = "worktree=" + held.Path
 			return nodePrepareBranchInUse
 		}
@@ -1552,74 +1552,29 @@ func nodeBranchHolder(entries []nodeWorktreeEntry, dir, branch string) *nodeWork
 // still holds the branch a successor continues, so the successor can check the
 // branch out on this node (hk 5870). It goes only when nothing in the worktree
 // would be lost: unlocked, on the branch, no tracked, untracked or ignored
-// change, no index flags masking edits, and every commit already on origin.
-// A pinned branch spec may release a holder behind origin because prepare
-// advances the branch with a compare-and-swap before creating the successor
-// worktree.
+// change, and HEAD at the tip origin holds, so every commit it has is pushed.
 // It also goes only when no live pane sits inside it (a fresh `herdr pane
 // list`): a job still working there would lose its cwd. A pane read that fails
 // keeps the holder. The removal is `git worktree remove` without --force; the
 // branch itself lives in the clone, so it survives the worktree.
-func (client *HubClient) nodeReleaseHeldBranch(ctx context.Context, git relayCommandRunner, clone string, held nodeWorktreeEntry, originTip string, allowBehind bool) bool {
+func (client *HubClient) nodeReleaseHeldBranch(ctx context.Context, git relayCommandRunner, clone string, held nodeWorktreeEntry, originTip string) bool {
 	if held.Locked || held.Detached || originTip == "" {
 		return false
 	}
 	head, err := nodeGitHead(ctx, git, held.Path)
-	if err != nil {
+	if err != nil || !strings.EqualFold(head, originTip) {
 		return false
 	}
-	if !strings.EqualFold(head, originTip) {
-		if !allowBehind {
-			return false
-		}
-		if _, err := git(ctx, "-C", clone, "merge-base", "--is-ancestor", head, originTip); err != nil {
-			return false
-		}
-	}
-	// Removal can delete ignored files and can honor a config that hides
-	// untracked files. Require an explicit scan before removing anything.
-	status, err := git(ctx, "-C", held.Path, "status", "--porcelain", "--untracked-files=all", "--ignored")
+	// --ignored: `git worktree remove` deletes ignored files without --force.
+	status, err := git(ctx, "-C", held.Path, "status", "--porcelain", "--ignored")
 	if err != nil || strings.TrimSpace(string(status)) != "" {
 		return false
 	}
 	if inUse, err := client.nodePaneInUse(ctx, held.Path); err != nil || inUse {
 		return false
 	}
-	// Both status and non-forced worktree removal can miss masked edits.
-	files, err := git(ctx, "-C", held.Path, "ls-files", "-v", "-z")
-	if err != nil {
-		return false
-	}
-	worktree, err := os.OpenRoot(held.Path)
-	if err != nil {
-		return false
-	}
-	defer worktree.Close()
-	if nodeIndexMasksWorktreeEdits(string(files), worktree) {
-		return false
-	}
 	_, err = git(ctx, "-C", clone, "worktree", "remove", held.Path)
 	return err == nil
-}
-
-// Walk without following symlinks. A missing component proves absence, but a
-// symlink or other non-directory in the path leaves the checkout ambiguous.
-func nodeWorktreePathAbsent(worktree *os.Root, name string) bool {
-	if !filepath.IsLocal(name) || path.Clean(name) != name || name == "." {
-		return false
-	}
-	prefix := ""
-	for component := range strings.SplitSeq(name, "/") {
-		prefix = filepath.Join(prefix, component)
-		info, err := worktree.Lstat(prefix)
-		if err != nil {
-			return errors.Is(err, fs.ErrNotExist)
-		}
-		if !info.IsDir() {
-			return false
-		}
-	}
-	return false
 }
 
 // nodeSetSuccessorUpstream makes the successor's local branch track

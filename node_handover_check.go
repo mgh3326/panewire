@@ -3,7 +3,6 @@ package panewire
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -185,8 +184,10 @@ func (client *HubClient) handoverCheckLocal(ctx context.Context, prepared nodeHa
 		if !ok {
 			return refuse(handoverGitFailed)
 		}
-		if nodeIndexMasksWorktreeEdits(files, nil) {
-			return refuse(handoverDirty)
+		for _, entry := range strings.Split(files, "\x00") {
+			if len(entry) >= 2 && (entry[0] >= 'a' && entry[0] <= 'z' || entry[0] == 'S') {
+				return refuse(handoverDirty)
+			}
 		}
 	}
 	head, ok := read(top, "rev-parse", "--verify", "HEAD^{commit}")
@@ -198,25 +199,6 @@ func (client *HubClient) handoverCheckLocal(ctx context.Context, prepared nodeHa
 		return refuse(handoverUnpushed)
 	}
 	return nodeHandoverCheckResult{Outcome: handoverCheckOK, Top: top, Branch: args.Branch, Pushed: prepared.tip}
-}
-
-// In git ls-files -v -z, lowercase tags mark assume-unchanged entries,
-// and S marks skip-worktree. For removal, a skipped path confirmed absent
-// cannot hide work. A hand-over check with no worktree proof refuses all such
-// entries.
-func nodeIndexMasksWorktreeEdits(files string, worktree *os.Root) bool {
-	for _, entry := range strings.Split(files, "\x00") {
-		if entry == "" {
-			continue
-		}
-		if len(entry) < 3 || entry[1] != ' ' || entry[0] >= 'a' && entry[0] <= 'z' {
-			return true
-		}
-		if entry[0] == 'S' && (worktree == nil || !nodeWorktreePathAbsent(worktree, entry[2:])) {
-			return true
-		}
-	}
-	return false
 }
 
 func (client *HubClient) handoverCheck(ctx context.Context, args nodeHandoverCheckArgs) nodeHandoverCheckResult {
