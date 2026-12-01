@@ -110,10 +110,12 @@ type hubJobReduction struct {
 // hubEndedRun is the live run an end event cleared, kept so a revive can
 // restore it.
 type hubEndedRun struct {
-	active    HubActiveJob
-	claimTime time.Time
-	paneID    string
-	profile   string
+	active      HubActiveJob
+	claimTime   time.Time
+	paneID      string
+	profile     string
+	kind        string
+	completedAt time.Time
 }
 
 // hubIndexedJob is the retained view of one job's events directory. Once
@@ -366,7 +368,7 @@ func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction 
 		default:
 			if hubJobEndKind(ev.kind) {
 				if validHubActiveJob(r.active) {
-					r.ended = hubEndedRun{active: r.active, claimTime: r.claimTime, paneID: r.paneID, profile: r.profile}
+					r.ended = hubEndedRun{active: r.active, claimTime: r.claimTime, paneID: r.paneID, profile: r.profile, kind: ev.kind, completedAt: ev.eventTime}
 				}
 				r.active, r.claimTime, r.paneID = HubActiveJob{}, time.Time{}, ""
 				r.profile = ""
@@ -374,6 +376,32 @@ func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction 
 		}
 	}
 	return r
+}
+
+// completedJobsByPane returns the most recently completed run still associated
+// with each pane. The stall safety net uses this only after a new order arrives
+// after the completed turn; active jobs always take precedence.
+func (ix *hubInboxIndex) completedJobsByPane(ctx context.Context) (map[string]HubActiveJob, error) {
+	completed := make(map[string]HubActiveJob)
+	completedAt := make(map[string]time.Time)
+	err := ix.visitJobs(ctx, true, func(job *hubIndexedJob) bool {
+		run := job.reduction.ended
+		if run.kind != "job.completed" || run.paneID == "" || !validHubActiveJob(run.active) || !run.completedAt.After(completedAt[run.paneID]) {
+			return true
+		}
+		active := run.active
+		active.Pane = run.paneID
+		active.Profile = run.profile
+		active.LastEventKind = run.kind
+		active.LastEventAt = run.completedAt.UTC().Format(time.RFC3339Nano)
+		completed[run.paneID] = active
+		completedAt[run.paneID] = run.completedAt
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+	return completed, nil
 }
 
 // scanned applies the clock-dependent checks to a reduction: the claim must be
@@ -518,7 +546,7 @@ func (ix *hubInboxIndex) compactJobLocked(job *hubIndexedJob) *hubIndexedJob {
 	if ix.jobs[job.id] != job {
 		return job
 	}
-	compact := &hubIndexedJob{id: job.id, dir: job.dir, settled: job.settled, compact: true, newest: job.newest, ended: job.ended, bindings: job.bindings}
+	compact := &hubIndexedJob{id: job.id, dir: job.dir, settled: job.settled, compact: true, newest: job.newest, ended: job.ended, reduction: job.reduction, bindings: job.bindings}
 	compact.cost = hubIndexJobOverhead + hubBindingBytes(job.bindings)
 	ix.jobBytes += compact.cost - job.cost
 	compact.gen = job.gen

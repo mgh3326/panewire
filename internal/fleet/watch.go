@@ -705,9 +705,16 @@ func (a *App) paneEmittedMarker(pane string, since time.Time) bool {
 // StallAttemptState identifies the current attempt and reports its completion
 // or escalation using the watcher's lane-event rules.
 func (a *App) StallAttemptState(job string) (string, bool, error) {
+	attempt, complete, escalated, err := a.StallAttemptSignals(job)
+	return attempt, complete || escalated, err
+}
+
+// StallAttemptSignals separates a completed turn from an escalation so a
+// later order may reopen a READY pane without clearing an unanswered ESC.
+func (a *App) StallAttemptSignals(job string) (string, bool, bool, error) {
 	j, err := a.job(job)
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
 	var since time.Time
 	var attempt string
@@ -718,7 +725,9 @@ func (a *App) StallAttemptState(job string) (string, bool, error) {
 			attempt = ev.name
 		}
 	}
-	return attempt, workerEscalated(j) || a.paneEmittedMatching(j.Pane, since, laneTerminalMarker) || a.paneEmittedMatching(j.Pane, since, laneDecisionMarker), nil
+	complete := a.paneEmittedMatching(j.Pane, since, laneTerminalMarker)
+	escalated := workerEscalated(j) || a.paneEmittedMatching(j.Pane, since, laneDecisionMarker)
+	return attempt, complete, escalated, nil
 }
 
 // StallLastDelivery is when the job ledger last recorded a prompt delivered to
