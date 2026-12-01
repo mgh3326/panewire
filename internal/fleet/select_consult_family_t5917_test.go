@@ -84,11 +84,15 @@ func TestConsultUnknownFamilyKeepsChoiceAndStampT7758(t *testing.T) {
 func TestConsultFallsBackWhenOtherFamilyGateRefusesT7758(t *testing.T) {
 	a, s, q := selFixture(t, "S", consultFamilyRows(), map[string]PoolView{"claude": spendPool(40), "codex": spendPool(40)}, consultFloorBothPools)
 	serveRouting(t, routingDoc(consultBlock("prefer_other")))
+	codexCalls := 0
 	q.GateDo = func(r QuotaRequest) (string, error) {
 		if r.Profile == "codex-sol" {
-			return "", fail(3, "quota exhausted")
+			codexCalls++
+			if codexCalls == 1 {
+				return "", fail(3, "quota exhausted")
+			}
 		}
-		return gatePools(map[string]string{"opus": "claude"})(r)
+		return gatePools(map[string]string{"opus": "claude", "codex-sol": "codex"})(r)
 	}
 	route, err := a.routeFor(context.Background(), "implementer", "consult")
 	if err != nil {
@@ -102,6 +106,33 @@ func TestConsultFallsBackWhenOtherFamilyGateRefusesT7758(t *testing.T) {
 	}
 	if sel.chosen.seat.Canon != "opus" || sel.chosen.seat.Family != "anthropic" {
 		t.Fatalf("fallback seat = %s/%s, want same-family opus", sel.chosen.seat.Canon, sel.chosen.seat.Family)
+	}
+	if got := consultFloorStamp(t, sel)["fallback"]; got != "same_family_no_other_admitted" {
+		t.Fatalf("fallback stamp = %v", got)
+	}
+	if codexCalls != 1 {
+		t.Fatalf("other-family quota gate called %d times during fallback, want only the initial pass", codexCalls)
+	}
+}
+
+func TestConsultFallsBackWhenOtherFamilyRoleGateDeniesT7758(t *testing.T) {
+	a, s, q := selFixture(t, "S", consultFamilyRows(), map[string]PoolView{"claude": spendPool(40), "codex": spendPool(40)}, consultFloorBothPools)
+	serveRouting(t, routingDoc(consultBlock("prefer_other")))
+	q.GateDo = func(r QuotaRequest) (string, error) {
+		if r.Profile == "codex-sol" {
+			return "", &gateRefusal{cause: fail(exitSeatRefused, "role_restricted: consult denied"), outcome: outcomeNoRoleCandidate}
+		}
+		return gatePools(map[string]string{"opus": "claude"})(r)
+	}
+	route, err := a.routeFor(context.Background(), "implementer", "consult")
+	if err != nil {
+		t.Fatalf("route: %v", err)
+	}
+	s.Role, s.RoutingRole = "implementer", "consult"
+	req := selReq{grade: "S", t: "T1", role: "implementer", authorFamily: "anthropic", route: route, urgency: urgencyNormal, urgencySource: "default"}
+	sel, err := a.selectFor(context.Background(), s, req)
+	if err != nil || sel.chosen.seat.Canon != "opus" {
+		t.Fatalf("typed role-gate fallback = %v err=%v, want opus", sel, err)
 	}
 	if got := consultFloorStamp(t, sel)["fallback"]; got != "same_family_no_other_admitted" {
 		t.Fatalf("fallback stamp = %v", got)

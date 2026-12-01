@@ -432,6 +432,7 @@ type selReq struct {
 	// restored and records that fallback in the consult stamp.
 	consultFallbackFamily     string
 	consultFamilyFallbackUsed bool
+	consultOnlyFamily         string
 	// excludeProfiles drops candidates by seat profile. A consult respawn
 	// names the profile that failed so the next eligible seat is chosen.
 	excludeProfiles  []string
@@ -559,6 +560,8 @@ func (a *App) seatFor(row CatalogRow, req selReq) (string, *Seat, string) {
 			case slices.Contains(req.excludeProfiles, name) || slices.Contains(req.excludeProfiles, seat.Canon):
 				reason = "profile_excluded"
 			case slices.Contains(req.excludeFamilies, seat.Family):
+				reason = "family_excluded"
+			case req.consultOnlyFamily != "" && seat.Family != req.consultOnlyFamily:
 				reason = "family_excluded"
 			case req.route.top() && !req.route.sameFamilyOK() && req.authorFamily != "" && seat.Family == req.authorFamily && !(req.route.role == "consult" && req.consultFamilyFallbackUsed):
 				// Consult family_rule not_author: the hard drop of the asker's
@@ -1225,22 +1228,29 @@ func (a *App) selectFor(ctx context.Context, s Spawn, req selReq) (*selPlan, err
 		if pres.refreshPending {
 			return p, ErrQuotaRefreshPending
 		}
-		if req.consultFallbackFamily != "" && !req.consultFamilyFallbackUsed && p.otherFamilyQuotaExhausted() {
+		if req.consultFallbackFamily != "" && !req.consultFamilyFallbackUsed && p.otherFamilyAdmissionFailed() {
 			req.excludeFamilies = slices.DeleteFunc(slices.Clone(req.excludeFamilies), func(family string) bool {
 				return family == req.consultFallbackFamily
 			})
 			req.consultFamilyFallbackUsed = true
-			req.fallback = "same_family_no_other_admitted"
-			return a.selectFor(ctx, s, req)
+			req.consultOnlyFamily = req.consultFallbackFamily
+			retry, err := a.selectFor(ctx, s, req)
+			if err == nil {
+				retry.req.fallback = "same_family_no_other_admitted"
+			}
+			return retry, err
 		}
 		return a.selectionRefused(ctx, s, req, p)
 	}
 	return p, nil
 }
 
-func (p *selPlan) otherFamilyQuotaExhausted() bool {
+func (p *selPlan) otherFamilyAdmissionFailed() bool {
 	for _, candidate := range p.cands {
-		if candidate.seat != nil && candidate.seat.Family != p.req.authorFamily && candidate.code == outcomeQuotaExhausted {
+		if candidate.seat == nil || candidate.seat.Family == p.req.authorFamily {
+			continue
+		}
+		if candidate.code == outcomeQuotaExhausted || candidate.code == outcomeNoRoleCandidate || candidate.reason == reasonPoolAtCap {
 			return true
 		}
 	}
