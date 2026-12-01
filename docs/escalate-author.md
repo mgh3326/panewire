@@ -270,9 +270,13 @@ PR 3) and task hk 7934; this section records where the hub enforces them.
   dispatch only when the selected connection advertises scope-aware recovery;
   a base binding asked for the K-wide fence, so its unscoped answer is
   conclusive. The holder is reread after the fence and before any terminal
-  release, so a job that completed in flight is not handed its role back. In the
-  expiry sweep a completed predecessor on a proven closed verdict still
-  activates; an unrelated terminal end releases and reports `parent_ended`. At
+  release, so a job that completed in flight is not handed its role back. The
+  sweep carries the fresh holder state and end reason into the decision: a
+  completed predecessor on a proven closed verdict still activates, a lost
+  record with this step's ladder end resumes activation, and an independent
+  loss, escalation or other terminal end releases and reports `parent_ended`.
+  A non-owed fence with an unreadable pane is reported as a refusal, never as a
+  parent end. At
   or after the owed cutoff a committed binding ends as a bound refusal: it
   never becomes `deferred_expired`, which belongs to a step with no committed
   binding. The expiry sweep runs the same settlement: it marks a live

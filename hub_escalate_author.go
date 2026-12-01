@@ -940,16 +940,39 @@ func (h *HubServer) settleExpiredBoundStage(ctx context.Context, app *fleet.App,
 		return
 	}
 	// The holder is read before the fence round trip; revalidate it before any
-	// terminal release or activation so a completion during the fence is never
-	// handed its role back. An unreadable holder keeps the stage.
+	// terminal release or activation so an in-flight end is never handed its
+	// role back or used to activate a stale successor. An unreadable holder
+	// keeps the stage.
 	var holderOK bool
-	previousHolder, holderOK = h.ladderLivePreviousID(ctx, app, id.Parent, previousHolder)
+	var holderState, holderEndReason string
+	previousHolder, holderState, holderEndReason, holderOK = h.ladderLivePreviousID(ctx, app, id.Parent, previousHolder)
 	if !holderOK {
 		return
 	}
-	// A predecessor that completed during the fence changes a gone verdict
-	// from activation to an independent end; closed still activates.
-	action = decideLadder(verdict, previousHolder != "", false)
+	endReason := fleet.LadderStepEndReason(id.Round, task.Job)
+	switch {
+	case holderState == "" || holderState == "claimed" || holderState == "spawned":
+		action = decideLadder(verdict, previousHolder != "", false)
+	case holderState == "completed":
+		// A completed predecessor on a proven closed verdict still activates;
+		// any other verdict releases it as the base does.
+		previousHolder = ""
+		action = decideLadder(verdict, false, false)
+	case holderState == "lost" && holderEndReason == endReason:
+		// The matching ladder end committed during the fence: resume it.
+		previousHolder = ""
+		action = ladderActivate
+	default:
+		// Independently lost, escalated or another terminal end while the
+		// fence was in flight: release and report the parent end instead of
+		// activating a stale successor.
+		if err := h.releaseStagedRow(ctx, task.Request.RequestID, "", roleKey); err != nil {
+			return
+		}
+		h.escalateAuthorParentEnded(ctx, request, task.Owner)
+		dropOwed()
+		return
+	}
 	// Inventory alone never decides a committed binding: a closed verdict with
 	// an unreadable pane list waits for a readable probe, as the base replay
 	// path does, and files its one decision event.
@@ -976,7 +999,6 @@ func (h *HubServer) settleExpiredBoundStage(ctx context.Context, app *fleet.App,
 			_, _ = h.escalateAuthorRefusal(ctx, request, task.Owner, code, why, false)
 			return
 		}
-		endReason := fleet.LadderStepEndReason(id.Round, task.Job)
 		if previousHolder != "" {
 			lost, why := h.markHolderJobLostBecause(ctx, app, holder, heldAgentName(holder, record), endReason)
 			if !lost {

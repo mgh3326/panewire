@@ -1718,6 +1718,110 @@ func TestLadderSweepCutoffFenceAfterHolderCompletes(t *testing.T) {
 	}
 }
 
+// An independent terminal end that lands during the fence releases a closed
+// stage instead of activating a stale successor.
+func TestLadderSweepUnrelatedLostDuringFenceReleases(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-7934-fence-unrelated", true)
+	f.update(func() { f.paneStatus = "working" })
+	if first := f.call(t, 0); first.Code != deferredCode {
+		t.Fatalf("setup: want deferred, got %+v", first)
+	}
+	first, _ := f.owed(t)
+	f.update(func() { f.paneStatus = "" })
+	f.stageBoundSuccessor(t, time.Now().Add(-10*time.Minute), f.scopedBinding(t, first.deadline()))
+	f.take()
+	f.fenceAnswer = nodeLadderClosed
+	f.hub.ladderBeforeFence = func() {
+		f.jobs.mu.Lock()
+		f.jobs.records[f.job]["state"] = "lost"
+		f.jobs.records[f.job]["end_reason"] = "quota_stop replaced_by=other"
+		f.jobs.mu.Unlock()
+	}
+	f.hub.expireStagedLadderSteps(t.Context())
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("the stale stage must be released, err=%v", err)
+	}
+	f.awaitInfo(t, "predecessor ended independently")
+}
+
+// A lost record whose end_reason is this step's ladder end resumes activation.
+func TestLadderSweepMatchingLadderEndDuringFenceActivates(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-7934-fence-ladder-end", true)
+	f.update(func() { f.paneStatus = "working" })
+	if first := f.call(t, 0); first.Code != deferredCode {
+		t.Fatalf("setup: want deferred, got %+v", first)
+	}
+	first, _ := f.owed(t)
+	f.update(func() { f.paneStatus = "" })
+	f.stageBoundSuccessor(t, time.Now().Add(-10*time.Minute), f.scopedBinding(t, first.deadline()))
+	f.take()
+	f.fenceAnswer = nodeLadderClosed
+	f.hub.ladderBeforeFence = func() {
+		f.jobs.mu.Lock()
+		f.jobs.records[f.job]["state"] = "lost"
+		f.jobs.records[f.job]["end_reason"] = fleet.LadderStepEndReason(5, f.job+"-l1")
+		f.jobs.mu.Unlock()
+	}
+	f.hub.expireStagedLadderSteps(t.Context())
+	successor, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1")
+	if err != nil || successor.Status != "accepted" {
+		t.Fatalf("successor=%+v err=%v, want the matching end resumed", successor, err)
+	}
+}
+
+// An escalated predecessor during the fence is an independent end too.
+func TestLadderSweepEscalatedDuringFenceReleases(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-7934-fence-escalated", true)
+	f.update(func() { f.paneStatus = "working" })
+	if first := f.call(t, 0); first.Code != deferredCode {
+		t.Fatalf("setup: want deferred, got %+v", first)
+	}
+	first, _ := f.owed(t)
+	f.update(func() { f.paneStatus = "" })
+	f.stageBoundSuccessor(t, time.Now().Add(-10*time.Minute), f.scopedBinding(t, first.deadline()))
+	f.take()
+	f.fenceAnswer = nodeLadderClosed
+	f.hub.ladderBeforeFence = func() {
+		f.jobs.mu.Lock()
+		f.jobs.records[f.job]["state"] = "escalated"
+		f.jobs.mu.Unlock()
+	}
+	f.hub.expireStagedLadderSteps(t.Context())
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("the stale stage must be released, err=%v", err)
+	}
+	f.awaitInfo(t, "predecessor ended independently")
+}
+
+// A base-fence settlement with an unreadable pane is a fence refusal, not a
+// claim that the predecessor ended.
+func TestLadderSweepBaseFenceUnknownProbeRefuses(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-7934-base-fence-unknown", true)
+	f.update(func() { f.paneStatus = "working" })
+	if first := f.call(t, 0); first.Code != deferredCode {
+		t.Fatalf("setup: want deferred, got %+v", first)
+	}
+	f.update(func() { f.paneStatus = "" })
+	id, err := fleet.NewRequestID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.stageBoundSuccessor(t, time.Now().Add(-10*time.Minute), fleet.LadderCloseBinding{Protocol: fleet.LadderCloseProtocolV1,
+		RequestID: id, Node: "machine-a", Epoch: 3, Attempt: "attempt-1", Pane: roleHeldPane, Name: f.job, AgentStatus: "idle", Cwd: "/work/" + f.job + "-checkout"})
+	f.take()
+	f.panesUnknown = true
+	f.fenceAnswer = nodeLadderFenced
+	f.hub.expireStagedLadderSteps(t.Context())
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("the fenced stage must be released, err=%v", err)
+	}
+	for _, text := range f.infoTexts() {
+		if strings.Contains(text, "predecessor ended independently") {
+			t.Fatalf("an unreadable pane was reported as an independent end: %q", text)
+		}
+	}
+}
+
 // A transfer that wins during capture is seen by the locked reread: the step
 // binds nothing and the former owner receives no acting close.
 func TestLadderTransferWinningDuringCaptureVetoesTheBind(t *testing.T) {

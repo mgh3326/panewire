@@ -378,7 +378,7 @@ func (h *HubServer) withdrawFencedBoundStage(ctx context.Context, app *fleet.App
 	// before any release restores its role: a job that completed meanwhile is
 	// never handed a reservation again. An unreadable holder keeps the stage.
 	var ok bool
-	previousID, ok = h.ladderLivePreviousID(ctx, app, request.Job, previousID)
+	previousID, _, _, ok = h.ladderLivePreviousID(ctx, app, request.Job, previousID)
 	if !ok {
 		return hubEscalateAuthorResult{Code: "pending", Reason: "the predecessor's record is unreadable; retry"}, nil
 	}
@@ -480,11 +480,16 @@ func (h *HubServer) endFencedBoundStage(ctx context.Context, request hubEscalate
 		return hubEscalateAuthorResult{}, fmt.Errorf("cannot cancel staged step: %w", err)
 	}
 	// A base binding follows the base expiry outcome: the author who remained
-	// present sees the staged expiry, a gone one the parent end.
-	if probeState == heldPanePresent {
+	// present sees the staged expiry and a confirmed absent pane the parent
+	// end. An unreadable pane is not an absence: the fence only proves the
+	// close did not act, so it is reported as a refusal.
+	switch probeState {
+	case heldPanePresent:
 		return h.escalateAuthorRefusal(ctx, request, owner, "staged_expired", "the staged step expired while the author remained present", false)
+	case heldPaneAbsent:
+		return h.escalateAuthorParentEnded(ctx, request, owner), nil
 	}
-	return h.escalateAuthorParentEnded(ctx, request, owner), nil
+	return h.escalateAuthorRefusal(ctx, request, owner, "pane_not_closed", "the close key is fenced and the author pane could not be read", false)
 }
 
 // endBoundOwedStage ends an owed step whose committed binding settled without
@@ -516,19 +521,21 @@ func (h *HubServer) endBoundOwedStage(ctx context.Context, deferral ladderDeferr
 // ladderLivePreviousID keeps a holder's role restore only while the job is
 // still live. The holder read before a fence call can complete meanwhile, so
 // the restore target is revalidated after the verdict.
-func (h *HubServer) ladderLivePreviousID(ctx context.Context, app *fleet.App, job, previousID string) (string, bool) {
+func (h *HubServer) ladderLivePreviousID(ctx context.Context, app *fleet.App, job, previousID string) (restore, state, endReason string, ok bool) {
 	if previousID == "" {
-		return "", true
+		return "", "", "", true
 	}
 	record, exists, err := app.ExistingJob(ctx, job)
 	if err != nil || !exists {
 		// Unreadable is not terminal: keep the stage for a retry.
-		return "", false
+		return "", "", "", false
 	}
-	if hkTerminalState(escalateAuthorStr(record, "state")) {
-		return "", true
+	state = escalateAuthorStr(record, "state")
+	endReason = escalateAuthorStr(record, "end_reason")
+	if hkTerminalState(state) {
+		return "", state, endReason, true
 	}
-	return previousID, true
+	return previousID, state, endReason, true
 }
 
 // withdrawUnboundOwedStage restores the role and notes why the step is still
