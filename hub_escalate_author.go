@@ -536,9 +536,6 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			if action == ladderKeep {
 				return ladderStageKept, nil
 			}
-			if dispatch == ladderDispatchExpiredFence && verdict.state != nodeLadderClosed {
-				return h.withdrawExpiredOwedStage(ctx, *deferral, prior, previousHolder, roleKey)
-			}
 			if action == ladderRelease {
 				// The node closed nothing (a guard refused, or a fence was
 				// recorded), or the pane was gone already: the stage is

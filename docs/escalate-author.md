@@ -361,6 +361,19 @@ without that token keeps mergewake's own bound.
   the window, so repeats cannot extend it. An earlier round is refused with
   `deferred_superseded` (rc 2, one event). A repeat call with the same request
   keeps the stored first call time and never creates a second request.
+
+  Panewire-design amended the cutoff in hk 7739.
+
+  > An owed step whose stage has NOT committed a close binding by expires_at
+  > ends deferred_expired. The deadline is checked before the binding is saved.
+  > Once a binding has committed, the base close path governs
+  > (reconcileLadderStage and the node verdict), exactly as for any bound stage
+  > on d2bc3447. A hard "no close starts after expires_at" guarantee needs a
+  > node-side cutoff, which is hk 7762.
+
+  The hub samples the deadline inside the binding transaction before commit.
+  A binding that passes this check follows the node verdict even if the commit
+  finishes after `expires_at`.
 - **Dirty or unpushed.** The hub queues one relay line to the author,
   `[panewire] commit and push your work; the ladder step to <rung> follows`,
   through the node's relay queue, never by typing into the pane. The flag is
