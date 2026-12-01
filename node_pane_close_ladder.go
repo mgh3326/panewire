@@ -63,8 +63,8 @@ const (
 
 	// ladderActBeforeClockBound is the conservative allowance for how far this
 	// node's clock may lag the clock that defined the cutoff: the gate treats
-	// the frame as arriving no earlier than nowUTC minus this bound, so a
-	// node clock behind the hub's refuses earlier, never later.
+	// the frame as arriving as late as nowUTC plus this bound, so a node clock
+	// behind the hub's refuses earlier, never later.
 	ladderActBeforeClockBound = 2 * time.Minute
 
 	// ladderActBeforeMaxMS bounds the wire value to a time exactly
@@ -153,7 +153,7 @@ func (client *HubClient) ladderActBeforeExpired(args nodeLadderCloseArgs) bool {
 	if !ok {
 		return true
 	}
-	return !client.nowUTC().Add(-bound).Before(time.UnixMilli(*args.ActBeforeMS))
+	return !client.nowUTC().Add(bound).Before(time.UnixMilli(*args.ActBeforeMS))
 }
 
 type nodeLadderCloseResult struct {

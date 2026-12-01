@@ -779,8 +779,9 @@ before the cutoff is considered, so a replay from before the cutoff still
 answers after it, and a record left `closing` settles to `unknown`. A new
 execution is gated at its final first-close admission: after the last blocking
 guard, with the job's ownership lock held, and immediately before the pane-close
-runner. The comparison uses `nowUTC()` minus the named conservative lag bound,
-so equality and anything later refuse; the refusal uses the ordinary result
+runner. The comparison adds the named conservative lag bound to `nowUTC()`, so a
+node whose clock may lag the hub refuses early, never late: equality and
+anything later refuse. The refusal uses the ordinary result
 envelope (`state: refused`, `reason: act_before_passed`) and closes nothing.
 When no usable bound is configured the node declines timed admission the same
 way instead of falling back to an untimed close.

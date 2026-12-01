@@ -107,8 +107,8 @@ func TestNodeLadderCloseDeadlineWireFixtures(t *testing.T) {
 	}
 }
 
-// At equality with nowUTC minus the bound the final gate refuses before the
-// runner; one millisecond earlier it passes and the pane closes once.
+// At equality with nowUTC plus the bound the final gate refuses before the
+// runner; one millisecond later it passes and the pane closes once.
 func TestNodeLadderCloseDeadlineEqualityRefuses(t *testing.T) {
 	root := t.TempDir()
 	fake := idlePaneHerdr()
@@ -116,7 +116,7 @@ func TestNodeLadderCloseDeadlineEqualityRefuses(t *testing.T) {
 	clock.set(ladderTestBase)
 	client := ladderNode(t, fake, root)
 	client.now = clock.now
-	atEquality := ladderTestBase.Add(-ladderActBeforeClockBound)
+	atEquality := ladderTestBase.Add(ladderActBeforeClockBound)
 	result, code := nodeRun(t, client, nodeCommandLadderClose, ladderTimedArgs(ladderRequest, atEquality))
 	if code != "" || result["state"] != nodeLadderRefused || result["reason"] != ladderDeadlinePassed {
 		t.Fatalf("equality code=%q result=%v", code, result)
@@ -148,14 +148,14 @@ func TestNodeLadderCloseDeadlineClockStepsAtFinalGuard(t *testing.T) {
 	base := fake.run
 	clock := &ladderTestClock{}
 	clock.set(ladderTestBase)
-	cutoff := ladderTestBase.Add(-ladderActBeforeClockBound).Add(time.Minute)
+	cutoff := ladderTestBase.Add(ladderActBeforeClockBound).Add(time.Minute)
 	client := ladderNode(t, fake, root)
 	client.now = clock.now
 	client.nodeHerdr = func(ctx context.Context, args ...string) ([]byte, error) {
 		if len(args) >= 2 && args[0] == "pane" && args[1] == "read" {
 			// Simulated latency: the final guards ran while the wall clock
-			// advanced past the cutoff plus the lag bound.
-			clock.set(cutoff.Add(ladderActBeforeClockBound))
+			// advanced to the cutoff's refusal point (cutoff minus the bound).
+			clock.set(cutoff.Add(-ladderActBeforeClockBound))
 		}
 		return base(ctx, args...)
 	}
@@ -178,7 +178,7 @@ func TestNodeLadderCloseDeadlineQueuedFrameIsRefused(t *testing.T) {
 	clock.set(ladderTestBase)
 	client := ladderNode(t, fake, root)
 	client.now = clock.now
-	cutoff := ladderTestBase.Add(-ladderActBeforeClockBound).Add(time.Minute)
+	cutoff := ladderTestBase.Add(ladderActBeforeClockBound).Add(time.Minute)
 	raw, err := json.Marshal(ladderTimedArgs(ladderRequest, cutoff))
 	if err != nil {
 		t.Fatal(err)
@@ -194,7 +194,7 @@ func TestNodeLadderCloseDeadlineQueuedFrameIsRefused(t *testing.T) {
 	// Simulated node queueing: the command waits on the acting lock while the
 	// clock passes the cutoff.
 	time.Sleep(20 * time.Millisecond)
-	clock.set(cutoff.Add(ladderActBeforeClockBound))
+	clock.set(cutoff.Add(-ladderActBeforeClockBound))
 	client.nodeCommandMu.Unlock()
 	<-done
 	encoded, err := json.Marshal(result)
@@ -260,24 +260,22 @@ func TestNodeLadderCloseDeadlineSettlesRecoveredClosing(t *testing.T) {
 	}
 }
 
-// The gate subtracts the clock-lag bound. The same cutoff refuses under the
-// production bound and passes under a wider one, so dropping the bound from
-// the comparison is observable.
+// The gate adds the clock-lag bound, so a wider bound refuses earlier. The same
+// cutoff passes under the production bound and refuses under a wider one, so
+// dropping the bound from the comparison is observable.
 func TestNodeLadderCloseDeadlineUsesTheClockBound(t *testing.T) {
 	clock := &ladderTestClock{}
 	clock.set(ladderTestBase)
-	cutoff := ladderTestBase.Add(-10 * time.Minute)
+	cutoff := ladderTestBase.Add(30 * time.Minute)
 
 	defaultRoot := t.TempDir()
 	defaultFake := idlePaneHerdr()
 	defaultClient := ladderNode(t, defaultFake, defaultRoot)
 	defaultClient.now = clock.now
 	result, code := nodeRun(t, defaultClient, nodeCommandLadderClose, ladderTimedArgs(ladderRequest, cutoff))
-	if code != "" || result["state"] != nodeLadderRefused || result["reason"] != ladderDeadlinePassed {
-		t.Fatalf("production bound code=%q result=%v", code, result)
-	}
-	if defaultFake.called("pane", "close") != 0 {
-		t.Fatalf("production bound closed: %v", defaultFake.calls)
+	wantLadder(t, result, code, nodeLadderClosed, false)
+	if defaultFake.called("pane", "close") != 1 {
+		t.Fatalf("production bound did not close: %v", defaultFake.calls)
 	}
 
 	wideRoot := t.TempDir()
@@ -286,9 +284,11 @@ func TestNodeLadderCloseDeadlineUsesTheClockBound(t *testing.T) {
 	wideClient.now = clock.now
 	wideClient.ladderClockBound = func() (time.Duration, bool) { return time.Hour, true }
 	result, code = nodeRun(t, wideClient, nodeCommandLadderClose, ladderTimedArgs(ladderRequest, cutoff))
-	wantLadder(t, result, code, nodeLadderClosed, false)
-	if wideFake.called("pane", "close") != 1 {
-		t.Fatalf("wide bound did not close: %v", wideFake.calls)
+	if code != "" || result["state"] != nodeLadderRefused || result["reason"] != ladderDeadlinePassed {
+		t.Fatalf("wide bound code=%q result=%v", code, result)
+	}
+	if wideFake.called("pane", "close") != 0 {
+		t.Fatalf("wide bound closed: %v", wideFake.calls)
 	}
 }
 
