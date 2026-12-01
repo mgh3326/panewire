@@ -132,17 +132,17 @@ func (h *HubServer) observeReleaseOrder(store releaseActivationStore, p Activati
 			Action: releaseCommandConfirm, Permit: p, Version: health.Version, HealthID: health.HealthID,
 		}, func() bool { return h.releaseFreshRosterLocked(p, roster, health.Version) })
 	}
+	receipt := result.Receipt
+	requiresRoster := receipt.Event == "node.release.installed" || receipt.Event == "node.release.rolled_back"
 	h.mu.Lock()
 	current := h.nodes[p.Order.Machine]
 	if current == nil || current != node || current.state != "connected" {
 		h.mu.Unlock()
 		return
 	}
-	if result.Receipt.Event == "node.release.installed" || result.Receipt.Event == "node.release.rolled_back" {
-		if !h.releaseFreshRosterLocked(p, roster, result.Receipt.Version) {
-			h.mu.Unlock()
-			return
-		}
+	if requiresRoster && !h.releaseFreshRosterLocked(p, roster, receipt.Version) {
+		h.mu.Unlock()
+		return
 	}
 	peer := releasePermitPeer{
 		Machine: current.machineID, Session: session, Version: current.remoteMeta["version"],
@@ -154,10 +154,20 @@ func (h *HubServer) observeReleaseOrder(store releaseActivationStore, p Activati
 			return
 		}
 	}
-	if !result.Receipt.Sealed && releaseIntermediateEvent(result) {
-		_ = store.queueReleaseEvent(result.Receipt)
+	if !receipt.Sealed && releaseIntermediateEvent(result) {
+		_ = store.queueReleaseEvent(receipt)
 	}
-	_, _ = store.settle(result.Receipt, peer)
+	if receipt.Sealed && requiresRoster {
+		// History writes can take long enough for a new hello or disconnect.
+		// Keep the live roster stable from the final check through settlement.
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.nodes[p.Order.Machine] != current || !h.releaseFreshRosterLocked(p, roster, receipt.Version) {
+			return
+		}
+		peer.ObservedAt = h.now().UTC()
+	}
+	_, _ = store.settle(receipt, peer)
 }
 
 func releaseIntermediateEvent(result releaseCommandResult) bool {

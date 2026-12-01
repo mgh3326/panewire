@@ -575,3 +575,107 @@ func TestReleaseEventWritesDoNotHoldHubMutex(t *testing.T) {
 		t.Fatal("history or settlement event write held the hub mutex")
 	}
 }
+
+func TestReleaseRosterChangeDuringHistoryKeepsPermitOccupied(t *testing.T) {
+	hub, err := NewHubServer(HubServerConfig{Tokens: map[string]string{
+		"operator": t14OperatorToken, "machine-a": "node-token", "machine-b": "node-token",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hub.Close() })
+	server := httptest.NewServer(hub.Handler())
+	t.Cleanup(server.Close)
+
+	p := testReleaseActivationPermit("machine-a", "attempt-a")
+	p.GrantedAt = time.Now().Add(-time.Second)
+	p.Machines, p.Sessions = "machine-a,machine-b", p.Session+",original-secondary"
+	primary := t14Node(t, hub, server, false)
+	secondary := t14NamedNode(t, hub, server, "machine-b", false, false)
+	register := func(conn *websocket.Conn, machine, version string) {
+		t.Helper()
+		if err := wsjson.Write(t.Context(), conn, map[string]any{
+			"type": "hello", "machine_id": machine, "version": version,
+			"capabilities": []string{nodeReleaseCapability},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, time.Second, "node hello recorded at "+version, func() bool {
+			hub.mu.Lock()
+			defer hub.mu.Unlock()
+			node := hub.nodes[machine]
+			return node != nil && node.state == "connected" && node.remoteMeta["version"] == version
+		})
+	}
+	register(primary, p.Order.Machine, p.Order.Release)
+	register(secondary, "machine-b", p.Order.Release)
+
+	store, err := openReleaseActivationStore(filepath.Join(t.TempDir(), "permit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.reserve(p); err != nil {
+		t.Fatal(err)
+	}
+	staging := make(chan struct{})
+	resume := make(chan struct{})
+	defer func() {
+		select {
+		case <-resume:
+		default:
+			close(resume)
+		}
+	}()
+	store.beforeEventWrite = func() {
+		select {
+		case <-staging:
+		default:
+			close(staging)
+			<-resume
+		}
+	}
+	result := releaseWireResult(p, "terminal", "node.release.installed", p.Order.Release, 2, true)
+	result.Events = []releasePermitReceipt{releaseWireResult(p, "trial", "node.release.trial_started", "", 1, false).Receipt}
+	observe := func() <-chan struct{} {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			hub.observeReleaseOrder(store, p, false, nil)
+		}()
+		command := nodeCommandRead(t, primary)
+		nodeCommandReplyTo(t, primary, command, map[string]any{"result": result})
+		return done
+	}
+	await := func(signal <-chan struct{}, label string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		select {
+		case <-signal:
+		case <-ctx.Done():
+			t.Fatal(label)
+		}
+	}
+
+	done := observe()
+	await(staging, "hub did not start staging the release history")
+	register(secondary, "machine-b", p.Incumbent)
+	close(resume)
+	await(done, "release observation did not complete")
+	other := testReleaseActivationPermit("machine-c", "attempt-b")
+	if err := store.reserve(other); !errors.Is(err, errReleasePermitBusy) {
+		t.Fatalf("changed roster freed the fleet permit: reserve returned %v", err)
+	}
+	var published []string
+	store.drainReleaseEvents(func(event releasePermitReceipt) { published = append(published, event.Event) })
+	if !slices.Equal(published, []string{"node.release.trial_started"}) {
+		t.Fatalf("changed roster published an unauthorized outcome: %v", published)
+	}
+
+	register(secondary, "machine-b", p.Order.Release)
+	await(observe(), "release observation did not complete with the restored roster")
+	if err := store.reserve(other); err != nil {
+		t.Fatalf("restored roster did not free the fleet permit: %v", err)
+	}
+}
