@@ -107,7 +107,10 @@ func darwinReleaseExecutableMatches(ctx context.Context, expected os.FileInfo) (
 	if err != nil {
 		return false, err
 	}
-	canonical, _ := filepath.EvalSymlinks(image)
+	canonical, err := darwinReleaseVnodePath(image)
+	if err != nil || canonical == "" {
+		canonical, _ = filepath.EvalSymlinks(image)
+	}
 	ctx, cancel := context.WithTimeout(ctx, releaseObserveLimit)
 	defer cancel()
 	out, err := runReleaseManager(ctx, "/usr/sbin/lsof", "-nP", "-a", "-p", strconv.Itoa(os.Getpid()), "-d", "txt", "-F", "fDin")

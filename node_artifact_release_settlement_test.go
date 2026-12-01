@@ -18,23 +18,31 @@ const (
 )
 
 func TestReleaseStatusChecksRunningImageAfterReplacement(t *testing.T) {
-	testReleaseStatusWithRunningImage(t, "incumbent", true)
+	testReleaseStatusWithRunningImage(t, "incumbent", "incumbent", true)
 }
 
 func TestReleaseStatusSettlesRunningImageInNonASCIIPath(t *testing.T) {
 	t.Run("unicode", func(t *testing.T) {
-		testReleaseStatusWithRunningImage(t, filepath.Join("릴리스", "incumbent"), false)
+		path := filepath.Join("릴리스", "incumbent")
+		testReleaseStatusWithRunningImage(t, path, path, false)
 	})
 	t.Run("literal_escape", func(t *testing.T) {
-		testReleaseStatusWithRunningImage(t, filepath.Join("릴리스\\xeb\t", "incumbent"), false)
+		path := filepath.Join("릴리스\\xeb\t", "incumbent")
+		testReleaseStatusWithRunningImage(t, path, path, false)
 	})
 }
 
-func testReleaseStatusWithRunningImage(t *testing.T, selected string, replace bool) {
+func TestReleaseStatusSettlesAPFSNormalizationAlias(t *testing.T) {
+	stored := filepath.Join("caf\u00e9", "incumbent")
+	selected := filepath.Join("cafe\u0301", "incumbent")
+	testReleaseStatusWithRunningImage(t, stored, selected, false)
+}
+
+func testReleaseStatusWithRunningImage(t *testing.T, stored, selected string, replace bool) {
 	t.Helper()
 	store, _ := releaseArtifactTestStore(t)
 	ready := filepath.Join(store.root, "started")
-	incumbent := filepath.Join(store.root, selected)
+	incumbent := filepath.Join(store.root, stored)
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -45,10 +53,20 @@ func testReleaseStatusWithRunningImage(t *testing.T, selected string, replace bo
 	if err := os.Link(self, incumbent); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(selected, filepath.Join(store.root, releaseHostSelector)); err != nil {
+	selector := filepath.Join(store.root, releaseHostSelector)
+	if err := os.Symlink(selected, selector); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(t.Context(), incumbent, "-test.run=^TestReleaseRunningImageFixtureChild$")
+	launch := incumbent
+	if stored != selected {
+		if _, err := os.Stat(selector); os.IsNotExist(err) {
+			t.Skip("fixture volume does not resolve equivalent Unicode path spellings")
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		launch = selector
+	}
+	cmd := exec.CommandContext(t.Context(), launch, "-test.run=^TestReleaseRunningImageFixtureChild$")
 	cmd.Env = append(cmd.Environ(), releaseImageFixtureReady+"="+ready,
 		releaseImageFixtureReplace+"="+strconv.FormatBool(replace), nodeReleaseConfigEnv+"="+writeReleaseDisabledConfig(t, store.root))
 	var output bytes.Buffer
