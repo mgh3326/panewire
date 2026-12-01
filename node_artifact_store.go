@@ -51,6 +51,30 @@ func artifactLegacyGit(ctx context.Context, dir string, args ...string) (string,
 	return artifactGit(ctx, dir, append(options, args...)...)
 }
 
+func (a *nodeArtifact) rawLegacyOrigin(ctx context.Context) (string, error) {
+	values, err := artifactLegacyGit(ctx, a.directory(), "config", "--includes", "--null", "--get-all", "remote.origin.url")
+	if err != nil {
+		return "", err
+	}
+	urls := strings.Split(strings.TrimSuffix(values, "\x00"), "\x00")
+	if len(urls) == 1 {
+		return urls[0], nil
+	}
+	// Select the raw URL with the installed Git's URL ordering and reset
+	// semantics, without loading the legacy checkout's rewrite rules.
+	const remote = "panewire-origin"
+	args := make([]string, 0, len(urls)*2+3)
+	for _, url := range urls {
+		args = append(args, "-c", "remote."+remote+".url="+url)
+	}
+	args = append(args, "ls-remote", "--get-url", remote)
+	ctx, cancel := context.WithTimeout(ctx, artifactGitTimeout)
+	defer cancel()
+	cmd := artifactScratchGit(ctx, a.store, nil, args...)
+	cmd.Env = append(cmd.Env, "GIT_CEILING_DIRECTORIES="+filepath.Dir(a.store))
+	return artifactGitCommandOutput(cmd)
+}
+
 func (a *nodeArtifact) legacyHead(ctx context.Context) string {
 	head, err := artifactLegacyGit(ctx, a.directory(), "rev-parse", "--verify", "HEAD")
 	if err != nil || !artifactHeadPattern.MatchString(head) {
@@ -303,19 +327,32 @@ func (a *nodeArtifact) checkArtifactAdoption(ctx context.Context, intent artifac
 	}
 	// Ask Git for the same effective URL used by the legacy probe, including
 	// URL resets and rewrites scoped to the legacy Git directory.
-	origin, err := artifactLegacyGit(ctx, dir, "remote", "get-url", "origin")
+	origin, err := artifactLegacyGit(ctx, dir, "ls-remote", "--get-url", "origin")
 	if err != nil || origin == "" {
 		return "failed"
 	}
 	if !filepath.IsAbs(origin) && !strings.Contains(origin, ":") {
 		origin = filepath.Join(dir, origin)
 	}
-	if err := a.prepareStore(ctx, origin, intent.Previous); err != nil {
+	raw, err := a.rawLegacyOrigin(ctx)
+	if err != nil || raw == "" {
+		return artifactUnsupportedConfig
+	}
+	// Keeping the configured URL preserves conditional transport settings
+	// and lets Git apply global rewrites once per request.
+	if err := a.prepareStore(ctx, raw, intent.Previous); err != nil {
 		return "failed"
 	}
-	// The store has its own config context. Refuse before fetch if another
-	// URL or a second rewrite would send it to a different endpoint.
-	storeOrigin, err := a.storeGit(ctx, "remote", "get-url", "origin")
+	storeOrigin, err := a.storeGit(ctx, "ls-remote", "--get-url", "origin")
+	if err == nil && storeOrigin == origin {
+		return ""
+	}
+	// A relative origin or checkout-specific rewrite may need the resolved
+	// URL. Verify it in the store's configuration before fetching.
+	if _, err := a.storeGit(ctx, "config", "--local", "remote.origin.url", origin); err != nil {
+		return "failed"
+	}
+	storeOrigin, err = a.storeGit(ctx, "ls-remote", "--get-url", "origin")
 	if err != nil || storeOrigin != origin {
 		return artifactUnsupportedConfig
 	}

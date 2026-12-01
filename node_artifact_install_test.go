@@ -1607,10 +1607,23 @@ func TestArtifactAdoptionUsesFirstOriginURL(t *testing.T) {
 
 func TestArtifactAdoptionHonorsOriginURLReset(t *testing.T) {
 	f := newArtifactFixture(t)
-	f.git(f.clone, "config", "--local", "--replace-all", "remote.origin.url", filepath.Join(t.TempDir(), "retired"))
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	first := filepath.Join(t.TempDir(), "first")
+	f.git(f.origin, "clone", "--bare", f.origin, first)
+	f.git(f.clone, "config", "--local", "--replace-all", "remote.origin.url", first)
 	f.git(f.clone, "config", "--local", "--add", "remote.origin.url", "")
 	f.git(f.clone, "config", "--local", "--add", "remote.origin.url", f.origin)
-	assertArtifactAdoptionUsesProbedOrigin(t, f)
+	// Both endpoints serve the head. Some Git versions honor the reset and
+	// some retain the first URL, so compare against the installed Git.
+	want := f.git(f.clone, "ls-remote", "--get-url", "origin")
+	if want != first && want != f.origin {
+		t.Fatalf("Git resolved an unexpected origin: %q", want)
+	}
+	assertArtifactAdoptionOfTarget(t, f, target)
+	if got := f.git(f.artifact().store, "--git-dir=repo.git", "config", "--local", "--get", "remote.origin.url"); got != want {
+		t.Fatalf("store origin %q, want the URL selected by Git %q", got, want)
+	}
 }
 
 func TestArtifactAdoptionUsesCheckoutScopedOriginRewrite(t *testing.T) {
@@ -1625,10 +1638,52 @@ func TestArtifactAdoptionUsesCheckoutScopedOriginRewrite(t *testing.T) {
 	assertArtifactAdoptionUsesProbedOrigin(t, f)
 }
 
+func TestArtifactAdoptionUsesGlobalOnlyOrigin(t *testing.T) {
+	f := newArtifactFixture(t)
+	t.Setenv("HOME", t.TempDir())
+	f.git(f.clone, "config", "--local", "--remove-section", "remote.origin")
+	f.git(f.clone, "config", "--global", "remote.origin.url", f.origin)
+	assertArtifactAdoptionUsesProbedOrigin(t, f)
+}
+
+func TestArtifactAdoptionPreservesSingleOriginRewrite(t *testing.T) {
+	f := newArtifactFixture(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	alias := filepath.Join(home, "alias")
+	f.git(f.clone, "remote", "set-url", "origin", alias)
+	f.git(f.clone, "config", "--global", "url."+f.origin+".insteadOf", alias)
+	f.git(f.clone, "config", "--global", "url."+filepath.Join(home, "unreachable")+".insteadOf", f.origin)
+	assertArtifactAdoptionUsesProbedOrigin(t, f)
+	if raw := f.git(f.artifact().store, "--git-dir=repo.git", "config", "--local", "--get", "remote.origin.url"); raw != alias {
+		t.Fatalf("store origin lost the raw alias: %q", raw)
+	}
+}
+
+func TestArtifactAdoptionPreservesOriginConditionalTransport(t *testing.T) {
+	f := newArtifactFixture(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	helper := artifactFixtureSSH(t, f)
+	alias := "ssh://alias.invalid/repo"
+	origin := "ssh://endpoint.invalid/repo"
+	config := filepath.Join(home, "transport-config")
+	f.git(f.clone, "remote", "set-url", "origin", alias)
+	f.git(f.clone, "config", "--file", config, "url."+origin+".insteadOf", alias)
+	f.git(f.clone, "config", "--file", config, "core.sshCommand", helper)
+	f.git(f.clone, "config", "--global", "includeIf.hasconfig:remote.*.url:"+alias+".path", config)
+	assertArtifactAdoptionUsesProbedOrigin(t, f)
+}
+
 func assertArtifactAdoptionUsesProbedOrigin(t *testing.T, f *artifactFixture) {
 	t.Helper()
 	f.write(f.origin, "release", "target")
 	target := f.commit("target")
+	assertArtifactAdoptionOfTarget(t, f, target)
+}
+
+func assertArtifactAdoptionOfTarget(t *testing.T, f *artifactFixture, target string) {
+	t.Helper()
 	f.client.probeArtifacts(t.Context())
 	if reports := f.client.artifactReports(); len(reports) != 1 || reports[0].RemoteHead != target {
 		t.Fatalf("legacy origin did not advertise the release: %+v", reports)
@@ -1642,19 +1697,7 @@ func TestArtifactLocalTransportRefusalIsRetryable(t *testing.T) {
 	f := newArtifactFixture(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	bin := t.TempDir()
-	helper := filepath.Join(bin, "legacy-ssh")
-	// These helpers provide a real local Git object exchange without
-	// dialing any hostname.
-	f.write(bin, "legacy-ssh", "#!/bin/sh\nexec git-upload-pack '"+strings.ReplaceAll(f.origin, "'", "'\"'\"'")+"'\n")
-	f.write(bin, "ssh", "#!/bin/sh\nexit 27\n")
-	for _, name := range []string{helper, filepath.Join(bin, "ssh")} {
-		if err := os.Chmod(name, 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	f.git(f.clone, "config", "--global", "ssh.variant", "simple")
+	helper := artifactFixtureSSH(t, f)
 	f.git(f.clone, "remote", "set-url", "origin", "ssh://fixture.invalid/repo")
 	f.git(f.clone, "config", "--local", "core.sshCommand", helper)
 	f.write(f.origin, "release", "target")
@@ -1673,4 +1716,22 @@ func TestArtifactLocalTransportRefusalIsRetryable(t *testing.T) {
 	if r := f.install(target); r.State != "installed" || r.InstalledHead != target {
 		t.Fatalf("same release did not retry with global transport: %+v", r)
 	}
+}
+
+func artifactFixtureSSH(t *testing.T, f *artifactFixture) string {
+	t.Helper()
+	bin := t.TempDir()
+	helper := filepath.Join(bin, "legacy-ssh")
+	// These helpers provide a real local Git object exchange without
+	// dialing any hostname.
+	f.write(bin, "legacy-ssh", "#!/bin/sh\nexec git-upload-pack '"+strings.ReplaceAll(f.origin, "'", "'\"'\"'")+"'\n")
+	f.write(bin, "ssh", "#!/bin/sh\nexit 27\n")
+	for _, name := range []string{helper, filepath.Join(bin, "ssh")} {
+		if err := os.Chmod(name, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	f.git(f.clone, "config", "--global", "ssh.variant", "simple")
+	return helper
 }
