@@ -124,7 +124,7 @@ func (h *HubServer) orderArtifacts() {
 			target := h.artifactTargets[r.Artifact]
 			key := hubArtifactOrderKey{machine, r.Artifact}
 			last := h.artifactOrders[key]
-			if holds[r.Artifact] || target == nil || r.InstalledHead == "" || r.InstalledHead == target.head || r.AttemptedHead == target.head || last.head == target.head || last.inFlight {
+			if holds[r.Artifact] || r.State == artifactHeldTrackedChanged || target == nil || r.InstalledHead == "" || r.InstalledHead == target.head || r.AttemptedHead == target.head || last.head == target.head || last.inFlight {
 				continue
 			}
 			h.artifactOrders[key] = hubArtifactOrder{head: target.head, inFlight: true}
@@ -141,7 +141,7 @@ func (h *HubServer) sendArtifactOrder(key hubArtifactOrderKey, head string) {
 		return record != nil && record.state == "connected" && record.capabilities[artifactInstallCapability] &&
 			h.artifactTargets[key.artifact].head == head &&
 			slices.ContainsFunc(record.artifactReports, func(r artifactReport) bool {
-				return r.Artifact == key.artifact && r.InstalledHead != "" && r.InstalledHead != head && r.AttemptedHead != head
+				return r.Artifact == key.artifact && r.State != artifactHeldTrackedChanged && r.InstalledHead != "" && r.InstalledHead != head && r.AttemptedHead != head
 			})
 	})
 	cancel()

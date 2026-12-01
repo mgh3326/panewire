@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,11 +17,12 @@ import (
 type artifactInstallPhase string
 
 const (
-	artifactPrepared        artifactInstallPhase = "prepared"
-	artifactTargetStarted   artifactInstallPhase = "target_started"
-	artifactTargetRecorded  artifactInstallPhase = "target_recorded"
-	artifactRollbackStarted artifactInstallPhase = "rollback_started"
-	artifactCompleted       artifactInstallPhase = "completed"
+	artifactPrepared         artifactInstallPhase = "prepared"
+	artifactTargetStarted    artifactInstallPhase = "target_started"
+	artifactTargetRecorded   artifactInstallPhase = "target_recorded"
+	artifactRollbackStarted  artifactInstallPhase = "rollback_started"
+	artifactRollbackRecorded artifactInstallPhase = "rollback_recorded"
+	artifactCompleted        artifactInstallPhase = "completed"
 )
 
 type artifactInstallIntent struct {
@@ -32,6 +34,7 @@ type artifactInstallIntent struct {
 	Target       string               `json:"target"`
 	Phase        artifactInstallPhase `json:"phase,omitempty"`
 	InstallRC    *int                 `json:"install_rc,omitempty"`
+	RollbackRC   *int                 `json:"rollback_rc,omitempty"`
 	InstallState string               `json:"install_state,omitempty"`
 	Outcome      *artifactReport      `json:"outcome,omitempty"`
 }
@@ -221,6 +224,11 @@ func (a *nodeArtifact) recoverInstall(ctx context.Context, name string, now time
 			return r
 		}
 		return a.rollbackInstall(ctx, intent, r)
+	case artifactRollbackRecorded:
+		if intent.InstallRC == nil || intent.RollbackRC == nil {
+			return r
+		}
+		return a.finishRollbackResult(ctx, intent, r)
 	case artifactCompleted:
 		if intent.Outcome != nil && intent.Outcome.Artifact == name &&
 			intent.Outcome.InstalledHead == r.InstalledHead && intent.Outcome.AttemptedHead == intent.Target &&
@@ -347,10 +355,14 @@ func (a *nodeArtifact) finishInstall(ctx context.Context, intent artifactInstall
 
 func (a *nodeArtifact) finishTargetResult(ctx context.Context, intent artifactInstallIntent, r artifactReport, success string) artifactReport {
 	r.InstallRC = intent.InstallRC
+	if !a.checkTrackedAfterHook(ctx, &r) {
+		return r
+	}
 	if *intent.InstallRC != 0 {
 		return a.rollbackInstall(ctx, intent, r)
 	}
 	if r.InstalledHead != intent.Target || !a.artifactStillAt(ctx, intent.Ref, intent.Target) {
+		r.InstalledHead = a.head(ctx)
 		r.State = "refused:unexpected_head"
 		return r
 	}
@@ -368,6 +380,27 @@ func (a *nodeArtifact) finishTargetResult(ctx context.Context, intent artifactIn
 	return a.publishCompletedArtifact(intent, r)
 }
 
+// The tracked index and worktree are both checked. A returned hook does
+// not establish ownership of any tracked change.
+func (a *nodeArtifact) checkTrackedAfterHook(ctx context.Context, r *artifactReport) bool {
+	status, err := artifactGit(ctx, a.spec.Dir, "status", "--porcelain=v1", "-z", "--untracked-files=no", "--no-renames")
+	if err != nil {
+		return false
+	}
+	if status == "" {
+		return true
+	}
+	for _, row := range strings.Split(status, "\x00") {
+		if len(row) > 3 && len(r.ChangedPaths) < artifactChangedPathLimit {
+			r.ChangedPaths = append(r.ChangedPaths, artifactChangedPath(row[3:]))
+		}
+	}
+	if len(r.ChangedPaths) != 0 {
+		r.State = artifactHeldTrackedChanged
+	}
+	return false
+}
+
 func (a *nodeArtifact) artifactStillAt(ctx context.Context, ref, head string) bool {
 	branch, err := artifactGit(ctx, a.spec.Dir, "symbolic-ref", "-q", "HEAD")
 	return err == nil && branch == ref && a.head(ctx) == head
@@ -379,8 +412,7 @@ func (a *nodeArtifact) rollbackInstall(ctx context.Context, intent artifactInsta
 	if !a.artifactStillAt(ctx, intent.Ref, r.InstalledHead) {
 		return r
 	}
-	status, err := artifactGit(ctx, a.spec.Dir, "status", "--porcelain", "--untracked-files=no")
-	if err != nil || status != "" {
+	if !a.checkTrackedAfterHook(ctx, &r) {
 		return r
 	}
 	output, err := a.artifactOutputDir(ctx, intent, "rollback")
@@ -403,7 +435,24 @@ func (a *nodeArtifact) rollbackInstall(ctx context.Context, intent artifactInsta
 	r.InstalledHead = intent.Previous
 	rc := a.postInstall(ctx, output)
 	r.RollbackRC = &rc
-	if ctx.Err() != nil || !a.artifactStillAt(ctx, intent.Ref, intent.Previous) {
+	if ctx.Err() != nil {
+		return r
+	}
+	intent.Phase, intent.RollbackRC = artifactRollbackRecorded, &rc
+	if !a.checkpoint(intent) {
+		a.pendingCheckpoint = &intent
+		return r
+	}
+	return a.finishRollbackResult(ctx, intent, r)
+}
+
+func (a *nodeArtifact) finishRollbackResult(ctx context.Context, intent artifactInstallIntent, r artifactReport) artifactReport {
+	r.InstallRC, r.RollbackRC = intent.InstallRC, intent.RollbackRC
+	r.State = "rollback_failed"
+	if !a.checkTrackedAfterHook(ctx, &r) {
+		return r
+	}
+	if !a.artifactStillAt(ctx, intent.Ref, intent.Previous) {
 		r.InstalledHead = a.head(ctx)
 		return r
 	}

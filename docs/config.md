@@ -2218,12 +2218,19 @@ records each phase and saves the install result before generating the
 notice. The completed outcome belongs to one attempt, checkout, branch,
 and pair of heads.
 
-The installer runs from the configured checkout. Write attempt-specific
-output to the absolute path in `PANEWIRE_ARTIFACT_OUTPUT_DIR`, under the
-worktree's private Git metadata. The node provisions separate target and
-rollback directories before it fast-forwards. An interrupted hook can run
-again in its phase's directory, so it must be safe to retry. Recovery protects tracked
-and staged work and leaves noncolliding untracked files in place. When
+The installer runs from the configured checkout. The `post_install`
+command must leave tracked files unchanged. It may write to the absolute
+path in `PANEWIRE_ARTIFACT_OUTPUT_DIR`, under the worktree's private Git
+metadata, and to paths outside the checkout. If the hook leaves tracked
+changes, the node reports `held:tracked_changed` with a bounded list of
+path names. It leaves the checkout in place and the hub stops ordering
+that artifact on that node. Clear the tracked changes to let the next
+probe resume the recorded attempt.
+
+The node provisions separate target and rollback directories before it
+fast-forwards. An interrupted hook can run again in its phase's directory,
+so it must be safe to retry. Recovery protects tracked and staged work
+and leaves noncolliding untracked files in place. When
 the rollback installer returns at the previous head, the node records
 both exit codes and retires the intent even if the rollback code is
 nonzero.

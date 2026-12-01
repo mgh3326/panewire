@@ -623,7 +623,7 @@ func TestArtifactRollbackPreservesStagedOnlyOperatorChange(t *testing.T) {
 	if head := f.git(f.clone, "rev-parse", "HEAD"); head != target || f.git(f.clone, "show", ":install.sh") != "echo staged-only" {
 		t.Fatalf("rollback lost an operator's staged-only change (HEAD %s)", head)
 	}
-	if reports := f.client.artifactReports(); len(reports) != 1 || reports[0].State != "rollback_failed" {
+	if reports := f.client.artifactReports(); len(reports) != 1 || reports[0].State != "held:tracked_changed" {
 		t.Fatalf("rollback refusal: %+v", reports)
 	}
 }
@@ -715,5 +715,42 @@ sh install.sh`
 	marker, err := os.ReadFile(filepath.Join(f.clone, "installed"))
 	if report.State != "rolled_back" || report.RollbackRC == nil || *report.RollbackRC != 0 || err != nil || string(marker) != "previous\n" {
 		t.Fatalf("rollback skipped previous hook after seeing target marker: report=%+v marker=%q (%v)", report, marker, err)
+	}
+}
+
+func TestArtifactHookCanWriteAttemptOutput(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "install.sh", "echo done > \"$PANEWIRE_ARTIFACT_OUTPUT_DIR/result\"\n")
+	target := f.commit("output only")
+	report := f.install(target)
+	if status := f.git(f.clone, "status", "--porcelain", "--untracked-files=all"); report.State != "installed" || status != "" {
+		t.Fatalf("attempt-owned output prevented installation: report=%+v status=%q", report, status)
+	}
+	matches, err := filepath.Glob(filepath.Join(f.clone, ".git", "panewire-artifact-output", "*", "target", "result"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("attempt output: %v (%v)", matches, err)
+	}
+}
+
+func TestArtifactRollbackHookTrackedChangeHoldsRecordedResult(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.client.artifacts["rstack"].spec.PostInstall = `if test -f target-only; then exit 7; fi
+echo restored > alpha/SKILL.md
+exit 5`
+	f.write(f.origin, "target-only", "target")
+	target := f.commit("target")
+	report := f.install(target)
+	if report.State != "held:tracked_changed" || report.InstalledHead != f.previous ||
+		strings.Join(artifactTestChangedPaths(t, report), ",") != "alpha/SKILL.md" || report.RollbackRC == nil || *report.RollbackRC != 5 {
+		t.Fatalf("rollback output did not hold the attempt: %+v", report)
+	}
+	f.git(f.clone, "restore", "--", "alpha/SKILL.md")
+	f.client.probeArtifacts(t.Context())
+	reports := f.client.artifactReports()
+	if len(reports) != 1 || reports[0].State != "rolled_back" || reports[0].RollbackRC == nil || *reports[0].RollbackRC != 5 {
+		t.Fatalf("cleared hold did not finalize the recorded rollback: %+v", reports)
+	}
+	if status := f.git(f.clone, "status", "--porcelain"); status != "" {
+		t.Fatalf("clearing hold reran the rollback hook: %s", status)
 	}
 }

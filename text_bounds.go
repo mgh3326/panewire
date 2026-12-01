@@ -193,3 +193,8 @@ func hasControlByte(s string) bool {
 	}
 	return false
 }
+
+// artifactChangedPath bounds one tracked path for the artifact report wire.
+func artifactChangedPath(path string) string {
+	return utf8PrefixWithin(strings.ToValidUTF8(path, "�"), 128)
+}

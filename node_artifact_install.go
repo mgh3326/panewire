@@ -28,6 +28,8 @@ const (
 	artifactProbeInterval      = 10 * time.Minute
 	artifactGitTimeout         = 20 * time.Second
 	artifactAncestorLimit      = 16
+	artifactHeldTrackedChanged = "held:tracked_changed"
+	artifactChangedPathLimit   = 8
 )
 
 var artifactHeadPattern = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
@@ -45,6 +47,7 @@ type artifactReport struct {
 	At            time.Time `json:"at"`
 	Previous      string    `json:"previous,omitempty"`
 	Ancestors     []string  `json:"ancestors,omitempty"`
+	ChangedPaths  []string  `json:"changed_paths,omitempty"`
 	Notice        string    `json:"notice,omitempty"`
 	InstallRC     *int      `json:"install_rc,omitempty"`
 	RollbackRC    *int      `json:"rollback_rc,omitempty"`
@@ -68,10 +71,18 @@ func validArtifactReport(r artifactReport) bool {
 			return false
 		}
 	}
+	if len(r.ChangedPaths) > artifactChangedPathLimit || (r.State == artifactHeldTrackedChanged) != (len(r.ChangedPaths) != 0) {
+		return false
+	}
+	for _, path := range r.ChangedPaths {
+		if path == "" || path != artifactChangedPath(path) || strings.ContainsRune(path, 0) {
+			return false
+		}
+	}
 	switch r.State {
 	case "installed", "recovered":
 		return r.InstalledHead != "" && r.Previous != "" && r.Notice != ""
-	case "ready", "failed", "refused:dirty", "refused:branch", "refused:not_fast_forward", "refused:busy", "refused:undeclared", "refused:unexpected_head", "rolled_back", "rollback_failed", "current":
+	case artifactHeldTrackedChanged, "ready", "failed", "refused:dirty", "refused:branch", "refused:not_fast_forward", "refused:busy", "refused:undeclared", "refused:unexpected_head", "rolled_back", "rollback_failed", "current":
 		return true
 	}
 	return false
