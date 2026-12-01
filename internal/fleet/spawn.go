@@ -1424,7 +1424,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	pane := ""
 	tab := ""
 	pool := ""
-	harnessSession := HarnessSession{Kind: seat.Kind, ID: "unknown", Source: "unavailable"}
+	var harnessSession HarnessSession
 	briefMayHaveBeenSent := false
 	// unstarted: the launch failed before a harness started in pane, so the
 	// pane has no agent record and its cleanup closes the tab this attempt made.
@@ -1451,7 +1451,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 				case agentStartCut:
 					closeErr = a.closeKilledAgentStart(cleanup, s, tab, pane, seat.Kind)
 				default:
-					closeErr = a.closeFailedSpawn(cleanup, s, pane, seat.Kind, harnessSession, briefMayHaveBeenSent)
+					closeErr = a.closeFailedSpawn(cleanup, s, pane, seat.Kind, harnessSession, briefMayHaveBeenSent, ErrorCode(err) == exitSubmitUnconfirmed)
 				}
 				if closeErr != nil {
 					retrySafe = false
@@ -1664,6 +1664,19 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 		_, unstarted = e.(unstartedError)
 		var cut agentStartCutError
 		agentStartCut = errors.As(e, &cut)
+		// Herdr can start Codex and return its own readiness timeout before
+		// the launch context expires. Let cleanup prove the created pane.
+		if seat.Kind == "codex" && strings.Contains(e.Error(), "timed out waiting for agent startup") {
+			harnessSession = FindHarnessSession(nil, pane, seat.Kind)
+		}
+		return a.launchBudgetSpent(launchCtx, ctx, e)
+	}
+	idleTimeout := landingIdleTimeout(seat.Kind, time.Duration(integer(a.Config.Local, "shell_ready_timeout_ms", 120000))*time.Millisecond)
+	idleDeadline := a.Now().Add(idleTimeout)
+	if e = a.waitAgentIdle(launchCtx, pane, idleTimeout); e != nil {
+		if trustErr := a.checkTrustPrompt(launchCtx, seat.Kind, pane, s.CWD); trustErr != nil {
+			e = trustErr
+		}
 		return a.launchBudgetSpent(launchCtx, ctx, e)
 	}
 	a.stage("launch", startedLaunch)
@@ -1681,7 +1694,17 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	if e != nil {
 		return e
 	}
-	initialScreen, e := a.sendBriefTracking(ctx, seat.Kind, pane, pointer, func() { briefMayHaveBeenSent = true })
+	var initialScreen string
+	markPossiblySent := func() { briefMayHaveBeenSent = true }
+	if seat.Kind == "codex" {
+		initialScreen, e = a.codexInitialScreen(launchCtx, s, launch, pane, idleDeadline, &harnessSession)
+		if e != nil {
+			return a.launchBudgetSpent(launchCtx, ctx, e)
+		}
+		e = a.submitInitialBrief(ctx, seat.Kind, pane, pointer, markPossiblySent)
+	} else {
+		initialScreen, e = a.sendBriefTracking(ctx, seat.Kind, pane, pointer, markPossiblySent)
+	}
 	if e != nil {
 		return e
 	}
