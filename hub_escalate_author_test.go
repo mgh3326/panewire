@@ -788,13 +788,16 @@ func TestEscalateAuthorRetryAfterAFailedRecordWrite(t *testing.T) {
 		t.Fatalf("result=%+v", result)
 	}
 	f.markLostFails, f.paneAbsent = false, true
+	// The first call's close ran and recorded the pane closed; the retry reads
+	// that same K verdict before the absent-pane path.
+	f.fenceAnswer = nodeLadderClosed
 	placed := placedAnywhere
 	result, commands := f.escalate(t, &placed)
 	if result.Code != "" || result.Job != "pw-task-55-l1" {
 		t.Fatalf("the retry must place the successor: %+v", result)
 	}
-	if ops := commandOps(commands); !slices.Equal(ops, []string{"agents.list", "job.mark_lost"}) {
-		t.Fatalf("an absent pane needs no close: %v", ops)
+	if ops := commandOps(commands); !slices.Equal(ops, []string{"agents.list", "pane.ladder_close_fence", "job.mark_lost"}) {
+		t.Fatalf("the bound retry must read its frozen verdict before the absent-pane path: %v", ops)
 	}
 }
 
@@ -1281,6 +1284,7 @@ func TestEscalateAuthorStagedReplayIgnoresChangedCatalogRung(t *testing.T) {
 		t.Fatalf("stage=%+v", result)
 	}
 	f.markLostFails, f.paneAbsent = false, true
+	f.fenceAnswer = nodeLadderClosed
 	request := f.request()
 	request.Profile, request.Effort = "opus", "high"
 	type answer struct {

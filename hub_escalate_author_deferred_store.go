@@ -135,6 +135,26 @@ func (s *laneInboxStore) noteLadderStageWithdrawal(ctx context.Context, tx *sql.
 	return nil
 }
 
+// noteLadderDeferralEnd writes a terminal owed outcome in the transaction that
+// releases its bound stage, so the release and the outcome commit together
+// (hk 7934). The original window stays; only the state and code change, and a
+// later pass retries the owner notice from the same row.
+func (s *laneInboxStore) noteLadderDeferralEnd(ctx context.Context, tx *sql.Tx, deferral ladderDeferral) error {
+	result, err := tx.ExecContext(ctx, s.q(`UPDATE ladder_deferred_steps SET state=?,final_code=?,reason=?,last_ms=? WHERE task_id=? AND pr=? AND job=? AND round=? AND state=?`),
+		ladderDeferralNotice, deferral.FinalCode, deferral.Reason, deferral.LastMS, deferral.TaskID, deferral.PR, deferral.Job, deferral.Round, ladderDeferralWaiting)
+	if err != nil {
+		return err
+	}
+	matched, err := s.dialect.rowsMatched(result)
+	if err != nil {
+		return err
+	}
+	if matched != 1 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
 // markLadderPrompted records that the commit-and-push line of this round reached
 // the node. It matches the round, so a line for a superseded request does not
 // mark the later one.

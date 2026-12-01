@@ -674,20 +674,23 @@ type HubServer struct {
 	ladderMu          sync.Mutex
 	ladderPlan        func(context.Context, fleet.Submission) error
 	ladderPRTransport http.RoundTripper
-	// ladderBeforeBind and ladderAfterBind are barriers around the ladder's
-	// first-bind boundary (hk 7934): a test runs a reassignment while capture
-	// is done or checks the transfer interlock once the binding is committed.
-	ladderBeforeBind  func()
-	ladderAfterBind   func()
-	heldLoop          map[string]*spawnHeldLoop
-	heldLoopOrder     lruIndex[string]
-	consultTimeout    time.Duration
-	staleAfter        time.Duration
-	keepaliveInterval time.Duration
-	gracePeriod       time.Duration
-	orphanGrace       time.Duration
-	alertObservations int
-	logger            *slog.Logger
+	// ladderBeforeBind, ladderAfterCapture and ladderAfterBind are barriers
+	// around the ladder's first close (hk 7934): a test runs a reassignment
+	// while capture is done, moves the clock past the cutoff, or checks the
+	// transfer interlock once the binding is committed.
+	ladderBeforeBind   func()
+	ladderAfterCapture func()
+	ladderAfterBind    func()
+	ladderBeforeFence  func()
+	heldLoop           map[string]*spawnHeldLoop
+	heldLoopOrder      lruIndex[string]
+	consultTimeout     time.Duration
+	staleAfter         time.Duration
+	keepaliveInterval  time.Duration
+	gracePeriod        time.Duration
+	orphanGrace        time.Duration
+	alertObservations  int
+	logger             *slog.Logger
 	// logFile is the optional --log-file sink; the hub owns it once the CLI
 	// constructor succeeds and Close releases it.
 	logFile *os.File

@@ -110,8 +110,8 @@ func TestLadderReconcilerEveryVerdictEveryCaller(t *testing.T) {
 		"none":            {{ambiguous, "pending"}, {ambiguous, "pending"}, {ambiguous, ""}, {ambiguous, ""}, {ambiguous, "pending"}},
 		nodeLadderUnknown: {{ambiguous, "pending"}, {ambiguous, "pending"}, {ambiguous, ""}, {ambiguous, ""}, {ambiguous, "pending"}},
 		nodeLadderClosing: {{ambiguous, "pending"}, {ambiguous, "pending"}, {ambiguous, ""}, {ambiguous, ""}, {ambiguous, "pending"}},
-		nodeLadderClosed:  {{stageActivated, ""}, {stageActivated, ""}, {stageActivated, ""}, {stageReleased, ""}, {stageReleased, "job_mismatch"}},
-		nodeLadderGone:    {{stageActivated, ""}, {stageReleased, "parent_ended"}, {stageReleased, ""}, {stageReleased, ""}, {stageReleased, "job_mismatch"}},
+		nodeLadderClosed:  {{stageActivated, ""}, {stageActivated, ""}, {stageActivated, ""}, {stageActivated, ""}, {stageReleased, "job_mismatch"}},
+		nodeLadderGone:    {{stageActivated, ""}, {stageReleased, "parent_ended"}, {stageReleased, ""}, {stageActivated, ""}, {stageReleased, "job_mismatch"}},
 		nodeLadderRefused: {{stageReleased, "deferred"}, {stageReleased, "parent_ended"}, {stageReleased, ""}, {stageReleased, ""}, {stageReleased, "job_mismatch"}},
 		nodeLadderFenced:  {{stageReleased, "pane_not_closed"}, {stageReleased, "parent_ended"}, {stageReleased, ""}, {stageReleased, ""}, {stageReleased, "job_mismatch"}},
 	}

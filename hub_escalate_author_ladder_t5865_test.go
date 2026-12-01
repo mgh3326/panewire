@@ -31,6 +31,13 @@ type ladderCloseFixture struct {
 	statusFailed bool
 	// captureFails makes the screen save fail before any binding.
 	captureFails bool
+	// fencedRequests are the request ids a request-scoped fence tombstoned;
+	// a later close for one answers fenced and acts nothing.
+	fencedRequests map[string]bool
+	// clock and advanceOnClose move the hub clock while a close reply is in
+	// flight, for a guard answered at or after the owed cutoff.
+	clock          *deferClock
+	advanceOnClose time.Duration
 }
 
 func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseFixture {
@@ -52,6 +59,10 @@ func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseF
 		case nodeCommandLadderClose:
 			f.mu.Lock()
 			_ = json.Unmarshal(command["args"], &f.closeArgs)
+			if f.fencedRequests[f.closeArgs.RequestID] {
+				f.mu.Unlock()
+				return map[string]any{"result": nodeLadderCloseResult{State: nodeLadderFenced, Replayed: true}}
+			}
 			if f.answer == "" || f.answer == "none" {
 				// The frame was admitted but its reply is unreadable: the node's
 				// intent record exists, so a fence reads closing/unknown.
@@ -66,6 +77,9 @@ func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseF
 			if f.answer == "" || f.answer == "none" {
 				return map[string]any{"error": "journal_failed"}
 			}
+			if f.clock != nil && f.advanceOnClose != 0 {
+				f.clock.Advance(f.advanceOnClose)
+			}
 			result := nodeLadderCloseResult{State: f.answer}
 			if f.answer == nodeLadderRefused {
 				result.Reason = firstNonempty(f.closeReason, nodePaneChanged)
@@ -79,15 +93,23 @@ func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseF
 			if f.fenceAnswer == "none" {
 				return map[string]any{"error": "journal_failed"}
 			}
+			var fence nodeLadderFenceArgs
+			_ = json.Unmarshal(command["args"], &fence)
 			f.mu.Lock()
 			state := f.fenceAnswer
 			if state == "" {
 				state = f.closeRecord
 			}
-			f.mu.Unlock()
 			if state == "" {
 				state = nodeLadderFenced
 			}
+			if fence.RequestOnly != nil && *fence.RequestOnly && state == nodeLadderFenced {
+				if f.fencedRequests == nil {
+					f.fencedRequests = make(map[string]bool)
+				}
+				f.fencedRequests[fence.RequestID] = true
+			}
+			f.mu.Unlock()
 			return map[string]any{"result": nodeLadderCloseResult{State: state}}
 		}
 		return nil

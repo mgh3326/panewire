@@ -234,11 +234,12 @@ rule, its decision table and its invariants are in the split consult
 PR 3) and task hk 7934; this section records where the hub enforces them.
 
 - **Owner proof.** A fresh, positive HK owner is the only source of the epoch.
-  A saved assignment must agree when one exists, and only a completed author
-  may fall back to its ended assignment. A receipt, the active-job cache alone,
-  a partial or unreadable owner, an unresolved transfer intent and any read
-  error authorise nothing, and the step stays pending. The cache never supplies
-  an epoch; when it knows the job it must agree.
+  A saved assignment must agree when one exists, and for an eligible completed
+  author a matching ended assignment is the corroboration the hub writes on
+  completion. A receipt, the active-job cache alone, a missing or partial
+  owner, an unresolved transfer intent and any read error authorise nothing,
+  and the step stays pending. The cache never supplies an epoch; when it knows
+  the job it must agree.
 - **First-bind boundary.** Capture and ordinary preparation stay outside the
   per-job action lock. Under it the hub rereads the owner and transfer state,
   refuses while another close action owns the job, rechecks the owed deadlines
@@ -250,20 +251,29 @@ PR 3) and task hk 7934; this section records where the hub enforces them.
   binding, and fails closed when that row cannot be read. The binding is the
   durable interlock across timeouts and restarts; settling it through its fence
   unblocks the transfer.
-- **Timed, scoped first dispatch.** An owed first dispatch requires both the
-  deadline and request-fence capabilities, persists the original cutoff and the
-  scoped mode on the binding, and passes the cutoff to the hub's admission and
-  the node's final first-close gate. A missing extension, a downgrade or a
-  refused admission sends no acting frame and never strips the cutoff.
+- **Timed, scoped first dispatch.** An owed first dispatch requires the base
+  close and both extensions on the exact connection selected for the send, and
+  again before the bind, persists the original cutoff and the scoped mode on
+  the binding, and passes the cutoff to the hub's admission and the node's
+  final first-close gate. A missing extension, a downgrade or a refused
+  admission sends no acting frame and never strips the cutoff.
 - **Bound recovery never acts.** A committed binding is settled through its own
-  nonacting fence: the request-scoped fence for a scoped binding, the K-wide
-  fence for a pre-cutover one; recovery never captures the screen or sends
+  nonacting fence before any inventory-dependent handling, including an absent
+  or unreadable pane: the request-scoped fence for a scoped binding, the K-wide
+  fence for a pre-cutover one. Recovery never captures the screen or sends
   another close. A scoped fence that proves nothing acted withdraws an owed
   stage and restores a live holder's role in one transaction, keeping the
-  original window and cutoff so a clean idle can restage the same K. At or
-  after the owed cutoff a committed binding ends as a bound refusal: it never
-  becomes `deferred_expired`, which belongs to a step with no committed
-  binding.
+  original window and cutoff so a clean idle can restage the same K; a holder
+  that completed while the fence was in flight is not handed its role back. At
+  or after the owed cutoff a committed binding ends as a bound refusal: it
+  never becomes `deferred_expired`, which belongs to a step with no committed
+  binding. The expiry sweep runs the same settlement: it marks a live
+  predecessor lost before activating, refuses a settled fence at the cutoff,
+  and commits the terminal owed notice together with the stage release.
+- **Ordinary expiry is verdict-led.** Every committed binding, owed or not,
+  settles through its fence during expiry and cancellation: a proven `closed`
+  still activates, and only explicit task supersession may discard a settled
+  stage. A momentary pane probe cannot.
 
 ## Releasing an unresolved stage (hk 6115)
 
