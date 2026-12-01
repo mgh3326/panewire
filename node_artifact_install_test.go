@@ -448,3 +448,134 @@ func TestArtifactStartupDoesNotReplayAnotherCheckout(t *testing.T) {
 		t.Fatalf("old checkout result replayed onto replacement: %+v", reports)
 	}
 }
+
+func TestArtifactPendingIntentRetriesAfterWorktreeClears(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "install.sh", "echo target > installed\n")
+	target := f.commit("target")
+	f.git(f.clone, "fetch", "origin", "main")
+	f.git(f.clone, "merge", "--ff-only", target)
+	data, err := json.Marshal(map[string]string{"artifact": "rstack", "previous": f.previous,
+		"target": target, "ref": "refs/heads/main", "checkout": nodeResolvedPath(f.clone), "attempt": "active"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.write(filepath.Join(panewireStateDir(), "artifact-intents"), "rstack.json", string(data))
+	f.write(f.clone, "local", "keep")
+	f.client.recoverArtifactInstalls(t.Context())
+	f.write(f.origin, "release", "next")
+	next := f.commit("next")
+	busy := f.install(next)
+	if r := f.client.artifactReports()[0]; r.State != "refused:dirty" {
+		t.Fatalf("new order replaced the recovery report: %+v", r)
+	}
+	if err := os.Remove(filepath.Join(f.clone, "local")); err != nil {
+		t.Fatal(err)
+	}
+	f.client.probeArtifacts(t.Context())
+	reports := f.client.artifactReports()
+	if len(reports) != 1 || reports[0].State != "recovered" || reports[0].InstalledHead != target {
+		t.Errorf("probe did not retry cleared recovery: %+v", reports)
+	}
+	if busy.State != "refused:busy" || busy.AttemptedHead != next {
+		t.Errorf("new order was settled while intent remained: %+v", busy)
+	}
+}
+
+func TestArtifactPendingWriteRetriesWithoutRepeatingInstaller(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint(fail), func(t *testing.T) {
+			f := newArtifactFixture(t)
+			script := `journal="$XDG_STATE_HOME/panewire/artifact-intents"
+mv "$journal" "$journal.saved"
+touch "$journal"
+echo run >> runs
+`
+			if fail {
+				script += "exit 7\n"
+			}
+			f.write(f.origin, "install.sh", script)
+			target := f.commit("target")
+			got := f.install(target)
+			if fail && (got.State != "rollback_failed" || f.git(f.clone, "rev-parse", "HEAD") != target) {
+				t.Fatalf("reset before rollback phase was durable: %+v", got)
+			}
+			journal := filepath.Join(panewireStateDir(), "artifact-intents")
+			if err := os.Remove(journal); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(journal+".saved", journal); err != nil {
+				t.Fatal(err)
+			}
+			f.client.probeArtifacts(t.Context())
+			if _, err := os.Stat(filepath.Join(journal, "rstack.json")); !os.IsNotExist(err) {
+				t.Fatalf("retry left its intent pending: %v", err)
+			}
+			wantState := "installed"
+			if fail {
+				wantState = "rolled_back"
+			}
+			if reports := f.client.artifactReports(); len(reports) != 1 || reports[0].State != wantState {
+				t.Fatalf("write retry: %+v", reports)
+			}
+			if data, err := os.ReadFile(filepath.Join(f.clone, "runs")); err != nil || string(data) != "run\n" {
+				t.Fatalf("installer repeated: %q (%v)", data, err)
+			}
+		})
+	}
+}
+
+func TestArtifactCurrentDoesNotNeedIntentDirectory(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.client.artifacts["rstack"].intentPath = ""
+	if report := f.install(f.previous); report.State != "current" {
+		t.Fatalf("current head requires an intent directory: %+v", report)
+	}
+}
+
+func TestArtifactStartupRecoveryStopsOnCancellation(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.client.artifacts["rstack"].spec.Timeout = 3 * time.Second
+	f.write(f.origin, "install.sh", "echo started > started\nexec sleep 30\n")
+	target := f.commit("target")
+	f.git(f.clone, "fetch", "origin", "main")
+	f.git(f.clone, "merge", "--ff-only", target)
+	data, err := json.Marshal(map[string]string{"artifact": "rstack", "previous": f.previous,
+		"target": target, "ref": "refs/heads/main", "checkout": nodeResolvedPath(f.clone), "attempt": "active"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.write(filepath.Join(panewireStateDir(), "artifact-intents"), "rstack.json", string(data))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		f.client.recoverArtifactInstalls(ctx)
+		close(done)
+	}()
+	started := waitUntil(time.Second, func() bool {
+		_, err := os.Stat(filepath.Join(f.clone, "started"))
+		return err == nil
+	})
+	cancel()
+	prompt := waitUntil(time.Second, func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	})
+	// The reviewed head can continue until its installer timeout. Let the
+	// fixture exit cleanly before failing the prompt-cancellation assertion.
+	<-done
+	if !started || !prompt {
+		t.Fatalf("startup recovery did not stop on cancellation (started=%v, prompt=%v)", started, prompt)
+	}
+	if f.git(f.clone, "rev-parse", "HEAD") != target {
+		t.Fatal("canceled startup changed the checkout head")
+	}
+	if _, err := os.Stat(artifactIntentPath(panewireStateDir(), "rstack")); err != nil {
+		t.Fatalf("canceled startup lost the intent: %v", err)
+	}
+}

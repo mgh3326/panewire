@@ -662,3 +662,34 @@ func TestArtifactRolloutSettlementWaitsForPublishedRegistration(t *testing.T) {
 		t.Fatalf("published lane missed its notice: %q", got)
 	}
 }
+
+func TestArtifactPreExpiryRegistrationRetriesFailedDelivery(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "")
+	server := httptest.NewServer(h.Handler())
+	t.Cleanup(server.Close)
+	now := h.now().UTC()
+	h.now = func() time.Time { return now }
+	attempts := 0
+	h.artifactNotify = func(event hubJobEventPayload) bool {
+		attempts++
+		return attempts == 2 && event.OwnerLane == "alpha-design"
+	}
+	h.mu.Lock()
+	h.observeArtifactsLocked(&hubNodeRecord{}, []artifactReport{{Artifact: "rstack", State: "installed", InstalledHead: strings.Repeat("a", 40), At: now}})
+	h.mu.Unlock()
+	h.artifactPassMu.Lock()
+	now = now.Add(24*time.Hour - time.Second)
+	status, _, response := t14HTTP(t, "PUT", server.URL+"/v1/lanes/alpha-design", t14OperatorToken,
+		hubLaneWriteRequest{Machine: "machine-b", Pane: "w1:p1"})
+	h.artifactPassMu.Unlock()
+	if status != 201 {
+		t.Fatalf("register: %d %s", status, response)
+	}
+	now = now.Add(2 * time.Second)
+	h.deliverArtifactRollouts()
+	h.deliverArtifactRollouts()
+	h.deliverArtifactRollouts()
+	if attempts != 2 {
+		t.Fatalf("pre-expiry registration got %d delivery attempts, want 2", attempts)
+	}
+}

@@ -86,14 +86,16 @@ func decodeArtifactReports(raw json.RawMessage) []artifactReport {
 }
 
 type nodeArtifact struct {
-	now             func() time.Time
-	spec            fleet.ArtifactInstall
-	intentPath      string
-	recoveryPending bool
-	mu              sync.Mutex // Serializes Git probes and installs.
-	reportMu        sync.Mutex
-	report          artifactReport
-	probedAt        time.Time
+	now               func() time.Time
+	spec              fleet.ArtifactInstall
+	intentPath        string
+	recoveryPending   bool
+	pendingCompletion *completedArtifactInstall
+	pendingRollback   *artifactInstallIntent
+	mu                sync.Mutex // Serializes Git probes and installs.
+	reportMu          sync.Mutex
+	report            artifactReport
+	probedAt          time.Time
 }
 
 func (client *HubClient) initArtifacts(specs map[string]fleet.ArtifactInstall) {
@@ -145,7 +147,7 @@ func (client *HubClient) probeArtifacts(ctx context.Context) {
 			return
 		}
 		if artifact.mu.TryLock() {
-			if artifact.recoveryPending && artifact.recoverPending(context.WithoutCancel(ctx), name, client.nowUTC()) {
+			if artifact.recoveryPending && artifact.recoverPending(ctx, name, client.nowUTC()) {
 				artifact.mu.Unlock()
 				continue
 			}
@@ -224,6 +226,7 @@ func (client *HubClient) installArtifact(ctx context.Context, args artifactInsta
 	// Finish a rollback even if the connection disappears during post-install.
 	ctx = context.WithoutCancel(ctx)
 	r = a.install(ctx, args.Head, r)
+	a.recoveryPending = a.hasArtifactIntent()
 	r.At = client.nowUTC()
 	if r.State == "refused:busy" {
 		return r
@@ -260,17 +263,9 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 	if r.InstalledHead == "" {
 		return r
 	}
-	if a.intentPath == "" {
-		return r
-	}
-	if _, err := os.Lstat(a.intentPath); !errors.Is(err, os.ErrNotExist) {
-		// Preserve the unresolved recovery status across later orders.
-		a.reportMu.Lock()
-		previous := a.report
-		a.reportMu.Unlock()
-		if !previous.At.IsZero() {
-			return previous
-		}
+	if a.hasArtifactIntent() {
+		a.recoveryPending = true
+		r.State = "refused:busy"
 		return r
 	}
 	status, err := artifactGit(ctx, a.spec.Dir, "status", "--porcelain", "--untracked-files=all")
@@ -288,6 +283,9 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 	}
 	if r.InstalledHead == target {
 		r.State = "current"
+		return r
+	}
+	if a.intentPath == "" {
 		return r
 	}
 	if _, err = artifactGit(ctx, a.spec.Dir, "fetch", "--no-tags", "origin", a.spec.Ref); err != nil {

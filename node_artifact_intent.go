@@ -36,16 +36,44 @@ func artifactIntentPath(dir, name string) string {
 	return filepath.Join(dir, "artifact-intents", name+".json")
 }
 
+// Sync each parent that acquires a new directory entry before publishing
+// an intent whose durability the checkout update depends on.
+func makeArtifactRecordDir(dir string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	// Sync the chain even on retry, when a previously created directory may
+	// still exist after an interrupted or failed parent sync.
+	for parent := filepath.Dir(dir); ; parent = filepath.Dir(parent) {
+		directory, err := os.Open(parent)
+		if err != nil {
+			return err
+		}
+		err = directory.Sync()
+		_ = directory.Close()
+		if err != nil || parent == filepath.Dir(parent) {
+			return err
+		}
+	}
+}
+
+func (a *nodeArtifact) hasArtifactIntent() bool {
+	if a.intentPath == "" {
+		return false
+	}
+	_, err := os.Lstat(a.intentPath)
+	return !errors.Is(err, os.ErrNotExist)
+}
+
 func writeArtifactRecord(path string, record any) error {
 	data, err := json.Marshal(record)
 	if err != nil {
 		return err
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := makeArtifactRecordDir(dir); err != nil {
 		return err
 	}
-	durable.SyncDirectoryBestEffort(filepath.Dir(dir))
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
@@ -68,7 +96,7 @@ func (client *HubClient) recoverArtifactInstalls(ctx context.Context) {
 			return
 		}
 		artifact.mu.Lock()
-		artifact.recoverPending(context.WithoutCancel(ctx), name, client.nowUTC())
+		artifact.recoverPending(ctx, name, client.nowUTC())
 		artifact.mu.Unlock()
 	}
 }
@@ -76,8 +104,8 @@ func (client *HubClient) recoverArtifactInstalls(ctx context.Context) {
 // The caller holds the artifact mutex.
 func (a *nodeArtifact) recoverPending(ctx context.Context, name string, now time.Time) bool {
 	report := a.recoverInstall(ctx, name, now)
-	a.recoveryPending = report.State == "refused:busy"
-	if report.State != "" && !a.recoveryPending {
+	a.recoveryPending = report.State == "refused:busy" || a.hasArtifactIntent()
+	if report.State != "" && report.State != "refused:busy" {
 		a.reportMu.Lock()
 		a.report = report
 		a.reportMu.Unlock()
@@ -134,6 +162,18 @@ func (a *nodeArtifact) recoverInstall(ctx context.Context, name string, now time
 		r.State = "refused:branch"
 		return r
 	}
+	if pending := a.pendingCompletion; pending != nil && pending.Attempt == intent.Attempt && pending.InstalledHead == r.InstalledHead {
+		return a.persistCompletedArtifact(*pending)
+	}
+	if pending := a.pendingRollback; pending != nil && pending.Attempt == intent.Attempt && r.InstalledHead == intent.Target {
+		if err := writeArtifactRecord(a.intentPath, *pending); err != nil {
+			r.State = "rollback_failed"
+			r.InstallRC = pending.InstallRC
+			return r
+		}
+		intent = *pending
+		a.pendingRollback = nil
+	}
 	if intent.Attempt != "" && completed.Attempt == intent.Attempt && completed.AttemptedHead == intent.Target && completed.Previous == intent.Previous {
 		clearArtifactIntent(a.intentPath)
 		return completed.artifactReport
@@ -188,18 +228,27 @@ func (a *nodeArtifact) completedArtifactReport(name, head, branch string) comple
 
 func (a *nodeArtifact) publishCompletedArtifact(intent artifactInstallIntent, r artifactReport) artifactReport {
 	r.At = a.now()
-	completed := completedArtifactInstall{Attempt: intent.Attempt, Checkout: intent.Checkout, Ref: intent.Ref, artifactReport: r}
+	return a.persistCompletedArtifact(completedArtifactInstall{Attempt: intent.Attempt, Checkout: intent.Checkout, Ref: intent.Ref, artifactReport: r})
+}
+
+func (a *nodeArtifact) persistCompletedArtifact(completed completedArtifactInstall) artifactReport {
 	if err := writeArtifactRecord(a.intentPath+".report", completed); err != nil {
-		slog.Warn("artifact install report could not be saved", "artifact", r.Artifact, "error", err)
-		return r
+		a.pendingCompletion = &completed
+		slog.Warn("artifact install report could not be saved", "artifact", completed.Artifact, "error", err)
+		return completed.artifactReport
 	}
+	a.pendingCompletion = nil
 	clearArtifactIntent(a.intentPath)
-	return r
+	return completed.artifactReport
 }
 
 func (a *nodeArtifact) finishInstall(ctx context.Context, intent artifactInstallIntent, r artifactReport, success string) artifactReport {
 	rc := a.postInstall(ctx)
 	r.InstallRC = &rc
+	if ctx.Err() != nil {
+		// The durable intent remains armed for the next startup.
+		return r
+	}
 	if rc == 0 {
 		r.State = success
 		r.Ancestors = artifactAncestors(ctx, a.spec.Dir, intent.Target)
@@ -210,7 +259,10 @@ func (a *nodeArtifact) finishInstall(ctx context.Context, intent artifactInstall
 	}
 	intent.InstallRC = &rc
 	if err := writeArtifactRecord(a.intentPath, intent); err != nil {
+		a.pendingRollback = &intent
 		slog.Warn("artifact rollback intent could not be saved", "artifact", r.Artifact, "error", err)
+		r.State = "rollback_failed"
+		return r
 	}
 	return a.rollbackInstall(ctx, intent, r, success == "recovered")
 }
@@ -238,6 +290,9 @@ func (a *nodeArtifact) rollbackInstall(ctx context.Context, intent artifactInsta
 	r.InstalledHead = intent.Previous
 	rc := a.postInstall(ctx)
 	r.RollbackRC = &rc
+	if ctx.Err() != nil {
+		return r
+	}
 	r.State = "rolled_back"
 	if rc == 0 {
 		return a.publishCompletedArtifact(intent, r)

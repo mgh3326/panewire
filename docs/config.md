@@ -2212,16 +2212,17 @@ returns to the previous head. An interrupted rollback resumes from the
 saved intent. If the fast-forward never happened, the node clears the
 intent without an install report. An unexpected head is left in place
 and reported as `refused:unexpected_head`. Recovery checks the original
-checkout and branch and refuses to overwrite local work. A busy checkout
-is retried by the node. The node stores the outcome before clearing the
+checkout and branch and refuses to overwrite local work. The node retries
+unresolved intents after the checkout becomes available or clean. The node stores the outcome before clearing the
 intent so it can replay the report after a restart. Each outcome belongs
-to one install attempt on one checkout and branch. Rollback preserves
-installer output that does not conflict with restoring the previous head.
+to one install attempt on one checkout and branch. Recovery rollback leaves noncolliding untracked installer output in
+place.
 
 The first installed or recovered report for a head starts a rollout
 notice for registered design lanes. The notice remains owed for up to
-24 hours from the install, including when no lanes are registered. Lanes
-that register while delivery is still pending are included. Once all
+24 hours from the install for enrolling recipients, including when no
+lanes are registered. A lane that registers during this window while
+delivery is pending remains eligible for retries after the deadline. Once all
 recipients have been settled, later registrations do not reopen the
 rollout. Each lane gets one notice per head and skips heads older than
 its newest delivered notice. Successful reports include recent Git

@@ -215,7 +215,7 @@ func (h *HubServer) deliverArtifactRollouts() {
 				h.mu.Lock()
 				defer h.mu.Unlock()
 				for lane := range rollout.registered {
-					if _, seen := rollout.delivered[lane]; !seen {
+					if !rollout.delivered[lane] {
 						return nil
 					}
 				}
