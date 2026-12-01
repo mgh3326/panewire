@@ -181,7 +181,7 @@ epoch, attempt, pane), the request id and the pane row the node's guards
 compare; the hub sends `pane.ladder_close` with exactly that. The first binding
 written wins, so a second step for the same stage reuses it. The node's record
 answers every replay. A node without the capability gets no close and no marker;
-the step retries (hk 5867). A stage persisted with the legacy `marker` protocol
+the step retries (hk 5867). A completed author can use its durable job owner epoch after a hub restart. A stage persisted with the legacy `marker` protocol
 reconciles as ambiguous (`unknown`). A legacy marker stage stays staged and files
 the unresolved decision once; the operator releases it with
 `panewire hub ladder release` (see "Releasing an unresolved stage").
@@ -360,13 +360,25 @@ without that token keeps mergewake's own bound.
 
 - **Not staged.** An owed request holds no successor and no reservation. The
   author keeps its role while the step is owed. A deferral that happens after a
-  stage was built withdraws it first, which restores the role. The staged
-  deadline (`staged_expired`) therefore never applies to an owed step.
+  stage was built withdraws it first, which restores the role. Within the original window, a stage that expires before binding a close returns to owed with reason `stage_expired` and the same `expires_at`.
 - **Window.** 24 h after the first call for the (task, PR). A later round for
   the same PR replaces the owed request (the step runs once per PR), but keeps
   the window, so repeats cannot extend it. An earlier round is refused with
   `deferred_superseded` (rc 2, one event). A repeat call with the same request
   keeps the stored first call time and never creates a second request.
+
+  Panewire-design amended the cutoff in hk 7739.
+
+  > An owed step whose stage has NOT committed a close binding by expires_at
+  > ends deferred_expired. The deadline is checked before the binding is saved.
+  > Once a binding has committed, the base close path governs
+  > (reconcileLadderStage and the node verdict), exactly as for any bound stage
+  > on d2bc3447. A hard "no close starts after expires_at" guarantee needs a
+  > node-side cutoff, which is hk 7762.
+
+  The hub samples the deadline inside the binding transaction before commit.
+  A binding that passes this check follows the node verdict even if the commit
+  finishes after `expires_at`.
 - **Dirty or unpushed.** The hub queues one relay line to the author,
   `[panewire] commit and push your work; the ladder step to <rung> follows`,
   through the node's relay queue, never by typing into the pane. The flag is

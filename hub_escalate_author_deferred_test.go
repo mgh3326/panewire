@@ -142,7 +142,7 @@ func TestEscalateAuthorDeferredBusyAnswersDeferredWithoutEvent(t *testing.T) {
 	if result.Code != "deferred" || result.Reason != "busy" {
 		t.Fatalf("a busy author must owe the step: %+v", result)
 	}
-	if want := clock.Now().Add(24 * time.Hour).Format(time.RFC3339); result.ExpiresAt != want {
+	if want := clock.Now().Truncate(time.Millisecond).Add(24 * time.Hour).Format(time.RFC3339Nano); result.ExpiresAt != want {
 		t.Fatalf("expires_at = %q, want %q (24 h after the first call)", result.ExpiresAt, want)
 	}
 	if texts := f.infoTexts(); len(texts) != 0 {
@@ -369,7 +369,7 @@ func TestEscalateAuthorDeferredAnswerCarriesExpiresAtOverHTTP(t *testing.T) {
 	if got.Code != "deferred" || got.Reason != "busy" {
 		t.Fatalf("want code deferred reason busy, got %s", raw)
 	}
-	if want := clock.Now().Add(24 * time.Hour).Format(time.RFC3339); got.ExpiresAt != want {
+	if want := clock.Now().Truncate(time.Millisecond).Add(24 * time.Hour).Format(time.RFC3339Nano); got.ExpiresAt != want {
 		t.Fatalf("expires_at = %q, want %q", got.ExpiresAt, want)
 	}
 }
@@ -582,4 +582,129 @@ func TestEscalateAuthorDeferredPromptInFlightIsNotQueuedAgain(t *testing.T) {
 	clock.Advance(ladderPromptInFlight + time.Second)
 	f.sweep(t, nil)
 	eventually(t, 2*time.Second, "the commit-and-push line after the window", func() bool { return f.queuedPrompts() == 1 })
+}
+
+func TestEscalateAuthorDeferredExpiredStage(t *testing.T) {
+	for _, mode := range []string{"call", "sweep", "window", "window_unknown_call", "window_unknown_sweep"} {
+		t.Run(mode, func(t *testing.T) {
+			f, clock := deferFixture(t)
+			clock.Advance(clock.Now().Truncate(time.Second).Add(500 * time.Millisecond).Sub(clock.Now()))
+			f.update(func() { f.paneStatus = "working" })
+			first := f.call(t, 0)
+			if first.Code != "deferred" {
+				t.Fatalf("setup: want a deferred step, got %+v", first)
+			}
+			before, _ := f.owed(t)
+			f.update(func() { f.paneStatus = "" })
+			next, _, _ := escalateAuthorJob(f.job)
+			request := f.request()
+			holder, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job)
+			if err != nil {
+				t.Fatal(err)
+			}
+			successor, err := escalateAuthorSubmission(holder.Request, request, next)
+			if err != nil {
+				t.Fatal(err)
+			}
+			successor.LadderStep = &fleet.LadderStepIdentity{Parent: f.job, Round: request.Round, PR: request.PR, Profile: request.Profile, Effort: request.Effort}
+			stage, _, err := f.hub.inbox.store.claimSpawnReplacing(t.Context(), successor, next, "parent", clock.Now(), holder.Request.RequestID, "42:implementer", "staged", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(mode, "window") {
+				deadline, err := time.Parse(time.RFC3339, first.ExpiresAt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				clock.Advance(deadline.Sub(clock.Now()))
+			} else {
+				clock.Advance(stage.Deadline.Sub(clock.Now()) + time.Second)
+			}
+
+			switch mode {
+			case "sweep":
+				f.update(func() { f.taskFailAfter, f.taskReads = 1, 1 })
+				f.hub.expireStagedLadderSteps(t.Context())
+				f.sweep(t, nil)
+				f.update(func() { f.taskFailAfter = 0 })
+			case "window", "window_unknown_call", "window_unknown_sweep":
+				if mode != "window" {
+					f.update(func() { f.panesUnknown = true })
+				}
+				if mode == "window_unknown_sweep" {
+					f.hub.expireStagedLadderSteps(t.Context())
+					if row, found := f.owed(t); !found || row.State != ladderDeferralEnded || row.FinalCode != deferredExpiredCode {
+						t.Fatalf("the sweep must settle the expired window despite the unknown pane, got %+v", row)
+					}
+				}
+				if got := f.call(t, 0); got.Code != "deferred_expired" || got.AuthorEnded {
+					t.Fatalf("at the window end, want deferred_expired, got %+v", got)
+				}
+			default:
+				if got := f.call(t, 0); got.Code != "deferred" || got.Reason != "stage_expired" || got.ExpiresAt != first.ExpiresAt || got.AuthorEnded {
+					t.Fatalf("want deferred stage_expired with expires_at %s, got %+v", first.ExpiresAt, got)
+				}
+			}
+
+			_, job, _, err := f.hub.inbox.store.spawnRoleOwner(t.Context(), "42:implementer")
+			if err != nil || job != f.job {
+				t.Fatalf("role must be restored to %s, got %q err=%v", f.job, job, err)
+			}
+			if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next); err == nil {
+				t.Fatal("the expired stage remains")
+			}
+			if strings.HasPrefix(mode, "window") {
+				f.sweep(t, nil)
+				if got := f.call(t, 0); got.Code != "deferred_expired" {
+					t.Fatalf("a clean idle after expiry must stay expired, got %+v", got)
+				}
+				return
+			}
+			after, found := f.owed(t)
+			if !found || after.State != ladderDeferralWaiting || after.Reason != "stage_expired" || after.FirstMS != before.FirstMS {
+				t.Fatalf("want the original window with reason stage_expired, got %+v", after)
+			}
+			if texts := f.infoTexts(); len(texts) != 0 {
+				t.Fatalf("stage expiry files no final event, got %q", texts)
+			}
+
+			f.sweep(t, &placedAnywhere)
+			if got := f.call(t, 0); got.Code != "" || got.Job != next {
+				t.Fatalf("the next clean idle must land %s, got %+v", next, got)
+			}
+		})
+	}
+}
+
+func TestEscalateAuthorDeferredExpiryRollsBackIfReasonWriteFails(t *testing.T) {
+	f, clock := deferFixture(t)
+	f.completeAuthorRecord(t)
+	f.update(func() { f.paneStatus = "working" })
+	if got := f.call(t, 0); got.Code != deferredCode {
+		t.Fatalf("setup: want a deferred step, got %+v", got)
+	}
+	before, _ := f.owed(t)
+	f.stageCompletedSuccessor(t, false)
+	f.update(func() { f.paneStatus = "" })
+	clock.Advance(10 * time.Minute)
+	db := f.hub.inbox.store.db
+	if _, err := db.Exec(`CREATE TRIGGER reject_expiry_reason BEFORE UPDATE ON ladder_deferred_steps WHEN NEW.reason = 'stage_expired' BEGIN SELECT RAISE(ABORT, 'expiry write failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.hub.escalateAuthor(t.Context(), f.request()); err == nil {
+		t.Fatal("the deferral update must fail")
+	}
+	next := f.job + "-l1"
+	if stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next); err != nil || stage.Status != "staged" {
+		t.Fatalf("stage withdrawal must roll back, got %q err=%v", stage.Status, err)
+	}
+	if _, err := db.Exec(`DROP TRIGGER reject_expiry_reason`); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.call(t, 0); got.Code != deferredCode || got.Reason != "stage_expired" {
+		t.Fatalf("retry must settle the expiry, got %+v", got)
+	}
+	if after, found := f.owed(t); !found || after.FirstMS != before.FirstMS || after.Reason != "stage_expired" {
+		t.Fatalf("retry must persist stage_expired within the original window, got %+v", after)
+	}
 }

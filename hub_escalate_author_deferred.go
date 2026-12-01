@@ -33,12 +33,13 @@ const (
 	// the node writer wrote it).
 	ladderPromptInFlight = time.Minute
 
-	deferReasonBusy        = "busy"
-	deferReasonDirty       = "dirty"
-	deferReasonUnpushed    = "unpushed"
-	deferReasonWaiting     = "waiting"
-	deferReasonPaneChanged = "pane_changed"
-	deferReasonPlacement   = "placement"
+	deferReasonBusy         = "busy"
+	deferReasonDirty        = "dirty"
+	deferReasonUnpushed     = "unpushed"
+	deferReasonWaiting      = "waiting"
+	deferReasonPaneChanged  = "pane_changed"
+	deferReasonPlacement    = "placement"
+	deferReasonStageExpired = "stage_expired"
 
 	// deferredCode is the result code of an owed step (rc 124, pending).
 	deferredCode = "deferred"
@@ -64,7 +65,7 @@ func (h *HubServer) escalateAuthor(ctx context.Context, request hubEscalateAutho
 		return hubEscalateAuthorResult{}, err
 	}
 	if !found {
-		return h.escalateAuthorStep(ctx, request, false)
+		return h.escalateAuthorStep(ctx, request, nil)
 	}
 	if deferral.State == ladderDeferralNotice {
 		// The end was decided but its owner notice is owed: send it now.
@@ -93,7 +94,7 @@ func (h *HubServer) escalateAuthor(ctx context.Context, request hubEscalateAutho
 				return hubEscalateAuthorResult{}, err
 			}
 			if !found {
-				return h.escalateAuthorStep(ctx, request, false)
+				return h.escalateAuthorStep(ctx, request, nil)
 			}
 		}
 	}
@@ -118,7 +119,7 @@ func (h *HubServer) endedRowOtherJob(ctx context.Context, request hubEscalateAut
 		if err := h.inbox.store.deleteLadderDeferral(ctx, request.Task, request.PR); err != nil {
 			return hubEscalateAuthorResult{}, err
 		}
-		return h.escalateAuthorStep(ctx, request, false)
+		return h.escalateAuthorStep(ctx, request, nil)
 	case "pending":
 		return hubEscalateAuthorResult{Code: code, Reason: why}, nil
 	}
@@ -177,8 +178,8 @@ func (h *HubServer) escalateAuthorOwed(ctx context.Context, request hubEscalateA
 	step := deferral.Request
 	if !placing {
 		step = request
-		if h.now().UnixMilli()-deferral.FirstMS >= escalateDeferWindow.Milliseconds() {
-			return h.endLadderDeferral(ctx, deferral, deferredExpiredCode, "the deferred step lapsed 24 h after its first call; last reason "+deferral.Reason)
+		if deferral.windowElapsed(h.now()) {
+			return h.expireLadderDeferral(ctx, deferral)
 		}
 		if request.Round < deferral.Round {
 			return h.escalateAuthorRefusal(ctx, request, owner, deferredSupersededCode, fmt.Sprintf("round %d of this PR is already owed", deferral.Round), false)
@@ -210,7 +211,7 @@ func (h *HubServer) escalateAuthorOwed(ctx context.Context, request hubEscalateA
 			}
 		}
 	}
-	result, err := h.escalateAuthorStep(ctx, step, true)
+	result, err := h.escalateAuthorStep(ctx, step, &deferral)
 	if err != nil {
 		return result, err
 	}
@@ -244,6 +245,9 @@ func (h *HubServer) ladderStepSuccessor(ctx context.Context, request hubEscalate
 func (h *HubServer) settleOwedStep(ctx context.Context, deferral ladderDeferral, result hubEscalateAuthorResult) (hubEscalateAuthorResult, error) {
 	request := deferral.Request
 	switch {
+	case result.Code == deferredCode && result.Reason == deferReasonStageExpired && deferral.windowElapsed(h.now()):
+		deferral.Reason = result.Reason
+		return h.expireLadderDeferral(ctx, deferral)
 	case result.Code == deferredCode || result.Code == "pending":
 		return result, nil
 	case result.Code == "", result.AuthorEnded, result.Code == "parent_ended", result.Code == "rebind_unconfirmed":
@@ -286,7 +290,7 @@ func (h *HubServer) deferLadderStep(ctx context.Context, request hubEscalateAuth
 	return hubEscalateAuthorResult{
 		Code:      deferredCode,
 		Reason:    reason,
-		ExpiresAt: time.UnixMilli(deferral.FirstMS).Add(escalateDeferWindow).UTC().Format(time.RFC3339),
+		ExpiresAt: deferral.deadline().Format(time.RFC3339Nano),
 		Notified:  escalateAuthorNotNotified,
 	}, nil
 }
@@ -340,6 +344,39 @@ func deferReasonForClose(verdict ladderVerdict) (string, bool) {
 		return deferReasonPaneChanged, true
 	}
 	return "", false
+}
+
+func (deferral ladderDeferral) deadline() time.Time {
+	return time.UnixMilli(deferral.FirstMS).UTC().Add(escalateDeferWindow)
+}
+
+func (deferral ladderDeferral) windowElapsed(now time.Time) bool {
+	return !now.Before(deferral.deadline())
+}
+
+func (deferral *ladderDeferral) unboundStageExpired(stage hubSpawnTask, now time.Time) bool {
+	return deferral != nil && stagedLadderClose(stage) == nil && (now.After(stage.Deadline) || deferral.windowElapsed(now))
+}
+
+// withdrawExpiredOwedStage releases a stage whose close was never sent.
+// The restored role and the original window commit together.
+func (h *HubServer) withdrawExpiredOwedStage(ctx context.Context, deferral ladderDeferral, stage hubSpawnTask, previousHolder, roleKey string) (hubEscalateAuthorResult, error) {
+	now := h.now().UnixMilli()
+	err := h.releaseStagedRowNoting(ctx, stage.Request.RequestID, previousHolder, roleKey, func(ctx context.Context, tx *sql.Tx) error {
+		return h.inbox.store.noteLadderStageExpiry(ctx, tx, deferral, now)
+	})
+	if err != nil {
+		return hubEscalateAuthorResult{}, err
+	}
+	return hubEscalateAuthorResult{Code: deferredCode, Reason: deferReasonStageExpired, ExpiresAt: deferral.deadline().Format(time.RFC3339Nano), Notified: escalateAuthorNotNotified}, nil
+}
+
+func (deferral ladderDeferral) expiryReason() string {
+	return "the deferred step lapsed 24 h after its first call; last reason " + deferral.Reason
+}
+
+func (h *HubServer) expireLadderDeferral(ctx context.Context, deferral ladderDeferral) (hubEscalateAuthorResult, error) {
+	return h.endLadderDeferral(ctx, deferral, deferredExpiredCode, deferral.expiryReason())
 }
 
 // endLadderDeferral ends an owed step unlanded. The end is written first, as a

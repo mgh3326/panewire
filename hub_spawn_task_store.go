@@ -592,10 +592,32 @@ func (s *laneInboxStore) claimSpawnReplacing(parent context.Context, request fle
 // any close is sent (hk 5865). The first binding wins: a stage that has one
 // returns it unchanged, so a second step for the same K reuses it.
 func (s *laneInboxStore) bindStagedClose(parent context.Context, id string, binding fleet.LadderCloseBinding) (fleet.LadderCloseBinding, error) {
+	return s.bindStagedCloseBeforeExpiry(parent, id, binding, nil)
+}
+
+var errStagedCloseExpired = errors.New("stage expired before the first close binding was saved")
+
+// bindStagedCloseBeforeExpiry checks expiry after the write, while the first
+// binding can still roll back independently of any withdrawal that follows.
+func (s *laneInboxStore) bindStagedCloseBeforeExpiry(parent context.Context, id string, binding fleet.LadderCloseBinding, expired func() bool) (fleet.LadderCloseBinding, error) {
 	ctx, done := s.op(parent)
 	defer done()
+	var store interface {
+		laneInboxExecer
+		QueryRowContext(context.Context, string, ...any) *sql.Row
+	} = s.db
+	var tx *sql.Tx
+	if expired != nil {
+		var err error
+		tx, err = s.beginTx(ctx)
+		if err != nil {
+			return fleet.LadderCloseBinding{}, err
+		}
+		defer tx.Rollback()
+		store = tx
+	}
 	var raw string
-	if err := s.db.QueryRowContext(ctx, s.q(`SELECT payload FROM spawn_operations WHERE request_id=? AND status='staged' AND node_id IS NULL`), id).Scan(&raw); err != nil {
+	if err := store.QueryRowContext(ctx, s.q(`SELECT payload FROM spawn_operations WHERE request_id=? AND status='staged' AND node_id IS NULL`), id).Scan(&raw); err != nil {
 		return fleet.LadderCloseBinding{}, err
 	}
 	var request fleet.Submission
@@ -610,12 +632,20 @@ func (s *laneInboxStore) bindStagedClose(parent context.Context, id string, bind
 	if err != nil {
 		return fleet.LadderCloseBinding{}, err
 	}
-	result, err := s.db.ExecContext(ctx, s.q(`UPDATE spawn_operations SET payload=? WHERE request_id=? AND status='staged' AND node_id IS NULL AND payload=?`), string(next), id, raw)
+	result, err := store.ExecContext(ctx, s.q(`UPDATE spawn_operations SET payload=? WHERE request_id=? AND status='staged' AND node_id IS NULL AND payload=?`), string(next), id, raw)
 	if err != nil {
 		return fleet.LadderCloseBinding{}, err
 	}
 	if n, _ := s.dialect.rowsMatched(result); n != 1 {
 		return fleet.LadderCloseBinding{}, errSpawnClaimed
+	}
+	if tx != nil {
+		if expired() {
+			return fleet.LadderCloseBinding{}, errStagedCloseExpired
+		}
+		if err := tx.Commit(); err != nil {
+			return fleet.LadderCloseBinding{}, err
+		}
 	}
 	return binding, nil
 }
