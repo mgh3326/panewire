@@ -5,11 +5,14 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/mgh3326/panewire/internal/fleet"
 )
@@ -280,5 +283,69 @@ func TestNodePrepareSuccessorRechecksHolder(t *testing.T) {
 				t.Fatalf("feat advanced to %s despite refusal, want %s", got, fixture.feat)
 			}
 		})
+	}
+}
+
+func TestNodePrepareSuccessorCancelledDetachReleasesGitLocks(t *testing.T) {
+	fixture := newNodeWorktreeFixture(t)
+	held := fixture.holdBranch(t, "repo.parent", "feat")
+	common := filepath.Join(fixture.clone, ".git")
+	entry := nodeWorktreeEntry{Path: held, Branch: "feat"}
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	pidFile := filepath.Join(bin, "transaction.pid")
+	wrapper := `#!/bin/sh
+case "$*" in
+  *" update-ref --stdin") printf '%s\n' "$$" > "$HOLDER_GIT_PID" ;;
+esac
+exec "$HOLDER_REAL_GIT" "$@"
+`
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(wrapper), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOLDER_REAL_GIT", gitPath)
+	t.Setenv("HOLDER_GIT_PID", pidFile)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	client := fixture.client()
+	git := client.nodeGitRunner()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	checked := false
+	run := func(ctx context.Context, args ...string) ([]byte, error) {
+		out, err := git(ctx, args...)
+		if len(args) != 5 || args[2] != "symbolic-ref" || err != nil {
+			return out, err
+		}
+		checked = true
+		pid, err := os.ReadFile(pidFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		// Hold the callback until cancellation has actually reached Git.
+		// The transaction cannot be reaped until the callback returns.
+		eventually(t, 3*time.Second, "canceled Git transaction exits", func() bool {
+			state, err := exec.Command("ps", "-o", "stat=", "-p", strings.TrimSpace(string(pid))).Output()
+			return err != nil || strings.HasPrefix(strings.TrimSpace(string(state)), "Z")
+		})
+		return out, nil
+	}
+	if client.nodeReleaseHeldBranch(ctx, run, fixture.clone, entry, fixture.feat, false) || !checked {
+		t.Fatal("expected cancellation after the transaction prepared")
+	}
+	admin := nodeGit(t, held, "rev-parse", "--absolute-git-dir")
+	for _, lock := range []string{filepath.Join(admin, "HEAD.lock"), filepath.Join(common, "refs", "heads", "feat.lock")} {
+		if _, err := os.Lstat(lock); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("canceled transaction left %s behind (stat error %v)", lock, err)
+		}
+	}
+	if got := nodeGit(t, held, "symbolic-ref", "HEAD"); got != "refs/heads/feat" {
+		t.Fatalf("holder branch after cancellation=%q, want feat", got)
+	}
+	if !client.nodeReleaseHeldBranch(t.Context(), git, fixture.clone, entry, fixture.feat, false) {
+		t.Fatal("retry could not detach the holder after cancellation")
 	}
 }

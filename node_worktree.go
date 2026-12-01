@@ -21,6 +21,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
+
 	"github.com/mgh3326/panewire/internal/durable"
 	"github.com/mgh3326/panewire/internal/fleet"
 	"github.com/mgh3326/panewire/internal/harnessstate"
@@ -1626,27 +1629,53 @@ func nodeDetachRegisteredHolder(ctx context.Context, git relayCommandRunner, com
 	if strings.ContainsAny(ref, " \t\r\n") || !validNodeRefName(held.Branch) || !nodeShaPattern.MatchString(head) {
 		return false
 	}
-	cmd := nodeGitCommand(ctx, "--git-dir", common, "update-ref", "--stdin")
+	flushesReplies, err := nodeGitVersionAtLeast(ctx, git, 2, 34)
+	if err != nil || ctx.Err() != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	// Give Git EOF on request cancellation so it can roll back its own
+	// lockfiles. Signal it only if it fails to exit after EOF.
+	childCtx, stopChild := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopChild()
+	cmd := nodeGitCommand(childCtx, "--git-dir", common, "update-ref", "--stdin")
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = time.Second
+	openOutput := os.Pipe
+	if !flushesReplies {
+		openOutput = nodeGitTransactionOutput
+	}
+	stdout, replies, err := openOutput()
+	if err != nil {
+		return false
+	}
+	defer stdout.Close()
+	defer replies.Close()
+	cmd.Stdout = replies
+	deadline, _ := ctx.Deadline()
+	if err := stdout.SetReadDeadline(deadline); err != nil {
+		return false
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return false
 	}
 	defer stdin.Close()
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return false
-	}
 	if err := cmd.Start(); err != nil {
 		return false
 	}
+	_ = replies.Close()
 	defer func() {
-		// EOF aborts a prepared transaction that did not receive commit.
-		stdin.Close()
+		_ = stdin.Close()
+		watchdog := time.AfterFunc(2*time.Second, stopChild)
+		defer watchdog.Stop()
 		_ = cmd.Wait()
 	}()
-	// A Git hook can inherit stdout. Cancel the pipe read even if a
-	// descendant keeps the descriptor after the Git process is killed.
-	defer context.AfterFunc(ctx, func() { _ = stdout.Close() })()
+	defer context.AfterFunc(ctx, func() {
+		_ = stdin.Close()
+		_ = stdout.SetReadDeadline(time.Now())
+	})()
 	output := bufio.NewScanner(stdout)
 	if _, err := fmt.Fprintf(stdin, "start\noption no-deref\nupdate %s %s %s\nverify %s %s\nprepare\n", ref, head, head, branch, head); err != nil {
 		return false
@@ -1664,10 +1693,36 @@ func nodeDetachRegisteredHolder(ctx context.Context, git relayCommandRunner, com
 	if _, err := os.Lstat(filepath.Join(admin, "locked")); !errors.Is(err, fs.ErrNotExist) {
 		return false
 	}
+	if ctx.Err() != nil {
+		return false
+	}
 	if _, err := fmt.Fprintln(stdin, "commit"); err != nil {
 		return false
 	}
 	return output.Scan() && output.Text() == "commit: ok"
+}
+
+// Git 2.31 through 2.33 rely on stdio line buffering for update-ref
+// acknowledgments. Attach only stdout to a terminal and keep stdin a pipe.
+func nodeGitTransactionOutput() (*os.File, *os.File, error) {
+	master, tty, err := pty.Open()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer master.Close()
+	// The Darwin PTY master is opened as a blocking descriptor. Wrap a
+	// nonblocking duplicate so Close can interrupt a read on cancellation.
+	fd, err := unix.FcntlInt(master.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		tty.Close()
+		return nil, nil, err
+	}
+	if err := unix.SetNonblock(fd, true); err != nil {
+		_ = unix.Close(fd)
+		tty.Close()
+		return nil, nil, err
+	}
+	return os.NewFile(uintptr(fd), master.Name()), tty, nil
 }
 
 // nodeSetSuccessorUpstream makes the successor's local branch track
