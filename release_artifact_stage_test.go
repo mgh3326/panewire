@@ -557,3 +557,165 @@ func TestReleaseArtifactStageBoundaryKills(t *testing.T) {
 		})
 	}
 }
+
+func TestReleaseArtifactStageStampTransientFailureIsDeferral(t *testing.T) {
+	t.Run("caller cancellation", func(t *testing.T) {
+		store, _ := releaseArtifactTestStore(t)
+		fixture := newReleaseArtifactTestFixture(t, releaseArtifactTestTag, releaseArtifactTestScript(releaseArtifactTestTag))
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		store.hooks = &releaseStageHooks{After: func(name string) error {
+			if name == releaseBoundaryVerified {
+				cancel()
+			}
+			return nil
+		}}
+		_, err := store.stageReleaseCandidate(ctx, fixture.request())
+		var deferral *releaseArtifactDeferral
+		if !errors.As(err, &deferral) {
+			t.Fatalf("stage error = %v, want a typed deferral", err)
+		}
+
+		store.hooks = nil
+		record, err := store.stageReleaseCandidate(context.Background(), fixture.request())
+		if err != nil {
+			t.Fatalf("stage after a cancelled stamp: %v", err)
+		}
+		if !releaseArtifactTestCandidateVisible(t, store, record.Digest, fixture.asset) {
+			t.Error("stage after a cancelled stamp did not publish")
+		}
+	})
+
+	t.Run("stamp timeout", func(t *testing.T) {
+		store, _ := releaseArtifactTestStore(t)
+		script := []byte("#!/bin/sh\nsleep 1\necho '" + releaseArtifactTestTag + "'\n")
+		fixture := newReleaseArtifactTestFixture(t, releaseArtifactTestTag, script)
+		store.stampTimeout = 20 * time.Millisecond
+		_, err := store.stageReleaseCandidate(context.Background(), fixture.request())
+		var deferral *releaseArtifactDeferral
+		if !errors.As(err, &deferral) {
+			t.Fatalf("stage error = %v, want a typed deferral", err)
+		}
+
+		store.stampTimeout = 5 * time.Second
+		record, err := store.stageReleaseCandidate(context.Background(), fixture.request())
+		if err != nil {
+			t.Fatalf("stage after a stamp timeout: %v", err)
+		}
+		if !releaseArtifactTestCandidateVisible(t, store, record.Digest, fixture.asset) {
+			t.Error("stage after a stamp timeout did not publish")
+		}
+	})
+}
+
+func TestReleaseArtifactStoreSweepsStaleScratch(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "release-store")
+	store, err := openReleaseArtifactStore(root, nil)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	stale := filepath.Join(store.tmpDir(), "crashed-attempt")
+	if err := os.MkdirAll(stale, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stale, "candidate"), []byte("leaked"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := openReleaseArtifactStore(root, nil)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	entries, err := os.ReadDir(reopened.tmpDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("stale scratch survived the store open: %v", entries)
+	}
+}
+
+func TestReleaseArtifactStageHealsUnverifiedCandidate(t *testing.T) {
+	script := releaseArtifactTestScript(releaseArtifactTestTag)
+	for _, damage := range []string{"candidate bytes", "record"} {
+		t.Run(damage, func(t *testing.T) {
+			store, _ := releaseArtifactTestStore(t)
+			fixture := newReleaseArtifactTestFixture(t, releaseArtifactTestTag, script)
+			request := fixture.request()
+			record, err := store.stageReleaseCandidate(context.Background(), request)
+			if err != nil {
+				t.Fatalf("first stage: %v", err)
+			}
+			dir := store.candidateDir(record.Digest)
+			damaged := filepath.Join(dir, fixture.asset)
+			if damage == "record" {
+				damaged = filepath.Join(dir, releaseArtifactRecordName)
+			}
+			if err := os.WriteFile(damaged, []byte("corrupt"), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			healed, err := store.stageReleaseCandidate(context.Background(), request)
+			if err != nil {
+				t.Fatalf("stage over a corrupt candidate: %v", err)
+			}
+			if healed.Digest != record.Digest || !releaseArtifactTestCandidateVisible(t, store, healed.Digest, fixture.asset) {
+				t.Fatal("store did not heal the corrupt candidate")
+			}
+			published, err := os.ReadFile(filepath.Join(dir, fixture.asset))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(published, script) {
+				t.Error("healed candidate bytes differ from the verified asset")
+			}
+			entries, err := os.ReadDir(store.tmpDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			quarantined := 0
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), "quarantine-") {
+					quarantined++
+				}
+			}
+			if quarantined != 1 {
+				t.Errorf("quarantined directories = %d, want 1", quarantined)
+			}
+		})
+	}
+}
+
+func TestReleaseArtifactStageServesStagedCandidateAfterDigestRefusal(t *testing.T) {
+	store, _ := releaseArtifactTestStore(t)
+	script := releaseArtifactTestScript("v1.0.0")
+	staged := newReleaseArtifactTestFixture(t, "v1.0.0", script)
+	record, err := store.stageReleaseCandidate(context.Background(), staged.request())
+	if err != nil {
+		t.Fatalf("stage v1.0.0: %v", err)
+	}
+	_, before := staged.requestCounts()
+
+	// A newer release that still pins the old digest refuses and remembers it.
+	newer := newReleaseArtifactTestFixture(t, "v1.1.0", releaseArtifactTestScript("v1.1.0"))
+	request := newer.request()
+	request.Digest = record.Digest
+	_, err = store.stageReleaseCandidate(context.Background(), request)
+	var refusal *releaseArtifactRefusal
+	if !errors.As(err, &refusal) {
+		t.Fatalf("newer tag error = %v, want a refusal", err)
+	}
+
+	// The already staged candidate is still served from the store, and no
+	// fetch happens for it.
+	served, err := store.stageReleaseCandidate(context.Background(), staged.request())
+	if err != nil {
+		t.Fatalf("restage v1.0.0 after the refusal: %v", err)
+	}
+	if served.Digest != record.Digest {
+		t.Errorf("served digest = %s, want %s", served.Digest, record.Digest)
+	}
+	if _, after := staged.requestCounts(); after != before {
+		t.Errorf("serving the staged candidate fetched %d more times, want 0", after-before)
+	}
+}

@@ -125,11 +125,13 @@ func (s *releaseArtifactStore) stageReleaseCandidate(ctx context.Context, req re
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, refused := s.refused[req.Digest]; refused {
-		return releaseArtifactRecord{}, refuseReleaseArtifact("digest %s was refused earlier in this store", req.Digest)
-	}
 	if record, ok := s.verifiedCandidate(req, asset); ok {
 		return record, nil
+	}
+	// Refusal memory suppresses fetching, not a candidate that already verifies
+	// in this store.
+	if _, refused := s.refused[req.Digest]; refused {
+		return releaseArtifactRecord{}, refuseReleaseArtifact("digest %s was refused earlier in this store", req.Digest)
 	}
 
 	manifestURL, err := releaseArtifactOriginURL(req.Origin, req.Tag, "SHA256SUMS")
@@ -241,12 +243,24 @@ func (s *releaseArtifactStore) stageReleaseCandidate(ctx context.Context, req re
 		return releaseArtifactRecord{}, err
 	}
 	if !published {
-		// A complete candidate for this digest already exists; a different one
-		// would mean the store is not the state this record describes.
+		// A complete candidate for this digest already exists. A directory
+		// that no longer verifies (bit rot, a truncated or chmod-ed file, an
+		// unreadable record) is moved aside so the verified scratch copy can
+		// replace it; the quarantined directory waits under release/tmp for
+		// inspection until the next store open sweeps it.
 		if existing, ok := s.verifiedCandidate(req, asset); ok {
 			return existing, nil
 		}
-		return releaseArtifactRecord{}, refuseReleaseArtifact("store holds a different candidate for digest %s", req.Digest)
+		if err := s.quarantineReleaseArtifactDir(s.candidateDir(req.Digest)); err != nil {
+			return releaseArtifactRecord{}, err
+		}
+		published, err = publishReleaseArtifactDir(scratch, s.candidateDir(req.Digest), s.candidatesDir())
+		if err != nil {
+			return releaseArtifactRecord{}, err
+		}
+		if !published {
+			return releaseArtifactRecord{}, refuseReleaseArtifact("store holds a different candidate for digest %s", req.Digest)
+		}
 	}
 	if err := s.boundary(releaseBoundaryPublished); err != nil {
 		killed = true
@@ -283,6 +297,17 @@ func publishReleaseArtifactDir(scratch, dir, parent string) (bool, error) {
 		return true, err
 	}
 	return true, nil
+}
+
+// quarantineReleaseArtifactDir moves a published directory that no longer
+// verifies under release/tmp, out of the store's published names. The scratch
+// sweep on the next store open removes it.
+func (s *releaseArtifactStore) quarantineReleaseArtifactDir(dir string) error {
+	quarantine := filepath.Join(s.tmpDir(), "quarantine-"+s.newAttempt())
+	if err := os.Rename(dir, quarantine); err != nil {
+		return err
+	}
+	return errors.Join(syncArtifactDirectory(filepath.Dir(dir)), syncArtifactDirectory(s.tmpDir()))
 }
 
 // releaseManifestEntry returns the single SHA256SUMS digest for asset. A
@@ -391,6 +416,10 @@ func (s *releaseArtifactStore) fetchReleaseArtifactOnce(ctx context.Context, raw
 
 // releaseArtifactStamp runs the candidate's own version command under a
 // bounded context and output, so a wrong build cannot be staged as the tag.
+// A caller cancellation, the stamp timeout or a failure to start the process
+// is a deferral: the candidate was never judged. Only a stamp that ran and
+// failed, printed more than the output bound, or printed the wrong tag is a
+// definitive refusal.
 func (s *releaseArtifactStore) releaseArtifactStamp(ctx context.Context, candidate string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.stampTimeout)
 	defer cancel()
@@ -401,10 +430,24 @@ func (s *releaseArtifactStore) releaseArtifactStamp(ctx context.Context, candida
 	command.Stdout = stdout
 	command.Stderr = io.Discard
 	if err := command.Run(); err != nil {
-		return "", refuseReleaseArtifact("candidate version stamp failed: %v", err)
+		if ctx.Err() != nil {
+			return "", deferReleaseArtifact("candidate version stamp did not finish", ctx.Err())
+		}
+		if errors.Is(err, errReleaseArtifactStampOutput) {
+			return "", refuseReleaseArtifact("candidate version stamp exceeds %d bytes", s.stampBytes)
+		}
+		var exitError *exec.ExitError
+		if errors.As(err, &exitError) {
+			return "", refuseReleaseArtifact("candidate version stamp exited %d", exitError.ExitCode())
+		}
+		return "", deferReleaseArtifact("candidate version stamp could not start", err)
 	}
 	return strings.TrimSpace(string(stdout.buf)), nil
 }
+
+// errReleaseArtifactStampOutput is the sentinel a stamp that prints more than
+// the bound fails with.
+var errReleaseArtifactStampOutput = errors.New("release artifact stamp output exceeds bound")
 
 type releaseLimitedBuffer struct {
 	buf   []byte
@@ -413,7 +456,7 @@ type releaseLimitedBuffer struct {
 
 func (b *releaseLimitedBuffer) Write(p []byte) (int, error) {
 	if int64(len(b.buf))+int64(len(p)) > b.limit {
-		return 0, errors.New("output exceeds bound")
+		return 0, errReleaseArtifactStampOutput
 	}
 	b.buf = append(b.buf, p...)
 	return len(p), nil

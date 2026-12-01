@@ -7,10 +7,10 @@ import (
 	"strings"
 )
 
-// A published release tag is a canonical stable vMAJOR.MINOR.PATCH: the
-// release workflow refuses to publish anything else
-// (.github/workflows/release.yml, "Validate requested publication ref") and
-// scripts/build-release.sh stamps it into every asset name.
+// A published release tag is a canonical stable vMAJOR.MINOR.PATCH. The
+// release workflow's publication check also admits a prerelease suffix and a
+// manual run builds a v0.0.0-dryrun.N tag; this store is deliberately
+// narrower: it stages stable releases only, as the ticket requires.
 var releaseTagPattern = regexp.MustCompile(`^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$`)
 
 // releaseAssetTargets is the closed target list scripts/build-release.sh

@@ -83,7 +83,16 @@ func (s *releaseArtifactStore) stageReleasePredecessor(ctx context.Context, sour
 		if existing, ok := s.verifiedPredecessor(source, digest); ok {
 			return existing, nil
 		}
-		return releaseArtifactRecord{}, refuseReleaseArtifact("store holds a different predecessor for digest %s", digest)
+		if err := s.quarantineReleaseArtifactDir(s.predecessorDigestDir(digest)); err != nil {
+			return releaseArtifactRecord{}, err
+		}
+		published, err = publishReleaseArtifactDir(scratch, s.predecessorDigestDir(digest), s.predecessorDir())
+		if err != nil {
+			return releaseArtifactRecord{}, err
+		}
+		if !published {
+			return releaseArtifactRecord{}, refuseReleaseArtifact("store holds a different predecessor for digest %s", digest)
+		}
 	}
 	return record, nil
 }

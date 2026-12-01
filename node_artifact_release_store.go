@@ -120,6 +120,18 @@ func openReleaseArtifactStore(root string, now func() time.Time) (*releaseArtifa
 			return nil, fmt.Errorf("release artifact store: %w", err)
 		}
 	}
+	// A crash leaves its scratch directory behind, and a quarantined
+	// replacement waits there for inspection. The store has one owner, so
+	// every entry under release/tmp is stale when the store opens.
+	entries, err := os.ReadDir(store.tmpDir())
+	if err != nil {
+		return nil, fmt.Errorf("release artifact store: %w", err)
+	}
+	for _, entry := range entries {
+		if err := os.RemoveAll(filepath.Join(store.tmpDir(), entry.Name())); err != nil {
+			return nil, fmt.Errorf("release artifact store: %w", err)
+		}
+	}
 	return store, nil
 }
 

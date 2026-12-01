@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -83,5 +84,46 @@ func TestReleaseArtifactPredecessorRefusals(t *testing.T) {
 		if !errors.As(err, &refusal) {
 			t.Errorf("stage predecessor(%q) error = %v, want a refusal", source, err)
 		}
+	}
+}
+
+func TestReleaseArtifactPredecessorHealsUnverifiedCopy(t *testing.T) {
+	store, _ := releaseArtifactTestStore(t)
+	source := filepath.Join(t.TempDir(), "panewire")
+	body := releaseArtifactTestScript(releaseArtifactTestTag)
+	if err := os.WriteFile(source, body, 0755); err != nil {
+		t.Fatal(err)
+	}
+	record, err := store.stageReleasePredecessor(context.Background(), source)
+	if err != nil {
+		t.Fatalf("first stage: %v", err)
+	}
+	copied := filepath.Join(store.predecessorDigestDir(record.Digest), releaseArtifactPredecessorName)
+	if err := os.WriteFile(copied, []byte("corrupt"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	healed, err := store.stageReleasePredecessor(context.Background(), source)
+	if err != nil {
+		t.Fatalf("stage over a corrupt predecessor: %v", err)
+	}
+	if err := verifyReleaseArtifactFile(copied, healed); err != nil {
+		t.Fatalf("healed predecessor does not verify: %v", err)
+	}
+	if healed.Digest != record.Digest {
+		t.Errorf("healed digest = %s, want %s", healed.Digest, record.Digest)
+	}
+	entries, err := os.ReadDir(store.tmpDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	quarantined := 0
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "quarantine-") {
+			quarantined++
+		}
+	}
+	if quarantined != 1 {
+		t.Errorf("quarantined directories = %d, want 1", quarantined)
 	}
 }
