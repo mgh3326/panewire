@@ -1,6 +1,7 @@
 package panewire
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -19,6 +20,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
 
 	"github.com/mgh3326/panewire/internal/durable"
 	"github.com/mgh3326/panewire/internal/fleet"
@@ -1371,8 +1375,8 @@ func (client *HubClient) nodePrepareBranch(ctx context.Context, tracker *nodeGit
 // `successor_stale want=<sha> origin=<sha>`. The branch is never forced or
 // stolen: a worktree of the clone that already holds it refuses with
 // `branch_in_use worktree=<dir>`, unless it is a finished predecessor's clean
-// checkout at the pushed tip, which is removed first (nodeReleaseHeldBranch,
-// hk 5870). A worktree at dir is reused only on that
+// checkout that yields by detaching its HEAD (nodeReleaseHeldBranch).
+// A worktree at dir is reused only on that
 // branch, clean, at the commit; a local branch behind it is fast-forwarded
 // and one ahead or diverged is someone else's work.
 func (client *HubClient) nodePrepareSuccessor(ctx context.Context, tracker *nodeGitTracker, clone, dir string, jobDir nodeJobDirID, args nodeWorktreePrepareArgs, result *nodeWorktreePrepareResult) string {
@@ -1425,12 +1429,16 @@ func (client *HubClient) nodePrepareSuccessor(ctx context.Context, tracker *node
 		// Another worktree of this clone holds the branch. The node never
 		// forces or steals it; only a finished predecessor's clean, pushed
 		// checkout is released (hk 5870).
-		if !client.nodeReleaseHeldBranch(ctx, git, clone, *held, originTip) {
+		if !client.nodeReleaseHeldBranch(ctx, git, clone, *held, originTip, args.Fetch == "") {
 			result.Reason = "worktree=" + held.Path
 			return nodePrepareBranchInUse
 		}
 		if entries, err = nodeListWorktrees(ctx, git, clone); err != nil {
 			return nodeOutcomeGitFailed
+		}
+		if remaining := nodeBranchHolder(entries, dir, args.Branch); remaining != nil {
+			result.Reason = "worktree=" + remaining.Path
+			return nodePrepareBranchInUse
 		}
 	}
 	var atDir *nodeWorktreeEntry
@@ -1553,33 +1561,173 @@ func nodeBranchHolder(entries []nodeWorktreeEntry, dir, branch string) *nodeWork
 	return nil
 }
 
-// nodeReleaseHeldBranch removes the worktree of a finished predecessor that
-// still holds the branch a successor continues, so the successor can check the
-// branch out on this node (hk 5870). It goes only when nothing in the worktree
-// would be lost: unlocked, on the branch, no tracked, untracked or ignored
-// change, and HEAD at the tip origin holds, so every commit it has is pushed.
-// It also goes only when no live pane sits inside it (a fresh `herdr pane
-// list`): a job still working there would lose its cwd. A pane read that fails
-// keeps the holder. The removal is `git worktree remove` without --force; the
-// branch itself lives in the clone, so it survives the worktree.
-func (client *HubClient) nodeReleaseHeldBranch(ctx context.Context, git relayCommandRunner, clone string, held nodeWorktreeEntry, originTip string) bool {
-	if held.Locked || held.Detached || originTip == "" {
+// nodeReleaseHeldBranch detaches an inactive linked worktree so a successor
+// can check out its branch. Pinned successors may also release holders behind
+// the pushed tip. See docs/node-commands.md for the eligibility rules.
+func (client *HubClient) nodeReleaseHeldBranch(ctx context.Context, git relayCommandRunner, clone string, held nodeWorktreeEntry, originTip string, allowBehind bool) bool {
+	if held.Locked || held.Detached || held.Branch == "" || originTip == "" || nodeSamePath(held.Path, clone) {
+		return false
+	}
+	common, err := nodeGitCommonDir(ctx, git, clone)
+	if err != nil {
+		return false
+	}
+	admin, ok := nodeHolderAdminDir(ctx, git, held.Path, common)
+	if !ok {
 		return false
 	}
 	head, err := nodeGitHead(ctx, git, held.Path)
-	if err != nil || !strings.EqualFold(head, originTip) {
+	if err != nil {
 		return false
 	}
-	// --ignored: `git worktree remove` deletes ignored files without --force.
-	status, err := git(ctx, "-C", held.Path, "status", "--porcelain", "--ignored")
+	if !strings.EqualFold(head, originTip) {
+		if !allowBehind {
+			return false
+		}
+		if _, err := git(ctx, "-C", held.Path, "merge-base", "--is-ancestor", head, originTip); err != nil {
+			return false
+		}
+	}
+	// Status normally refreshes the index on disk as a side effect.
+	status, err := git(ctx, "-C", held.Path, "--no-optional-locks", "status", "--porcelain", "--ignored")
 	if err != nil || strings.TrimSpace(string(status)) != "" {
 		return false
 	}
 	if inUse, err := client.nodePaneInUse(ctx, held.Path); err != nil || inUse {
 		return false
 	}
-	_, err = git(ctx, "-C", clone, "worktree", "remove", held.Path)
-	return err == nil
+	if !nodeDetachRegisteredHolder(ctx, git, common, admin, held, head) {
+		return false
+	}
+	slog.Info("node detached successor branch holder", "path", held.Path, "commit", head)
+	return true
+}
+
+// nodeHolderAdminDir validates both ends of the linked-worktree registration.
+func nodeHolderAdminDir(ctx context.Context, git relayCommandRunner, holder, common string) (string, bool) {
+	top, err := git(ctx, "-C", holder, "rev-parse", "--show-toplevel")
+	if err != nil || !nodeSamePath(strings.TrimSpace(string(top)), holder) {
+		return "", false
+	}
+	gitDir, err := git(ctx, "-C", holder, "rev-parse", "--absolute-git-dir")
+	admin := nodeResolvedPath(strings.TrimSpace(string(gitDir)))
+	if err != nil || filepath.Dir(admin) != filepath.Join(nodeResolvedPath(common), "worktrees") {
+		return "", false
+	}
+	backlink, err := os.ReadFile(filepath.Join(admin, "gitdir"))
+	if err != nil {
+		return "", false
+	}
+	target := strings.TrimSuffix(string(backlink), "\n")
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(admin, target)
+	}
+	return admin, nodeSamePath(target, filepath.Join(holder, ".git"))
+}
+
+// Prepare locks the registered HEAD and branch before checking the symbolic
+// target. The old object ID alone also matches other branches at that commit.
+func nodeDetachRegisteredHolder(ctx context.Context, git relayCommandRunner, common, admin string, held nodeWorktreeEntry, head string) bool {
+	branch := "refs/heads/" + held.Branch
+	ref := "worktrees/" + filepath.Base(admin) + "/HEAD"
+	// Git's line protocol treats whitespace as a separator.
+	if strings.ContainsAny(ref, " \t\r\n") || !validNodeRefName(held.Branch) || !nodeShaPattern.MatchString(head) {
+		return false
+	}
+	flushesReplies, err := nodeGitVersionAtLeast(ctx, git, 2, 34)
+	if err != nil || ctx.Err() != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	// Give Git EOF on request cancellation so it can roll back its own
+	// lockfiles. Signal it only if it fails to exit after EOF.
+	childCtx, stopChild := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopChild()
+	cmd := nodeGitCommand(childCtx, "--git-dir", common, "update-ref", "--stdin")
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = time.Second
+	openOutput := os.Pipe
+	if !flushesReplies {
+		openOutput = nodeGitTransactionOutput
+	}
+	stdout, replies, err := openOutput()
+	if err != nil {
+		return false
+	}
+	defer stdout.Close()
+	defer replies.Close()
+	cmd.Stdout = replies
+	deadline, _ := ctx.Deadline()
+	if err := stdout.SetReadDeadline(deadline); err != nil {
+		return false
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return false
+	}
+	defer stdin.Close()
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	_ = replies.Close()
+	defer func() {
+		_ = stdin.Close()
+		watchdog := time.AfterFunc(2*time.Second, stopChild)
+		defer watchdog.Stop()
+		_ = cmd.Wait()
+	}()
+	defer context.AfterFunc(ctx, func() {
+		_ = stdin.Close()
+		_ = stdout.SetReadDeadline(time.Now())
+	})()
+	output := bufio.NewScanner(stdout)
+	if _, err := fmt.Fprintf(stdin, "start\noption no-deref\nupdate %s %s %s\nverify %s %s\nprepare\n", ref, head, head, branch, head); err != nil {
+		return false
+	}
+	if !output.Scan() || output.Text() != "start: ok" || !output.Scan() || output.Text() != "prepare: ok" {
+		return false
+	}
+	current, err := git(ctx, "--git-dir", common, "symbolic-ref", "--quiet", ref)
+	if err != nil || strings.TrimSpace(string(current)) != branch {
+		return false
+	}
+	if currentAdmin, ok := nodeHolderAdminDir(ctx, git, held.Path, common); !ok || currentAdmin != admin {
+		return false
+	}
+	if _, err := os.Lstat(filepath.Join(admin, "locked")); !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if _, err := fmt.Fprintln(stdin, "commit"); err != nil {
+		return false
+	}
+	return output.Scan() && output.Text() == "commit: ok"
+}
+
+// Git 2.31 through 2.33 rely on stdio line buffering for update-ref
+// acknowledgments. Attach only stdout to a terminal and keep stdin a pipe.
+func nodeGitTransactionOutput() (*os.File, *os.File, error) {
+	master, tty, err := pty.Open()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer master.Close()
+	// The Darwin PTY master is opened as a blocking descriptor. Wrap a
+	// nonblocking duplicate so Close can interrupt a read on cancellation.
+	fd, err := unix.FcntlInt(master.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		tty.Close()
+		return nil, nil, err
+	}
+	if err := unix.SetNonblock(fd, true); err != nil {
+		_ = unix.Close(fd)
+		tty.Close()
+		return nil, nil, err
+	}
+	return os.NewFile(uintptr(fd), master.Name()), tty, nil
 }
 
 // nodeSetSuccessorUpstream makes the successor's local branch track
