@@ -693,14 +693,72 @@ func TestArtifactOutputProvisioningPrecedesFastForward(t *testing.T) {
 }
 
 func TestArtifactInstallSupportsExcludedInTreeGitDirectory(t *testing.T) {
-	f := newArtifactFixture(t)
-	gitDir := filepath.Join(f.clone, "git-metadata")
-	f.git(f.clone, "init", "--separate-git-dir", gitDir)
-	f.write(gitDir, "info/exclude", "/git-metadata/\n")
-	f.write(f.origin, "release", "target")
-	target := f.commit("target")
-	if report := f.install(target); report.State != "installed" || report.InstalledHead != target {
-		t.Fatalf("excluded Git directory prevented install: %+v", report)
+	t.Run("info_exclude", func(t *testing.T) {
+		f := newArtifactFixture(t)
+		gitDir := filepath.Join(f.clone, "git-metadata")
+		f.git(f.clone, "init", "--separate-git-dir", gitDir)
+		f.write(gitDir, "info/exclude", "/git-metadata/\n")
+		f.write(f.origin, "release", "target")
+		target := f.commit("target")
+		if report := f.install(target); report.State != "installed" || report.InstalledHead != target {
+			t.Fatalf("excluded Git directory prevented install: %+v", report)
+		}
+	})
+
+	t.Run("relative_configured_excludes", func(t *testing.T) {
+		f := newArtifactFixture(t)
+		gitDir := filepath.Join(f.clone, "git-metadata")
+		f.git(f.clone, "init", "--separate-git-dir", gitDir)
+		f.git(f.clone, "config", "core.excludesFile", "git-metadata/local-excludes")
+		f.write(gitDir, "local-excludes", "/git-metadata/\n")
+		f.write(f.origin, "release", "target")
+		target := f.commit("target")
+		if report := f.install(target); report.State != "installed" || report.InstalledHead != target {
+			t.Fatalf("configured Git excludes prevented install: %+v", report)
+		}
+	})
+
+	for _, tc := range []struct {
+		name         string
+		metadata     string
+		ignoreFile   string
+		previousRule string
+		targetRule   string
+		exclude      string
+		install      bool
+	}{
+		{name: "removed_tracked_rule", metadata: "git-metadata", ignoreFile: ".gitignore", previousRule: "/git-metadata/\n"},
+		{name: "nested_negation", metadata: "local/git-metadata", ignoreFile: "local/.gitignore", previousRule: "# local files\n", targetRule: "!/git-metadata/\n", exclude: "/local/git-metadata/\n"},
+		{name: "nested_tracked_rule_retained", metadata: "local/git-metadata", ignoreFile: "local/.gitignore", previousRule: "/git-metadata/\n", targetRule: "/git-metadata/\n# keep local metadata private\n", install: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newArtifactFixture(t)
+			f.write(f.origin, tc.ignoreFile, tc.previousRule)
+			f.previous = f.commit("previous ignore rules")
+			f.git(f.clone, "pull", "--ff-only")
+			gitDir := filepath.Join(f.clone, tc.metadata)
+			f.git(f.clone, "init", "--separate-git-dir", gitDir)
+			f.write(gitDir, "info/exclude", tc.exclude)
+			if tc.targetRule == "" {
+				f.git(f.origin, "rm", "--", tc.ignoreFile)
+			} else {
+				f.write(f.origin, tc.ignoreFile, tc.targetRule)
+			}
+			f.write(f.origin, "release", "target")
+			target := f.commit("target ignore rules")
+
+			report := f.install(target)
+			head := f.git(f.clone, "rev-parse", "HEAD")
+			_, intentErr := os.Stat(artifactIntentPath(panewireStateDir(), "rstack"))
+			_, hookErr := os.Stat(filepath.Join(f.clone, "installed"))
+			if tc.install {
+				if report.State != "installed" || head != target || !os.IsNotExist(intentErr) || hookErr != nil {
+					t.Fatalf("excluded Git directory prevented install: head=%s report=%+v intent=%v hook=%v", head, report, intentErr, hookErr)
+				}
+			} else if report.State != "failed" || head != f.previous || !os.IsNotExist(intentErr) || !os.IsNotExist(hookErr) {
+				t.Fatalf("target exposes Git directory: head=%s want=%s report=%+v intent=%v hook=%v", head, f.previous, report, intentErr, hookErr)
+			}
+		})
 	}
 }
 

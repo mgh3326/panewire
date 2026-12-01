@@ -6,6 +6,8 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -285,35 +287,131 @@ func (a *nodeArtifact) persistCompletedArtifact(intent artifactInstallIntent) ar
 	return r
 }
 
-// Git's per-worktree metadata is outside the tracked worktree namespace.
-// For custom in-tree metadata, check that it is excluded from the worktree
-// and has no tracked paths in either revision before using it.
+func (a *nodeArtifact) prepareArtifactOutput(ctx context.Context, intent artifactInstallIntent) error {
+	gitDir, relative, err := a.artifactOutputGitDir(ctx, intent)
+	if err != nil {
+		return err
+	}
+	if relative != "" {
+		if err := checkArtifactTargetIgnore(ctx, intent, gitDir, relative); err != nil {
+			return err
+		}
+	}
+	for _, phase := range []string{"target", "rollback"} {
+		if _, err := makeArtifactOutputDir(gitDir, intent.Attempt, phase); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (a *nodeArtifact) artifactOutputDir(ctx context.Context, intent artifactInstallIntent, phase string) (string, error) {
-	gitDir, err := artifactGit(ctx, a.spec.Dir, "rev-parse", "--absolute-git-dir")
+	gitDir, _, err := a.artifactOutputGitDir(ctx, intent)
 	if err != nil {
 		return "", err
 	}
+	return makeArtifactOutputDir(gitDir, intent.Attempt, phase)
+}
+
+// Git's per-worktree metadata is outside the tracked worktree namespace.
+// For custom in-tree metadata, check that it is excluded from the worktree
+// and has no tracked paths in either revision before using it.
+func (a *nodeArtifact) artifactOutputGitDir(ctx context.Context, intent artifactInstallIntent) (gitDir, relative string, err error) {
+	gitDir, err = artifactGit(ctx, a.spec.Dir, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return "", "", err
+	}
 	gitDir = nodeResolvedPath(gitDir)
 	if !filepath.IsAbs(gitDir) || !validNodeJobName(intent.Attempt) {
-		return "", errors.New("invalid artifact output namespace")
+		return "", "", errors.New("invalid artifact output namespace")
 	}
-	if nodePathWithin(intent.Checkout, gitDir) && gitDir != filepath.Join(intent.Checkout, ".git") {
-		rel, err := filepath.Rel(intent.Checkout, gitDir)
-		if err != nil || rel == "." {
-			return "", errors.New("invalid in-tree Git directory")
+	if !nodePathWithin(intent.Checkout, gitDir) || gitDir == filepath.Join(intent.Checkout, ".git") {
+		return gitDir, "", nil
+	}
+	relative, err = filepath.Rel(intent.Checkout, gitDir)
+	if err != nil || relative == "." {
+		return "", "", errors.New("invalid in-tree Git directory")
+	}
+	relative = filepath.ToSlash(relative)
+	if _, err := artifactGit(ctx, a.spec.Dir, "check-ignore", "--quiet", "--", relative+"/"); err != nil {
+		return "", "", errors.New("in-tree Git directory is not excluded")
+	}
+	for _, head := range []string{intent.Previous, intent.Target} {
+		tracked, err := artifactGit(ctx, a.spec.Dir, "--literal-pathspecs", "ls-tree", head, "--", relative)
+		if err != nil || tracked != "" {
+			return "", "", errors.New("in-tree Git directory overlaps tracked paths")
 		}
-		if _, err := artifactGit(ctx, a.spec.Dir, "check-ignore", "--quiet", "--", rel+"/"); err != nil {
-			return "", errors.New("in-tree Git directory is not excluded")
+	}
+	return gitDir, relative, nil
+}
+
+// Let Git evaluate the target's per-directory rules alongside the original
+// repository's config and info/exclude without checking out the target.
+func checkArtifactTargetIgnore(ctx context.Context, intent artifactInstallIntent, gitDir, relative string) error {
+	view, err := os.MkdirTemp("", "panewire-artifact-ignore-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(view)
+	if err := os.MkdirAll(filepath.Join(view, filepath.FromSlash(relative)), 0700); err != nil {
+		return err
+	}
+	paths := []string{".gitignore"}
+	for dir := path.Dir(relative); dir != "."; dir = path.Dir(dir) {
+		paths = append(paths, path.Join(dir, ".gitignore"))
+	}
+	entries, err := artifactGit(ctx, intent.Checkout, append([]string{"--literal-pathspecs", "ls-tree", "-z", intent.Target, "--"}, paths...)...)
+	if err != nil {
+		return err
+	}
+	for _, entry := range strings.Split(entries, "\x00") {
+		metadata, name, ok := strings.Cut(entry, "\t")
+		mode, object, regular := strings.Cut(metadata, " blob ")
+		// Git ignores symlinked .gitignore files.
+		if !ok || !regular || (mode != "100644" && mode != "100755") {
+			continue
 		}
-		for _, head := range []string{intent.Previous, intent.Target} {
-			tracked, err := artifactGit(ctx, a.spec.Dir, "--literal-pathspecs", "ls-tree", head, "--", rel)
-			if err != nil || tracked != "" {
-				return "", errors.New("in-tree Git directory overlaps tracked paths")
+		contents, err := artifactGitRaw(ctx, intent.Checkout, "cat-file", "blob", object)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(view, filepath.FromSlash(name)), []byte(contents), 0600); err != nil {
+			return err
+		}
+	}
+	args := []string{"--git-dir=" + gitDir, "--work-tree=" + view}
+	excludes, err := artifactGit(ctx, intent.Checkout, "config", "--path", "--get", "core.excludesFile")
+	if err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+			return err
+		}
+	} else if excludes != "" {
+		if !filepath.IsAbs(excludes) {
+			excludes = filepath.Join(intent.Checkout, excludes)
+		}
+		// The scratch worktree changes Git's cwd. Keep the configured file
+		// anchored to the real checkout, provided the merge cannot change it.
+		if nodePathWithin(intent.Checkout, excludes) {
+			file, err := filepath.Rel(intent.Checkout, nodeResolvedPath(excludes))
+			if err != nil {
+				return err
+			}
+			if _, err := artifactGit(ctx, intent.Checkout, "--literal-pathspecs", "diff", "--quiet", intent.Previous, intent.Target, "--", filepath.ToSlash(file)); err != nil {
+				return errors.New("target changes the configured Git excludes file")
 			}
 		}
+		args = append(args, "-c", "core.excludesFile="+excludes)
 	}
+	if _, err := artifactGit(ctx, intent.Checkout, append(args, "check-ignore", "--no-index", "--quiet", "--", relative+"/")...); err != nil {
+		return errors.New("in-tree Git directory is not excluded by the target")
+	}
+	return nil
+}
+
+func makeArtifactOutputDir(gitDir, attemptID, phase string) (string, error) {
 	parent := filepath.Join(gitDir, "panewire-artifact-output")
-	attempt := filepath.Join(parent, intent.Attempt)
+	attempt := filepath.Join(parent, attemptID)
 	dir := filepath.Join(attempt, phase)
 	for _, path := range []string{parent, attempt, dir} {
 		if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {

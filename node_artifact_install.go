@@ -318,11 +318,9 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 		return r
 	}
 	intent := artifactInstallIntent{Phase: artifactPrepared, Attempt: uuid.NewString(), Artifact: r.Artifact, Previous: r.InstalledHead, Target: target, Ref: branch, Checkout: nodeResolvedPath(a.spec.Dir)}
-	for _, phase := range []string{"target", "rollback"} {
-		if _, err := a.artifactOutputDir(ctx, intent, phase); err != nil {
-			slog.Warn("artifact output could not be provisioned", "artifact", r.Artifact, "error", err)
-			return r
-		}
+	if err := a.prepareArtifactOutput(ctx, intent); err != nil {
+		slog.Warn("artifact output could not be provisioned", "artifact", r.Artifact, "error", err)
+		return r
 	}
 	if err := writeArtifactRecord(a.intentPath, intent); err != nil {
 		slog.Warn("artifact install intent could not be saved", "artifact", r.Artifact, "error", err)
@@ -385,6 +383,11 @@ func artifactAncestors(ctx context.Context, dir, head string) []string {
 }
 
 func artifactGit(ctx context.Context, dir string, args ...string) (string, error) {
+	out, err := artifactGitRaw(ctx, dir, args...)
+	return strings.TrimSuffix(out, "\n"), err
+}
+
+func artifactGitRaw(ctx context.Context, dir string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, artifactGitTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
@@ -398,7 +401,7 @@ func artifactGit(ctx context.Context, dir string, args ...string) (string, error
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSuffix(output.String(), "\n"), nil
+	return output.String(), nil
 }
 
 func artifactSections(file string) map[string]string {
