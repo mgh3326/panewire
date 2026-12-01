@@ -31,11 +31,6 @@ func releaseEventID(attempt string, sequence int) string {
 func (client *HubClient) handleNewRelease(ctx context.Context, config nodeReleaseEnrollment, args releaseCommandArgs) releaseCommandResult {
 	p := args.Permit
 	store := &releaseArtifactStore{root: config.Store, now: client.nowUTC}
-	if saved, err := loadReleaseOutcome(store, p); saved != nil {
-		return *saved
-	} else if err != nil {
-		return releaseWireResult(p, "recovery_blocked", "node.release.recovery_blocked", "", 0, false)
-	}
 	if args.Action != releaseCommandPrepare {
 		return releaseWireResult(p, "preparing", "", "", 0, false)
 	}
@@ -53,7 +48,7 @@ func (client *HubClient) handleNewRelease(ctx context.Context, config nodeReleas
 	if err != nil {
 		return releaseWireResult(p, "preparing", "", "", 0, false)
 	}
-	if saved, err := loadReleaseOutcome(store, p); saved != nil || err != nil {
+	if saved, err := replayReleaseOutcome(store, p); saved != nil || err != nil {
 		release()
 		if saved != nil {
 			return *saved
@@ -103,7 +98,7 @@ func (client *HubClient) closeUnstartedRelease(ctx context.Context, store *relea
 			unlock()
 		}
 	}()
-	if saved, err := loadReleaseOutcome(store, permit); saved != nil || err != nil {
+	if saved, err := replayReleaseOutcome(store, permit); saved != nil || err != nil {
 		if saved != nil {
 			return *saved
 		}
@@ -118,13 +113,16 @@ func (client *HubClient) closeUnstartedRelease(ctx context.Context, store *relea
 		if err != nil || client.version != permit.Incumbent {
 			return releaseWireResult(permit, "recovery_blocked", "node.release.recovery_blocked", "", 0, false)
 		}
-		match, err := client.runningReleaseExecutable(filepath.Join(store.root, previous))
+		match, err := runningReleaseExecutable(ctx, filepath.Join(store.root, previous))
 		if err != nil || !match {
 			return releaseWireResult(permit, "recovery_blocked", "node.release.recovery_blocked", "", 0, false)
 		}
 		return client.sealReleaseOutcome(store, permit, "node.release.deferred", "")
 	}
 	if intent.Phase != releaseStaged {
+		if intent.Phase == releaseTerminal && syncArtifactDirectory(store.releaseDir()) != nil {
+			return pending
+		}
 		return client.releaseIntentResult(*intent)
 	}
 	verifying = true
@@ -180,6 +178,19 @@ func loadReleaseOutcome(store *releaseArtifactStore, permit ActivationPermit) (*
 	return &result, nil
 }
 
+// Call with the preparation lock held. A previous rename may have made the
+// outcome readable without successfully syncing its directory.
+func replayReleaseOutcome(store *releaseArtifactStore, permit ActivationPermit) (*releaseCommandResult, error) {
+	result, err := loadReleaseOutcome(store, permit)
+	if err != nil || result == nil {
+		return nil, err
+	}
+	if err := syncArtifactDirectory(filepath.Dir(releaseAttemptRecordPath(store, permit.Order.Attempt))); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 func (client *HubClient) sealReleaseOutcome(store *releaseArtifactStore, permit ActivationPermit, kind, version string) releaseCommandResult {
 	result := releaseWireResult(permit, "terminal", kind, version, 0, true)
 	if err := writeArtifactRecord(releaseAttemptRecordPath(store, permit.Order.Attempt), result); err != nil {
@@ -227,7 +238,7 @@ func (client *HubClient) prepareRelease(ctx context.Context, config nodeReleaseE
 		return
 	}
 	oldPath := filepath.Join(store.root, old)
-	match, err := client.runningReleaseExecutable(oldPath)
+	match, err := runningReleaseExecutable(ctx, oldPath)
 	if err != nil {
 		deferRelease()
 		return
@@ -335,19 +346,6 @@ func activeReleaseExecutable(path string) (string, error) {
 		return "", errReleaseUnknownSelector
 	}
 	return link, nil
-}
-
-func (client *HubClient) runningReleaseExecutable(path string) (bool, error) {
-	self, err := os.Executable()
-	if err != nil {
-		return false, err
-	}
-	actual, err := os.Stat(self)
-	if err != nil {
-		return false, err
-	}
-	expected, err := os.Lstat(path)
-	return err == nil && os.SameFile(actual, expected), err
 }
 
 func (client *HubClient) waitReleaseQuiescence(ctx context.Context, cfg nodeReleaseEnrollment) (releaseQuietEvidence, error) {

@@ -126,7 +126,7 @@ func (client *HubClient) runReleaseCommand(ctx context.Context, args releaseComm
 		return client.handleKnownRelease(ctx, store, *intent, args), ""
 	}
 	if saved, err := loadReleaseOutcome(store, permit); saved != nil {
-		return *saved, ""
+		return client.closeUnstartedRelease(ctx, store, permit), ""
 	} else if err != nil {
 		return releaseWireResult(permit, "recovery_blocked", "node.release.recovery_blocked", "", 0, false), ""
 	}

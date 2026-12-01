@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -80,6 +81,69 @@ func releaseProcessGeneration(ctx context.Context, service releaseManagedService
 		return process, errors.New("process start identity unavailable")
 	}
 	return process, nil
+}
+
+func runningReleaseExecutable(ctx context.Context, path string) (bool, error) {
+	expected, err := os.Lstat(path)
+	if err != nil {
+		return false, err
+	}
+	if !expected.Mode().IsRegular() || expected.Mode().Perm()&0100 == 0 {
+		return false, nil
+	}
+	switch runtime.GOOS {
+	case "linux":
+		actual, err := os.Stat("/proc/self/exe")
+		return err == nil && os.SameFile(expected, actual), err
+	case "darwin":
+		return darwinReleaseExecutableMatches(ctx, expected)
+	default:
+		return false, errors.New("running executable identity unavailable on this platform")
+	}
+}
+
+func darwinReleaseExecutableMatches(ctx context.Context, expected os.FileInfo) (bool, error) {
+	image, err := os.Executable()
+	if err != nil {
+		return false, err
+	}
+	canonical, _ := filepath.EvalSymlinks(image)
+	ctx, cancel := context.WithTimeout(ctx, releaseObserveLimit)
+	defer cancel()
+	out, err := runReleaseManager(ctx, "/usr/sbin/lsof", "-nP", "-a", "-p", strconv.Itoa(os.Getpid()), "-d", "txt", "-F", "fDin")
+	if err != nil {
+		return false, err
+	}
+	stat, ok := expected.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false, errors.New("selected executable identity unavailable")
+	}
+	// Use the launch path only to locate the main text record. Its
+	// device and inode come from the mapped vnode, not from the path.
+	var device, inode string
+	var observed, matches bool
+	for line := range strings.SplitSeq(string(out), "\n") {
+		switch {
+		case strings.HasPrefix(line, "f"):
+			device, inode = "", ""
+		case strings.HasPrefix(line, "D"):
+			device = strings.TrimPrefix(line, "D")
+		case strings.HasPrefix(line, "i"):
+			inode = strings.TrimPrefix(line, "i")
+		case line == "n"+image || canonical != "" && line == "n"+canonical:
+			dev, devErr := strconv.ParseUint(device, 0, 32)
+			ino, inoErr := strconv.ParseUint(inode, 10, 64)
+			if observed || devErr != nil || inoErr != nil {
+				return false, errors.New("ambiguous running executable identity")
+			}
+			observed = true
+			matches = dev == uint64(uint32(stat.Dev)) && ino == stat.Ino
+		}
+	}
+	if !observed {
+		return false, errors.New("running executable identity unavailable")
+	}
+	return matches, nil
 }
 
 // A false result with no error requires a successful identity observation.

@@ -29,43 +29,50 @@ func TestReleasePrepareThenGrantSealsDeferred(t *testing.T) {
 		scratch := t.TempDir()
 		script := filepath.Join(scratch, "manager.sh")
 		writeReleaseReadManagerFixture(t, script)
-		source, err := filepath.Abs("node_artifact_release_manager.go")
-		if err != nil {
-			t.Fatal(err)
-		}
-		code, err := os.ReadFile(source)
-		if err != nil {
-			t.Fatal(err)
-		}
-		const invocation = "exec.CommandContext(ctx, binary, args...)"
-		if strings.Count(string(code), invocation) != 1 {
-			t.Fatal("release manager fixture could not bind the invocation")
-		}
-		replacement := strings.Replace(string(code), invocation,
-			"exec.CommandContext(ctx, \"/bin/sh\", append([]string{os.Getenv(\""+managerFixture+"\"), binary}, args...)...)", 1)
-		replacement = strings.Replace(replacement, "import (", "import (\n\t\"os\"", 1)
-		mock := filepath.Join(scratch, "manager.go")
-		if err := os.WriteFile(mock, []byte(replacement), 0600); err != nil {
-			t.Fatal(err)
-		}
-		overlay, err := json.Marshal(map[string]map[string]string{"Replace": {source: mock}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		path := filepath.Join(scratch, "overlay.json")
-		if err := os.WriteFile(path, overlay, 0600); err != nil {
-			t.Fatal(err)
-		}
-		cmd := exec.CommandContext(t.Context(), "go", "test", "-p", "2", "-overlay", path,
-			"-count=1", "-run", "^TestReleasePrepareThenGrantSealsDeferred$", ".")
-		cmd.Env = append(cmd.Environ(), managerFixture+"="+script, "GOMAXPROCS=4", "GOPROXY=off", "GOTOOLCHAIN=local")
-		if output, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("offline PREPARE/GRANT fixture: %v\n%s", err, output)
-		}
+		runReleaseTestOverlay(t, "node_artifact_release_manager.go", []string{managerFixture + "=" + script}, func(code string) string {
+			const invocation = "exec.CommandContext(ctx, binary, args...)"
+			if strings.Count(code, invocation) != 1 {
+				t.Fatal("release manager fixture could not bind the invocation")
+			}
+			replacement := strings.Replace(code, invocation,
+				"exec.CommandContext(ctx, \"/bin/sh\", append([]string{os.Getenv(\""+managerFixture+"\"), binary}, args...)...)", 1)
+			return strings.Replace(replacement, "import (", "import (\n\t\"os\"", 1)
+		})
 		return
 	}
 	t.Run("quiet", func(t *testing.T) { testReleasePrepareThenGrant(t, false) })
 	t.Run("live_reviewer_cap", func(t *testing.T) { testReleasePrepareThenGrant(t, true) })
+}
+
+func runReleaseTestOverlay(t *testing.T, source string, bindings []string, rewrite func(string) string) {
+	t.Helper()
+	source, err := filepath.Abs(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratch := t.TempDir()
+	mock := filepath.Join(scratch, filepath.Base(source))
+	if err := os.WriteFile(mock, []byte(rewrite(string(code))), 0600); err != nil {
+		t.Fatal(err)
+	}
+	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {source: mock}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(scratch, "overlay.json")
+	if err := os.WriteFile(path, overlay, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), "go", "test", "-p", "2", "-overlay", path, "-count=1", "-run", "^"+t.Name()+"$", ".")
+	cmd.Env = append(cmd.Environ(), "GOMAXPROCS=4", "GOPROXY=off", "GOTOOLCHAIN=local")
+	cmd.Env = append(cmd.Env, bindings...)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("offline release fixture: %v\n%s", err, output)
+	}
 }
 
 func testReleasePrepareThenGrant(t *testing.T, reviewerCapped bool) {
@@ -256,7 +263,7 @@ func testReleasePrepareThenGrant(t *testing.T, reviewerCapped bool) {
 	}
 	want := "/usr/bin/systemctl --user show\n"
 	if runtime.GOOS == "darwin" {
-		want = "/bin/launchctl print gui/501/fixture\n/bin/ps -p " + strconv.Itoa(os.Getpid()) + "\n/usr/sbin/lsof -a -p\n"
+		want = "/usr/sbin/lsof -nP -a\n/bin/launchctl print gui/501/fixture\n/bin/ps -p " + strconv.Itoa(os.Getpid()) + "\n/usr/sbin/lsof -a -p\n"
 	}
 	if string(calls) != want {
 		t.Fatalf("manager commands = %q, want only %q", calls, want)
@@ -325,6 +332,7 @@ case "$1 $2 $3" in
   "/bin/launchctl print gui/501/fixture")
     printf 'gui/501/fixture = {\n\tprogram = %s\n\tpid = %s\n\tproperties = abandon process group\n\tstate = running\n}\n' "$PANEWIRE_TEST_RELEASE_SELECTOR" "$PANEWIRE_TEST_RELEASE_PID";;
   "/bin/ps -p $PANEWIRE_TEST_RELEASE_PID") printf 'fixture generation\n';;
+  "/usr/sbin/lsof -nP -a") exec "$@";;
   "/usr/sbin/lsof -a -p") printf 'n%s\n' "$PANEWIRE_TEST_RELEASE_INCUMBENT";;
   *) exit 1;;
 esac
