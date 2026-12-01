@@ -298,6 +298,10 @@ type HubClient struct {
 	// clock-lag allowance; nil is ladderActBeforeClockBound. It reports false
 	// when no usable bound is configured, which declines timed admission.
 	ladderClockBound func() (time.Duration, bool)
+	// ladderFenceEnter is a fixture seam that runs at the top of the
+	// request-scoped ladder fence, while the caller still holds nodeCommandMu.
+	// It lets a test hold the fence inside the acting lock.
+	ladderFenceEnter func()
 
 	// hubCloseSettleEvery is the fixture seam for the settle tick and pass
 	// pace; zero is the production cadence.

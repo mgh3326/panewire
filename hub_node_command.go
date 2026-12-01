@@ -150,15 +150,37 @@ func (h *HubServer) sendNodeCommandWithContext(ctx context.Context, machine, op 
 // sendNodeCommandWhere evaluates an optional ownership predicate under the
 // same lock that selects the connection and registers the pending command.
 func (h *HubServer) sendNodeCommandWhere(ctx context.Context, machine, op string, args json.RawMessage, allowed func() bool) (pending *hubNodeCommandPending, requestID, state string, sent bool) {
+	pending, requestID, state, sent, admitted := h.sendNodeCommandWhereAdmitted(ctx, machine, op, args, allowed)
+	if admitted && !sent {
+		// The frame was admitted before the caller's deadline and may still be
+		// delivered; keep the existing caller contract (no reply, no pending)
+		// and drop the late answer. The legacy failure states are preserved:
+		// the two acting job commands report an unconfirmed send, every other
+		// op a disconnect, never the node's presence state.
+		h.forgetNodeCommand(requestID)
+		if op == nodeCommandJobClose || op == nodeCommandJobReap {
+			return nil, "", "send_failed", false
+		}
+		return nil, "", "disconnected", false
+	}
+	return pending, requestID, state, sent
+}
+
+// sendNodeCommandWhereAdmitted is sendNodeCommandWhere that also reports
+// whether the writer admitted the frame. Once admitted, hub_writer.go keeps
+// writing even after the caller's context expires, so an error is not proof
+// that nothing was sent: admitted is true with sent false, and pending is kept
+// for a late answer.
+func (h *HubServer) sendNodeCommandWhereAdmitted(ctx context.Context, machine, op string, args json.RawMessage, allowed func() bool) (pending *hubNodeCommandPending, requestID, state string, sent, admitted bool) {
 	h.mu.Lock()
 	if allowed != nil && !allowed() {
 		h.mu.Unlock()
-		return nil, "", "ownership_unavailable", false
+		return nil, "", "ownership_unavailable", false, false
 	}
 	agent, state := h.nodeCommandTargetLocked(machine)
 	if agent == nil {
 		h.mu.Unlock()
-		return nil, "", state, false
+		return nil, "", state, false, false
 	}
 	if h.nodeCommands == nil {
 		h.nodeCommands = make(map[string]*hubNodeCommandPending)
@@ -176,23 +198,30 @@ func (h *HubServer) sendNodeCommandWhere(ctx context.Context, machine, op string
 		Op        string          `json:"op"`
 		Args      json.RawMessage `json:"args"`
 	}{Type: "node.command", RequestID: requestID, Op: op, Args: args}
+	admit := func() error {
+		admitted = true
+		return nil
+	}
 	var err error
 	if ctx == nil {
-		err = agent.writeJSON(message)
+		err = agent.writeJSONContextAdmitted(context.Background(), message, admit)
 	} else {
-		err = agent.writeJSONContext(ctx, message)
+		err = agent.writeJSONContextAdmitted(ctx, message, admit)
 	}
 	if err != nil {
+		if admitted {
+			return pending, requestID, state, false, true
+		}
 		h.forgetNodeCommand(requestID)
 		// A write that failed may still have delivered a command that acts, so
 		// the two acting job commands report an unknown outcome rather than
 		// "nothing was sent"; every other op answers a plain disconnect.
 		if op == nodeCommandJobClose || op == nodeCommandJobReap {
-			return nil, "", "send_failed", false
+			return nil, "", "send_failed", false, false
 		}
-		return nil, "", "disconnected", false
+		return nil, "", "disconnected", false, false
 	}
-	return pending, requestID, state, true
+	return pending, requestID, state, true, admitted
 }
 
 func (h *HubServer) forgetNodeCommand(requestID string) {

@@ -61,6 +61,11 @@ const (
 	// ignore it or refuse the shape.
 	hubCapabilityLadderDeadline = "ladder_close_deadline_v1"
 
+	// hubCapabilityLadderRecovery: the node implements the request-scoped
+	// pane.ladder_close_fence extension request_only (hk 7875). It is separate
+	// from the deadline capability so each dark change is selected alone.
+	hubCapabilityLadderRecovery = "ladder_close_recovery_v1"
+
 	// ladderActBeforeClockBound is the conservative allowance for how far this
 	// node's clock may lag the clock that defined the cutoff: the gate treats
 	// the frame as arriving as late as nowUTC plus this bound, so a node clock
@@ -279,21 +284,56 @@ func ladderKName(k string) string { return "k-" + k + ".json" }
 
 // ladderRequestName is the request-id index entry: it holds the K binding the
 // request id was first used for, so one request id never names two Ks and a
-// fence by request id finds its K.
+// fence by request id finds its K. A request-scoped fence (hk 7875) stores
+// state fenced in the same record; the K binding is unchanged.
 func ladderRequestName(id string) string { return "r-" + id + ".json" }
 
+// sameKey reports that two records name the same K, ignoring a request
+// tombstone state an earlier request-scoped fence may have stored.
+func (r nodeLadderRecord) sameKey(other nodeLadderRecord) bool {
+	return r.Job == other.Job && r.Node == other.Node && r.Epoch == other.Epoch && r.Attempt == other.Attempt && r.PaneID == other.PaneID
+}
+
+// validRequestIndex reports a request index a fence or a close may use: the
+// legacy empty state, or the request-only tombstone (hk 7875). Any other
+// state is an unreadable entry, never a usable binding.
+func (r nodeLadderRecord) validRequestIndex() bool {
+	return r.State == "" || r.State == nodeLadderFenced
+}
+
+// validLadderVerdict reports a stored K record that names binding and holds a
+// state the journal may keep. A parseable record under K's name that names
+// another K, or a malformed state, is unreadable, never a verdict.
+func (r nodeLadderRecord) validLadderVerdict(binding nodeLadderRecord) bool {
+	if !r.sameKey(binding) {
+		return false
+	}
+	switch r.State {
+	case nodeLadderClosing, nodeLadderClosed, nodeLadderGone, nodeLadderUnknown, nodeLadderFenced:
+		return true
+	}
+	return false
+}
+
 // bindRequest records which K a request id names, or reports that it already
-// names another one.
-func (s *ladderStore) bindRequest(id string, binding nodeLadderRecord) (ok bool, err error) {
-	var stored nodeLadderRecord
+// names another one. It returns the stored record so a caller sees a request
+// tombstone an earlier request-scoped fence wrote. A stored state outside the
+// index schema is a journal error, not a usable binding.
+func (s *ladderStore) bindRequest(id string, binding nodeLadderRecord) (stored nodeLadderRecord, ok bool, err error) {
 	found, err := s.read(ladderRequestName(id), &stored)
 	if err != nil {
-		return false, err
+		return stored, false, err
 	}
 	if found {
-		return stored == binding, nil
+		if !stored.validRequestIndex() {
+			return stored, false, errors.New("unreadable ladder request record")
+		}
+		return stored, stored.sameKey(binding), nil
 	}
-	return true, s.write(ladderRequestName(id), binding)
+	if err := s.write(ladderRequestName(id), binding); err != nil {
+		return stored, false, err
+	}
+	return binding, true, nil
 }
 
 func answerLadder(state, reason string, replayed bool) nodeLadderCloseResult {
@@ -329,9 +369,11 @@ func (client *HubClient) nodeLadderClose(ctx context.Context, args nodeLadderClo
 	defer store.close()
 	k := ladderKey(args)
 	binding := nodeLadderRecord{Job: args.Job, Node: args.Node, Epoch: args.Epoch, Attempt: args.Attempt, PaneID: args.PaneID}
-	if same, err := store.bindRequest(args.RequestID, binding); err != nil {
+	request, same, err := store.bindRequest(args.RequestID, binding)
+	switch {
+	case err != nil:
 		return nil, "journal_failed"
-	} else if !same {
+	case !same:
 		return nil, "invalid_args"
 	}
 	var record nodeLadderRecord
@@ -344,6 +386,12 @@ func (client *HubClient) nodeLadderClose(ctx context.Context, args nodeLadderClo
 			return nil, "journal_failed"
 		}
 		return answerLadder(record.State, "", true), ""
+	}
+	// A request-scoped fence (hk 7875) bars just its own request, and only
+	// while the K has no verdict: an existing K result was answered above and
+	// still governs what happens to the pane.
+	if request.State == nodeLadderFenced {
+		return answerLadder(nodeLadderFenced, "", true), ""
 	}
 	// The intent is durable before anything is looked at or closed; a failed
 	// write closes nothing.

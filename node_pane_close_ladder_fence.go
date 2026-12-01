@@ -88,28 +88,48 @@ func (client *HubClient) ladderFenceCheck(args nodeLadderCloseArgs, held *func()
 
 // nodeLadderFenceArgs names the close to fence by request id alone (the
 // request id's K is read from the index) or with its K, for a close the node
-// never received; the K fields travel together.
+// never received; the K fields travel together. RequestOnly asks for the
+// request-scoped fence (hk 7875): it requires the complete K and writes no
+// K-wide tombstone.
 type nodeLadderFenceArgs struct {
-	RequestID string `json:"request_id"`
-	Job       string `json:"job"`
-	Node      string `json:"node"`
-	Epoch     uint64 `json:"epoch"`
-	Attempt   string `json:"attempt"`
-	PaneID    string `json:"pane_id"`
+	RequestID   string `json:"request_id"`
+	Job         string `json:"job,omitempty"`
+	Node        string `json:"node,omitempty"`
+	Epoch       uint64 `json:"epoch,omitempty"`
+	Attempt     string `json:"attempt,omitempty"`
+	PaneID      string `json:"pane_id,omitempty"`
+	RequestOnly *bool  `json:"request_only,omitempty"`
 }
 
 func validNodeLadderFenceArgs(args nodeLadderFenceArgs) bool {
-	if args.Job == "" && args.Node == "" && args.Epoch == 0 && args.Attempt == "" && args.PaneID == "" {
-		return fleet.ValidCloseOpID(args.RequestID)
+	if !fleet.ValidCloseOpID(args.RequestID) {
+		return false
 	}
-	return fleet.ValidCloseOpID(args.RequestID) && validLadderKey(args.Job, args.Node, args.Epoch, args.Attempt, args.PaneID)
+	if args.RequestOnly != nil {
+		// The extended shape is exactly request_only:true with the full K; a
+		// bare request id cannot select it.
+		return *args.RequestOnly && validLadderKey(args.Job, args.Node, args.Epoch, args.Attempt, args.PaneID)
+	}
+	if args.Job == "" && args.Node == "" && args.Epoch == 0 && args.Attempt == "" && args.PaneID == "" {
+		return true
+	}
+	return validLadderKey(args.Job, args.Node, args.Epoch, args.Attempt, args.PaneID)
 }
 
 // nodeLadderFence settles a K: it answers the record that exists (a stored
 // result, or unknown for one left closing), and otherwise writes a fenced
 // tombstone, so a close delayed past this call finds it and never runs. The
 // caller holds nodeCommandMu, as the close does.
+//
+// With request_only (hk 7875) it answers an existing K record first, a legacy
+// K-wide fence included, and otherwise writes a durable tombstone for that
+// request only: another request id for the same K still acts. It binds the
+// request index before looking, so a request id can never name two Ks. An
+// unreadable or failed journal is an error, never a conclusive fence.
 func (client *HubClient) nodeLadderFence(_ context.Context, args nodeLadderFenceArgs) (any, string) {
+	if client.ladderFenceEnter != nil {
+		client.ladderFenceEnter()
+	}
 	if client.machineID != "" && args.Node != "" && args.Node != client.machineID {
 		return nil, "invalid_args"
 	}
@@ -121,21 +141,27 @@ func (client *HubClient) nodeLadderFence(_ context.Context, args nodeLadderFence
 		return nil, "journal_failed"
 	}
 	defer store.close()
-	var binding nodeLadderRecord
+	var binding, request nodeLadderRecord
 	if args.Job == "" {
-		found, err := store.read(ladderRequestName(args.RequestID), &binding)
+		found, err := store.read(ladderRequestName(args.RequestID), &request)
 		switch {
 		case err != nil:
 			return nil, "journal_failed"
 		case !found:
 			// No K to fence: the request id was never seen and names none.
 			return nil, "invalid_args"
+		case !request.validRequestIndex():
+			return nil, "journal_failed"
 		}
+		binding = request
 	} else {
 		binding = nodeLadderRecord{Job: args.Job, Node: args.Node, Epoch: args.Epoch, Attempt: args.Attempt, PaneID: args.PaneID}
-		if same, err := store.bindRequest(args.RequestID, binding); err != nil {
+		var same bool
+		request, same, err = store.bindRequest(args.RequestID, binding)
+		switch {
+		case err != nil:
 			return nil, "journal_failed"
-		} else if !same {
+		case !same:
 			return nil, "invalid_args"
 		}
 	}
@@ -146,10 +172,26 @@ func (client *HubClient) nodeLadderFence(_ context.Context, args nodeLadderFence
 		return nil, "journal_failed"
 	}
 	if found {
+		// The filename is not proof of identity: the record must name this K
+		// and hold a state the journal keeps, or the answer is unreadable.
+		if !record.validLadderVerdict(binding) {
+			return nil, "journal_failed"
+		}
 		if record, err = store.settle(name, record); err != nil {
 			return nil, "journal_failed"
 		}
 		return answerLadder(record.State, "", true), ""
+	}
+	if args.RequestOnly != nil {
+		// The request tombstone bars this request id alone; the K stays without
+		// a verdict for every other request that names it.
+		fenced := request
+		replayed := fenced.State == nodeLadderFenced
+		fenced.State = nodeLadderFenced
+		if !replayed && store.write(ladderRequestName(args.RequestID), fenced) != nil {
+			return nil, "journal_failed"
+		}
+		return answerLadder(nodeLadderFenced, "", replayed), ""
 	}
 	binding.State = nodeLadderFenced
 	if store.write(name, binding) != nil {
