@@ -39,7 +39,7 @@ func TestFailedSpawnCleanupRequiresExactSessionPane(t *testing.T) {
 				t.Fatalf("unexpected command %+v", c)
 				return Result{Code: 1}
 			}}
-			err := a.closeFailedSpawn(context.Background(), Spawn{Label: "job", CWD: "/work/project"}, "pane-1", "codex", expected, false)
+			err := a.closeFailedSpawn(context.Background(), Spawn{Label: "job", CWD: "/work/project"}, "pane-1", "codex", expected, false, false)
 			if closed != test.close || (err == nil) != test.close {
 				t.Fatalf("closed=%v err=%v", closed, err)
 			}
@@ -62,7 +62,7 @@ func TestFailedSpawnCleanupKeepsWorkingPaneAfterBriefWasSent(t *testing.T) {
 		}
 		return Result{}
 	}}
-	err := a.closeFailedSpawn(t.Context(), Spawn{Label: "job", CWD: "/work/project"}, "pane-1", "codex", HarnessSession{Kind: "codex", ID: "session-1", Source: "herdr:codex"}, true)
+	err := a.closeFailedSpawn(t.Context(), Spawn{Label: "job", CWD: "/work/project"}, "pane-1", "codex", HarnessSession{Kind: "codex", ID: "session-1", Source: "herdr:codex"}, true, false)
 	if err == nil || !strings.Contains(err.Error(), FailedSpawnUnconfirmed) || closes != 0 {
 		t.Fatalf("err=%v closes=%d, want kept active task pane", err, closes)
 	}
@@ -100,7 +100,7 @@ func TestFailedSpawnCleanupKeepsUnregisteredOrChangedPane(t *testing.T) {
 				}
 				return Result{}
 			}}
-			if err := a.closeFailedSpawn(t.Context(), Spawn{Label: "job", CWD: "/work/project"}, "pane-1", "codex", HarnessSession{Kind: "codex", ID: "session-1", Source: "herdr:codex"}, false); err == nil || closes != 0 {
+			if err := a.closeFailedSpawn(t.Context(), Spawn{Label: "job", CWD: "/work/project"}, "pane-1", "codex", HarnessSession{Kind: "codex", ID: "session-1", Source: "herdr:codex"}, false, false); err == nil || closes != 0 {
 				t.Fatalf("unsafe close: %d %v", closes, err)
 			}
 		})
@@ -125,7 +125,7 @@ func TestFailedSpawnCleanupRefusalLeavesReceipt(t *testing.T) {
 				}
 				return Result{}
 			}}
-			err := a.closeFailedSpawn(t.Context(), Spawn{Job: "job-a", Label: "job", CWD: "/work/project"}, "pane-1", "omp", HarnessSession{Kind: "omp", ID: "session-1", Source: "herdr:omp"}, false)
+			err := a.closeFailedSpawn(t.Context(), Spawn{Job: "job-a", Label: "job", CWD: "/work/project"}, "pane-1", "omp", HarnessSession{Kind: "omp", ID: "session-1", Source: "herdr:omp"}, false, false)
 			if test.want {
 				err = keepPaneNotice(err, "pane-1")
 				if !strings.Contains(err.Error(), "pane pane-1 was kept open") {
@@ -195,7 +195,7 @@ func TestFailedSpawnCleanupRemovesTheRegisteredLaneOnlyWhenThePaneCloses(t *test
 			if test.laneKnown {
 				s.registeredLane = &Job{HubLane: "job", Machine: "host-a", Pane: "pane-1", Role: "implementer"}
 			}
-			err := a.closeFailedSpawn(t.Context(), s, "pane-1", "codex", HarnessSession{Kind: "codex", ID: "session-1", Source: "herdr:codex"}, false)
+			err := a.closeFailedSpawn(t.Context(), s, "pane-1", "codex", HarnessSession{Kind: "codex", ID: "session-1", Source: "herdr:codex"}, false, false)
 			if closed != test.wantClosed || (err == nil) != test.wantClosed {
 				t.Fatalf("closed=%v err=%v", closed, err)
 			}

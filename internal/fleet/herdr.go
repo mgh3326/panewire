@@ -615,11 +615,8 @@ func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane stri
 				proven = true
 				break
 			}
-			if codexTrustPrompt(screen) {
-				return trustPromptError(s.CWD)
-			}
-			if codexHooksReviewPrompt(screen) {
-				return hooksReviewError()
+			if e := codexStartupPrompt(screen, s.CWD); e != nil {
+				return e
 			}
 			if !a.Now().Before(deadline) {
 				break
@@ -631,12 +628,6 @@ func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane stri
 		if !proven {
 			return &launchProofError{&ExitError{Code: exitConfig, Message: "Codex model/effort footer not proven"}}
 		}
-	}
-	if e := a.waitAgentIdle(ctx, pane, startTimeout); e != nil {
-		if trustErr := a.checkTrustPrompt(ctx, seat.Kind, pane, s.CWD); trustErr != nil {
-			return trustErr
-		}
-		return e
 	}
 	return nil
 }
@@ -754,6 +745,103 @@ func (a *App) sendBrief(ctx context.Context, kind, pane, brief string) (string, 
 	return a.sendBriefTracking(ctx, kind, pane, brief, nil)
 }
 
+// codexInitialScreen waits for the composer and a fresh idle status on the
+// agent in the pane returned by this spawn's tab create.
+func (a *App) codexInitialScreen(ctx context.Context, s Spawn, launch Launch, pane string, deadline time.Time, session *HarnessSession) (string, error) {
+	readCtx, cancel := context.WithTimeout(ctx, deadline.Sub(a.Now()))
+	defer cancel()
+	for readCtx.Err() == nil && a.Now().Before(deadline) {
+		screen, err := a.visible(readCtx, pane)
+		if err != nil {
+			if readCtx.Err() != nil {
+				break
+			}
+			return "", err
+		}
+		if err = codexStartupPrompt(screen, s.CWD); err != nil {
+			return "", err
+		}
+		agents, err := a.agents(readCtx)
+		if err != nil {
+			if readCtx.Err() != nil {
+				break
+			}
+			return "", err
+		}
+		var matched *Agent
+		for i := range agents {
+			agent := &agents[i]
+			if agent.Pane != pane {
+				continue
+			}
+			if matched != nil || !matchesSpawnAgent(*agent, s, "codex") {
+				return "", fail(exitStateConflict, "spawn pane identity changed before submission")
+			}
+			matched = agent
+		}
+		if matched == nil {
+			return "", fail(exitStateConflict, "spawn pane has no agent identity before submission")
+		}
+		if readCtx.Err() != nil || !a.Now().Before(deadline) {
+			break
+		}
+		liveSession := FindHarnessSession([]Agent{*matched}, pane, "codex")
+		if liveSession.ID != "unknown" {
+			if session.ID != "unknown" && *session != liveSession {
+				return "", fail(exitStateConflict, "spawn pane session changed before submission")
+			}
+			*session = liveSession
+		}
+		if (matched.Status == "idle" || matched.Status == "done") && a.codexComposerReady(screen, s.CWD, launch) {
+			return screen, nil
+		}
+		if err = a.Sleep(readCtx, time.Second); err != nil && readCtx.Err() == nil {
+			return "", err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return "", fail(exitSubmitUnconfirmed, "agent must be idle before initial brief and the Codex composer must be ready")
+}
+
+var codexContextFooter = regexp.MustCompile(`^Context [0-9]{1,3}%$`)
+
+func (a *App) codexComposerReady(screen, cwd string, launch Launch) bool {
+	// Codex uses the same marker for old turns and current input. Check the
+	// last marker and reject an assistant response or wrapped input after it.
+	lines := cleanScreen(screen)
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(line, "• ") {
+			return false
+		}
+		if line != "›" && !strings.HasPrefix(line, "› ") {
+			continue
+		}
+		if line != "›" && line != "› Ask Codex to do anything" {
+			return false
+		}
+		if i+1 == len(lines) {
+			return true
+		}
+		next := strings.TrimSpace(lines[i+1])
+		return next == "" || codexContextFooter.MatchString(next) ||
+			strings.Contains(next, " · ") && CodexFooterProof(next, launch.ModelID, launch.Effort, cwd, a.Home)
+	}
+	return false
+}
+
+func codexStartupPrompt(screen, cwd string) error {
+	if codexTrustPrompt(screen) {
+		return trustPromptError(cwd)
+	}
+	if codexHooksReviewPrompt(screen) {
+		return hooksReviewError()
+	}
+	return nil
+}
+
 // sendBriefTracking marks the input as possibly delivered immediately before
 // the first mutating command; a lost transport response cannot prove it failed.
 func (a *App) sendBriefTracking(ctx context.Context, kind, pane, brief string, mayHaveSent func()) (string, error) {
@@ -768,28 +856,32 @@ func (a *App) sendBriefTracking(ctx context.Context, kind, pane, brief string, m
 	if e != nil {
 		return "", e
 	}
-	if e = a.requireSubmitWindow(ctx); e != nil {
+	if e = a.submitInitialBrief(ctx, kind, pane, brief, mayHaveSent); e != nil {
 		return "", e
 	}
+	return initial, nil
+}
+
+func (a *App) submitInitialBrief(ctx context.Context, kind, pane, brief string, mayHaveSent func()) error {
+	if e := a.requireSubmitWindow(ctx); e != nil {
+		return e
+	}
+	if mayHaveSent != nil {
+		mayHaveSent()
+	}
 	if kind == "cmd" {
-		if mayHaveSent != nil {
-			mayHaveSent()
+		if e := a.must(ctx, "herdr", "pane", "send-text", pane, brief); e != nil {
+			return e
 		}
-		if e = a.must(ctx, "herdr", "pane", "send-text", pane, brief); e != nil {
-			return "", e
-		}
-		if e = a.must(ctx, "herdr", "pane", "send-keys", pane, "return"); e != nil {
-			return "", e
+		if e := a.must(ctx, "herdr", "pane", "send-keys", pane, "return"); e != nil {
+			return e
 		}
 	} else {
-		if mayHaveSent != nil {
-			mayHaveSent()
-		}
-		if e = a.must(ctx, "herdr", "agent", "prompt", pane, brief); e != nil {
-			return "", e
+		if e := a.must(ctx, "herdr", "agent", "prompt", pane, brief); e != nil {
+			return e
 		}
 	}
-	return initial, nil
+	return nil
 }
 
 // briefConfirm is what confirmBrief observed on the way to a landing proof

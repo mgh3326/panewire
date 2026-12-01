@@ -594,9 +594,12 @@ func (in admissionInputs) judge(req admissionRequest) admissionVerdict {
 // judgeWith is pacelever's gateWithUnrated. It keeps pacelever's rules except
 // the commandcode seat: a commandcode reviewer or verifier is admitted here,
 // which pacelever refused (admissionCreditRoleDenial, hk 5898).
-// devinFreeRungs maps each SWE-2 profile to the free bucket it draws on. These
-// rungs run on Devin's invisible free-model quota, not the account's paid
-// window, so admission judges them on the stored free-bucket state only.
+// devinFreeRungPaidWindow is the paid window that can refuse a free rung when
+// its fresh reading is exhausted (hk 7958). An absent window leaves the
+// free-bucket decision unchanged.
+const devinFreeRungPaidWindow = "7d"
+
+// devinFreeRungs maps each SWE-2 profile to the free bucket it draws on.
 var devinFreeRungs = map[string]string{
 	"devin-swe2":              "swe-2-high",
 	"devin-swe2-medium":       "swe-2-medium",
@@ -683,6 +686,13 @@ func (in admissionInputs) judgeWith(req admissionRequest, allowUnrated bool) adm
 		}
 	}
 	if rung, free := devinFreeRungs[profile]; free {
+		cutoff := in.Policy.cutoff(row.Pool, now)
+		for _, b := range matchingBuckets(reading.Buckets, row.Group) {
+			if b.Window == devinFreeRungPaidWindow && *b.Used >= cutoff {
+				d.UsedPct = b.Used
+				return d.refuse(gateBlocked, fmt.Sprintf("quota exhausted window=%s cutoff=%g", b.Window, cutoff))
+			}
+		}
 		// The SWE-2 free bucket cannot be measured. A named account is
 		// admitted on its stored free-bucket state.
 		if in.AccountScoped {

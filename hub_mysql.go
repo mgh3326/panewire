@@ -228,7 +228,21 @@ func (mysqlDialect) laneInboxInsert() string { return dialectPostgres.laneInboxI
 // the largest it ever gave, even after a prune empties the table.
 func (mysqlDialect) beforeInboxPrune(context.Context, *sql.Tx) error { return nil }
 
-func (mysqlDialect) loggable(step string, err error) error { return hubDatabaseError(step, err) }
+func (mysqlDialect) loggable(step string, err error) error {
+	var server *mysql.MySQLError
+	var reduced *hubDatabaseErr
+	var network *net.OpError
+	switch {
+	case errors.As(err, &server), errors.As(err, &reduced), errors.As(err, &network),
+		errors.Is(err, driver.ErrBadConn), errors.Is(err, mysql.ErrInvalidConn),
+		errors.Is(err, mysql.ErrMalformPkt), errors.Is(err, mysql.ErrPktSync),
+		errors.Is(err, mysql.ErrPktSyncMul), errors.Is(err, mysql.ErrPktTooLarge),
+		errors.Is(err, mysql.ErrBusyBuffer):
+		return hubDatabaseError(step, err)
+	default:
+		return err
+	}
+}
 
 // hubMySQLCAFileMax bounds the CA file the URL names.
 const hubMySQLCAFileMax = 64 * 1024

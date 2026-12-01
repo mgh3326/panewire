@@ -43,7 +43,11 @@ func TestHarnessSessionSpawn(t *testing.T) {
 						submitted = true
 						return Result{}
 					case started && (strings.HasPrefix(args, "pane read") || strings.HasPrefix(args, "agent read")):
-						return Result{Out: "GPT-6.1 Example high · ~/tree\n"}
+						screen := "GPT-6.1 Example high · ~/tree\n"
+						if tc.kind == "codex" {
+							screen = "› Ask Codex to do anything\n\n" + screen
+						}
+						return Result{Out: screen}
 					}
 				}
 				if strings.HasPrefix(args, "agent list") {
@@ -53,7 +57,7 @@ func TestHarnessSessionSpawn(t *testing.T) {
 						if submitted {
 							status = "working"
 						}
-						base.Out = fmt.Sprintf(`{"agents":[{"pane_id":"w:p1","agent":%q,"agent_status":%q}]}`, tc.kind, status)
+						base.Out = fmt.Sprintf(`{"agents":[{"pane_id":"w:p1","name":%q,"cwd":%q,"agent":%q,"agent_status":%q}]}`, s.Label, s.CWD, tc.kind, status)
 					}
 					var obj map[string]any
 					if err := json.Unmarshal([]byte(base.Out), &obj); err != nil {

@@ -3,6 +3,8 @@ package fleet
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -93,7 +95,7 @@ func TestBriefTransportErrorIsPossiblySentForCleanup(t *testing.T) {
 	if !mayHaveSent {
 		t.Fatal("cleanup marker was not set before the mutating prompt call")
 	}
-	err := a.closeFailedSpawn(t.Context(), Spawn{Label: "job", CWD: "/work/project"}, "w:p1", "codex", HarnessSession{Kind: "codex", ID: "session-1", Source: "herdr:codex"}, mayHaveSent)
+	err := a.closeFailedSpawn(t.Context(), Spawn{Label: "job", CWD: "/work/project"}, "w:p1", "codex", HarnessSession{Kind: "codex", ID: "session-1", Source: "herdr:codex"}, mayHaveSent, false)
 	if err == nil || closes != 0 {
 		t.Fatalf("ambiguous delivery closed an active pane: closes=%d err=%v", closes, err)
 	}
@@ -122,10 +124,185 @@ func TestCodexLandingTimeoutClosesItsConfirmedPane(t *testing.T) {
 	if err := a.waitAgentIdle(t.Context(), "w:p1", codexLandingIdleTimeout); err == nil {
 		t.Fatal("waitAgentIdle succeeded without an idle transition")
 	}
-	if err := a.closeFailedSpawn(t.Context(), Spawn{Label: "job", CWD: "/work/project"}, "w:p1", "codex", HarnessSession{Kind: "codex", ID: "session-1", Source: "herdr:codex"}, false); err != nil {
+	if err := a.closeFailedSpawn(t.Context(), Spawn{Label: "job", CWD: "/work/project"}, "w:p1", "codex", HarnessSession{Kind: "codex", ID: "session-1", Source: "herdr:codex"}, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if !closed {
 		t.Fatalf("closed=%v", closed)
+	}
+}
+
+func TestCodexLandingReviewer(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, mismatch     string
+		composerDelay, waitTimeout bool
+		recovers, closes           bool
+		startTimeout               bool
+		sessionMode                string
+		screenOverride             string
+	}{
+		{name: "working_then_idle", status: "working", recovers: true},
+		{name: "unknown_then_idle", status: "unknown", recovers: true},
+		{name: "composer_then_ready", status: "done", recovers: true, composerDelay: true},
+		{name: "startup_timeout", status: "unknown", closes: true, waitTimeout: true},
+		{name: "agent_start_timeout", status: "working", closes: true, startTimeout: true},
+		{name: "working_session_appears", status: "working", closes: true, sessionMode: "during_gate"},
+		{name: "unknown_session_appears", status: "unknown", closes: true, sessionMode: "during_gate"},
+		{name: "idle_session_replaced", status: "working", sessionMode: "replace_at_gate"},
+		{name: "session_appears_during_cleanup", status: "working", closes: true, sessionMode: "during_cleanup"},
+		{name: "compact_model_footer", status: "idle", recovers: true, screenOverride: "• finished the last step\n\n› Ask Codex to do anything\n  example-model high · ~/tree"},
+		{name: "compact_composer_footer", status: "idle", recovers: true, screenOverride: codexScreenEmpty()},
+		{name: "occupied_composer", status: "idle", closes: true, screenOverride: "› finish my draft\n"},
+		{name: "transcript_without_composer", status: "idle", closes: true, screenOverride: "› Ask Codex to do anything\n\n• An earlier response.\n"},
+		{name: "working", status: "working", closes: true},
+		{name: "blocked", status: "blocked", closes: true},
+		{name: "wrong_label", status: "idle", mismatch: "label"},
+		{name: "wrong_cwd", status: "idle", mismatch: "cwd"},
+		{name: "wrong_pane", status: "idle", mismatch: "pane"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := testApp(t)
+			cwd := filepath.Join(a.Home, "tree")
+			if err := os.MkdirAll(cwd, 0700); err != nil {
+				t.Fatal(err)
+			}
+			prompt := filepath.Join(a.Home, "brief")
+			if err := os.WriteFile(prompt, []byte(strings.Repeat("Please review the submitted change.\n", 20)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			s := Spawn{CWD: cwd, Profile: "codex-sol", Prompt: prompt, Workspace: "workspace", Label: "review-a", Job: "review-a", Task: "42", T: "T1", Role: "reviewer", Host: "local", OverrideReason: "fixture", Containment: "hk:12"}
+			a.Quota = &fakeQuota{LaunchValue: Launch{Profile: "codex-sol", ModelID: "example-model", Effort: "high", Grade: "A+", Gate: "default"}, GateDo: func(QuotaRequest) (string, error) { return "pool=example profile=codex-sol\n", nil }}
+			useFakeHK(t).SetTask("42", `{"id":42,"title":"review (grade B, T1)","state":"ready","refs":{}}`).Handle(hkClaimAnswer)
+			launched, waited, closed := false, false, false
+			token, pointer := "", ""
+			var waitedAt time.Time
+			statusReads := 0
+			a.Runner = &fakeRunner{Do: func(c Command) Result {
+				args := strings.Join(c.Args, " ")
+				switch {
+				case strings.HasPrefix(args, "tab create"):
+					return Result{Out: `{"result":{"tab":{"tab_id":"w:t1"},"root_pane":{"pane_id":"w:p1"}}}`}
+				case strings.HasPrefix(args, "pane process-info"):
+					exe := "zsh"
+					if launched {
+						exe = "codex"
+					}
+					return Result{Out: fmt.Sprintf(`{"result":{"process_info":{"shell_pid":1,"foreground_processes":[{"pid":1,"argv0":%q}]}}}`, exe)}
+				case strings.HasPrefix(args, "pane run"):
+					token = c.Args[len(c.Args)-1]
+				case strings.HasPrefix(args, "agent start"):
+					launched = true
+					if tc.startTimeout {
+						waitedAt = a.Now()
+						if err := a.Sleep(t.Context(), codexLandingIdleTimeout); err != nil {
+							t.Fatal(err)
+						}
+						return Result{Code: 1, Err: `{"id":"cli:agent:start","error":{"code":"timeout","message":"timed out waiting for agent startup"}}`}
+					}
+				case strings.HasPrefix(args, "agent wait"):
+					if pointer != "" {
+						return waitAnswer("working")
+					}
+					waited, waitedAt = true, a.Now()
+					if tc.waitTimeout {
+						if err := a.Sleep(t.Context(), codexLandingIdleTimeout); err != nil {
+							t.Fatal(err)
+						}
+						return Result{Code: 1, Err: "timed out"}
+					}
+					return waitAnswer("idle")
+				case args == "agent list":
+					pane, label, liveCWD := "w:p1", s.Label, cwd
+					status := tc.status
+					if waited {
+						statusReads++
+						if tc.recovers && !tc.composerDelay && statusReads > 1 {
+							status = "idle"
+						}
+						switch tc.mismatch {
+						case "pane":
+							pane = "w:p2"
+						case "label":
+							label = "other"
+						case "cwd":
+							liveCWD = a.Home
+						}
+					}
+					if pointer != "" {
+						status = "working"
+					}
+					session := "null"
+					sessionID := ""
+					switch tc.sessionMode {
+					case "during_gate":
+						if statusReads > 1 {
+							sessionID = "session-1"
+						}
+					case "replace_at_gate":
+						if statusReads == 1 {
+							sessionID = "session-1"
+						}
+						if statusReads > 1 {
+							sessionID, status = "session-2", "idle"
+						}
+					case "during_cleanup":
+						if a.Now().Sub(waitedAt) > codexLandingIdleTimeout && waited {
+							sessionID = "session-1"
+						}
+					}
+					if sessionID != "" {
+						session = fmt.Sprintf(`{"source":"herdr:codex","agent":"codex","kind":"id","value":%q}`, sessionID)
+					}
+					return Result{Out: fmt.Sprintf(`{"agents":[{"pane_id":%q,"name":%q,"cwd":%q,"agent":"codex","agent_status":%q,"state_change_seq":1,"agent_session":%s}]}`, pane, label, liveCWD, status, session)}
+				case strings.HasPrefix(args, "pane read"), strings.HasPrefix(args, "agent read"):
+					if !launched {
+						return Result{Out: token + "\n"}
+					}
+					if pointer != "" {
+						return Result{Out: "› " + pointer + "\n\n• Reading the brief.\n\n› Ask Codex to do anything\n"}
+					}
+					if tc.screenOverride != "" && waited {
+						return Result{Out: tc.screenOverride}
+					}
+					if tc.composerDelay && waited && statusReads == 0 {
+						return Result{Out: "example-model high · " + cwd + "\n"}
+					}
+					return Result{Out: "› Ask Codex to do anything\n\nexample-model high · " + cwd + "\n"}
+				case strings.HasPrefix(args, "agent prompt"):
+					if tc.composerDelay && statusReads < 2 {
+						t.Fatal("submitted before the composer appeared")
+					}
+					pointer = c.Args[len(c.Args)-1]
+				case args == "pane close w:p1":
+					closed = true
+				}
+				return Result{}
+			}}
+			err := a.Spawn(t.Context(), s)
+			if waited == tc.startTimeout {
+				t.Fatalf("startup idle wait did not run: %v", err)
+			}
+			if tc.recovers {
+				if err != nil || pointer == "" || closed {
+					t.Fatalf("ready reviewer: rc=%d submitted=%v closed=%v err=%v", code(err), pointer != "", closed, err)
+				}
+				return
+			}
+			if pointer != "" || err == nil || closed != tc.closes {
+				t.Fatalf("failed landing: submitted=%v closed=%v want closed=%v err=%v", pointer != "", closed, tc.closes, err)
+			}
+			if (tc.mismatch != "" || tc.sessionMode == "replace_at_gate") && SpawnRefusalCode(err.Error(), code(err)) != "state_conflict" {
+				t.Fatalf("identity mismatch classified incorrectly: rc=%d err=%v", code(err), err)
+			}
+			if tc.closes && !tc.waitTimeout && !tc.startTimeout && SpawnRefusalCode(err.Error(), code(err)) != "submit_unconfirmed" {
+				t.Fatalf("readiness timeout classified incorrectly: rc=%d err=%v", code(err), err)
+			}
+			if tc.sessionMode == "during_cleanup" && a.Now().Sub(waitedAt) < codexLandingIdleTimeout+2*FailedSpawnCloseSettle {
+				t.Fatal("closed without a fresh settle after the session was confirmed")
+			}
+			if tc.closes && a.Now().Sub(waitedAt) < codexLandingIdleTimeout {
+				t.Fatalf("landing stopped before the readiness bound: %s", a.Now().Sub(waitedAt))
+			}
+		})
 	}
 }

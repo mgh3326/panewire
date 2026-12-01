@@ -2644,6 +2644,17 @@
     ],
     "receipt": true
    },
+   "native": {
+    "ok": false,
+    "exit_code": 3,
+    "reason": "quota exhausted window=7d cutoff=99",
+    "provider_id": "devin",
+    "gate_basis": "",
+    "missing_windows": [],
+    "alternatives": [],
+    "receipt": true
+   },
+   "disagreement": "fresh exhausted paid weekly window also refuses SWE-2 free-rung alternatives (hk 7958)",
    "request": {
     "profile": "devin-ds41",
     "role": "implementer",
