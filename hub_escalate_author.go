@@ -360,25 +360,29 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 	}
 	paneLess := finished && probe.state == heldPaneAbsent
 	if paneLess && staged {
-		// hk keeps a completed record terminal, so it cannot show who closed
-		// the pane. The reconciler reads the stage's close verdict through the
-		// fence: a closed pane goes on to activation, a pane that was never
-		// closed, or was gone already, lost its author independently.
-		action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: prior})
-		switch {
-		case err != nil:
-			return hubEscalateAuthorResult{}, err
-		case action == ladderKeep:
-			return ladderStageKept, nil
-		case action == ladderRelease:
-			if err := h.releaseStagedRow(ctx, prior.Request.RequestID, "", roleKey); err != nil {
+		if stagedLadderClose(prior) == nil {
+			// hk keeps a completed record terminal, so it cannot show who closed
+			// the pane. The reconciler reads the stage's close verdict through the
+			// fence: a closed pane goes on to activation, a pane that was never
+			// closed, or was gone already, lost its author independently.
+			action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: prior})
+			switch {
+			case err != nil:
 				return hubEscalateAuthorResult{}, err
+			case action == ladderKeep:
+				return ladderStageKept, nil
+			case action == ladderRelease:
+				if err := h.releaseStagedRow(ctx, prior.Request.RequestID, "", roleKey); err != nil {
+					return hubEscalateAuthorResult{}, err
+				}
+				return h.escalateAuthorParentEnded(ctx, request, owner), nil
 			}
-			return h.escalateAuthorParentEnded(ctx, request, owner), nil
 		}
 		// The pane probe may have waited while the task was rebound or closed:
 		// read the binding again before a closed stage is activated. A moved or
 		// closed task releases the stage; an unreadable one keeps it pending.
+		// A committed binding goes on to the verdict rules below with that same
+		// recheck made.
 		if result, stop, err := h.reconcileStagedLadderStage(ctx, app, request, owner, prior.Request.RequestID, roleKey, ""); err != nil {
 			return hubEscalateAuthorResult{}, err
 		} else if stop {
@@ -620,12 +624,21 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			if action == ladderKeep {
 				return ladderStageKept, nil
 			}
+			if action == ladderActivate && probe.state == heldPaneUnknown {
+				h.escalateAuthorUnresolved(ctx, prior.Request.LadderStep, prior.Owner)
+				return ladderStageKept, nil
+			}
 			if action == ladderRelease {
 				// A scoped fence that proves nothing acted withdraws an owed
 				// stage instead of ending it: the role is restored, the
 				// original window and cutoff stay, and a clean idle restages.
 				if bound.RequestOnly && verdict.state == nodeLadderFenced {
-					return h.withdrawFencedBoundStage(ctx, app, request, owner, prior, *bound, deferral, previousHolder, roleKey, probe.state == heldPanePresent, verdict.replayed)
+					return h.withdrawFencedBoundStage(ctx, app, request, owner, prior, *bound, deferral, previousHolder, roleKey, probe.state, verdict.scope)
+				}
+				if deferral != nil && verdict.state == nodeLadderFenced && deferral.windowElapsed(h.now()) {
+					// A K-wide tombstone at the owed cutoff is a bound refusal,
+					// settled atomically with the owed notice.
+					return h.endBoundOwedStage(ctx, *deferral, prior, previousHolder, roleKey, "pane_not_closed", "the author pane could not be closed: the close key is fenced")
 				}
 				// A known refusal of a binding still held at the owed cutoff is
 				// final: refreshing the owed reason would let the next pass
@@ -640,7 +653,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 				if err := h.releaseStagedRow(ctx, prior.Request.RequestID, previousHolder, roleKey); err != nil {
 					return hubEscalateAuthorResult{}, fmt.Errorf("cannot cancel staged step: %w", err)
 				}
-				if verdict.state == nodeLadderGone {
+				if verdict.state == nodeLadderGone || probe.state == heldPaneAbsent {
 					return h.escalateAuthorParentEnded(ctx, request, owner), nil
 				}
 				// A prompt on screen or a pane that changed keeps the step owed.
@@ -926,6 +939,13 @@ func (h *HubServer) settleExpiredBoundStage(ctx context.Context, app *fleet.App,
 	if err != nil || action == ladderKeep {
 		return
 	}
+	// Inventory alone never decides a committed binding: a closed verdict with
+	// an unreadable pane list waits for a readable probe, as the base replay
+	// path does, and files its one decision event.
+	if action == ladderActivate && probe.state == heldPaneUnknown {
+		h.escalateAuthorUnresolved(ctx, id, task.Owner)
+		return
+	}
 	if action == ladderActivate {
 		// The task gate runs before an irreversible end, as the handler's does.
 		switch code, why := h.escalateAuthorTaskStop(ctx, app, request); code {
@@ -956,6 +976,12 @@ func (h *HubServer) settleExpiredBoundStage(ctx context.Context, app *fleet.App,
 				}
 				currentState := escalateAuthorStr(current, "state")
 				if hkTerminalState(currentState) && !(currentState == "lost" && escalateAuthorStr(current, "end_reason") == endReason) {
+					// The predecessor ended independently after the mark was in
+					// flight: release the stage before telling the owner, and
+					// never restore a completed holder's role.
+					if err := h.releaseStagedRow(ctx, task.Request.RequestID, "", roleKey); err != nil {
+						return
+					}
 					h.escalateAuthorParentEnded(ctx, request, task.Owner)
 					dropOwed()
 					return
@@ -964,6 +990,23 @@ func (h *HubServer) settleExpiredBoundStage(ctx context.Context, app *fleet.App,
 					return
 				}
 			}
+		}
+		// The mark-lost write can take the node command budget, so the task's
+		// binding is read again immediately before the irreversible activation.
+		switch code, why := h.escalateAuthorTaskStop(ctx, app, request); code {
+		case "pending":
+			return
+		case "":
+		default:
+			if deferral != nil {
+				_, _ = h.endBoundOwedStage(ctx, *deferral, task, previousHolder, roleKey, code, why)
+				return
+			}
+			if err := h.releaseStagedRow(ctx, task.Request.RequestID, previousHolder, roleKey); err != nil {
+				return
+			}
+			_, _ = h.escalateAuthorRefusal(ctx, request, task.Owner, code, why, false)
+			return
 		}
 		if h.activateStagedRow(ctx, task.Request.RequestID, task.Request.DeadlineSeconds) != nil {
 			return
@@ -975,9 +1018,26 @@ func (h *HubServer) settleExpiredBoundStage(ctx context.Context, app *fleet.App,
 		}
 		return
 	}
-	previousHolder = h.ladderLivePreviousID(ctx, app, id.Parent, previousHolder)
+	// An unreadable probe keeps a settled release for a retry, as the handler
+	// does: inventory alone cannot invent an end.
+	if probe.state == heldPaneUnknown {
+		return
+	}
+	var holderOK bool
+	previousHolder, holderOK = h.ladderLivePreviousID(ctx, app, id.Parent, previousHolder)
+	if !holderOK {
+		return
+	}
 	if deferral != nil {
-		if bound.RequestOnly && verdict.state == nodeLadderFenced && !verdict.replayed && !deferral.windowElapsed(h.now()) {
+		if bound.RequestOnly && verdict.state == nodeLadderFenced && verdict.scope == nodeLadderFenceScopeRequest && !deferral.windowElapsed(h.now()) {
+			switch code, why := h.escalateAuthorTaskStop(ctx, app, request); code {
+			case "pending":
+				return
+			case "":
+			default:
+				_, _ = h.endBoundOwedStage(ctx, *deferral, task, previousHolder, roleKey, code, why)
+				return
+			}
 			if probe.state == heldPaneAbsent {
 				if err := h.releaseStagedRow(ctx, task.Request.RequestID, "", roleKey); err != nil {
 					return
@@ -986,13 +1046,18 @@ func (h *HubServer) settleExpiredBoundStage(ctx context.Context, app *fleet.App,
 				dropOwed()
 				return
 			}
-			result, err := h.withdrawUnboundOwedStage(ctx, *deferral, task, previousHolder, roleKey, deferReasonStageExpired)
-			if err == nil {
-				_, _ = h.settleOwedStep(ctx, *deferral, result)
+			result, closed, err := h.withdrawOwedStageBeforeCutoff(ctx, *deferral, task, previousHolder, roleKey, deferReasonStageExpired)
+			if err != nil {
+				return
 			}
+			if closed {
+				_, _ = h.endBoundOwedStage(ctx, *deferral, task, previousHolder, roleKey, "pane_not_closed", "the author pane could not be closed before the owed window ended")
+				return
+			}
+			_, _ = h.settleOwedStep(ctx, *deferral, result)
 			return
 		}
-		if verdict.state == nodeLadderGone {
+		if verdict.state == nodeLadderGone || (probe.state == heldPaneAbsent && !deferral.windowElapsed(h.now())) {
 			if err := h.releaseStagedRow(ctx, task.Request.RequestID, previousHolder, roleKey); err != nil {
 				return
 			}
@@ -1000,8 +1065,8 @@ func (h *HubServer) settleExpiredBoundStage(ctx context.Context, app *fleet.App,
 			dropOwed()
 			return
 		}
-		// A settled scoped fence or refusal at or after the owed cutoff is a
-		// bound refusal: the committed binding never becomes deferred_expired.
+		// A settled fence or refusal at or after the owed cutoff is a bound
+		// refusal: the committed binding never becomes deferred_expired.
 		_, _ = h.endBoundOwedStage(ctx, *deferral, task, previousHolder, roleKey, "pane_not_closed", "the author pane could not be closed: "+firstNonempty(verdict.reason, verdict.state))
 		return
 	}
@@ -1013,7 +1078,7 @@ func (h *HubServer) settleExpiredBoundStage(ctx context.Context, app *fleet.App,
 		h.escalateAuthorParentEnded(ctx, request, task.Owner)
 		return
 	}
-	_, _ = h.escalateAuthorRefusal(ctx, request, task.Owner, "pane_not_closed", "the author pane could not be closed: "+firstNonempty(verdict.reason, verdict.state), false)
+	_, _ = h.escalateAuthorRefusal(ctx, request, task.Owner, "staged_expired", "the staged step expired while the author remained present", false)
 }
 
 // An expired stage is cancelled only with fresh evidence that the old author

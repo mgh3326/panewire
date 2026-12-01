@@ -682,6 +682,8 @@ type HubServer struct {
 	ladderAfterCapture func()
 	ladderAfterBind    func()
 	ladderBeforeFence  func()
+	ladderBeforeSend   func()
+	ladderSweepWait    func()
 	heldLoop           map[string]*spawnHeldLoop
 	heldLoopOrder      lruIndex[string]
 	consultTimeout     time.Duration

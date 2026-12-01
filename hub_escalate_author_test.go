@@ -65,9 +65,15 @@ type escalateFixture struct {
 	// paneAbsent makes the holder's node list no pane for the job.
 	paneAbsent bool
 	// markLostFails makes the holder's node refuse the lost-record write.
-	markLostFails     bool
-	markLostCompleted bool
-	paneCwd           string
+	markLostFails bool
+	// markLostChecksStage makes job.mark_lost fail unless the successor is
+	// still staged, proving the end precedes activation.
+	markLostChecksStage bool
+	// markLostRebindsTask moves the task to this job inside the mark-lost
+	// reply, so a sweep's post-end task read sees the move.
+	markLostRebindsTask string
+	markLostCompleted   bool
+	paneCwd             string
 	// panesUnknown makes the holder's node answer the pane list incompletely.
 	panesUnknown bool
 	// closeLost makes pane.close fail on the node side (the pane closed or not:
@@ -412,6 +418,12 @@ func (f *escalateFixture) reply(op string) map[string]any {
 		}
 		return map[string]any{"result": map[string]any{"outcome": nodePaneClosed}}
 	case "job.mark_lost":
+		if f.markLostChecksStage {
+			successor, err := f.hub.inbox.store.latestSpawnForJob(context.Background(), f.job+"-l1")
+			if err != nil || successor.Status != "staged" {
+				return map[string]any{"error": "successor_not_staged"}
+			}
+		}
 		if f.markLostFails {
 			return map[string]any{"error": "mark_lost_failed"}
 		}
@@ -420,6 +432,10 @@ func (f *escalateFixture) reply(op string) map[string]any {
 			f.jobs.records[f.job]["state"] = "completed"
 			f.jobs.mu.Unlock()
 			return map[string]any{"result": map[string]any{"outcome": nodeJobMarkLostCompleted}}
+		}
+		if f.markLostRebindsTask != "" {
+			// reply already runs under f.mu.
+			f.taskBound = f.markLostRebindsTask
 		}
 		return map[string]any{"result": map[string]any{"outcome": nodeJobMarkLostLost}}
 	}

@@ -161,11 +161,22 @@ func (client *HubClient) ladderActBeforeExpired(args nodeLadderCloseArgs) bool {
 	return !client.nowUTC().Add(bound).Before(time.UnixMilli(*args.ActBeforeMS))
 }
 
+// Scopes of a fenced verdict (hk 7934 review): an existing K record written by
+// a K-wide fence, or the request-id index written by a request-scoped fence.
+// Only a request tombstone may be restaged under a fresh request id.
+const (
+	nodeLadderFenceScopeKey     = "key"
+	nodeLadderFenceScopeRequest = "request"
+)
+
 type nodeLadderCloseResult struct {
 	State string `json:"state"`
 	// Replayed is true when a close answers a record an earlier call wrote.
 	Replayed bool   `json:"replayed,omitempty"`
 	Reason   string `json:"reason,omitempty"`
+	// Scope names what a fenced verdict settled. A node that predates it sends
+	// none, which the hub treats as final.
+	Scope string `json:"scope,omitempty"`
 }
 
 func validNodeLadderCloseArgs(args nodeLadderCloseArgs) bool {
@@ -178,6 +189,9 @@ func validLadderKey(job, node string, epoch uint64, attempt, pane string) bool {
 
 func validNodeLadderCloseResult(result nodeLadderCloseResult) bool {
 	if result.Reason != "" && result.State != nodeLadderRefused && result.State != nodeLadderUnknown {
+		return false
+	}
+	if result.Scope != "" && (result.State != nodeLadderFenced || (result.Scope != nodeLadderFenceScopeKey && result.Scope != nodeLadderFenceScopeRequest)) {
 		return false
 	}
 	switch result.State {
@@ -340,6 +354,10 @@ func answerLadder(state, reason string, replayed bool) nodeLadderCloseResult {
 	return nodeLadderCloseResult{State: state, Replayed: replayed, Reason: reason}
 }
 
+func answerLadderFence(state, scope string, replayed bool) nodeLadderCloseResult {
+	return nodeLadderCloseResult{State: state, Replayed: replayed, Scope: scope}
+}
+
 // settle ends an interrupted record: one left closing means a close may have
 // run and its result was never recorded. A record that cannot be settled
 // stays closing and is reported as a failure, never as a result.
@@ -385,13 +403,17 @@ func (client *HubClient) nodeLadderClose(ctx context.Context, args nodeLadderClo
 		if record, err = store.settle(ladderKName(k), record); err != nil {
 			return nil, "journal_failed"
 		}
-		return answerLadder(record.State, "", true), ""
+		scope := ""
+		if record.State == nodeLadderFenced {
+			scope = nodeLadderFenceScopeKey
+		}
+		return answerLadderFence(record.State, scope, true), ""
 	}
 	// A request-scoped fence (hk 7875) bars just its own request, and only
 	// while the K has no verdict: an existing K result was answered above and
 	// still governs what happens to the pane.
 	if request.State == nodeLadderFenced {
-		return answerLadder(nodeLadderFenced, "", true), ""
+		return answerLadderFence(nodeLadderFenced, nodeLadderFenceScopeRequest, true), ""
 	}
 	// The intent is durable before anything is looked at or closed; a failed
 	// write closes nothing.

@@ -38,9 +38,9 @@ type ladderCloseFixture struct {
 	// flight, for a guard answered at or after the owed cutoff.
 	clock          *deferClock
 	advanceOnClose time.Duration
-	// fenceReplayed makes the fence answer an existing K record (replayed)
-	// rather than a request tombstone it just wrote.
-	fenceReplayed bool
+	// fenceScope forces what a fenced answer settled; empty derives the
+	// request scope a fresh request tombstone has.
+	fenceScope string
 }
 
 func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseFixture {
@@ -106,15 +106,22 @@ func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseF
 			if state == "" {
 				state = nodeLadderFenced
 			}
-			if fence.RequestOnly != nil && *fence.RequestOnly && state == nodeLadderFenced {
-				if f.fencedRequests == nil {
-					f.fencedRequests = make(map[string]bool)
+			replayed := f.fencedRequests[fence.RequestID]
+			scope := ""
+			if state == nodeLadderFenced {
+				scope = f.fenceScope
+				if scope == "" {
+					scope = nodeLadderFenceScopeRequest
 				}
-				f.fencedRequests[fence.RequestID] = true
+				if fence.RequestOnly != nil && *fence.RequestOnly && scope == nodeLadderFenceScopeRequest {
+					if f.fencedRequests == nil {
+						f.fencedRequests = make(map[string]bool)
+					}
+					f.fencedRequests[fence.RequestID] = true
+				}
 			}
-			replayed := f.fenceReplayed
 			f.mu.Unlock()
-			return map[string]any{"result": nodeLadderCloseResult{State: state, Replayed: replayed}}
+			return map[string]any{"result": nodeLadderCloseResult{State: state, Replayed: replayed, Scope: scope}}
 		}
 		return nil
 	}

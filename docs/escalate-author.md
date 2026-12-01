@@ -261,10 +261,12 @@ PR 3) and task hk 7934; this section records where the hub enforces them.
   nonacting fence before any inventory-dependent handling, including an absent
   or unreadable pane: the request-scoped fence for a scoped binding, the K-wide
   fence for a pre-cutover one. Recovery never captures the screen or sends
-  another close. A scoped fence that proves nothing acted withdraws an owed
-  stage and restores a live holder's role in one transaction, keeping the
-  original window and cutoff so a clean idle can restage the same K; a holder
-  that completed while the fence was in flight is not handed its role back. At
+  another close. A scoped fence that the node reports as request-scoped
+  withdraws an owed stage and restores a live holder's role in one transaction,
+  keeping the original window and cutoff so a clean idle can restage the same
+  K; a K-wide tombstone, or a node that does not name the scope, is final and
+  is never restaged. A holder that completed while the fence was in flight is
+  not handed its role back. At
   or after the owed cutoff a committed binding ends as a bound refusal: it
   never becomes `deferred_expired`, which belongs to a step with no committed
   binding. The expiry sweep runs the same settlement: it marks a live

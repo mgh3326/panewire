@@ -2,7 +2,9 @@ package panewire
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -368,7 +370,7 @@ func TestLadderOwedDeadlineCapabilityLostAfterBindSendsNoFallback(t *testing.T) 
 
 // A scoped fence that answers an existing K tombstone is replayed, so the K is
 // permanently fenced and the owed step ends as a bound refusal, never restaged.
-func TestLadderReplayedFenceIsFinal(t *testing.T) {
+func TestLadderKwideScopedFenceIsFinal(t *testing.T) {
 	f := newLadderCloseFixture(t, "pw-task-7934-kwide-scoped", true)
 	f.update(func() { f.paneStatus = "working" })
 	if first := f.call(t, 0); first.Code != deferredCode {
@@ -379,7 +381,7 @@ func TestLadderReplayedFenceIsFinal(t *testing.T) {
 	f.stageBoundSuccessor(t, time.Now().Add(-10*time.Minute), f.scopedBinding(t, first.deadline()))
 	f.take()
 	f.fenceAnswer = nodeLadderFenced
-	f.fenceReplayed = true
+	f.fenceScope = nodeLadderFenceScopeKey
 	result, commands := f.escalate(t, nil)
 	if result.Code != "pane_not_closed" {
 		t.Fatalf("want the final bound refusal, got %+v", result)
@@ -762,7 +764,7 @@ func TestLadderBoundFencedAfterCutoffEndsAsRefusal(t *testing.T) {
 	f.update(func() { f.paneStatus = "" })
 	f.stageBoundSuccessor(t, clock.Now().Add(-10*time.Minute), f.scopedBinding(t, deadline))
 	f.take()
-	clock.Advance(deadline.Sub(clock.Now()) + time.Second)
+	clock.Advance(deadline.Sub(clock.Now()))
 	f.fenceAnswer = nodeLadderFenced
 	result, commands := f.escalate(t, nil)
 	if result.Code != "pane_not_closed" || result.Code == deferredExpiredCode {
@@ -931,9 +933,8 @@ func TestLadderBoundClosedStageTaskMovedIsNotActivated(t *testing.T) {
 	if ops := commandOps(commands); ladderActingCloseSent(ops) {
 		t.Fatalf("a superseded stage must not act: %v", ops)
 	}
-	successor, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1")
-	if err == nil && successor.Status != "staged" {
-		t.Fatalf("the successor was activated: %+v", successor)
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("the superseded stage must be released, err=%v", err)
 	}
 }
 
@@ -1117,6 +1118,11 @@ func TestLadderOwedSendHeldWriterWritesNoFrame(t *testing.T) {
 	binding := fleet.LadderCloseBinding{Protocol: fleet.LadderCloseProtocolV1, RequestID: requestID, Node: "machine-a", Epoch: 1,
 		Attempt: "attempt-1", Pane: roleHeldPane, Name: "job-1", AgentStatus: "idle", Cwd: "/work/job-1",
 		AllowUnnamed: false, ActBeforeMS: &ms, RequestOnly: true}
+	reached, release := make(chan struct{}), make(chan struct{})
+	h.ladderBeforeSend = func() {
+		close(reached)
+		<-release
+	}
 	agent.writeMu.Lock()
 	type outcome struct {
 		verdict  ladderVerdict
@@ -1127,10 +1133,11 @@ func TestLadderOwedSendHeldWriterWritesNoFrame(t *testing.T) {
 		verdict, dispatch := h.askLadderCloseBefore(context.Background(), "job-1", binding)
 		result <- outcome{verdict, dispatch}
 	}()
-	// Simulated queueing: admission waits on the writer slot while the clock
-	// reaches the cutoff.
-	time.Sleep(20 * time.Millisecond)
+	// The sender is at the writer slot's door; the clock reaches the cutoff
+	// before admission can run.
+	<-reached
 	clock.set(cutoff)
+	close(release)
 	agent.writeMu.Unlock()
 	got := <-result
 	if got.dispatch != ladderDispatchUnanswered || got.verdict.answered {
@@ -1166,6 +1173,7 @@ func TestLadderSweepBoundClosedMarksLiveParentLost(t *testing.T) {
 	f.stageBoundSuccessor(t, time.Now().Add(-10*time.Minute), f.scopedBinding(t, first.deadline()))
 	f.take()
 	f.fenceAnswer = nodeLadderClosed
+	f.markLostChecksStage = true
 	f.hub.expireStagedLadderSteps(t.Context())
 	successor, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1")
 	if err != nil || successor.Status != "accepted" {
@@ -1201,8 +1209,8 @@ func TestLadderSweepBoundTaskMovedEndsOwedOnce(t *testing.T) {
 		t.Fatalf("row=%+v found=%v, want an ended job_mismatch outcome", row, found)
 	}
 	f.awaitInfo(t, "job_mismatch")
-	if successor, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); err == nil && successor.Status != "staged" {
-		t.Fatalf("a superseded stage was activated: %+v", successor)
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("the superseded stage must be released, err=%v", err)
 	}
 	// No deferred_expired follows the settled outcome.
 	if got := f.call(t, 0); got.Code != "job_mismatch" {
@@ -1228,8 +1236,8 @@ func TestLadderSweepIndependentlyLostParentReleases(t *testing.T) {
 	f.jobs.mu.Unlock()
 	f.fenceAnswer = nodeLadderClosed
 	f.hub.expireStagedLadderSteps(t.Context())
-	if successor, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); err == nil && successor.Status != "staged" {
-		t.Fatalf("an independently ended parent activated: %+v", successor)
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("the independently ended stage must be released, err=%v", err)
 	}
 	if _, found := f.owed(t); found {
 		t.Fatal("the owed row must end with the parent")
@@ -1257,7 +1265,7 @@ func TestLadderSweepFencedAtCutoffIsRefusal(t *testing.T) {
 	f.stageCompletedBoundSuccessor(t, f.scopedBinding(t, deadline))
 	f.update(func() { f.paneAbsent = true })
 	f.take()
-	clock.Advance(deadline.Sub(clock.Now()) + time.Second)
+	clock.Advance(deadline.Sub(clock.Now()))
 	f.fenceAnswer = nodeLadderFenced
 	f.hub.expireStagedLadderSteps(t.Context())
 	row, found := f.owed(t)
@@ -1265,6 +1273,243 @@ func TestLadderSweepFencedAtCutoffIsRefusal(t *testing.T) {
 		t.Fatalf("row=%+v found=%v, want the bound refusal", row, found)
 	}
 	f.awaitInfo(t, "pane_not_closed")
+}
+
+// The sweep reads the task again after the mark-lost wait: a move during it
+// settles the owed step instead of activating the obsolete successor.
+func TestLadderSweepTaskMovesDuringMarkLost(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-task-7934-sweep-move-during-end", true)
+	f.update(func() { f.paneStatus = "working" })
+	if first := f.call(t, 0); first.Code != deferredCode {
+		t.Fatalf("setup: want deferred, got %+v", first)
+	}
+	first, _ := f.owed(t)
+	f.update(func() { f.paneStatus = "" })
+	f.stageBoundSuccessor(t, time.Now().Add(-10*time.Minute), f.scopedBinding(t, first.deadline()))
+	f.take()
+	f.fenceAnswer = nodeLadderClosed
+	f.markLostRebindsTask = "another-job"
+	f.hub.expireStagedLadderSteps(t.Context())
+	row, found := f.owed(t)
+	if !found || row.State != ladderDeferralEnded || row.FinalCode != "job_mismatch" {
+		t.Fatalf("row=%+v found=%v, want job_mismatch", row, found)
+	}
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("the stage must be released, err=%v", err)
+	}
+	f.awaitInfo(t, "job_mismatch")
+}
+
+// A predecessor that completes during mark-lost is released before the owner
+// is told it ended, and its completed role is not restored.
+func TestLadderSweepCompletedPredecessorReleasesBeforeParentEnded(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-task-7934-sweep-completed-during-end", true)
+	f.update(func() { f.paneStatus = "working" })
+	if first := f.call(t, 0); first.Code != deferredCode {
+		t.Fatalf("setup: want deferred, got %+v", first)
+	}
+	first, _ := f.owed(t)
+	f.update(func() { f.paneStatus = "" })
+	f.stageBoundSuccessor(t, time.Now().Add(-10*time.Minute), f.scopedBinding(t, first.deadline()))
+	f.take()
+	f.fenceAnswer = nodeLadderClosed
+	f.markLostCompleted = true
+	f.hub.expireStagedLadderSteps(t.Context())
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("the stage must be released, err=%v", err)
+	}
+	if _, found := f.owed(t); found {
+		t.Fatal("the owed row must end with the parent")
+	}
+	if _, job, _, err := f.hub.inbox.store.spawnRoleOwner(t.Context(), "42:implementer"); err == nil {
+		t.Fatalf("role restored to the completed holder %q", job)
+	}
+	f.awaitInfo(t, "predecessor ended independently")
+}
+
+// An unreadable pane probe never invents an absence: a fenced verdict with no
+// readable inventory keeps the stage and the owed row for a retry.
+func TestLadderBoundFencedUnknownProbeKeepsOwed(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-task-7934-fenced-unknown", true)
+	f.update(func() { f.paneStatus = "working" })
+	if first := f.call(t, 0); first.Code != deferredCode {
+		t.Fatalf("setup: want deferred, got %+v", first)
+	}
+	first, _ := f.owed(t)
+	f.update(func() { f.paneStatus = "" })
+	f.stageBoundSuccessor(t, time.Now(), f.scopedBinding(t, first.deadline()))
+	f.update(func() { f.panesUnknown = true })
+	f.take()
+	f.fenceAnswer = nodeLadderFenced
+	result, _ := f.escalate(t, nil)
+	if result.Code != "pending" {
+		t.Fatalf("want pending on an unreadable probe, got %+v", result)
+	}
+	if stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); err != nil || stage.Status != "staged" {
+		t.Fatalf("stage=%+v err=%v, want it kept", stage, err)
+	}
+	if row, found := f.owed(t); !found || row.State != ladderDeferralWaiting {
+		t.Fatalf("row=%+v found=%v, want it waiting", row, found)
+	}
+}
+
+// A base binding fenced at the owed cutoff is a bound refusal, committed with
+// the notice, never deferred_expired or a separate release.
+func TestLadderKwideFencedAtCutoffEndsBound(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-task-7934-kwide-cutoff", true)
+	clock := newDeferClock()
+	f.hub.now = clock.Now
+	f.update(func() { f.paneStatus = "working" })
+	first := f.call(t, 0)
+	if first.Code != deferredCode {
+		t.Fatalf("setup: want deferred, got %+v", first)
+	}
+	deadline, err := time.Parse(time.RFC3339Nano, first.ExpiresAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.update(func() { f.paneStatus = "" })
+	id, err := fleet.NewRequestID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.stageBoundSuccessor(t, time.Now().Add(-10*time.Minute), fleet.LadderCloseBinding{Protocol: fleet.LadderCloseProtocolV1,
+		RequestID: id, Node: "machine-a", Epoch: 3, Attempt: "attempt-1", Pane: roleHeldPane, Name: f.job, AgentStatus: "idle", Cwd: "/work/" + f.job + "-checkout"})
+	f.take()
+	clock.Advance(deadline.Sub(clock.Now()))
+	f.fenceAnswer = nodeLadderFenced
+	result, _ := f.escalate(t, nil)
+	if result.Code != "pane_not_closed" {
+		t.Fatalf("want the bound refusal, got %+v", result)
+	}
+	if row, found := f.owed(t); !found || row.State != ladderDeferralEnded || row.FinalCode != "pane_not_closed" {
+		t.Fatalf("row=%+v found=%v, want the ended refusal", row, found)
+	}
+}
+
+// A completed author with a confirmed absent pane and a scoped binding at the
+// cutoff follows the same bound refusal, not parent_ended.
+func TestLadderCompletedBoundFencedAtCutoffRefuses(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-task-7934-completed-cutoff", true)
+	clock := newDeferClock()
+	f.hub.now = clock.Now
+	f.update(func() { f.paneStatus = "working" })
+	first := f.call(t, 0)
+	if first.Code != deferredCode {
+		t.Fatalf("setup: want deferred, got %+v", first)
+	}
+	deadline, err := time.Parse(time.RFC3339Nano, first.ExpiresAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.update(func() { f.paneStatus = "" })
+	f.completeAuthorRecord(t)
+	f.stageCompletedBoundSuccessor(t, f.scopedBinding(t, deadline))
+	f.update(func() { f.paneAbsent = true })
+	f.take()
+	clock.Advance(deadline.Sub(clock.Now()))
+	f.fenceAnswer = nodeLadderFenced
+	result, _ := f.escalate(t, nil)
+	if result.Code != "pane_not_closed" {
+		t.Fatalf("want the bound refusal, got %+v", result)
+	}
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("the stage must be released, err=%v", err)
+	}
+}
+
+// A withdrawal whose transaction crosses the owed cutoff commits nothing.
+func TestLadderWithdrawBreaksAtCutoffInsideTx(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-task-7934-tx-cutoff", true)
+	f.update(func() { f.paneStatus = "working" })
+	if first := f.call(t, 0); first.Code != deferredCode {
+		t.Fatalf("setup: want deferred, got %+v", first)
+	}
+	row, _ := f.owed(t)
+	f.update(func() { f.paneStatus = "" })
+	f.stageUnboundSuccessor(t, time.Now().Add(-10*time.Minute))
+	stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	f.hub.now = func() time.Time {
+		calls++
+		if calls >= 2 {
+			return row.deadline()
+		}
+		return row.deadline().Add(-time.Hour)
+	}
+	_, closed, err := f.hub.withdrawOwedStageBeforeCutoff(t.Context(), row, stage, holder.Request.RequestID, "42:implementer", deferReasonBusy)
+	if err != nil || !closed {
+		t.Fatalf("closed=%v err=%v, want the cutoff to abort the withdrawal", closed, err)
+	}
+	if kept, err := f.hub.inbox.store.spawnTask(t.Context(), stage.Request.RequestID); err != nil || kept.Status != "staged" {
+		t.Fatalf("stage=%+v err=%v, want it kept", kept, err)
+	}
+	if after, found := f.owed(t); !found || after.State != ladderDeferralWaiting {
+		t.Fatalf("row=%+v found=%v, want it waiting", after, found)
+	}
+}
+
+// A failed holder reread after the fence keeps the stage instead of releasing
+// the successor's reservation with no restore target.
+func TestLadderWithdrawalKeepsStageWhenHolderReadFails(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-task-7934-holder-read", true)
+	f.update(func() { f.paneStatus = "working" })
+	if first := f.call(t, 0); first.Code != deferredCode {
+		t.Fatalf("setup: want deferred, got %+v", first)
+	}
+	first, _ := f.owed(t)
+	f.update(func() { f.paneStatus = "" })
+	f.stageBoundSuccessor(t, time.Now(), f.scopedBinding(t, first.deadline()))
+	f.take()
+	f.fenceAnswer = nodeLadderFenced
+	f.hub.ladderBeforeFence = func() {
+		f.jobs.mu.Lock()
+		f.jobs.failGets = 99
+		f.jobs.mu.Unlock()
+	}
+	result, _ := f.escalate(t, nil)
+	f.jobs.mu.Lock()
+	f.jobs.failGets = 0
+	f.jobs.mu.Unlock()
+	if result.Code != "pending" {
+		t.Fatalf("want pending on the unreadable holder, got %+v", result)
+	}
+	if stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); err != nil || stage.Status != "staged" {
+		t.Fatalf("stage=%+v err=%v, want it kept", stage, err)
+	}
+}
+
+// A fenced sweep settlement checks the task before withdrawing: a moved task
+// ends the owed step instead of returning it to owed.
+func TestLadderSweepFencedTaskMovedEndsOwed(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-task-7934-sweep-fenced-moved", true)
+	f.update(func() { f.paneStatus = "working" })
+	if first := f.call(t, 0); first.Code != deferredCode {
+		t.Fatalf("setup: want deferred, got %+v", first)
+	}
+	first, _ := f.owed(t)
+	f.update(func() { f.paneStatus = "" })
+	f.stageBoundSuccessor(t, time.Now().Add(-10*time.Minute), f.scopedBinding(t, first.deadline()))
+	f.take()
+	f.fenceAnswer = nodeLadderFenced
+	f.mu.Lock()
+	f.taskBound = "another-job"
+	f.mu.Unlock()
+	f.hub.expireStagedLadderSteps(t.Context())
+	row, found := f.owed(t)
+	if !found || row.State != ladderDeferralEnded || row.FinalCode != "job_mismatch" {
+		t.Fatalf("row=%+v found=%v, want job_mismatch", row, found)
+	}
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("the stage must be released, err=%v", err)
+	}
 }
 
 // A transfer that wins during capture is seen by the locked reread: the step
@@ -1426,15 +1671,25 @@ func TestLadderHandlerAndSweepRaceSettleOneSuccessor(t *testing.T) {
 		result, err := f.hub.escalateAuthor(context.Background(), f.request())
 		handlerDone <- answer{result, err}
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case got := <-handlerDone:
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		t.Fatalf("the handler finished before its first-bind hook: %+v", got.result)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler did not reach its first-bind hook")
+	}
+	sweepWait := make(chan struct{})
+	f.hub.ladderSweepWait = func() { close(sweepWait) }
 	sweepDone := make(chan struct{}, 1)
 	go func() {
 		f.hub.resumeDeferredLadderSteps(context.Background())
 		sweepDone <- struct{}{}
 	}()
-	// Simulated contention window: the sweep reaches ladderMu and waits there
-	// while the handler still holds it.
-	time.Sleep(50 * time.Millisecond)
+	// The sweep is about to take ladderMu, which the handler still holds.
+	<-sweepWait
 	close(release)
 	var successor hubSpawnTask
 	eventually(t, 3*time.Second, "successor activation", func() bool {

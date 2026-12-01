@@ -53,6 +53,12 @@ func (q *quotaJobs) Put(_ context.Context, id string, fields map[string]any) err
 		next, _ := fields["owner"].(fleet.JobOwner)
 		q.records[id]["owner_node"] = next.Node
 		q.records[id]["owner_epoch"] = float64(next.Epoch)
+		for key, value := range fields {
+			if key == "expected_owner" || key == "owner" {
+				continue
+			}
+			q.records[id][key] = value
+		}
 		return nil
 	}
 	for key, value := range fields {

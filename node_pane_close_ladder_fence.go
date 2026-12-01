@@ -180,7 +180,11 @@ func (client *HubClient) nodeLadderFence(_ context.Context, args nodeLadderFence
 		if record, err = store.settle(name, record); err != nil {
 			return nil, "journal_failed"
 		}
-		return answerLadder(record.State, "", true), ""
+		scope := ""
+		if record.State == nodeLadderFenced {
+			scope = nodeLadderFenceScopeKey
+		}
+		return answerLadderFence(record.State, scope, true), ""
 	}
 	if args.RequestOnly != nil {
 		// The request tombstone bars this request id alone; the K stays without
@@ -191,11 +195,11 @@ func (client *HubClient) nodeLadderFence(_ context.Context, args nodeLadderFence
 		if !replayed && store.write(ladderRequestName(args.RequestID), fenced) != nil {
 			return nil, "journal_failed"
 		}
-		return answerLadder(nodeLadderFenced, "", replayed), ""
+		return answerLadderFence(nodeLadderFenced, nodeLadderFenceScopeRequest, replayed), ""
 	}
 	binding.State = nodeLadderFenced
 	if store.write(name, binding) != nil {
 		return nil, "journal_failed"
 	}
-	return answerLadder(nodeLadderFenced, "", false), ""
+	return answerLadderFence(nodeLadderFenced, nodeLadderFenceScopeKey, false), ""
 }
