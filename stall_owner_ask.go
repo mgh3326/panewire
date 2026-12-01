@@ -32,6 +32,57 @@ func laneOwnerCompletionAt(inboxRoot, pane, owner string) (time.Time, bool, erro
 	return laneOwnerEventAt(inboxRoot, pane, owner, stallCompletionNotifyTypes, true, true)
 }
 
+// jobDoneAt is when the job's newest completion record was written: a
+// job.completed event in its events directory under jobsRoot, which panewire
+// done appends for each report it uploads, whatever the round. Its time is
+// created_at, or the file's publication time when the writer set none. A record
+// that cannot be read, or whose created_at does not parse, is no completion, so
+// the pane stays a stall.
+func jobDoneAt(jobsRoot, job string) (time.Time, bool) {
+	if !validLegacyJobID(job) {
+		return time.Time{}, false
+	}
+	dir := filepath.Join(jobsRoot, job, "events")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return time.Time{}, false
+	}
+	var newest time.Time
+	found := false
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), "-job.completed.json") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		var record struct {
+			Kind      string `json:"kind"`
+			CreatedAt string `json:"created_at"`
+		}
+		if json.Unmarshal(body, &record) != nil || record.Kind != "job.completed" {
+			continue
+		}
+		at := info.ModTime()
+		if record.CreatedAt != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, record.CreatedAt)
+			if err != nil {
+				continue
+			}
+			at = parsed
+		}
+		if !found || at.After(newest) {
+			newest, found = at, true
+		}
+	}
+	return newest, found
+}
+
 func laneOwnerEventAt(inboxRoot, pane, owner string, notifyTypes map[string]bool, publicationFallback, markerCompletion bool) (time.Time, bool, error) {
 	if pane == "" || owner == "" {
 		return time.Time{}, false, nil
