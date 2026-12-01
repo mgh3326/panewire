@@ -125,9 +125,11 @@ func (s releaseSupervisor) advance(ctx context.Context, intent *releaseHostInten
 	observed := releaseRecoveryObservation{
 		Selector: s.store.selectorState(*intent), PredecessorVerified: s.store.verifyReleasePredecessor(*intent),
 	}
+	observedServices := false
 	if intent.Phase == releaseArmed || intent.Phase == releaseTrial || intent.Phase == releaseRollback || intent.Phase == releaseRollbackLocal {
 		proof, err := s.services.Observe(ctx, *intent)
 		if err == nil {
+			observedServices = true
 			observed.Trial, observed.Rollback = proof.Trial, proof.Rollback
 		}
 		if intent.TrialFailed {
@@ -153,12 +155,12 @@ func (s releaseSupervisor) advance(ctx context.Context, intent *releaseHostInten
 		}
 		return false, s.afterBoundary("rollback_switch")
 	case releaseProbeTrial:
-		if observed.Trial == releaseHealthPending && !intent.TrialRestart {
+		if observedServices && observed.Trial == releaseHealthPending && !intent.TrialRestart {
 			return false, s.restart(ctx, intent, true)
 		}
 		return true, nil
 	case releaseProbeRollback:
-		if !intent.RestoreRestart {
+		if observedServices && !intent.RestoreRestart {
 			return false, s.restart(ctx, intent, false)
 		}
 		return true, nil

@@ -91,7 +91,7 @@ func (s releaseManagedService) process(ctx context.Context) (releaseServiceProce
 	}
 	if s.target.Manager == releaseSystemd {
 		out, err := s.run(ctx, "/usr/bin/systemctl", "--"+s.target.Scope, "show",
-			"--property=Id,LoadState,ExecStart,MainPID,InvocationID,KillMode,OOMPolicy,TimeoutStopUSec,ActiveState,SubState", "--", s.target.Name)
+			"--property=Id,LoadState,ExecStart,MainPID,InvocationID,KillMode,OOMPolicy,TimeoutStopUSec,ActiveState,SubState,Job", "--", s.target.Name)
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return releaseServiceProcess{}, err
 		}
@@ -154,6 +154,11 @@ func (s releaseManagedService) systemdProcess(output string) (releaseServiceProc
 		properties["KillMode"] != "process" || properties["OOMPolicy"] != "continue" ||
 		(properties["TimeoutStopUSec"] != "1min" && properties["TimeoutStopUSec"] != "60s") {
 		return releaseServiceProcess{}, errReleaseServiceProfile
+	}
+	// systemctl prints an empty Job property only when the unit has no job.
+	// A timed-out restart command may have left one queued in the manager.
+	if job, ok := properties["Job"]; !ok || job != "" {
+		return releaseServiceProcess{}, errors.New("systemd unit has no confirmed idle job state")
 	}
 	pid, err := strconv.Atoi(properties["MainPID"])
 	if err != nil || pid < 0 || pid > 0 && properties["InvocationID"] == "" {

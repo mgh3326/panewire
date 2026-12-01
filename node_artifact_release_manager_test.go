@@ -415,3 +415,30 @@ func TestReleaseManagerMissingEnrollmentIsDefinitive(t *testing.T) {
 		})
 	}
 }
+
+func releaseTestSystemdProperties(unit, selector string, pid int, job string) string {
+	return fmt.Sprintf("Id=%s\nLoadState=loaded\nExecStart={ path=%s ; argv[]=fixture }\nMainPID=%d\nInvocationID=current\nKillMode=process\nOOMPolicy=continue\nTimeoutStopUSec=1min\nActiveState=active\nSubState=running\nJob=%s\n", unit, selector, pid, job)
+}
+
+func TestReleaseSystemdHealthWaitsForTimedOutRestartJob(t *testing.T) {
+	target := releaseServiceTarget{Manager: releaseSystemd, Scope: "user", Name: "fixture.service", Machine: "fixture-a"}
+	const selector = "/fixture/current"
+	var job string
+	service := releaseManagedService{target: target, selector: selector, run: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if args[1] == "restart" {
+			job = "41"
+			return nil, context.DeadlineExceeded
+		}
+		return []byte(releaseTestSystemdProperties(target.Name, selector, 42, job)), nil
+	}}
+	if err := service.restart(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("restart = %v, want an ambiguous timeout", err)
+	}
+	if process, err := service.process(t.Context()); err == nil || process.Ready {
+		t.Fatalf("queued systemd job reported healthy: %+v %v", process, err)
+	}
+	job = ""
+	if process, err := service.process(t.Context()); err != nil || !process.Ready {
+		t.Fatalf("manager with no job did not report its running process: %+v %v", process, err)
+	}
+}

@@ -3,6 +3,7 @@ package panewire
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -29,11 +30,12 @@ func TestReleaseSupervisorRejectsMissingVerifiedPredecessor(t *testing.T) {
 type releaseSupervisorTestServices struct {
 	trial, predecessor releaseHealth
 	failCandidate      bool
+	observeError       error
 	restarts           []bool
 }
 
 func (s *releaseSupervisorTestServices) Observe(context.Context, releaseHostIntent) (releaseRecoveryObservation, error) {
-	return releaseRecoveryObservation{Trial: s.trial, Rollback: s.predecessor}, nil
+	return releaseRecoveryObservation{Trial: s.trial, Rollback: s.predecessor}, s.observeError
 }
 
 func (s *releaseSupervisorTestServices) Restart(_ context.Context, _ releaseHostIntent, target bool) error {
@@ -217,5 +219,76 @@ func TestReleaseRecoveryDecisionsDeferLocalRollbackUntilHubEvidence(t *testing.T
 	actual := releaseRecoveryDecision(releaseRollback, proof, now, time.Time{}, now.Add(time.Minute))
 	if actual.Action != releaseWait || actual.Phase != releaseRollbackLocal || actual.Event != "node.release.deferred" {
 		t.Fatalf("local-only rollback decision = %+v, want deferred with permit held", actual)
+	}
+}
+
+func TestReleaseLocalRollbackRetriesInconclusiveReadiness(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	proof := releaseRecoveryObservation{Selector: releaseSelectorPrevious, PredecessorVerified: true}
+	deadline := now.Add(-time.Minute)
+	missed := releaseRecoveryDecision(releaseRollbackLocal, proof, now, time.Time{}, deadline)
+	if missed.Phase != releaseRollbackLocal || missed.Action != releaseWait || missed.Event != "" {
+		t.Fatalf("missed readiness permanently fenced the local rollback: %+v", missed)
+	}
+	proof.Rollback = releaseHealthConfirmed
+	confirmed := releaseRecoveryDecision(missed.Phase, proof, now, time.Time{}, deadline)
+	if confirmed.Phase != releaseTerminal || confirmed.Action != releaseFinalize || confirmed.Event != "node.release.rolled_back" {
+		t.Fatalf("recovered readiness and confirmation did not settle: %+v", confirmed)
+	}
+}
+
+func TestReleaseSupervisorRetriesObservationErrorBeforeRestart(t *testing.T) {
+	for _, target := range []bool{true, false} {
+		t.Run(fmt.Sprintf("target=%t", target), func(t *testing.T) {
+			store, intent := prepareReleaseSupervisorFixture(t)
+			intent.TrialUntil, intent.RollbackUntil = store.now().Add(time.Minute), store.now().Add(time.Minute)
+			intent.Phase = releaseRollback
+			if target {
+				intent.Phase = releaseTrial
+				if err := store.switchReleaseSelector(t.Context(), intent, releaseSelectorPrevious, releaseSelectorTarget); err != nil {
+					t.Fatal(err)
+				}
+			}
+			services := &releaseSupervisorTestServices{observeError: errors.New("manager observation unavailable")}
+			s := releaseSupervisor{store: store, services: services}
+			if wait, err := s.advance(t.Context(), &intent); !wait || err != nil || len(services.restarts) != 0 {
+				t.Fatalf("failed observation requested restart: wait=%t restarts=%v err=%v", wait, services.restarts, err)
+			}
+			services.observeError = nil
+			if wait, err := s.advance(t.Context(), &intent); wait || err != nil || !slices.Equal(services.restarts, []bool{target}) {
+				t.Fatalf("confirmed pending process did not restart: wait=%t restarts=%v err=%v", wait, services.restarts, err)
+			}
+		})
+	}
+}
+
+func TestReleaseRollbackRestartsWhileCandidateStillRunning(t *testing.T) {
+	store, intent := prepareReleaseSupervisorFixture(t)
+	intent.Phase, intent.RollbackUntil = releaseRollback, store.now().Add(time.Minute)
+	target := releaseServiceTarget{Manager: releaseSystemd, Scope: "user", Name: "fixture.service", Machine: "fixture-a"}
+	intent.Services = []releaseServiceTarget{target}
+	intent.Baseline = []releaseServiceProcess{{PID: 1, Generation: "original"}}
+	oldRunning, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restarts int
+	selector := filepath.Join(store.root, releaseHostSelector)
+	services := enrolledReleaseServices{store: store, runner: func(_ context.Context, binary string, args ...string) ([]byte, error) {
+		if binary == "/usr/sbin/lsof" {
+			return []byte("n" + oldRunning + "\n"), nil
+		}
+		if args[1] == "restart" {
+			restarts++
+			return nil, nil
+		}
+		return []byte(releaseTestSystemdProperties(target.Name, selector, os.Getpid(), "")), nil
+	}}
+	s := releaseSupervisor{store: store, services: services}
+	if wait, err := s.advance(t.Context(), &intent); wait || err != nil || restarts != 1 || intent.Phase != releaseRollback {
+		t.Fatalf("running candidate prevented the predecessor restart: phase=%s restarts=%d wait=%t err=%v", intent.Phase, restarts, wait, err)
+	}
+	if _, err := s.advance(t.Context(), &intent); err != nil || restarts != 1 || intent.Phase != releaseRecoveryBlocked {
+		t.Fatalf("persistent wrong executable was not fenced after restart: phase=%s restarts=%d err=%v", intent.Phase, restarts, err)
 	}
 }

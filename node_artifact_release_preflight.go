@@ -73,6 +73,10 @@ func (s *releaseArtifactStore) preflightReleaseCandidate(ctx context.Context, re
 		}
 		return refuseReleaseArtifact("candidate plan lacks an explicit outcome")
 	}
+	switch plan.OutcomeCode {
+	case "QUOTA_EXHAUSTED", "QUOTA_UNKNOWN", "AUTH_UNAVAILABLE", "NO_ELIGIBLE_HOST", "POLICY_UNAVAILABLE", "NO_ROLE_CANDIDATE":
+		return deferReleaseArtifact("candidate plan cannot admit under current fleet conditions", err)
+	}
 	if err != nil || plan.OutcomeCode != "ADMITTED" {
 		return refuseReleaseArtifact("candidate plan did not admit")
 	}

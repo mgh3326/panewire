@@ -19,7 +19,10 @@ import (
 	"github.com/google/uuid"
 )
 
-const releaseSupervisorCommand = "--internal-node-release-supervisor"
+const (
+	releaseSupervisorCommand = "--internal-node-release-supervisor"
+	releaseHandoffAckFD      = 4
+)
 
 type releaseHandoff struct {
 	Grant          ActivationPermit `json:"grant"`
@@ -141,8 +144,8 @@ func startReleaseSupervisor(ctx context.Context, binary string, held *os.File, h
 	}
 	defer ackReader.Close()
 	cmd := exec.Command(binary, releaseSupervisorCommand, "handoff")
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(raw), ackWriter, io.Discard
-	cmd.ExtraFiles = []*os.File{held}
+	cmd.Stdin = bytes.NewReader(raw)
+	cmd.ExtraFiles = []*os.File{held, ackWriter}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	err = cmd.Start()
 	ackWriter.Close()
@@ -166,7 +169,7 @@ func startReleaseSupervisor(ctx context.Context, binary string, held *os.File, h
 	}
 }
 
-func runReleaseSupervisorCLI(args []string, input io.Reader, output io.Writer) (int, bool) {
+func runReleaseSupervisorCLI(args []string, input io.Reader) (int, bool) {
 	if len(args) == 0 || args[0] != releaseSupervisorCommand {
 		return 0, false
 	}
@@ -182,17 +185,17 @@ func runReleaseSupervisorCLI(args []string, input io.Reader, output io.Writer) (
 	defer stop()
 	if args[1] == "watch" {
 		for ctx.Err() == nil {
-			_ = superviseReleaseFromCLI(ctx, cfg, store, "recover", input, output)
+			_ = superviseReleaseFromCLI(ctx, cfg, store, "recover", input)
 			if sleepReleaseArtifact(ctx, 2*time.Second) != nil {
 				break
 			}
 		}
 		return ExitOK, true
 	}
-	return superviseReleaseFromCLI(ctx, cfg, store, args[1], input, output), true
+	return superviseReleaseFromCLI(ctx, cfg, store, args[1], input), true
 }
 
-func superviseReleaseFromCLI(ctx context.Context, cfg nodeReleaseEnrollment, store *releaseArtifactStore, mode string, input io.Reader, output io.Writer) int {
+func superviseReleaseFromCLI(ctx context.Context, cfg nodeReleaseEnrollment, store *releaseArtifactStore, mode string, input io.Reader) int {
 	intent, err := store.hostIntent()
 	if err != nil {
 		return ExitFailure
@@ -230,6 +233,12 @@ func superviseReleaseFromCLI(ctx context.Context, cfg nodeReleaseEnrollment, sto
 	supervisor := releaseSupervisor{store: store, services: enrolledReleaseServices{store: store, runner: runReleaseManager}}
 	var recheck func(*releaseHostIntent) error
 	if mode == "handoff" {
+		ack := os.NewFile(releaseHandoffAckFD, "release-activation-ack")
+		defer ack.Close()
+		if info, err := ack.Stat(); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+			return ExitConditionInvalid
+		}
+		syscall.CloseOnExec(releaseHandoffAckFD)
 		raw, err := io.ReadAll(io.LimitReader(input, releaseConfigLimit+1))
 		var handoff releaseHandoff
 		if err != nil || len(raw) > releaseConfigLimit || !decodeNodeCommandStrict(raw, &handoff) || handoff.Grant != intent.Grant {
@@ -252,7 +261,8 @@ func superviseReleaseFromCLI(ctx context.Context, cfg nodeReleaseEnrollment, sto
 			if point == string(releaseArmed) {
 				// The journal and host lock already fence admissions. A lost
 				// ACK cannot undo or transfer this ownership.
-				_, _ = fmt.Fprintln(output, "armed")
+				_, _ = fmt.Fprintln(ack, "armed")
+				_ = ack.Close()
 			}
 			return nil
 		}

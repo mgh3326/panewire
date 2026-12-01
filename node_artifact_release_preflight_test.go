@@ -20,7 +20,8 @@ func TestReleasePreflightRunsOnlyVerifiedCandidate(t *testing.T) {
 		{"admitted", fresh, admitted, 0, ""},
 		{"cached", `{"source":{"source":"cache","stale":false}}`, admitted, 0, "deferred"},
 		{"stale", `{"source":{"source":"server","stale":true}}`, admitted, 0, "deferred"},
-		{"denied", fresh, `{"outcome_code":"QUOTA_EXHAUSTED"}`, 0, "refused"},
+		{"quota exhausted", fresh, `{"outcome_code":"QUOTA_EXHAUSTED"}`, 3, "deferred"},
+		{"no eligible host", fresh, `{"outcome_code":"NO_ELIGIBLE_HOST"}`, 3, "deferred"},
 		{"missing explicit admission", fresh, `{"mode":"plan"}`, 0, "refused"},
 		{"failed exit", fresh, admitted, 1, "refused"},
 	} {

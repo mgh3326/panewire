@@ -46,7 +46,7 @@ func (a *nodeArtifact) postInstall(ctx context.Context, output string) int {
 // The special entry point keeps the inherited store lock until the foreground
 // hook exits. It also runs when the daemon that launched it no longer exists.
 func artifactHookSupervisor(args []string, result io.Writer) (int, bool) {
-	if rc, handled := runReleaseSupervisorCLI(args, os.Stdin, result); handled {
+	if rc, handled := runReleaseSupervisorCLI(args, os.Stdin); handled {
 		return rc, true
 	}
 	if len(args) == 0 || args[0] != artifactHookSupervisorCommand {

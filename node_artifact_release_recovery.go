@@ -118,7 +118,10 @@ func releaseRecoveryDecision(phase releaseActivationPhase, observed releaseRecov
 	case releaseHealthFailed:
 		return blocked
 	default:
-		if phase == releaseRollbackLocal || !now.Before(rollbackUntil) {
+		if phase == releaseRollbackLocal {
+			return releaseRecoveryStep{Phase: phase, Action: releaseWait}
+		}
+		if !now.Before(rollbackUntil) {
 			return blocked
 		}
 		return releaseRecoveryStep{Phase: phase, Action: releaseProbeRollback}

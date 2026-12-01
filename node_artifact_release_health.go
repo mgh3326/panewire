@@ -100,7 +100,7 @@ func (s enrolledReleaseServices) Observe(ctx context.Context, intent releaseHost
 		if !releaseProcessMatches(ctx, service, instance.PID, expected) {
 			if target {
 				proof.Trial = releaseHealthFailed
-			} else {
+			} else if intent.RestoreRestart || intent.Phase == releaseRollbackLocal {
 				proof.Rollback = releaseHealthFailed
 			}
 			return proof, nil

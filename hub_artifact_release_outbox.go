@@ -35,15 +35,6 @@ func (s releaseActivationStore) queueReleaseEvent(event releasePermitReceipt) er
 		}
 		if found {
 			if existing != event {
-				if event.Sealed && event.EventID == releaseEventID(event.Order.Attempt, 0) &&
-					!existing.Sealed && existing.Event == "node.release.recovery_blocked" &&
-					existing.EventID == event.EventID && existing.Reason == releaseEventReason(existing.Event) &&
-					existing.Order == event.Order && existing.GrantSession == event.GrantSession {
-					// An older node could already have published its transient
-					// observation under this zero-sequence ID.
-					event.EventID += "-terminal"
-					return s.queueReleaseEvent(event)
-				}
 				return errors.New("conflicting release event")
 			}
 			// Retry also verifies directory durability after a failed sync.
