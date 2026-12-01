@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket/wsjson"
 	"github.com/mgh3326/panewire/internal/fleet"
 )
 
@@ -341,7 +344,8 @@ func TestPoolHandoverReportsAWorktreeDirtiedBeforeClose(t *testing.T) {
 func TestPoolHandoverRefusedStopIsNotHandedOverAgain_t7362(t *testing.T) {
 	const job = "refused-once-job"
 	f := handoverFixture(t, job, 1, 0)
-	sweepHandover(t, f, window5h(), handoverReadReply(job))
+	exhaustion := window5h()
+	sweepHandover(t, f, exhaustion, handoverReadReply(job))
 	if err := runPoolActionStep(t, f.hub, f.node, readOnlyPoolAction(t, f.hub),
 		poolStatus(nodeCloseOpNone, false, false),
 		idlePane(job, "/work/project.checkout", "idle"),
@@ -351,7 +355,7 @@ func TestPoolHandoverRefusedStopIsNotHandedOverAgain_t7362(t *testing.T) {
 		t.Fatal(err)
 	}
 	for tick := 0; tick < 3; tick++ {
-		if result := sweepHandover(t, f, window5h(), nil); result.action != poolJobSkipped || result.why != handedOverStopWhy {
+		if result := sweepHandover(t, f, exhaustion, nil); result.action != poolJobSkipped || result.why != handedOverStopWhy {
 			t.Fatalf("sweep %d after the refusal=%+v, want the stop skipped as handed over", tick, result)
 		}
 	}
@@ -361,7 +365,7 @@ func TestPoolHandoverRefusedStopIsNotHandedOverAgain_t7362(t *testing.T) {
 	if lines := ownerLines(t, f.hub, "pool-handover:"); len(lines) != 1 {
 		t.Fatalf("owner notices=%q, want exactly the refusal", lines)
 	}
-	later := window5h()
+	later := exhaustion
 	later.Reset = later.Reset.Add(time.Hour)
 	if result := sweepHandover(t, f, later, handoverReadReply(job)); result.action != poolJobQueued {
 		t.Fatalf("a new window sweep=%+v, want the new stop decided afresh", result)
@@ -1245,5 +1249,83 @@ func TestPoolHandoverWaitWithoutExpectedTimeReleasesTheClaim_T5349(t *testing.T)
 		if poolClaimReleased(poolJobResult{action: poolJobNotified, role: "implementer", why: why}) {
 			t.Fatalf("%q is not a wait; its claim must stay with the hand-over", why)
 		}
+	}
+}
+
+func TestPoolHandoverDevinFreeLimitBlockedPane(t *testing.T) {
+	const job = "devin-free-limit"
+	f := handoverFixture(t, job, 1, 3*time.Hour)
+	f.jobs.records[job]["pool"] = "devin"
+	exhaustion := poolExhaustion{Pool: "devin", Account: sweepDevin, Cause: poolCauseFreeLimit, Reset: beyondWaitableReset()}
+	if result := sweepHandover(t, f, exhaustion, handoverReadReply(job)); result.action != poolJobQueued || result.why != "urgent" {
+		t.Fatalf("sweep=%+v", result)
+	}
+	action := readOnlyPoolAction(t, f.hub)
+	handover := action.Data.Handover
+	if action.Phase != poolActionPending || action.Epoch != 1 || action.Data.Kind != poolActionKindHandover ||
+		action.Data.EndReason != "quota_stop pool=devin replaced_by="+job+"-q1" ||
+		handover == nil || handover.Pool != "devin" || handover.Cause != poolCauseFreeLimit ||
+		handover.StopSeq != nil || handover.Successor.RequestID == "" || handover.Submitted ||
+		hubSpawnArg(handover.Successor.Args, "--exclude-pool") != "devin-free" {
+		t.Fatalf("unexpected queued action: %+v", action)
+	}
+	// The fixed hub requests a release. The old hub returns an error before
+	// issuing that command, so cancel the read when reconciliation returns.
+	readCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- f.hub.reconcilePoolAction(t.Context(), action)
+		cancel()
+	}()
+	for _, reply := range []poolActionReply{
+		poolStatus(nodeCloseOpNone, false, false),
+		idlePane(job, "/work/project.checkout", "blocked"),
+	} {
+		command := nodeCommandRead(t, f.node)
+		if string(command["op"]) != strconv.Quote(reply.op) {
+			t.Fatalf("command = %s, want %s", command["op"], reply.op)
+		}
+		nodeCommandReplyTo(t, f.node, command, map[string]any{"result": reply.result})
+	}
+	for {
+		var command map[string]json.RawMessage
+		if err := wsjson.Read(readCtx, f.node, &command); err != nil {
+			if reconcileErr := <-done; reconcileErr != nil {
+				t.Fatal(reconcileErr)
+			}
+			t.Fatalf("release command unavailable: %v", err)
+		}
+		if string(command["type"]) != `"node.command"` {
+			continue
+		}
+		if string(command["op"]) != strconv.Quote(releasedReply.op) {
+			t.Fatalf("command = %s, want %s", command["op"], releasedReply.op)
+		}
+		nodeCommandReplyTo(t, f.node, command, map[string]any{"result": releasedReply.result})
+		break
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), job)
+	if err != nil || len(rows) != 1 || rows[0].Phase != poolActionRefused || rows[0].Data.Handover.Reason != "pane_blocked" {
+		t.Fatalf("rows=%+v err=%v, want one action refused because the pane was blocked", rows, err)
+	}
+	if ids := spawnOperations(t, f.hub, handover.Job); len(ids) != 0 {
+		t.Fatalf("successor submitted after refusal: %v", ids)
+	}
+	noticeID := handoverNoticeID(action)
+	if lines := ownerLines(t, f.hub, noticeID); len(lines) != 1 || !strings.Contains(lines[0], "pane_blocked") {
+		t.Fatalf("owner notices = %q, want one notice naming pane_blocked", lines)
+	}
+	// Run the normal next pass. The settled row is outside the active snapshot.
+	f.hub.reconcilePoolActions(t.Context())
+	after, err := f.hub.inbox.store.poolActionsOf(t.Context(), job)
+	if err != nil || !reflect.DeepEqual(after, rows) {
+		t.Fatalf("second pass changed the row: before=%+v after=%+v err=%v", rows, after, err)
+	}
+	if lines := ownerLines(t, f.hub, noticeID); len(lines) != 1 {
+		t.Fatalf("owner notices after second pass = %q, want one", lines)
 	}
 }

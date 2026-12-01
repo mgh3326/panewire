@@ -1031,6 +1031,10 @@ func (h *HubServer) handoverBeforeClose(ctx context.Context, action *poolAction)
 		return withdraw("pane_changed")
 	case probe.state != heldPanePresent:
 		return false, errors.New("pane unavailable")
+	case handover.Pool == "devin" && handover.Cause == poolCauseFreeLimit && handover.StopSeq == nil && probe.row.AgentStatus == "blocked":
+		// A quota-reading sweep cannot fence a close to this dialog. Waiting
+		// for a blocked pane to idle can hold the action for the entire stop.
+		return withdraw("pane_blocked")
 	case !quotaPaneStopped(probe.row.AgentStatus, handover.StopSeq != nil):
 		// A pane blocked on the limit dialog is the stop itself, and is closed
 		// only for a stop with its sequence: the node's close is fenced to it.
