@@ -5,7 +5,6 @@ package panewire
 import (
 	"errors"
 	"os"
-	"path/filepath"
 	"syscall"
 	"time"
 )
@@ -51,12 +50,14 @@ func releaseSpawnAdmission() (unlock func(), retry time.Duration) {
 	if config.Store == "" {
 		return func() {}, 0
 	}
-	dir := filepath.Join(config.Store, "release")
-	unlock, err = lockReleaseSpawnFence(dir, false)
+	store := releaseArtifactStore{root: config.Store}
+	if err := store.ensureReleaseDirectory(); err != nil {
+		return nil, time.Second
+	}
+	unlock, err = lockReleaseSpawnFence(store.releaseDir(), false)
 	if err != nil {
 		return nil, time.Second
 	}
-	store := releaseArtifactStore{root: config.Store}
 	intent, err := store.hostIntent()
 	if err != nil || intent != nil && intent.Phase != releaseTerminal && intent.Phase != releaseStaged {
 		unlock()

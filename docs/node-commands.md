@@ -1647,5 +1647,8 @@ The release order is disabled by default on both sides. A node can replay a
 durable disposition after a reconnect or acceptance switch-off. The hub holds
 the fleet permit until it has a sealed non-switch disposition or the expected
 running version on fresh authenticated sessions after every enrolled service
-passes its local checks. See the [configuration and enrollment prerequisites](config.md#node-release-activation)
+passes its local checks. The hub queues release events durably before freeing
+the permit and replays pending events after restart. Consumers deduplicate
+publication retries by attempt and event ID. See the
+[configuration and enrollment prerequisites](config.md#node-release-activation)
 and the [activation consult](hk:doc/reports/consult-7676-split/sha256/2935de4afe9eeb96f015aea23d08d9425b2248e549faff4e01483269923e20ff.md).

@@ -3,8 +3,8 @@ package panewire
 import (
 	"context"
 	"encoding/xml"
-	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/mgh3326/panewire/internal/fleet"
 )
 
 func TestReleaseSystemdServiceFixture(t *testing.T) {
@@ -72,6 +73,10 @@ func testReleaseServiceManager(t *testing.T, manager releaseServiceManager, scop
 		}
 		target := releaseServiceTarget{Manager: manager, Scope: scope, Name: name, Machine: fmt.Sprintf("fixture-%d", i),
 			Socket: filepath.Join(sockets, strconv.Itoa(i))}
+		target.Jobs = t.TempDir()
+		if err := fleet.BeginCloseOpsDrain(t.Context(), target.Jobs); err != nil {
+			t.Fatal(err)
+		}
 		watcher := filepath.Join(root, fmt.Sprintf("watcher-%d.pid", i))
 		t.Cleanup(func() {
 			if raw, err := os.ReadFile(watcher); err == nil {
@@ -114,34 +119,52 @@ func testReleaseServiceManager(t *testing.T, manager releaseServiceManager, scop
 	if err := store.writeHostIntent(intent); err != nil {
 		t.Fatal(err)
 	}
-	interrupted := errors.New("fixture interrupted after forward selector rename")
-	controller := enrolledReleaseServices{store: store, runner: runReleaseManager}
-	s := releaseSupervisor{store: store, services: controller, boundary: func(boundary string) error {
-		if boundary == "forward_switch" {
-			return interrupted
-		}
-		return nil
-	}}
-	if err := s.run(t.Context(), func(*releaseHostIntent) error { return nil }); !errors.Is(err, interrupted) {
-		t.Fatalf("interrupted fixture attempt = %v", err)
-	}
-	recovered, err := openReleaseArtifactStore(root, time.Now)
-	if err != nil {
+	profile := filepath.Join(root, "profile.json")
+	if err := writeArtifactRecord(profile, nodeReleaseEnrollment{Store: root, Services: targets}); err != nil {
 		t.Fatal(err)
 	}
-	controller.store = recovered
-	s = releaseSupervisor{store: recovered, services: controller}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- s.run(ctx, nil) }()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(releaseObserveLimit):
-		}
+	first := startReleaseFixtureWatcher(t, profile)
+	eventually(t, 12*time.Second, "production watcher recovered old selector", func() bool {
+		current, err := store.hostIntent()
+		return err == nil && current != nil && current.Phase == releaseTerminal
 	})
+	checkReleaseSupervisorResult(t, store, releaseSelectorPrevious, "node.release.deferred")
+	for _, target := range targets {
+		stopReleaseFixtureService(t, target)
+	}
+	eventually(t, 20*time.Second, "entire managed roster stopped", func() bool {
+		for _, target := range targets {
+			service := releaseManagedService{target: target, selector: selector, run: runReleaseManager}
+			process, err := service.process(t.Context())
+			if err != nil || process.PID != 0 {
+				return false
+			}
+		}
+		return true
+	})
+	select {
+	case <-first.done:
+		t.Fatal("production watcher exited while stopping the managed roster")
+	default:
+		if err := first.cmd.Process.Signal(syscall.Signal(0)); err != nil {
+			t.Fatalf("production watcher did not survive the full roster stop: %v", err)
+		}
+	}
+	first.stop(t)
+
+	// Simulate boot after the forward rename and loss of its supervisor.
+	intent.Phase, intent.TrialUntil, intent.Events = releaseArmed, time.Now().Add(-time.Minute), nil
+	if err := store.writeHostIntent(intent); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.switchReleaseSelector(t.Context(), intent, releaseSelectorPrevious, releaseSelectorTarget); err != nil {
+		t.Fatal(err)
+	}
+	second := startReleaseFixtureWatcher(t, profile)
+	if second.cmd.Process.Pid == first.cmd.Process.Pid {
+		t.Fatal("boot recovery reused the stopped watcher process")
+	}
+	recovered := store
 	eventually(t, releaseSupervisorTrialBudget+30*time.Second, "healthy local predecessor after boot recovery", func() bool {
 		proof := recovered.readReleaseHealth(releaseHealthFile)
 		return proof != nil && proof.Grant == p && proof.Version == p.Incumbent
@@ -228,4 +251,89 @@ func startReleaseManagerFixture(t *testing.T, target releaseServiceTarget, selec
 	}
 	t.Cleanup(func() { cleanup("/bin/launchctl", "bootout", target.Scope+"/"+target.Name) })
 	run("/bin/launchctl", "bootstrap", target.Scope, path)
+}
+
+type releaseFixtureWatcher struct {
+	cmd  *exec.Cmd
+	done chan struct{}
+}
+
+func startReleaseFixtureWatcher(t *testing.T, profile string) releaseFixtureWatcher {
+	t.Helper()
+	w := releaseFixtureWatcher{
+		cmd:  exec.Command(os.Args[0], "-test.run=^TestReleaseManagerWatcherChild$"),
+		done: make(chan struct{}),
+	}
+	w.cmd.Env = append(w.cmd.Environ(), "PANEWIRE_TEST_RELEASE_MANAGER_WATCHER=1", nodeReleaseConfigEnv+"="+profile)
+	w.cmd.Stdout, w.cmd.Stderr = io.Discard, io.Discard
+	if err := w.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		defer close(w.done)
+		_ = w.cmd.Wait()
+	}()
+	t.Cleanup(func() { w.stop(t) })
+	return w
+}
+
+func (w releaseFixtureWatcher) stop(t *testing.T) {
+	t.Helper()
+	select {
+	case <-w.done:
+		return
+	default:
+	}
+	_ = w.cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-w.done:
+	case <-time.After(5 * time.Second):
+		_ = w.cmd.Process.Kill()
+		<-w.done
+		t.Error("release watcher did not exit after SIGTERM")
+	}
+}
+
+func TestReleaseManagerWatcherChild(t *testing.T) {
+	if os.Getenv("PANEWIRE_TEST_RELEASE_MANAGER_WATCHER") != "1" {
+		t.Skip("isolated service fixture starts the release watcher in a child process")
+	}
+	if code := MainWithVersion([]string{releaseSupervisorCommand, "watch"}, "v1.2.2"); code != ExitOK {
+		t.Fatalf("production watcher exited with %d", code)
+	}
+}
+
+func stopReleaseFixtureService(t *testing.T, target releaseServiceTarget) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
+	defer cancel()
+	binary, args := "/bin/launchctl", []string{"kill", "SIGTERM", target.Scope + "/" + target.Name}
+	if target.Manager == releaseSystemd {
+		binary, args = "/usr/bin/systemctl", []string{"--user", "stop", "--", target.Name}
+	}
+	if out, err := exec.CommandContext(ctx, binary, args...).CombinedOutput(); err != nil {
+		t.Fatalf("stop isolated service %s: %v %s", target.Name, err, out)
+	}
+}
+
+func TestReleaseBootWatcherRecoversPreparedIntentWithoutManager(t *testing.T) {
+	store, intent := prepareReleaseSupervisorFixture(t)
+	jobs := t.TempDir()
+	if err := fleet.BeginCloseOpsDrain(t.Context(), jobs); err != nil {
+		t.Fatal(err)
+	}
+	intent.Services = []releaseServiceTarget{{Jobs: jobs}}
+	if err := store.writeHostIntent(intent); err != nil {
+		t.Fatal(err)
+	}
+	profile := filepath.Join(store.root, "profile.json")
+	if err := writeArtifactRecord(profile, nodeReleaseEnrollment{Store: store.root, Services: intent.Services}); err != nil {
+		t.Fatal(err)
+	}
+	startReleaseFixtureWatcher(t, profile)
+	eventually(t, 10*time.Second, "watcher persisted cancellation with old selector", func() bool {
+		current, err := store.hostIntent()
+		return err == nil && current != nil && current.Phase == releaseTerminal
+	})
+	checkReleaseSupervisorResult(t, store, releaseSelectorPrevious, "node.release.deferred")
 }

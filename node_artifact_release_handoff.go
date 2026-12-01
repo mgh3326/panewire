@@ -96,8 +96,11 @@ func (client *HubClient) beginReleaseHandoff(ctx context.Context, store *release
 	if err != nil || config.Store != store.root || !slices.Equal(config.Services, intent.Services) {
 		return result
 	}
-	census := client.releaseCensus(ctx, config, intent.ReviewWaitFrom)
-	reason, gateEvent := census.gate(client.nowUTC())
+	reason, gateEvent := "release acceptance disabled", ""
+	if config.Accept {
+		census := client.releaseCensus(ctx, config, intent.ReviewWaitFrom)
+		reason, gateEvent = census.gate(client.nowUTC())
+	}
 	if reason != "" || ctx.Err() != nil {
 		supervisor := releaseSupervisor{store: store}
 		if store.selectorState(intent) == releaseSelectorPrevious && supervisor.checkpoint(&intent, releaseTerminal, "node.release.deferred") == nil {
@@ -235,6 +238,10 @@ func superviseReleaseFromCLI(ctx context.Context, cfg nodeReleaseEnrollment, sto
 		recheck = func(i *releaseHostIntent) error {
 			if i.Grant != handoff.Grant {
 				return errors.New("prepared attempt changed")
+			}
+			current, err := loadNodeReleaseEnrollment()
+			if err != nil || !current.Accept || current.Store != store.root || !slices.Equal(current.Services, i.Services) {
+				return errors.New("release acceptance changed before arming")
 			}
 			if handoff.ReviewerCapped {
 				i.Events = append(i.Events, releaseActivationEvent{Kind: "node.release.reviewer_wait_elapsed", At: store.now().UTC()})

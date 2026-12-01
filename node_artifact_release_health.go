@@ -43,7 +43,10 @@ func releaseServiceBaseline(ctx context.Context, targets []releaseServiceTarget,
 		if err == nil {
 			instance, err = releaseProcessGeneration(ctx, service, instance)
 		}
-		if err != nil || instance.PID <= 0 || !instance.Ready || !releaseProcessMatches(ctx, service, instance.PID, selector) ||
+		if err != nil {
+			return nil, err
+		}
+		if instance.PID <= 0 || !instance.Ready || !releaseProcessMatches(ctx, service, instance.PID, selector) ||
 			!releaseLocalReadiness(ctx, target.Socket, instance.PID) {
 			return nil, errors.New("incumbent service identity unavailable")
 		}

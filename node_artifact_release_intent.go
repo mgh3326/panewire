@@ -38,6 +38,27 @@ type releaseHostIntent struct {
 	ReviewWaitFrom time.Time                `json:"review_wait_from,omitempty"`
 }
 
+// Initialize just the private lock and journal directory. Opening the full
+// staging store also cleans scratch and must remain under the preparation lock.
+func (s *releaseArtifactStore) ensureReleaseDirectory() error {
+	for _, dir := range []string{s.root, s.releaseDir()} {
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			if err := makePrivateArtifactDir(dir); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+			return errors.New("unsafe release activation directory")
+		}
+	}
+	return nil
+}
+
 type releaseActivationEvent struct {
 	Kind string    `json:"kind"`
 	At   time.Time `json:"at"`

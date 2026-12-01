@@ -57,7 +57,11 @@ func (client *HubClient) handleNewRelease(ctx context.Context, config nodeReleas
 		}
 		return releaseWireResult(p, "recovery_blocked", "node.release.recovery_blocked", "", 0, false)
 	}
-	if ctx.Err() != nil || p.Order.Platform != runtime.GOOS+"/"+runtime.GOARCH || client.version != p.Incumbent ||
+	if ctx.Err() != nil {
+		release()
+		return releaseWireResult(p, "preparing", "", "", 0, false)
+	}
+	if p.Order.Platform != runtime.GOOS+"/"+runtime.GOARCH || client.version != p.Incumbent ||
 		p.Machines != strings.Join(roster, ",") ||
 		!slices.Contains(config.CompatibleTags, p.Incumbent) ||
 		!slices.ContainsFunc(config.Services, func(service releaseServiceTarget) bool { return service.Machine == client.machineID }) {
@@ -228,13 +232,24 @@ func (client *HubClient) prepareRelease(ctx context.Context, config nodeReleaseE
 		Predecessor: predecessor, Candidate: candidate, Services: config.Services,
 		ReviewWaitFrom: evidence.ReviewerWaitFrom,
 	}
-	intent.Baseline, err = releaseServiceBaseline(ctx, config.Services, filepath.Join(store.root, releaseHostSelector))
+	client.completeReleasePreparation(ctx, store, intent, releaseServiceBaseline)
+}
+
+func (client *HubClient) completeReleasePreparation(ctx context.Context, store *releaseArtifactStore, intent releaseHostIntent,
+	baseline func(context.Context, []releaseServiceTarget, string) ([]releaseServiceProcess, error),
+) {
+	var err error
+	intent.Baseline, err = baseline(ctx, intent.Services, filepath.Join(store.root, releaseHostSelector))
 	if err != nil {
-		refuse()
+		kind := "node.release.deferred"
+		if errors.Is(err, errReleaseServiceProfile) {
+			kind = "node.release.refused"
+		}
+		client.sealReleaseOutcome(store, intent.Grant, kind, "")
 		return
 	}
 	if err := store.writeHostIntent(intent); err != nil {
-		slog.Warn("release preparation checkpoint unavailable", "machine", p.Order.Machine, "attempt", p.Order.Attempt)
+		slog.Warn("release preparation checkpoint unavailable", "machine", intent.Grant.Order.Machine, "attempt", intent.Grant.Order.Attempt)
 	}
 }
 

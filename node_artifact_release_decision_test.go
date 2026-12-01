@@ -1,6 +1,7 @@
 package panewire
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,5 +91,22 @@ func assertReleaseDecision(t *testing.T, store *releaseArtifactStore, grant Acti
 	target, err := activeReleaseExecutable(store.root)
 	if err != nil || target != "incumbent" {
 		t.Fatalf("selector changed after %s: %q %v", event, target, err)
+	}
+}
+
+func TestReleaseBaselineFailureDefersOnlyTransientErrors(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		kind string
+	}{
+		{context.DeadlineExceeded, "node.release.deferred"},
+		{errReleaseServiceProfile, "node.release.refused"},
+	} {
+		store, intent := prepareReleaseSupervisorFixture(t)
+		client := &HubClient{machineID: intent.Grant.Order.Machine}
+		client.completeReleasePreparation(t.Context(), store, intent, func(context.Context, []releaseServiceTarget, string) ([]releaseServiceProcess, error) {
+			return nil, tc.err
+		})
+		assertReleaseDecision(t, store, intent.Grant, tc.kind)
 	}
 }

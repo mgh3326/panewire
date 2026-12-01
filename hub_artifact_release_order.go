@@ -39,6 +39,7 @@ func (h *HubServer) runReleaseOrders(settings hubReleaseEnrollment, committed fu
 		return
 	}
 	defer release()
+	defer h.drainReleaseEvents(store)
 	permit, err := store.active()
 	if err != nil {
 		return
@@ -52,7 +53,7 @@ func (h *HubServer) runReleaseOrders(settings hubReleaseEnrollment, committed fu
 		}
 	}
 	if permit != nil {
-		h.observeReleaseOrder(store, *permit, committed)
+		h.observeReleaseOrder(store, *permit, settings.Issue, committed)
 	}
 }
 
@@ -85,7 +86,7 @@ func releaseHubSession(h *HubServer, n *hubNodeRecord) string {
 	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%s:%p:%p:%s", hubReleaseProcessInstance, h, n.agent, n.machineID)))
 }
 
-func (h *HubServer) observeReleaseOrder(store releaseActivationStore, p ActivationPermit, committed func() *committedNodeRelease) {
+func (h *HubServer) observeReleaseOrder(store releaseActivationStore, p ActivationPermit, issue bool, committed func() *committedNodeRelease) {
 	h.mu.Lock()
 	node := h.nodes[p.Order.Machine]
 	if node == nil || node.agent == nil || node.state != "connected" || !node.capabilities[nodeReleaseCapability] {
@@ -95,8 +96,14 @@ func (h *HubServer) observeReleaseOrder(store releaseActivationStore, p Activati
 	session := releaseHubSession(h, node)
 	roster := strings.Split(p.Machines, ",")
 	grantCurrent := func() bool {
-		if committed == nil {
+		if !issue || committed == nil {
 			return false
+		}
+		if releaseOrderPassConfigured() {
+			live, err := loadHubReleaseEnrollment()
+			if err != nil || !live.Issue || filepath.Clean(live.PermitDir) != store.dir {
+				return false
+			}
 		}
 		release := committed()
 		return release != nil && release.Tag == fleet.BuildVersion && release.Tag == p.Order.Release &&
@@ -137,17 +144,20 @@ func (h *HubServer) observeReleaseOrder(store releaseActivationStore, p Activati
 			return
 		}
 	}
-	settled, err := store.settle(result.Receipt, releasePermitPeer{
+	for _, event := range result.Events {
+		if err := store.queueReleaseEvent(event); err != nil {
+			h.mu.Unlock()
+			return
+		}
+	}
+	if !result.Receipt.Sealed && releaseIntermediateEvent(result) {
+		_ = store.queueReleaseEvent(result.Receipt)
+	}
+	_, _ = store.settle(result.Receipt, releasePermitPeer{
 		Machine: current.machineID, Session: session, Version: current.remoteMeta["version"],
 		ConnectedAt: current.connectedSince, ObservedAt: h.now().UTC(), Current: true,
 	})
 	h.mu.Unlock()
-	for _, event := range result.Events {
-		h.publishReleaseEvent(store, event)
-	}
-	if settled && err == nil || !result.Receipt.Sealed && releaseIntermediateEvent(result) {
-		h.publishReleaseEvent(store, result.Receipt)
-	}
 }
 
 func releaseIntermediateEvent(result releaseCommandResult) bool {
@@ -160,18 +170,7 @@ func releaseIntermediateEvent(result releaseCommandResult) bool {
 	return false
 }
 
-func (h *HubServer) publishReleaseEvent(store releaseActivationStore, event releasePermitReceipt) {
-	if releaseEventReason(event.Event) == "" || event.Reason != releaseEventReason(event.Event) ||
-		!validHubRequestID(event.EventID) {
-		return
-	}
-	record := filepath.Join(store.dir, "events", event.EventID+".json")
-	if _, err := os.Lstat(record); !os.IsNotExist(err) {
-		return
-	}
-	if err := writeArtifactRecord(record, event); err != nil {
-		return
-	}
+func (h *HubServer) publishReleaseEvent(event releasePermitReceipt) {
 	payload, err := json.Marshal(event)
 	if err == nil {
 		h.broadcast(hubEvent{MachineID: event.Order.Machine, Kind: event.Event, Payload: payload, Received: h.now().UTC()})

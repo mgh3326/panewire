@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+var errReleaseServiceProfile = errors.New("service does not match its release enrollment")
+
 type releaseServiceManager string
 
 const (
@@ -108,11 +110,14 @@ func (s releaseManagedService) systemdProcess(output string) (releaseServiceProc
 	// systemctl renders each ExecStart command as a brace-delimited record.
 	// Refuse multi-command services and aliases.
 	expected := "{ path=" + s.selector + " ;"
-	if properties["Id"] != s.target.Name || properties["LoadState"] != "loaded" ||
+	if properties["LoadState"] != "loaded" || properties["Id"] == "" || properties["ExecStart"] == "" {
+		return releaseServiceProcess{}, errors.New("systemd unit details unavailable")
+	}
+	if properties["Id"] != s.target.Name ||
 		!strings.HasPrefix(properties["ExecStart"], expected) || strings.Count(properties["ExecStart"], "{ path=") != 1 ||
 		properties["KillMode"] != "process" || properties["OOMPolicy"] != "continue" ||
 		(properties["TimeoutStopUSec"] != "1min" && properties["TimeoutStopUSec"] != "60s") {
-		return releaseServiceProcess{}, errors.New("systemd unit does not match its release enrollment")
+		return releaseServiceProcess{}, errReleaseServiceProfile
 	}
 	pid, err := strconv.Atoi(properties["MainPID"])
 	if err != nil || pid < 0 || pid > 0 && properties["InvocationID"] == "" {
@@ -125,7 +130,7 @@ func (s releaseManagedService) systemdProcess(output string) (releaseServiceProc
 func (s releaseManagedService) launchdProcess(output string) (releaseServiceProcess, error) {
 	lines := strings.Split(output, "\n")
 	if len(lines) == 0 || strings.TrimSpace(lines[0]) != s.target.Scope+"/"+s.target.Name+" = {" {
-		return releaseServiceProcess{}, errors.New("launchd label does not match its release enrollment")
+		return releaseServiceProcess{}, errReleaseServiceProfile
 	}
 	var program, pidText, properties, state string
 	for _, line := range lines[1:] {
@@ -148,7 +153,7 @@ func (s releaseManagedService) launchdProcess(output string) (releaseServiceProc
 		}
 	}
 	if program != s.selector || !strings.Contains(properties, "abandon process group") {
-		return releaseServiceProcess{}, errors.New("launchd program or process-group policy does not match its release enrollment")
+		return releaseServiceProcess{}, errReleaseServiceProfile
 	}
 	if pidText == "" {
 		return releaseServiceProcess{}, nil

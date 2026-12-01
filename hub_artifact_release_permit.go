@@ -89,7 +89,7 @@ func (r releasePermitReceipt) authorizesSettlement(permit ActivationPermit, peer
 		// exact attempt from being armed again.
 		return true
 	case "node.release.current":
-		return peer.Session == permit.Session && peer.Version == r.Version
+		return (peer.Session == permit.Session || peer.ConnectedAt.After(permit.GrantedAt)) && peer.Version == r.Version
 	case "node.release.installed", "node.release.rolled_back":
 		return peer.ConnectedAt.After(permit.GrantedAt) && peer.Session != permit.Session &&
 			peer.Version == r.Version
@@ -241,6 +241,9 @@ func (s releaseActivationStore) settle(receipt releasePermitReceipt, peer releas
 	}
 	if record.Disposition != nil {
 		return *record.Disposition == receipt, nil
+	}
+	if err := s.queueReleaseEvent(receipt); err != nil {
+		return false, err
 	}
 	at := peer.ObservedAt
 	if at.IsZero() {

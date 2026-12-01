@@ -127,7 +127,13 @@ func (client *HubClient) runReleaseCommand(ctx context.Context, args releaseComm
 		return releaseWireResult(permit, "refused", "node.release.refused", "", 0, false), ""
 	}
 	store := &releaseArtifactStore{root: config.Store, now: client.nowUTC}
+	if err := store.ensureReleaseDirectory(); err != nil {
+		return releaseWireResult(permit, "recovery_blocked", "node.release.recovery_blocked", "", 0, false), ""
+	}
 	if intent, err := store.hostIntent(); err == nil && intent != nil && intent.Grant == permit {
+		if !config.Accept && intent.Phase == releaseStaged && args.Action == releaseCommandGrant {
+			return client.closeUnstartedRelease(store, permit), ""
+		}
 		return client.handleKnownRelease(ctx, store, *intent, args), ""
 	}
 	if saved, err := loadReleaseOutcome(store, permit); saved != nil {
