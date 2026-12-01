@@ -747,7 +747,7 @@ func (a *App) sendBrief(ctx context.Context, kind, pane, brief string) (string, 
 
 // codexInitialScreen waits for the composer and a fresh idle status on the
 // agent in the pane returned by this spawn's tab create.
-func (a *App) codexInitialScreen(ctx context.Context, s Spawn, pane string, deadline time.Time, session *HarnessSession) (string, error) {
+func (a *App) codexInitialScreen(ctx context.Context, s Spawn, launch Launch, pane string, deadline time.Time, session *HarnessSession) (string, error) {
 	readCtx, cancel := context.WithTimeout(ctx, deadline.Sub(a.Now()))
 	defer cancel()
 	for readCtx.Err() == nil && a.Now().Before(deadline) {
@@ -785,10 +785,14 @@ func (a *App) codexInitialScreen(ctx context.Context, s Spawn, pane string, dead
 		if readCtx.Err() != nil || !a.Now().Before(deadline) {
 			break
 		}
-		if session.ID == "unknown" {
-			*session = FindHarnessSession([]Agent{*matched}, pane, "codex")
+		liveSession := FindHarnessSession([]Agent{*matched}, pane, "codex")
+		if liveSession.ID != "unknown" {
+			if session.ID != "unknown" && *session != liveSession {
+				return "", fail(exitStateConflict, "spawn pane session changed before submission")
+			}
+			*session = liveSession
 		}
-		if (matched.Status == "idle" || matched.Status == "done") && codexComposerReady(screen) {
+		if (matched.Status == "idle" || matched.Status == "done") && a.codexComposerReady(screen, s.CWD, launch) {
 			return screen, nil
 		}
 		if err = a.Sleep(readCtx, time.Second); err != nil && readCtx.Err() == nil {
@@ -803,7 +807,7 @@ func (a *App) codexInitialScreen(ctx context.Context, s Spawn, pane string, dead
 
 var codexContextFooter = regexp.MustCompile(`^Context [0-9]{1,3}%$`)
 
-func codexComposerReady(screen string) bool {
+func (a *App) codexComposerReady(screen, cwd string, launch Launch) bool {
 	// Codex uses the same marker for old turns and current input. Check the
 	// last marker and reject an assistant response or wrapped input after it.
 	lines := cleanScreen(screen)
@@ -822,7 +826,8 @@ func codexComposerReady(screen string) bool {
 			return true
 		}
 		next := strings.TrimSpace(lines[i+1])
-		return next == "" || codexContextFooter.MatchString(next)
+		return next == "" || codexContextFooter.MatchString(next) ||
+			strings.Contains(next, " · ") && CodexFooterProof(next, launch.ModelID, launch.Effort, cwd, a.Home)
 	}
 	return false
 }

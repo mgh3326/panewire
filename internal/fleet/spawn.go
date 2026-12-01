@@ -1451,7 +1451,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 				case agentStartCut:
 					closeErr = a.closeKilledAgentStart(cleanup, s, tab, pane, seat.Kind)
 				default:
-					closeErr = a.closeFailedSpawn(cleanup, s, pane, seat.Kind, harnessSession, briefMayHaveBeenSent)
+					closeErr = a.closeFailedSpawn(cleanup, s, pane, seat.Kind, harnessSession, briefMayHaveBeenSent, ErrorCode(err) == exitSubmitUnconfirmed)
 				}
 				if closeErr != nil {
 					retrySafe = false
@@ -1697,7 +1697,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	var initialScreen string
 	markPossiblySent := func() { briefMayHaveBeenSent = true }
 	if seat.Kind == "codex" {
-		initialScreen, e = a.codexInitialScreen(launchCtx, s, pane, idleDeadline, &harnessSession)
+		initialScreen, e = a.codexInitialScreen(launchCtx, s, launch, pane, idleDeadline, &harnessSession)
 		if e != nil {
 			return a.launchBudgetSpent(launchCtx, ctx, e)
 		}

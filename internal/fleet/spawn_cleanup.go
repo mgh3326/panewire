@@ -19,8 +19,8 @@ const FailedSpawnUnconfirmed = "pane identity or status is unconfirmed"
 // A failed landing can leave its own harness starting in the pane. Close only
 // when the pane identity still matches. A confirmed session must still match.
 // Before a Codex brief is sent, an unconfirmed session can use pane identity.
-func (a *App) closeFailedSpawn(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession, briefMayHaveBeenSent bool) error {
-	err := a.closeFailedSpawnPane(ctx, s, pane, kind, expected, briefMayHaveBeenSent)
+func (a *App) closeFailedSpawn(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession, briefMayHaveBeenSent, readinessTimedOut bool) error {
+	err := a.closeFailedSpawnPane(ctx, s, pane, kind, expected, briefMayHaveBeenSent, readinessTimedOut)
 	if err == nil && s.registeredLane != nil {
 		// The pane is closed, so its lane row routes to nothing. A failure
 		// leaves the row for the hub's release of rows whose panes are gone.
@@ -218,26 +218,36 @@ func keepPaneNotice(err error, pane string) error {
 	return fmt.Errorf("%w%s", err, note)
 }
 
-func (a *App) closeFailedSpawnPane(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession, briefMayHaveBeenSent bool) error {
-	first, err := a.failedSpawnPane(ctx, s, pane, kind, expected, briefMayHaveBeenSent)
-	if err != nil {
-		return err
+func (a *App) closeFailedSpawnPane(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession, briefMayHaveBeenSent, readinessTimedOut bool) error {
+	allowUnknown := kind == "codex" && !briefMayHaveBeenSent && (readinessTimedOut || expected.ID == "unknown")
+	for {
+		first, err := a.failedSpawnPane(ctx, s, pane, kind, expected, briefMayHaveBeenSent, allowUnknown)
+		if err != nil {
+			return err
+		}
+		if err = a.Sleep(ctx, FailedSpawnCloseSettle); err != nil {
+			return err
+		}
+		second, err := a.failedSpawnPane(ctx, s, pane, kind, expected, briefMayHaveBeenSent, allowUnknown)
+		if err != nil {
+			return err
+		}
+		if seqText(first.StateChangeSeq) != seqText(second.StateChangeSeq) || first.Status != second.Status {
+			break
+		}
+		firstSession := FindHarnessSession([]Agent{first}, pane, kind)
+		secondSession := FindHarnessSession([]Agent{second}, pane, kind)
+		if firstSession == secondSession {
+			return a.must(ctx, "herdr", "pane", "close", pane)
+		}
+		if !allowUnknown || expected.ID != "unknown" || firstSession.ID != "unknown" || secondSession.ID == "unknown" {
+			break
+		}
+		// A first confirmation on the same pane starts a fresh proof under
+		// the now-pinned session. This branch can only run once.
+		expected = secondSession
 	}
-	if err = a.Sleep(ctx, FailedSpawnCloseSettle); err != nil {
-		return err
-	}
-	second, err := a.failedSpawnPane(ctx, s, pane, kind, expected, briefMayHaveBeenSent)
-	if err != nil {
-		return err
-	}
-	firstSession := FindHarnessSession([]Agent{first}, pane, kind)
-	secondSession := FindHarnessSession([]Agent{second}, pane, kind)
-	if firstSession != secondSession ||
-		seqText(first.StateChangeSeq) != seqText(second.StateChangeSeq) ||
-		first.Status != second.Status && first.StateChangeSeq == nil {
-		return fail(exitStateConflict, "failed spawn pane changed during settle; inspect panewire find %s before cleanup", s.Label)
-	}
-	return a.must(ctx, "herdr", "pane", "close", pane)
+	return fail(exitStateConflict, "failed spawn pane changed during settle; inspect panewire find %s before cleanup", s.Label)
 }
 
 func matchesSpawnAgent(agent Agent, s Spawn, kind string) bool {
@@ -245,7 +255,7 @@ func matchesSpawnAgent(agent Agent, s Spawn, kind string) bool {
 		filepath.Clean(agent.CWD) == filepath.Clean(s.CWD)
 }
 
-func (a *App) failedSpawnPane(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession, briefMayHaveBeenSent bool) (Agent, error) {
+func (a *App) failedSpawnPane(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession, briefMayHaveBeenSent, allowUnknown bool) (Agent, error) {
 	sessionUnconfirmed := expected.ID == "" || expected.ID == "unknown" || expected.Source == "" || expected.Kind != kind
 	identityOnly := kind == "codex" && !briefMayHaveBeenSent && expected.Kind == kind && sessionUnconfirmed
 	if sessionUnconfirmed && !identityOnly {
@@ -270,7 +280,7 @@ func (a *App) failedSpawnPane(ctx context.Context, s Spawn, pane, kind string, e
 				return Agent{}, fail(exitStateConflict, "failed spawn %s; inspect panewire find %s on the executing host before cleanup", FailedSpawnUnconfirmed, s.Label)
 			}
 		default:
-			if !identityOnly {
+			if !identityOnly && !(allowUnknown && agent.Status == "unknown") {
 				return Agent{}, fail(exitStateConflict, "failed spawn %s; inspect panewire find %s on the executing host before cleanup", FailedSpawnUnconfirmed, s.Label)
 			}
 		}
