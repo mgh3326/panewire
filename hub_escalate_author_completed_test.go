@@ -458,7 +458,7 @@ func TestEscalateAuthorKeepsClosedStageWhenFinalBindingReadFails(t *testing.T) {
 	f := newEscalateFixture(t, "pw-closed-binding")
 	f.completeAuthorRecord(t)
 	f.stageCompletedSuccessor(t, true)
-	f.update(func() { f.paneAbsent, f.taskFailAfter = true, 2 })
+	f.update(func() { f.paneAbsent, f.taskFailAfter = true, 1 })
 	ctx := t.Context()
 	next := f.job + "-l1"
 	stage, err := f.hub.inbox.store.latestSpawnForJob(ctx, next)

@@ -108,14 +108,6 @@ type LadderCloseBinding struct {
 	AgentStatus  string `json:"agent_status,omitempty"`
 	Cwd          string `json:"cwd,omitempty"`
 	AllowUnnamed bool   `json:"allow_unnamed,omitempty"`
-	// ActBeforeMS is the original owed cutoff frozen with the binding (hk
-	// 7934). Every retry of this binding sends it unchanged; a fallback never
-	// strips it. A binding from before the cutoff existed carries none.
-	ActBeforeMS *int64 `json:"act_before_ms,omitempty"`
-	// RequestOnly records that the binding negotiated the request-scoped
-	// fence. Recovery must then use that fence and never write the K-wide
-	// tombstone that would prevent a same-K restage.
-	RequestOnly bool `json:"request_only,omitempty"`
 }
 
 type Accepted struct{ Job, Request string }

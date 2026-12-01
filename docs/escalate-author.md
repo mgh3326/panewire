@@ -226,69 +226,30 @@ that does not settle it keeps the stage, files the decision event and answers
 author reads the K from the node through the fence (never `pane.ladder_close`,
 which would run a close the node has no record of) instead of reading the marker.
 
-## Close authority and bound recovery (hk 7934)
+## Close authority and transfer interlock (hk 7934)
 
-The first acting close is admitted only for the current durable hub owner. The
-rule, its decision table and its invariants are in the split consult
-(`hk:doc reports/consult-7762-split/sha256/42378023049569fe7432281c3cfdacf58785008bb2289e5c8c480a8c745b6e41.md`,
-PR 3) and task hk 7934; this section records where the hub enforces them.
-
-- **Owner proof.** A fresh, positive HK owner is the only source of the epoch.
-  A saved assignment must agree when one exists, and for an eligible completed
-  author a matching ended assignment is the corroboration the hub writes on
-  completion. A receipt, the active-job cache alone, a missing or partial
-  owner, an unresolved transfer intent and any read error authorise nothing,
-  and the step stays pending. The cache never supplies an epoch; when it knows
-  the job it must agree.
-- **First-bind boundary.** Capture and ordinary preparation stay outside the
-  per-job action lock. Under it the hub rereads the owner and transfer state,
-  refuses while another close action owns the job, rechecks the owed deadlines
-  and commits the binding before dispatch. The lock order is `ladderMu → job
-  action lock → h.mu`, and the job lock ends before the existing end and
-  activation code.
-- **Transfer interlock.** Reassignment admission, under the same per-job lock,
-  refuses while any staged ladder successor of the job carries a committed
-  binding, and fails closed when that row cannot be read. The binding is the
-  durable interlock across timeouts and restarts; settling it through its fence
-  unblocks the transfer.
-- **Timed, scoped first dispatch.** An owed first dispatch requires the base
-  close, both extensions and scope-aware recovery on the exact connection
-  selected for the send, and again before the bind; it persists the original
-  cutoff and the scoped mode on the binding, and passes the cutoff to the hub's
-  admission and the node's final first-close gate. A missing extension, a downgrade or a refused
-  admission sends no acting frame and never strips the cutoff.
-- **Bound recovery never acts.** A committed binding is settled through its own
-  nonacting fence before any inventory-dependent handling, including an absent
-  or unreadable pane: the request-scoped fence for a scoped binding, the K-wide
-  fence for a pre-cutover one. Recovery never captures the screen or sends
-  another close. A scoped fence that the node reports as request-scoped
-  withdraws an owed stage and restores a live holder's role in one transaction,
-  keeping the original window and cutoff so a clean idle can restage the same
-  K; a K-wide tombstone is final and is never restaged. An unclassified fence
-  on a request-scoped binding (an older recovery release) waits for a
-  scope-aware node instead of ending or restaging, and a hub binds a new owed
-  dispatch only when the selected connection advertises scope-aware recovery;
-  a base binding asked for the K-wide fence, so its unscoped answer is
-  conclusive. The holder is reread after the fence and before any terminal
-  release, so a job that completed in flight is not handed its role back. The
-  sweep carries the fresh holder state and end reason into the decision: a
-  completed predecessor on a proven closed verdict still activates, a lost
-  record with this step's ladder end resumes activation, and an independent
-  loss, escalation or other terminal end releases and reports `parent_ended`.
-  A non-owed fence with an unreadable pane is reported as a refusal, never as a
-  parent end. At
-  or after the owed cutoff a committed binding ends as a bound refusal: it
-  never becomes `deferred_expired`, which belongs to a step with no committed
-  binding. The expiry sweep runs the same settlement: it marks a live
-  predecessor lost before activating, refuses a settled fence at the cutoff,
-  and commits the terminal owed notice together with the stage release. The
-  owed row survives activation, so the deferred sweep runs the placement
-  through the successor outcome: it confirms the inherited task rebind, files
-  the ladder notice, and only then clears the row.
-- **Ordinary expiry is verdict-led.** Every committed binding, owed or not,
-  settles through its fence during expiry and cancellation: a proven `closed`
-  still activates, and only explicit task supersession may discard a settled
-  stage. A momentary pane probe cannot.
+- A first acting close requires a fresh HK owner with a positive epoch on the
+  holder's node. A saved assignment and the active cache must agree when
+  present. An ended assignment corroborates an eligible completed holder.
+  An unreadable owner, assignment or transfer journal, a pending transfer,
+  and a competing close action keep the step pending. The node status reply
+  supplies the attempt ID.
+- The hub captures outside the per-job action lock. Inside it the hub rereads
+  ownership, checks competing actions, and commits the first binding. The
+  lock order is `ladderMu → job action lock → h.mu`. Only the caller that
+  commits the binding can send the first acting frame, on a connection that
+  advertises the base protocol. The job lock ends before predecessor end and
+  successor activation.
+- Reassignment checks the staged binding under the same job lock and refuses
+  on a committed binding or an unreadable stage. On retry the hub reads the
+  frozen K through the nonacting fence. A marker remains unresolved, and
+  ordinary expiry preserves a historical close when it cannot finish the
+  handoff. A proven settlement can release the transfer interlock.
+- An owed step that still needs a pane close stays pending in its original
+  window. An unbound owed step can still expire at the cutoff. A committed
+  owed stage keeps its reservation and owed row for bound settlement
+  (hk 7982). Pane-less placement still proceeds through the fresh-checkout
+  path.
 
 ## Releasing an unresolved stage (hk 6115)
 

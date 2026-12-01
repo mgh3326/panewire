@@ -250,24 +250,12 @@ var errHubNodeActBeforePassed = errors.New("node command act_before passed")
 // timeout; the cutoff never cancels it. sent is false with a state when
 // nothing was written.
 func (h *HubServer) sendNodeCommandActBefore(ctx context.Context, machine, op string, args json.RawMessage, actBeforeMS int64) (pending *hubNodeCommandPending, requestID, state string, sent bool) {
-	return h.sendNodeCommandActBeforeWhere(ctx, machine, op, args, actBeforeMS, nil)
-}
-
-// sendNodeCommandActBeforeWhere is sendNodeCommandActBefore with an extra
-// predicate evaluated under the same lock that selects the connection, so a
-// caller can require capabilities of the exact agent the frame goes to (hk
-// 7934). The predicate runs with h.mu held and must not take it.
-func (h *HubServer) sendNodeCommandActBeforeWhere(ctx context.Context, machine, op string, args json.RawMessage, actBeforeMS int64, allowed func() bool) (pending *hubNodeCommandPending, requestID, state string, sent bool) {
 	if !validLadderActBefore(actBeforeMS) {
 		return nil, "", hubNodeCommandInvalidArgs, false
 	}
 	h.mu.Lock()
 	record := h.nodes[machine]
 	agent, state := h.nodeCommandTargetLocked(machine)
-	if allowed != nil && !allowed() {
-		h.mu.Unlock()
-		return nil, "", hubNodeCommandCapabilityMissing, false
-	}
 	if agent == nil {
 		h.mu.Unlock()
 		return nil, "", state, false

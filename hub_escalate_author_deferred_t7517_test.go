@@ -147,10 +147,14 @@ func TestEscalateAuthorDeferredQuotaPlacementRefusalDefers(t *testing.T) {
 		t.Fatalf("the owed step is stored with reason placement: found=%v %+v", found, deferral)
 	}
 	f.hub.ladderPlan = admit
-	f.sweep(t, &placedAnywhere)
+	f.sweep(t, nil)
 	retry := f.call(t, 0)
-	if retry.Code != "" || retry.Job != next {
-		t.Fatalf("the sweep lands the same rung once admitted, want ESCALATED %s, got %+v", next, retry)
+	if retry.Code != "pending" {
+		t.Fatalf("the admitted rung stays pending while it needs a close: %+v", retry)
+	}
+	stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+	if err != nil || stage.Status != "staged" || stagedLadderClose(stage) != nil {
+		t.Fatalf("want the same rung restaged without a binding, got %+v err=%v", stage, err)
 	}
 }
 

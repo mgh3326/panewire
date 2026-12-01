@@ -246,30 +246,6 @@ func TestNodeLadderRequestFenceHonorsAnOldKTombstone(t *testing.T) {
 	}
 }
 
-// A fenced answer names what it settled: the request id or the K. The hub
-// restages only a request tombstone.
-func TestNodeLadderFenceNamesItsScope(t *testing.T) {
-	root := t.TempDir()
-	fake := idlePaneHerdr()
-	client := ladderNode(t, fake, root)
-	result, code := nodeRun(t, client, nodeCommandLadderFence, requestFenceMap(ladderRequest2))
-	if code != "" || result["state"] != nodeLadderFenced || result["scope"] != nodeLadderFenceScopeRequest || result["replayed"] == true {
-		t.Fatalf("fresh request fence: code=%q result=%v", code, result)
-	}
-	result, code = nodeRun(t, client, nodeCommandLadderFence, requestFenceMap(ladderRequest2))
-	if code != "" || result["scope"] != nodeLadderFenceScopeRequest || result["replayed"] != true {
-		t.Fatalf("replayed request fence: code=%q result=%v", code, result)
-	}
-	legacy := map[string]any{"request_id": ladderRequest, "job": closeOpJob, "node": "machine-a", "epoch": 1, "attempt": closeOpAttempt, "pane_id": "w1:p1"}
-	if result, code = nodeRun(t, client, nodeCommandLadderFence, legacy); code != "" {
-		t.Fatalf("K-wide fence: code=%q result=%v", code, result)
-	}
-	result, code = nodeRun(t, client, nodeCommandLadderFence, requestFenceMap(ladderRequest2))
-	if code != "" || result["state"] != nodeLadderFenced || result["scope"] != nodeLadderFenceScopeKey {
-		t.Fatalf("request fence over an existing K tombstone: code=%q result=%v", code, result)
-	}
-}
-
 // An unreadable journal is an error, never a conclusive fence.
 func TestNodeLadderRequestFenceJournalFailuresAreErrors(t *testing.T) {
 	root := t.TempDir()

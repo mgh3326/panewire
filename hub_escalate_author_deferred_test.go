@@ -179,27 +179,22 @@ func TestEscalateAuthorDeferredRepeatCallKeepsOneWindow(t *testing.T) {
 	}
 }
 
-// Once the author is idle with a clean pushed tree, the sweep lands the owed
-// step: the successor is placed and a retry reads ESCALATED.
-func TestEscalateAuthorDeferredLandsWhenThePaneIsIdle(t *testing.T) {
+// A clean idle leaves a pane-dependent owed step pending with its original
+// window while new owed closes are gated (hk 7934).
+func TestEscalateAuthorDeferredStaysPendingWhenThePaneIsIdle(t *testing.T) {
 	f, _ := deferFixture(t)
 	f.update(func() { f.paneStatus = "working" })
-	if result := f.call(t, 0); result.Code != "deferred" {
+	if result := f.call(t, 0); result.Code != deferredCode {
 		t.Fatalf("setup: want a deferred step, got %+v", result)
 	}
+	original, _ := f.owed(t)
 	f.update(func() { f.paneStatus = "" })
-	f.sweep(t, &placedAnywhere)
-	if _, found := f.owed(t); found {
-		t.Fatal("a landed step leaves no owed row")
+	f.sweep(t, nil)
+	if row, found := f.owed(t); !found || row.State != ladderDeferralWaiting || row.FirstMS != original.FirstMS {
+		t.Fatalf("idle sweep changed the owed row: %+v (found=%v)", row, found)
 	}
-	next, _, _ := escalateAuthorJob(f.job)
-	successor, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
-	if err != nil || successor.Status != "succeeded" {
-		t.Fatalf("the successor did not place: %v %+v", err, successor)
-	}
-	retry := f.call(t, 0)
-	if retry.Code != "" || retry.Job != next {
-		t.Fatalf("a retry after the landing must read ESCALATED %s, got %+v", next, retry)
+	if retry := f.call(t, 0); retry.Code != "pending" {
+		t.Fatalf("the clean retry must stay pending: %+v", retry)
 	}
 }
 
@@ -668,9 +663,13 @@ func TestEscalateAuthorDeferredExpiredStage(t *testing.T) {
 				t.Fatalf("stage expiry files no final event, got %q", texts)
 			}
 
-			f.sweep(t, &placedAnywhere)
-			if got := f.call(t, 0); got.Code != "" || got.Job != next {
-				t.Fatalf("the next clean idle must land %s, got %+v", next, got)
+			f.sweep(t, nil)
+			if got := f.call(t, 0); got.Code != "pending" {
+				t.Fatalf("the next clean idle must stay pending while a close is needed: %+v", got)
+			}
+			restaged, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+			if err != nil || restaged.Status != "staged" || stagedLadderClose(restaged) != nil {
+				t.Fatalf("want an unbound restaged successor, got %+v err=%v", restaged, err)
 			}
 		})
 	}
@@ -763,13 +762,13 @@ func TestEscalateAuthorStagedHeadMoved(t *testing.T) {
 				t.Fatal("the stale stage remains")
 			}
 			if mode == "owed" {
-				f.sweep(t, &placedAnywhere)
-				if got := f.call(t, 0); got.Code != "" || got.Job != next {
-					t.Fatalf("want next idle to land %s, got %+v", next, got)
+				f.sweep(t, nil)
+				if got := f.call(t, 0); got.Code != "pending" {
+					t.Fatalf("the next clean idle must stay pending while a close is needed: %+v", got)
 				}
-				landed, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
-				if err != nil || landed.Request.Repository.Checkout.Sha != strings.Repeat("b", 40) {
-					t.Fatalf("want successor pinned to new head, got %+v, err=%v", landed.Request.Repository.Checkout, err)
+				restaged, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+				if err != nil || stagedLadderClose(restaged) != nil || restaged.Request.Repository.Checkout.Sha != strings.Repeat("b", 40) {
+					t.Fatalf("want unbound successor pinned to new head, got %+v, err=%v", restaged, err)
 				}
 			}
 		})

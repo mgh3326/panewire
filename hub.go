@@ -674,16 +674,9 @@ type HubServer struct {
 	ladderMu          sync.Mutex
 	ladderPlan        func(context.Context, fleet.Submission) error
 	ladderPRTransport http.RoundTripper
-	// ladderBeforeBind, ladderAfterCapture and ladderAfterBind are barriers
-	// around the ladder's first close (hk 7934): a test runs a reassignment
-	// while capture is done, moves the clock past the cutoff, or checks the
-	// transfer interlock once the binding is committed.
-	ladderBeforeBind   func()
+	// Admission barriers for testing transfer on either side of the bind.
 	ladderAfterCapture func()
 	ladderAfterBind    func()
-	ladderBeforeFence  func()
-	ladderBeforeSend   func()
-	ladderSweepWait    func()
 	heldLoop           map[string]*spawnHeldLoop
 	heldLoopOrder      lruIndex[string]
 	consultTimeout     time.Duration
