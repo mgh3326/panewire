@@ -97,11 +97,15 @@ const (
 	ladderDispatchVerdict ladderDispatch = iota
 	ladderDispatchRetry
 	ladderDispatchExpired
+	ladderDispatchExpiredFence
 )
 
 // closeStepLadder saves the screen, freezes the binding, and sends the close.
 // An owed stage's first binding is saved only while its deadlines allow it.
 func (h *HubServer) closeStepLadder(ctx context.Context, holder hubSpawnTask, name string, row nodeAgentRow, stage hubSpawnTask, bound fleet.LadderCloseBinding, deferral *ladderDeferral) (ladderVerdict, ladderDispatch) {
+	if deferral != nil && stagedLadderClose(stage) != nil && deferral.windowElapsed(h.now()) {
+		return h.fenceLadderClose(ctx, stage, bound), ladderDispatchExpiredFence
+	}
 	captured := h.captureHeldPane(ctx, bound.Node, name, row)
 	var expired func() bool
 	if deferral != nil && stagedLadderClose(stage) == nil {
@@ -119,6 +123,19 @@ func (h *HubServer) closeStepLadder(ctx context.Context, holder hubSpawnTask, na
 	}
 	if err != nil || stored.Protocol != fleet.LadderCloseProtocolV1 {
 		return ladderVerdict{}, ladderDispatchRetry
+	}
+	if deferral != nil {
+		now := h.now()
+		if expired != nil && stored == bound && deferral.unboundStageExpired(stage, now) {
+			// This call committed the first binding and has never sent it.
+			// The caller can release the stage without fencing its pane.
+			return ladderVerdict{}, ladderDispatchExpired
+		}
+		if deferral.windowElapsed(now) {
+			// A previously saved binding may have been sent. Use the fence
+			// to recover its verdict without starting a close on retry.
+			return h.fenceLadderClose(ctx, stage, stored), ladderDispatchExpiredFence
+		}
 	}
 	return h.askLadderClose(ctx, holder.Job, stored), ladderDispatchVerdict
 }

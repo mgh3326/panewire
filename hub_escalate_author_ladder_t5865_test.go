@@ -1,15 +1,57 @@
 package panewire
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mgh3326/panewire/internal/fleet"
 )
+
+type ladderCommitConnector struct {
+	inner driver.Driver
+	path  string
+	hook  func()
+}
+
+func (c ladderCommitConnector) Driver() driver.Driver { return c.inner }
+
+func (c ladderCommitConnector) Connect(context.Context) (driver.Conn, error) {
+	conn, err := c.inner.Open(c.path)
+	if err != nil {
+		return nil, err
+	}
+	return ladderCommitConn{Conn: conn, hook: c.hook}, nil
+}
+
+type ladderCommitConn struct {
+	driver.Conn
+	hook func()
+}
+
+func (c ladderCommitConn) Begin() (driver.Tx, error) {
+	tx, err := c.Conn.Begin()
+	if err != nil {
+		return nil, err
+	}
+	return ladderCommitTx{Tx: tx, hook: c.hook}, nil
+}
+
+type ladderCommitTx struct {
+	driver.Tx
+	hook func()
+}
+
+func (tx ladderCommitTx) Commit() error {
+	tx.hook()
+	return tx.Tx.Commit()
+}
 
 // ladderCloseFixture is a chain whose holder node advertises ladder_close_v1
 // and whose hub knows the job's grant (epoch 3). answer is what the node says
@@ -419,6 +461,94 @@ func TestEscalateAuthorDeferredDeadlineWhileSavingFirstBinding(t *testing.T) {
 			}
 			if _, job, _, err := f.hub.inbox.store.spawnRoleOwner(t.Context(), "42:implementer"); err != nil || job != f.job {
 				t.Fatalf("the author must regain the role, got %q err=%v", job, err)
+			}
+		})
+	}
+}
+
+func TestEscalateAuthorDeferredWindowEndsDuringBindingCommit(t *testing.T) {
+	for _, rollback := range []bool{false, true} {
+		name := "release"
+		if rollback {
+			name = "retry after failed release"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newLadderCloseFixture(t, "pw-task-expired-commit", true)
+			clock := newDeferClock()
+			f.hub.now = clock.Now
+			f.update(func() { f.paneStatus = "working" })
+			first := f.call(t, 0)
+			if first.Code != deferredCode {
+				t.Fatalf("setup: want deferred, got %+v", first)
+			}
+			deadline, err := time.Parse(time.RFC3339Nano, first.ExpiresAt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clock.Advance(deadline.Sub(clock.Now()) - time.Second)
+			f.update(func() { f.paneStatus = "" })
+
+			store := f.hub.inbox.store
+			var path string
+			if err := store.db.QueryRow("SELECT file FROM pragma_database_list WHERE name='main'").Scan(&path); err != nil {
+				t.Fatal(err)
+			}
+			var armed atomic.Bool
+			advanced := false
+			db := sql.OpenDB(ladderCommitConnector{inner: store.db.Driver(), path: path, hook: func() {
+				if armed.Swap(false) {
+					clock.Advance(deadline.Sub(clock.Now()))
+					advanced = true
+				}
+			}})
+			db.SetMaxOpenConns(1)
+			old := store.db
+			store.db = db
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if rollback {
+				if _, err := db.Exec(`CREATE TRIGGER reject_expiry_reason BEFORE UPDATE ON ladder_deferred_steps WHEN NEW.reason = 'stage_expired' BEGIN SELECT RAISE(ABORT, 'expiry write failed'); END`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reply := f.extraReply
+			f.extraReply = func(op string, command map[string]json.RawMessage) map[string]any {
+				if op == nodeCommandPaneCapture {
+					// The binding save is the first transaction after capture.
+					armed.Store(true)
+				}
+				return reply(op, command)
+			}
+
+			got, err := f.hub.escalateAuthor(t.Context(), f.request())
+			if !advanced || !clock.Now().Equal(deadline) {
+				t.Fatal("the binding commit did not reach the advertised cutoff")
+			}
+			if rollback {
+				if err == nil {
+					t.Error("the expiry withdrawal must roll back")
+				}
+				if _, err := db.Exec(`DROP TRIGGER reject_expiry_reason`); err != nil {
+					t.Fatal(err)
+				}
+				f.extraReply = reply
+				got = f.call(t, 0)
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			ops := commandOps(f.take())
+			if got.Code != deferredExpiredCode || slices.Contains(ops, nodeCommandLadderClose) {
+				t.Errorf("the cutoff must prevent the first close, got %+v ops=%v", got, ops)
+			}
+			if rollback != slices.Contains(ops, nodeCommandLadderFence) {
+				t.Errorf("only a retry with a saved binding needs a fence, got %v", ops)
+			}
+			if _, err := store.latestSpawnForJob(t.Context(), f.job+"-l1"); err != sql.ErrNoRows {
+				t.Errorf("the expired stage must be withdrawn, got err=%v", err)
+			}
+			if _, job, _, err := store.spawnRoleOwner(t.Context(), "42:implementer"); err != nil || job != f.job {
+				t.Errorf("the author must regain the role, got %q err=%v", job, err)
 			}
 		})
 	}

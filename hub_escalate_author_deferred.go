@@ -358,7 +358,8 @@ func (deferral *ladderDeferral) unboundStageExpired(stage hubSpawnTask, now time
 	return deferral != nil && stagedLadderClose(stage) == nil && (now.After(stage.Deadline) || deferral.windowElapsed(now))
 }
 
-// withdrawExpiredOwedStage releases a stage whose close was never sent.
+// withdrawExpiredOwedStage releases a stage whose close was never sent or
+// whose fence confirms that the close did not take effect.
 // The restored role and the original window commit together.
 func (h *HubServer) withdrawExpiredOwedStage(ctx context.Context, deferral ladderDeferral, stage hubSpawnTask, previousHolder, roleKey string) (hubEscalateAuthorResult, error) {
 	now := h.now().UnixMilli()
