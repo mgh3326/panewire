@@ -127,6 +127,9 @@ func validNodeLadderFenceArgs(args nodeLadderFenceArgs) bool {
 // request index before looking, so a request id can never name two Ks. An
 // unreadable or failed journal is an error, never a conclusive fence.
 func (client *HubClient) nodeLadderFence(_ context.Context, args nodeLadderFenceArgs) (any, string) {
+	if client.ladderFenceEnter != nil {
+		client.ladderFenceEnter()
+	}
 	if client.machineID != "" && args.Node != "" && args.Node != client.machineID {
 		return nil, "invalid_args"
 	}

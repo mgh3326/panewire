@@ -154,9 +154,14 @@ func (h *HubServer) sendNodeCommandWhere(ctx context.Context, machine, op string
 	if admitted && !sent {
 		// The frame was admitted before the caller's deadline and may still be
 		// delivered; keep the existing caller contract (no reply, no pending)
-		// and drop the late answer.
+		// and drop the late answer. The legacy failure states are preserved:
+		// the two acting job commands report an unconfirmed send, every other
+		// op a disconnect, never the node's presence state.
 		h.forgetNodeCommand(requestID)
-		return nil, "", state, false
+		if op == nodeCommandJobClose || op == nodeCommandJobReap {
+			return nil, "", "send_failed", false
+		}
+		return nil, "", "disconnected", false
 	}
 	return pending, requestID, state, sent
 }

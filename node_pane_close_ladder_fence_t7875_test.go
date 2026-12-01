@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -403,83 +404,167 @@ func TestNodeLadderRequestFenceRejectsAForeignKRecord(t *testing.T) {
 	}
 }
 
-// Both orders run through the shared acting lock: a command queued behind it
-// takes effect only when the lock is released.
+// Both orders run through the shared acting lock: while one command is inside
+// its critical section the other cannot act, answer, or write its journal.
+type ladderRunOutcome struct {
+	result map[string]any
+	code   string
+	err    error
+}
+
+func runLadderCommandRaw(client *HubClient, op string, args map[string]any) ladderRunOutcome {
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return ladderRunOutcome{err: err}
+	}
+	result, code := client.runNodeCommand(context.Background(), op, raw)
+	if code != "" || result == nil {
+		return ladderRunOutcome{code: code}
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		return ladderRunOutcome{err: err}
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		return ladderRunOutcome{err: err}
+	}
+	return ladderRunOutcome{result: decoded}
+}
+
+func readRequestRecord(t *testing.T, client *HubClient, id string) (nodeLadderRecord, bool) {
+	t.Helper()
+	store, err := client.openLadderStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.close()
+	var record nodeLadderRecord
+	found, err := store.read(ladderRequestName(id), &record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return record, found
+}
+
+func ladderRecordStates(t *testing.T, client *HubClient) []string {
+	t.Helper()
+	store, err := client.openLadderStore()
+	if err != nil {
+		return nil
+	}
+	defer store.close()
+	entries, err := os.ReadDir(store.dir)
+	if err != nil {
+		return nil
+	}
+	var states []string
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), "k-") {
+			continue
+		}
+		var record nodeLadderRecord
+		if found, err := store.read(entry.Name(), &record); err == nil && found {
+			states = append(states, record.State)
+		}
+	}
+	return states
+}
+
 func TestNodeLadderRequestFenceContendsOnTheActingLock(t *testing.T) {
-	type outcome struct {
-		result map[string]any
-		code   string
-		err    error
-	}
-	run := func(client *HubClient, op string, args map[string]any) outcome {
-		raw, err := json.Marshal(args)
-		if err != nil {
-			return outcome{err: err}
+	// Simulated contention windows: nothing observable marks a blocked lock
+	// wait, so each window asserts only that the command did not finish.
+	const contentionWindow = 50 * time.Millisecond
+
+	t.Run("fence holds the lock", func(t *testing.T) {
+		root := t.TempDir()
+		fake := idlePaneHerdr()
+		client := ladderNode(t, fake, root)
+		entered, release := make(chan struct{}), make(chan struct{})
+		client.ladderFenceEnter = func() {
+			close(entered)
+			<-release
 		}
-		result, code := client.runNodeCommand(context.Background(), op, raw)
-		if code != "" || result == nil {
-			return outcome{code: code}
+		fenceDone := make(chan ladderRunOutcome, 1)
+		go func() {
+			fenceDone <- runLadderCommandRaw(client, nodeCommandLadderFence, requestFenceMap(ladderRequest))
+		}()
+		<-entered
+		closeDone := make(chan ladderRunOutcome, 1)
+		go func() { closeDone <- runLadderCommandRaw(client, nodeCommandLadderClose, ladderArgs(ladderRequest)) }()
+		select {
+		case got := <-closeDone:
+			t.Fatalf("the close acted while the fence held the acting lock: %+v", got)
+		case <-time.After(contentionWindow):
 		}
-		encoded, err := json.Marshal(result)
-		if err != nil {
-			return outcome{err: err}
+		if fake.called("pane", "close") != 0 {
+			t.Fatalf("the close reached herdr while the fence held the lock: %v", fake.calls)
 		}
-		var decoded map[string]any
-		if err := json.Unmarshal(encoded, &decoded); err != nil {
-			return outcome{err: err}
+		if states := ladderRecordStates(t, client); len(states) != 0 {
+			t.Fatalf("the close wrote a K record while the fence held the lock: %v", states)
 		}
-		return outcome{result: decoded}
-	}
-	for _, fenceFirst := range []bool{true, false} {
-		name := "close then fence"
-		if fenceFirst {
-			name = "fence then close"
+		close(release)
+		fence := <-fenceDone
+		if fence.err != nil || fence.code != "" || fence.result["state"] != nodeLadderFenced || fence.result["replayed"] == true {
+			t.Fatalf("fence result=%+v", fence)
 		}
-		t.Run(name, func(t *testing.T) {
-			root := t.TempDir()
-			fake := idlePaneHerdr()
-			client := ladderNode(t, fake, root)
-			client.nodeCommandMu.Lock()
-			queued := make(chan outcome, 1)
-			go func() {
-				if fenceFirst {
-					queued <- run(client, nodeCommandLadderFence, requestFenceMap(ladderRequest))
-					return
-				}
-				queued <- run(client, nodeCommandLadderClose, ladderArgs(ladderRequest))
-			}()
-			// Simulated contention: nothing observable marks a lock wait.
-			time.Sleep(10 * time.Millisecond)
-			client.nodeCommandMu.Unlock()
-			first := <-queued
-			if first.err != nil || first.code != "" {
-				t.Fatalf("queued command err=%v code=%q", first.err, first.code)
+		closeResult := <-closeDone
+		if closeResult.err != nil || closeResult.code != "" || closeResult.result["state"] != nodeLadderFenced || closeResult.result["replayed"] != true {
+			t.Fatalf("close after fence result=%+v", closeResult)
+		}
+		if fake.called("pane", "close") != 0 {
+			t.Fatalf("the fence did not stop the close: %v", fake.calls)
+		}
+	})
+
+	t.Run("close holds the lock", func(t *testing.T) {
+		root := t.TempDir()
+		fake := idlePaneHerdr()
+		client := ladderNode(t, fake, root)
+		entered, release := make(chan struct{}), make(chan struct{})
+		base := fake.run
+		client.nodeHerdr = func(ctx context.Context, args ...string) ([]byte, error) {
+			if len(args) >= 2 && args[0] == "pane" && args[1] == "close" {
+				close(entered)
+				<-release
 			}
-			if fenceFirst {
-				if first.result["state"] != nodeLadderFenced || first.result["replayed"] == true {
-					t.Fatalf("queued fence result=%v", first.result)
-				}
-				second := run(client, nodeCommandLadderClose, ladderArgs(ladderRequest))
-				if second.code != "" || second.result["state"] != nodeLadderFenced || second.result["replayed"] != true {
-					t.Fatalf("close after fence result=%v code=%q", second.result, second.code)
-				}
-				if fake.called("pane", "close") != 0 {
-					t.Fatalf("the fence did not stop the close: %v", fake.calls)
-				}
-				return
-			}
-			if first.result["state"] != nodeLadderClosed {
-				t.Fatalf("queued close result=%v", first.result)
-			}
-			second := run(client, nodeCommandLadderFence, requestFenceMap(ladderRequest))
-			if second.code != "" || second.result["state"] != nodeLadderClosed || second.result["replayed"] != true {
-				t.Fatalf("fence after close result=%v code=%q", second.result, second.code)
-			}
-			if fake.called("pane", "close") != 1 {
-				t.Fatalf("closes=%d", fake.called("pane", "close"))
-			}
-		})
-	}
+			return base(ctx, args...)
+		}
+		closeDone := make(chan ladderRunOutcome, 1)
+		go func() { closeDone <- runLadderCommandRaw(client, nodeCommandLadderClose, ladderArgs(ladderRequest)) }()
+		<-entered
+		request, found := readRequestRecord(t, client, ladderRequest)
+		if !found || request.State != "" {
+			t.Fatalf("close binding found=%v state=%q before the fence", found, request.State)
+		}
+		fenceDone := make(chan ladderRunOutcome, 1)
+		go func() {
+			fenceDone <- runLadderCommandRaw(client, nodeCommandLadderFence, requestFenceMap(ladderRequest))
+		}()
+		select {
+		case got := <-fenceDone:
+			t.Fatalf("the fence answered while the close held the acting lock: %+v", got)
+		case <-time.After(contentionWindow):
+		}
+		if request, found := readRequestRecord(t, client, ladderRequest); !found || request.State != "" {
+			t.Fatalf("the fence wrote its tombstone while the close held the lock: found=%v state=%q", found, request.State)
+		}
+		if states := ladderRecordStates(t, client); len(states) != 1 || states[0] != nodeLadderClosing {
+			t.Fatalf("K record during the close = %v, want one closing", states)
+		}
+		close(release)
+		closeResult := <-closeDone
+		if closeResult.err != nil || closeResult.code != "" || closeResult.result["state"] != nodeLadderClosed {
+			t.Fatalf("close result=%+v", closeResult)
+		}
+		fence := <-fenceDone
+		if fence.err != nil || fence.code != "" || fence.result["state"] != nodeLadderClosed || fence.result["replayed"] != true {
+			t.Fatalf("fence after close result=%+v", fence)
+		}
+		if fake.called("pane", "close") != 1 {
+			t.Fatalf("closes=%d", fake.called("pane", "close"))
+		}
+	})
 }
 
 // ladderCloseArgsFromMap decodes a test wire map into the typed close args.
