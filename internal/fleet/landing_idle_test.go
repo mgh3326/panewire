@@ -24,6 +24,9 @@ func TestCodexLandingWaitSubmitsAfterOldShellReadyLimit(t *testing.T) {
 		args := strings.Join(c.Args, " ")
 		switch {
 		case strings.HasPrefix(args, "agent wait "):
+			if c.Timeout <= codexLandingIdleTimeout {
+				t.Fatalf("process timeout = %s, want longer than Herdr's wait bound", c.Timeout)
+			}
 			if len(c.Args) != 9 || strings.Join(c.Args[3:7], " ") != "--until idle --until done" || c.Args[7] != "--timeout" {
 				t.Fatalf("wait args = %v", c.Args)
 			}
@@ -55,6 +58,30 @@ func TestCodexLandingWaitSubmitsAfterOldShellReadyLimit(t *testing.T) {
 	}
 	if !submitted || now.Sub(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)) != 125*time.Second {
 		t.Fatalf("submitted=%v elapsed=%s", submitted, now.Sub(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)))
+	}
+}
+
+func TestBriefTransportErrorIsPossiblySentForCleanup(t *testing.T) {
+	a := testApp(t)
+	mayHaveSent := false
+	a.Runner = &fakeRunner{Do: func(c Command) Result {
+		switch strings.Join(c.Args, " ") {
+		case "agent list":
+			return Result{Out: `{"agents":[{"pane_id":"w:p1","agent":"codex","agent_status":"idle"}]}`}
+		case "pane read w:p1 --source visible --lines 80":
+			return Result{}
+		case "agent prompt w:p1 brief":
+			return Result{Code: 1, Err: "transport closed after write"}
+		default:
+			t.Fatalf("unexpected command %q", strings.Join(c.Args, " "))
+			return Result{Code: 1}
+		}
+	}}
+	if _, err := a.sendBriefTracking(t.Context(), "codex", "w:p1", "brief", func() { mayHaveSent = true }); err == nil {
+		t.Fatal("expected transport error")
+	}
+	if !mayHaveSent {
+		t.Fatal("cleanup marker was not set before the mutating prompt call")
 	}
 }
 

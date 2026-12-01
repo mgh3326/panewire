@@ -294,13 +294,24 @@ func ledgerFail(e error, what string) error {
 }
 
 func (a *App) call(ctx context.Context, bin string, args ...string) Result {
+	return a.callCommand(ctx, bin, Command{Name: a.commandName(bin), Args: args})
+}
+
+func (a *App) commandName(bin string) string {
 	name := a.Bins[bin]
 	if name == "" {
 		name = bin
 	}
-	c := Command{Name: name, Args: args}
+	return name
+}
+
+func (a *App) callWithTimeout(ctx context.Context, timeout time.Duration, bin string, args ...string) Result {
+	return a.callCommand(ctx, bin, Command{Name: a.commandName(bin), Args: args, Timeout: timeout})
+}
+
+func (a *App) callCommand(ctx context.Context, bin string, c Command) Result {
 	if bin == "herdr" {
-		c.Env = []string{"HERDR_SESSION=" + a.herdrSession()}
+		c.Env = append(c.Env, "HERDR_SESSION="+a.herdrSession())
 	}
 	return a.Runner.Run(ctx, c)
 }

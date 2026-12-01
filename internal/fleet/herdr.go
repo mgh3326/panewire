@@ -511,7 +511,12 @@ type unstartedError struct{ err error }
 func (e unstartedError) Error() string { return e.err.Error() }
 func (e unstartedError) Unwrap() error { return e.err }
 
-func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane string, argv []string) error {
+type agentStartCutError struct{ err error }
+
+func (e agentStartCutError) Error() string { return e.err.Error() }
+func (e agentStartCutError) Unwrap() error { return e.err }
+
+func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane string, argv []string, onStarted func()) error {
 	timeout := time.Duration(integer(a.Config.Local, "shell_ready_timeout_ms", 120000)) * time.Millisecond
 	startTimeout := landingIdleTimeout(seat.Kind, timeout)
 	if e := a.proveShellReady(ctx, seat, pane, timeout); e != nil {
@@ -523,11 +528,21 @@ func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane stri
 	} else {
 		args = append([]string{"agent", "start", s.Label, "--kind", seat.Kind, "--pane", pane, "--timeout", fmt.Sprint(startTimeout.Milliseconds()), "--"}, argv...)
 	}
-	if e := a.must(ctx, "herdr", args...); e != nil {
+	startResult := a.callWithTimeout(ctx, startTimeout+10*time.Second, "herdr", args...)
+	if e := check(startResult, "herdr"); e != nil {
+		if ctx.Err() != nil && !errors.Is(ctx.Err(), context.Canceled) {
+			return agentStartCutError{e}
+		}
 		if trustErr := a.checkTrustPrompt(ctx, seat.Kind, pane, s.CWD); trustErr != nil {
 			return trustErr
 		}
 		return e
+	}
+	// A successful start is the first point at which the new harness session
+	// can be bound to this launch. A session observed after a failed start could
+	// belong to a replacement and is not cleanup evidence.
+	if onStarted != nil {
+		onStarted()
 	}
 	if seat.Kind == "devin" || seat.Kind == "cmd" {
 		if e := a.waitAgentIdle(ctx, pane, timeout); e != nil {
@@ -640,7 +655,7 @@ func (a *App) waitAgentIdle(ctx context.Context, pane string, timeout time.Durat
 		}
 		// Herdr's default wait also returns for blocked; only idle or done may
 		// pass the initial brief gate.
-		r := a.call(ctx, "herdr", "agent", "wait", pane, "--until", "idle", "--until", "done", "--timeout", fmt.Sprint(left.Milliseconds()))
+		r := a.callWithTimeout(ctx, left+10*time.Second, "herdr", "agent", "wait", pane, "--until", "idle", "--until", "done", "--timeout", fmt.Sprint(left.Milliseconds()))
 		if r.Code == 0 || !strings.Contains(r.Out+r.Err, "agent_not_found") || !a.Now().Before(deadline) {
 			return check(r, "herdr")
 		}
@@ -736,6 +751,12 @@ func (a *App) deliver(ctx context.Context, kind, pane, brief string) error {
 // window, so no pane is ever handed a brief it cannot be confirmed to have
 // taken (requireSubmitWindow).
 func (a *App) sendBrief(ctx context.Context, kind, pane, brief string) (string, error) {
+	return a.sendBriefTracking(ctx, kind, pane, brief, nil)
+}
+
+// sendBriefTracking marks the input as possibly delivered immediately before
+// the first mutating command; a lost transport response cannot prove it failed.
+func (a *App) sendBriefTracking(ctx context.Context, kind, pane, brief string, mayHaveSent func()) (string, error) {
 	before, e := a.status(ctx, pane)
 	if e != nil {
 		return "", e
@@ -751,6 +772,9 @@ func (a *App) sendBrief(ctx context.Context, kind, pane, brief string) (string, 
 		return "", e
 	}
 	if kind == "cmd" {
+		if mayHaveSent != nil {
+			mayHaveSent()
+		}
 		if e = a.must(ctx, "herdr", "pane", "send-text", pane, brief); e != nil {
 			return "", e
 		}
@@ -758,6 +782,9 @@ func (a *App) sendBrief(ctx context.Context, kind, pane, brief string) (string, 
 			return "", e
 		}
 	} else {
+		if mayHaveSent != nil {
+			mayHaveSent()
+		}
 		if e = a.must(ctx, "herdr", "agent", "prompt", pane, brief); e != nil {
 			return "", e
 		}

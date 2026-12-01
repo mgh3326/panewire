@@ -19,8 +19,8 @@ const FailedSpawnUnconfirmed = "pane identity or status is unconfirmed"
 // A failed landing can leave its own harness starting in the pane. Close only
 // when the recorded pane and harness session still match; unknown status or
 // identity preserves the pane and its leases.
-func (a *App) closeFailedSpawn(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession, briefSent bool) error {
-	err := a.closeFailedSpawnPane(ctx, s, pane, kind, expected, briefSent)
+func (a *App) closeFailedSpawn(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession, briefMayHaveBeenSent bool) error {
+	err := a.closeFailedSpawnPane(ctx, s, pane, kind, expected, briefMayHaveBeenSent)
 	if err == nil && s.registeredLane != nil {
 		// The pane is closed, so its lane row routes to nothing. A failure
 		// leaves the row for the hub's release of rows whose panes are gone.
@@ -218,15 +218,15 @@ func keepPaneNotice(err error, pane string) error {
 	return fmt.Errorf("%w%s", err, note)
 }
 
-func (a *App) closeFailedSpawnPane(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession, briefSent bool) error {
-	first, err := a.failedSpawnPane(ctx, s, pane, kind, expected, briefSent)
+func (a *App) closeFailedSpawnPane(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession, briefMayHaveBeenSent bool) error {
+	first, err := a.failedSpawnPane(ctx, s, pane, kind, expected, briefMayHaveBeenSent)
 	if err != nil {
 		return err
 	}
 	if err = a.Sleep(ctx, FailedSpawnCloseSettle); err != nil {
 		return err
 	}
-	second, err := a.failedSpawnPane(ctx, s, pane, kind, expected, briefSent)
+	second, err := a.failedSpawnPane(ctx, s, pane, kind, expected, briefMayHaveBeenSent)
 	if err != nil {
 		return err
 	}
@@ -236,7 +236,7 @@ func (a *App) closeFailedSpawnPane(ctx context.Context, s Spawn, pane, kind stri
 	return a.must(ctx, "herdr", "pane", "close", pane)
 }
 
-func (a *App) failedSpawnPane(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession, briefSent bool) (Agent, error) {
+func (a *App) failedSpawnPane(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession, briefMayHaveBeenSent bool) (Agent, error) {
 	if expected.ID == "" || expected.ID == "unknown" || expected.Source == "" || expected.Kind != kind {
 		return Agent{}, fail(exitStateConflict, "failed spawn %s; harness session is unconfirmed; inspect panewire find %s on the executing host before cleanup", FailedSpawnUnconfirmed, s.Label)
 	}
@@ -255,7 +255,7 @@ func (a *App) failedSpawnPane(ctx context.Context, s Spawn, pane, kind string, e
 		switch agent.Status {
 		case "idle", "done":
 		case "working", "blocked":
-			if briefSent {
+			if briefMayHaveBeenSent {
 				return Agent{}, fail(exitStateConflict, "failed spawn %s; inspect panewire find %s on the executing host before cleanup", FailedSpawnUnconfirmed, s.Label)
 			}
 		default:
