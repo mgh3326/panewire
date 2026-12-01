@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -29,6 +30,7 @@ const (
 	artifactGitTimeout         = 20 * time.Second
 	artifactAncestorLimit      = 16
 	artifactHeldTrackedChanged = "held:tracked_changed"
+	artifactUnsupportedConfig  = "refused:unsupported_config"
 	artifactChangedPathLimit   = 8
 )
 
@@ -82,7 +84,7 @@ func validArtifactReport(r artifactReport) bool {
 	switch r.State {
 	case "installed", "recovered":
 		return r.InstalledHead != "" && r.Previous != "" && r.Notice != ""
-	case artifactHeldTrackedChanged, "ready", "failed", "refused:dirty", "refused:branch", "refused:not_fast_forward", "refused:busy", "refused:undeclared", "refused:unexpected_head", "rolled_back", "rollback_failed", "current":
+	case artifactHeldTrackedChanged, artifactUnsupportedConfig, "ready", "failed", "refused:dirty", "refused:branch", "refused:not_fast_forward", "refused:busy", "refused:undeclared", "refused:unexpected_head", "rolled_back", "rollback_failed", "current":
 		return true
 	}
 	return false
@@ -199,6 +201,84 @@ func (a *nodeArtifact) isCheckout(ctx context.Context) bool {
 	return err == nil && nodeSamePath(root, a.spec.Dir)
 }
 
+func (a *nodeArtifact) supportsInstallConfig(ctx context.Context) bool {
+	checkout := nodeResolvedPath(a.spec.Dir)
+	gitDir := filepath.Join(checkout, ".git")
+	metadata, err := os.Lstat(gitDir)
+	if err != nil || !metadata.IsDir() {
+		return false
+	}
+	for _, option := range []string{"--absolute-git-dir", "--git-common-dir"} {
+		actual, err := artifactGit(ctx, checkout, "rev-parse", "--path-format=absolute", option)
+		if err != nil {
+			return false
+		}
+		info, err := os.Stat(actual)
+		if err != nil || !os.SameFile(info, metadata) {
+			return false
+		}
+	}
+	_, err = artifactGit(ctx, checkout, "config", "--get", "core.excludesFile")
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		return false
+	}
+	root, err := os.Stat(checkout)
+	if err != nil {
+		return false
+	}
+	infoExclude, err := artifactGit(ctx, checkout, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude")
+	if err != nil || !artifactExcludesOutsideWorktree(infoExclude, root, metadata) {
+		return false
+	}
+	configHome := os.Getenv("XDG_CONFIG_HOME")
+	if configHome == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return false
+		}
+		configHome = filepath.Join(home, ".config")
+	}
+	if !filepath.IsAbs(configHome) {
+		configHome = filepath.Join(checkout, configHome)
+	}
+	return artifactExcludesOutsideWorktree(filepath.Join(configHome, "git", "ignore"), root, nil)
+}
+
+// The normal info/exclude under .git belongs to Git metadata. Excludes
+// reached through the working tree can change when an install moves HEAD.
+func artifactExcludesOutsideWorktree(name string, checkout, metadata os.FileInfo) bool {
+	resolved, err := filepath.EvalSymlinks(name)
+	if errors.Is(err, os.ErrNotExist) {
+		// Missing optional excludes are normal. Inspect their parent so a
+		// missing file in a symlinked directory still counts as in-tree.
+		if _, err := os.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		parent := filepath.Dir(name)
+		return parent != name && artifactExcludesOutsideWorktree(parent, checkout, metadata)
+	}
+	if err != nil {
+		return false
+	}
+	for entry := resolved; ; entry = filepath.Dir(entry) {
+		info, err := os.Stat(entry)
+		if err != nil {
+			return false
+		}
+		// File identity follows the volume's case rules.
+		if metadata != nil && os.SameFile(info, metadata) {
+			return true
+		}
+		if os.SameFile(info, checkout) {
+			return false
+		}
+		if filepath.Dir(entry) == entry {
+			return true
+		}
+	}
+}
+
 func (a *nodeArtifact) head(ctx context.Context) string {
 	head, err := artifactGit(ctx, a.spec.Dir, "rev-parse", "--verify", "HEAD")
 	if err == nil && artifactHeadPattern.MatchString(head) {
@@ -220,6 +300,15 @@ func (client *HubClient) installArtifact(ctx context.Context, args artifactInsta
 	defer a.mu.Unlock()
 	if ctx.Err() != nil {
 		r.State = "failed"
+		return r
+	}
+	if !a.isCheckout(ctx) {
+		r.State = "failed"
+		return r
+	}
+	if !a.supportsInstallConfig(ctx) {
+		r.InstalledHead = a.head(ctx)
+		r.State = artifactUnsupportedConfig
 		return r
 	}
 	if a.recoveryPending && a.recoverPending(context.WithoutCancel(ctx), args.Artifact, r.At) {
@@ -253,9 +342,6 @@ func (client *HubClient) installArtifact(ctx context.Context, args artifactInsta
 
 func (a *nodeArtifact) install(ctx context.Context, target string, r artifactReport) artifactReport {
 	r.State = "failed"
-	if !a.isCheckout(ctx) {
-		return r
-	}
 	lockPath, err := nodeGitOpLockPath(a.spec.Dir)
 	if err != nil {
 		return r
@@ -318,9 +404,11 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 		return r
 	}
 	intent := artifactInstallIntent{Phase: artifactPrepared, Attempt: uuid.NewString(), Artifact: r.Artifact, Previous: r.InstalledHead, Target: target, Ref: branch, Checkout: nodeResolvedPath(a.spec.Dir)}
-	if err := a.prepareArtifactOutput(ctx, intent); err != nil {
-		slog.Warn("artifact output could not be provisioned", "artifact", r.Artifact, "error", err)
-		return r
+	for _, phase := range []string{"target", "rollback"} {
+		if _, err := makeArtifactOutputDir(intent, phase); err != nil {
+			slog.Warn("artifact output could not be provisioned", "artifact", r.Artifact, "error", err)
+			return r
+		}
 	}
 	if err := writeArtifactRecord(a.intentPath, intent); err != nil {
 		slog.Warn("artifact install intent could not be saved", "artifact", r.Artifact, "error", err)
@@ -383,11 +471,6 @@ func artifactAncestors(ctx context.Context, dir, head string) []string {
 }
 
 func artifactGit(ctx context.Context, dir string, args ...string) (string, error) {
-	out, err := artifactGitRaw(ctx, dir, args...)
-	return strings.TrimSuffix(out, "\n"), err
-}
-
-func artifactGitRaw(ctx context.Context, dir string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, artifactGitTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
@@ -401,7 +484,7 @@ func artifactGitRaw(ctx context.Context, dir string, args ...string) (string, er
 	if err != nil {
 		return "", err
 	}
-	return output.String(), nil
+	return strings.TrimSuffix(output.String(), "\n"), nil
 }
 
 func artifactSections(file string) map[string]string {

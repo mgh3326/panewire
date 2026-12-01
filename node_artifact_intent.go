@@ -6,10 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
-	"os/exec"
-	"path"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -141,6 +138,11 @@ func (a *nodeArtifact) recoverInstall(ctx context.Context, name string, now time
 	}
 	r := artifactReport{Artifact: name, State: "failed", At: now}
 	if !a.isCheckout(ctx) {
+		return r
+	}
+	if !a.supportsInstallConfig(ctx) {
+		r.InstalledHead = a.head(ctx)
+		r.State = artifactUnsupportedConfig
 		return r
 	}
 	lockPath, err := nodeGitOpLockPath(a.spec.Dir)
@@ -288,189 +290,12 @@ func (a *nodeArtifact) persistCompletedArtifact(intent artifactInstallIntent) ar
 	return r
 }
 
-func (a *nodeArtifact) prepareArtifactOutput(ctx context.Context, intent artifactInstallIntent) error {
-	gitDir, relative, err := a.artifactOutputGitDir(ctx, intent)
-	if err != nil {
-		return err
+func makeArtifactOutputDir(intent artifactInstallIntent, phase string) (string, error) {
+	if !validNodeJobName(intent.Attempt) {
+		return "", errors.New("invalid artifact output namespace")
 	}
-	if relative != "" {
-		if err := checkArtifactTargetIgnore(ctx, intent, gitDir, relative); err != nil {
-			return err
-		}
-	}
-	for _, phase := range []string{"target", "rollback"} {
-		if _, err := makeArtifactOutputDir(gitDir, intent.Attempt, phase); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (a *nodeArtifact) artifactOutputDir(ctx context.Context, intent artifactInstallIntent, phase string) (string, error) {
-	gitDir, _, err := a.artifactOutputGitDir(ctx, intent)
-	if err != nil {
-		return "", err
-	}
-	return makeArtifactOutputDir(gitDir, intent.Attempt, phase)
-}
-
-// Git's per-worktree metadata is outside the tracked worktree namespace.
-// For custom in-tree metadata, check that it is excluded from the worktree
-// and has no tracked paths in either revision before using it.
-func (a *nodeArtifact) artifactOutputGitDir(ctx context.Context, intent artifactInstallIntent) (gitDir, relative string, err error) {
-	gitDir, err = artifactGit(ctx, a.spec.Dir, "rev-parse", "--absolute-git-dir")
-	if err != nil {
-		return "", "", err
-	}
-	gitDir = nodeResolvedPath(gitDir)
-	if !filepath.IsAbs(gitDir) || !validNodeJobName(intent.Attempt) {
-		return "", "", errors.New("invalid artifact output namespace")
-	}
-	if !nodePathWithin(intent.Checkout, gitDir) || gitDir == filepath.Join(intent.Checkout, ".git") {
-		return gitDir, "", nil
-	}
-	relative, err = filepath.Rel(intent.Checkout, gitDir)
-	if err != nil || relative == "." {
-		return "", "", errors.New("invalid in-tree Git directory")
-	}
-	relative = filepath.ToSlash(relative)
-	if _, err := artifactGit(ctx, a.spec.Dir, "check-ignore", "--quiet", "--", relative+"/"); err != nil {
-		return "", "", errors.New("in-tree Git directory is not excluded")
-	}
-	for _, head := range []string{intent.Previous, intent.Target} {
-		tracked, err := artifactGit(ctx, a.spec.Dir, "--literal-pathspecs", "ls-tree", head, "--", relative)
-		if err != nil || tracked != "" {
-			return "", "", errors.New("in-tree Git directory overlaps tracked paths")
-		}
-	}
-	return gitDir, relative, nil
-}
-
-// Let Git evaluate the target's per-directory rules alongside the original
-// repository's config and info/exclude without checking out the target.
-func checkArtifactTargetIgnore(ctx context.Context, intent artifactInstallIntent, gitDir, relative string) error {
-	view, err := os.MkdirTemp("", "panewire-artifact-ignore-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(view)
-	if err := os.MkdirAll(filepath.Join(view, filepath.FromSlash(relative)), 0700); err != nil {
-		return err
-	}
-	paths := []string{".gitignore"}
-	for dir := path.Dir(relative); dir != "."; dir = path.Dir(dir) {
-		paths = append(paths, path.Join(dir, ".gitignore"))
-	}
-	entries, err := artifactGit(ctx, intent.Checkout, append([]string{"--literal-pathspecs", "ls-tree", "-z", intent.Target, "--"}, paths...)...)
-	if err != nil {
-		return err
-	}
-	for _, entry := range strings.Split(entries, "\x00") {
-		metadata, name, ok := strings.Cut(entry, "\t")
-		mode, object, regular := strings.Cut(metadata, " blob ")
-		// Git ignores symlinked .gitignore files.
-		if !ok || !regular || (mode != "100644" && mode != "100755") {
-			continue
-		}
-		contents, err := artifactGitRaw(ctx, intent.Checkout, "cat-file", "blob", object)
-		if err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(view, filepath.FromSlash(name)), []byte(contents), 0600); err != nil {
-			return err
-		}
-	}
-	args := []string{"--git-dir=" + gitDir, "--work-tree=" + view}
-	excludes, err := artifactGit(ctx, intent.Checkout, "config", "--path", "--get", "core.excludesFile")
-	if err != nil {
-		var exit *exec.ExitError
-		if !errors.As(err, &exit) || exit.ExitCode() != 1 {
-			return err
-		}
-	} else if excludes != "" {
-		if !filepath.IsAbs(excludes) {
-			excludes = intent.Checkout + string(filepath.Separator) + excludes
-		}
-		// Keep the real checkout as the base for the configured file. Git
-		// can reuse it only if the merge leaves the whole lookup unchanged.
-		if err := checkArtifactExcludesUnchanged(ctx, intent, excludes); err != nil {
-			return err
-		}
-		args = append(args, "-c", "core.excludesFile="+excludes)
-	}
-	if _, err := artifactGit(ctx, intent.Checkout, append(args, "check-ignore", "--no-index", "--quiet", "--", relative+"/")...); err != nil {
-		return errors.New("in-tree Git directory is not excluded by the target")
-	}
-	return nil
-}
-
-func checkArtifactExcludesUnchanged(ctx context.Context, intent artifactInstallIntent, excludes string) error {
-	paths, err := artifactExcludesCheckoutPaths(intent.Checkout, excludes)
-	if err != nil || len(paths) == 0 {
-		return err
-	}
-	args := []string{"--literal-pathspecs", "diff", "--name-only", "--no-renames", "-z", intent.Previous, intent.Target, "--"}
-	changes, err := artifactGit(ctx, intent.Checkout, append(args, paths...)...)
-	if err != nil {
-		return err
-	}
-	for changed := range strings.SplitSeq(changes, "\x00") {
-		if slices.Contains(paths, changed) {
-			return errors.New("target changes the configured Git excludes path")
-		}
-	}
-	return nil
-}
-
-// Record the directory entries traversed inside the checkout, including
-// intermediate symlinks. Resolving the path first loses those entries.
-func artifactExcludesCheckoutPaths(checkout, excludes string) ([]string, error) {
-	separator := string(filepath.Separator)
-	dir, remaining := separator, excludes
-	var paths []string
-	links := 0
-	for remaining != "" {
-		var part string
-		part, remaining, _ = strings.Cut(remaining, separator)
-		switch part {
-		case "", ".":
-			continue
-		case "..":
-			dir = filepath.Dir(dir)
-			continue
-		}
-		entry := filepath.Join(dir, part)
-		if relative, err := filepath.Rel(checkout, entry); err == nil && relative != "." &&
-			relative != ".." && !strings.HasPrefix(relative, ".."+separator) {
-			paths = append(paths, filepath.ToSlash(relative))
-		}
-		info, err := os.Lstat(entry)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		if err != nil || info.Mode()&os.ModeSymlink == 0 {
-			dir = entry
-			continue
-		}
-		links++
-		if links > 255 {
-			return nil, errors.New("too many symlinks in configured Git excludes path")
-		}
-		link, err := os.Readlink(entry)
-		if err != nil {
-			return nil, err
-		}
-		if filepath.IsAbs(link) {
-			dir = separator
-		}
-		remaining = link + separator + remaining
-	}
-	return paths, nil
-}
-
-func makeArtifactOutputDir(gitDir, attemptID, phase string) (string, error) {
-	parent := filepath.Join(gitDir, "panewire-artifact-output")
-	attempt := filepath.Join(parent, attemptID)
+	parent := filepath.Join(intent.Checkout, ".git", "panewire-artifact-output")
+	attempt := filepath.Join(parent, intent.Attempt)
 	dir := filepath.Join(attempt, phase)
 	for _, path := range []string{parent, attempt, dir} {
 		if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -485,7 +310,7 @@ func makeArtifactOutputDir(gitDir, attemptID, phase string) (string, error) {
 }
 
 func (a *nodeArtifact) finishInstall(ctx context.Context, intent artifactInstallIntent, r artifactReport, success string) artifactReport {
-	output, err := a.artifactOutputDir(ctx, intent, "target")
+	output, err := makeArtifactOutputDir(intent, "target")
 	if err != nil {
 		r.State = "failed"
 		return r
@@ -572,7 +397,7 @@ func (a *nodeArtifact) rollbackInstall(ctx context.Context, intent artifactInsta
 	if !a.checkTrackedAfterHook(ctx, &r) {
 		return r
 	}
-	output, err := a.artifactOutputDir(ctx, intent, "rollback")
+	output, err := makeArtifactOutputDir(intent, "rollback")
 	if err != nil {
 		return r
 	}

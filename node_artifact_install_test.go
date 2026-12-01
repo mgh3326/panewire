@@ -692,123 +692,101 @@ func TestArtifactOutputProvisioningPrecedesFastForward(t *testing.T) {
 	}
 }
 
-func TestArtifactInstallSupportsExcludedInTreeGitDirectory(t *testing.T) {
-	t.Run("info_exclude", func(t *testing.T) {
-		f := newArtifactFixture(t)
-		gitDir := filepath.Join(f.clone, "git-metadata")
-		f.git(f.clone, "init", "--separate-git-dir", gitDir)
-		f.write(gitDir, "info/exclude", "/git-metadata/\n")
-		f.write(f.origin, "release", "target")
-		target := f.commit("target")
-		if report := f.install(target); report.State != "installed" || report.InstalledHead != target {
-			t.Fatalf("excluded Git directory prevented install: %+v", report)
-		}
-	})
-
-	t.Run("relative_configured_excludes", func(t *testing.T) {
-		f := newArtifactFixture(t)
-		gitDir := filepath.Join(f.clone, "git-metadata")
-		f.git(f.clone, "init", "--separate-git-dir", gitDir)
-		f.git(f.clone, "config", "core.excludesFile", "git-metadata/local-excludes")
-		f.write(gitDir, "local-excludes", "/git-metadata/\n")
-		f.write(f.origin, "release", "target")
-		target := f.commit("target")
-		if report := f.install(target); report.State != "installed" || report.InstalledHead != target {
-			t.Fatalf("configured Git excludes prevented install: %+v", report)
-		}
-	})
-
-	for _, tc := range []struct {
-		name         string
-		metadata     string
-		ignoreFile   string
-		previousRule string
-		targetRule   string
-		exclude      string
-		install      bool
-	}{
-		{name: "removed_tracked_rule", metadata: "git-metadata", ignoreFile: ".gitignore", previousRule: "/git-metadata/\n"},
-		{name: "nested_negation", metadata: "local/git-metadata", ignoreFile: "local/.gitignore", previousRule: "# local files\n", targetRule: "!/git-metadata/\n", exclude: "/local/git-metadata/\n"},
-		{name: "nested_tracked_rule_retained", metadata: "local/git-metadata", ignoreFile: "local/.gitignore", previousRule: "/git-metadata/\n", targetRule: "/git-metadata/\n# keep local metadata private\n", install: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+func TestArtifactInstallRefusesUnsupportedConfig(t *testing.T) {
+	for _, name := range []string{"in_tree_git_directory", "worktree_git_file", "configured_excludes", "empty_configured_excludes", "info_exclude_symlink", "case_variant_exclude_symlink"} {
+		t.Run(name, func(t *testing.T) {
 			f := newArtifactFixture(t)
-			f.write(f.origin, tc.ignoreFile, tc.previousRule)
-			f.previous = f.commit("previous ignore rules")
-			f.git(f.clone, "pull", "--ff-only")
-			gitDir := filepath.Join(f.clone, tc.metadata)
-			f.git(f.clone, "init", "--separate-git-dir", gitDir)
-			f.write(gitDir, "info/exclude", tc.exclude)
-			if tc.targetRule == "" {
-				f.git(f.origin, "rm", "--", tc.ignoreFile)
-			} else {
-				f.write(f.origin, tc.ignoreFile, tc.targetRule)
+			gitDir := filepath.Join(f.clone, ".git")
+			switch name {
+			case "in_tree_git_directory":
+				gitDir = filepath.Join(f.clone, "git-metadata")
+				f.git(f.clone, "init", "--separate-git-dir", gitDir)
+				f.write(gitDir, "info/exclude", "/git-metadata/\n")
+			case "worktree_git_file":
+				linked := filepath.Join(t.TempDir(), "linked")
+				f.git(f.clone, "worktree", "add", "-b", "linked", linked)
+				f.clone = linked
+				f.client.artifacts["rstack"].spec.Dir = f.clone
+				f.client.artifacts["rstack"].spec.Ref = "refs/heads/linked"
+				gitDir = f.git(f.clone, "rev-parse", "--absolute-git-dir")
+			case "configured_excludes", "empty_configured_excludes":
+				var excludes string
+				if name == "configured_excludes" {
+					excludes = filepath.Join(t.TempDir(), "rules")
+					f.write(filepath.Dir(excludes), filepath.Base(excludes), "# external rules\n")
+				}
+				f.git(f.clone, "config", "core.excludesFile", excludes)
+			case "info_exclude_symlink", "case_variant_exclude_symlink":
+				f.write(f.origin, "local-rules", "# tracked rules\n")
+				f.previous = f.commit("tracked excludes")
+				f.git(f.clone, "pull", "--ff-only")
+				excludes := filepath.Join(f.clone, "local-rules")
+				if name == "case_variant_exclude_symlink" {
+					excludes = filepath.Join(filepath.Dir(f.clone), "CLONE", "local-rules")
+					if _, err := os.Stat(excludes); os.IsNotExist(err) {
+						t.Skip("checkout filesystem does not resolve case-variant path")
+					} else if err != nil {
+						t.Fatal(err)
+					}
+				}
+				infoExclude := filepath.Join(gitDir, "info", "exclude")
+				if err := os.Remove(infoExclude); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(excludes, infoExclude); err != nil {
+					t.Fatal(err)
+				}
 			}
 			f.write(f.origin, "release", "target")
-			target := f.commit("target ignore rules")
+			target := f.commit("target")
+			if name == "worktree_git_file" {
+				f.git(f.origin, "update-ref", "refs/heads/linked", target)
+			}
+			beforeFetch, beforeFetchErr := os.ReadFile(filepath.Join(gitDir, "FETCH_HEAD"))
 
 			report := f.install(target)
 			head := f.git(f.clone, "rev-parse", "HEAD")
 			_, intentErr := os.Stat(artifactIntentPath(panewireStateDir(), "rstack"))
 			_, hookErr := os.Stat(filepath.Join(f.clone, "installed"))
-			if tc.install {
-				if report.State != "installed" || head != target || !os.IsNotExist(intentErr) || hookErr != nil {
-					t.Fatalf("excluded Git directory prevented install: head=%s report=%+v intent=%v hook=%v", head, report, intentErr, hookErr)
-				}
-			} else if report.State != "failed" || head != f.previous || !os.IsNotExist(intentErr) || !os.IsNotExist(hookErr) {
-				t.Fatalf("target exposes Git directory: head=%s want=%s report=%+v intent=%v hook=%v", head, f.previous, report, intentErr, hookErr)
+			_, outputErr := os.Stat(filepath.Join(gitDir, "panewire-artifact-output"))
+			afterFetch, afterFetchErr := os.ReadFile(filepath.Join(gitDir, "FETCH_HEAD"))
+			if report.State != "refused:unsupported_config" || !validArtifactReport(report) ||
+				head != f.previous || !os.IsNotExist(intentErr) || !os.IsNotExist(hookErr) || !os.IsNotExist(outputErr) ||
+				os.IsNotExist(beforeFetchErr) != os.IsNotExist(afterFetchErr) || !bytes.Equal(beforeFetch, afterFetch) {
+				t.Fatalf("unsupported config changed install state: head=%s want=%s report=%+v intent=%v hook=%v output=%v fetch=%q → %q",
+					head, f.previous, report, intentErr, hookErr, outputErr, beforeFetch, afterFetch)
 			}
 		})
 	}
 }
 
-func TestArtifactInstallRefusesChangedConfiguredExcludesSymlink(t *testing.T) {
-	for _, tc := range []struct {
-		name, excludes, link, before, after string
-	}{
-		{"direct", "excludes", "excludes", "rules-a", "rules-b"},
-		{"intermediate", "excludes", "links/current", "../rules-a", "../rules-b"},
-		{"directory", "excludes/rules", "excludes", "a", "b"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newArtifactFixture(t)
-			f.write(f.origin, "rules-a", "/git-metadata/\n")
-			f.write(f.origin, "rules-b", "# no exclusion\n")
-			f.write(f.origin, "a/rules", "/git-metadata/\n")
-			f.write(f.origin, "b/rules", "# no exclusion\n")
-			link := filepath.Join(f.origin, tc.link)
-			if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(tc.before, link); err != nil {
-				t.Fatal(err)
-			}
-			if tc.name == "intermediate" {
-				if err := os.Symlink(tc.link, filepath.Join(f.origin, tc.excludes)); err != nil {
-					t.Fatal(err)
-				}
-			}
-			f.previous = f.commit("configure excludes symlink")
-			f.git(f.clone, "pull", "--ff-only")
-			f.git(f.clone, "init", "--separate-git-dir", filepath.Join(f.clone, "git-metadata"))
-			f.git(f.clone, "config", "core.excludesFile", tc.excludes)
-			f.git(f.clone, "check-ignore", "--quiet", "--", "git-metadata/")
-			if err := os.Remove(link); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(tc.after, link); err != nil {
-				t.Fatal(err)
-			}
-			target := f.commit("retarget excludes symlink")
+func TestArtifactStartupRefusesUnsupportedConfigWithoutChangingIntent(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	f.git(f.clone, "pull", "--ff-only")
+	f.git(f.clone, "config", "core.excludesFile", "")
+	a := f.client.artifacts["rstack"]
+	intent := artifactInstallIntent{
+		Phase: artifactPrepared, Artifact: "rstack", Attempt: "test-attempt",
+		Previous: f.previous, Target: target, Ref: a.spec.Ref, Checkout: nodeResolvedPath(f.clone),
+	}
+	if err := writeArtifactRecord(a.intentPath, intent); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(a.intentPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-			report := f.install(target)
-			head := f.git(f.clone, "rev-parse", "HEAD")
-			_, intentErr := os.Stat(artifactIntentPath(panewireStateDir(), "rstack"))
-			_, hookErr := os.Stat(filepath.Join(f.clone, "installed"))
-			if report.State != "failed" || head != f.previous || !os.IsNotExist(intentErr) || !os.IsNotExist(hookErr) {
-				t.Fatalf("changing excludes symlink advanced install: head=%s want=%s report=%+v intent=%v hook=%v", head, f.previous, report, intentErr, hookErr)
-			}
-		})
+	f.client.recoverArtifactInstalls(t.Context())
+	reports := f.client.artifactReports()
+	after, err := os.ReadFile(a.intentPath)
+	head := f.git(f.clone, "rev-parse", "HEAD")
+	_, hookErr := os.Stat(filepath.Join(f.clone, "installed"))
+	if len(reports) != 1 || reports[0].State != "refused:unsupported_config" || !validArtifactReport(reports[0]) ||
+		err != nil || !bytes.Equal(before, after) || head != target || !os.IsNotExist(hookErr) {
+		t.Fatalf("unsupported recovery changed install state: head=%s reports=%+v intent=%v hook=%v", head, reports, err, hookErr)
 	}
 }
 
