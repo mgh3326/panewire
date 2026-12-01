@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -227,14 +228,39 @@ func (h *HubServer) drainWakeLaneStep(ctx context.Context, lane string, state *d
 // its active jobs since its hello. The hello empties activeJobs, so until that
 // heartbeat a drain read is not a drain (hk 4567).
 func (h *HubServer) drainWakeUnreported() bool {
+	unreported, _ := h.drainWakeNodeReportStatus()
+	return len(unreported) != 0
+}
+
+// drainWakeNodeReportStatus snapshots connected nodes whose reports are still
+// owed and configured nodes that are disconnected. The connected state comes
+// from the same registration state used by drainWakeUnreported.
+func (h *HubServer) drainWakeNodeReportStatus() (unreported, offline []string) {
+	unreported = []string{}
+	offline = []string{}
+	auth := h.auth.Load()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, record := range h.nodes {
-		if record.state == "connected" && !record.activeReported {
-			return true
+	for machineID, record := range h.nodes {
+		if record.state == "connected" {
+			if !record.activeReported {
+				unreported = append(unreported, machineID)
+			}
 		}
 	}
-	return false
+	if auth != nil {
+		for machineID := range auth.tokens {
+			if machineID == hubOperatorMachineID {
+				continue
+			}
+			if record := h.nodes[machineID]; record == nil || record.state != "connected" {
+				offline = append(offline, machineID)
+			}
+		}
+	}
+	sort.Strings(unreported)
+	sort.Strings(offline)
+	return unreported, offline
 }
 
 // drainWakeOwed reads the owed lines and last sends. A lane's known and drained

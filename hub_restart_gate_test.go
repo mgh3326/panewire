@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,13 +17,22 @@ func TestRestartGate(t *testing.T) {
 	deadline := start.Add(10 * time.Minute)
 	for _, tc := range []struct {
 		name, state, reviewerRole, reviewerLabel string
+		nodeState                                string
+		nodeConfigured                           bool
+		nodeReported                             bool
 		age                                      time.Duration
 		ended, unreadable                        bool
 		args                                     []string
 		code                                     int
 		wantText                                 string
+		wantReason                               string
+		wantUnreported, wantOffline              []string
 	}{
 		{name: "quiet", state: "succeeded", ended: true, reviewerRole: "reviewer", age: 5 * time.Minute},
+		{name: "connected node unreported", nodeState: "connected", nodeConfigured: true, code: ExitTimeout, wantReason: "nodes_unreported", wantUnreported: []string{"node-a"}},
+		{name: "connected node reported", nodeState: "connected", nodeConfigured: true, nodeReported: true},
+		{name: "reported node with reviewer", nodeState: "connected", nodeConfigured: true, nodeReported: true, reviewerRole: "reviewer", age: 5 * time.Minute, code: ExitTimeout},
+		{name: "offline node", nodeConfigured: true, wantOffline: []string{"node-a"}},
 		{name: "spawn-in-deadline", state: "dispatching_grant", age: 5 * time.Minute, code: ExitTimeout},
 		{name: "spawn-past-deadline", state: "dispatching_grant", age: 11 * time.Minute},
 		{name: "reviewer-role", reviewerRole: "reviewer", age: 5 * time.Minute, code: ExitTimeout},
@@ -34,11 +44,15 @@ func TestRestartGate(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inboxPath := ""
+			tokens := map[string]string{"operator": t441OperatorToken}
+			if tc.nodeConfigured {
+				tokens["node-a"] = pw2NodeAToken
+			}
 			if !tc.unreadable {
 				inboxPath = filepath.Join(t.TempDir(), "hub.sqlite3")
 			}
 			h, err := NewHubServer(HubServerConfig{
-				Tokens:         map[string]string{"operator": t441OperatorToken},
+				Tokens:         tokens,
 				Now:            func() time.Time { return start.Add(tc.age) },
 				InboxStorePath: inboxPath,
 			})
@@ -55,6 +69,10 @@ func TestRestartGate(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if tc.nodeState != "" {
+				h.nodes["node-a"] = &hubNodeRecord{machineID: "node-a", state: tc.nodeState}
+			}
+			var active []HubActiveJob
 			if tc.reviewerRole != "" || tc.reviewerLabel != "" {
 				job := HubActiveJob{
 					JobID: "review", Role: tc.reviewerRole, AgentLabel: tc.reviewerLabel,
@@ -62,6 +80,12 @@ func TestRestartGate(t *testing.T) {
 				}
 				normalizeHubActiveJobMetadata(&job)
 				h.jobs[job.JobID] = &hubJobRecord{HubActiveJob: job, Node: "node-a", Completed: tc.ended}
+				if tc.nodeReported {
+					active = append(active, job)
+				}
+			}
+			if tc.nodeReported {
+				h.observeActiveJobs("node-a", active, start)
 			}
 			server := httptest.NewServer(h.Handler())
 			t.Cleanup(server.Close)
@@ -90,7 +114,15 @@ func TestRestartGate(t *testing.T) {
 				}
 				return
 			}
-			var result restartGateResult
+			var result struct {
+				Decision        string                `json:"decision"`
+				Reason          string                `json:"reason"`
+				ExecutingSpawns []restartGateSpawn    `json:"executing_spawns"`
+				LiveReviewers   []restartGateReviewer `json:"live_reviewers"`
+				OverdueReviewer []restartGateReviewer `json:"overdue_reviewer"`
+				UnreportedNodes []string              `json:"unreported_nodes"`
+				Offline         []string              `json:"offline"`
+			}
 			if err := json.Unmarshal(out.Bytes(), &result); err != nil {
 				t.Fatal(err)
 			}
@@ -99,6 +131,9 @@ func TestRestartGate(t *testing.T) {
 			}
 			if code == ExitTimeout && result.Decision != "wait" {
 				t.Fatalf("expected wait, got %s", out.String())
+			}
+			if result.Reason != tc.wantReason || !slices.Equal(result.UnreportedNodes, tc.wantUnreported) || !slices.Equal(result.Offline, tc.wantOffline) {
+				t.Fatalf("reason=%q unreported=%v offline=%v", result.Reason, result.UnreportedNodes, result.Offline)
 			}
 			switch tc.name {
 			case "spawn-in-deadline":
@@ -138,7 +173,7 @@ func TestRestartGateRejectsInvalidHubDecision(t *testing.T) {
 		if r.Method != http.MethodGet || r.URL.Path != hubRestartGatePath {
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 		}
-		_, _ = w.Write([]byte(`{"decision":"go","executing_spawns":[],"live_reviewers":[{"job":"review"}],"overdue_reviewer":[]}`))
+		_, _ = w.Write([]byte(`{"decision":"go","executing_spawns":[],"live_reviewers":[{"job":"review"}],"overdue_reviewer":[],"unreported_nodes":[],"offline":[]}`))
 	}))
 	t.Cleanup(server.Close)
 	token, cf := t441Envs(t)

@@ -91,6 +91,8 @@ versioned binary being installed, and `$out` is the pre-stop dump path.
 - H3 and H4 use the hub's current spawn operations and job index immediately
   before stopping it.
 
+  After a hub restart, wait until every connected node has reported active jobs; until then the gate returns exit 3 with reason `nodes_unreported`.
+
   ```sh
   "$current" hub restart-gate --json
   ```

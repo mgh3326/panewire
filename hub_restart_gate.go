@@ -34,9 +34,12 @@ type restartGateReviewer struct {
 
 type restartGateResult struct {
 	Decision        string                `json:"decision"`
+	Reason          string                `json:"reason,omitempty"`
 	ExecutingSpawns []restartGateSpawn    `json:"executing_spawns"`
 	LiveReviewers   []restartGateReviewer `json:"live_reviewers"`
 	OverdueReviewer []restartGateReviewer `json:"overdue_reviewer"`
+	UnreportedNodes []string              `json:"unreported_nodes"`
+	Offline         []string              `json:"offline"`
 }
 
 func (h *HubServer) handleRestartGate(w http.ResponseWriter, r *http.Request) {
@@ -59,7 +62,10 @@ func (h *HubServer) handleRestartGate(w http.ResponseWriter, r *http.Request) {
 		ExecutingSpawns: spawns,
 		LiveReviewers:   []restartGateReviewer{},
 		OverdueReviewer: []restartGateReviewer{},
+		UnreportedNodes: []string{},
+		Offline:         []string{},
 	}
+	result.UnreportedNodes, result.Offline = h.drainWakeNodeReportStatus()
 	for _, job := range h.restartGateReviewers(now) {
 		if job.overdue {
 			result.OverdueReviewer = append(result.OverdueReviewer, job.reviewer)
@@ -67,7 +73,10 @@ func (h *HubServer) handleRestartGate(w http.ResponseWriter, r *http.Request) {
 			result.LiveReviewers = append(result.LiveReviewers, job.reviewer)
 		}
 	}
-	if len(result.ExecutingSpawns) != 0 || len(result.LiveReviewers) != 0 {
+	if len(result.UnreportedNodes) != 0 {
+		result.Decision = "wait"
+		result.Reason = "nodes_unreported"
+	} else if len(result.ExecutingSpawns) != 0 || len(result.LiveReviewers) != 0 {
 		result.Decision = "wait"
 	}
 	writeJSON(w, http.StatusOK, result)
@@ -184,12 +193,17 @@ func readHubRestartGate(deps hubCLIDeps) (restartGateResult, error) {
 	}
 	decoder := json.NewDecoder(response.Body)
 	if decoder.Decode(&result) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF ||
-		result.ExecutingSpawns == nil || result.LiveReviewers == nil || result.OverdueReviewer == nil {
+		result.ExecutingSpawns == nil || result.LiveReviewers == nil || result.OverdueReviewer == nil ||
+		result.UnreportedNodes == nil || result.Offline == nil {
 		return result, fmt.Errorf("invalid hub response")
 	}
-	wait := len(result.ExecutingSpawns) != 0 || len(result.LiveReviewers) != 0
+	wait := len(result.ExecutingSpawns) != 0 || len(result.LiveReviewers) != 0 || len(result.UnreportedNodes) != 0
 	if (wait && result.Decision != "wait") || (!wait && result.Decision != "go") {
 		return result, fmt.Errorf("invalid hub decision")
+	}
+	if (len(result.UnreportedNodes) != 0 && result.Reason != "nodes_unreported") ||
+		(len(result.UnreportedNodes) == 0 && result.Reason != "") {
+		return result, fmt.Errorf("invalid hub decision reason")
 	}
 	return result, nil
 }
@@ -197,6 +211,15 @@ func readHubRestartGate(deps hubCLIDeps) (restartGateResult, error) {
 func printHubRestartGate(out io.Writer, result restartGateResult) error {
 	var text strings.Builder
 	fmt.Fprintln(&text, result.Decision)
+	if result.Reason != "" {
+		fmt.Fprintf(&text, "reason=%q\n", result.Reason)
+	}
+	for _, node := range result.UnreportedNodes {
+		fmt.Fprintf(&text, "unreported_node machine=%q\n", node)
+	}
+	for _, node := range result.Offline {
+		fmt.Fprintf(&text, "offline machine=%q\n", node)
+	}
 	for _, spawn := range result.ExecutingSpawns {
 		fmt.Fprintf(&text, "executing_spawn request_id=%q job=%q host=%q state=%q deadline=%s\n",
 			spawn.RequestID, spawn.Job, spawn.Host, spawn.State, spawn.Deadline.Format(time.RFC3339Nano))
