@@ -36,7 +36,7 @@ func normalizeHubActiveJobMetadata(job *HubActiveJob) {
 	if job.Tier != "T0" && job.Tier != "T1" && job.Tier != "T2" && job.Tier != "T3" {
 		job.Tier = ""
 	}
-	if job.Role != "implementer" {
+	if job.Role != "implementer" && job.Role != reviewerRole {
 		job.Role = ""
 	}
 	if !fleetStateProfilePattern.MatchString(job.Profile) {

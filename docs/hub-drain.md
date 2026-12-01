@@ -74,3 +74,50 @@ reaches it with the same request id.
 Caller-side retry (R1), the node's own stop, settle and detached watcher (R3)
 and a release that names the component that changed (R0). A caller without R1
 sees the `503 hub_draining` answer once per attempt.
+
+## shiftgate hooks for the hub
+
+On oci, use these hooks with the host's configured panewire credentials.
+`$current` is `~/panewire-hub/bin/panewire-current`. `$candidate` is the
+versioned binary being installed, and `$out` is the pre-stop dump path.
+
+- H2 preflight runs both candidate commands before install.
+
+  ```sh
+  "$candidate" catalog list
+  "$candidate" plan --grade B --t T2 --role implementer --json
+  ```
+
+- H3 and H4 use the hub's current spawn operations and job index immediately
+  before stopping it.
+
+  ```sh
+  "$current" hub restart-gate --json
+  ```
+
+  Exit 0 returns `"decision":"go"`. Exit 3 returns `"decision":"wait"` with
+  `executing_spawns` and `live_reviewers`. Spawn entries include request ID,
+  job, host, state, and deadline. Reviewer entries include job, host, and age
+  in seconds. Reviewer jobs active for more than 15 minutes appear in
+  `overdue_reviewer` and permit a restart if there are no other blockers.
+  A reviewer without a start timestamp blocks and has a null age. Exit 1
+  means the gate could not read the hub, including a hub version that lacks
+  the API. Exit 2 means invalid usage. The command uses `PANEWIRE_HUB_URL`,
+  `PANEWIRE_HUB_TOKEN_ENV`, and optional `PANEWIRE_HUB_CF_ENV`.
+
+  The read is a point-in-time check. A newly accepted spawn or a reviewer
+  first reported after the check can race the stop. A node still unwinding a
+  spawn past its hub deadline is outside this check, as are launches through
+  the legacy direct-spawn endpoint, which has no durable operation row.
+
+- H5 writes the MySQL dump before stopping the hub.
+
+  ```sh
+  hk-infisical run /panewire-hub -- bash ~/panewire-hub/bin/pw-hub-mysqldump.sh "$out"
+  ```
+
+- H6 restores the installed candidate's SELinux file context.
+
+  ```sh
+  restorecon "$candidate"
+  ```
