@@ -347,9 +347,10 @@ func checkReleaseGate(raw []byte) error {
 			Actions  string `yaml:"actions"`
 		} `yaml:"permissions"`
 		Jobs map[string]struct {
-			If    string    `yaml:"if"`
-			Needs needsList `yaml:"needs"`
-			Steps []struct {
+			If      string            `yaml:"if"`
+			Needs   needsList         `yaml:"needs"`
+			Outputs map[string]string `yaml:"outputs"`
+			Steps   []struct {
 				Env map[string]string `yaml:"env"`
 				Run string            `yaml:"run"`
 			} `yaml:"steps"`
@@ -378,6 +379,9 @@ func checkReleaseGate(raw []byte) error {
 	if gateEnv["CONTEXT"] != "${{ vars.PANEWIRE_RELEASE_GATE_CONTEXT || 'ci-ok' }}" {
 		return fmt.Errorf("the gate context must default to ci-ok and be switchable: %q", gateEnv["CONTEXT"])
 	}
+	if wf.Jobs["gate"].Outputs["reuse_ci_tests"] != "${{ steps.main-stage.outputs.reuse_ci_tests }}" {
+		return errors.New("the gate must expose its verified main-CI test-reuse result")
+	}
 	for _, want := range []string{
 		"gate_read() {",
 		"check-runs?check_name=",
@@ -389,11 +393,35 @@ func checkReleaseGate(raw []byte) error {
 		`select(.status != "completed" and .created_at >= env.SINCE)`,
 		`[ "$rescue_runs" = "0" ]`,
 		"final=$(gate_read)",
+		"reuse_ci_tests=false",
+		"/actions/runs/([0-9]+)/job/",
+		"actions/runs/${run_id}",
+		`if [ "$CONTEXT" = "ci-ok" ] && [[ "$details" =~`,
+		".github/workflows/ci.yml",
+		`[ "$run_event" = "push" ]`,
+		`[ "$run_branch" = "main" ]`,
+		`[ "$run_sha" = "$SHA" ]`,
+		`[ "$run_conclusion" = "success" ]`,
+		`echo "success check run verified"; return 0`,
+		`"success check run verified") reuse_ci_tests=true ;;`,
+		"reuse_ci_tests=$reuse_ci_tests",
 		"SECONDS",
 		"sleep 30",
 	} {
 		if !strings.Contains(gateRun, want) {
 			return fmt.Errorf("the release gate is missing required check or loop element %q", want)
+		}
+	}
+	for _, want := range []string{
+		`[ "$run_name" = "CI" ]`,
+		`[ "$run_path" = ".github/workflows/ci.yml" ]`,
+		`[ "$run_event" = "push" ]`,
+		`[ "$run_branch" = "main" ]`,
+		`[ "$run_sha" = "$SHA" ]`,
+		`[ "$run_conclusion" = "success" ]`,
+	} {
+		if !strings.Contains(gateRun, want) {
+			return fmt.Errorf("the test-reuse evidence check is missing %q", want)
 		}
 	}
 	// An empty or failed probe read must never count as a definite zero.
@@ -405,10 +433,25 @@ func checkReleaseGate(raw []byte) error {
 			return fmt.Errorf("release job %s does not wait for the gate", job)
 		}
 	}
-	for _, job := range []string{"build", "test"} {
-		if !strings.Contains(wf.Jobs[job].If, "needs.gate.result == 'skipped'") {
-			return fmt.Errorf("release job %s must still run when the gate is skipped", job)
+	if !strings.Contains(wf.Jobs["build"].If, "needs.gate.result == 'skipped'") {
+		return errors.New("release job build must still run when the gate is skipped")
+	}
+	for _, job := range []string{"test", "test-shard"} {
+		if !strings.Contains(wf.Jobs[job].If, "needs.gate.outputs.reuse_ci_tests != 'true'") {
+			return fmt.Errorf("release job %s must run without verified main-CI evidence", job)
 		}
+	}
+	publish := wf.Jobs["publish"]
+	for _, job := range []string{"gate", "build", "test", "test-shard"} {
+		if !slices.Contains(publish.Needs, job) {
+			return fmt.Errorf("release publish must inspect %s", job)
+		}
+	}
+	if !strings.Contains(publish.If, "!cancelled()") ||
+		!strings.Contains(publish.If, "needs.gate.outputs.reuse_ci_tests == 'true'") ||
+		!strings.Contains(publish.If, "needs.test.result == 'success'") ||
+		!strings.Contains(publish.If, "needs.test-shard.result == 'success'") {
+		return errors.New("release publish must stop on cancellation and reuse only verified main-CI evidence or require both fallback tests")
 	}
 	return nil
 }
@@ -452,9 +495,9 @@ func TestReleaseGateCancelledMutantsFail(t *testing.T) {
 			repl:   `"completed something_else "*)`,
 		},
 		{
-			name:   "drop CONTEXT=ci-ok condition",
-			target: `[ "$CONTEXT" = "ci-ok" ] && `,
-			repl:   "",
+			name:   "drop test-reuse CONTEXT=ci-ok condition",
+			target: `if [ "$CONTEXT" = "ci-ok" ] && [[ "$details" =~`,
+			repl:   `if true && [[ "$details" =~`,
 		},
 		{
 			name:   "drop rescue-run zero check",

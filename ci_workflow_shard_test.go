@@ -152,6 +152,51 @@ func TestPostAndReleaseShardsCoverEveryRootTest(t *testing.T) {
 	}
 }
 
+// TestReleaseReusesMainCIAndRequiresFallbackTests pins both release paths:
+// ci-ok for the same SHA makes the two release test jobs unnecessary, while
+// any other gate outcome requires both jobs before publish can proceed.
+func TestReleaseReusesMainCIAndRequiresFallbackTests(t *testing.T) {
+	jobs := readWorkflowJobs(t, ".github/workflows/release.yml")
+	for _, name := range []string{"test", "test-shard"} {
+		job := jobs[name]
+		if !strings.Contains(job.If, "!cancelled()") ||
+			!strings.Contains(job.If, "needs.gate.outputs.reuse_ci_tests != 'true'") {
+			t.Errorf("%s must run when verified main-CI evidence is absent, including a skipped gate: %s", name, job.If)
+		}
+	}
+
+	publish := jobs["publish"]
+	for _, need := range []string{"gate", "build", "test", "test-shard"} {
+		if !slices.Contains(publish.Needs, need) {
+			t.Errorf("publish must list %s so the fallback path can inspect its result", need)
+		}
+	}
+	if !strings.Contains(publish.If, "!cancelled()") ||
+		!strings.Contains(publish.If, "needs.gate.result != 'failure'") ||
+		!strings.Contains(publish.If, "needs.build.result == 'success'") {
+		t.Fatalf("publish must evaluate skipped dependencies and require a successful gate/build: %s", publish.If)
+	}
+	combinedPath := "(needs.gate.outputs.reuse_ci_tests == 'true' || (needs.test.result == 'success' && needs.test-shard.result == 'success'))"
+	if !strings.Contains(publish.If, combinedPath) {
+		t.Fatalf("publish must use verified ci-ok evidence OR require both fallback test jobs: %s", publish.If)
+	}
+	for _, tc := range []struct {
+		name                            string
+		reuse, test, shard, wantPublish bool
+	}{
+		{"verified main CI; release tests skipped", true, false, false, true},
+		{"gate skipped; both tests pass", false, true, true, true},
+		{"gate skipped; test fails", false, false, true, false},
+		{"gate skipped; shard fails", false, true, false, false},
+		{"gate skipped; both tests skipped", false, false, false, false},
+	} {
+		got := tc.reuse || (tc.test && tc.shard)
+		if got != tc.wantPublish {
+			t.Errorf("publish outcome for %s = %t, want %t", tc.name, got, tc.wantPublish)
+		}
+	}
+}
+
 // shardSpecsCoverRootTests proves that the shard specs (INDEX/TOTAL) run every
 // top-level test of the root package exactly once. It asks
 // scripts/ci-test-shard.sh for each spec's -run pattern in dry-run mode, so
