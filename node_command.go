@@ -82,7 +82,7 @@ func knownNodeCommandOp(op string) bool {
 		nodeCommandWorktreeInspect, nodeCommandWorktreeList, nodeCommandWorktreePrepare, nodeCommandWorktreeRemove,
 		nodeCommandQuotaRefresh, nodeCommandJobDone, nodeCommandJobResult, nodeCommandJobMarkLost, nodeCommandPRStatus, nodeCommandJobClose, nodeCommandJobReap,
 		nodeCommandCheckoutPull, nodeCommandPaneSweep, nodeCommandPaneCloseOp, nodeCommandPaneCloseStatus, nodeCommandPaneCloseRelease,
-		nodeCommandCheckoutSweep, nodeCommandHandoverCheck, nodeCommandHandoverSnapshot, nodeCommandLadderClose, nodeCommandLadderFence, nodeCommandArtifactInstall:
+		nodeCommandCheckoutSweep, nodeCommandHandoverCheck, nodeCommandHandoverSnapshot, nodeCommandLadderClose, nodeCommandLadderFence, nodeCommandArtifactInstall, nodeCommandReleaseOrder:
 		return true
 	}
 	return false
@@ -529,6 +529,9 @@ func decodeNodeCommandArgs(op string, raw json.RawMessage) (any, bool) {
 }
 
 func parseNodeCommandArgs(op string, raw json.RawMessage) (any, bool) {
+	if op == nodeCommandReleaseOrder {
+		return parseReleaseCommandArgs(raw)
+	}
 	names, known := nodeCommandArgFields[op]
 	optionalKind := op == nodeCommandPaneRead && nodeCommandHasFields(raw, append(append([]string(nil), names...), "kind"))
 	optionalRemove := op == nodeCommandWorktreeRemove && nodeWorktreeRemoveFields(raw)
@@ -683,6 +686,8 @@ func canonicalNodeCommandResult(op string, raw json.RawMessage) (json.RawMessage
 	var target any
 	valid := false
 	switch op {
+	case nodeCommandReleaseOrder:
+		target, valid = parseReleaseCommandResult(raw)
 	case nodeCommandArtifactInstall:
 		var result artifactReport
 		valid = decodeNodeCommandStrict(raw, &result) && validArtifactReport(result)
@@ -1127,6 +1132,8 @@ func (client *HubClient) runNodeCommand(ctx context.Context, op string, raw json
 		return nil, "invalid_args"
 	}
 	switch args := decoded.(type) {
+	case releaseCommandArgs:
+		return client.runReleaseCommand(ctx, args)
 	case artifactInstallArgs:
 		report := client.installArtifact(ctx, args)
 		// Older hubs decode command replies strictly. Send history in the

@@ -1686,3 +1686,25 @@ directory exists. It is omitted when the node has no store attached or predates
 the field; a caller reads that as unknown, never as 0. The hub's pool sweep
 counts it against the one-resume limit and reads unknown as one resume taken
 ([quota-stop.md](quota-stop.md#an-exhausted-pool)).
+
+## Node release order
+
+The authenticated hub sends `node.release.order` only to nodes advertising
+`node_release_v1`. The `NodeReleaseOrder` binds the machine, release tag,
+platform, SHA-256 digest, generation, and attempt. The public node-command
+endpoint refuses this operation. The Git `artifact.install` command keeps its
+own wire format.
+
+The release order is disabled by default on both sides. PREPARE stages the
+candidate and predecessor after checking release evidence and preparation
+gates. A GRANT or STATUS for a staged attempt seals `node.release.deferred`
+once the node proves the incumbent selector. The production hub has no
+commit provider for issuing new orders.
+
+A node replays a durable disposition after a reconnect or acceptance
+switch-off. Only sealed `refused`, `deferred`, and `current` receipts can
+settle the permit. The hub queues release events before freeing the permit
+and replays pending events after a restart. Consumers deduplicate publication
+retries by attempt and event ID. See the
+[configuration and enrollment prerequisites](config.md#node-release-activation)
+and the [split decision](hk:doc/decisions/2026-12-02/pw-7870-split-at-grant).

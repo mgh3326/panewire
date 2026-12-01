@@ -2891,3 +2891,38 @@ too, the pane is already running, so the spawn still commits, but it says so:
 - The exit status is 0, unless `PANEWIRE_LANE_STRICT=1` is set: then it is 82.
   A success receipt (`landed=yes`) is authoritative even with exit 82; do not
   spawn again.
+
+## Node release activation
+
+This slice stages a verified release and records the outcome of preparation.
+A grant for a staged attempt records a deferral after confirming that the
+incumbent is selected. Live activation requires the later handoff slice
+(hk 7971).
+
+- `PANEWIRE_HUB_RELEASE_CONFIG` points to an absolute, mode-0600 JSON file.
+  `issue` defaults to `false`. `permit_dir` is the hub's private durable
+  directory for the fleet-wide permit. Optional `nodes` maps a primary
+  machine ID to its `platform` and complete `machines` roster. Keep issuing
+  off until Shiftgate provides the release-bound final success signal after
+  hk 7813. The production order pass currently has no commit provider.
+- `PANEWIRE_NODE_RELEASE_CONFIG` points to an absolute, mode-0600 JSON file.
+  `accept` defaults to `false`. Retain the profile and its `store` path when
+  turning acceptance off so a staged attempt can settle.
+
+The private `store` contains a `current` symlink to the incumbent executable
+in the same tree. Preparation reads that selector and records a verified
+predecessor copy. An acceptance profile names the staged executable's trusted
+`origin`, the incumbent `compatible_tags`, and an absolute `supervisor` path
+reserved for the later handoff slice. The `services` roster identifies every
+instance sharing the executable by exact `manager`, `scope`, `name`, and
+authenticated `machine`, with absolute `jobs`, `journal`, and `socket` paths.
+Preparation verifies incumbent service identity and readiness.
+
+Withdraw the complete roster from placement and finish the
+[close-ops rollback drain](node-commands.md) before preparation. The private
+`snapshot` and `close_ops_proof` JSON files bind `machine` and `at`. The close
+proof also records the complete sorted comma-separated `machines` roster
+and `settled: true` after checking hub inventory.
+
+See the [split decision](hk:doc/decisions/2026-12-02/pw-7870-split-at-grant)
+and the [activation consult](hk:doc/reports/consult-7676-split/sha256/2935de4afe9eeb96f015aea23d08d9425b2248e549faff4e01483269923e20ff.md).

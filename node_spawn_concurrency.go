@@ -83,6 +83,7 @@ func (client *HubClient) helloCapabilities(base []string) []string {
 	if len(base) == 0 {
 		return base
 	}
+	base = client.releaseHelloCapabilities(base)
 	if len(client.artifacts) > 0 {
 		base = append(append([]string(nil), base...), artifactInstallCapability)
 	}
