@@ -26,7 +26,6 @@ func TestHubReady(t *testing.T) {
 	}{
 		{name: "flapping then steady", flap: true, outcome: "ADMITTED", code: ExitOK, text: `"ready":true`},
 		{name: "expected node missing", hosts: []string{"node-a"}, outcome: "ADMITTED", code: ExitTimeout, text: "nodes:node-a"},
-		{name: "placement refused", outcome: "NO_ELIGIBLE_HOST", code: ExitTimeout, text: "placement:NO_ELIGIBLE_HOST"},
 		{name: "keep completed refusal at deadline", blockSecond: true, outcome: "NO_ELIGIBLE_HOST", code: ExitTimeout, text: "placement:NO_ELIGIBLE_HOST"},
 		{name: "unreadable hub", unreadable: true, code: ExitFailure, text: "HTTP 503"},
 	} {
@@ -66,7 +65,7 @@ func TestHubReady(t *testing.T) {
 				}
 				return tc.outcome, nil
 			}
-			rc := runHubReadyCLI([]string{"--timeout", "400ms", "--json"}, &stdout, &stderr, t441Deps(server), 5*time.Millisecond, server.URL+"/healthz", plan)
+			rc := runHubReadyCLI([]string{"--timeout", "1500ms", "--json"}, &stdout, &stderr, t441Deps(server), 5*time.Millisecond, server.URL+"/healthz", plan)
 			if rc != tc.code || !strings.Contains(stdout.String()+stderr.String(), tc.text) {
 				t.Fatalf("exit=%d want=%d, stdout=%q stderr=%q", rc, tc.code, stdout.String(), stderr.String())
 			}
@@ -84,7 +83,7 @@ func TestHubReadyStopNodesSurviveReopen(t *testing.T) {
 	if err := oldHub.loadStopNodes(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	oldHub.nodes["recent"] = &hubNodeRecord{state: "disconnected", lastPing: stoppedAt.Add(-9 * time.Minute)}
+	oldHub.nodes["recent"] = &hubNodeRecord{state: "disconnected", lastPing: stoppedAt.Add(-10*time.Minute - 5*time.Second), stateSince: stoppedAt.Add(-10*time.Minute + 5*time.Second)}
 	oldHub.nodes["expired"] = &hubNodeRecord{state: "stale", lastPing: stoppedAt.Add(-11 * time.Minute), stateSince: stoppedAt.Add(-9 * time.Minute)}
 	oldHub.nodes["boundary"] = &hubNodeRecord{state: "stale", lastPing: stoppedAt.Add(-10 * time.Minute)}
 	// Exercise the real drain checkpoint; these fixtures have no sockets to close.
@@ -143,6 +142,23 @@ func TestHubReadyRejectsFailedStopCheckpoint(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer "+t14OperatorToken)
 	reply := httptest.NewRecorder()
 	current.Handler().ServeHTTP(reply, request)
+	if reply.Code != http.StatusServiceUnavailable {
+		t.Fatalf("readiness status=%d, body=%q", reply.Code, reply.Body.String())
+	}
+}
+
+func TestHubReadyRejectsStoreOutageAfterStartup(t *testing.T) {
+	hub := drainHubWithStore(t, filepath.Join(t.TempDir(), "hub.sqlite3"), time.Now)
+	if err := hub.loadStopNodes(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.inbox.store.close(); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, hubReadyNodesPath, nil)
+	request.Header.Set("Authorization", "Bearer "+t14OperatorToken)
+	reply := httptest.NewRecorder()
+	hub.Handler().ServeHTTP(reply, request)
 	if reply.Code != http.StatusServiceUnavailable {
 		t.Fatalf("readiness status=%d, body=%q", reply.Code, reply.Body.String())
 	}

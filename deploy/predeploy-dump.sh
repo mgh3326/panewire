@@ -21,7 +21,7 @@ trap 'exit 1' HUP INT TERM
 sync_file() {
     if [[ $(uname -s) == Darwin ]]; then
         # macOS sync(8) has no per-file mode. IO::Handle::sync calls fsync(2).
-        perl -MIO::Handle -e 'open my $fh, "+<", $ARGV[0] or die $!; defined($fh->sync) or die $!;' "$1"
+        perl -MIO::Handle -MFcntl=O_RDONLY -e 'sysopen my $fh, $ARGV[0], O_RDONLY or die $!; defined($fh->sync) or die $!;' "$1"
     else
         sync -- "$1"
     fi
@@ -53,4 +53,4 @@ fi
 if [[ -f $inbox_tmp ]]; then
     mv -f -- "$inbox_tmp" "$inbox.pre-$tag" || exit 1
 fi
-mv -f -- "$dump_tmp" "$dump" && [[ -f $dump && -s $dump ]]
+mv -f -- "$dump_tmp" "$dump" && [[ -f $dump && -s $dump ]] && sync_file var || exit 1

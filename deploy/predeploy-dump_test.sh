@@ -81,4 +81,26 @@ with sqlite3.connect("var/hub-inbox.sqlite3") as db:
     with sqlite3.connect("var/hub-inbox.sqlite3.pre-v1.2.3") as backup:
         assert backup.execute("SELECT count(*) FROM inbox WHERE message='committed in WAL only'").fetchone() == (1,)
 PYWAL
+# Force only the final directory sync to fail on macOS and Linux.
+mkdir "$HOME/sync-failure"
+export REAL_SYNC REAL_PERL
+REAL_SYNC=$(command -v sync)
+REAL_PERL=$(command -v perl || true)
+for tool in sync perl; do
+    cat > "$HOME/sync-failure/$tool" <<'FAKE'
+#!/usr/bin/env bash
+for last; do :; done
+if [[ $last == var ]]; then
+    : > "$HOME/directory-sync-attempted"
+    exit 91
+fi
+case ${0##*/} in
+    sync) exec "$REAL_SYNC" "$@" ;;
+    perl) exec "$REAL_PERL" "$@" ;;
+esac
+FAKE
+    chmod +x "$HOME/sync-failure/$tool"
+done
+PATH="$HOME/sync-failure:$PATH" FAKE_DUMP_BYTES=sync-failed check 1 v1.2.3
+[[ -f $HOME/directory-sync-attempted ]]
 printf '%s\n' 'predeploy-dump tests passed'

@@ -79,7 +79,9 @@ sees the `503 hub_draining` answer once per attempt.
 
 On oci, configure these hooks for the `opc` user with the host's panewire
 credentials. Shiftgate replaces `{candidate}` with the absolute path of the
-versioned binary and `{tag}` with the release tag.
+versioned binary and `{tag}` with the release tag. In the YAML below, replace
+`/<opc-home>` with the absolute home directory of the deployment user before
+installing the configuration.
 
 Bootstrap with a release that supports `hub ready` before enabling these
 hooks. Shiftgate runs the same readiness hook after restoring the previous
@@ -92,9 +94,9 @@ preflight:
   - ["{candidate}", "plan", "--grade", "B", "--t", "T2", "--role", "implementer", "--json"]
 gate: ["/usr/local/bin/panewire", "hub", "restart-gate", "--json"]
 before_start:
-  - ["/home/opc/panewire-hub/bin/predeploy-dump.sh", "{tag}"]
+  - ["/<opc-home>/panewire-hub/bin/predeploy-dump.sh", "{tag}"]
 ready: ["/usr/local/bin/panewire", "hub", "ready", "--timeout", "3m"]
-after_ready: ["/home/opc/panewire-hub/bin/postdeploy-errors.sh", "{tag}"]
+after_ready: ["/<opc-home>/panewire-hub/bin/postdeploy-errors.sh", "{tag}"]
 health: ["/usr/bin/curl", "-fsS", "http://127.0.0.1:9377/healthz"]
 ```
 
@@ -134,7 +136,7 @@ health: ["/usr/bin/curl", "-fsS", "http://127.0.0.1:9377/healthz"]
   and before the health window begins. The hook waits 20 seconds, then counts
   journal lines containing ` ERROR ` since the current `panewire-hub` activation.
   It appends the count, release tag, and UTC observation time to
-  `/home/opc/panewire-hub/var/postdeploy-errors.log`. The `opc` user needs
+  `~/panewire-hub/var/postdeploy-errors.log`. The `opc` user needs
   read access to the unit journal. Any recorded count returns exit 0.
   A journal read or log write failure surfaces as a shiftgate warning.
 

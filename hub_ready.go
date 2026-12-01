@@ -35,6 +35,21 @@ func (h *HubServer) saveStopNodes() error {
 	seen := make(map[string]time.Time, len(h.nodes))
 	for machine, record := range h.nodes {
 		lastSeen := record.lastPing
+		if !lastSeen.IsZero() {
+			// A connected interval ends at stop, disconnect, or the
+			// freshness deadline, whichever applies first.
+			end := now
+			if record.state != "connected" {
+				end = record.stateSince
+			}
+			freshUntil := record.lastPing.Add(h.staleAfter)
+			if freshUntil.Before(end) {
+				end = freshUntil
+			}
+			if end.After(lastSeen) {
+				lastSeen = end
+			}
+		}
 		if !lastSeen.Before(now.Add(-hubReadyNodeWindow)) && !lastSeen.After(now) {
 			seen[machine] = lastSeen
 		}
@@ -68,7 +83,7 @@ func (h *HubServer) handleReadyNodes(w http.ResponseWriter, r *http.Request) {
 		hubUnauthorized(w)
 		return
 	}
-	if !h.stopNodesValid {
+	if !h.stopNodesValid || h.inbox == nil || !h.inbox.store.stopNodesReadable(r.Context()) {
 		http.Error(w, "stop nodes unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -84,6 +99,14 @@ func (h *HubServer) handleReadyNodes(w http.ResponseWriter, r *http.Request) {
 	h.mu.Unlock()
 	sort.Strings(missing)
 	writeJSON(w, http.StatusOK, hubReadyNodes{Missing: missing})
+}
+
+// stopNodesReadable checks the same store the startup cohort came from.
+func (s *laneInboxStore) stopNodesReadable(parent context.Context) bool {
+	ctx, cancel := s.op(parent)
+	defer cancel()
+	var marker int64
+	return s.db.QueryRowContext(ctx, "SELECT last_seen FROM hub_stop_nodes WHERE machine_id = ''").Scan(&marker) == nil
 }
 
 // loadStopNodes consumes the previous checkpoint and records this instance as
