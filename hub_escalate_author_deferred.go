@@ -33,12 +33,13 @@ const (
 	// the node writer wrote it).
 	ladderPromptInFlight = time.Minute
 
-	deferReasonBusy        = "busy"
-	deferReasonDirty       = "dirty"
-	deferReasonUnpushed    = "unpushed"
-	deferReasonWaiting     = "waiting"
-	deferReasonPaneChanged = "pane_changed"
-	deferReasonPlacement   = "placement"
+	deferReasonBusy         = "busy"
+	deferReasonDirty        = "dirty"
+	deferReasonUnpushed     = "unpushed"
+	deferReasonWaiting      = "waiting"
+	deferReasonPaneChanged  = "pane_changed"
+	deferReasonPlacement    = "placement"
+	deferReasonStageExpired = "stage_expired"
 
 	// deferredCode is the result code of an owed step (rc 124, pending).
 	deferredCode = "deferred"
@@ -177,8 +178,8 @@ func (h *HubServer) escalateAuthorOwed(ctx context.Context, request hubEscalateA
 	step := deferral.Request
 	if !placing {
 		step = request
-		if h.now().UnixMilli()-deferral.FirstMS >= escalateDeferWindow.Milliseconds() {
-			return h.endLadderDeferral(ctx, deferral, deferredExpiredCode, "the deferred step lapsed 24 h after its first call; last reason "+deferral.Reason)
+		if deferral.windowElapsed(h.now()) {
+			return h.expireLadderDeferral(ctx, deferral)
 		}
 		if request.Round < deferral.Round {
 			return h.escalateAuthorRefusal(ctx, request, owner, deferredSupersededCode, fmt.Sprintf("round %d of this PR is already owed", deferral.Round), false)
@@ -244,6 +245,9 @@ func (h *HubServer) ladderStepSuccessor(ctx context.Context, request hubEscalate
 func (h *HubServer) settleOwedStep(ctx context.Context, deferral ladderDeferral, result hubEscalateAuthorResult) (hubEscalateAuthorResult, error) {
 	request := deferral.Request
 	switch {
+	case result.Code == deferredCode && result.Reason == deferReasonStageExpired && deferral.windowElapsed(h.now()):
+		deferral.Reason = result.Reason
+		return h.expireLadderDeferral(ctx, deferral)
 	case result.Code == deferredCode || result.Code == "pending":
 		return result, nil
 	case result.Code == "", result.AuthorEnded, result.Code == "parent_ended", result.Code == "rebind_unconfirmed":
@@ -340,6 +344,14 @@ func deferReasonForClose(verdict ladderVerdict) (string, bool) {
 		return deferReasonPaneChanged, true
 	}
 	return "", false
+}
+
+func (deferral ladderDeferral) windowElapsed(now time.Time) bool {
+	return now.UnixMilli()-deferral.FirstMS >= escalateDeferWindow.Milliseconds()
+}
+
+func (h *HubServer) expireLadderDeferral(ctx context.Context, deferral ladderDeferral) (hubEscalateAuthorResult, error) {
+	return h.endLadderDeferral(ctx, deferral, deferredExpiredCode, "the deferred step lapsed 24 h after its first call; last reason "+deferral.Reason)
 }
 
 // endLadderDeferral ends an owed step unlanded. The end is written first, as a

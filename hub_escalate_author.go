@@ -450,6 +450,9 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			return h.deferLadderStep(ctx, request, reason, holder, prompt)
 		}
 		if h.now().After(prior.Deadline) {
+			if owed {
+				return deferCancel(deferReasonStageExpired, false)
+			}
 			return cancel("staged_expired", "the staged step expired while the author remained present")
 		}
 		if !validNodeCommandPath(probe.row.Cwd) {
@@ -782,13 +785,28 @@ func (h *HubServer) expireStagedLadderSteps(ctx context.Context) {
 			h.activateExpiredLadderStage(ctx, app, task, id.Parent, taskID, roleKey)
 			continue
 		}
+		var probe heldProbe
+		if state == "completed" || state == "claimed" || state == "spawned" {
+			probe = h.probeHeldPane(ctx, spawnHolderHost(holder), holder.Outcome.Pane, heldAgentName(holder, record))
+		}
+		if probe.state == heldPanePresent {
+			// Let the deferred sweep withdraw the matching owed stage and
+			// settle its original window through the same path as a call.
+			deferral, owed, err := h.inbox.store.ladderDeferralFor(ctx, taskID, id.PR)
+			if err != nil {
+				h.logger.Warn("could not check whether the expired stage is owed", "task", taskID, "pr", id.PR, "error", err)
+				continue
+			}
+			if owed && deferral.State == ladderDeferralWaiting && deferral.Job == id.Parent && deferral.Round == id.Round {
+				continue
+			}
+		}
 		request := hubEscalateAuthorRequest{Job: id.Parent, Round: id.Round, PR: id.PR}
 		if state == "completed" {
 			// A completed record says nothing of the pane: the author may still
 			// be fixing the PR (hk 5521). Only a probe that finds the pane gone
 			// makes the predecessor's end independent; a pane still there is an
 			// author the expired stage never touched, which cancels the stage.
-			probe := h.probeHeldPane(ctx, spawnHolderHost(holder), holder.Outcome.Pane, heldAgentName(holder, record))
 			action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: task, cancel: probe.state == heldPanePresent})
 			if err != nil || action == ladderKeep {
 				continue
@@ -824,7 +842,7 @@ func (h *HubServer) expireStagedLadderSteps(ctx context.Context) {
 		if state != "claimed" && state != "spawned" {
 			continue
 		}
-		if h.probeHeldPane(ctx, spawnHolderHost(holder), holder.Outcome.Pane, heldAgentName(holder, record)).state != heldPanePresent {
+		if probe.state != heldPanePresent {
 			continue
 		}
 		if kept, err := h.withdrawStage(ctx, task.Request.RequestID, holder.Request.RequestID, roleKey); err != nil || kept {

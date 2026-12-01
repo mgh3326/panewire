@@ -355,8 +355,8 @@ without that token keeps mergewake's own bound.
 
 - **Not staged.** An owed request holds no successor and no reservation. The
   author keeps its role while the step is owed. A deferral that happens after a
-  stage was built withdraws it first, which restores the role. The staged
-  deadline (`staged_expired`) therefore never applies to an owed step.
+  stage was built withdraws it first, which restores the role.
+  An expired stage returns to owed with reason `stage_expired` and the original `expires_at` while the window remains open.
 - **Window.** 24 h after the first call for the (task, PR). A later round for
   the same PR replaces the owed request (the step runs once per PR), but keeps
   the window, so repeats cannot extend it. An earlier round is refused with

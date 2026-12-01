@@ -583,3 +583,79 @@ func TestEscalateAuthorDeferredPromptInFlightIsNotQueuedAgain(t *testing.T) {
 	f.sweep(t, nil)
 	eventually(t, 2*time.Second, "the commit-and-push line after the window", func() bool { return f.queuedPrompts() == 1 })
 }
+
+func TestEscalateAuthorDeferredExpiredStage(t *testing.T) {
+	for _, mode := range []string{"call", "sweep", "window"} {
+		t.Run(mode, func(t *testing.T) {
+			f, clock := deferFixture(t)
+			f.update(func() { f.paneStatus = "working" })
+			first := f.call(t, 0)
+			if first.Code != "deferred" {
+				t.Fatalf("setup: want a deferred step, got %+v", first)
+			}
+			before, _ := f.owed(t)
+			f.update(func() { f.paneStatus = "" })
+			next, _, _ := escalateAuthorJob(f.job)
+			request := f.request()
+			holder, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job)
+			if err != nil {
+				t.Fatal(err)
+			}
+			successor, err := escalateAuthorSubmission(holder.Request, request, next)
+			if err != nil {
+				t.Fatal(err)
+			}
+			successor.LadderStep = &fleet.LadderStepIdentity{Parent: f.job, Round: request.Round, PR: request.PR, Profile: request.Profile, Effort: request.Effort}
+			stage, _, err := f.hub.inbox.store.claimSpawnReplacing(t.Context(), successor, next, "parent", clock.Now(), holder.Request.RequestID, "42:implementer", "staged", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "window" {
+				clock.Advance(time.UnixMilli(before.FirstMS).Add(24 * time.Hour).Sub(clock.Now()))
+			} else {
+				clock.Advance(stage.Deadline.Sub(clock.Now()) + time.Second)
+			}
+
+			switch mode {
+			case "sweep":
+				f.hub.expireStagedLadderSteps(t.Context())
+				f.sweep(t, nil)
+			case "window":
+				if got := f.call(t, 0); got.Code != "deferred_expired" || got.AuthorEnded {
+					t.Fatalf("at the window end, want deferred_expired, got %+v", got)
+				}
+			default:
+				if got := f.call(t, 0); got.Code != "deferred" || got.Reason != "stage_expired" || got.ExpiresAt != first.ExpiresAt || got.AuthorEnded {
+					t.Fatalf("want deferred stage_expired with expires_at %s, got %+v", first.ExpiresAt, got)
+				}
+			}
+
+			_, job, _, err := f.hub.inbox.store.spawnRoleOwner(t.Context(), "42:implementer")
+			if err != nil || job != f.job {
+				t.Fatalf("role must be restored to %s, got %q err=%v", f.job, job, err)
+			}
+			if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next); err == nil {
+				t.Fatal("the expired stage remains")
+			}
+			if mode == "window" {
+				f.sweep(t, nil)
+				if got := f.call(t, 0); got.Code != "deferred_expired" {
+					t.Fatalf("a clean idle after expiry must stay expired, got %+v", got)
+				}
+				return
+			}
+			after, found := f.owed(t)
+			if !found || after.State != ladderDeferralWaiting || after.Reason != "stage_expired" || after.FirstMS != before.FirstMS {
+				t.Fatalf("want the original window with reason stage_expired, got %+v", after)
+			}
+			if texts := f.infoTexts(); len(texts) != 0 {
+				t.Fatalf("stage expiry files no final event, got %q", texts)
+			}
+
+			f.sweep(t, &placedAnywhere)
+			if got := f.call(t, 0); got.Code != "" || got.Job != next {
+				t.Fatalf("the next clean idle must land %s, got %+v", next, got)
+			}
+		})
+	}
+}
