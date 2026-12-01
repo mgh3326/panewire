@@ -99,25 +99,26 @@ const (
 	ladderDispatchExpired
 )
 
-// closeStepLadder saves the screen and checks the deadlines before freezing
-// the binding on the stage and sending the close.
+// closeStepLadder saves the screen, freezes the binding, and sends the close.
+// An owed stage's first binding is saved only while its deadlines allow it.
 func (h *HubServer) closeStepLadder(ctx context.Context, holder hubSpawnTask, name string, row nodeAgentRow, stage hubSpawnTask, bound fleet.LadderCloseBinding, deferral *ladderDeferral) (ladderVerdict, ladderDispatch) {
 	captured := h.captureHeldPane(ctx, bound.Node, name, row)
-	now := h.now()
-	if deferral.unboundStageExpired(stage, now) {
-		return ladderVerdict{}, ladderDispatchExpired
+	var expired func() bool
+	if deferral != nil && stagedLadderClose(stage) == nil {
+		expired = func() bool { return deferral.unboundStageExpired(stage, h.now()) }
+		if expired() {
+			return ladderVerdict{}, ladderDispatchExpired
+		}
 	}
 	if !captured {
 		return ladderVerdict{state: nodeLadderRefused, reason: "capture_failed", answered: true}, ladderDispatchVerdict
 	}
-	stored, err := h.inbox.store.bindStagedClose(ctx, stage.Request.RequestID, bound)
+	stored, err := h.inbox.store.bindStagedCloseBeforeExpiry(ctx, stage.Request.RequestID, bound, expired)
+	if errors.Is(err, errStagedCloseExpired) {
+		return ladderVerdict{}, ladderDispatchExpired
+	}
 	if err != nil || stored.Protocol != fleet.LadderCloseProtocolV1 {
 		return ladderVerdict{}, ladderDispatchRetry
-	}
-	// A newly saved binding is still unsent. The caller holds ladderMu
-	// and can withdraw this stage without fencing that unused request.
-	if stored == bound && deferral.unboundStageExpired(stage, h.now()) {
-		return ladderVerdict{}, ladderDispatchExpired
 	}
 	return h.askLadderClose(ctx, holder.Job, stored), ladderDispatchVerdict
 }

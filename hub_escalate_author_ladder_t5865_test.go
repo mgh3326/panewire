@@ -309,7 +309,7 @@ func TestEscalateAuthorLadderCloseRequiresAvailableOwnership(t *testing.T) {
 }
 
 func TestEscalateAuthorDeferredDeadlineWhileSavingFirstBinding(t *testing.T) {
-	for _, limit := range []string{"stage", "owed window"} {
+	for _, limit := range []string{"stage", "owed window", "owed window with rollback"} {
 		t.Run(limit, func(t *testing.T) {
 			f := newLadderCloseFixture(t, "pw-task-expired-bind", true)
 			clock := newDeferClock()
@@ -323,12 +323,17 @@ func TestEscalateAuthorDeferredDeadlineWhileSavingFirstBinding(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if limit == "owed window" {
+			if limit != "stage" {
 				clock.Advance(deadline.Sub(clock.Now()) - time.Second)
 			}
 			f.update(func() { f.paneStatus = "" })
 
 			db := f.hub.inbox.store.db
+			if limit == "owed window with rollback" {
+				if _, err := db.Exec(`CREATE TRIGGER reject_expiry_reason BEFORE UPDATE ON ladder_deferred_steps WHEN NEW.reason = 'stage_expired' BEGIN SELECT RAISE(ABORT, 'expiry write failed'); END`); err != nil {
+					t.Fatal(err)
+				}
+			}
 			type bindWait struct {
 				conn      *sql.Conn
 				waitCount int64
@@ -381,14 +386,31 @@ func TestEscalateAuthorDeferredDeadlineWhileSavingFirstBinding(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("the escalation did not settle after the binding write")
 			}
-			if err := <-callErr; err != nil {
+			err = <-callErr
+			if limit == "owed window with rollback" {
+				if err == nil {
+					t.Fatal("the expiry withdrawal must roll back")
+				}
+				stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1")
+				if err != nil || stage.Status != "staged" || !clock.Now().Before(stage.Deadline) {
+					t.Fatalf("the stage must remain inside its own deadline, got %+v err=%v", stage, err)
+				}
+				if stagedLadderClose(stage) != nil {
+					t.Error("the failed withdrawal left a usable close binding")
+				}
+				if _, err := db.Exec(`DROP TRIGGER reject_expiry_reason`); err != nil {
+					t.Fatal(err)
+				}
+				f.extraReply = reply
+				got = f.call(t, 0)
+			} else if err != nil {
 				t.Fatal(err)
 			}
 			ops := commandOps(f.take())
 			if slices.Contains(ops, nodeCommandLadderClose) || slices.Contains(ops, nodeCommandLadderFence) {
 				t.Errorf("the unsent binding must be withdrawn without a close or fence, got ops=%v", ops)
 			}
-			if limit == "owed window" {
+			if limit != "stage" {
 				if got.Code != deferredExpiredCode {
 					t.Errorf("the exact owed cutoff must end the step, got %+v", got)
 				}
