@@ -6,19 +6,51 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
-const releaseImageFixtureReady = "PANEWIRE_TEST_RELEASE_IMAGE_READY"
+const (
+	releaseImageFixtureReady   = "PANEWIRE_TEST_RELEASE_IMAGE_READY"
+	releaseImageFixtureReplace = "PANEWIRE_TEST_RELEASE_IMAGE_REPLACE"
+)
 
 func TestReleaseStatusChecksRunningImageAfterReplacement(t *testing.T) {
-	store, _, _ := currentReleaseDecisionFixture(t)
+	testReleaseStatusWithRunningImage(t, "incumbent", true)
+}
+
+func TestReleaseStatusSettlesRunningImageInNonASCIIPath(t *testing.T) {
+	t.Run("unicode", func(t *testing.T) {
+		testReleaseStatusWithRunningImage(t, filepath.Join("릴리스", "incumbent"), false)
+	})
+	t.Run("literal_escape", func(t *testing.T) {
+		testReleaseStatusWithRunningImage(t, filepath.Join("릴리스\\xeb\t", "incumbent"), false)
+	})
+}
+
+func testReleaseStatusWithRunningImage(t *testing.T, selected string, replace bool) {
+	t.Helper()
+	store, _ := releaseArtifactTestStore(t)
 	ready := filepath.Join(store.root, "started")
-	incumbent := filepath.Join(store.root, "incumbent")
+	incumbent := filepath.Join(store.root, selected)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(incumbent), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(self, incumbent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(selected, filepath.Join(store.root, releaseHostSelector)); err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.CommandContext(t.Context(), incumbent, "-test.run=^TestReleaseRunningImageFixtureChild$")
-	cmd.Env = append(cmd.Environ(), releaseImageFixtureReady+"="+ready, nodeReleaseConfigEnv+"="+writeReleaseDisabledConfig(t, store.root))
+	cmd.Env = append(cmd.Environ(), releaseImageFixtureReady+"="+ready,
+		releaseImageFixtureReplace+"="+strconv.FormatBool(replace), nodeReleaseConfigEnv+"="+writeReleaseDisabledConfig(t, store.root))
 	var output bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &output, &output
 	proceed, err := cmd.StdinPipe()
@@ -38,12 +70,14 @@ func TestReleaseStatusChecksRunningImageAfterReplacement(t *testing.T) {
 		_, err := os.Stat(ready)
 		return err == nil
 	})
-	replacement := filepath.Join(store.root, "replacement")
-	if err := os.WriteFile(replacement, releaseArtifactTestScript(releaseArtifactTestTag), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(replacement, incumbent); err != nil {
-		t.Fatal(err)
+	if replace {
+		replacement := filepath.Join(store.root, "replacement")
+		if err := os.WriteFile(replacement, releaseArtifactTestScript(releaseArtifactTestTag), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(replacement, incumbent); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := proceed.Close(); err != nil {
 		t.Fatal(err)
@@ -67,8 +101,13 @@ func TestReleaseRunningImageFixtureChild(t *testing.T) {
 	grant := testReleaseActivationPermit("machine-a", "attempt-a")
 	client := &HubClient{machineID: grant.Order.Machine, version: grant.Incumbent}
 	got, _ := client.runReleaseCommand(t.Context(), releaseCommandArgs{Action: releaseCommandStatus, Permit: grant})
-	if result := got.(releaseCommandResult); result.Receipt.Sealed || result.Receipt.Event != "node.release.recovery_blocked" {
-		t.Fatalf("replaced executable settled STATUS: %+v", result)
+	wantSealed := os.Getenv(releaseImageFixtureReplace) != "true"
+	event := "node.release.recovery_blocked"
+	if wantSealed {
+		event = "node.release.deferred"
+	}
+	if result := got.(releaseCommandResult); result.Receipt.Sealed != wantSealed || result.Receipt.Event != event {
+		t.Fatalf("running-image STATUS = %+v, want %s sealed=%t", result, event, wantSealed)
 	}
 }
 

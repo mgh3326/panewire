@@ -120,6 +120,11 @@ func darwinReleaseExecutableMatches(ctx context.Context, expected os.FileInfo) (
 	}
 	// Use the launch path only to locate the main text record. Its
 	// device and inode come from the mapped vnode, not from the path.
+	imageName := releaseLsofTextName(image)
+	var canonicalName string
+	if canonical != "" {
+		canonicalName = releaseLsofTextName(canonical)
+	}
 	var device, inode string
 	var observed, matches bool
 	for line := range strings.SplitSeq(string(out), "\n") {
@@ -130,7 +135,7 @@ func darwinReleaseExecutableMatches(ctx context.Context, expected os.FileInfo) (
 			device = strings.TrimPrefix(line, "D")
 		case strings.HasPrefix(line, "i"):
 			inode = strings.TrimPrefix(line, "i")
-		case line == "n"+image || canonical != "" && line == "n"+canonical:
+		case line == imageName || canonicalName != "" && line == canonicalName:
 			dev, devErr := strconv.ParseUint(device, 0, 32)
 			ino, inoErr := strconv.ParseUint(inode, 10, 64)
 			if observed || devErr != nil || inoErr != nil {
@@ -144,6 +149,43 @@ func darwinReleaseExecutableMatches(ctx context.Context, expected os.FileInfo) (
 		return false, errors.New("running executable identity unavailable")
 	}
 	return matches, nil
+}
+
+// lsof renders name fields in the C locale forced by runReleaseManager.
+func releaseLsofTextName(path string) string {
+	const digits = "0123456789abcdef"
+	var field strings.Builder
+	field.Grow(len(path) + 1)
+	field.WriteByte('n')
+	for _, c := range []byte(path) {
+		switch c {
+		case '\\':
+			field.WriteString("\\\\")
+		case '\b':
+			field.WriteString("\\b")
+		case '\t':
+			field.WriteString("\\t")
+		case '\n':
+			field.WriteString("\\n")
+		case '\f':
+			field.WriteString("\\f")
+		case '\r':
+			field.WriteString("\\r")
+		default:
+			switch {
+			case c < ' ':
+				field.WriteByte('^')
+				field.WriteByte(c + '@')
+			case c >= 0x7f:
+				field.WriteString("\\x")
+				field.WriteByte(digits[c>>4])
+				field.WriteByte(digits[c&0xf])
+			default:
+				field.WriteByte(c)
+			}
+		}
+	}
+	return field.String()
 }
 
 // A false result with no error requires a successful identity observation.
