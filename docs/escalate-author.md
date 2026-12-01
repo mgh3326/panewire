@@ -206,12 +206,14 @@ that does not settle it keeps the stage, files the decision event and answers
 `pending`; it is never a hub error. A replay or the expiry pass of a completed
 author reads the K from the node through the fence (never `pane.ladder_close`,
 which would run a close the node has no record of) instead of reading the marker.
-When an owed stage expires, a node with `ladder_close_recovery_v1` fences only
-its request ID so a new stage can retry against the same pane. A recorded
-`closed` result keeps the stage for placement recovery. A bound stage on an
-older node waits for that capability during the owed window. At the window’s
-end the hub can use the original K-wide fence, since the step can no longer
-restage.
+An owed step requires `ladder_close_recovery_v1` before it reserves a successor.
+That capability lets the hub fence only the frozen request ID. A later request
+can still close the same pane. A recorded `closed` result keeps the stage for
+placement recovery, and an unreadable pane probe keeps it until the next probe.
+An existing bound stage on an older node returns `deferred` with reason
+`node_upgrade` and the original deadline while the window is open. After that
+it stays in recovery. Upgrade that node in place with its journal intact so
+the hub can settle the frozen request.
 
 ## Releasing an unresolved stage (hk 6115)
 

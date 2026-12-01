@@ -48,7 +48,7 @@ func (h *HubServer) ladderCloseCandidate(ctx context.Context, holder hubSpawnTas
 	statusID, idErr := fleet.NewRequestID()
 	requestID, requestErr := fleet.NewRequestID()
 	var status nodeCloseOpStatusResult
-	if idErr != nil || requestErr != nil || !h.nodeCall(ctx, machine, nodeCommandPaneCloseStatus, nodeCloseOpRefArgs{RequestID: statusID, Job: holder.Job, IncludeAttemptEpoch: epoch == 0}, spawnHeldPaneActWait, &status) {
+	if idErr != nil || requestErr != nil || !h.nodeCallWhere(ctx, machine, nodeCommandPaneCloseStatus, nodeCloseOpRefArgs{RequestID: statusID, Job: holder.Job, IncludeAttemptEpoch: epoch == 0}, spawnHeldPaneActWait, &status, h.ladderRecoveryDispatch(machine, epoch == 0)) {
 		return nil
 	}
 	if epoch == 0 {
@@ -99,9 +99,9 @@ func ladderCloseArgs(job string, b fleet.LadderCloseBinding) nodeLadderCloseArgs
 
 // askLadderClose sends pane.ladder_close with the frozen K. The node answers a
 // repeat from its durable record, so every caller may ask again.
-func (h *HubServer) askLadderClose(ctx context.Context, job string, b fleet.LadderCloseBinding) ladderVerdict {
+func (h *HubServer) askLadderClose(ctx context.Context, job string, b fleet.LadderCloseBinding, requestOnly bool) ladderVerdict {
 	var result nodeLadderCloseResult
-	if !h.nodeCall(ctx, b.Node, nodeCommandLadderClose, ladderCloseArgs(job, b), spawnHeldPaneActWait, &result) || !validNodeLadderCloseResult(result) {
+	if !h.nodeCallWhere(ctx, b.Node, nodeCommandLadderClose, ladderCloseArgs(job, b), spawnHeldPaneActWait, &result, h.ladderRecoveryDispatch(b.Node, requestOnly)) || !validNodeLadderCloseResult(result) {
 		return ladderVerdict{}
 	}
 	return ladderVerdict{state: result.State, reason: result.Reason, answered: true}
@@ -110,15 +110,37 @@ func (h *HubServer) askLadderClose(ctx context.Context, job string, b fleet.Ladd
 // closeStepLadder saves the screen, freezes the binding on the stage and only
 // then sends the close. A failure before the send closed nothing: it is a
 // refusal (the screen) or a retry (the binding could not be written).
-func (h *HubServer) closeStepLadder(ctx context.Context, holder hubSpawnTask, name string, row nodeAgentRow, stage hubSpawnTask, bound fleet.LadderCloseBinding) (verdict ladderVerdict, retry bool) {
+func (h *HubServer) closeStepLadder(ctx context.Context, holder hubSpawnTask, name string, row nodeAgentRow, stage hubSpawnTask, bound fleet.LadderCloseBinding, deferral *ladderDeferral) (verdict ladderVerdict, retry bool) {
 	if !h.captureHeldPane(ctx, bound.Node, name, row) {
 		return ladderVerdict{state: nodeLadderRefused, reason: "capture_failed", answered: true}, false
 	}
-	stored, err := h.inbox.store.bindStagedClose(ctx, stage.Request.RequestID, bound)
-	if err != nil || stored.Protocol != fleet.LadderCloseProtocolV1 {
+	// Reassignment uses the same lock. Re-read authority after capture and
+	// keep it stable until the node answers the acting command.
+	unlock, err := h.poolActionLocks.lock(ctx, holder.Job)
+	if err != nil {
 		return ladderVerdict{}, true
 	}
-	return h.askLadderClose(ctx, holder.Job, stored), false
+	defer unlock()
+	record, found, err := h.readJobRecord(ctx, holder.Job)
+	if err == nil && found {
+		epoch, allowed := h.ladderCloseOwnerEpoch(holder.Job, bound.Node, record)
+		if allowed && (epoch == 0 || epoch == bound.Epoch) {
+			if deferral != nil && deferral.windowElapsed(h.now()) {
+				return ladderVerdict{}, true
+			}
+			stored, err := h.inbox.store.bindStagedClose(ctx, stage.Request.RequestID, bound)
+			if err != nil || stored.Protocol != fleet.LadderCloseProtocolV1 || stored != bound {
+				return ladderVerdict{}, true
+			}
+			return h.askLadderClose(ctx, holder.Job, stored, deferral != nil), false
+		}
+	}
+	if stagedLadderClose(stage) == nil {
+		return ladderVerdict{}, true
+	}
+	verdict, _ = h.stagedCloseVerdict(ctx, stage, deferral != nil)
+	return verdict, false
+
 }
 
 // unresolved reports a verdict that does not say the pane is closed or kept.
@@ -139,10 +161,22 @@ func (h *HubServer) escalateAuthorUnresolved(ctx context.Context, id *fleet.Ladd
 func (h *HubServer) fenceLadderClose(ctx context.Context, stage hubSpawnTask, bound fleet.LadderCloseBinding, requestOnly bool) ladderVerdict {
 	fence := nodeLadderFenceArgs{RequestID: bound.RequestID, Job: stage.Request.LadderStep.Parent, Node: bound.Node, Epoch: bound.Epoch, Attempt: bound.Attempt, PaneID: bound.Pane, RequestOnly: requestOnly}
 	var result nodeLadderCloseResult
-	if !h.nodeCall(ctx, bound.Node, nodeCommandLadderFence, fence, spawnHeldPaneActWait, &result) || !validNodeLadderCloseResult(result) {
+	if !h.nodeCallWhere(ctx, bound.Node, nodeCommandLadderFence, fence, spawnHeldPaneActWait, &result, h.ladderRecoveryDispatch(bound.Node, requestOnly)) || !validNodeLadderCloseResult(result) {
 		return ladderVerdict{}
 	}
 	return ladderVerdict{state: result.State, reason: result.Reason, answered: true}
+}
+
+// ladderRecoveryDispatch checks the capabilities of the connection actually
+// selected by sendNodeCommandWhere, under h.mu.
+func (h *HubServer) ladderRecoveryDispatch(node string, required bool) func() bool {
+	if !required {
+		return nil
+	}
+	return func() bool {
+		record := h.nodes[node]
+		return record != nil && record.capabilities[hubCapabilityLadderCloseRecovery]
+	}
 }
 
 // stagedCloseVerdict reads what the step's close did to the predecessor's pane.
@@ -242,13 +276,13 @@ var ladderStageKept = hubEscalateAuthorResult{Code: "pending", Reason: "the pane
 // delayed past the release never runs. kept reports an ambiguous K: the stage
 // stays, the owner has its decision event, and the caller answers pending.
 // previousID is the holder whose role is restored, or "" for a discard.
-func (h *HubServer) withdrawStage(ctx context.Context, id, previousID, roleKey string) (kept bool, err error) {
+func (h *HubServer) withdrawStage(ctx context.Context, id, previousID, roleKey string, requestOnly bool) (kept bool, err error) {
 	stage, err := h.inbox.store.spawnTask(ctx, id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
 	if err == nil {
-		action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: stage, cancel: true})
+		action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: stage, cancel: true, requestOnly: requestOnly})
 		if err != nil || action == ladderKeep {
 			return err == nil, err
 		}
@@ -258,8 +292,8 @@ func (h *HubServer) withdrawStage(ctx context.Context, id, previousID, roleKey s
 
 // withdrawStageResult is withdrawStage for a handler step: stop is true when the
 // step must answer now, with the kept stage's pending result or the error.
-func (h *HubServer) withdrawStageResult(ctx context.Context, id, previousID, roleKey string) (result hubEscalateAuthorResult, stop bool, err error) {
-	kept, err := h.withdrawStage(ctx, id, previousID, roleKey)
+func (h *HubServer) withdrawStageResult(ctx context.Context, id, previousID, roleKey string, requestOnly bool) (result hubEscalateAuthorResult, stop bool, err error) {
+	kept, err := h.withdrawStage(ctx, id, previousID, roleKey, requestOnly)
 	if kept {
 		return ladderStageKept, true, nil
 	}
