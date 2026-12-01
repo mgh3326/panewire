@@ -11,7 +11,7 @@ cd "$HOME/panewire-hub"
 
 cat > "$HOME/fakes/hk-infisical" <<'FAKE'
 #!/usr/bin/env bash
-[[ $# -eq 6 && $1 == run && $2 == /panewire-hub && $3 == -- && $4 == bash ]] || exit 90
+[[ $1 == run && $2 == /panewire-hub && $3 == -- ]] || exit 90
 shift 3
 export MYSQL_PWD=secret-fixture-do-not-print
 printf '%s\n' 'Injecting Infisical secrets' >&2
@@ -23,13 +23,21 @@ cat > "$HOME/fakes/pw-hub-mysqldump.sh" <<'FAKE'
 printf 'MYSQL_PWD=%s\n' "$MYSQL_PWD" >&2
 printf '%s' "${FAKE_DUMP_BYTES:-}" > "$1"
 FAKE
+cat > "$HOME/fakes/panewire" <<'FAKE'
+#!/usr/bin/env bash
+[[ $# == 6 && $1 == hub && $2 == pin-stop && $3 == --operation && $4 =~ ^[a-f0-9]{16}$ &&
+   $5 == --inbox-store && $6 == var/hub-inbox.sqlite3 ]] || exit 90
+printf '%s\n' "$4" >> "$HOME/pins"
+[[ $4 != ffffffffffffffff ]]
+FAKE
 chmod +x "$HOME/fakes/"*
 
 check() {
-    local expected=$1 tag=$2 rc=0
-    "$script" "$tag" > output 2>&1 || rc=$?
+    local expected=$1 rc=0
+    shift
+    "$script" "$@" > output 2>&1 || rc=$?
     if [[ $rc != "$expected" ]] || grep -Eq 'secret-fixture-do-not-print|Injecting' output; then
-        printf 'predeploy-dump test failed for %s (exit %s, expected %s)\n' "$tag" "$rc" "$expected" >&2
+        printf 'predeploy-dump test failed for %s (exit %s, expected %s)\n' "$*" "$rc" "$expected" >&2
         exit 1
     fi
 }
@@ -90,7 +98,7 @@ for tool in sync perl; do
     cat > "$HOME/sync-failure/$tool" <<'FAKE'
 #!/usr/bin/env bash
 for last; do :; done
-if [[ $last == var ]]; then
+if [[ $last == var && -z ${FAIL_SYNC_PATH:-} || -n ${FAIL_SYNC_PATH:-} && $last == "$FAIL_SYNC_PATH"* && -d $last ]]; then
     : > "$HOME/directory-sync-attempted"
     exit 91
 fi
@@ -103,4 +111,50 @@ FAKE
 done
 PATH="$HOME/sync-failure:$PATH" FAKE_DUMP_BYTES=sync-failed check 1 v1.2.3
 [[ -f $HOME/directory-sync-attempted ]]
+op=0123456789abcdef
+other=0123456789abcdee
+tag=v1.2.3
+first_set="var/pre-op-$op"
+other_set="var/pre-op-$other"
+FAKE_DUMP_BYTES=operation-first check 0 "$tag" "$op"
+[[ $(cat "$first_set/mysql.sql.gz") == operation-first ]]
+[[ $(sqlite3 "$first_set/inbox.sqlite3" 'SELECT message FROM inbox ORDER BY rowid LIMIT 1') == 'updated inbox' ]]
+grep -Fxq "operation=$op" "$first_set/manifest"
+grep -Fxq "tag=$tag" "$first_set/manifest"
+grep -Fxq 'inbox=present' "$first_set/manifest"
+sqlite3 var/hub-inbox.sqlite3 "UPDATE inbox SET message='new contents';"
+FAKE_DUMP_BYTES=replay-must-not-replace check 0 "$tag" "$op"
+if [[ $(cat "$first_set/mysql.sql.gz") != operation-first ]]; then
+    printf '%s\n' 'replay overwrote the operation recovery set' >&2
+    exit 1
+fi
+[[ $(sqlite3 "$first_set/inbox.sqlite3" 'SELECT message FROM inbox ORDER BY rowid LIMIT 1') == 'updated inbox' ]]
+check 1 v1.2.4 "$op"
+FAKE_DUMP_BYTES=fresh-same-tag check 0 "$tag" "$other"
+[[ $(cat "$other_set/mysql.sql.gz") == fresh-same-tag ]]
+[[ $(cat "$first_set/mysql.sql.gz") == operation-first ]]
+[[ $(sqlite3 "$other_set/inbox.sqlite3" 'SELECT message FROM inbox ORDER BY rowid LIMIT 1') == 'new contents' ]]
+
+check 2 "$tag" ''
+check 2 "$tag" '../bad'
+FAKE_DUMP_BYTES=no-checkpoint check 1 "$tag" ffffffffffffffff
+[[ ! -e var/pre-op-ffffffffffffffff ]]
+rm "$HOME/directory-sync-attempted"
+stage_failed=0123456789abcdeb
+# Inject the staged directory sync failure regardless of mktemp suffix.
+FAIL_SYNC_PATH="var/.pre-op-$stage_failed." PATH="$HOME/sync-failure:$PATH" FAKE_DUMP_BYTES=staged-only check 1 "$tag" "$stage_failed"
+[[ ! -e var/pre-op-$stage_failed ]]
+failed=0123456789abcded
+PATH="$HOME/sync-failure:$PATH" FAKE_DUMP_BYTES=unsynced-set check 1 "$tag" "$failed"
+[[ -f $HOME/directory-sync-attempted ]]
+# The renamed set already exists after the sync failure. Replay re-syncs var.
+PATH="$HOME/sync-failure:$PATH" check 1 "$tag" "$failed"
+check 0 "$tag" "$failed"
+[[ $(cat "var/pre-op-$failed/mysql.sql.gz") == unsynced-set ]]
+printf 'corrupt' > "$other_set/mysql.sql.gz"
+check 1 "$tag" "$other"
+rm -f var/hub-inbox.sqlite3
+FAKE_DUMP_BYTES=absent-inbox check 0 "$tag" 0123456789abcdec
+grep -Fxq 'inbox=absent' var/pre-op-0123456789abcdec/manifest
+[[ ! -e var/pre-op-0123456789abcdec/inbox.sqlite3 ]]
 printf '%s\n' 'predeploy-dump tests passed'

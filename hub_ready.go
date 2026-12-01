@@ -8,19 +8,23 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 const (
-	hubReadyNodesPath    = "/v1/hub/ready-nodes"
-	hubReadyHealthURL    = "http://127.0.0.1:9377/healthz"
-	hubReadyInterval     = 5 * time.Second
-	hubReadyHealthChecks = 6
-	hubReadyNodeWindow   = 10 * time.Minute
+	hubDeployReadyNodesPath = "/v1/hub/deploy-ready-nodes"
+	hubReadyNodesPath       = "/v1/hub/ready-nodes"
+	hubReadyHealthURL       = "http://127.0.0.1:9377/healthz"
+	hubReadyInterval        = 5 * time.Second
+	hubReadyHealthChecks    = 6
+	hubReadyNodeWindow      = 10 * time.Minute
 )
 
 type hubReadyNodes struct {
@@ -33,7 +37,15 @@ func (h *HubServer) saveStopNodes() error {
 	h.mu.Lock()
 	now := h.now().UTC()
 	seen := make(map[string]time.Time, len(h.nodes))
+	operationSeen := make(map[string]time.Time, len(h.nodes))
 	for machine, record := range h.nodes {
+		end := record.connectedEnd
+		if record.state == "connected" {
+			end = record.connectedThrough(now, h.staleAfter)
+		}
+		if !end.IsZero() && !end.Before(now.Add(-hubReadyNodeWindow)) && !end.After(now) {
+			operationSeen[machine] = end
+		}
 		lastSeen := record.lastPing
 		if !lastSeen.IsZero() {
 			// A connected interval ends at stop, disconnect, or the
@@ -75,7 +87,22 @@ func (h *HubServer) saveStopNodes() error {
 			return err
 		}
 	}
+	if h.instanceID != "" {
+		if err := s.saveInstanceCheckpoint(ctx, tx, h.instanceID, operationSeen); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+func (r *hubNodeRecord) connectedThrough(at time.Time, staleAfter time.Duration) time.Time {
+	if r.lastPing.IsZero() || at.Before(r.lastPing) {
+		return time.Time{}
+	}
+	if deadline := r.lastPing.Add(staleAfter); deadline.Before(at) {
+		return deadline
+	}
+	return at
 }
 
 func (h *HubServer) handleReadyNodes(w http.ResponseWriter, r *http.Request) {
@@ -83,20 +110,46 @@ func (h *HubServer) handleReadyNodes(w http.ResponseWriter, r *http.Request) {
 		hubUnauthorized(w)
 		return
 	}
-	if !h.stopNodesValid || h.inbox == nil || !h.inbox.store.stopNodesReadable(r.Context()) {
+	cohort := h.stopNodes
+	ctx := r.Context()
+	if r.URL.Path == hubDeployReadyNodesPath {
+		operation, phase := r.URL.Query().Get("operation"), r.URL.Query().Get("phase")
+		if !hubDeployOperationID.MatchString(operation) || !validHubDeployPhase(phase) {
+			http.Error(w, "invalid deploy readiness arguments", http.StatusBadRequest)
+			return
+		}
+		if h.inbox == nil {
+			http.Error(w, "stop nodes unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		s := h.inbox.store
+		var cancel context.CancelFunc
+		ctx, cancel = s.op(ctx)
+		defer cancel()
+		var err error
+		cohort, err = s.readDeployCheckpoint(ctx, s.db, operation)
+		if err != nil {
+			http.Error(w, "stop nodes unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	} else if !h.stopNodesValid || h.inbox == nil || !h.inbox.store.stopNodesReadable(r.Context()) {
 		http.Error(w, "stop nodes unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	missing := []string{}
 	h.mu.Lock()
 	now := h.now().UTC()
-	for _, machine := range h.stopNodes {
+	for _, machine := range cohort {
 		record := h.nodes[machine]
 		if record == nil || record.agent == nil || record.state != "connected" || now.Sub(record.lastPing) >= h.staleAfter {
 			missing = append(missing, machine)
 		}
 	}
 	h.mu.Unlock()
+	if ctx.Err() != nil {
+		http.Error(w, "stop nodes unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	sort.Strings(missing)
 	writeJSON(w, http.StatusOK, hubReadyNodes{Missing: missing})
 }
@@ -109,10 +162,10 @@ func (s *laneInboxStore) stopNodesReadable(parent context.Context) bool {
 	return s.db.QueryRowContext(ctx, "SELECT last_seen FROM hub_stop_nodes WHERE machine_id = ''").Scan(&marker) == nil
 }
 
-// loadStopNodes consumes the previous checkpoint and records this instance as
-// running in one transaction. A running marker left by a crash or failed save
-// must never be interpreted as an empty successful checkpoint. The empty key
-// cannot be a machine ID. No rows at all indicates the legacy bootstrap.
+// loadStopNodes records the new running identity before serving. It also
+// consumes the legacy checkpoint for the no-operation readiness path. The
+// legacy empty key holds the marker, and no rows indicates legacy bootstrap.
+// Operation checkpoints and pins stay untouched.
 func (h *HubServer) loadStopNodes(parent context.Context) error {
 	s := h.inbox.store
 	ctx, cancel := s.op(parent)
@@ -151,15 +204,25 @@ func (h *HubServer) loadStopNodes(parent context.Context) error {
 	if _, err := tx.ExecContext(ctx, "INSERT INTO hub_stop_nodes (machine_id, last_seen) VALUES ('', 0)"); err != nil {
 		return err
 	}
+	instance := uuid.NewString()
+	statement := s.dialect.upsert("INSERT INTO hub_running_instance (slot, instance_id) VALUES ('hub', ?)", "slot", "instance_id="+s.dialect.incoming("instance_id"))
+	if _, err := tx.ExecContext(ctx, s.q(statement), instance); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	h.instanceID = instance
 	h.stopNodes, h.stopNodesValid = machines, legacy || complete
 	return nil
 }
 
 func readHubReadyNodes(ctx context.Context, client *hubOperatorClient) ([]string, error) {
-	response, err := client.do(ctx, http.MethodGet, hubReadyNodesPath, nil, nil)
+	return probeHubReadyNodes(ctx, client, hubReadyNodesPath, nil)
+}
+
+func probeHubReadyNodes(ctx context.Context, client *hubOperatorClient, path string, query url.Values) ([]string, error) {
+	response, err := client.do(ctx, http.MethodGet, path, query, nil)
 	if err != nil {
 		return nil, errors.New("hub unavailable")
 	}
@@ -204,8 +267,14 @@ func runHubReadyCLI(args []string, stdout, stderr io.Writer, deps hubCLIDeps, in
 	flags.SetOutput(io.Discard)
 	timeout := flags.Duration("timeout", 3*time.Minute, "readiness deadline")
 	asJSON := flags.Bool("json", false, "print readiness as JSON")
-	if flags.Parse(args) != nil || flags.NArg() != 0 || *timeout <= 0 {
-		return writeHubCLIUsage(stderr, "hub ready: invalid arguments", "Usage: panewire hub ready [--timeout 3m] [--json]")
+	operation := flags.String("operation", "", "deploy operation ID")
+	phase := flags.String("phase", "", "deploy verification phase")
+	parseErr := flags.Parse(args)
+	strict := false
+	flags.Visit(func(f *flag.Flag) { strict = strict || f.Name == "operation" || f.Name == "phase" })
+	if parseErr != nil || flags.NArg() != 0 || *timeout <= 0 ||
+		(strict && (!hubDeployOperationID.MatchString(*operation) || !validHubDeployPhase(*phase))) {
+		return writeHubCLIUsage(stderr, "hub ready: invalid arguments", "Usage: panewire hub ready [--timeout 3m] [--json] [--operation ID --phase forward|rollback]")
 	}
 	client, err := newConfiguredHubOperatorClient(deps)
 	if err != nil {
@@ -215,7 +284,15 @@ func runHubReadyCLI(args []string, stdout, stderr io.Writer, deps hubCLIDeps, in
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 
-	missing, err := waitHubReady(ctx, client, interval, healthURL, plan)
+	path := hubReadyNodesPath
+	var query url.Values
+	if strict {
+		path = hubDeployReadyNodesPath
+		query = url.Values{"operation": {*operation}, "phase": {*phase}}
+	}
+	missing, err := waitHubReady(ctx, interval, healthURL, plan, func(ctx context.Context) ([]string, error) {
+		return probeHubReadyNodes(ctx, client, path, query)
+	})
 	if err != nil {
 		fmt.Fprintln(stderr, "hub ready:", err)
 		return ExitFailure
@@ -240,7 +317,7 @@ func runHubReadyCLI(args []string, stdout, stderr io.Writer, deps hubCLIDeps, in
 	return ExitOK
 }
 
-func waitHubReady(ctx context.Context, client *hubOperatorClient, interval time.Duration, healthURL string, plan func(context.Context) (string, error)) ([]string, error) {
+func waitHubReady(ctx context.Context, interval time.Duration, healthURL string, plan func(context.Context) (string, error), nodes func(context.Context) ([]string, error)) ([]string, error) {
 	health := &http.Client{
 		Timeout:       interval,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -249,7 +326,7 @@ func waitHubReady(ctx context.Context, client *hubOperatorClient, interval time.
 	var hosts []string
 	var placement string
 	for {
-		current, err := readHubReadyNodes(ctx, client)
+		current, err := nodes(ctx)
 		if err != nil {
 			if ctx.Err() != nil && hosts != nil {
 				break
@@ -273,12 +350,13 @@ func waitHubReady(ctx context.Context, client *hubOperatorClient, interval time.
 			if err != nil {
 				return nil, err
 			}
-			placement = outcome
-			if placement == "ADMITTED" && len(hosts) == 0 {
+			if outcome == "ADMITTED" && len(hosts) == 0 {
 				// A plan can take time, so check for peers again before passing.
-				current, err = readHubReadyNodes(ctx, client)
+				current, err = nodes(ctx)
 				if ctx.Err() != nil {
-					placement = ""
+					if placement == "ADMITTED" {
+						placement = ""
+					}
 					break
 				}
 				if err != nil {
@@ -289,6 +367,7 @@ func waitHubReady(ctx context.Context, client *hubOperatorClient, interval time.
 					return []string{}, nil
 				}
 			}
+			placement = outcome
 		}
 		timer := time.NewTimer(interval)
 		select {

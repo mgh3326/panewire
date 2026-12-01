@@ -31,6 +31,7 @@ var (
 var hubOperatorAPIPaths = map[string]bool{
 	hubRestartGatePath:        true,
 	hubReadyNodesPath:         true,
+	hubDeployReadyNodesPath:   true,
 	"/v1/inbox":               true,
 	"/v1/inbox/count":         true,
 	"/v1/inbox/wait":          true,

@@ -242,7 +242,7 @@ func copyFixtureTables(t *testing.T) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	re := regexp.MustCompile(`(?i)CREATE TABLE ([a-z_]+)\s*\(`)
+	re := regexp.MustCompile(`(?i)CREATE TABLE (?:IF NOT EXISTS (hub_stop_nodes)|([a-z_]+))\s*\(`)
 	var names []string
 	for _, path := range paths {
 		b, err := hubMySQLMigrations.ReadFile(path)
@@ -251,12 +251,10 @@ func copyFixtureTables(t *testing.T) []string {
 		}
 		m := re.FindSubmatch(b)
 		if m != nil {
-			names = append(names, string(m[1]))
+			names = append(names, string(m[1])+string(m[2]))
 		}
 	}
-	// The readiness migration uses CREATE TABLE IF NOT EXISTS, so its
-	// checkpoint table is outside the unguarded CREATE TABLE matches above.
-	return append(names, "hub_stop_nodes")
+	return names
 }
 func assertCopyChecksumsEqual(t *testing.T, first, second string, names []string) {
 	t.Helper()

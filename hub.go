@@ -261,6 +261,7 @@ type hubNodeRecord struct {
 	accepting         bool
 	capabilities      map[string]bool
 	connectedSince    time.Time
+	connectedEnd      time.Time
 	lastPing          time.Time
 	lastKeepaliveSent time.Time
 	stateSince        time.Time
@@ -522,6 +523,7 @@ type hubSubscriptionMessage struct {
 // live in the configured durable store; presence and legacy job fences do not.
 type HubServer struct {
 	// Set before listeners serve. A failed prior checkpoint leaves it false.
+	instanceID     string
 	stopNodesValid bool
 	stopNodes      []string
 
@@ -1272,7 +1274,9 @@ func (h *HubServer) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/state", h.handleFleetStateSnapshot)
 	mux.HandleFunc("GET /v1/state/account-credit", h.handleAccountCreditMarks)
 	mux.HandleFunc("GET "+hubRestartGatePath, h.handleRestartGate)
+	mux.HandleFunc("POST "+hubRestartGatePath, h.handleRestartGate)
 	mux.HandleFunc("GET "+hubReadyNodesPath, h.handleReadyNodes)
+	mux.HandleFunc("GET "+hubDeployReadyNodesPath, h.handleReadyNodes)
 	mux.HandleFunc("GET /v1/jobs", h.handleJobs)
 	mux.HandleFunc("GET /v1/jobs/mine", h.handleMyJobs)
 	mux.HandleFunc("POST /v1/jobs/reap", h.handleJobReap)
@@ -2653,6 +2657,7 @@ func (h *HubServer) disconnectLocked(machineID string, agent *hubAgent) ([]chan 
 		now := h.now().UTC()
 		if record.state == "connected" {
 			record.stateSince = now
+			record.connectedEnd = record.connectedThrough(now, h.staleAfter)
 		}
 		record.state = "disconnected"
 		h.recordUIEventLocked("presence", "disconnected", machineID, now)
@@ -2969,6 +2974,7 @@ func (h *HubServer) Sweep() {
 	h.mu.Lock()
 	for _, record := range h.nodes {
 		if record.agent != nil && now.Sub(record.lastPing) >= h.staleAfter && record.state != "stale" {
+			record.connectedEnd = record.connectedThrough(now, h.staleAfter)
 			record.state = "stale"
 			record.stateSince = now
 			h.recordUIEventLocked("presence", "stale", record.machineID, now)
