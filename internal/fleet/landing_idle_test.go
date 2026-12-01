@@ -64,14 +64,24 @@ func TestCodexLandingWaitSubmitsAfterOldShellReadyLimit(t *testing.T) {
 func TestBriefTransportErrorIsPossiblySentForCleanup(t *testing.T) {
 	a := testApp(t)
 	mayHaveSent := false
+	promptAttempted := false
+	closes := 0
 	a.Runner = &fakeRunner{Do: func(c Command) Result {
 		switch strings.Join(c.Args, " ") {
 		case "agent list":
-			return Result{Out: `{"agents":[{"pane_id":"w:p1","agent":"codex","agent_status":"idle"}]}`}
+			status := "idle"
+			if promptAttempted {
+				status = "working"
+			}
+			return Result{Out: `{"agents":[{"pane_id":"w:p1","name":"job","agent":"codex","agent_status":"` + status + `","cwd":"/work/project","state_change_seq":1,"agent_session":{"source":"herdr:codex","agent":"codex","kind":"id","value":"session-1"}}]}`}
 		case "pane read w:p1 --source visible --lines 80":
 			return Result{}
 		case "agent prompt w:p1 brief":
+			promptAttempted = true
 			return Result{Code: 1, Err: "transport closed after write"}
+		case "pane close w:p1":
+			closes++
+			return Result{}
 		default:
 			t.Fatalf("unexpected command %q", strings.Join(c.Args, " "))
 			return Result{Code: 1}
@@ -82,6 +92,10 @@ func TestBriefTransportErrorIsPossiblySentForCleanup(t *testing.T) {
 	}
 	if !mayHaveSent {
 		t.Fatal("cleanup marker was not set before the mutating prompt call")
+	}
+	err := a.closeFailedSpawn(t.Context(), Spawn{Label: "job", CWD: "/work/project"}, "w:p1", "codex", HarnessSession{Kind: "codex", ID: "session-1", Source: "herdr:codex"}, mayHaveSent)
+	if err == nil || closes != 0 {
+		t.Fatalf("ambiguous delivery closed an active pane: closes=%d err=%v", closes, err)
 	}
 }
 
