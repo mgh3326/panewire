@@ -693,3 +693,8 @@ func TestArtifactPreExpiryRegistrationRetriesFailedDelivery(t *testing.T) {
 		t.Fatalf("pre-expiry registration got %d delivery attempts, want 2", attempts)
 	}
 }
+
+func TestArtifactEnrollmentWithoutDeliveryPolicy(t *testing.T) {
+	h := &HubServer{inbox: &hubInbox{}}
+	h.enrollArtifactLane("alpha-design", time.Now())
+}

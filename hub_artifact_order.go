@@ -303,7 +303,7 @@ func (h *HubServer) deliverArtifactRollout(key hubArtifactRolloutKey, rollout *h
 // Record registrations at the write boundary so the next delivery pass can
 // honor one that arrived just before the rollout's deadline.
 func (h *HubServer) enrollArtifactLane(lane string, at time.Time) {
-	if h.inbox == nil || !h.inbox.policy.designLane(lane) {
+	if h.inbox == nil || h.inbox.policy == nil || !h.inbox.policy.designLane(lane) {
 		return
 	}
 	h.mu.Lock()
