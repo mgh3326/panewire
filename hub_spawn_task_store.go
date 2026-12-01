@@ -1285,6 +1285,32 @@ func (s *laneInboxStore) latestLadderSpawnForJob(parent context.Context, job str
 	return scanSpawnTask(s.db.QueryRowContext(ctx, s.q(`SELECT `+spawnTaskColumns+` FROM spawn_operations WHERE job=? AND replaced_reason<>? ORDER BY created_ms DESC,request_id DESC LIMIT 1`), job, ladderCheckoutStaleReason))
 }
 
+// hasStaleLadderSpawn makes the non-owed refusal replayable for its original
+// step. Later rounds are free to use the released reservation.
+func (s *laneInboxStore) hasStaleLadderSpawn(parent context.Context, job string, request hubEscalateAuthorRequest) (bool, error) {
+	ctx, done := s.op(parent)
+	defer done()
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT payload FROM spawn_operations WHERE job=? AND replaced_reason=?`), job, ladderCheckoutStaleReason)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return false, err
+		}
+		var submission fleet.Submission
+		if err := json.Unmarshal([]byte(raw), &submission); err != nil {
+			return false, err
+		}
+		if id := submission.LadderStep; id != nil && id.Parent == request.Job && id.Round == request.Round && id.PR == request.PR {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
 // latestSpawnForJobBefore is latestSpawnForJob over the spawns created no later
 // than atMS (unix milliseconds): the newest spawn of job as of that instant.
 func (s *laneInboxStore) latestSpawnForJobBefore(parent context.Context, job string, atMS int64) (hubSpawnTask, error) {

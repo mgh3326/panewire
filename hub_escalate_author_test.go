@@ -45,17 +45,20 @@ func (q escalateQuota) Pools(context.Context) (map[string]fleet.PoolView, error)
 const escalatePushedHead = "cccccccccccccccccccccccccccccccccccccccc"
 
 type escalateFixture struct {
-	hub         *HubServer
-	server      *httptest.Server
-	node        *websocket.Conn
-	jobs        *quotaJobs
-	destination *hubAgent
-	job         string
-	pr          string
-	prHead      string
-	prHeadRepo  string
-	prReadCode  int
-	prState     string
+	hub            *HubServer
+	server         *httptest.Server
+	node           *websocket.Conn
+	jobs           *quotaJobs
+	destination    *hubAgent
+	job            string
+	pr             string
+	prHead         string
+	prHeadRepo     string
+	prHeadRef      string
+	explicitRebind bool
+	rebindArgs     []string
+	prReadCode     int
+	prState        string
 	// prepareOutcome is what the holder's node answers worktree.prepare;
 	// empty means the worktree is reusable.
 	prepareOutcome string
@@ -167,6 +170,15 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 		return &fleet.App{JobStore: jobs, Out: out, Err: errout, TaskState: func(ctx context.Context, _ string) (fleet.TaskStatus, error) {
 			bound, state, err := fx.boundJob(ctx, job)
 			return fleet.TaskStatus{JobID: bound, State: state}, err
+		}, LadderRebind: func(_ context.Context, task, parent, successor, label string) error {
+			fx.mu.Lock()
+			defer fx.mu.Unlock()
+			if task != "42" || parent != firstNonempty(fx.taskBound, job) {
+				return fmt.Errorf("cannot rebind task %s from %s", task, parent)
+			}
+			fx.rebindArgs = []string{task, parent, successor, label}
+			fx.taskBound = successor
+			return nil
 		}, PR: func(context.Context, string) ([]fleet.PRChange, error) {
 			return []fleet.PRChange{{Repo: "example/project", Number: 77, State: "open", Head: escalatePushedHead}}, nil
 		}, Quota: escalateQuota{rows: []fleet.CatalogRow{
@@ -218,8 +230,8 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		body := fmt.Sprintf(`{"number":77,"state":%q,"head":{"sha":%q,"ref":"wk/task","repo":{"full_name":%q}}}`,
-			firstNonempty(f.prState, "open"), firstNonempty(f.prHead, escalatePushedHead), firstNonempty(f.prHeadRepo, "example/project"))
+		body := fmt.Sprintf(`{"number":77,"state":%q,"head":{"sha":%q,"ref":%q,"repo":{"full_name":%q}}}`,
+			firstNonempty(f.prState, "open"), firstNonempty(f.prHead, escalatePushedHead), firstNonempty(f.prHeadRef, "wk/task"), firstNonempty(f.prHeadRepo, "example/project"))
 		status := f.prReadCode
 		if status == 0 {
 			status = http.StatusOK
@@ -245,7 +257,7 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 func (f *escalateFixture) boundJob(ctx context.Context, job string) (bound, state string, err error) {
 	f.mu.Lock()
 	f.taskReads++
-	reads, override, rebindTo, after, state, failAfter := f.taskReads, f.taskBound, f.rebindTo, f.rebindAfterReads, f.taskState, f.taskFailAfter
+	reads, override, rebindTo, after, state, failAfter, explicit := f.taskReads, f.taskBound, f.rebindTo, f.rebindAfterReads, f.taskState, f.taskFailAfter, f.explicitRebind
 	f.mu.Unlock()
 	if failAfter > 0 && reads > failAfter {
 		return "", "", errors.New("task read failed")
@@ -255,6 +267,9 @@ func (f *escalateFixture) boundJob(ctx context.Context, job string) (bound, stat
 	}
 	if override != "" {
 		return override, state, nil
+	}
+	if explicit {
+		return job, state, nil
 	}
 	if successor, err := f.hub.inbox.store.latestLadderSpawnForJob(ctx, job+"-l1"); err == nil && successor.Status != "staged" {
 		return job + "-l1", state, nil

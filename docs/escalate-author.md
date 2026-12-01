@@ -90,10 +90,13 @@ event). So the step looks at the pane, not at the record's state:
   pushed head. The successor rebinds the task through `--parent-job` and starts
   without a pane close.
   The hub gets the PR state, head repository, branch and commit directly from
-  GitHub before staging or activating. Private PRs require a GitHub read token
+  GitHub before staging. The PR head must match the author's recorded origin
+  and branch. An unreadable task binding withdraws the stage so the next call
+  reads GitHub afresh. Private PRs require a GitHub read token
   in the hub's `GH_TOKEN` or `GITHUB_TOKEN`. If GitHub is unavailable, the step
   stays pending. A definitive pre-launch `successor_stale` refusal releases the
-  reservations and retains the terminal operation for placement reporting.
+  reservations and retains the terminal operation for placement reporting. An
+  owed step defers as `head_moved`. Other calls receive `worktree_unreadable`.
 - hk keeps a completed record terminal, so it cannot show who closed the pane.
   A stage that reuses the author's checkout carries a close marker, written
   after the screen is saved and just before the close is requested. A retry, a restart or the
