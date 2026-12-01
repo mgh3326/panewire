@@ -56,22 +56,57 @@ func TestEscalateAuthorStepsAnAuthorWhoseRecordCompleted(t *testing.T) {
 	f.awaitInfo(t, "ladder step pw-task-60 -> pw-task-60-l1 on sonnet@xhigh")
 }
 
-// A completed record whose pane is gone is an author that ended on its own
-// (the PR's merge reap, a closed pane): there is nothing to replace, and the
-// refusal must not tell the lane the step ended an author it never touched.
-func TestEscalateAuthorCompletedAuthorWithoutPaneIsNotAnEndedAuthor(t *testing.T) {
+func TestEscalateAuthorCompletedAuthorWithoutPaneStartsAtPRHead(t *testing.T) {
 	f := newEscalateFixture(t, "pw-task-61")
 	f.completeAuthorRecord(t)
-	f.paneAbsent = true
-	result, commands := f.escalate(t, nil)
-	if result.Code != "job_not_live" || result.AuthorEnded {
-		t.Fatalf("result=%+v", result)
+	f.pr = "example/project#77"
+	f.update(func() { f.paneAbsent = true })
+	result, commands := f.escalate(t, &placedAnywhere)
+	next := f.job + "-l1"
+	if result.Code != "" || result.Job != next || result.AuthorEnded {
+		t.Fatalf("want successor %s from the pushed PR head, got %+v", next, result)
 	}
 	if ops := commandOps(commands); !slices.Equal(ops, []string{"agents.list"}) {
 		t.Fatalf("only the pane probe may run: %v", ops)
 	}
-	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); err == nil {
-		t.Fatal("no successor may be staged for an author that is gone")
+	placed, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkout := placed.Request.Repository.Checkout
+	if checkout == nil || checkout.Mode != fleet.HubCheckoutSuccessor || checkout.Sha != escalatePushedHead ||
+		checkout.Branch != "wk/task" || checkout.Origin != "https://github.com/example/project.git" || checkout.Dir != fleet.CheckoutWorktreeName(next) {
+		t.Fatalf("want the pushed PR branch in a spec checkout, got %+v", checkout)
+	}
+	spawn, err := fleet.ValidateSubmission(placed.Request)
+	if err != nil || spawn.ParentJob != f.job || spawn.CWD != "" {
+		t.Fatalf("want spec successor of %s, got parent=%q cwd=%q err=%v", f.job, spawn.ParentJob, spawn.CWD, err)
+	}
+	if bound, _, err := f.boundJob(t.Context(), f.job); err != nil || bound != next {
+		t.Fatalf("want task rebound to %s, got %q err=%v", next, bound, err)
+	}
+}
+
+func TestEscalateAuthorReplaysStagedPRCheckoutWithoutAClose(t *testing.T) {
+	f := newEscalateFixture(t, "pw-task-61-replay")
+	f.completeAuthorRecord(t)
+	f.pr = "example/project#77"
+	f.update(func() { f.paneAbsent, f.taskFailAfter = true, 1 })
+	first, _ := f.escalate(t, nil)
+	if first.Code != "pending" {
+		t.Fatalf("want a staged checkout pending a binding read, got %+v", first)
+	}
+	staged, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1")
+	if err != nil || staged.Status != "staged" || stagedLadderClose(staged) != nil {
+		t.Fatalf("want a stage with no close binding, got status=%q err=%v", staged.Status, err)
+	}
+	f.update(func() { f.taskFailAfter = 0 })
+	got, commands := f.escalate(t, &placedAnywhere)
+	if got.Code != "" || got.Job != staged.Job {
+		t.Fatalf("want replay to land %s, got %+v", staged.Job, got)
+	}
+	if ops := commandOps(commands); !slices.Equal(ops, []string{"agents.list"}) {
+		t.Fatalf("replay must only probe the pane, got %v", ops)
 	}
 }
 

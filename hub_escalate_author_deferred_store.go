@@ -36,7 +36,7 @@ type ladderDeferral struct {
 	// FinalCode is the code the ended step answers with (notice and ended rows).
 	FinalCode string
 	// Reason is the last deferral reason (busy, dirty, unpushed, waiting,
-	// pane_changed, placement, stage_expired). Once the step ends it holds the reason the step
+	// pane_changed, placement, stage_expired, head_moved). Once the step ends it holds the reason the step
 	// ended with, which is the text of its owner notice.
 	Reason  string
 	FirstMS int64
@@ -117,11 +117,11 @@ func (s *laneInboxStore) putLadderDeferral(parent context.Context, deferral ladd
 	return err
 }
 
-// noteLadderStageExpiry records the reason in the transaction that releases
+// noteLadderStageWithdrawal records the reason in the transaction that releases
 // the stage. The original deferral identity and deadline stay in place.
-func (s *laneInboxStore) noteLadderStageExpiry(ctx context.Context, tx *sql.Tx, deferral ladderDeferral, now int64) error {
+func (s *laneInboxStore) noteLadderStageWithdrawal(ctx context.Context, tx *sql.Tx, deferral ladderDeferral, reason string, now int64) error {
 	result, err := tx.ExecContext(ctx, s.q(`UPDATE ladder_deferred_steps SET reason=?,last_ms=? WHERE task_id=? AND pr=? AND job=? AND round=? AND state=?`),
-		deferReasonStageExpired, now, deferral.TaskID, deferral.PR, deferral.Job, deferral.Round, ladderDeferralWaiting)
+		reason, now, deferral.TaskID, deferral.PR, deferral.Job, deferral.Round, ladderDeferralWaiting)
 	if err != nil {
 		return err
 	}
