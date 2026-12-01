@@ -86,9 +86,15 @@ func (client *HubClient) releaseHelloCapabilities(base []string) []string {
 }
 
 func releaseWireResult(permit ActivationPermit, state, event, version string, sequence int, sealed bool) releaseCommandResult {
+	id := releaseEventID(permit.Order.Attempt, sequence)
+	if sequence == 0 && !sealed && event == "node.release.recovery_blocked" {
+		// A live observation can recur before the node seals a zero-sequence
+		// outcome. It must not reserve the durable outcome's ID.
+		id += "-observation"
+	}
 	return releaseCommandResult{State: state, Receipt: releasePermitReceipt{
 		Order: permit.Order, GrantSession: permit.Session, Event: event, Version: version,
-		EventID: releaseEventID(permit.Order.Attempt, sequence), Sealed: sealed, Reason: releaseEventReason(event),
+		EventID: id, Sealed: sealed, Reason: releaseEventReason(event),
 	}}
 }
 

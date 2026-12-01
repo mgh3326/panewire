@@ -3,7 +3,6 @@ package panewire
 import (
 	"context"
 	"errors"
-	"io"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -57,6 +56,27 @@ type releaseServiceProcess struct {
 
 type releaseManagerRunner func(context.Context, string, ...string) ([]byte, error)
 
+type releaseManagerCommandError struct {
+	cause      error
+	diagnostic string
+}
+
+func (e *releaseManagerCommandError) Error() string { return e.cause.Error() }
+func (e *releaseManagerCommandError) Unwrap() error { return e.cause }
+
+func releaseManagerDiagnostic(err error, prefix string) bool {
+	var failure *releaseManagerCommandError
+	if !errors.As(err, &failure) {
+		return false
+	}
+	for line := range strings.SplitSeq(failure.diagnostic, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // releaseManagedService maps a local profile to bounded manager calls.
 // Arguments come from the enrolled profile, never from the activation order.
 type releaseManagedService struct {
@@ -72,13 +92,24 @@ func (s releaseManagedService) process(ctx context.Context) (releaseServiceProce
 	if s.target.Manager == releaseSystemd {
 		out, err := s.run(ctx, "/usr/bin/systemctl", "--"+s.target.Scope, "show",
 			"--property=Id,LoadState,ExecStart,MainPID,InvocationID,KillMode,OOMPolicy,TimeoutStopUSec,ActiveState,SubState", "--", s.target.Name)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return releaseServiceProcess{}, err
+		}
+		process, parseErr := s.systemdProcess(string(out))
+		if errors.Is(parseErr, errReleaseServiceNotFound) ||
+			releaseManagerDiagnostic(err, "Unit "+s.target.Name+" could not be found.") {
+			return releaseServiceProcess{}, errReleaseServiceProfile
+		}
 		if err != nil {
 			return releaseServiceProcess{}, err
 		}
-		return s.systemdProcess(string(out))
+		return process, parseErr
 	}
 	out, err := s.run(ctx, "/bin/launchctl", "print", s.target.Scope+"/"+s.target.Name)
 	if err != nil {
+		if releaseManagerDiagnostic(err, `Could not find service "`+s.target.Name+`" in domain `) {
+			return releaseServiceProcess{}, errReleaseServiceProfile
+		}
 		return releaseServiceProcess{}, err
 	}
 	return s.launchdProcess(string(out))
@@ -96,6 +127,8 @@ func (s releaseManagedService) restart(ctx context.Context) error {
 	return err
 }
 
+var errReleaseServiceNotFound = errors.New("service manager reports unit not found")
+
 func (s releaseManagedService) systemdProcess(output string) (releaseServiceProcess, error) {
 	properties := make(map[string]string)
 	for line := range strings.SplitSeq(output, "\n") {
@@ -110,6 +143,9 @@ func (s releaseManagedService) systemdProcess(output string) (releaseServiceProc
 	// systemctl renders each ExecStart command as a brace-delimited record.
 	// Refuse multi-command services and aliases.
 	expected := "{ path=" + s.selector + " ;"
+	if properties["LoadState"] == "not-found" {
+		return releaseServiceProcess{}, errReleaseServiceNotFound
+	}
 	if properties["LoadState"] != "loaded" || properties["Id"] == "" || properties["ExecStart"] == "" {
 		return releaseServiceProcess{}, errors.New("systemd unit details unavailable")
 	}
@@ -129,7 +165,11 @@ func (s releaseManagedService) systemdProcess(output string) (releaseServiceProc
 
 func (s releaseManagedService) launchdProcess(output string) (releaseServiceProcess, error) {
 	lines := strings.Split(output, "\n")
-	if len(lines) == 0 || strings.TrimSpace(lines[0]) != s.target.Scope+"/"+s.target.Name+" = {" {
+	header := strings.TrimSpace(lines[0])
+	if !strings.HasSuffix(header, " = {") {
+		return releaseServiceProcess{}, errors.New("launchd service details unavailable")
+	}
+	if header != s.target.Scope+"/"+s.target.Name+" = {" {
 		return releaseServiceProcess{}, errReleaseServiceProfile
 	}
 	var program, pidText, properties, state string
@@ -152,6 +192,9 @@ func (s releaseManagedService) launchdProcess(output string) (releaseServiceProc
 			state = value
 		}
 	}
+	if program == "" || properties == "" {
+		return releaseServiceProcess{}, errors.New("launchd service details incomplete")
+	}
 	if program != s.selector || !strings.Contains(properties, "abandon process group") {
 		return releaseServiceProcess{}, errReleaseServiceProfile
 	}
@@ -169,11 +212,26 @@ func runReleaseManager(ctx context.Context, binary string, args ...string) ([]by
 	ctx, cancel := context.WithTimeout(ctx, 95*time.Second)
 	defer cancel()
 	out := &releaseLimitedBuffer{limit: 128 << 10}
+	var diagnostic releaseManagerDiagnosticBuffer
 	cmd := exec.CommandContext(ctx, binary, args...)
-	cmd.Stdout, cmd.Stderr, cmd.WaitDelay = out, io.Discard, time.Second
+	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
+	cmd.Stdout, cmd.Stderr, cmd.WaitDelay = out, &diagnostic, time.Second
 	err := cmd.Run()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		err = &releaseManagerCommandError{cause: err, diagnostic: string(diagnostic.data)}
+	}
 	return out.buf, err
+}
+
+// A truncation must not alter the command's exit classification.
+type releaseManagerDiagnosticBuffer struct{ data []byte }
+
+func (b *releaseManagerDiagnosticBuffer) Write(p []byte) (int, error) {
+	const limit = 4096
+	b.data = append(b.data, p[:min(len(p), limit-len(b.data))]...)
+	return len(p), nil
 }

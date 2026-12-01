@@ -125,7 +125,8 @@ func (p ActivationPermit) valid() bool {
 // releaseActivationStore is opened on the hub's durable state volume. The
 // private directory keeps the OS file lock stable across hub processes.
 type releaseActivationStore struct {
-	dir string
+	dir              string
+	beforeEventWrite func()
 }
 
 func openReleaseActivationStore(dir string) (releaseActivationStore, error) {

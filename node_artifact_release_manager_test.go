@@ -3,6 +3,7 @@ package panewire
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -31,7 +32,7 @@ func TestReleaseSystemdServiceFixture(t *testing.T) {
 	if err := exec.CommandContext(ctx, "/usr/bin/systemctl", "--user", "show", "--property=Version").Run(); err != nil {
 		t.Skipf("Ubuntu runner has no reachable systemd user manager: %v", err)
 	}
-	testReleaseServiceManager(t, releaseSystemd, "user")
+	testReleaseServiceManagerCases(t, releaseSystemd, "user")
 }
 
 func TestReleaseLaunchdServiceFixture(t *testing.T) {
@@ -47,10 +48,15 @@ func TestReleaseLaunchdServiceFixture(t *testing.T) {
 	if err := exec.CommandContext(ctx, "/bin/launchctl", "print", domain).Run(); err != nil {
 		t.Skipf("macOS runner has no reachable launchd GUI domain for its user: %v", err)
 	}
-	testReleaseServiceManager(t, releaseLaunchd, domain)
+	testReleaseServiceManagerCases(t, releaseLaunchd, domain)
 }
 
-func testReleaseServiceManager(t *testing.T, manager releaseServiceManager, scope string) {
+func testReleaseServiceManagerCases(t *testing.T, manager releaseServiceManager, scope string) {
+	t.Run("expired_boot", func(t *testing.T) { testReleaseServiceManager(t, manager, scope, false) })
+	t.Run("candidate_exit", func(t *testing.T) { testReleaseServiceManager(t, manager, scope, true) })
+}
+
+func testReleaseServiceManager(t *testing.T, manager releaseServiceManager, scope string, liveTrial bool) {
 	t.Helper()
 	store, root := releaseArtifactTestStore(t)
 	store.now = time.Now
@@ -154,6 +160,9 @@ func testReleaseServiceManager(t *testing.T, manager releaseServiceManager, scop
 
 	// Simulate boot after the forward rename and loss of its supervisor.
 	intent.Phase, intent.TrialUntil, intent.Events = releaseArmed, time.Now().Add(-time.Minute), nil
+	if liveTrial {
+		intent.TrialUntil = time.Now().Add(35 * time.Second)
+	}
 	if err := store.writeHostIntent(intent); err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +202,40 @@ func testReleaseServiceManager(t *testing.T, manager releaseServiceManager, scop
 		if err != nil || pid <= 0 || syscall.Kill(pid, 0) != nil {
 			t.Fatalf("watcher for %s did not survive unit restart: %q %v", target.Name, raw, err)
 		}
+		marker := filepath.Join(root, fmt.Sprintf("watcher-%d.pid.candidate", i))
+		if liveTrial {
+			checkReleaseCandidateMarker(t, marker, filepath.Join(root, store.targetReleaseLink(intent)))
+		} else if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expired boot attempted candidate for %s: %v", target.Name, err)
+		}
 	}
+}
+
+func checkReleaseCandidateMarker(t *testing.T, marker, executable string) {
+	t.Helper()
+	body, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tag, path, ok := strings.Cut(strings.TrimSuffix(string(body), "\n"), "\n")
+	actual, actualErr := os.Stat(path)
+	expected, expectedErr := os.Stat(executable)
+	if !ok || tag != releaseArtifactTestTag || actualErr != nil || expectedErr != nil || !os.SameFile(actual, expected) {
+		t.Fatalf("candidate invocation marker %q does not identify %s: %v %v", body, executable, actualErr, expectedErr)
+	}
+}
+
+func TestReleaseFixtureCandidateRecordsIdentityBeforeExit(t *testing.T) {
+	root := t.TempDir()
+	candidate := filepath.Join(root, "candidate")
+	buildReleaseManagerFixture(t, candidate, releaseArtifactTestTag)
+	watcher := filepath.Join(root, "watcher.pid")
+	cmd := exec.CommandContext(t.Context(), candidate, "daemon", watcher, filepath.Join(root, "socket"))
+	var exit *exec.ExitError
+	if err := cmd.Run(); !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("trial fixture exit = %v, want status 1", err)
+	}
+	checkReleaseCandidateMarker(t, watcher+".candidate", candidate)
 }
 
 func buildReleaseManagerFixture(t *testing.T, path, version string) {
@@ -336,4 +378,40 @@ func TestReleaseBootWatcherRecoversPreparedIntentWithoutManager(t *testing.T) {
 		return err == nil && current != nil && current.Phase == releaseTerminal
 	})
 	checkReleaseSupervisorResult(t, store, releaseSelectorPrevious, "node.release.deferred")
+}
+
+func TestReleaseManagerMissingEnrollmentIsDefinitive(t *testing.T) {
+	ipc := errors.New("manager IPC unavailable")
+	unit := releaseServiceTarget{Manager: releaseSystemd, Scope: "user", Name: "fixture.service", Machine: "fixture-a"}
+	label := releaseServiceTarget{Manager: releaseLaunchd, Scope: "gui/501", Name: "fixture", Machine: "fixture-a"}
+	for _, tc := range []struct {
+		name               string
+		target             releaseServiceTarget
+		stdout, diagnostic string
+		err                error
+		refuse             bool
+	}{
+		{name: "systemd_not_found_property", target: unit, stdout: "Id=fixture.service\nLoadState=not-found\nExecStart=\n", refuse: true},
+		{name: "systemd_not_found_exit", target: unit, diagnostic: "Unit fixture.service could not be found.", err: ipc, refuse: true},
+		{name: "launchd_missing_service", target: label, diagnostic: "Bad request.\nCould not find service \"fixture\" in domain for user gui: 501", err: ipc, refuse: true},
+		{name: "launchd_missing_domain", target: label, diagnostic: "Could not find domain for", err: ipc},
+		{name: "launchd_invalid_output", target: label, stdout: "unparsed output"},
+		{name: "systemd_temporary_incomplete_output", target: unit, stdout: "LoadState=loading\n"},
+		{name: "ipc_failure", target: unit, err: ipc},
+		{name: "timeout", target: label, err: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := releaseManagedService{target: tc.target, selector: "/fixture/current", run: func(context.Context, string, ...string) ([]byte, error) {
+				err := tc.err
+				if tc.diagnostic != "" {
+					err = &releaseManagerCommandError{cause: err, diagnostic: tc.diagnostic}
+				}
+				return []byte(tc.stdout), err
+			}}
+			_, err := service.process(t.Context())
+			if err == nil || errors.Is(err, errReleaseServiceProfile) != tc.refuse {
+				t.Fatalf("classification = %v, definitive refusal wanted %t", err, tc.refuse)
+			}
+		})
+	}
 }

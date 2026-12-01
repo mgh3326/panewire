@@ -520,3 +520,58 @@ func TestReleaseNewEnrolledNodeAcknowledgesLegacyGitOrderOnWire(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 }
+
+func TestReleaseEventWritesDoNotHoldHubMutex(t *testing.T) {
+	hub, server := t14Hub(t)
+	t.Cleanup(func() { _ = hub.Close() })
+	conn := t14Node(t, hub, server, false)
+	p := testReleaseActivationPermit("machine-a", "attempt-a")
+	if err := wsjson.Write(t.Context(), conn, map[string]any{
+		"type": "hello", "machine_id": p.Order.Machine, "version": p.Incumbent,
+		"capabilities": []string{nodeReleaseCapability},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, time.Second, "release capability registered", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return hub.nodes[p.Order.Machine].capabilities[nodeReleaseCapability]
+	})
+	store, err := openReleaseActivationStore(filepath.Join(t.TempDir(), "permit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.reserve(p); err != nil {
+		t.Fatal(err)
+	}
+	locked := make(chan bool, 2)
+	store.beforeEventWrite = func() {
+		available := hub.mu.TryLock()
+		if available {
+			hub.mu.Unlock()
+		}
+		locked <- available
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		hub.observeReleaseOrder(store, p, false, nil)
+	}()
+	command := nodeCommandRead(t, conn)
+	result := releaseWireResult(p, "terminal", "node.release.deferred", "", 2, true)
+	result.Events = []releasePermitReceipt{
+		releaseWireResult(p, "trial", "node.release.trial_started", "", 1, false).Receipt,
+	}
+	nodeCommandReplyTo(t, conn, command, map[string]any{"result": result})
+	eventually(t, 3*time.Second, "release observation completed", func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	})
+	if len(locked) != 2 || !<-locked || !<-locked {
+		t.Fatal("history or settlement event write held the hub mutex")
+	}
+}

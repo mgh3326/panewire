@@ -144,20 +144,20 @@ func (h *HubServer) observeReleaseOrder(store releaseActivationStore, p Activati
 			return
 		}
 	}
+	peer := releasePermitPeer{
+		Machine: current.machineID, Session: session, Version: current.remoteMeta["version"],
+		ConnectedAt: current.connectedSince, ObservedAt: h.now().UTC(), Current: true,
+	}
+	h.mu.Unlock()
 	for _, event := range result.Events {
 		if err := store.queueReleaseEvent(event); err != nil {
-			h.mu.Unlock()
 			return
 		}
 	}
 	if !result.Receipt.Sealed && releaseIntermediateEvent(result) {
 		_ = store.queueReleaseEvent(result.Receipt)
 	}
-	_, _ = store.settle(result.Receipt, releasePermitPeer{
-		Machine: current.machineID, Session: session, Version: current.remoteMeta["version"],
-		ConnectedAt: current.connectedSince, ObservedAt: h.now().UTC(), Current: true,
-	})
-	h.mu.Unlock()
+	_, _ = store.settle(result.Receipt, peer)
 }
 
 func releaseIntermediateEvent(result releaseCommandResult) bool {

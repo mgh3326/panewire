@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 )
@@ -21,6 +22,14 @@ func main() {
 	}
 	if len(os.Args) == 4 && os.Args[1] == "daemon" {
 		if version == "v1.2.3" {
+			self, err := os.Executable()
+			if err != nil {
+				os.Exit(2)
+			}
+			self, err = filepath.EvalSymlinks(self)
+			if err != nil || os.WriteFile(os.Args[2]+".candidate", []byte(version+"\n"+self+"\n"), 0600) != nil {
+				os.Exit(2)
+			}
 			os.Exit(1)
 		}
 		pidFile, err := os.OpenFile(os.Args[2], os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
