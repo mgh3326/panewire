@@ -163,15 +163,14 @@ func cmdFixture(t *testing.T) (*App, Spawn, *fakeRunner, *int) {
 			launched = true
 			return Result{}
 		case strings.HasPrefix(args, "agent wait") && strings.Contains(args, "--until idle"):
-			// Real herdr: a CLI that reports "done" right after start never
-			// becomes "idle"; waiting only for idle blocks until the timeout.
-			t.Fatalf("agent wait must accept idle, done or blocked (no --until idle): %s", args)
+			if !strings.Contains(args, "--until done") {
+				t.Fatalf("agent wait must accept both idle and done: %s", args)
+			}
+			if launched && !detected {
+				detected = true
+				return Result{Code: 1, Out: `{"error":{"code":"agent_not_found"}}`}
+			}
 			return Result{}
-		case strings.HasPrefix(args, "agent wait") && launched && !detected:
-			// Real herdr: the agent of a CLI started with pane run is detected a
-			// moment later; until then agent wait answers agent_not_found at once.
-			detected = true
-			return Result{Code: 1, Out: `{"error":{"code":"agent_not_found"}}`}
 		case strings.HasPrefix(args, "pane send-keys"):
 			returns++
 			if returns == 2 {
@@ -183,7 +182,7 @@ func cmdFixture(t *testing.T) (*App, Spawn, *fakeRunner, *int) {
 			if submitted {
 				status = "working"
 			}
-			return Result{Out: fmt.Sprintf(`{"result":{"agents":[{"pane_id":"w:p1","tab_id":"w:t1","name":"worker-a","agent":"cmd","agent_status":%q,"cwd":%q,"state_change_seq":1}]}}`, status, cwd)}
+			return Result{Out: fmt.Sprintf(`{"result":{"agents":[{"pane_id":"w:p1","tab_id":"w:t1","name":"worker-a","agent":"cmd","agent_status":%q,"cwd":%q,"state_change_seq":1,"agent_session":{"source":"herdr:cmd","agent":"cmd","kind":"id","value":"session-1"}}]}}`, status, cwd)}
 		case strings.HasPrefix(args, "agent read") && !launched:
 			// Real herdr: a shell-only pane has no agent yet (agent_not_found).
 			return Result{Code: 1, Out: `{"error":{"code":"agent_not_found"}}`}
