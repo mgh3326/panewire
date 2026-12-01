@@ -40,9 +40,10 @@ type artifactInstallIntent struct {
 }
 
 type completedArtifactInstall struct {
-	Attempt  string `json:"attempt"`
-	Checkout string `json:"checkout"`
-	Ref      string `json:"ref"`
+	Attempt      string `json:"attempt"`
+	Checkout     string `json:"checkout"`
+	Ref          string `json:"ref"`
+	GoodPrevious string `json:"good_previous,omitempty"`
 	artifactReport
 }
 
@@ -111,6 +112,7 @@ func (client *HubClient) recoverArtifactInstalls(ctx context.Context) {
 		}
 		artifact.mu.Lock()
 		artifact.recoverPending(ctx, name, client.nowUTC())
+		artifact.reclaimArtifactExportsAtStartup()
 		artifact.mu.Unlock()
 	}
 }
@@ -185,8 +187,7 @@ func (a *nodeArtifact) recoverInstall(ctx context.Context, name string, now time
 	}
 	completed := a.completedArtifactReport(name, r.InstalledHead)
 	if completed.Attempt == intent.Attempt && completed.AttemptedHead == intent.Target && completed.Previous == intent.Previous {
-		clearArtifactIntent(a.intentPath)
-		return completed.artifactReport
+		return a.finalizeArtifactRecord(completed)
 	}
 	switch intent.Phase {
 	case artifactPrepared, artifactTargetStarted:
@@ -278,16 +279,37 @@ func (a *nodeArtifact) publishCompletedArtifact(intent artifactInstallIntent, r 
 
 func (a *nodeArtifact) persistCompletedArtifact(intent artifactInstallIntent) artifactReport {
 	r := *intent.Outcome
-	completed := completedArtifactInstall{Attempt: intent.Attempt, Checkout: intent.Checkout, Ref: intent.Ref, artifactReport: r}
+	previous := intent.Previous
+	if r.State == "rolled_back" {
+		previous = a.completedArtifactReport(r.Artifact, intent.Previous).retainedPredecessor()
+	}
+	completed := completedArtifactInstall{
+		Attempt: intent.Attempt, Checkout: intent.Checkout, Ref: intent.Ref, GoodPrevious: previous, artifactReport: r,
+	}
 	if err := writeArtifactRecord(a.intentPath+".report", completed); err != nil {
 		slog.Warn("artifact install report could not be saved", "artifact", completed.Artifact, "error", err)
 		return r
 	}
-	clearArtifactIntent(a.intentPath)
-	if err := a.retainArtifactVersions(intent); err != nil {
-		slog.Warn("artifact version retention failed", "artifact", r.Artifact, "error", err)
+	return a.finalizeArtifactRecord(completed)
+}
+
+func (r completedArtifactInstall) retainedPredecessor() string {
+	if artifactHeadPattern.MatchString(r.GoodPrevious) {
+		return r.GoodPrevious
 	}
-	return r
+	if r.State == "installed" || r.State == "recovered" {
+		return r.Previous
+	}
+	return ""
+}
+
+func (a *nodeArtifact) finalizeArtifactRecord(completed completedArtifactInstall) artifactReport {
+	if err := a.retainArtifactVersions(completed.InstalledHead, completed.retainedPredecessor()); err != nil {
+		slog.Warn("artifact version retention failed", "artifact", completed.Artifact, "error", err)
+		return completed.artifactReport
+	}
+	clearArtifactIntent(a.intentPath)
+	return completed.artifactReport
 }
 
 func (a *nodeArtifact) makeArtifactOutputDir(intent artifactInstallIntent, phase string) (string, error) {

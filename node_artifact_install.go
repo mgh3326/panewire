@@ -93,6 +93,7 @@ type nodeArtifact struct {
 	store             string
 	recoveryPending   bool
 	pendingCheckpoint *artifactInstallIntent
+	hookLock          *os.File   // inherited by a hook until it and its children exit
 	mu                sync.Mutex // Serializes Git probes and installs.
 	reportMu          sync.Mutex
 	report            artifactReport
@@ -242,6 +243,9 @@ func (a *nodeArtifact) postInstall(ctx context.Context, output string) int {
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", a.spec.PostInstall)
 	cmd.Dir = a.directory()
 	cmd.Env = append(os.Environ(), "PANEWIRE_ARTIFACT_DIR="+a.directory(), "PANEWIRE_ARTIFACT_OUTPUT_DIR="+output)
+	if a.hookLock != nil {
+		cmd.ExtraFiles = []*os.File{a.hookLock}
+	}
 	nodeSetProcessGroup(cmd)
 	if err := cmd.Run(); err != nil {
 		var failure *exec.ExitError

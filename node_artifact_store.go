@@ -93,7 +93,18 @@ func (a *nodeArtifact) prepareStore(ctx context.Context, origin, head string) er
 }
 
 func (a *nodeArtifact) artifactLock() (func(), error) {
-	return tryNodeGitOpLock(filepath.Join(a.store, "install.lock"))
+	if a.legacyLayout() && !statePathsOutsideCheckout(a.directory(), a.store, a.intentPath) {
+		return nil, errors.New("artifact lock must live outside the legacy checkout")
+	}
+	file, release, err := tryArtifactStoreLock(filepath.Join(a.store, "install.lock"))
+	if err != nil {
+		return nil, err
+	}
+	a.hookLock = file
+	return func() {
+		a.hookLock = nil
+		release()
+	}, nil
 }
 
 func (a *nodeArtifact) install(ctx context.Context, target string, r artifactReport) artifactReport {
@@ -115,7 +126,11 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 		r.State = "current"
 		return r
 	}
-	if a.store == "" || a.intentPath == "" || (legacy && (nodePathWithin(dir, a.store) || nodePathWithin(dir, a.intentPath))) {
+	if a.store == "" || a.intentPath == "" {
+		return r
+	}
+	if legacy && !statePathsOutsideCheckout(dir, a.store, a.intentPath) {
+		r.State = artifactUnsupportedConfig
 		return r
 	}
 	if err := makePrivateArtifactDir(a.store); err != nil {
@@ -130,6 +145,9 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 		return r
 	}
 	defer release()
+	if err := a.reclaimArtifactExports(); err != nil {
+		return r
+	}
 	if a.hasArtifactIntent() {
 		r.State = "refused:busy"
 		return r
@@ -185,17 +203,32 @@ func (a *nodeArtifact) prepareArtifactAdoption(ctx context.Context, intent artif
 	dir := a.directory()
 	// Honor the checkout writer's existing lock without creating an extra
 	// entry alongside D. All artifact writers share the private store lock.
-	lock, err := nodeGitOpLockPath(dir)
+	state := filepath.Dir(filepath.Dir(a.store))
+	sharedPath, err := nodeCheckoutWriterLockPath(state, dir)
 	if err != nil {
 		return nil, "failed"
 	}
-	release, err := tryExistingNodeGitOpLock(lock)
+	shared, err := tryNodeGitOpLock(sharedPath)
 	if errors.Is(err, errNodeGitOpBusy) {
 		return nil, "refused:busy"
 	}
 	if err != nil {
 		return nil, "failed"
 	}
+	lock, err := nodeGitOpLockPath(dir)
+	if err != nil {
+		shared()
+		return nil, "failed"
+	}
+	legacy, err := tryExistingNodeGitOpLock(lock)
+	if err != nil {
+		shared()
+		if errors.Is(err, errNodeGitOpBusy) {
+			return nil, "refused:busy"
+		}
+		return nil, "failed"
+	}
+	release := func() { legacy(); shared() }
 	if state := a.checkArtifactAdoption(ctx, intent); state != "" {
 		release()
 		return nil, state
@@ -212,11 +245,11 @@ func (a *nodeArtifact) checkArtifactAdoption(ctx context.Context, intent artifac
 	if err != nil || branch != a.spec.Ref {
 		return "refused:branch"
 	}
-	status, err := artifactLegacyGit(ctx, dir, "status", "--porcelain", "--untracked-files=all")
+	clean, err := artifactLegacyClean(ctx, dir, intent.Previous)
 	if err != nil {
 		return "failed"
 	}
-	if status != "" {
+	if !clean {
 		return "refused:dirty"
 	}
 	origin, err := artifactLegacyGit(ctx, dir, "config", "--local", "--get", "remote.origin.url")
@@ -282,7 +315,7 @@ func (a *nodeArtifact) cleanArtifactSwitch(intent artifactInstallIntent) {
 	}
 }
 
-func (a *nodeArtifact) retainArtifactVersions(intent artifactInstallIntent) error {
+func (a *nodeArtifact) retainArtifactVersions(current, previous string) error {
 	dir := filepath.Join(a.store, "versions")
 	versions, err := os.ReadDir(dir)
 	if err != nil {
@@ -291,7 +324,7 @@ func (a *nodeArtifact) retainArtifactVersions(intent artifactInstallIntent) erro
 	var older []os.FileInfo
 	for _, entry := range versions {
 		name := entry.Name()
-		if !entry.IsDir() || !artifactHeadPattern.MatchString(name) || name == intent.Previous || name == intent.Target {
+		if !entry.IsDir() || !artifactHeadPattern.MatchString(name) || name == current || name == previous {
 			continue
 		}
 		info, err := entry.Info()

@@ -10,8 +10,11 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1006,4 +1009,265 @@ func TestArtifactCurrentDoesNotNeedIntentDirectory(t *testing.T) {
 	if report := f.install(f.previous); report.State != "current" {
 		t.Fatalf("current head requires an intent directory: %+v", report)
 	}
+}
+
+func TestArtifactRefusesAliasedStateInsideLegacyClone(t *testing.T) {
+	for _, name := range []string{"exact_checkout", "missing_subtree"} {
+		t.Run(name, func(t *testing.T) {
+			f := newArtifactFixture(t)
+			t.Cleanup(func() {
+				if err := teststate.RemoveAll(filepath.Dir(f.clone)); err != nil {
+					t.Error(err)
+				}
+			})
+			f.write(f.origin, "release", "target")
+			target := f.commit("target")
+			destination := f.clone
+			if name == "missing_subtree" {
+				destination = filepath.Join(f.clone, "ignored-state")
+				if err := os.Mkdir(destination, 0700); err != nil {
+					t.Fatal(err)
+				}
+				f.write(f.clone, ".git/info/exclude", "/ignored-state/\n")
+			}
+			alias := filepath.Join(t.TempDir(), "state")
+			if err := os.Symlink(destination, alias); err != nil {
+				t.Fatal(err)
+			}
+			if name == "missing_subtree" {
+				alias = filepath.Join(alias, "missing")
+			}
+			t.Setenv("XDG_STATE_HOME", alias)
+			f.client = f.restarted()
+			before := artifactSnapshot(t, f.clone)
+			r := f.install(target)
+			if r.State != "refused:unsupported_config" || artifactSnapshot(t, f.clone) != before {
+				t.Fatalf("aliased state entered preserved clone: %+v", r)
+			}
+		})
+	}
+}
+
+func TestArtifactAdoptionDoesNotRunLegacyCleanFilters(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, ".gitattributes", "install.sh filter=artifactfixture\n")
+	f.write(f.origin, "install.sh", "# unchanged fixture script\n")
+	f.previous = f.commit("configured filter")
+	f.git(f.clone, "pull", "--ff-only")
+	f.git(f.clone, "config", "filter.artifactfixture.clean", "sh -c 'echo invoked > .git/filter-witness; cat'")
+	// Keep the byte count unchanged so status must compare file contents.
+	f.write(f.clone, "install.sh", "# modified! fixture script\n")
+	older := time.Unix(234, 0)
+	if err := os.Chtimes(filepath.Join(f.clone, "install.sh"), older, older); err != nil {
+		t.Fatal(err)
+	}
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	before := artifactSnapshot(t, f.clone)
+	r := f.install(target)
+	if r.State != "refused:dirty" || artifactSnapshot(t, f.clone) != before {
+		t.Fatalf("legacy clean filter wrote during adoption: %+v", r)
+	}
+}
+
+func TestArtifactAdoptionAndCheckoutPullShareFirstWriterLock(t *testing.T) {
+	for _, writer := range []string{"checkout_pull", "adoption"} {
+		t.Run(writer, func(t *testing.T) {
+			f := newArtifactFixture(t)
+			f.write(f.origin, "release", "target")
+			target := f.commit("target")
+			// Seed the shared lock before a sibling git-op lock has ever existed.
+			lockDir := filepath.Join(panewireStateDir(), "checkout-locks")
+			if err := os.MkdirAll(lockDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			lock := filepath.Join(lockDir, fmt.Sprintf("%x.lock", sha256.Sum256([]byte(nodeResolvedPath(f.clone)))))
+			release, err := tryNodeGitOpLock(lock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			before := artifactSnapshot(t, f.clone)
+			if writer == "checkout_pull" {
+				f.client.nodeGitLockWait = time.Millisecond
+				r := f.client.nodeCheckoutPullRun(t.Context(), "fixture", f.clone, target)
+				if r.Reason != nodeCheckoutReasonBusy {
+					t.Fatalf("checkout pulled under first-writer lock: %+v", r)
+				}
+			} else if r := f.install(target); r.State != "refused:busy" {
+				t.Fatalf("adoption proceeded under first-writer lock: %+v", r)
+			}
+			if artifactSnapshot(t, f.clone) != before {
+				t.Fatal("legacy tree changed under shared lock")
+			}
+		})
+	}
+}
+
+func TestArtifactStartupReclaimsUnpublishedExportsWithoutIntent(t *testing.T) {
+	f := newArtifactFixture(t)
+	a := f.artifact()
+	for _, stage := range []string{"tmp/interrupted", "versions/.export-interrupted"} {
+		f.write(a.store, stage+"/install.sh", "unfinished")
+	}
+	f.write(a.store, filepath.Join("versions", f.previous, "install.sh"), "complete")
+	if a.hasArtifactIntent() {
+		t.Fatal("export fixture has an intent")
+	}
+	f.restarted().recoverArtifactInstalls(t.Context())
+	for _, stage := range []string{"tmp/interrupted", "versions/.export-interrupted"} {
+		if _, err := os.Lstat(filepath.Join(a.store, stage)); !os.IsNotExist(err) {
+			t.Fatalf("unpublished export remains: %s (%v)", stage, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(a.version(f.previous), "install.sh")); err != nil {
+		t.Fatalf("published version was removed: %v", err)
+	}
+}
+
+func TestArtifactRollbackRetainsLastSuccessfulPredecessor(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "release", "installed")
+	current := f.commit("install")
+	if r := f.install(current); r.State != "installed" {
+		t.Fatalf("initial install: %+v", r)
+	}
+	for i := 1; i <= 4; i++ {
+		f.write(f.origin, "install.sh", fmt.Sprintf("exit %d\n", i))
+		failed := f.commit("fail hook")
+		if r := f.install(failed); r.State != "rolled_back" || r.InstalledHead != current {
+			t.Fatalf("rollback %d: %+v", i, r)
+		}
+		f.client = f.restarted()
+		f.client.recoverArtifactInstalls(t.Context())
+		if _, err := os.Stat(f.artifact().version(f.previous)); err != nil {
+			t.Fatalf("rollback %d pruned the last successful predecessor: %v", i, err)
+		}
+	}
+}
+
+func TestArtifactStartupPrunesAfterCompletedReportWrite(t *testing.T) {
+	f := newArtifactFixture(t)
+	heads := []string{f.previous}
+	for i := 1; i <= 3; i++ {
+		f.write(f.origin, "release", fmt.Sprint(i))
+		target := f.commit("install")
+		if r := f.install(target); r.State != "installed" {
+			t.Fatalf("install %d: %+v", i, r)
+		}
+		heads = append(heads, target)
+	}
+	f.write(f.origin, "release", "fourth")
+	target := f.commit("install")
+	a := f.artifact()
+	if _, err := a.storeGit(t.Context(), "fetch", "--no-tags", "origin", a.spec.Ref); err != nil {
+		t.Fatal(err)
+	}
+	previous := heads[len(heads)-1]
+	intent := artifactInstallIntent{
+		Artifact: "rstack", Attempt: "before-prune", Previous: previous, Target: target,
+		Checkout: a.directory(), Ref: a.spec.Ref, Phase: artifactCompleted,
+	}
+	if err := a.exportArtifactVersion(t.Context(), target, intent.Attempt); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.switchArtifactVersion(intent, previous, target); err != nil {
+		t.Fatal(err)
+	}
+	report := artifactReport{Artifact: "rstack", InstalledHead: target, Previous: previous, AttemptedHead: target, State: "installed", At: time.Now(), Notice: "completed"}
+	intent.Outcome = &report
+	f.saveIntent(intent)
+	if err := writeArtifactRecord(a.intentPath+".report", completedArtifactInstall{Attempt: intent.Attempt, Checkout: intent.Checkout, Ref: intent.Ref, artifactReport: report}); err != nil {
+		t.Fatal(err)
+	}
+	client := f.restarted()
+	client.recoverArtifactInstalls(t.Context())
+	reports := client.artifactReports()
+	if _, err := os.Stat(a.version(heads[0])); !os.IsNotExist(err) || a.hasArtifactIntent() || len(reports) != 1 || reports[0].InstalledHead != target {
+		t.Fatalf("restart skipped pruning after report write: oldest=%v intent=%v reports=%+v", err, a.hasArtifactIntent(), reports)
+	}
+}
+
+func TestArtifactHookRecoveryWaitsForCrashedNodesHook(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("hook lifetime relies on inherited flock")
+	}
+	f := newArtifactFixture(t)
+	f.write(f.origin, "install.sh", `printf '%s\n' "$$" >> "$PANEWIRE_ARTIFACT_OUTPUT_DIR/invocations"
+while ! test -f "$PANEWIRE_ARTIFACT_OUTPUT_DIR/release"; do sleep 0.02; done
+`)
+	intent := f.prepareSwitch(f.commit("hook with a deliberate pause"))
+	a := f.artifact()
+	if err := a.switchArtifactVersion(intent, intent.Previous, intent.Target); err != nil {
+		t.Fatal(err)
+	}
+	f.saveIntent(intent)
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(bin, "-test.run=^TestArtifactHookRecoveryCrashChild$")
+	child.Env = append(os.Environ(), "PANEWIRE_TEST_CRASH_ARTIFACT="+f.clone, "PANEWIRE_TEST_CRASH_STATE="+os.Getenv("XDG_STATE_HOME"))
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	t.Cleanup(func() {
+		if !waited {
+			_ = child.Process.Kill()
+			_ = child.Wait()
+		}
+	})
+	output := filepath.Join(a.store, "attempts", intent.Attempt, "target")
+	marker := filepath.Join(output, "invocations")
+	eventually(t, 5*time.Second, "first hook reached its pause", func() bool {
+		data, _ := os.ReadFile(marker)
+		return strings.HasSuffix(string(data), "\n")
+	})
+	data, err := os.ReadFile(marker)
+	pid, pidErr := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pidErr != nil {
+		t.Fatalf("hook identity: %q (%v, %v)", data, err, pidErr)
+	}
+	hook, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookFinished := false
+	t.Cleanup(func() {
+		if !hookFinished {
+			_ = hook.Kill()
+		}
+	})
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = child.Wait()
+	waited = true
+
+	restarted := f.restarted()
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	restarted.recoverArtifactInstalls(ctx)
+	if data, err := os.ReadFile(marker); err != nil || strings.Count(string(data), "\n") != 1 {
+		t.Fatalf("recovery overlapped a live hook: %q (%v)", data, err)
+	}
+	f.write(output, "release", "")
+	eventually(t, 3*time.Second, "recovery after surviving hook exited", func() bool {
+		restarted.recoverArtifactInstalls(t.Context())
+		reports := restarted.artifactReports()
+		return len(reports) == 1 && reports[0].State == "recovered" && !a.hasArtifactIntent()
+	})
+	hookFinished = true
+}
+
+func TestArtifactHookRecoveryCrashChild(t *testing.T) {
+	dir := os.Getenv("PANEWIRE_TEST_CRASH_ARTIFACT")
+	if dir == "" {
+		t.Skip("subprocess fixture")
+	}
+	t.Setenv("XDG_STATE_HOME", os.Getenv("PANEWIRE_TEST_CRASH_STATE"))
+	client := &HubClient{now: time.Now}
+	client.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": {Dir: dir, Ref: "refs/heads/main", PostInstall: "sh install.sh", Timeout: 15 * time.Second}})
+	client.recoverArtifactInstalls(t.Context())
 }

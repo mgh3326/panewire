@@ -24,7 +24,28 @@ func tryExistingNodeGitOpLock(path string) (func(), error) {
 	return release, err
 }
 
+func tryArtifactStoreLock(path string) (*os.File, func(), error) {
+	file, err := openNodeGitFileLock(path, os.O_CREATE|os.O_RDWR)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Close only our descriptor. A surviving hook can hold the same flock
+	// through its inherited descriptor after this process exits.
+	return file, func() { _ = file.Close() }, nil
+}
+
 func tryNodeGitFileLock(path string, flags int) (func(), error) {
+	file, err := openNodeGitFileLock(path, flags)
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		file.Close()
+	}, nil
+}
+
+func openNodeGitFileLock(path string, flags int) (*os.File, error) {
 	file, err := os.OpenFile(path, flags, 0600)
 	if err != nil {
 		return nil, err
@@ -36,8 +57,5 @@ func tryNodeGitFileLock(path string, flags int) (func(), error) {
 		}
 		return nil, err
 	}
-	return func() {
-		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
-		file.Close()
-	}, nil
+	return file, nil
 }

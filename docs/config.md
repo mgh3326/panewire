@@ -2212,7 +2212,8 @@ defaults to `~/.local/state/panewire/artifacts/<artifact>`. Files in this
 store belong to the executor. The configured `dir` becomes a symlink to
 `versions/<head>`. After adoption, updating the symlink by rename keeps
 the configured path available throughout the switch. The node keeps the
-current and previous heads and up to two older exports. Commands that
+current head, its predecessor from the last successful install, and up to
+two older exports. Commands that
 need a Git checkout, including `panewire fleet checkout-pull rstack`,
 should use a separate clone.
 
@@ -2221,8 +2222,9 @@ symlink, and runs `post_install` from the new version. The hook gets the
 stable configured path in `PANEWIRE_ARTIFACT_DIR` and a writable
 per-phase directory in `PANEWIRE_ARTIFACT_OUTPUT_DIR`. A failed or timed-out
 hook switches the link back and runs the same command at the previous
-version. The report records both exit codes. The hook must be safe to
-retry and must use the stable path for links it creates. Configure rstack
+version. The report records both exit codes. A hook that survives a node
+exit holds the install lock until it exits. The hook must be safe to retry
+and must use the stable path for links it creates. Configure rstack
 on a host after both the symlink-aware rstack hook and this executor are
 installed.
 

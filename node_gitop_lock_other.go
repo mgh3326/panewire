@@ -43,3 +43,8 @@ func tryExistingNodeGitOpLock(path string) (func(), error) {
 	}
 	return nil, errNodeGitOpBusy
 }
+
+func tryArtifactStoreLock(path string) (*os.File, func(), error) {
+	release, err := tryNodeGitOpLock(path)
+	return nil, release, err
+}

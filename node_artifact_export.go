@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -203,6 +204,58 @@ func writeArtifactArchive(staging string, input io.Reader) error {
 		}
 		if err := errors.Join(file.Sync(), file.Close()); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func (a *nodeArtifact) reclaimArtifactExportsAtStartup() {
+	if a.store == "" || (a.legacyLayout() && !statePathsOutsideCheckout(a.directory(), a.store, a.intentPath)) {
+		return
+	}
+	if info, err := os.Lstat(a.store); err != nil || !info.IsDir() {
+		return
+	}
+	release, err := a.artifactLock()
+	if err != nil {
+		return
+	}
+	defer release()
+	if err := a.reclaimArtifactExports(); err != nil {
+		slog.Warn("artifact export staging cleanup failed", "error", err)
+	}
+}
+
+// The store lock excludes a live exporter. Only staging names reserved by
+// exportArtifactVersion are reclaimed, regardless of journal presence.
+func (a *nodeArtifact) reclaimArtifactExports() error {
+	for _, staging := range []struct {
+		dir    string
+		prefix string
+	}{{"tmp", ""}, {"versions", ".export-"}} {
+		dir := filepath.Join(a.store, staging.dir)
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		changed := false
+		for _, entry := range entries {
+			attempt, ok := strings.CutPrefix(entry.Name(), staging.prefix)
+			if !ok || !entry.IsDir() || !validNodeJobName(attempt) {
+				continue
+			}
+			if err := removeArtifactVersion(filepath.Join(dir, entry.Name())); err != nil {
+				return err
+			}
+			changed = true
+		}
+		if changed {
+			if err := syncArtifactDirectory(dir); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
