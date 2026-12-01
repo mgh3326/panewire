@@ -173,6 +173,18 @@ func TestHubStoreCopyRoundTrips(t *testing.T) {
 	if err = copyHubStore(t.Context(), pgURL, mysqlTargetURL, "", true, false, &report); err == nil || !strings.Contains(err.Error(), "lane_inbox") {
 		t.Fatalf("altered target: %v", err)
 	}
+	report.Reset()
+	if err = copyHubStore(t.Context(), pgURL, mysqlTargetURL, "hub_stop_nodes", true, false, &report); err != nil {
+		t.Fatalf("verify copied stop checkpoint: %v\n%s", err, report.String())
+	}
+	if _, err = target.Exec(`UPDATE hub_stop_nodes SET last_seen = 0 WHERE machine_id = ''`); err != nil {
+		t.Fatal(err)
+	}
+	report.Reset()
+	if err = copyHubStore(t.Context(), pgURL, mysqlTargetURL, "hub_stop_nodes", true, false, &report); err == nil ||
+		!strings.Contains(err.Error(), "hub_stop_nodes checksum or count mismatch") {
+		t.Fatalf("verify altered stop checkpoint: %v\n%s", err, report.String())
+	}
 	// Build a SQLite fixture independently of the copier's table inventory.
 	sqlitePath := filepath.Join(t.TempDir(), "source.sqlite")
 	makeCopySQLiteFixture(t, source.db, sqlitePath, names)
@@ -242,7 +254,9 @@ func copyFixtureTables(t *testing.T) []string {
 			names = append(names, string(m[1]))
 		}
 	}
-	return names
+	// The readiness migration uses CREATE TABLE IF NOT EXISTS, so its
+	// checkpoint table is outside the unguarded CREATE TABLE matches above.
+	return append(names, "hub_stop_nodes")
 }
 func assertCopyChecksumsEqual(t *testing.T, first, second string, names []string) {
 	t.Helper()

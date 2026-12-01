@@ -77,49 +77,71 @@ sees the `503 hub_draining` answer once per attempt.
 
 ## shiftgate hooks for the hub
 
-On oci, use these hooks with the host's configured panewire credentials.
-`$current` is `~/panewire-hub/bin/panewire-current`. `$candidate` is the
-versioned binary being installed, and `$out` is the pre-stop dump path.
+On oci, configure these hooks for the `opc` user with the host's panewire
+credentials. Shiftgate replaces `{candidate}` with the absolute path of the
+versioned binary and `{tag}` with the release tag. In the YAML below, replace
+`/<opc-home>` with the absolute home directory of the deployment user before
+installing the configuration.
 
-- H2 preflight runs both candidate commands before install.
+Bootstrap with a release that supports `hub ready` before enabling these
+hooks. Shiftgate runs the same readiness hook after restoring the previous
+release, so the current hub and its retained rollback target must both serve
+the readiness API.
 
-  ```sh
-  "$candidate" catalog list
-  "$candidate" plan --grade B --t T2 --role implementer --json
-  ```
+```yaml
+preflight:
+  - ["{candidate}", "catalog", "list"]
+  - ["{candidate}", "plan", "--grade", "B", "--t", "T2", "--role", "implementer", "--json"]
+gate: ["/usr/local/bin/panewire", "hub", "restart-gate", "--json"]
+before_start:
+  - ["/<opc-home>/panewire-hub/bin/predeploy-dump.sh", "{tag}"]
+ready: ["/usr/local/bin/panewire", "hub", "ready", "--timeout", "3m"]
+after_ready: ["/<opc-home>/panewire-hub/bin/postdeploy-errors.sh", "{tag}"]
+health: ["/usr/bin/curl", "-fsS", "http://127.0.0.1:9377/healthz"]
+```
 
-- H3 and H4 use the hub's current spawn operations and job index immediately
-  before stopping it.
-
-  After a hub restart, wait until every connected node has reported active jobs; until then the gate returns exit 3 with reason `nodes_unreported`.
-
-  ```sh
-  "$current" hub restart-gate --json
-  ```
-
-  Exit 0 returns `"decision":"go"`. Exit 3 returns `"decision":"wait"` with
+- H2 runs both candidate commands before install.
+- H3 and H4 check the current hub's spawn operations and job index before stop.
+  Shiftgate runs `restart-gate` early, then runs it again under its host lock
+  immediately before `systemctl stop`. After a hub restart, the gate returns
+  exit 3 with reason `nodes_unreported` until every connected node has
+  reported active jobs. Exit 0 returns
+  `"decision":"go"`. Exit 3 returns `"decision":"wait"` with
   `executing_spawns` and `live_reviewers`. Spawn entries include request ID,
   job, host, state, and deadline. Reviewer entries include job, host, and age
   in seconds. Reviewer jobs active for more than 15 minutes appear in
   `overdue_reviewer` and permit a restart if there are no other blockers.
-  A reviewer without a start timestamp blocks and has a null age. Exit 1
-  means the gate could not read the hub, including a hub version that lacks
-  the API. Exit 2 means invalid usage. The command uses `PANEWIRE_HUB_URL`,
-  `PANEWIRE_HUB_TOKEN_ENV`, and optional `PANEWIRE_HUB_CF_ENV`.
+  A reviewer without a start timestamp blocks and has a null age. A newly
+  accepted spawn or a reviewer first reported after the check can race the
+  stop. A node unwinding a spawn past its hub deadline and launches through
+  the legacy direct-spawn endpoint are outside this check.
+- H5 runs after stop and before start. The wrapper publishes a non-empty
+  `var/pre-<tag>.mysql.sql.gz` and copies `var/hub-inbox.sqlite3` to
+  `var/hub-inbox.sqlite3.pre-<tag>` if present. The hook fails if either
+  required backup cannot be written. Install `sqlite3` on the host for the
+  inbox backup, which includes committed WAL entries. The first validated MySQL
+  dump for each tag is kept at `var/pre-<tag>.first.mysql.sql.gz`. A retry
+  refreshes the canonical dump and preserves that first snapshot.
+- H6 restores the installed candidate's SELinux file context with
+  `/usr/sbin/restorecon` on the candidate's absolute path.
+- H8 and H9 run once after start. The ready hook requires six consecutive
+  successful checks of the local health endpoint, spaced five seconds apart,
+  an `ADMITTED` placement plan, and current sessions for the nodes connected
+  in the ten minutes before the previous stop. Graceful shutdown records that
+  cohort in the hub store before it redials the nodes. The first upgrade
+  from a hub without the checkpoint starts with an empty cohort. Abrupt
+  termination or a failed checkpoint leaves readiness unavailable on the
+  next start. Shiftgate runs the health hook at each interval of the window.
+- H10 runs as `after_ready` immediately after `panewire hub ready` passes
+  and before the health window begins. The hook waits 20 seconds, then counts
+  journal lines containing ` ERROR ` since the current `panewire-hub` activation.
+  It appends the count, release tag, and UTC observation time to
+  `~/panewire-hub/var/postdeploy-errors.log`. The `opc` user needs
+  read access to the unit journal. Any recorded count returns exit 0.
+  A journal read or log write failure surfaces as a shiftgate warning.
 
-  The read is a point-in-time check. A newly accepted spawn or a reviewer
-  first reported after the check can race the stop. A node still unwinding a
-  spawn past its hub deadline is outside this check, as are launches through
-  the legacy direct-spawn endpoint, which has no durable operation row.
-
-- H5 writes the MySQL dump before stopping the hub.
-
-  ```sh
-  hk-infisical run /panewire-hub -- bash ~/panewire-hub/bin/pw-hub-mysqldump.sh "$out"
-  ```
-
-- H6 restores the installed candidate's SELinux file context.
-
-  ```sh
-  restorecon "$candidate"
-  ```
+Both hub commands use `PANEWIRE_HUB_URL`, `PANEWIRE_HUB_TOKEN_ENV`, and
+optional `PANEWIRE_HUB_CF_ENV`. The hook binary at `/usr/local/bin/panewire`
+must include `hub ready`. The ready command exits 0 on success, 3 on timeout
+with missing conditions, 1 on a read failure, and 2 for invalid usage.
+Use `--json` to read the `ready` boolean and `missing` array.
