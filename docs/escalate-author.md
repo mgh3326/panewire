@@ -226,6 +226,31 @@ that does not settle it keeps the stage, files the decision event and answers
 author reads the K from the node through the fence (never `pane.ladder_close`,
 which would run a close the node has no record of) instead of reading the marker.
 
+## Close authority and transfer interlock (hk 7934)
+
+- A first acting close requires a fresh HK owner with a positive epoch on the
+  holder's node. A saved assignment and the active cache must agree when
+  present. An ended assignment corroborates an eligible completed holder.
+  An unreadable owner, assignment or transfer journal, a pending transfer,
+  and a competing close action keep the step pending. The node status reply
+  supplies the attempt ID.
+- The hub captures outside the per-job action lock. Inside it the hub rereads
+  ownership, checks competing actions, and commits the first binding. The
+  lock order is `ladderMu → job action lock → h.mu`. Only the caller that
+  commits the binding can send the first acting frame, on a connection that
+  advertises the base protocol. The job lock ends before predecessor end and
+  successor activation.
+- Reassignment checks the staged binding under the same job lock and refuses
+  on a committed binding or an unreadable stage. On retry the hub reads the
+  frozen K through the nonacting fence. A marker remains unresolved, and
+  ordinary expiry preserves a historical close when it cannot finish the
+  handoff. A proven settlement can release the transfer interlock.
+- An owed step that still needs a pane close stays pending in its original
+  window. An unbound owed step can still expire at the cutoff. A committed
+  owed stage keeps its reservation and owed row for bound settlement
+  (hk 7982). Pane-less placement still proceeds through the fresh-checkout
+  path.
+
 ## Releasing an unresolved stage (hk 6115)
 
 `panewire hub ladder release STAGE_REQUEST_ID --reason TEXT` (operator token

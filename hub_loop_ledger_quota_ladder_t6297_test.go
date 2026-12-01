@@ -125,6 +125,10 @@ func TestQuotaLadderStuckStageStaysMadeNotDone_t6297(t *testing.T) {
 	if result, _ := f.escalate(t, nil); result.Code != "pending" {
 		t.Fatalf("the lost close reply must leave the stage: %+v", result)
 	}
+	// The lost reply left the node's K record unknown, so a fence cannot
+	// settle it and the stage stays for the operator (hk 7934: expiry is
+	// verdict-led, never a blind release).
+	f.fenceAnswer = nodeLadderUnknown
 	staleLadderClock(f.hub)
 	for range 3 {
 		f.hub.expireStagedLadderSteps(t.Context())

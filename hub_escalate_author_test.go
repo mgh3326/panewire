@@ -97,6 +97,7 @@ type escalateFixture struct {
 	// holder's node, in order.
 	relays []string
 
+	dropCloseReply func() bool
 	// extraReply answers an op before the defaults, for a test that needs a
 	// node answer the common fixture does not model; nil/absent falls through.
 	extraReply func(op string, command map[string]json.RawMessage) map[string]any
@@ -164,6 +165,7 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 	jobs := &quotaJobs{records: map[string]map[string]any{job: {
 		"state": "spawned", "profile": "sonnet", "effort": "high", "pool": "claude",
 		"family": "anthropic", "model": "sonnet-m", "owner_lane": "parent", "task_id": "42",
+		"owner_node": "machine-a", "owner_epoch": float64(1),
 	}}}
 	var fx *escalateFixture
 	hub.spawnNewApp = func(out, errout io.Writer) (*fleet.App, error) {
@@ -252,6 +254,18 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 	return f
 }
 
+// setDurableOwner writes the durable HK owner a ladder close must prove
+// (hk 7934). A fixture that stages a close without a real hk server keeps the
+// record's owner in step with the hub's job epoch.
+func (f *escalateFixture) setDurableOwner(job, node string, epoch uint64) {
+	f.jobs.mu.Lock()
+	defer f.jobs.mu.Unlock()
+	if record := f.jobs.records[job]; record != nil {
+		record["owner_node"] = node
+		record["owner_epoch"] = float64(epoch)
+	}
+}
+
 // boundJob is the job hk's task names: the author until a successor has been
 // activated, then the successor (the node's rebind), unless a test pins it.
 func (f *escalateFixture) boundJob(ctx context.Context, job string) (bound, state string, err error) {
@@ -321,6 +335,9 @@ func (f *escalateFixture) serveNode(ctx context.Context, t *testing.T) {
 			if extra := f.extraReply(op, command); extra != nil {
 				reply = extra
 			}
+		}
+		if op == nodeCommandLadderClose && f.dropCloseReply != nil && f.dropCloseReply() {
+			continue
 		}
 		for key, value := range reply {
 			message[key] = value
@@ -736,14 +753,15 @@ func TestEscalateAuthorReplayClaimsTheSuccessorOfAnEndedRecord(t *testing.T) {
 		t.Fatalf("stage: %+v", result)
 	}
 	f.markLostFails = false
+	f.fenceAnswer = nodeLadderClosed
 	f.endHolder(fleet.LadderStepEndReason(5, "pw-task-53-l1"))
 	placed := placedAnywhere
 	result, commands := f.escalate(t, &placed)
 	if result.Code != "" || result.Job != "pw-task-53-l1" || result.Rung != "sonnet@xhigh" {
 		t.Fatalf("result=%+v", result)
 	}
-	if len(commands) != 0 {
-		t.Fatalf("the pane is closed and the record ended already: %v", commandOps(commands))
+	if ops := commandOps(commands); !slices.Equal(ops, []string{nodeCommandLadderFence}) {
+		t.Fatalf("a committed retry must only read the frozen K: %v", ops)
 	}
 	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), "pw-task-53-l1"); err != nil {
 		t.Fatalf("the successor must be claimed: %v", err)
@@ -771,13 +789,14 @@ func TestEscalateAuthorRetryAfterAFailedRecordWrite(t *testing.T) {
 		t.Fatalf("result=%+v", result)
 	}
 	f.markLostFails, f.paneAbsent = false, true
+	f.fenceAnswer = nodeLadderClosed
 	placed := placedAnywhere
 	result, commands := f.escalate(t, &placed)
 	if result.Code != "" || result.Job != "pw-task-55-l1" {
 		t.Fatalf("the retry must place the successor: %+v", result)
 	}
-	if ops := commandOps(commands); !slices.Equal(ops, []string{"agents.list", "job.mark_lost"}) {
-		t.Fatalf("an absent pane needs no close: %v", ops)
+	if ops := commandOps(commands); !slices.Equal(ops, []string{"pane.ladder_close_fence", "job.mark_lost"}) {
+		t.Fatalf("a bound retry reads its frozen verdict and sends no close: %v", ops)
 	}
 }
 
@@ -1054,6 +1073,7 @@ func TestEscalateAuthorResumesStagedSuccessorWithoutCatalogRung(t *testing.T) {
 	if first.Code != "job_not_marked" {
 		t.Fatalf("first=%+v", first)
 	}
+	f.fenceAnswer = nodeLadderClosed
 	f.endHolder(fleet.LadderStepEndReason(5, f.job+"-l1"))
 	request := f.request()
 	request.Profile, request.Step = "", ""
@@ -1264,6 +1284,7 @@ func TestEscalateAuthorStagedReplayIgnoresChangedCatalogRung(t *testing.T) {
 		t.Fatalf("stage=%+v", result)
 	}
 	f.markLostFails, f.paneAbsent = false, true
+	f.fenceAnswer = nodeLadderClosed
 	request := f.request()
 	request.Profile, request.Effort = "opus", "high"
 	type answer struct {
@@ -1295,17 +1316,16 @@ func TestEscalateAuthorDropsStageForIndependentlyTerminalParent(t *testing.T) {
 	for _, state := range []string{"lost", "completed", "escalated"} {
 		t.Run(state, func(t *testing.T) {
 			f := newEscalateFixture(t, "author-independent-end")
-			f.markLostFails = true
-			if result, _ := f.escalate(t, nil); result.Code != "job_not_marked" {
+			f.closeLost = true
+			if result, _ := f.escalate(t, nil); result.Code != "pending" {
 				t.Fatalf("stage=%+v", result)
 			}
 			f.jobs.mu.Lock()
 			f.jobs.records[f.job]["state"] = state
 			f.jobs.records[f.job]["end_reason"] = "quota_stop replaced_by=other"
 			f.jobs.mu.Unlock()
-			// The first call closed the pane: a completed record with the
-			// pane gone is the independent end (a completed record with the
-			// pane still there is a working author, hub_escalate_author_completed_test.go).
+			// The K fence proves the first close did not run. The pane's
+			// disappearance has an independent cause.
 			f.paneAbsent = true
 			result, _ := f.escalate(t, nil)
 			if result.Code != "parent_ended" {
@@ -1325,8 +1345,13 @@ func TestExpiredLadderStageRecoversTerminalPredecessor(t *testing.T) {
 	for _, ownStep := range []bool{false, true} {
 		t.Run(fmt.Sprint(ownStep), func(t *testing.T) {
 			f := newEscalateFixture(t, "author-expired-terminal")
-			f.markLostFails = true
-			if result, _ := f.escalate(t, nil); result.Code != "job_not_marked" {
+			if ownStep {
+				f.markLostFails = true
+				f.fenceAnswer = nodeLadderClosed
+			} else {
+				f.closeLost = true
+			}
+			if result, _ := f.escalate(t, nil); ownStep && result.Code != "job_not_marked" || !ownStep && result.Code != "pending" {
 				t.Fatalf("stage=%+v", result)
 			}
 			reason := "quota_stop replaced_by=other"
@@ -1363,18 +1388,19 @@ func TestEscalateAuthorUnavailableSelectionWithoutStageDoesNotClose(t *testing.T
 	}
 }
 
-func TestEscalateAuthorDropsStageWhenParentCompletesDuringClose(t *testing.T) {
+func TestEscalateAuthorKeepsClosedStageWhenParentCompletesDuringMark(t *testing.T) {
 	f := newEscalateFixture(t, "author-completes-during-close")
 	f.markLostCompleted = true
 	result, _ := f.escalate(t, nil)
-	if result.Code != "parent_ended" {
-		t.Fatalf("result=%+v", result)
+	if result.Code != "pending" {
+		t.Fatalf("want pending after a raced completion: %+v", result)
 	}
-	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); err == nil {
-		t.Fatal("staged successor remains")
+	stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1")
+	if err != nil || stage.Status != "staged" || stagedLadderClose(stage) == nil {
+		t.Fatalf("historical close lost its binding: %+v err=%v", stage, err)
 	}
-	if _, _, _, err := f.hub.inbox.store.spawnRoleOwner(t.Context(), "42:implementer"); err == nil {
-		t.Fatal("staged role remains reserved")
+	if ownerID, _, _, err := f.hub.inbox.store.spawnRoleOwner(t.Context(), "42:implementer"); err != nil || ownerID != stage.Request.RequestID {
+		t.Fatalf("stage lost its reservation: owner=%q err=%v", ownerID, err)
 	}
 }
 

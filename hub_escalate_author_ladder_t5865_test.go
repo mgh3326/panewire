@@ -1,7 +1,7 @@
 package panewire
 
 import (
-	"database/sql"
+	"context"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -21,6 +21,8 @@ type ladderCloseFixture struct {
 	answer, fenceAnswer string
 	stageAtSend         *fleet.LadderCloseBinding
 	closeArgs           nodeLadderCloseArgs
+	statusFailed        bool
+	captureFails        bool
 }
 
 func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseFixture {
@@ -30,9 +32,13 @@ func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseF
 	f.hub.nodes["machine-a"].capabilities = map[string]bool{hubCapabilityCloseQuestion: true, hubCapabilityLadderClose: capable}
 	f.hub.jobs[job] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: job, Epoch: 3}, Node: "machine-a"}
 	f.hub.mu.Unlock()
+	f.setDurableOwner(job, "machine-a", 3)
 	f.extraReply = func(op string, command map[string]json.RawMessage) map[string]any {
 		switch op {
 		case nodeCommandPaneCloseStatus:
+			if f.statusFailed {
+				return map[string]any{"error": "journal_failed"}
+			}
 			return map[string]any{"result": nodeCloseOpStatusResult{State: nodeCloseOpNone, Attempt: "attempt-1"}}
 		case nodeCommandLadderClose:
 			f.mu.Lock()
@@ -49,6 +55,10 @@ func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseF
 				result.Reason = nodePaneChanged
 			}
 			return map[string]any{"result": result}
+		case nodeCommandPaneCapture:
+			if f.captureFails {
+				return map[string]any{"error": "capture_failed"}
+			}
 		case nodeCommandLadderFence:
 			if f.fenceAnswer == "none" {
 				return map[string]any{"error": "journal_failed"}
@@ -106,11 +116,14 @@ func TestEscalateAuthorLadderCloseUnknownKeepsTheStage(t *testing.T) {
 	for _, answer := range []string{nodeLadderUnknown, "none"} {
 		t.Run(answer, func(t *testing.T) {
 			f := newLadderCloseFixture(t, "pw-task-5865-unknown", true)
-			f.answer = answer
-			for range 2 {
-				result, _ := f.escalate(t, nil)
+			f.answer, f.fenceAnswer = answer, answer
+			for attempt := range 2 {
+				result, commands := f.escalate(t, nil)
 				if result.Code != "pending" {
 					t.Fatalf("result=%+v", result)
+				}
+				if attempt > 0 && !slices.Equal(commandOps(commands), []string{nodeCommandLadderFence}) {
+					t.Fatalf("committed retry must only fence: %v", commandOps(commands))
 				}
 			}
 			stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1")
@@ -284,6 +297,15 @@ func TestEscalateAuthorLadderCloseRequiresAvailableOwnership(t *testing.T) {
 				f.hub.jobs[f.job] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: f.job, Epoch: 4}, Node: "machine-b"}
 			}
 			f.hub.mu.Unlock()
+			if source == "missing owner" {
+				// hk 7934: the durable owner is the proof, so "missing" now
+				// means the job record carries none, not only that the hub's
+				// in-memory cache forgot it.
+				f.jobs.mu.Lock()
+				delete(f.jobs.records[f.job], "owner_node")
+				delete(f.jobs.records[f.job], "owner_epoch")
+				f.jobs.mu.Unlock()
+			}
 			if source == "job record" || source == "malformed job record" {
 				f.jobs.mu.Lock()
 				f.jobs.records[f.job]["owner_node"] = "machine-b"
@@ -308,7 +330,7 @@ func TestEscalateAuthorLadderCloseRequiresAvailableOwnership(t *testing.T) {
 	}
 }
 
-func TestEscalateAuthorDeferredDeadlineWhileSavingFirstBinding(t *testing.T) {
+func TestEscalateAuthorDeferredDeadlineDuringPreflight(t *testing.T) {
 	for _, limit := range []string{"stage", "owed window", "owed window with rollback"} {
 		t.Run(limit, func(t *testing.T) {
 			f := newLadderCloseFixture(t, "pw-task-expired-bind", true)
@@ -334,59 +356,18 @@ func TestEscalateAuthorDeferredDeadlineWhileSavingFirstBinding(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			type bindWait struct {
-				conn      *sql.Conn
-				waitCount int64
-				err       error
-			}
-			waiting := make(chan bindWait, 1)
-			reply := f.extraReply
-			f.extraReply = func(op string, command map[string]json.RawMessage) map[string]any {
-				if op == nodeCommandPaneCapture {
-					// Hold the only connection after capture. The next store
-					// operation is the first close binding.
-					conn, err := db.Conn(t.Context())
-					waiting <- bindWait{conn, db.Stats().WaitCount, err}
+			// The owed path never reaches capture or binding. Move the clock
+			// after staging, while its final placement preflight runs.
+			plan := f.hub.ladderPlan
+			f.hub.ladderPlan = func(ctx context.Context, next fleet.Submission) error {
+				if limit == "stage" {
+					clock.Advance(10 * time.Minute)
+				} else {
+					clock.Advance(deadline.Sub(clock.Now()))
 				}
-				return reply(op, command)
+				return plan(ctx, next)
 			}
-			result := make(chan hubEscalateAuthorResult, 1)
-			callErr := make(chan error, 1)
-			go func() {
-				got, err := f.hub.escalateAuthor(t.Context(), f.request())
-				result <- got
-				callErr <- err
-			}()
-
-			var wait bindWait
-			select {
-			case wait = <-waiting:
-			case <-time.After(3 * time.Second):
-				t.Fatal("the stage did not reach capture")
-			}
-			if wait.err != nil {
-				t.Fatal(wait.err)
-			}
-			defer wait.conn.Close()
-			eventually(t, time.Second, "the close binding to wait for the store connection", func() bool {
-				return db.Stats().WaitCount > wait.waitCount
-			})
-			if limit == "stage" {
-				clock.Advance(10 * time.Minute)
-			} else {
-				clock.Advance(deadline.Sub(clock.Now()))
-			}
-			if err := wait.conn.Close(); err != nil {
-				t.Fatal(err)
-			}
-
-			var got hubEscalateAuthorResult
-			select {
-			case got = <-result:
-			case <-time.After(3 * time.Second):
-				t.Fatal("the escalation did not settle after the binding write")
-			}
-			err = <-callErr
+			got, err := f.hub.escalateAuthor(t.Context(), f.request())
 			if limit == "owed window with rollback" {
 				if err == nil {
 					t.Fatal("the expiry withdrawal must roll back")
@@ -401,14 +382,14 @@ func TestEscalateAuthorDeferredDeadlineWhileSavingFirstBinding(t *testing.T) {
 				if _, err := db.Exec(`DROP TRIGGER reject_expiry_reason`); err != nil {
 					t.Fatal(err)
 				}
-				f.extraReply = reply
+				f.hub.ladderPlan = plan
 				got = f.call(t, 0)
 			} else if err != nil {
 				t.Fatal(err)
 			}
 			ops := commandOps(f.take())
-			if slices.Contains(ops, nodeCommandLadderClose) || slices.Contains(ops, nodeCommandLadderFence) {
-				t.Errorf("the unsent binding must be withdrawn without a close or fence, got ops=%v", ops)
+			if ladderActingCloseSent(ops) || slices.Contains(ops, nodeCommandLadderFence) || slices.Contains(ops, nodeCommandPaneCapture) {
+				t.Errorf("an expired unbound stage must withdraw without capture, fence or close: %v", ops)
 			}
 			if limit != "stage" {
 				if got.Code != deferredExpiredCode {

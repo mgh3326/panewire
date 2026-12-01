@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
@@ -37,6 +38,28 @@ func (q *quotaJobs) Put(_ context.Context, id string, fields map[string]any) err
 	defer q.mu.Unlock()
 	if state := q.records[id]["state"]; state == "completed" || state == "lost" || state == "escalated" {
 		return errors.New("job_state_conflict")
+	}
+	// The owner fence is a conditional write: expected_owner plus the owner it
+	// replaces. The ladder's transfer barrier completes a real reassignment
+	// through this path (hk 7934).
+	if expected, ok := fields["expected_owner"].(fleet.JobOwner); ok {
+		current, supported, err := fleet.JobOwnerFromRecord(q.records[id])
+		if err != nil || !supported {
+			return errors.New("job owner unsupported")
+		}
+		if current != expected {
+			return &fleet.BackendError{Status: http.StatusConflict, Code: "job_owner_mismatch", OwnerNode: current.Node, OwnerEpoch: current.Epoch}
+		}
+		next, _ := fields["owner"].(fleet.JobOwner)
+		q.records[id]["owner_node"] = next.Node
+		q.records[id]["owner_epoch"] = float64(next.Epoch)
+		for key, value := range fields {
+			if key == "expected_owner" || key == "owner" {
+				continue
+			}
+			q.records[id][key] = value
+		}
+		return nil
 	}
 	for key, value := range fields {
 		q.records[id][key] = value

@@ -674,15 +674,18 @@ type HubServer struct {
 	ladderMu          sync.Mutex
 	ladderPlan        func(context.Context, fleet.Submission) error
 	ladderPRTransport http.RoundTripper
-	heldLoop          map[string]*spawnHeldLoop
-	heldLoopOrder     lruIndex[string]
-	consultTimeout    time.Duration
-	staleAfter        time.Duration
-	keepaliveInterval time.Duration
-	gracePeriod       time.Duration
-	orphanGrace       time.Duration
-	alertObservations int
-	logger            *slog.Logger
+	// Admission barriers for testing transfer on either side of the bind.
+	ladderAfterCapture func()
+	ladderAfterBind    func()
+	heldLoop           map[string]*spawnHeldLoop
+	heldLoopOrder      lruIndex[string]
+	consultTimeout     time.Duration
+	staleAfter         time.Duration
+	keepaliveInterval  time.Duration
+	gracePeriod        time.Duration
+	orphanGrace        time.Duration
+	alertObservations  int
+	logger             *slog.Logger
 	// logFile is the optional --log-file sink; the hub owns it once the CLI
 	// constructor succeeds and Close releases it.
 	logFile *os.File
