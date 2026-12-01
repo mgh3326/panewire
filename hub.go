@@ -521,6 +521,10 @@ type hubSubscriptionMessage struct {
 // HubServer relays presence and events. Accepted spawns and lane inbox work
 // live in the configured durable store; presence and legacy job fences do not.
 type HubServer struct {
+	// Set before listeners serve. A failed prior checkpoint leaves it false.
+	stopNodesValid bool
+	stopNodes      []string
+
 	artifactPassMu         sync.Mutex
 	artifactTargets        map[string]*hubArtifactTarget
 	artifactOrders         map[hubArtifactOrderKey]hubArtifactOrder
@@ -1271,6 +1275,7 @@ func (h *HubServer) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/state", h.handleFleetStateSnapshot)
 	mux.HandleFunc("GET /v1/state/account-credit", h.handleAccountCreditMarks)
 	mux.HandleFunc("GET "+hubRestartGatePath, h.handleRestartGate)
+	mux.HandleFunc("GET "+hubReadyNodesPath, h.handleReadyNodes)
 	mux.HandleFunc("GET /v1/jobs", h.handleJobs)
 	mux.HandleFunc("GET /v1/jobs/mine", h.handleMyJobs)
 	mux.HandleFunc("POST /v1/jobs/reap", h.handleJobReap)
