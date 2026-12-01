@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -698,7 +699,7 @@ func TestArtifactOutputProvisioningPrecedesFastForward(t *testing.T) {
 }
 
 func TestArtifactInstallRefusesUnsupportedConfig(t *testing.T) {
-	for _, name := range []string{"in_tree_git_directory", "worktree_git_file", "configured_excludes", "empty_configured_excludes", "info_exclude_symlink", "case_variant_exclude_symlink", "info_exclude_via_tracked_symlink", "xdg_exclude_via_tracked_symlink", "xdg_directory_symlink"} {
+	for _, name := range []string{"in_tree_git_directory", "worktree_git_file", "configured_excludes", "empty_configured_excludes", "info_exclude_symlink", "case_variant_exclude_symlink", "info_exclude_via_tracked_symlink", "xdg_exclude_via_tracked_symlink", "xdg_directory_symlink", "local_config_include", "local_conditional_config_include", "other_home_alias"} {
 		t.Run(name, func(t *testing.T) {
 			f := newArtifactFixture(t)
 			gitDir := filepath.Join(f.clone, ".git")
@@ -792,6 +793,24 @@ func TestArtifactInstallRefusesUnsupportedConfig(t *testing.T) {
 				if err := os.Symlink("local-rules", link); err != nil {
 					t.Fatal(err)
 				}
+			case "local_config_include", "local_conditional_config_include":
+				f.write(f.origin, "artifact.gitconfig", "# initially no excludes setting\n")
+				f.previous = f.commit("tracked config include")
+				f.git(f.clone, "pull", "--ff-only")
+				key := "include.path"
+				if name == "local_conditional_config_include" {
+					key = "includeIf.onbranch:main.path"
+				}
+				f.git(f.clone, "config", "--local", key, "../artifact.gitconfig")
+				f.write(f.origin, "artifact.gitconfig", "[core]\n excludesFile = rules\n")
+			case "other_home_alias":
+				home := nodeResolvedPath(t.TempDir())
+				alias := filepath.Join(nodeResolvedPath(t.TempDir()), "home")
+				if err := os.Symlink(home, alias); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("HOME", alias)
+				t.Setenv("XDG_CONFIG_HOME", "")
 			}
 			f.write(f.origin, "release", "target")
 			target := f.commit("target")
@@ -829,6 +848,49 @@ func TestArtifactInstallAllowsOrdinaryXDGExcludes(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(f.clone, "ignored.log"))
 	if report.State != "installed" || report.InstalledHead != target || err != nil || string(data) != "keep\n" {
 		t.Fatalf("ordinary XDG excludes affected install: report=%+v ignored=%q (%v)", report, data, err)
+	}
+}
+
+func TestArtifactInstallAllowsGlobalConditionalConfigInclude(t *testing.T) {
+	f := newArtifactFixture(t)
+	home := nodeResolvedPath(t.TempDir())
+	t.Setenv("HOME", home)
+	f.write(home, ".gitconfig", fmt.Sprintf("[includeIf \"gitdir:%s/\"]\n path = identity.gitconfig\n", nodeResolvedPath(f.clone)))
+	f.write(home, "identity.gitconfig", "[user]\n signingKey = fixture\n")
+	if value := f.git(f.clone, "config", "--get", "user.signingKey"); value != "fixture" {
+		t.Fatalf("conditional Git include did not match the fixture: %q", value)
+	}
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	if report := f.install(target); report.State != "installed" || report.InstalledHead != target {
+		t.Fatalf("global Git config include prevented install: %+v", report)
+	}
+}
+
+func TestArtifactInstallAllowsMacOSSystemVarAlias(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS system /var alias")
+	}
+	link, err := os.Readlink("/var")
+	if err != nil || (link != "private/var" && link != "/private/var") {
+		t.Skip("host lacks the standard macOS /var alias")
+	}
+	if path := artifactSystemExcludesPath("/var/root/.config/git/ignore"); path != "/private/var/root/.config/git/ignore" {
+		t.Fatalf("stock root excludes path: %q", path)
+	}
+	// Use the real system alias with an isolated HOME and no optional excludes.
+	// The test never reads the real root user's Git configuration.
+	home, ok := strings.CutPrefix(nodeResolvedPath(t.TempDir()), "/private/var/")
+	if !ok {
+		t.Skip("temporary directory is outside the macOS system /var alias")
+	}
+	f := newArtifactFixture(t)
+	t.Setenv("HOME", "/var/"+home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	if report := f.install(target); report.State != "installed" || report.InstalledHead != target {
+		t.Fatalf("macOS system /var alias prevented install: %+v", report)
 	}
 }
 

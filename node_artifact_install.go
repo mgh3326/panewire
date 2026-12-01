@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -218,8 +219,13 @@ func (a *nodeArtifact) supportsInstallConfig(ctx context.Context) bool {
 			return false
 		}
 	}
-	_, err = artifactGit(ctx, checkout, "config", "--get", "core.excludesFile")
 	var exit *exec.ExitError
+	// A local include can source a tracked config file that changes at HEAD.
+	_, err = artifactGit(ctx, checkout, "config", "--local", "--no-includes", "--name-only", "--get-regexp", `^(include\.path|includeif\..*\.path)$`)
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		return false
+	}
+	_, err = artifactGit(ctx, checkout, "config", "--get", "core.excludesFile")
 	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
 		return false
 	}
@@ -254,7 +260,19 @@ func (a *nodeArtifact) supportsInstallConfig(ctx context.Context) bool {
 	if !filepath.IsAbs(configHome) {
 		configHome = filepath.Join(checkout, configHome)
 	}
-	return artifactExcludesOutsideWorktree(filepath.Join(configHome, "git", "ignore"), root)
+	excludes := artifactSystemExcludesPath(filepath.Join(configHome, "git", "ignore"))
+	return artifactExcludesOutsideWorktree(excludes, root)
+}
+
+// A stock macOS root service uses /var/root. Verify and expand only the
+// standard system alias before checking the remaining path components.
+func artifactSystemExcludesPath(name string) string {
+	if rest, ok := strings.CutPrefix(name, "/var/"); runtime.GOOS == "darwin" && ok {
+		if link, err := os.Readlink("/var"); err == nil && (link == "private/var" || link == "/private/var") {
+			return "/private/var/" + rest
+		}
+	}
+	return name
 }
 
 // Check parents first, so Lstat never follows a symlink in an ancestor. File
