@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
@@ -41,13 +42,23 @@ func (q escalateQuota) Pools(context.Context) (map[string]fleet.PoolView, error)
 	return nil, nil
 }
 
+const escalatePushedHead = "cccccccccccccccccccccccccccccccccccccccc"
+
 type escalateFixture struct {
-	hub         *HubServer
-	server      *httptest.Server
-	node        *websocket.Conn
-	jobs        *quotaJobs
-	destination *hubAgent
-	job         string
+	hub            *HubServer
+	server         *httptest.Server
+	node           *websocket.Conn
+	jobs           *quotaJobs
+	destination    *hubAgent
+	job            string
+	pr             string
+	prHead         string
+	prHeadRepo     string
+	prHeadRef      string
+	explicitRebind bool
+	rebindArgs     []string
+	prReadCode     int
+	prState        string
 	// prepareOutcome is what the holder's node answers worktree.prepare;
 	// empty means the worktree is reusable.
 	prepareOutcome string
@@ -159,6 +170,17 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 		return &fleet.App{JobStore: jobs, Out: out, Err: errout, TaskState: func(ctx context.Context, _ string) (fleet.TaskStatus, error) {
 			bound, state, err := fx.boundJob(ctx, job)
 			return fleet.TaskStatus{JobID: bound, State: state}, err
+		}, LadderRebind: func(_ context.Context, task, parent, successor, label string) error {
+			fx.mu.Lock()
+			defer fx.mu.Unlock()
+			if task != "42" || parent != firstNonempty(fx.taskBound, job) {
+				return fmt.Errorf("cannot rebind task %s from %s", task, parent)
+			}
+			fx.rebindArgs = []string{task, parent, successor, label}
+			fx.taskBound = successor
+			return nil
+		}, PR: func(context.Context, string) ([]fleet.PRChange, error) {
+			return []fleet.PRChange{{Repo: "example/project", Number: 77, State: "open", Head: escalatePushedHead}}, nil
 		}, Quota: escalateQuota{rows: []fleet.CatalogRow{
 			{Profile: "sonnet", Effort: "high", Grade: "A", Pool: "claude", Gate: "default", ModelID: "sonnet-m"},
 			{Profile: "sonnet", Effort: "xhigh", Grade: "A+", Pool: "claude", Gate: "escalation", ModelID: "sonnet-m"},
@@ -200,6 +222,22 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 	}
 	f := &escalateFixture{hub: hub, server: server, node: node, jobs: jobs, destination: destination, job: job}
 	fx = f
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	hub.ladderPRTransport = hubRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet || req.URL.String() != "https://api.github.com/repos/example/project/pulls/77" {
+			return nil, fmt.Errorf("unexpected request %s %s", req.Method, req.URL)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		body := fmt.Sprintf(`{"number":77,"state":%q,"head":{"sha":%q,"ref":%q,"repo":{"full_name":%q}}}`,
+			firstNonempty(f.prState, "open"), firstNonempty(f.prHead, escalatePushedHead), firstNonempty(f.prHeadRef, "wk/task"), firstNonempty(f.prHeadRepo, "example/project"))
+		status := f.prReadCode
+		if status == 0 {
+			status = http.StatusOK
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
 	hub.ladderPlan = func(context.Context, fleet.Submission) error { return nil }
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
@@ -219,7 +257,7 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 func (f *escalateFixture) boundJob(ctx context.Context, job string) (bound, state string, err error) {
 	f.mu.Lock()
 	f.taskReads++
-	reads, override, rebindTo, after, state, failAfter := f.taskReads, f.taskBound, f.rebindTo, f.rebindAfterReads, f.taskState, f.taskFailAfter
+	reads, override, rebindTo, after, state, failAfter, explicit := f.taskReads, f.taskBound, f.rebindTo, f.rebindAfterReads, f.taskState, f.taskFailAfter, f.explicitRebind
 	f.mu.Unlock()
 	if failAfter > 0 && reads > failAfter {
 		return "", "", errors.New("task read failed")
@@ -230,7 +268,10 @@ func (f *escalateFixture) boundJob(ctx context.Context, job string) (bound, stat
 	if override != "" {
 		return override, state, nil
 	}
-	if successor, err := f.hub.inbox.store.latestSpawnForJob(ctx, job+"-l1"); err == nil && successor.Status != "staged" {
+	if explicit {
+		return job, state, nil
+	}
+	if successor, err := f.hub.inbox.store.latestLadderSpawnForJob(ctx, job+"-l1"); err == nil && successor.Status != "staged" {
 		return job + "-l1", state, nil
 	}
 	return job, state, nil
@@ -238,7 +279,7 @@ func (f *escalateFixture) boundJob(ctx context.Context, job string) (bound, stat
 
 func (f *escalateFixture) request() hubEscalateAuthorRequest {
 	return hubEscalateAuthorRequest{
-		Task: "42", Job: f.job, PR: "mgh3326/panewire#77", Round: 5,
+		Task: "42", Job: f.job, PR: firstNonempty(f.pr, "mgh3326/panewire#77"), Round: 5,
 		Findings:    `[{"ref":"r1","severity":"high","path":"x.go","line":3,"title":"t","body":"b"}]`,
 		Grade:       "A",
 		FromProfile: "sonnet", FromEffort: "high",
@@ -404,11 +445,24 @@ func (f *escalateFixture) escalate(t *testing.T, placed *hubSpawnOutcome) (hubEs
 	if placed != nil {
 		next, _, _ := escalateAuthorJob(f.job)
 		var successor hubSpawnTask
+		var early *answer
 		eventually(t, 3*time.Second, "the successor to be claimed", func() bool {
+			select {
+			case got := <-done:
+				early = &got
+				return true
+			default:
+			}
 			var err error
-			successor, err = f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+			successor, err = f.hub.inbox.store.latestLadderSpawnForJob(t.Context(), next)
 			return err == nil && successor.Status != "staged"
 		})
+		if early != nil {
+			if early.err != nil {
+				t.Fatal(early.err)
+			}
+			return early.result, f.take()
+		}
 		if _, err := f.hub.inbox.store.completeSpawn(t.Context(), successor, *placed, time.Now()); err != nil {
 			t.Fatal(err)
 		}
@@ -1407,5 +1461,41 @@ func TestEscalateAuthorRefusesAKeptAuthor(t *testing.T) {
 	}
 	if decisions != 1 {
 		t.Fatalf("owner received %d author_kept events, want 1", decisions)
+	}
+}
+
+func TestEscalateAuthorSuccessorDropsStartConditions(t *testing.T) {
+	old := escalateHolderRequest("pw-after")
+	old.Args = append(withoutEscalateAuthorFlags(old.Args, "task"), "--task=42", "--after=task:41=merged", "--after", "blockers=deployed")
+	old.StartConditions = []fleet.StartCondition{{Kind: "task", TaskID: "41", State: "merged"}, {Kind: "blockers", State: "deployed", TargetTaskID: "42"}}
+	req := hubEscalateAuthorRequest{Task: "42", Job: "pw-after", Profile: "sonnet", Round: 5}
+	if _, err := fleet.ValidateSubmission(old); err != nil {
+		t.Fatalf("fixture's parent must validate: %v", err)
+	}
+	next, err := escalateAuthorSubmission(old, req, "pw-after-l1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawn, err := fleet.ValidateSubmission(next)
+	if err != nil {
+		t.Fatalf("the successor must validate without the parent's start conditions: %v", err)
+	}
+	if len(next.StartConditions) != 0 || len(spawn.After) != 0 {
+		t.Fatalf("inherited start conditions: %+v, %v", next.StartConditions, spawn.After)
+	}
+}
+
+func TestEscalateAuthorRebuildsInvalidStoredSubmissionFields(t *testing.T) {
+	old := escalateHolderRequest("pw-stale-submission")
+	old.Args = append(withoutEscalateAuthorFlags(old.Args, "owner"), "--grade", "retired-grade")
+	old.DeadlineSeconds, old.ExpiresSeconds, old.E6Arm = 0, -1, "invalid"
+	fixed, spawn, fields, err := validateLadderHolder(old, "A", "recorded-owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"--owner", "--grade", "deadline_seconds", "expires_seconds", "e6_arm"}
+	if !slices.Equal(fields, want) || spawn.Owner != "recorded-owner" || spawn.Grade != "A" ||
+		fixed.DeadlineSeconds != int(escalateAuthorWait/time.Second) || fixed.ExpiresSeconds != 0 || fixed.E6Arm != "" {
+		t.Fatalf("want validated fields %v reconstructed from the task and job, got %v", want, fields)
 	}
 }

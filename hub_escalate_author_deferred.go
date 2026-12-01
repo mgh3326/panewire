@@ -40,6 +40,7 @@ const (
 	deferReasonPaneChanged  = "pane_changed"
 	deferReasonPlacement    = "placement"
 	deferReasonStageExpired = "stage_expired"
+	deferReasonHeadMoved    = "head_moved"
 
 	// deferredCode is the result code of an owed step (rc 124, pending).
 	deferredCode = "deferred"
@@ -226,7 +227,7 @@ func (h *HubServer) ladderStepSuccessor(ctx context.Context, request hubEscalate
 	if !ok {
 		return false, nil
 	}
-	successor, err := h.inbox.store.latestSpawnForJob(ctx, next)
+	successor, err := h.inbox.store.latestLadderSpawnForJob(ctx, next)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -245,7 +246,7 @@ func (h *HubServer) ladderStepSuccessor(ctx context.Context, request hubEscalate
 func (h *HubServer) settleOwedStep(ctx context.Context, deferral ladderDeferral, result hubEscalateAuthorResult) (hubEscalateAuthorResult, error) {
 	request := deferral.Request
 	switch {
-	case result.Code == deferredCode && result.Reason == deferReasonStageExpired && deferral.windowElapsed(h.now()):
+	case result.Code == deferredCode && (result.Reason == deferReasonStageExpired || result.Reason == deferReasonHeadMoved) && deferral.windowElapsed(h.now()):
 		deferral.Reason = result.Reason
 		return h.expireLadderDeferral(ctx, deferral)
 	case result.Code == deferredCode || result.Code == "pending":
@@ -361,14 +362,20 @@ func (deferral *ladderDeferral) unboundStageExpired(stage hubSpawnTask, now time
 // withdrawExpiredOwedStage releases a stage whose close was never sent.
 // The restored role and the original window commit together.
 func (h *HubServer) withdrawExpiredOwedStage(ctx context.Context, deferral ladderDeferral, stage hubSpawnTask, previousHolder, roleKey string) (hubEscalateAuthorResult, error) {
+	return h.withdrawUnboundOwedStage(ctx, deferral, stage, previousHolder, roleKey, deferReasonStageExpired)
+}
+
+// withdrawUnboundOwedStage restores the role and notes why the step is still
+// owed in the same transaction. The caller has verified there is no binding.
+func (h *HubServer) withdrawUnboundOwedStage(ctx context.Context, deferral ladderDeferral, stage hubSpawnTask, previousHolder, roleKey, reason string) (hubEscalateAuthorResult, error) {
 	now := h.now().UnixMilli()
 	err := h.releaseStagedRowNoting(ctx, stage.Request.RequestID, previousHolder, roleKey, func(ctx context.Context, tx *sql.Tx) error {
-		return h.inbox.store.noteLadderStageExpiry(ctx, tx, deferral, now)
+		return h.inbox.store.noteLadderStageWithdrawal(ctx, tx, deferral, reason, now)
 	})
 	if err != nil {
 		return hubEscalateAuthorResult{}, err
 	}
-	return hubEscalateAuthorResult{Code: deferredCode, Reason: deferReasonStageExpired, ExpiresAt: deferral.deadline().Format(time.RFC3339Nano), Notified: escalateAuthorNotNotified}, nil
+	return hubEscalateAuthorResult{Code: deferredCode, Reason: reason, ExpiresAt: deferral.deadline().Format(time.RFC3339Nano), Notified: escalateAuthorNotNotified}, nil
 }
 
 func (deferral ladderDeferral) expiryReason() string {

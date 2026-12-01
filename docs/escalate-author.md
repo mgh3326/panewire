@@ -56,6 +56,8 @@ ladder successor (`-l<n>`). A successor's stored submission names `--parent-job`
 and no `--task`, so the hub does not read the task from it: the request's task
 is checked against the job record's task id and the live binding.
 
+- The successor drops the parent's satisfied `--after` conditions and starts
+  with an empty start gate.
 - A request naming the current holder goes ahead, whatever its place in the
   chain. A hand-over successor's checkout (stored in the `successor` mode) is
   reused as the `branch` checkout the ladder successor verifies, on the same
@@ -84,14 +86,23 @@ event). So the step looks at the pane, not at the record's state:
   discards the staged successor instead of restoring a role to a terminal job.
   The successor's `--parent-job` rebind moves the task from the completed
   parent as it does for a hand-over.
-- `completed` record, pane gone: `job_not_live` ("the job completed and its
-  pane is gone"), an info event, `author_ended` false: the author ended on its
-  own and the step never touched it.
+- `completed` record, pane gone: stage a spec checkout of the PR branch at its
+  pushed head. The successor rebinds the task through `--parent-job` and starts
+  without a pane close.
+  The hub gets the PR state, head repository, branch and commit directly from
+  GitHub before staging. The PR head must match the author's recorded origin
+  and branch. An unreadable task binding withdraws the stage so the next call
+  reads GitHub afresh. Private PRs require a GitHub read token
+  in the hub's `GH_TOKEN` or `GITHUB_TOKEN`. If GitHub is unavailable, the step
+  stays pending. A definitive pre-launch `successor_stale` refusal releases the
+  reservations and retains the terminal operation for placement reporting. An
+  owed step defers as `head_moved`. Other calls receive `worktree_unreadable`.
+  On the author's node, a holder behind the pushed head refuses `branch_in_use`, tracked in hk 7825.
 - hk keeps a completed record terminal, so it cannot show who closed the pane.
-  The staged successor row carries a close marker, written after the screen is
-  saved and just before the close is requested. A retry, a restart or the
-  expiry reconciler that finds the pane gone treats a marked stage as this
-  step's own close and finishes it, an unmarked one as an independent end
+  A stage that reuses the author's checkout carries a close marker, written
+  after the screen is saved and just before the close is requested. A retry, a restart or the
+  expiry reconciler that finds the pane gone treats a marked reuse stage as this
+  step's own close and finishes it, an unmarked reuse stage as an independent end
   (`parent_ended`, rc 1), and a marked stage whose pane list is unreadable
   stays staged with one decision event for the owner. The marker is not a node
   close result: a stop between the marker and the close request, followed by an
@@ -348,6 +359,7 @@ Deferred when, before anything is closed:
 | the worktree is dirty | `dirty` | one commit-and-push prompt |
 | the branch does not contain the staged head | `unpushed` | one commit-and-push prompt |
 | the node refuses the close: a question is open on screen | `waiting` | none |
+| an owed stage's checkout changed before a close binding | `head_moved` | none, withdraw the stage and retry at the next clean idle with the existing window |
 | the node refuses the close: the pane changed between check and close | `pane_changed` | none |
 | the quota gate refuses the computed rung for now (`account_busy_near_weekly_limit`) | `placement` | none |
 
@@ -360,7 +372,10 @@ without that token keeps mergewake's own bound.
 
 - **Not staged.** An owed request holds no successor and no reservation. The
   author keeps its role while the step is owed. A deferral that happens after a
-  stage was built withdraws it first, which restores the role. Within the original window, a stage that expires before binding a close returns to owed with reason `stage_expired` and the same `expires_at`.
+  stage was built withdraws it first, which restores the role. A changed checkout
+  on a non-owed call retains the final `worktree_unreadable` response. Within
+  the original window, a stage that expires before binding a close returns to
+  owed with reason `stage_expired` and the same `expires_at`.
 - **Window.** 24 h after the first call for the (task, PR). A later round for
   the same PR replaces the owed request (the step runs once per PR), but keeps
   the window, so repeats cannot extend it. An earlier round is refused with

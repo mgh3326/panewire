@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -24,8 +25,8 @@ import (
 // asks the hub to start the author again one ladder step up. The CLI resolved
 // the rung and the consult seat (it has the catalog and the selection core);
 // the hub owns what only it has — the replaced job's stored submission, its
-// checkout and its pane — so the successor runs on the same worktree and
-// branch and one job holds the task.
+// checkout and its pane — so the successor continues the PR branch and
+// one job holds the task.
 //
 // The hub stages a pinned successor and transfers the role, checks the live
 // checkout without mutation, then closes the pane, marks the job lost and
@@ -82,7 +83,7 @@ type hubEscalateAuthorResult struct {
 	// ExpiresAt is set on a deferred answer (code "deferred", rc 124): the RFC
 	// 3339 UTC time the owed step lapses, 24 h after the first call for its
 	// (task, PR). Reason then names the deferral: busy, dirty, unpushed,
-	// waiting, pane_changed or placement.
+	// waiting, pane_changed, placement, stage_expired or head_moved.
 	ExpiresAt string `json:"expires_at,omitempty"`
 }
 
@@ -167,8 +168,8 @@ func (r hubEscalateAuthorRequest) refusal() string {
 // A refusal after the close (a successor that does not place, a claim the store
 // refuses, a record that cannot be written) has ended the author; it carries
 // AuthorEnded, and a replay of the same (job, round) finishes a step that
-// stopped half way. deferral is set when the request already has a deferred row:
-// an author whose pane is gone then ends the owed step (job_not_live).
+// stopped half way. A completed author with no pane starts from the pushed
+// PR head and needs no close. deferral is set for a request that is already owed.
 // The caller holds ladderMu.
 func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateAuthorRequest, deferral *ladderDeferral) (hubEscalateAuthorResult, error) {
 	holder, err := h.inbox.store.latestSpawnForJob(ctx, request.Job)
@@ -180,24 +181,6 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		relayed := h.relayLaneEventContext(ctx, hubJobEventPayload{EventID: fmt.Sprintf("ladder-step:%s:%d:legacy_worker_submission", request.Job, request.Round), JobID: request.Job, OwnerLane: holder.Owner, NotifyType: "decision", Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1}, nil)
 		return hubEscalateAuthorResult{Code: "legacy_worker_submission", Reason: "the stored worker role is retired; its ladder successor was not started", Notified: escalateAuthorNotified(holder.Owner, relayed)}, nil
 	}
-	spawn, err := fleet.ValidateSubmission(holder.Request)
-	if err != nil {
-		return h.escalateAuthorRefusal(ctx, request, "", "job_unreadable", err.Error(), false)
-	}
-	// Identity rule (hk 5573): the author a step replaces is the chain head, the
-	// job the task's binding (hk refs.job_id) names, whether it is the original
-	// implementer or a successor in its chain: a quota-stop or pool hand-over
-	// successor ("<job>-q<n>") or an earlier ladder successor ("-l<n>"). A
-	// successor's submission names --parent-job and no --task, so its stored
-	// submission cannot say which task it holds; the record's task id and the
-	// live binding (escalateAuthorTaskStop) do, and refuse any job that is
-	// not the current holder, naming the one that is. Here only the shape of
-	// the stored submission is checked: the right job, an implementer, and a
-	// task that is the request's or inherited.
-	if spawn.Job != request.Job || spawn.Role != "implementer" || spawn.Task != "" && spawn.Task != request.Task {
-		return h.escalateAuthorRefusal(ctx, request, "", "job_mismatch", "the job is not an implementer of task "+request.Task, false)
-	}
-	roleKey := fleet.SpawnRoleKey(request.Task, spawn.Role, spawn.ReviewPass)
 	app, err := h.newSpawnApp(io.Discard, io.Discard)
 	if err != nil {
 		return hubEscalateAuthorResult{}, err
@@ -216,7 +199,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 	if len(endReason) > 128 || !validNodeEndReason(endReason) {
 		return h.escalateAuthorRefusal(ctx, request, owner, "successor_invalid", "invalid ladder end reason", false)
 	}
-	prior, priorErr := h.inbox.store.latestSpawnForJob(ctx, newJob)
+	prior, priorErr := h.inbox.store.latestLadderSpawnForJob(ctx, newJob)
 	if priorErr != nil && !errors.Is(priorErr, sql.ErrNoRows) {
 		return hubEscalateAuthorResult{}, priorErr
 	}
@@ -229,14 +212,60 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		return h.escalateAuthorRefusal(ctx, request, owner, "job_unreadable", "the job's hk record is unreadable", false)
 	}
 	owner = firstNonempty(escalateAuthorStr(record, "owner_lane"), owner)
+	submission, spawn, rebuilt, err := validateLadderHolder(holder.Request, request.Grade, owner)
+	if err != nil {
+		return h.escalateAuthorRefusal(ctx, request, owner, "job_unreadable", err.Error(), false)
+	}
+	if len(rebuilt) != 0 {
+		h.logger.Info("rebuilt stored ladder submission fields", "job", request.Job, "fields", rebuilt)
+	}
+	// Identity rule (hk 5573): the author a step replaces is the chain head, the
+	// job the task's binding (hk refs.job_id) names, whether it is the original
+	// implementer or a successor in its chain: a quota-stop or pool hand-over
+	// successor ("<job>-q<n>") or an earlier ladder successor ("-l<n>"). A
+	// successor's submission names --parent-job and no --task, so its stored
+	// submission cannot say which task it holds; the record's task id and the
+	// live binding (escalateAuthorTaskStop) do, and refuse any job that is
+	// not the current holder, naming the one that is. Here only the shape of
+	// the stored submission is checked: the right job, an implementer, and a
+	// task that is the request's or inherited.
+	if spawn.Job != request.Job || spawn.Role != "implementer" || spawn.Task != "" && spawn.Task != request.Task {
+		return h.escalateAuthorRefusal(ctx, request, "", "job_mismatch", "the job is not an implementer of task "+request.Task, false)
+	}
+	roleKey := fleet.SpawnRoleKey(request.Task, spawn.Role, spawn.ReviewPass)
 	// The record's own task binding: a job the task was rebound away from is
 	// not the task's author, whatever its stored submission says.
 	if bound := escalateAuthorScalar(record["task_id"]); bound != "" && bound != request.Task {
 		return h.escalateAuthorRefusal(ctx, request, owner, "job_mismatch", "the job is bound to task "+bound+", not "+request.Task, false)
 	}
+	identity := prior.Request.LadderStep
+	sameStep := identity != nil && identity.Parent == request.Job && identity.Round == request.Round && identity.PR == request.PR
+	if deferral == nil && !sameStep {
+		stale, err := h.inbox.store.hasStaleLadderSpawn(ctx, newJob, request)
+		if err != nil {
+			return hubEscalateAuthorResult{}, err
+		}
+		if stale {
+			return h.escalateAuthorRefusal(ctx, request, owner, "worktree_unreadable", stagedCheckoutChanged, false)
+		}
+	}
+	if staged && prior.Status == "staged" && paneLessLadderStage(prior) {
+		// An interrupted caller left a spec, but no pane was closed. Discard
+		// it and build a new one from the current PR.
+		if deferral != nil {
+			if deferral.windowElapsed(h.now()) {
+				return h.withdrawExpiredOwedStage(ctx, *deferral, prior, "", roleKey)
+			}
+			if _, err := h.withdrawUnboundOwedStage(ctx, *deferral, prior, "", roleKey, deferral.Reason); err != nil {
+				return hubEscalateAuthorResult{}, err
+			}
+		} else if err := h.releaseStagedRow(ctx, prior.Request.RequestID, "", roleKey); err != nil {
+			return hubEscalateAuthorResult{}, err
+		}
+		staged = false
+	}
 	if staged {
-		identity := prior.Request.LadderStep
-		if identity == nil || identity.Parent != request.Job || identity.Round != request.Round || identity.PR != request.PR {
+		if !sameStep {
 			if escalateAuthorStr(record, "state") == "lost" {
 				return h.escalateAuthorRefusal(ctx, request, owner, "job_changed", "a different ladder step already owns the successor", true)
 			}
@@ -250,7 +279,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			return h.escalateAuthorRefusal(ctx, request, owner, "job_changed", "a different ladder step already owns the successor", probe.state == heldPaneAbsent)
 		}
 		if prior.Status != "staged" {
-			return h.escalateAuthorOutcome(ctx, app, request, owner, newJob, prior)
+			return h.escalateAuthorOutcome(ctx, app, request, owner, newJob, prior, deferral)
 		}
 	}
 	state := escalateAuthorStr(record, "state")
@@ -263,6 +292,12 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 	finished := state == "completed"
 	name := heldAgentName(holder, record)
 	machine := spawnHolderHost(holder)
+	probeAuthor := func() heldProbe {
+		if finished && !nodeCommandPaneIDPattern.MatchString(holder.Outcome.Pane) {
+			return h.probeSpawnHolder(ctx, holder, record)
+		}
+		return h.probeHeldPane(ctx, machine, holder.Outcome.Pane, name)
+	}
 	var probe heldProbe
 	probed := false
 	if staged && !resume && deferral.unboundStageExpired(prior, h.now()) {
@@ -274,7 +309,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			return h.withdrawExpiredOwedStage(ctx, *deferral, prior, previousHolder, roleKey)
 		}
 		if finished || previousHolder != "" {
-			probe = h.probeHeldPane(ctx, machine, holder.Outcome.Pane, name)
+			probe = probeAuthor()
 			probed = true
 			if probe.state == heldPanePresent || deferral.windowElapsed(h.now()) {
 				return h.withdrawExpiredOwedStage(ctx, *deferral, prior, previousHolder, roleKey)
@@ -315,16 +350,14 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 	var next fleet.Submission
 	if !resume {
 		if !probed {
-			probe = h.probeHeldPane(ctx, machine, holder.Outcome.Pane, name)
+			probe = probeAuthor()
 		}
 		if probe.state == heldPaneUnknown {
 			return hubEscalateAuthorResult{Code: "pending", Reason: "the author pane state is unknown; retry"}, nil
 		}
 	}
-	if finished && probe.state != heldPanePresent {
-		if !staged {
-			return h.escalateAuthorRefusal(ctx, request, owner, "job_not_live", "the job completed and its pane is gone", false)
-		}
+	paneLess := finished && probe.state == heldPaneAbsent
+	if paneLess && staged {
 		// hk keeps a completed record terminal, so it cannot show who closed
 		// the pane. The reconciler reads the stage's close verdict through the
 		// fence: a closed pane goes on to activation, a pane that was never
@@ -353,7 +386,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 	if staged {
 		next = prior.Request
 	} else {
-		if resume || probe.state != heldPanePresent {
+		if !paneLess && (resume || probe.state != heldPanePresent) {
 			if deferral != nil && !resume {
 				// An owed step whose author's pane ended before any close: the step
 				// has no author left, so it ends rather than refusing.
@@ -361,10 +394,10 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			}
 			return h.escalateAuthorRefusal(ctx, request, owner, "job_not_marked", "the author is gone without a staged successor", true)
 		}
-		if !validNodeCommandPath(probe.row.Cwd) {
+		if !paneLess && !validNodeCommandPath(probe.row.Cwd) {
 			return h.escalateAuthorRefusal(ctx, request, owner, "worktree_unreadable", "the author pane has no readable working directory", false)
 		}
-		if !nodePaneIdleStatus[probe.row.AgentStatus] {
+		if !paneLess && !nodePaneIdleStatus[probe.row.AgentStatus] {
 			return h.deferLadderStep(ctx, request, deferReasonBusy, holder, false)
 		}
 		if request.Profile == "" || request.Step == "" {
@@ -386,24 +419,33 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		if !escalateAuthorRung(rows, request) {
 			return h.escalateAuthorRefusal(ctx, request, owner, "no_rung", "the rung is no longer admitted", false)
 		}
-		next, err = escalateAuthorSubmission(holder.Request, request, newJob)
+		next, err = escalateAuthorSubmission(submission, request, newJob)
 		if err != nil {
 			return hubEscalateAuthorResult{}, err
 		}
-		host := spawnHolderHost(holder)
-		if host == "" {
-			return h.escalateAuthorRefusal(ctx, request, owner, "pane_unavailable", "the holder host is unknown", false)
+		if paneLess {
+			if code, why := h.setLadderPRCheckout(ctx, app, request, newJob, record, &next); code != "" {
+				if code == "pending" {
+					return hubEscalateAuthorResult{Code: code, Reason: why}, nil
+				}
+				return h.escalateAuthorRefusal(ctx, request, owner, code, why, false)
+			}
+		} else {
+			host := spawnHolderHost(holder)
+			if host == "" {
+				return h.escalateAuthorRefusal(ctx, request, owner, "pane_unavailable", "the holder host is unknown", false)
+			}
+			setEscalateAuthorHost(&next, host)
+			if next.Repository.Checkout == nil || next.Repository.Checkout.Mode != "branch" {
+				return h.escalateAuthorRefusal(ctx, request, owner, "worktree_unreadable", "the author has no branch checkout", false)
+			}
+			var initial nodeWorktreeInspectResult
+			if !h.nodeCall(ctx, host, nodeCommandWorktreeInspect, nodeWorktreeInspectArgs{Cwd: probe.row.Cwd, ExpectedDir: next.Repository.Checkout.Dir}, spawnHeldPaneActWait, &initial) || !escalateCheckoutMatches(initial.Worktree, next.Repository.Checkout) || !nodeShaPattern.MatchString(initial.Worktree.Head) {
+				return h.escalateAuthorRefusal(ctx, request, owner, "worktree_unreadable", "the pane is not in the expected branch checkout", false)
+			}
+			next.Repository.Checkout.Sha = initial.Worktree.Head
+			next.Repository.Checkout.VerifyReuse = true
 		}
-		setEscalateAuthorHost(&next, host)
-		if next.Repository.Checkout == nil || next.Repository.Checkout.Mode != "branch" {
-			return h.escalateAuthorRefusal(ctx, request, owner, "worktree_unreadable", "the author has no branch checkout", false)
-		}
-		var initial nodeWorktreeInspectResult
-		if !h.nodeCall(ctx, host, nodeCommandWorktreeInspect, nodeWorktreeInspectArgs{Cwd: probe.row.Cwd, ExpectedDir: next.Repository.Checkout.Dir}, spawnHeldPaneActWait, &initial) || !escalateCheckoutMatches(initial.Worktree, next.Repository.Checkout) || !nodeShaPattern.MatchString(initial.Worktree.Head) {
-			return h.escalateAuthorRefusal(ctx, request, owner, "worktree_unreadable", "the pane is not in the expected branch checkout", false)
-		}
-		next.Repository.Checkout.Sha = initial.Worktree.Head
-		next.Repository.Checkout.VerifyReuse = true
 		next.LadderStep = &fleet.LadderStepIdentity{Parent: request.Job, Round: request.Round, PR: request.PR, Profile: request.Profile, Effort: request.Effort}
 		if _, err := fleet.ValidateSubmission(next); err != nil {
 			return h.escalateAuthorRefusal(ctx, request, owner, "successor_invalid", err.Error(), false)
@@ -485,6 +527,9 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			return deferCancel(deferReasonBusy, false)
 		}
 		if code, why := h.escalateAuthorWorktreeUsable(ctx, holder, next.Repository.Checkout, probe.row.Cwd); code != "" {
+			if why == stagedCheckoutChanged && deferral != nil && stagedLadderClose(prior) == nil {
+				return h.withdrawUnboundOwedStage(ctx, *deferral, prior, previousHolder, roleKey, deferReasonHeadMoved)
+			}
 			// The pane is idle here, so a dirty or unpushed tree is prompted once.
 			switch code {
 			case "worktree_dirty":
@@ -589,21 +634,36 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			}
 		}
 	}
-	// Every path here can activate the stage, a replay of a lost author's step
-	// included: read the binding once more immediately before it. A task that
-	// moved to another job or closed releases the stage, never dispatches it;
-	// an unreadable one keeps it (hk 5631). The predecessor has ended on this
-	// path, so the stage is discarded, not handed back.
-	if result, stop, err := h.reconcileStagedLadderStage(ctx, app, request, owner, next.RequestID, roleKey, ""); err != nil {
+	freshCheckout := paneLessLadderStage(prior)
+	if freshCheckout {
+		code, why := h.escalateAuthorTaskStop(ctx, app, request)
+		if deferral.unboundStageExpired(prior, h.now()) {
+			return h.withdrawExpiredOwedStage(ctx, *deferral, prior, "", roleKey)
+		}
+		if code != "" {
+			if err := h.releaseStagedRow(ctx, next.RequestID, "", roleKey); err != nil {
+				return hubEscalateAuthorResult{}, err
+			}
+			if code == "pending" {
+				return hubEscalateAuthorResult{Code: code, Reason: why}, nil
+			}
+			return h.escalateAuthorRefusal(ctx, request, owner, code, why, false)
+		}
+	} else if result, stop, err := h.reconcileStagedLadderStage(ctx, app, request, owner, next.RequestID, roleKey, ""); err != nil {
 		return hubEscalateAuthorResult{}, err
 	} else if stop {
 		return result, nil
 	}
 	if err := h.activateStagedRow(ctx, next.RequestID, next.DeadlineSeconds); err != nil {
 		if current, readErr := h.inbox.store.spawnTask(ctx, next.RequestID); readErr == nil && current.Status != "staged" {
-			return h.escalateAuthorOutcome(ctx, app, request, owner, newJob, current)
+			return h.escalateAuthorOutcome(ctx, app, request, owner, newJob, current, deferral)
 		}
-		return h.escalateAuthorRefusal(ctx, request, owner, "claim_refused", err.Error(), true)
+		if freshCheckout {
+			if releaseErr := h.releaseStagedRow(ctx, next.RequestID, "", roleKey); releaseErr != nil {
+				return hubEscalateAuthorResult{}, releaseErr
+			}
+		}
+		return h.escalateAuthorRefusal(ctx, request, owner, "claim_refused", err.Error(), !freshCheckout)
 	}
 	select {
 	case h.spawnKick <- struct{}{}:
@@ -613,7 +673,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 	if err != nil {
 		return hubEscalateAuthorResult{Code: "pending", Reason: "successor operation unavailable; retry"}, nil
 	}
-	return h.escalateAuthorOutcome(ctx, app, request, owner, newJob, prior)
+	return h.escalateAuthorOutcome(ctx, app, request, owner, newJob, prior, deferral)
 }
 
 // escalateAuthorTaskStop reads the task's live binding (hk refs.job_id) and
@@ -699,7 +759,7 @@ func escalateAuthorPlanRefusal(err error) (code, reason string) {
 	return firstNonempty(fleet.SpawnRefusalCode(err.Error(), fleet.ErrorCode(err)), "placement"), err.Error()
 }
 
-func (h *HubServer) escalateAuthorOutcome(ctx context.Context, app *fleet.App, request hubEscalateAuthorRequest, owner, job string, task hubSpawnTask) (hubEscalateAuthorResult, error) {
+func (h *HubServer) escalateAuthorOutcome(ctx context.Context, app *fleet.App, request hubEscalateAuthorRequest, owner, job string, task hubSpawnTask, deferral *ladderDeferral) (hubEscalateAuthorResult, error) {
 	if task.Status == "waiting" {
 		// A conditioned successor is queued, not refused: waiting is not a
 		// placement outcome, and the queue ends or releases it.
@@ -711,6 +771,12 @@ func (h *HubServer) escalateAuthorOutcome(ctx context.Context, app *fleet.App, r
 		if !settled {
 			return hubEscalateAuthorResult{Code: "pending", Reason: "successor placement is pending; retry"}, nil
 		}
+	}
+	if task.ReplacedReason == ladderCheckoutStaleReason {
+		if deferral != nil {
+			return h.deferLadderStep(ctx, request, deferReasonHeadMoved, hubSpawnTask{}, false)
+		}
+		return h.escalateAuthorRefusal(ctx, request, owner, "worktree_unreadable", stagedCheckoutChanged, false)
 	}
 	if task.Status != "succeeded" || task.Outcome.RC != 0 {
 		return h.escalateAuthorRefusal(ctx, request, owner, "quota_refused", firstNonempty(task.Outcome.Reason, "the successor did not place"), true)
@@ -794,12 +860,13 @@ func (h *HubServer) expireStagedLadderSteps(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		spawn, err := fleet.ValidateSubmission(holder.Request)
-		if err != nil {
-			continue
-		}
 		record, exists, err := app.ExistingJob(ctx, id.Parent)
 		if err != nil || !exists {
+			continue
+		}
+		owner := firstNonempty(escalateAuthorStr(record, "owner_lane"), holder.Owner)
+		_, spawn, _, err := validateLadderHolder(holder.Request, hubSpawnFlagArg(task.Request.Args, "--grade"), owner)
+		if err != nil {
 			continue
 		}
 		// A successor holder names --parent-job, not --task: its record carries
@@ -822,7 +889,7 @@ func (h *HubServer) expireStagedLadderSteps(ctx context.Context) {
 				continue
 			}
 			if found && deferral.State == ladderDeferralWaiting && deferral.Job == id.Parent && deferral.Round == id.Round &&
-				(probe.state == heldPanePresent || deferral.windowElapsed(h.now())) {
+				(paneLessLadderStage(task) || probe.state == heldPanePresent || deferral.windowElapsed(h.now())) {
 				previousHolder := ""
 				if state == "claimed" || state == "spawned" {
 					previousHolder = holder.Request.RequestID
@@ -838,6 +905,12 @@ func (h *HubServer) expireStagedLadderSteps(ctx context.Context) {
 			}
 		}
 
+		if paneLessLadderStage(task) {
+			if err := h.releaseStagedRow(ctx, task.Request.RequestID, "", roleKey); err != nil {
+				h.logger.Warn("could not release the expired PR checkout stage", "job", task.Job, "error", err)
+			}
+			continue
+		}
 		request := hubEscalateAuthorRequest{Job: id.Parent, Round: id.Round, PR: id.PR}
 		if state == "completed" {
 			// A completed record says nothing of the pane: the author may still
@@ -904,6 +977,8 @@ func escalateCheckoutMatches(tree *nodeWorktree, checkout *fleet.HubCheckout) bo
 	return ok && found && strings.EqualFold(want, got)
 }
 
+const stagedCheckoutChanged = "the staged checkout changed"
+
 // escalateAuthorWorktreeUsable verifies the frozen checkout without changing it.
 func (h *HubServer) escalateAuthorWorktreeUsable(ctx context.Context, holder hubSpawnTask, checkout *fleet.HubCheckout, cwd string) (code, reason string) {
 	if checkout == nil || cwd == "" {
@@ -914,7 +989,7 @@ func (h *HubServer) escalateAuthorWorktreeUsable(ctx context.Context, holder hub
 		return "worktree_unreadable", "the checkout cannot be inspected"
 	}
 	if !escalateCheckoutMatches(result.Worktree, checkout) || !strings.EqualFold(result.Worktree.Head, checkout.Sha) {
-		return "worktree_unreadable", "the staged checkout changed"
+		return "worktree_unreadable", stagedCheckoutChanged
 	}
 	switch result.Check {
 	case "ok":
@@ -1057,6 +1132,177 @@ func escalateAuthorNumeric(value string) bool {
 	return true
 }
 
+// paneLessLadderStage identifies a staged spec checkout. Ladder stages that
+// reuse the pane's worktree always use branch mode, even after a quota hand-over.
+func paneLessLadderStage(stage hubSpawnTask) bool {
+	checkout := stage.Request.Repository.Checkout
+	return checkout != nil && checkout.Mode == fleet.HubCheckoutSuccessor && stagedLadderClose(stage) == nil
+}
+
+// A stale spec is safe to discard only on the node's definitive checkout
+// refusal before any job claim. A reused worktree or uncertain launch cannot
+// be discarded by this path.
+func staleLadderPRCheckout(task hubSpawnTask, outcome hubSpawnOutcome) bool {
+	code, _, _ := strings.Cut(outcome.Reason, ": ")
+	return task.Request.LadderStep != nil && paneLessLadderStage(task) && !spawnHoldsClaim(task) &&
+		outcome.NodeResult && outcome.RC == 81 && outcome.Stage == "checkout" && outcome.Pane == "" &&
+		code == "checkout_refused:"+nodePrepareSuccessorStale
+}
+
+func (h *HubServer) setLadderPRCheckout(ctx context.Context, app *fleet.App, request hubEscalateAuthorRequest, newJob string, record map[string]any, next *fleet.Submission) (code, reason string) {
+	repo, number, _ := strings.Cut(request.PR, "#")
+	changes, err := app.PRs(ctx, request.Task)
+	if err != nil || !slices.ContainsFunc(changes, func(change fleet.PRChange) bool {
+		return strings.EqualFold(change.Repo, repo) && strconv.Itoa(change.Number) == number
+	}) {
+		return "pending", "the PR is not yet confirmed for this task; retry"
+	}
+	head, code, why := h.ladderPRHead(ctx, request.PR)
+	if code != "" {
+		return code, why
+	}
+	origin, branch := "", ""
+	if checkout := next.Repository.Checkout; checkout != nil {
+		origin, branch = checkout.Origin, checkout.Branch
+	}
+	if origin == "" || branch == "" {
+		worktree, _ := record["worktree"].(map[string]any)
+		origin, branch = escalateAuthorStr(worktree, "origin"), escalateAuthorStr(worktree, "branch")
+	}
+	authorRepo, valid := nodeOriginRepo(origin)
+	headRepo, _ := nodeOriginRepo(head.Origin)
+	if !valid || !validNodeRefName(branch) {
+		return "worktree_unreadable", "the author has no branch checkout"
+	}
+	if !strings.EqualFold(authorRepo, headRepo) || branch != head.Branch {
+		return "worktree_unreadable", "the PR head is not the author's branch"
+	}
+	// Continue the author's own branch. Prepare verifies its pushed tip.
+	head.Origin = origin
+	head.Dir = fleet.CheckoutWorktreeName(newJob)
+	head.Mode = fleet.HubCheckoutSuccessor
+	next.Args = withoutEscalateAuthorFlags(next.Args, "c", "checkout-origin", "checkout-ref", "checkout-commit")
+	next.Repository = fleet.Repository{Name: next.Repository.Name, Origin: origin, Worktree: head.Dir, Checkout: &head}
+	next.CheckoutSpec = true
+	return "", ""
+}
+
+func (h *HubServer) ladderPRHead(ctx context.Context, pr string) (fleet.HubCheckout, string, string) {
+	const unavailable = "the PR head is unavailable; retry"
+	var checkout fleet.HubCheckout
+	repo, number, ok := strings.Cut(pr, "#")
+	id, err := strconv.Atoi(number)
+	if !ok || !validPRStatusRepo(repo) || err != nil || id < 1 {
+		return checkout, "pending", unavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/"+repo+"/pulls/"+strconv.Itoa(id), nil)
+	if err != nil {
+		return checkout, "pending", unavailable
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Cache-Control", "no-cache")
+	if token := firstNonempty(os.Getenv("GH_TOKEN"), os.Getenv("GITHUB_TOKEN")); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	client := http.Client{Transport: h.ladderPRTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return checkout, "pending", unavailable
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return checkout, "pending", unavailable
+	}
+	var pull struct {
+		Number int    `json:"number"`
+		State  string `json:"state"`
+		Head   struct {
+			Sha  string `json:"sha"`
+			Ref  string `json:"ref"`
+			Repo struct {
+				Name string `json:"full_name"`
+			} `json:"repo"`
+		} `json:"head"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, prStatusGHMaxOutput)).Decode(&pull); err != nil || pull.Number != id {
+		return checkout, "pending", unavailable
+	}
+	if pull.State == "closed" {
+		return checkout, taskClosedCode, "the PR is no longer open"
+	}
+	sha := strings.ToLower(pull.Head.Sha)
+	if pull.State != "open" || !validPRStatusRepo(pull.Head.Repo.Name) || !validNodeFetchRef("refs/heads/"+pull.Head.Ref) || !nodeShaPattern.MatchString(sha) {
+		return checkout, "pending", unavailable
+	}
+	return fleet.HubCheckout{Origin: "https://github.com/" + pull.Head.Repo.Name + ".git", Branch: pull.Head.Ref, Sha: sha}, "", ""
+}
+
+// withoutEscalateAuthorFlags drops value flags from stored spawn argv. Walk
+// actual flag positions so a prompt or another flag's value is kept verbatim.
+func withoutEscalateAuthorFlags(args []string, names ...string) []string {
+	kept := make([]string, 0, len(args))
+	for i := 0; i < len(args); {
+		flag, _, inline := strings.Cut(strings.TrimLeft(args[i], "-"), "=")
+		end := i + 1
+		if !inline && end < len(args) {
+			switch flag {
+			case "keep", "job-dup-ok", "task-hk-bypass", "allow-escalation", "dry-run":
+			default:
+				end++
+			}
+		}
+		if !slices.Contains(names, flag) {
+			kept = append(kept, args[i:end]...)
+		}
+		i = end
+	}
+	return kept
+}
+
+func escalateAuthorWithoutStartConditions(request fleet.Submission) fleet.Submission {
+	request.Args = withoutEscalateAuthorFlags(request.Args, "after")
+	request.StartConditions = nil
+	return request
+}
+
+// validateLadderHolder repairs invalid stored fields whose replacements come
+// from the task or job record. The original identity still has to validate.
+func validateLadderHolder(stored fleet.Submission, grade, owner string) (fleet.Submission, fleet.Spawn, []string, error) {
+	submission := escalateAuthorWithoutStartConditions(stored)
+	spawn, err := fleet.ValidateSubmission(submission)
+	if err == nil {
+		return submission, spawn, nil, nil
+	}
+	var rebuilt []string
+	replaceArg := func(name, value string) {
+		submission.Args = append(withoutEscalateAuthorFlags(submission.Args, name), "--"+name, value)
+		rebuilt = append(rebuilt, "--"+name)
+	}
+	if spawn.Owner == "" && owner != "" {
+		replaceArg("owner", owner)
+	}
+	if spawn.Grade != "" && gradeRank(spawn.Grade) == 0 && gradeRank(grade) != 0 {
+		replaceArg("grade", grade)
+	}
+	if submission.DeadlineSeconds < 1 || submission.DeadlineSeconds > 3600 {
+		submission.DeadlineSeconds = int(escalateAuthorWait / time.Second)
+		rebuilt = append(rebuilt, "deadline_seconds")
+	}
+	if !fleet.ValidSpawnExpiresSeconds(submission.ExpiresSeconds) {
+		// Zero uses the current default for the job's role.
+		submission.ExpiresSeconds = 0
+		rebuilt = append(rebuilt, "expires_seconds")
+	}
+	if submission.E6Arm != "" && !fleet.ValidE6Arm(submission.E6Arm, spawn.Profile) {
+		submission.E6Arm = ""
+		rebuilt = append(rebuilt, "e6_arm")
+	}
+	spawn, err = fleet.ValidateSubmission(submission)
+	return submission, spawn, rebuilt, err
+}
+
 // escalateAuthorSubmission rewrites the replaced job's submission for its
 // successor: the new job, label, pinned rung, ladder-step reason and report
 // path, the parent job in place of the task, and a brief that carries the old
@@ -1077,7 +1323,8 @@ func escalateAuthorSubmission(old fleet.Submission, request hubEscalateAuthorReq
 	if next.DeadlineSeconds < 1 || next.DeadlineSeconds > int(escalateAuthorWait/time.Second) {
 		next.DeadlineSeconds = int(escalateAuthorWait / time.Second)
 	}
-	args, err := escalateAuthorArgs(old.Args, request, newJob)
+	next = escalateAuthorWithoutStartConditions(next)
+	args, err := escalateAuthorArgs(next.Args, request, newJob)
 	if err != nil {
 		return fleet.Submission{}, err
 	}
@@ -1141,11 +1388,9 @@ func escalateAuthorArgs(old []string, request hubEscalateAuthorRequest, newJob s
 		remove("--effort")
 	}
 	set("--override-reason", fmt.Sprintf("%s%s@%s -> %s@%s, round %d, %s", ladderStepReasonPrefix, request.FromProfile, firstNonempty(request.FromEffort, "default"), request.Profile, firstNonempty(request.Effort, "default"), request.Round, request.PR))
-	// The successor replaces the old job on its task, so it names the parent
-	// rather than the task: the node rebinds the task once the old record is
-	// lost, and the ladder-step rep row is written from --parent-job.
-	remove("--task")
-	set("--parent-job", request.Job)
+	// The successor inherits and rebinds the task through its immediate
+	// parent, even when the author itself inherited the task.
+	args = append(withoutEscalateAuthorFlags(args, "task", "parent-job"), "--parent-job", request.Job)
 	if report := hubSpawnArg(old, "--report-relative"); strings.HasPrefix(report, request.Job+"/") {
 		set("--report-relative", newJob+strings.TrimPrefix(report, request.Job))
 	}

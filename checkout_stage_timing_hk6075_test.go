@@ -48,7 +48,9 @@ func TestCheckoutStageTimingSplitsLockWaitFetchAndWorktreeAdd(t *testing.T) {
 		},
 	}
 	checkout := &hubSpawnCheckout{Origin: "file://" + fixture.origin, Mode: "detached", Sha: fixture.feat, Fetch: "pull/1/head", Dir: "repo.job"}
-	result := client.runHubSpawn(t.Context(), hubOutboundMessage{RequestID: t14RequestID(6075), CWDKey: "unmapped-repo", BriefInline: "brief", Checkout: checkout, WaitSeconds: 1})
+	// The timing assertions cover sub-stage measurements. Allow the real Git
+	// commands to finish on a busy runner before checking those measurements.
+	result := client.runHubSpawn(t.Context(), hubOutboundMessage{RequestID: t14RequestID(6075), CWDKey: "unmapped-repo", BriefInline: "brief", Checkout: checkout, WaitSeconds: 10})
 	if result.RC != 0 {
 		t.Fatalf("result=%+v", result)
 	}

@@ -1,6 +1,8 @@
 package panewire
 
 import (
+	"context"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -56,22 +58,77 @@ func TestEscalateAuthorStepsAnAuthorWhoseRecordCompleted(t *testing.T) {
 	f.awaitInfo(t, "ladder step pw-task-60 -> pw-task-60-l1 on sonnet@xhigh")
 }
 
-// A completed record whose pane is gone is an author that ended on its own
-// (the PR's merge reap, a closed pane): there is nothing to replace, and the
-// refusal must not tell the lane the step ended an author it never touched.
-func TestEscalateAuthorCompletedAuthorWithoutPaneIsNotAnEndedAuthor(t *testing.T) {
+func TestEscalateAuthorCompletedAuthorWithoutPaneStartsAtPRHead(t *testing.T) {
 	f := newEscalateFixture(t, "pw-task-61")
 	f.completeAuthorRecord(t)
-	f.paneAbsent = true
-	result, commands := f.escalate(t, nil)
-	if result.Code != "job_not_live" || result.AuthorEnded {
-		t.Fatalf("result=%+v", result)
+	f.pr = "example/project#77"
+	f.update(func() { f.paneAbsent, f.explicitRebind = true, true })
+	result, commands := f.escalate(t, &placedAnywhere)
+	next := f.job + "-l1"
+	if result.Code != "" || result.Job != next || result.AuthorEnded {
+		t.Fatalf("want successor %s from the pushed PR head, got %+v", next, result)
 	}
 	if ops := commandOps(commands); !slices.Equal(ops, []string{"agents.list"}) {
 		t.Fatalf("only the pane probe may run: %v", ops)
 	}
-	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1"); err == nil {
-		t.Fatal("no successor may be staged for an author that is gone")
+	placed, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkout := placed.Request.Repository.Checkout
+	if checkout == nil || checkout.Mode != fleet.HubCheckoutSuccessor || checkout.Sha != escalatePushedHead ||
+		checkout.Branch != "wk/task" || checkout.Origin != "https://github.com/example/project.git" || checkout.Dir != fleet.CheckoutWorktreeName(next) {
+		t.Fatalf("want the pushed PR branch in a spec checkout, got %+v", checkout)
+	}
+	spawn, err := fleet.ValidateSubmission(placed.Request)
+	if err != nil || spawn.ParentJob != f.job || spawn.CWD != "" {
+		t.Fatalf("want spec successor of %s, got parent=%q cwd=%q err=%v", f.job, spawn.ParentJob, spawn.CWD, err)
+	}
+	if bound, _, err := f.boundJob(t.Context(), f.job); err != nil || bound != next {
+		t.Fatalf("want task rebound to %s, got %q err=%v", next, bound, err)
+	}
+	if want := []string{"42", f.job, next, next}; !slices.Equal(f.rebindArgs, want) || f.taskBound != next {
+		t.Fatalf("want rebind arguments %v and task bound to %s, got %v and %s", want, next, f.rebindArgs, f.taskBound)
+	}
+}
+
+func (f *escalateFixture) stagePaneLessCheckout(t *testing.T) hubSpawnTask {
+	t.Helper()
+	request := f.request()
+	job := f.job + "-l1"
+	next, err := escalateAuthorSubmission(escalateHolderRequest(f.job), request, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := f.hub.newSpawnApp(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, why := f.hub.setLadderPRCheckout(t.Context(), app, request, job, nil, &next); code != "" {
+		t.Fatalf("build staged fixture: %s %s", code, why)
+	}
+	next.LadderStep = &fleet.LadderStepIdentity{Parent: f.job, Round: request.Round, PR: request.PR}
+	stage, _, err := f.hub.inbox.store.claimSpawnReplacing(t.Context(), next, job, "parent", f.hub.now(), "", "42:implementer", "staged", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stage
+}
+
+func TestEscalateAuthorReplacesInterruptedPaneLessStageAtCurrentPRHead(t *testing.T) {
+	f := newEscalateFixture(t, "pw-task-61-replay")
+	f.completeAuthorRecord(t)
+	f.pr = "example/project#77"
+	f.update(func() { f.paneAbsent = true })
+	staged := f.stagePaneLessCheckout(t)
+	f.update(func() { f.prHead = strings.Repeat("d", 40) })
+	got, commands := f.escalate(t, &placedAnywhere)
+	fresh, err := f.hub.inbox.store.latestLadderSpawnForJob(t.Context(), staged.Job)
+	if got.Job != staged.Job || err != nil || fresh.Request.RequestID == staged.Request.RequestID || fresh.Request.Repository.Checkout.Sha != f.prHead {
+		t.Fatalf("want a fresh checkout at the current head, got %+v err=%v", got, err)
+	}
+	if ops := commandOps(commands); !slices.Equal(ops, []string{"agents.list"}) {
+		t.Fatalf("replay must only probe the pane, got %v", ops)
 	}
 }
 
@@ -394,5 +451,211 @@ func TestEscalateAuthorReplayRechecksTheTaskAfterThePaneProbe(t *testing.T) {
 				t.Fatalf("successor=%+v err=%v", successor, err)
 			}
 		})
+	}
+}
+
+func TestEscalateAuthorKeepsClosedStageWhenFinalBindingReadFails(t *testing.T) {
+	f := newEscalateFixture(t, "pw-closed-binding")
+	f.completeAuthorRecord(t)
+	f.stageCompletedSuccessor(t, true)
+	f.update(func() { f.paneAbsent, f.taskFailAfter = true, 2 })
+	ctx := t.Context()
+	next := f.job + "-l1"
+	stage, err := f.hub.inbox.store.latestSpawnForJob(ctx, next)
+	if err != nil || stagedLadderClose(stage) == nil {
+		t.Fatalf("want staged close binding, got %+v err=%v", stage.Request.LadderStep, err)
+	}
+	got, _ := f.escalate(t, nil)
+	if got.Code != "pending" {
+		t.Fatalf("want pending on the final binding read, got %+v", got)
+	}
+	kept, err := f.hub.inbox.store.spawnTask(ctx, stage.Request.RequestID)
+	if err != nil || kept.Status != "staged" || stagedLadderClose(kept) == nil {
+		t.Fatalf("confirmed close lost its stage or binding: status=%q err=%v", kept.Status, err)
+	}
+	f.update(func() { f.taskFailAfter = 0 })
+	if got, _ := f.escalate(t, &placedAnywhere); got.Job != next || got.Code != "" {
+		t.Fatalf("want the original handoff to land, got %+v", got)
+	}
+}
+
+func TestEscalateAuthorPaneLessBindingFailureWithdrawsStage(t *testing.T) {
+	for _, state := range []string{"advanced", "closed", "unavailable"} {
+		t.Run(state, func(t *testing.T) {
+			f := newEscalateFixture(t, "pw-staged-pr")
+			f.completeAuthorRecord(t)
+			f.pr = "example/project#77"
+			f.update(func() { f.paneAbsent, f.taskFailAfter = true, 1 })
+			if got, _ := f.escalate(t, nil); got.Code != "pending" {
+				t.Fatalf("want pending for the unreadable task binding, got %+v", got)
+			}
+			next := f.job + "-l1"
+			if _, err := f.hub.inbox.store.latestLadderSpawnForJob(t.Context(), next); err == nil {
+				t.Fatal("unreadable binding left a staged checkout")
+			}
+			if reserved, err := f.hub.inbox.store.spawnJobReserved(t.Context(), next); err != nil || reserved {
+				t.Fatalf("unreadable binding left a reservation: %v, %v", reserved, err)
+			}
+			f.update(func() {
+				f.taskFailAfter = 0
+				switch state {
+				case "closed":
+					f.prState = "closed"
+				case "unavailable":
+					f.prReadCode = 503
+				case "advanced":
+					f.prHead = strings.Repeat("d", 40)
+				}
+			})
+			got, _ := f.escalate(t, &placedAnywhere)
+			switch state {
+			case "advanced":
+				placed, err := f.hub.inbox.store.latestLadderSpawnForJob(t.Context(), next)
+				if got.Job != next || err != nil || placed.Request.Repository.Checkout.Sha != f.prHead {
+					t.Fatalf("want placement at the new head, got %+v err=%v", got, err)
+				}
+			case "closed":
+				if got.Code != "task_closed" {
+					t.Fatalf("want closed PR refusal, got %+v", got)
+				}
+			case "unavailable":
+				if got.Code != "pending" {
+					t.Fatalf("want pending for unavailable GitHub, got %+v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestEscalateAuthorDeferredPRCheckoutStaleAtNodeCanRestage(t *testing.T) {
+	f, _ := deferFixture(t)
+	f.pr = "example/project#77"
+	f.update(func() { f.paneStatus = "working" })
+	first, _ := f.escalate(t, nil)
+	if first.Code != "deferred" {
+		t.Fatalf("want owed step, got %+v", first)
+	}
+	f.completeAuthorRecord(t)
+	f.update(func() { f.paneAbsent = true })
+	stale := hubSpawnOutcome{RC: 81, Stage: "checkout", Reason: "checkout_refused:successor_stale: want=a origin=b", NodeResult: true}
+	got, _ := f.escalate(t, &stale)
+	if got.Code != "deferred" || got.Reason != "head_moved" || got.ExpiresAt != first.ExpiresAt {
+		t.Fatalf("want the original owed window after node stale refusal, got %+v", got)
+	}
+	if _, _, _, err := f.hub.inbox.store.spawnRoleOwner(t.Context(), "42:implementer"); err == nil {
+		t.Fatal("stale successor kept the role")
+	}
+	var notices int
+	if err := f.hub.inbox.store.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM spawn_notifications WHERE job=?", f.job+"-l1").Scan(&notices); err != nil || notices != 0 {
+		t.Fatalf("stale checkout queued a final spawn notice, count=%d err=%v", notices, err)
+	}
+	f.update(func() { f.prHead = strings.Repeat("d", 40) })
+	got, _ = f.escalate(t, &placedAnywhere)
+	stage, err := f.hub.inbox.store.latestLadderSpawnForJob(t.Context(), f.job+"-l1")
+	if got.Job != f.job+"-l1" || err != nil || stage.Request.Repository.Checkout.Sha != f.prHead {
+		t.Fatalf("want a landing at the new PR head, got %+v, err=%v", got, err)
+	}
+	if replay, _ := f.escalate(t, nil); replay.Job != got.Job || replay.Code != "" {
+		t.Fatalf("want replay to report the landed successor, got %+v", replay)
+	}
+}
+
+func TestEscalateAuthorLateStaleCheckoutReleasesReservationAndKeepsOperation(t *testing.T) {
+	for _, mode := range []string{"role_held", "role_already_cleared"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newEscalateFixture(t, "pw-late-stale")
+			f.completeAuthorRecord(t)
+			f.pr = "example/project#77"
+			f.update(func() { f.paneAbsent = true })
+			store := f.hub.inbox.store
+			next := f.job + "-l1"
+			stage := f.stagePaneLessCheckout(t)
+			if err := f.hub.activateStagedRow(t.Context(), stage.Request.RequestID, stage.Request.DeadlineSeconds); err != nil {
+				t.Fatal(err)
+			}
+			active, err := store.spawnTask(t.Context(), stage.Request.RequestID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.saveSpawnPlacementSnapshot(t.Context(), active.Request.RequestID, active.Attempt, []byte("{}"), ""); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "role_already_cleared" {
+				// Ordinary admission may already have cleared the role. The stale
+				// attempt still owns its job reservation until the outcome commits.
+				if _, err := store.db.ExecContext(t.Context(), "UPDATE spawn_reservations SET task_role=NULL WHERE request_id=?", active.Request.RequestID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stale := hubSpawnOutcome{RC: 81, Stage: "checkout", Reason: "checkout_refused:successor_stale", NodeResult: true}
+			if changed, err := store.completeSpawn(t.Context(), active, stale, f.hub.now()); err != nil || !changed {
+				t.Fatalf("commit late node result: changed=%v err=%v", changed, err)
+			}
+			if _, _, _, err := store.spawnRoleOwner(t.Context(), "42:implementer"); err == nil {
+				t.Fatal("late stale reply kept the role without an escalate-author caller")
+			}
+			if reserved, err := store.spawnJobReserved(t.Context(), next); err != nil || reserved {
+				t.Fatalf("late stale reply kept the job reservation: reserved=%v err=%v", reserved, err)
+			}
+			f.update(func() { f.taskFailAfter = 0; f.prHead = strings.Repeat("d", 40) })
+			request := f.request()
+			request.Round++
+			got := f.runDeferCall(t, &placedAnywhere, func(ctx context.Context) (hubEscalateAuthorResult, error) {
+				return f.hub.escalateAuthor(ctx, request)
+			})
+			if got.Job != next {
+				t.Fatalf("a subsequent round must be able to land %s, got %+v", next, got)
+			}
+			if old, err := store.spawnTask(t.Context(), active.Request.RequestID); err != nil || old.Status != "failed" || old.Outcome.Reason != stale.Reason {
+				t.Fatalf("want audit operation with the pre-launch refusal, got %q %+v err=%v", old.Status, old.Outcome, err)
+			}
+			pending, err := store.pendingPlacementSnapshots(t.Context())
+			if err != nil || !slices.ContainsFunc(pending, func(p pendingPlacementSnapshot) bool {
+				return p.RequestID == active.Request.RequestID && p.Attempt == active.Attempt && p.attemptOver()
+			}) {
+				t.Fatalf("want the terminal attempt visible to the placement recorder, got %v err=%v", pending, err)
+			}
+		})
+	}
+}
+
+func TestEscalateAuthorRejectsPRHeadOutsideAuthorBranch(t *testing.T) {
+	for _, source := range []string{"fork", "other_branch"} {
+		t.Run(source, func(t *testing.T) {
+			f := newEscalateFixture(t, "pw-fork-head")
+			f.completeAuthorRecord(t)
+			f.pr = "example/project#77"
+			f.update(func() {
+				f.paneAbsent = true
+				if source == "fork" {
+					f.prHeadRepo = "fork/project"
+				} else {
+					f.prHeadRef = "wk/other"
+				}
+			})
+			got, _ := f.escalate(t, &placedAnywhere)
+			if got.Code != "worktree_unreadable" || got.Reason != "the PR head is not the author's branch" {
+				t.Fatalf("want final checkout refusal for %s, got %+v", source, got)
+			}
+			if reserved, err := f.hub.inbox.store.spawnJobReserved(t.Context(), f.job+"-l1"); err != nil || reserved {
+				t.Fatalf("refused checkout still reserved: %v, %v", reserved, err)
+			}
+		})
+	}
+}
+
+func TestEscalateAuthorNonOwedNodeStaleCheckoutIsFinalOnReplay(t *testing.T) {
+	f := newEscalateFixture(t, "pw-stale-final")
+	f.completeAuthorRecord(t)
+	f.pr = "example/project#77"
+	f.update(func() { f.paneAbsent = true })
+	stale := hubSpawnOutcome{RC: 81, Stage: "checkout", Reason: "checkout_refused:successor_stale", NodeResult: true}
+	got, _ := f.escalate(t, &stale)
+	if got.Code != "worktree_unreadable" || got.Reason != stagedCheckoutChanged || got.AuthorEnded {
+		t.Fatalf("want final checkout refusal, got %+v", got)
+	}
+	replayed, commands := f.escalate(t, &placedAnywhere)
+	if replayed.Code != got.Code || replayed.Reason != got.Reason || len(commands) != 0 {
+		t.Fatalf("want the same refusal on replay without dispatch, got %+v commands=%v", replayed, commandOps(commands))
 	}
 }

@@ -69,7 +69,7 @@ func (f *escalateFixture) runDeferCall(t *testing.T, placed *hubSpawnOutcome, ca
 		var successor hubSpawnTask
 		eventually(t, 3*time.Second, "the successor to be claimed", func() bool {
 			var err error
-			successor, err = f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+			successor, err = f.hub.inbox.store.latestLadderSpawnForJob(t.Context(), next)
 			return err == nil && successor.Status != "staged"
 		})
 		if _, err := f.hub.inbox.store.completeSpawn(t.Context(), successor, *placed, time.Now()); err != nil {
@@ -706,5 +706,72 @@ func TestEscalateAuthorDeferredExpiryRollsBackIfReasonWriteFails(t *testing.T) {
 	}
 	if after, found := f.owed(t); !found || after.FirstMS != before.FirstMS || after.Reason != "stage_expired" {
 		t.Fatalf("retry must persist stage_expired within the original window, got %+v", after)
+	}
+}
+
+func TestEscalateAuthorStagedHeadMoved(t *testing.T) {
+	for _, mode := range []string{"owed", "non-owed"} {
+		t.Run(mode, func(t *testing.T) {
+			f, clock := deferFixture(t)
+			var first hubEscalateAuthorResult
+			var original ladderDeferral
+			if mode == "owed" {
+				f.update(func() { f.paneStatus = "working" })
+				first = f.call(t, 0)
+				if first.Code != "deferred" {
+					t.Fatalf("want step owed initially, got %+v", first)
+				}
+				original, _ = f.owed(t)
+				f.update(func() { f.paneStatus = "" })
+			}
+			request := f.request()
+			holder, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := f.job + "-l1"
+			successor, err := escalateAuthorSubmission(holder.Request, request, next)
+			if err != nil {
+				t.Fatal(err)
+			}
+			successor.Repository.Checkout.Sha = strings.Repeat("a", 40)
+			successor.LadderStep = &fleet.LadderStepIdentity{Parent: f.job, Round: request.Round, PR: request.PR}
+			if _, _, err := f.hub.inbox.store.claimSpawnReplacing(t.Context(), successor, next, "parent", clock.Now(), holder.Request.RequestID, "42:implementer", "staged", ""); err != nil {
+				t.Fatal(err)
+			}
+			// The node now reports b... as the clean pushed head.
+			got, commands := f.escalate(t, nil)
+			if mode == "owed" {
+				if got.Code != "deferred" || got.Reason != "head_moved" || got.ExpiresAt != first.ExpiresAt || got.AuthorEnded {
+					t.Fatalf("want deferred head_moved with expires_at %s, got %+v", first.ExpiresAt, got)
+				}
+				row, found := f.owed(t)
+				if !found || row.FirstMS != original.FirstMS || row.State != ladderDeferralWaiting || row.Reason != "head_moved" {
+					t.Fatalf("want original owed window with head_moved, got %+v", row)
+				}
+			} else if got.Code != "worktree_unreadable" || got.Reason != "the staged checkout changed" || got.ExpiresAt != "" || got.AuthorEnded {
+				t.Fatalf("want final worktree_unreadable, got %+v", got)
+			}
+			if ops := commandOps(commands); !slices.Equal(ops, []string{"agents.list", "worktree.inspect"}) {
+				t.Fatalf("only the pane and checkout may be inspected: %v", ops)
+			}
+			_, job, _, err := f.hub.inbox.store.spawnRoleOwner(t.Context(), "42:implementer")
+			if err != nil || job != f.job {
+				t.Fatalf("want role restored to %s, got %q err=%v", f.job, job, err)
+			}
+			if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next); err == nil {
+				t.Fatal("the stale stage remains")
+			}
+			if mode == "owed" {
+				f.sweep(t, &placedAnywhere)
+				if got := f.call(t, 0); got.Code != "" || got.Job != next {
+					t.Fatalf("want next idle to land %s, got %+v", next, got)
+				}
+				landed, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+				if err != nil || landed.Request.Repository.Checkout.Sha != strings.Repeat("b", 40) {
+					t.Fatalf("want successor pinned to new head, got %+v, err=%v", landed.Request.Repository.Checkout, err)
+				}
+			}
+		})
 	}
 }
