@@ -124,9 +124,9 @@ func validLadderActBefore(ms int64) bool {
 	return ms > 0 && ms <= ladderActBeforeMaxMS
 }
 
-// ladderTimedAdmissionBound is the lag allowance the final gate subtracts from
-// the node clock. A config that leaves no usable bound declines timed
-// admission rather than falling back to an untimed close.
+// ladderTimedAdmissionBound is the lag allowance the final gate adds to
+// nowUTC(). A config that leaves no usable bound declines timed admission
+// rather than falling back to an untimed close.
 func (client *HubClient) ladderTimedAdmissionBound() (time.Duration, bool) {
 	bound := ladderActBeforeClockBound
 	if client.ladderClockBound != nil {
