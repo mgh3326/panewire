@@ -1366,8 +1366,8 @@ func (client *HubClient) nodePrepareBranch(ctx context.Context, tracker *nodeGit
 // `successor_stale want=<sha> origin=<sha>`. The branch is never forced or
 // stolen: a worktree of the clone that already holds it refuses with
 // `branch_in_use worktree=<dir>`, unless it is a finished predecessor's clean
-// checkout at the pushed tip, which is removed first (nodeReleaseHeldBranch,
-// hk 5870). A worktree at dir is reused only on that
+// checkout that yields by detaching its HEAD (nodeReleaseHeldBranch).
+// A worktree at dir is reused only on that
 // branch, clean, at the commit; a local branch behind it is fast-forwarded
 // and one ahead or diverged is someone else's work.
 func (client *HubClient) nodePrepareSuccessor(ctx context.Context, tracker *nodeGitTracker, clone, dir string, jobDir nodeJobDirID, args nodeWorktreePrepareArgs, result *nodeWorktreePrepareResult) string {
@@ -1420,7 +1420,7 @@ func (client *HubClient) nodePrepareSuccessor(ctx context.Context, tracker *node
 		// Another worktree of this clone holds the branch. The node never
 		// forces or steals it; only a finished predecessor's clean, pushed
 		// checkout is released (hk 5870).
-		if !client.nodeReleaseHeldBranch(ctx, git, clone, *held, originTip) {
+		if !client.nodeReleaseHeldBranch(ctx, git, clone, *held, originTip, args.Fetch == "") {
 			result.Reason = "worktree=" + held.Path
 			return nodePrepareBranchInUse
 		}
@@ -1548,33 +1548,50 @@ func nodeBranchHolder(entries []nodeWorktreeEntry, dir, branch string) *nodeWork
 	return nil
 }
 
-// nodeReleaseHeldBranch removes the worktree of a finished predecessor that
-// still holds the branch a successor continues, so the successor can check the
-// branch out on this node (hk 5870). It goes only when nothing in the worktree
-// would be lost: unlocked, on the branch, no tracked, untracked or ignored
-// change, and HEAD at the tip origin holds, so every commit it has is pushed.
-// It also goes only when no live pane sits inside it (a fresh `herdr pane
-// list`): a job still working there would lose its cwd. A pane read that fails
-// keeps the holder. The removal is `git worktree remove` without --force; the
-// branch itself lives in the clone, so it survives the worktree.
-func (client *HubClient) nodeReleaseHeldBranch(ctx context.Context, git relayCommandRunner, clone string, held nodeWorktreeEntry, originTip string) bool {
-	if held.Locked || held.Detached || originTip == "" {
+// nodeReleaseHeldBranch detaches an inactive linked worktree so a successor
+// can check out its branch. Pinned successors may also release holders behind
+// the pushed tip. See docs/node-commands.md for the eligibility rules.
+func (client *HubClient) nodeReleaseHeldBranch(ctx context.Context, git relayCommandRunner, clone string, held nodeWorktreeEntry, originTip string, allowBehind bool) bool {
+	if held.Locked || held.Detached || held.Branch == "" || originTip == "" || nodeSamePath(held.Path, clone) {
+		return false
+	}
+	common, err := nodeGitCommonDir(ctx, git, held.Path)
+	if err != nil {
+		return false
+	}
+	gitDir, err := git(ctx, "-C", held.Path, "rev-parse", "--absolute-git-dir")
+	if err != nil || nodeSamePath(strings.TrimSpace(string(gitDir)), common) {
 		return false
 	}
 	head, err := nodeGitHead(ctx, git, held.Path)
-	if err != nil || !strings.EqualFold(head, originTip) {
+	if err != nil {
 		return false
 	}
-	// --ignored: `git worktree remove` deletes ignored files without --force.
-	status, err := git(ctx, "-C", held.Path, "status", "--porcelain", "--ignored")
+	if !strings.EqualFold(head, originTip) {
+		if !allowBehind {
+			return false
+		}
+		if _, err := git(ctx, "-C", held.Path, "merge-base", "--is-ancestor", head, originTip); err != nil {
+			return false
+		}
+	}
+	// Status normally refreshes the index on disk as a side effect.
+	status, err := git(ctx, "-C", held.Path, "--no-optional-locks", "status", "--porcelain", "--ignored")
 	if err != nil || strings.TrimSpace(string(status)) != "" {
 		return false
 	}
 	if inUse, err := client.nodePaneInUse(ctx, held.Path); err != nil || inUse {
 		return false
 	}
-	_, err = git(ctx, "-C", clone, "worktree", "remove", held.Path)
-	return err == nil
+	branch, err := git(ctx, "-C", held.Path, "symbolic-ref", "--quiet", "HEAD")
+	if err != nil || strings.TrimSpace(string(branch)) != "refs/heads/"+held.Branch {
+		return false
+	}
+	if _, err := git(ctx, "-C", held.Path, "update-ref", "--no-deref", "HEAD", head, head); err != nil {
+		return false
+	}
+	slog.Info("node detached successor branch holder", "path", held.Path, "commit", head)
+	return true
 }
 
 // nodeSetSuccessorUpstream makes the successor's local branch track

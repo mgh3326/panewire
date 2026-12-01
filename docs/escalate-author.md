@@ -172,6 +172,13 @@ Quota can change after the plan; a refusal during placement after close
 reports the ended author. An unknown pane or placement result is `pending`;
 it is not reported as a successful escalation.
 
+A pinned successor that needs a fresh checkout can continue on the author's
+node if the branch holder is an unlocked linked worktree, is clean under
+`git status --porcelain --ignored`, has no live pane, and is at or behind the
+pushed tip. The node detaches the holder at its current commit and checks out
+the branch at the pushed tip in the successor's worktree. The detached holder
+stays on disk until someone removes it. See [successor checkouts](node-commands.md#worktreeprepare).
+
 ## The close protocol (hk 5865, hk 5867)
 
 The close of the author's pane runs under `ladder_close_v1`, frozen on the

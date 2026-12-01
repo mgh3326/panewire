@@ -13,7 +13,7 @@ import (
 
 // A same-node successor (hk 5870): the predecessor's worktree still holds the
 // branch the successor continues. When that worktree is a clean checkout at
-// the pushed tip, the node removes it and the successor checks the branch out
+// the pushed tip, the node detaches it and the successor checks the branch out
 // here; a holder with anything unsaved is refused as before, and nothing is
 // forced.
 
@@ -48,11 +48,11 @@ func TestNodePrepareSuccessorReleasesCleanPushedHolder5870(t *testing.T) {
 	if worktree["path"] != dir || worktree["branch"] != "feat" || worktree["head"] != fixture.feat {
 		t.Fatalf("worktree=%v, want feat at %s in %s", worktree, fixture.feat, dir)
 	}
-	if _, err := os.Stat(held); !os.IsNotExist(err) {
-		t.Fatalf("the clean predecessor worktree %s survived (err=%v)", held, err)
+	if got := nodeGit(t, held, "rev-parse", "--abbrev-ref", "HEAD"); got != "HEAD" {
+		t.Fatalf("the predecessor worktree %s has branch %q, want detached HEAD", held, got)
 	}
-	if out := fixture.registeredWorktrees(t); strings.Contains(out, held) {
-		t.Fatalf("the predecessor worktree is still registered: %s", out)
+	if out := fixture.registeredWorktrees(t); !strings.Contains(out+"\n", "worktree "+held+"\nHEAD "+fixture.feat+"\ndetached\n") {
+		t.Fatalf("the predecessor worktree is not registered as detached at %s: %s", fixture.feat, out)
 	}
 	if got := nodeGit(t, dir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"); got != "origin/feat" {
 		t.Fatalf("upstream=%q, want origin/feat", got)
@@ -83,8 +83,8 @@ func TestNodePrepareSuccessorReleasesHolderAtSnapshot5870(t *testing.T) {
 	if worktree["path"] != dir || worktree["branch"] != "feat" || worktree["head"] != snap {
 		t.Fatalf("worktree=%v, want feat at the snapshot %s", worktree, snap)
 	}
-	if _, err := os.Stat(held); !os.IsNotExist(err) {
-		t.Fatalf("the clean predecessor worktree %s survived (err=%v)", held, err)
+	if got := nodeGit(t, held, "rev-parse", "--abbrev-ref", "HEAD"); got != "HEAD" {
+		t.Fatalf("the predecessor worktree %s has branch %q, want detached HEAD", held, got)
 	}
 }
 

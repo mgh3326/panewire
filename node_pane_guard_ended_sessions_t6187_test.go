@@ -290,12 +290,16 @@ func TestNodePaneGuardEndedSessions6187(t *testing.T) {
 					}
 				}
 
-				released := client.nodeReleaseHeldBranch(ctx, client.nodeGitRunner(), fixture.clone, nodeWorktreeEntry{Path: held, Branch: "feat"}, fixture.feat)
+				released := client.nodeReleaseHeldBranch(ctx, client.nodeGitRunner(), fixture.clone, nodeWorktreeEntry{Path: held, Branch: "feat"}, fixture.feat, false)
 				if released == tc.wantKept {
 					t.Fatalf("release=%v with wantKept=%v", released, tc.wantKept)
 				}
-				if _, err := os.Stat(held); (err == nil) != tc.wantKept {
-					t.Fatalf("holder %s present=%v, want kept=%v", held, err == nil, tc.wantKept)
+				wantBranch := "HEAD"
+				if tc.wantKept {
+					wantBranch = "feat"
+				}
+				if got := nodeGit(t, held, "rev-parse", "--abbrev-ref", "HEAD"); got != wantBranch {
+					t.Fatalf("holder %s branch=%q, want %q", held, got, wantBranch)
 				}
 			})
 		}

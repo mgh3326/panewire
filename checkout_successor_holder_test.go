@@ -1,0 +1,213 @@
+package panewire
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"testing"
+
+	"github.com/mgh3326/panewire/internal/fleet"
+)
+
+func successorHolderPush(t *testing.T, fixture *nodeWorktreeFixture) string {
+	t.Helper()
+	seed := filepath.Join(fixture.root, "seed")
+	nodeGit(t, seed, "commit", "-q", "--allow-empty", "-m", "pushed successor base")
+	nodeGit(t, seed, "push", "-q", "origin", "feat")
+	return nodeGit(t, seed, "rev-parse", "HEAD")
+}
+
+func successorHolderWrite(t *testing.T, dir, name, content string) {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func successorHolderFiles(t *testing.T, held string) map[string]string {
+	t.Helper()
+	files := make(map[string]string)
+	err := filepath.WalkDir(held, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		name, err := filepath.Rel(held, path)
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			files[name] = "directory"
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		files[name] = string(data)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+func TestNodePrepareSuccessorPreservesHiddenHolderState(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(*testing.T, string)
+	}{
+		{"assume unchanged edit", func(t *testing.T, held string) {
+			nodeGit(t, held, "update-index", "--assume-unchanged", "outside/file")
+			successorHolderWrite(t, held, "outside/file", "local edit")
+		}},
+		{"skip worktree edit", func(t *testing.T, held string) {
+			nodeGit(t, held, "update-index", "--skip-worktree", "outside/file")
+			successorHolderWrite(t, held, "outside/file", "local edit")
+		}},
+		{"skip worktree deletion", func(t *testing.T, held string) {
+			nodeGit(t, held, "update-index", "--skip-worktree", "outside/file")
+			if err := os.Remove(filepath.Join(held, "outside/file")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"hidden untracked", func(t *testing.T, held string) {
+			nodeGit(t, held, "config", "status.showUntrackedFiles", "no")
+			successorHolderWrite(t, held, "scratch", "local file")
+		}},
+		{"sparse checkout", func(t *testing.T, held string) {
+			nodeGit(t, held, "sparse-checkout", "set", "inside")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, position := range []string{"at tip", "behind"} {
+				t.Run(position, func(t *testing.T) {
+					fixture := newNodeWorktreeFixture(t)
+					seed := filepath.Join(fixture.root, "seed")
+					successorHolderWrite(t, seed, "inside/file", "inside")
+					successorHolderWrite(t, seed, "outside/file", "outside")
+					nodeGit(t, seed, "add", ".")
+					holderHead := successorHolderPush(t, fixture)
+					held := fixture.holdBranch(t, "repo.parent", "feat")
+					tip := holderHead
+					if position == "behind" {
+						tip = successorHolderPush(t, fixture)
+					}
+					tc.setup(t, held)
+					if status := nodeGit(t, held, "--no-optional-locks", "status", "--porcelain", "--ignored"); status != "" {
+						t.Fatalf("fixture state is visible to status: %q", status)
+					}
+					before := successorHolderFiles(t, held)
+					flags := nodeGit(t, held, "ls-files", "-v", "-z")
+					index := nodeGit(t, held, "rev-parse", "--path-format=absolute", "--git-path", "index")
+					indexBefore, err := os.ReadFile(index)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					args := fixture.prepareArgs(fleet.HubCheckoutSuccessor, "feat", tip, "", "repo.job")
+					result, code := nodeRun(t, fixture.client(), nodeCommandWorktreePrepare, args)
+
+					if got := successorHolderFiles(t, held); !reflect.DeepEqual(got, before) {
+						t.Fatalf("holder files changed: got %v, want %v", got, before)
+					}
+					indexAfter, err := os.ReadFile(index)
+					if err != nil || !slices.Equal(indexBefore, indexAfter) {
+						t.Fatalf("holder index changed (read error %v)", err)
+					}
+					if got := nodeGit(t, held, "ls-files", "-v", "-z"); got != flags {
+						t.Fatalf("holder index flags changed: got %q, want %q", got, flags)
+					}
+					if code != "" || result["outcome"] != nodePreparePrepared {
+						t.Fatalf("prepare=%v code=%q, want prepared", result, code)
+					}
+					if got := nodeGit(t, held, "rev-parse", "--abbrev-ref", "HEAD"); got != "HEAD" {
+						t.Fatalf("holder branch=%q, want detached HEAD", got)
+					}
+					if got := nodeGit(t, held, "rev-parse", "HEAD"); got != holderHead {
+						t.Fatalf("holder HEAD=%s, want %s", got, holderHead)
+					}
+					dir := filepath.Join(fixture.workRoot, "repo.job")
+					if got := nodeGit(t, dir, "rev-parse", "--abbrev-ref", "HEAD", "@{u}"); got != "feat\norigin/feat" {
+						t.Fatalf("successor branch/upstream=%q, want feat and origin/feat", got)
+					}
+					if got := nodeGit(t, dir, "rev-parse", "HEAD"); got != tip {
+						t.Fatalf("successor HEAD=%s, want %s", got, tip)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestNodePrepareSuccessorRefusesHolderDetach(t *testing.T) {
+	for _, condition := range []string{"locked", "main checkout", "live pane", "failed pane read", "ahead", "diverged", "concurrent commit", "behind snapshot"} {
+		t.Run(condition, func(t *testing.T) {
+			fixture := newNodeWorktreeFixture(t)
+			client := fixture.client()
+			var held string
+			if condition == "main checkout" {
+				fixture.cloneRepo(t)
+				held = fixture.clone
+				nodeGit(t, held, "checkout", "-q", "feat")
+			} else {
+				held = fixture.holdBranch(t, "repo.parent", "feat")
+			}
+			tip := fixture.feat
+			if condition != "ahead" {
+				tip = successorHolderPush(t, fixture)
+			}
+			want, fetch := tip, ""
+			switch condition {
+			case "locked":
+				nodeGit(t, fixture.clone, "worktree", "lock", held)
+			case "live pane":
+				fixture.herdr.panes = `{"result":{"panes":[{"pane_id":"p-live","agent_status":"working","cwd":` + strconv.Quote(held) + `}]}}`
+			case "failed pane read":
+				fixture.herdr.panesErr = errors.New("herdr unavailable")
+			case "ahead", "diverged":
+				nodeGit(t, held, "commit", "-q", "--allow-empty", "-m", "local only")
+			case "behind snapshot":
+				fixture.feat = tip
+				want, fetch = fixture.pushSnapshotRef(t, "job-a")
+			}
+			head := nodeGit(t, held, "rev-parse", "HEAD")
+			committed := false
+			if condition == "concurrent commit" {
+				git := client.nodeGitRunner()
+				client.nodeGit = func(ctx context.Context, args ...string) ([]byte, error) {
+					if slices.Equal(args, []string{"-C", held, "rev-parse", "HEAD"}) {
+						out, err := git(ctx, args...)
+						nodeGit(t, held, "commit", "-q", "--allow-empty", "-m", "concurrent commit")
+						head = nodeGit(t, held, "rev-parse", "HEAD")
+						committed = true
+						return out, err
+					}
+					return git(ctx, args...)
+				}
+			}
+
+			args := fixture.prepareArgs(fleet.HubCheckoutSuccessor, "feat", want, fetch, "repo.job")
+			result, code := nodeRun(t, client, nodeCommandWorktreePrepare, args)
+			if condition == "concurrent commit" && !committed {
+				t.Fatal("did not make a commit after the holder HEAD read")
+			}
+			if code != "" || result["outcome"] != nodePrepareBranchInUse || result["reason"] != "worktree="+held {
+				t.Fatalf("prepare=%v code=%q, want branch_in_use for %s", result, code, held)
+			}
+			if branch := nodeGit(t, held, "symbolic-ref", "HEAD"); branch != "refs/heads/feat" {
+				t.Fatalf("holder branch=%s, want refs/heads/feat", branch)
+			}
+			if got := nodeGit(t, held, "rev-parse", "HEAD"); got != head {
+				t.Fatalf("holder HEAD=%s, want %s", got, head)
+			}
+		})
+	}
+}
