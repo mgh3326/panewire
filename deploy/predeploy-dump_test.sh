@@ -38,7 +38,13 @@ sqlite3 var/hub-inbox.sqlite3 "CREATE TABLE inbox (message TEXT); INSERT INTO in
 FAKE_DUMP_BYTES=first check 0 v1.2.3
 [[ $(cat var/pre-v1.2.3.mysql.sql.gz) == first ]]
 [[ $(sqlite3 var/hub-inbox.sqlite3.pre-v1.2.3 'SELECT message FROM inbox') == inbox ]]
+first=var/pre-v1.2.3.first.mysql.sql.gz
+if [[ ! -f $first || $(cat "$first") != first ]]; then
+    printf '%s\n' 'first validated dump was not preserved' >&2
+    exit 1
+fi
 FAKE_DUMP_BYTES=second check 0 v1.2.3
+[[ $(cat "$first") == first ]]
 [[ $(cat var/pre-v1.2.3.mysql.sql.gz) == second ]]
 check 1 v1.2.3
 [[ $(cat var/pre-v1.2.3.mysql.sql.gz) == second ]]
@@ -55,7 +61,7 @@ PATH="$HOME/copy-failure:$PATH" FAKE_DUMP_BYTES=third check 1 v1.2.3
 [[ $(cat var/pre-v1.2.3.mysql.sql.gz) == second ]]
 [[ $(sqlite3 var/hub-inbox.sqlite3.pre-v1.2.3 'SELECT message FROM inbox') == inbox ]]
 check 2 '../v1.2.3'
-[[ $(find var -type f | wc -l) -eq 3 ]]
+[[ $(find var -type f | wc -l) -eq 4 ]]
 python3 - "$script" <<'PYWAL'
 import os
 import pathlib

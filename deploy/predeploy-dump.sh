@@ -9,10 +9,11 @@ umask 077
 cd "$HOME/panewire-hub" || exit 1
 tag=$1
 dump="var/pre-$tag.mysql.sql.gz"
+first="var/pre-$tag.first.mysql.sql.gz"
 inbox="var/hub-inbox.sqlite3"
 [[ ! -d $dump && ! -d $inbox.pre-$tag ]] || exit 1
 tmp_dir=$(mktemp -d "var/.pre-$tag.XXXXXXXX") || exit 1
-dump_tmp="$tmp_dir/mysql.sql.gz"
+dump_tmp="$tmp_dir/${first##*/}"
 inbox_tmp="$tmp_dir/inbox.sqlite3"
 trap 'rm -f -- "$dump_tmp" "$inbox_tmp"; rmdir -- "$tmp_dir"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -41,7 +42,15 @@ sync_file "$dump_tmp" || exit 1
 if [[ -f $inbox ]]; then
     # SQLite includes committed WAL frames in this standalone backup.
     sqlite3 -batch -bail -readonly "$inbox" ".backup $inbox_tmp" && [[ -s $inbox_tmp ]] &&
-        sync_file "$inbox_tmp" &&
-        mv -f -- "$inbox_tmp" "$inbox.pre-$tag" || exit 1
+        sync_file "$inbox_tmp" || exit 1
+fi
+
+# Publish the staged inode without clobbering another run's first snapshot.
+# The directory form of ln uses the staged basename as the destination name.
+if ! ln -- "$dump_tmp" var 2>/dev/null; then
+    [[ -f $first && ! -L $first && -s $first ]] || exit 1
+fi
+if [[ -f $inbox_tmp ]]; then
+    mv -f -- "$inbox_tmp" "$inbox.pre-$tag" || exit 1
 fi
 mv -f -- "$dump_tmp" "$dump" && [[ -f $dump && -s $dump ]]

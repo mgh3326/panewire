@@ -117,7 +117,9 @@ health: ["/usr/bin/curl", "-fsS", "http://127.0.0.1:9377/healthz"]
   `var/pre-<tag>.mysql.sql.gz` and copies `var/hub-inbox.sqlite3` to
   `var/hub-inbox.sqlite3.pre-<tag>` if present. The hook fails if either
   required backup cannot be written. Install `sqlite3` on the host for the
-  inbox backup, which includes committed WAL entries.
+  inbox backup, which includes committed WAL entries. The first validated MySQL
+  dump for each tag is kept at `var/pre-<tag>.first.mysql.sql.gz`. A retry
+  refreshes the canonical dump and preserves that first snapshot.
 - H6 restores the installed candidate's SELinux file context with
   `/usr/sbin/restorecon` on the candidate's absolute path.
 - H8 and H9 run once after start. The ready hook requires six consecutive
