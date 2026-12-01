@@ -81,7 +81,7 @@ func (client *HubClient) ladderFenceCheck(args nodeLadderCloseArgs, held *func()
 
 // nodeLadderFenceArgs names the close to fence by request id alone (the
 // request id's K is read from the index) or with its K, for a close the node
-// never received; the K fields travel together.
+// never received. A request-only fence requires the full binding.
 type nodeLadderFenceArgs struct {
 	RequestID string `json:"request_id"`
 	Job       string `json:"job"`
@@ -89,11 +89,13 @@ type nodeLadderFenceArgs struct {
 	Epoch     uint64 `json:"epoch"`
 	Attempt   string `json:"attempt"`
 	PaneID    string `json:"pane_id"`
+	// RequestOnly lets an expired owed step retry with a new request id.
+	RequestOnly bool `json:"request_only,omitempty"`
 }
 
 func validNodeLadderFenceArgs(args nodeLadderFenceArgs) bool {
 	if args.Job == "" && args.Node == "" && args.Epoch == 0 && args.Attempt == "" && args.PaneID == "" {
-		return fleet.ValidCloseOpID(args.RequestID)
+		return !args.RequestOnly && fleet.ValidCloseOpID(args.RequestID)
 	}
 	return fleet.ValidCloseOpID(args.RequestID) && validLadderKey(args.Job, args.Node, args.Epoch, args.Attempt, args.PaneID)
 }
@@ -126,11 +128,16 @@ func (client *HubClient) nodeLadderFence(_ context.Context, args nodeLadderFence
 		}
 	} else {
 		binding = nodeLadderRecord{Job: args.Job, Node: args.Node, Epoch: args.Epoch, Attempt: args.Attempt, PaneID: args.PaneID}
-		if same, err := store.bindRequest(args.RequestID, binding); err != nil {
+		var same bool
+		binding, same, err = store.bindRequest(args.RequestID, binding)
+		if err != nil {
 			return nil, "journal_failed"
 		} else if !same {
 			return nil, "invalid_args"
 		}
+	}
+	if binding.State == nodeLadderFenced {
+		return answerLadder(nodeLadderFenced, "", true), ""
 	}
 	name := ladderKName(ladderKey(nodeLadderCloseArgs{Job: binding.Job, Node: binding.Node, Epoch: binding.Epoch, Attempt: binding.Attempt, PaneID: binding.PaneID}))
 	var record nodeLadderRecord
@@ -145,6 +152,11 @@ func (client *HubClient) nodeLadderFence(_ context.Context, args nodeLadderFence
 		return answerLadder(record.State, "", true), ""
 	}
 	binding.State = nodeLadderFenced
+	if args.RequestOnly {
+		// Keep the tombstone in the request index. The next request can use
+		// the same K, and a delayed close under this id still hits the fence.
+		name = ladderRequestName(args.RequestID)
+	}
 	if store.write(name, binding) != nil {
 		return nil, "journal_failed"
 	}

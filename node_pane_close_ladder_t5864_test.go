@@ -200,3 +200,17 @@ func TestNodeLadderRequestIDNamesOneK(t *testing.T) {
 		t.Fatalf("fence code=%q", code)
 	}
 }
+
+func TestNodeLadderCloseStatusReturnsReceiptEpochOnRequest(t *testing.T) {
+	client := ladderNode(t, idlePaneHerdr(), t.TempDir())
+	args := closeOpRef(ladderRequest)
+	result, code := nodeRun(t, client, nodeCommandPaneCloseStatus, args)
+	if _, found := result["attempt_epoch"]; code != "" || found {
+		t.Fatalf("ordinary status must omit the epoch, code=%q result=%v", code, result)
+	}
+	args["include_attempt_epoch"] = true
+	result, code = nodeRun(t, client, nodeCommandPaneCloseStatus, args)
+	if code != "" || result["attempt_epoch"] != float64(1) || result["attempt"] != closeOpAttempt {
+		t.Fatalf("status must report the receipt epoch and attempt, code=%q result=%v", code, result)
+	}
+}

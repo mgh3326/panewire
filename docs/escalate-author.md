@@ -176,7 +176,9 @@ epoch, attempt, pane), the request id and the pane row the node's guards
 compare; the hub sends `pane.ladder_close` with exactly that. The first binding
 written wins, so a second step for the same stage reuses it. The node's record
 answers every replay. A node without the capability gets no close and no marker;
-the step retries (hk 5867). A stage persisted with the legacy `marker` protocol
+the step retries (hk 5867). After a hub restart, a completed author can supply
+its epoch through the durable job record or the node’s spawn receipt. A stage
+persisted with the legacy `marker` protocol
 reconciles as ambiguous (`unknown`). A legacy marker stage stays staged and files
 the unresolved decision once; the operator releases it with
 `panewire hub ladder release` (see "Releasing an unresolved stage").
@@ -202,6 +204,8 @@ that does not settle it keeps the stage, files the decision event and answers
 `pending`; it is never a hub error. A replay or the expiry pass of a completed
 author reads the K from the node through the fence (never `pane.ladder_close`,
 which would run a close the node has no record of) instead of reading the marker.
+When an owed stage expires, the fence applies to its request ID so a new stage
+can retry against the same pane. Recorded close outcomes still apply to K.
 
 ## Releasing an unresolved stage (hk 6115)
 

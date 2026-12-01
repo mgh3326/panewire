@@ -217,18 +217,21 @@ func ladderKName(k string) string { return "k-" + k + ".json" }
 // fence by request id finds its K.
 func ladderRequestName(id string) string { return "r-" + id + ".json" }
 
-// bindRequest records which K a request id names, or reports that it already
-// names another one.
-func (s *ladderStore) bindRequest(id string, binding nodeLadderRecord) (ok bool, err error) {
-	var stored nodeLadderRecord
+// bindRequest records which K a request id names, or returns its existing
+// binding with any request-only fence.
+func (s *ladderStore) bindRequest(id string, binding nodeLadderRecord) (stored nodeLadderRecord, ok bool, err error) {
 	found, err := s.read(ladderRequestName(id), &stored)
 	if err != nil {
-		return false, err
+		return nodeLadderRecord{}, false, err
 	}
 	if found {
-		return stored == binding, nil
+		if stored.State != "" && stored.State != nodeLadderFenced {
+			return nodeLadderRecord{}, false, errors.New("unreadable ladder request state")
+		}
+		binding.State = stored.State
+		return stored, stored == binding, nil
 	}
-	return true, s.write(ladderRequestName(id), binding)
+	return binding, true, s.write(ladderRequestName(id), binding)
 }
 
 func answerLadder(state, reason string, replayed bool) nodeLadderCloseResult {
@@ -264,10 +267,14 @@ func (client *HubClient) nodeLadderClose(ctx context.Context, args nodeLadderClo
 	defer store.close()
 	k := ladderKey(args)
 	binding := nodeLadderRecord{Job: args.Job, Node: args.Node, Epoch: args.Epoch, Attempt: args.Attempt, PaneID: args.PaneID}
-	if same, err := store.bindRequest(args.RequestID, binding); err != nil {
+	request, same, err := store.bindRequest(args.RequestID, binding)
+	if err != nil {
 		return nil, "journal_failed"
 	} else if !same {
 		return nil, "invalid_args"
+	}
+	if request.State == nodeLadderFenced {
+		return answerLadder(nodeLadderFenced, "", true), ""
 	}
 	var record nodeLadderRecord
 	found, err := store.read(ladderKName(k), &record)

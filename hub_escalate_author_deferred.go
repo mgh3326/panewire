@@ -290,7 +290,7 @@ func (h *HubServer) deferLadderStep(ctx context.Context, request hubEscalateAuth
 	return hubEscalateAuthorResult{
 		Code:      deferredCode,
 		Reason:    reason,
-		ExpiresAt: time.UnixMilli(deferral.FirstMS).Add(escalateDeferWindow).UTC().Format(time.RFC3339),
+		ExpiresAt: deferral.deadline().Format(time.RFC3339Nano),
 		Notified:  escalateAuthorNotNotified,
 	}, nil
 }
@@ -346,8 +346,20 @@ func deferReasonForClose(verdict ladderVerdict) (string, bool) {
 	return "", false
 }
 
+func (deferral ladderDeferral) deadline() time.Time {
+	return time.UnixMilli(deferral.FirstMS).UTC().Add(escalateDeferWindow)
+}
+
 func (deferral ladderDeferral) windowElapsed(now time.Time) bool {
-	return now.UnixMilli()-deferral.FirstMS >= escalateDeferWindow.Milliseconds()
+	return !now.Before(deferral.deadline())
+}
+
+func (h *HubServer) expireOwedLadderStage(ctx context.Context, request hubEscalateAuthorRequest, holder, stage hubSpawnTask, previousHolder, roleKey string) (hubEscalateAuthorResult, error) {
+	result, stop, err := h.withdrawStagedLadder(ctx, ladderStageCall{stage: stage, cancel: true, requestOnly: true}, previousHolder, roleKey)
+	if stop {
+		return result, err
+	}
+	return h.deferLadderStep(ctx, request, deferReasonStageExpired, holder, false)
 }
 
 func (h *HubServer) expireLadderDeferral(ctx context.Context, deferral ladderDeferral) (hubEscalateAuthorResult, error) {

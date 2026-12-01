@@ -451,7 +451,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		}
 		if h.now().After(prior.Deadline) {
 			if owed {
-				return deferCancel(deferReasonStageExpired, false)
+				return h.expireOwedLadderStage(ctx, request, holder, prior, previousHolder, roleKey)
 			}
 			return cancel("staged_expired", "the staged step expired while the author remained present")
 		}
@@ -494,7 +494,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		// close is requested: a stop during the capture leaves none.
 		bound := stagedLadderClose(prior)
 		if bound == nil {
-			if bound = h.ladderCloseCandidate(ctx, holder, name, probe.row); bound == nil {
+			if bound = h.ladderCloseCandidate(ctx, holder, name, probe.row, record); bound == nil {
 				return hubEscalateAuthorResult{Code: "pending", Reason: "the close binding is unavailable; retry"}, nil
 			}
 		}
@@ -790,14 +790,25 @@ func (h *HubServer) expireStagedLadderSteps(ctx context.Context) {
 			probe = h.probeHeldPane(ctx, spawnHolderHost(holder), holder.Outcome.Pane, heldAgentName(holder, record))
 		}
 		if probe.state == heldPanePresent {
-			// Let the deferred sweep withdraw the matching owed stage and
-			// settle its original window through the same path as a call.
+			// Withdraw a matching owed stage before the deferred sweep checks
+			// the task binding for a fresh placement.
 			deferral, owed, err := h.inbox.store.ladderDeferralFor(ctx, taskID, id.PR)
 			if err != nil {
 				h.logger.Warn("could not check whether the expired stage is owed", "task", taskID, "pr", id.PR, "error", err)
 				continue
 			}
 			if owed && deferral.State == ladderDeferralWaiting && deferral.Job == id.Parent && deferral.Round == id.Round {
+				previousHolder := holder.Request.RequestID
+				if state == "completed" {
+					previousHolder = ""
+				}
+				result, err := h.expireOwedLadderStage(ctx, deferral.Request, holder, task, previousHolder, roleKey)
+				if err == nil {
+					_, err = h.settleOwedStep(ctx, deferral, result)
+				}
+				if err != nil {
+					h.logger.Warn("could not settle the expired owed stage", "task", taskID, "pr", id.PR, "error", err)
+				}
 				continue
 			}
 		}

@@ -142,7 +142,7 @@ func TestEscalateAuthorDeferredBusyAnswersDeferredWithoutEvent(t *testing.T) {
 	if result.Code != "deferred" || result.Reason != "busy" {
 		t.Fatalf("a busy author must owe the step: %+v", result)
 	}
-	if want := clock.Now().Add(24 * time.Hour).Format(time.RFC3339); result.ExpiresAt != want {
+	if want := clock.Now().Truncate(time.Millisecond).Add(24 * time.Hour).Format(time.RFC3339Nano); result.ExpiresAt != want {
 		t.Fatalf("expires_at = %q, want %q (24 h after the first call)", result.ExpiresAt, want)
 	}
 	if texts := f.infoTexts(); len(texts) != 0 {
@@ -369,7 +369,7 @@ func TestEscalateAuthorDeferredAnswerCarriesExpiresAtOverHTTP(t *testing.T) {
 	if got.Code != "deferred" || got.Reason != "busy" {
 		t.Fatalf("want code deferred reason busy, got %s", raw)
 	}
-	if want := clock.Now().Add(24 * time.Hour).Format(time.RFC3339); got.ExpiresAt != want {
+	if want := clock.Now().Truncate(time.Millisecond).Add(24 * time.Hour).Format(time.RFC3339Nano); got.ExpiresAt != want {
 		t.Fatalf("expires_at = %q, want %q", got.ExpiresAt, want)
 	}
 }
@@ -588,6 +588,7 @@ func TestEscalateAuthorDeferredExpiredStage(t *testing.T) {
 	for _, mode := range []string{"call", "sweep", "window"} {
 		t.Run(mode, func(t *testing.T) {
 			f, clock := deferFixture(t)
+			clock.Advance(clock.Now().Truncate(time.Second).Add(500 * time.Millisecond).Sub(clock.Now()))
 			f.update(func() { f.paneStatus = "working" })
 			first := f.call(t, 0)
 			if first.Code != "deferred" {
@@ -611,15 +612,21 @@ func TestEscalateAuthorDeferredExpiredStage(t *testing.T) {
 				t.Fatal(err)
 			}
 			if mode == "window" {
-				clock.Advance(time.UnixMilli(before.FirstMS).Add(24 * time.Hour).Sub(clock.Now()))
+				deadline, err := time.Parse(time.RFC3339, first.ExpiresAt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				clock.Advance(deadline.Sub(clock.Now()))
 			} else {
 				clock.Advance(stage.Deadline.Sub(clock.Now()) + time.Second)
 			}
 
 			switch mode {
 			case "sweep":
+				f.update(func() { f.taskFailAfter, f.taskReads = 1, 1 })
 				f.hub.expireStagedLadderSteps(t.Context())
 				f.sweep(t, nil)
+				f.update(func() { f.taskFailAfter = 0 })
 			case "window":
 				if got := f.call(t, 0); got.Code != "deferred_expired" || got.AuthorEnded {
 					t.Fatalf("at the window end, want deferred_expired, got %+v", got)

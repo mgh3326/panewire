@@ -32,7 +32,13 @@ func newLadderCloseFixture(t *testing.T, job string, capable bool) *ladderCloseF
 	f.extraReply = func(op string, command map[string]json.RawMessage) map[string]any {
 		switch op {
 		case nodeCommandPaneCloseStatus:
-			return map[string]any{"result": nodeCloseOpStatusResult{State: nodeCloseOpNone, Attempt: "attempt-1"}}
+			var args nodeCloseOpRefArgs
+			_ = json.Unmarshal(command["args"], &args)
+			status := nodeCloseOpStatusResult{State: nodeCloseOpNone, Attempt: "attempt-1"}
+			if args.IncludeAttemptEpoch {
+				status.AttemptEpoch = 3
+			}
+			return map[string]any{"result": status}
 		case nodeCommandLadderClose:
 			f.mu.Lock()
 			_ = json.Unmarshal(command["args"], &f.closeArgs)
@@ -249,5 +255,85 @@ func TestEscalateAuthorReplayReadsTheKWithoutSendingAClose(t *testing.T) {
 				t.Fatalf("stage=%+v err=%v", stage, err)
 			}
 		})
+	}
+}
+
+func TestEscalateAuthorLadderCloseCompletedAfterHubRestart(t *testing.T) {
+	for _, source := range []string{"job record", "node status"} {
+		t.Run(source, func(t *testing.T) {
+			f := newLadderCloseFixture(t, "pw-task-restart", true)
+			f.completeAuthorRecord(t)
+			f.hub.mu.Lock()
+			delete(f.hub.jobs, f.job)
+			f.hub.mu.Unlock()
+			if source == "job record" {
+				f.jobs.mu.Lock()
+				f.jobs.records[f.job]["owner_node"] = "machine-a"
+				f.jobs.records[f.job]["owner_epoch"] = float64(3)
+				f.jobs.mu.Unlock()
+			}
+			f.answer = nodeLadderClosed
+			result, _ := f.escalate(t, &placedAnywhere)
+			if result.Code != "" || result.Job != f.job+"-l1" || f.closeArgs.Epoch != 3 {
+				t.Fatalf("the completed author must land with epoch 3, got %+v, close=%+v", result, f.closeArgs)
+			}
+		})
+	}
+}
+
+func TestEscalateAuthorDeferredRestagesAfterFencingOldClose(t *testing.T) {
+	f, clock := deferFixture(t)
+
+	// Route the close commands through a real node journal with a fake pane.
+	fake := idlePaneHerdr()
+	node := ladderNode(t, fake, t.TempDir())
+	f.extraReply = func(op string, command map[string]json.RawMessage) map[string]any {
+		switch op {
+		case nodeCommandPaneCloseStatus:
+			return map[string]any{"result": nodeCloseOpStatusResult{State: nodeCloseOpNone, Attempt: closeOpAttempt}}
+		case nodeCommandLadderFence, nodeCommandLadderClose:
+			var args map[string]any
+			if err := json.Unmarshal(command["args"], &args); err != nil {
+				return map[string]any{"error": "invalid_args"}
+			}
+			args["job"], args["pane_id"], args["attempt"] = closeOpJob, "w1:p1", closeOpAttempt
+			if op == nodeCommandLadderClose {
+				args["name"], args["cwd"] = "job-a", "/work/a"
+			}
+			raw, _ := json.Marshal(args)
+			result, code := node.runNodeCommand(t.Context(), op, raw)
+			if code != "" {
+				return map[string]any{"error": code}
+			}
+			return map[string]any{"result": result}
+		}
+		return nil
+	}
+	f.completeAuthorRecord(t)
+	f.update(func() { f.paneStatus = "working" })
+	if got := f.call(t, 0); got.Code != deferredCode {
+		t.Fatalf("setup: want a deferred step, got %+v", got)
+	}
+	f.update(func() { f.paneStatus = "" })
+	f.stageCompletedSuccessor(t, true)
+	next := f.job + "-l1"
+	stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := stagedLadderClose(stage)
+
+	clock.Advance(stage.Deadline.Sub(clock.Now()) + time.Second)
+	if got := f.call(t, 0); got.Code != deferredCode || got.Reason != "stage_expired" {
+		t.Fatalf("want stage_expired after fencing, got %+v", got)
+	}
+	f.sweep(t, &placedAnywhere)
+	if got := f.call(t, 0); got.Code != "" || got.Job != next {
+		t.Fatalf("the new close must land the successor, got %+v", got)
+	}
+	result, code := nodeRun(t, node, nodeCommandLadderClose, ladderArgs(old.RequestID))
+	wantLadder(t, result, code, nodeLadderFenced, true)
+	if closes := fake.called("pane", "close"); closes != 1 {
+		t.Fatalf("only the new request may close the pane, got %d closes", closes)
 	}
 }

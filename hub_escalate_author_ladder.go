@@ -36,7 +36,7 @@ func stagedLadderClose(stage hubSpawnTask) *fleet.LadderCloseBinding {
 // ladderCloseCandidate is the binding a stage with none takes: nil when the node
 // does not advertise ladder_close_v1 (or K cannot be built now); nothing has
 // been sent and the step retries.
-func (h *HubServer) ladderCloseCandidate(ctx context.Context, holder hubSpawnTask, name string, row nodeAgentRow) *fleet.LadderCloseBinding {
+func (h *HubServer) ladderCloseCandidate(ctx context.Context, holder hubSpawnTask, name string, row nodeAgentRow, record map[string]any) *fleet.LadderCloseBinding {
 	machine := spawnHolderHost(holder)
 	if !h.nodeHasCapability(machine, hubCapabilityLadderClose) {
 		return nil
@@ -47,11 +47,20 @@ func (h *HubServer) ladderCloseCandidate(ctx context.Context, holder hubSpawnTas
 		epoch = job.Epoch
 	}
 	h.mu.Unlock()
+	if epoch == 0 {
+		// Completed authors are absent from active-job reports after a restart.
+		if owner, _, err := fleet.JobOwnerFromRecord(record); err == nil && owner.Node == machine {
+			epoch = owner.Epoch
+		}
+	}
 	statusID, idErr := fleet.NewRequestID()
 	requestID, requestErr := fleet.NewRequestID()
 	var status nodeCloseOpStatusResult
-	if epoch == 0 || idErr != nil || requestErr != nil || !h.nodeCall(ctx, machine, nodeCommandPaneCloseStatus, nodeCloseOpRefArgs{RequestID: statusID, Job: holder.Job}, spawnHeldPaneActWait, &status) {
+	if idErr != nil || requestErr != nil || !h.nodeCall(ctx, machine, nodeCommandPaneCloseStatus, nodeCloseOpRefArgs{RequestID: statusID, Job: holder.Job, IncludeAttemptEpoch: epoch == 0}, spawnHeldPaneActWait, &status) {
 		return nil
+	}
+	if epoch == 0 {
+		epoch = status.AttemptEpoch
 	}
 	bound := &fleet.LadderCloseBinding{Protocol: fleet.LadderCloseProtocolV1, RequestID: requestID, Node: machine, Epoch: epoch, Attempt: status.Attempt,
 		Pane: row.PaneID, Name: name, AgentStatus: row.AgentStatus, Cwd: row.Cwd, AllowUnnamed: row.Name == ""}
@@ -103,11 +112,10 @@ func (h *HubServer) escalateAuthorUnresolved(ctx context.Context, id *fleet.Ladd
 }
 
 // fenceLadderClose asks the node to fence the stage's K: it answers the record
-// that exists (closed, gone, unknown) and otherwise writes a tombstone, so a
-// close for this K never runs afterwards. It is the one read of a K that sends
-// no close.
-func (h *HubServer) fenceLadderClose(ctx context.Context, stage hubSpawnTask, bound fleet.LadderCloseBinding) ladderVerdict {
-	fence := nodeLadderFenceArgs{RequestID: bound.RequestID, Job: stage.Request.LadderStep.Parent, Node: bound.Node, Epoch: bound.Epoch, Attempt: bound.Attempt, PaneID: bound.Pane}
+// that exists (closed, gone, unknown) and otherwise writes a tombstone. An
+// expired owed stage fences only its request so a new stage can retry.
+func (h *HubServer) fenceLadderClose(ctx context.Context, stage hubSpawnTask, bound fleet.LadderCloseBinding, requestOnly bool) ladderVerdict {
+	fence := nodeLadderFenceArgs{RequestID: bound.RequestID, Job: stage.Request.LadderStep.Parent, Node: bound.Node, Epoch: bound.Epoch, Attempt: bound.Attempt, PaneID: bound.Pane, RequestOnly: requestOnly}
 	var result nodeLadderCloseResult
 	if !h.nodeCall(ctx, bound.Node, nodeCommandLadderFence, fence, spawnHeldPaneActWait, &result) || !validNodeLadderCloseResult(result) {
 		return ladderVerdict{}
@@ -118,12 +126,12 @@ func (h *HubServer) fenceLadderClose(ctx context.Context, stage hubSpawnTask, bo
 // stagedCloseVerdict reads what the step's close did to the predecessor's pane.
 // A ladder stage reads the node's record through the fence, never through
 // pane.ladder_close, which would run a close the node has no record of: a
-// fenced K means nothing was or will be closed. A stage persisted with the
+// fence means nothing was or will be closed by this request. A stage persisted with the
 // legacy marker protocol is ambiguous: nothing closed it on this hub (hk 5867).
-func (h *HubServer) stagedCloseVerdict(ctx context.Context, stage hubSpawnTask) (ladderVerdict, error) {
+func (h *HubServer) stagedCloseVerdict(ctx context.Context, stage hubSpawnTask, requestOnly bool) (ladderVerdict, error) {
 	bound := stagedLadderClose(stage)
 	if bound != nil && bound.Protocol == fleet.LadderCloseProtocolV1 {
-		return h.fenceLadderClose(ctx, stage, *bound), nil
+		return h.fenceLadderClose(ctx, stage, *bound, requestOnly), nil
 	}
 	if bound != nil && bound.Protocol == fleet.LadderCloseProtocolMarker {
 		return ladderVerdict{state: nodeLadderUnknown, answered: true}, nil
@@ -176,6 +184,7 @@ type ladderStageCall struct {
 	verdict         *ladderVerdict
 	predecessorLive bool
 	cancel          bool
+	requestOnly     bool
 }
 
 // reconcileLadderStage is the one place a staged step's close verdict becomes an
@@ -192,7 +201,7 @@ func (h *HubServer) reconcileLadderStage(ctx context.Context, c ladderStageCall)
 		return ladderRelease, nil
 	default:
 		var err error
-		if verdict, err = h.stagedCloseVerdict(ctx, c.stage); err != nil {
+		if verdict, err = h.stagedCloseVerdict(ctx, c.stage, c.requestOnly); err != nil {
 			return ladderKeep, err
 		}
 	}
@@ -217,12 +226,22 @@ func (h *HubServer) withdrawStage(ctx context.Context, id, previousID, roleKey s
 		return false, err
 	}
 	if err == nil {
-		action, err := h.reconcileLadderStage(ctx, ladderStageCall{stage: stage, cancel: true})
-		if err != nil || action == ladderKeep {
-			return err == nil, err
-		}
+		_, stop, err := h.withdrawStagedLadder(ctx, ladderStageCall{stage: stage, cancel: true}, previousID, roleKey)
+		return stop && err == nil, err
 	}
 	return false, h.releaseStagedRow(ctx, id, previousID, roleKey)
+}
+
+func (h *HubServer) withdrawStagedLadder(ctx context.Context, call ladderStageCall, previousID, roleKey string) (result hubEscalateAuthorResult, stop bool, err error) {
+	action, err := h.reconcileLadderStage(ctx, call)
+	if err != nil {
+		return hubEscalateAuthorResult{}, true, err
+	}
+	if action == ladderKeep {
+		return ladderStageKept, true, nil
+	}
+	err = h.releaseStagedRow(ctx, call.stage.Request.RequestID, previousID, roleKey)
+	return hubEscalateAuthorResult{}, err != nil, err
 }
 
 // withdrawStageResult is withdrawStage for a handler step: stop is true when the
