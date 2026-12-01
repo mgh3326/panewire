@@ -90,6 +90,7 @@ before_start:
   - ["/home/opc/panewire-hub/bin/predeploy-dump.sh", "{tag}"]
 ready: ["/usr/local/bin/panewire", "hub", "ready", "--timeout", "3m"]
 health: ["/usr/bin/curl", "-fsS", "http://127.0.0.1:9377/healthz"]
+after_success: ["/home/opc/panewire-hub/bin/postdeploy-errors.sh", "{tag}"]
 ```
 
 - H2 runs both candidate commands before install.
@@ -107,7 +108,8 @@ health: ["/usr/bin/curl", "-fsS", "http://127.0.0.1:9377/healthz"]
   the legacy direct-spawn endpoint are outside this check.
 - H5 runs after stop and before start. The wrapper publishes a non-empty
   `var/pre-<tag>.mysql.sql.gz` and copies `var/hub-inbox.sqlite3` to
-  `var/hub-inbox.sqlite3.pre-<tag>` if present.
+  `var/hub-inbox.sqlite3.pre-<tag>` if present. The hook fails if either
+  required backup cannot be written.
 - H6 restores the installed candidate's SELinux file context with
   `/usr/sbin/restorecon` on the candidate's absolute path.
 - H8 and H9 run once after start. The ready hook requires six consecutive
@@ -118,6 +120,12 @@ health: ["/usr/bin/curl", "-fsS", "http://127.0.0.1:9377/healthz"]
   from a hub without the checkpoint starts with an empty cohort. Abrupt
   termination cannot take a new checkpoint. Shiftgate runs the health hook
   at each interval after readiness passes.
+- H10 waits 20 seconds after a successful deploy and counts journal lines
+  containing ` ERROR ` since the current `panewire-hub` activation. The hook
+  appends the count, release tag, and UTC observation time to
+  `/home/opc/panewire-hub/var/postdeploy-errors.log`. The `opc` user needs
+  read access to the unit journal. Any recorded count returns exit 0.
+  A journal read or log write failure surfaces as a shiftgate warning.
 
 Both hub commands use `PANEWIRE_HUB_URL`, `PANEWIRE_HUB_TOKEN_ENV`, and
 optional `PANEWIRE_HUB_CF_ENV`. The hook binary at `/usr/local/bin/panewire`

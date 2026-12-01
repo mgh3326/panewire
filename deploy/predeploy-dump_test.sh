@@ -42,6 +42,18 @@ FAKE_DUMP_BYTES=second check 0 v1.2.3
 [[ $(cat var/pre-v1.2.3.mysql.sql.gz) == second ]]
 check 1 v1.2.3
 [[ $(cat var/pre-v1.2.3.mysql.sql.gz) == second ]]
+mkdir "$HOME/copy-failure"
+cat > "$HOME/copy-failure/cp" <<'FAKE'
+#!/usr/bin/env bash
+[[ $1 == -- && $2 == var/hub-inbox.sqlite3 ]] || exit 90
+printf 'partial copy' > "$3"
+exit 91
+FAKE
+chmod +x "$HOME/copy-failure/cp"
+printf 'updated inbox' > var/hub-inbox.sqlite3
+PATH="$HOME/copy-failure:$PATH" FAKE_DUMP_BYTES=third check 1 v1.2.3
+[[ $(cat var/pre-v1.2.3.mysql.sql.gz) == second ]]
+[[ $(cat var/hub-inbox.sqlite3.pre-v1.2.3) == inbox ]]
 check 2 '../v1.2.3'
 [[ $(find var -type f | wc -l) -eq 3 ]]
 printf '%s\n' 'predeploy-dump tests passed'
