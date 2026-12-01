@@ -2,7 +2,7 @@ name: panewire_hub
 desc: |
   Built with MySQL ${MYSQL_VERSION:-8.4} in CI (production is MySQL 26.10.0-cloud, CI is 8.4).
 
-  The hub's MySQL store: 35 tables in eight domains (viewpoints). Each table's comment says why it exists, its role, the store functions that read and write it (file.go:function), and its retention rule as the code has it. MySQL has no foreign keys here (hk 6128); the relations below name each join, lookup or sweep the code walks. Store-to-store copy (hub_store_copy.go) is a migration path and is not listed per table.
+  The hub's MySQL store: 38 tables in eight domains (viewpoints). Each table's comment says why it exists, its role, the store functions that read and write it (file.go:function), and its retention rule as the code has it. MySQL has no foreign keys here (hk 6128); the relations below name each join, lookup or sweep the code walks. Store-to-store copy (hub_store_copy.go) is a migration path and is not listed per table.
 
   Roles (one per table):
   - source of record: the row a fact is read from
@@ -491,12 +491,39 @@ comments:
 
   - table: hub_stop_nodes
     tableComment: |
-      Why: identifies the node cohort that must reconnect for hub readiness.
+      Why: identifies the node cohort for legacy readiness without an operation ID.
       Role: lock/fence/cursor.
       Read: hub_ready.go:loadStopNodes consumes the prior cohort at startup.
       Write: hub_ready.go:loadStopNodes marks the active instance; saveStopNodes atomically replaces the marker and node observations after a graceful stop.
       Retention: each startup consumes the prior checkpoint.
       Relations: none. The empty machine_id is reserved for the instance marker.
+
+  - table: hub_running_instance
+    tableComment: |
+      Why: identifies the instance the authoritative restart gate can capture.
+      Role: lock/fence/cursor.
+      Read: hub_deploy_handoff.go:captureDeployInstance.
+      Write: hub_ready.go:loadStopNodes before serving.
+      Retention: startup replaces the singleton.
+      Relations: instance_id is captured in hub_deploy_operations.
+
+  - table: hub_stop_checkpoints
+    tableComment: |
+      Why: stores the committed cohort for one stopped hub. The JSON array may be empty.
+      Role: bookkeeping.
+      Read: hub_deploy_handoff.go:pinDeployCheckpoint and readDeployCheckpoint.
+      Write: hub_deploy_handoff.go:saveInstanceCheckpoint during drain.
+      Retention: retained across starts, drains and operation recovery.
+      Relations: instance_id matches the incumbent in hub_deploy_operations.
+
+  - table: hub_deploy_operations
+    tableComment: |
+      Why: binds a shiftgate operation to its incumbent and records whether its checkpoint was pinned.
+      Role: lock/fence/cursor.
+      Read: hub_deploy_handoff.go:captureDeployInstance and readDeployCheckpoint.
+      Write: hub_deploy_handoff.go:captureDeployInstance and pinDeployCheckpoint.
+      Retention: retained across finalization, rollback and recovery.
+      Relations: instance_id selects hub_stop_checkpoints after the incumbent drains.
 
 # Domain viewpoints. Every table is in exactly one (lint: requireViewpoints).
 viewpoints:
@@ -510,6 +537,9 @@ viewpoints:
       - lane_inbox_surfaces
       - drain_wake_lanes
       - hub_stop_nodes
+      - hub_running_instance
+      - hub_stop_checkpoints
+      - hub_deploy_operations
       - relay_stale_notice_rows
       - relay_stale_notice_lanes
   - id: spawn_ops

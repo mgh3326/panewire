@@ -79,23 +79,27 @@ sees the `503 hub_draining` answer once per attempt.
 
 On oci, configure these hooks for the `opc` user with the host's panewire
 credentials. Shiftgate replaces `{candidate}` with the absolute path of the
-versioned binary and `{tag}` with the release tag. In the YAML below, replace
+versioned binary, `{tag}` with the release tag, `{op_id}` with the persisted
+operation ID, and `{phase}` with `forward` or `rollback`. Replay and recover
+keep the original operation ID. In the YAML below, replace
 `/<opc-home>` with the absolute home directory of the deployment user before
 installing the configuration.
 
-Bootstrap with a release that supports `hub ready` before enabling these
-hooks. Shiftgate runs the same readiness hook after restoring the previous
-release, so the current hub and its retained rollback target must both serve
-the readiness API.
+Use these operation arguments once hk 7745 is live and both sides of the
+handoff are installed. First bootstrap by hand with a release that supports
+operation checkpoints, including on the incumbent Shiftgate would restore.
+Install the updated script and the operation-capable hook CLI before enabling
+follow. Hand rollouts can continue to invoke the dump with just the tag and
+the gate and ready commands without operation arguments.
 
 ```yaml
 preflight:
   - ["{candidate}", "catalog", "list"]
   - ["{candidate}", "plan", "--grade", "B", "--t", "T2", "--role", "implementer", "--json"]
-gate: ["/usr/local/bin/panewire", "hub", "restart-gate", "--json"]
+gate: ["/usr/local/bin/panewire", "hub", "restart-gate", "--json", "--operation", "{op_id}"]
 before_start:
-  - ["/<opc-home>/panewire-hub/bin/predeploy-dump.sh", "{tag}"]
-ready: ["/usr/local/bin/panewire", "hub", "ready", "--timeout", "3m"]
+  - ["/<opc-home>/panewire-hub/bin/predeploy-dump.sh", "{tag}", "{op_id}"]
+ready: ["/usr/local/bin/panewire", "hub", "ready", "--timeout", "3m", "--operation", "{op_id}", "--phase", "{phase}"]
 after_ready: ["/<opc-home>/panewire-hub/bin/postdeploy-errors.sh", "{tag}"]
 health: ["/usr/bin/curl", "-fsS", "http://127.0.0.1:9377/healthz"]
 ```
@@ -115,23 +119,39 @@ health: ["/usr/bin/curl", "-fsS", "http://127.0.0.1:9377/healthz"]
   accepted spawn or a reviewer first reported after the check can race the
   stop. A node unwinding a spawn past its hub deadline and launches through
   the legacy direct-spawn endpoint are outside this check.
-- H5 runs after stop and before start. The wrapper publishes a non-empty
-  `var/pre-<tag>.mysql.sql.gz` and copies `var/hub-inbox.sqlite3` to
-  `var/hub-inbox.sqlite3.pre-<tag>` if present. The hook fails if either
-  required backup cannot be written. Install `sqlite3` on the host for the
-  inbox backup, which includes committed WAL entries. The first validated MySQL
-  dump for each tag is kept at `var/pre-<tag>.first.mysql.sql.gz`. A retry
-  refreshes the canonical dump and preserves that first snapshot.
+- H5 runs after stop and before start, under the host lock. The successful
+  restart gate captures the incumbent's instance ID. The dump hook first pins
+  that instance's committed cohort. A missing checkpoint blocks the start,
+  and a committed empty cohort is valid. The hook uses the `panewire` binary
+  on its PATH for `hub pin-stop` and injects `PANEWIRE_HUB_DATABASE_URL` from
+  `/panewire-hub` for a remote store. Use the same store URL as the hub.
+  For a SQLite hub, the hook opens the local inbox at
+  `~/panewire-hub/var/hub-inbox.sqlite3`.
+- For operation `<op_id>`, the immutable recovery set is
+  `~/panewire-hub/var/pre-op-<op_id>/`. Its manifest records the operation,
+  tag, inbox presence and checksums for `mysql.sql.gz` and, when present,
+  `inbox.sqlite3`. Install `sqlite3` and `shasum` on the host. SQLite's
+  `.backup` includes committed WAL entries. Replaying the same operation
+  validates and reuses its set. A new operation, even for the same tag,
+  writes a separate set. Keep the set and pinned checkpoint through
+  finalization, rollback verification and recovery. Rollback restores the
+  previous binary on the additive schema. Use the set identified by the
+  pending operation if an operator needs a store restore.
+- With one argument, the dump still writes `var/pre-<tag>.mysql.sql.gz`
+  and, when present, `var/hub-inbox.sqlite3.pre-<tag>`. The first validated
+  dump is kept at `var/pre-<tag>.first.mysql.sql.gz`.
 - H6 restores the installed candidate's SELinux file context with
   `/usr/sbin/restorecon` on the candidate's absolute path.
 - H8 and H9 run once after start. The ready hook requires six consecutive
   successful checks of the local health endpoint, spaced five seconds apart,
   an `ADMITTED` placement plan, and current sessions for the nodes connected
   in the ten minutes before the previous stop. Graceful shutdown records that
-  cohort in the hub store before it redials the nodes. The first upgrade
-  from a hub without the checkpoint starts with an empty cohort. Abrupt
-  termination or a failed checkpoint leaves readiness unavailable on the
-  next start. Shiftgate runs the health hook at each interval of the window.
+  cohort in the hub store before it redials the nodes. The inclusive
+  ten-minute window measures the last end of a connected interval, capped
+  by freshness. Forward and rollback readiness both read the operation's
+  pinned cohort and require a readable store at the final session check.
+  The no-operation path retains its bootstrap and previous-stop behavior.
+  Shiftgate runs the health hook at each interval of the window.
 - H10 runs as `after_ready` immediately after `panewire hub ready` passes
   and before the health window begins. The hook waits 20 seconds, then counts
   journal lines containing ` ERROR ` since the current `panewire-hub` activation.
@@ -142,6 +162,7 @@ health: ["/usr/bin/curl", "-fsS", "http://127.0.0.1:9377/healthz"]
 
 Both hub commands use `PANEWIRE_HUB_URL`, `PANEWIRE_HUB_TOKEN_ENV`, and
 optional `PANEWIRE_HUB_CF_ENV`. The hook binary at `/usr/local/bin/panewire`
-must include `hub ready`. The ready command exits 0 on success, 3 on timeout
+must include operation-aware `hub ready`, `hub restart-gate`, and
+`hub pin-stop`. The ready command exits 0 on success, 3 on timeout
 with missing conditions, 1 on a read failure, and 2 for invalid usage.
 Use `--json` to read the `ready` boolean and `missing` array.
