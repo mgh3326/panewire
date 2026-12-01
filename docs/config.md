@@ -2205,13 +2205,70 @@ minutes. It reports the installed and remote heads in its heartbeat.
 `panewire hub-status` shows installed heads by artifact in the
 `ARTIFACTS` column.
 
-The hub orders installs on nodes that advertise support and report the
-artifact. The node requires a clean checkout on the configured branch and
-a fast-forward from the current head. A failed or timed-out post-install
-rewinds to the previous head and reruns the same command there. The
-report carries the installer and rollback exit codes. The hub sends a
-rollout notice to design lanes when the first node reports a new
-installation.
+The first install order adopts a clean plain clone on the configured
+branch. It verifies that the ordered head is a descendant of the clone's
+head, then renames the clone to `<dir>.legacy-<attempt>`. The executor
+keeps that directory intact. A dirty clone, another branch, local commits,
+or registered linked worktrees must be reconciled before adoption. An absent path, a file, an
+unowned symlink, or a checkout with a Git metadata file returns
+`refused:unsupported_config`. The hub can retry the same release after
+the node reports its checkout again. Move repository-local transport
+settings to the node user's applicable global Git or SSH configuration
+before retrying. The bare repository uses that configuration for fetching.
+Scope migrated HTTP credentials and headers to the artifact origin URL,
+using the narrowest matching scheme, host, and repository path. When
+adding an authorization header, replace the example URL and token in
+this global Git configuration section.
+
+```gitconfig
+[http "https://git.example.invalid/team/artifact.git"]
+    extraHeader = Authorization: Bearer <artifact-token>
+```
+
+The executor keeps a bare repository, read-only exports, and per-attempt
+hook output under `$XDG_STATE_HOME/panewire/artifacts/<artifact>`, which
+defaults to `~/.local/state/panewire/artifacts/<artifact>`. Files in this
+store belong to the executor. The configured `dir` becomes a symlink to
+`versions/<head>`. After adoption, updating the symlink by rename keeps
+the configured path available throughout the switch. The node keeps the
+current head, its predecessor from the last successful install, and up to
+two older exports. Commands that
+need a Git checkout, including `panewire fleet checkout-pull rstack`,
+should use a separate clone.
+
+An update exports the target, durably records the intent, switches the
+symlink, and runs `post_install` from the new version. The hook gets the
+stable configured path in `PANEWIRE_ARTIFACT_DIR` and a writable
+per-phase directory in `PANEWIRE_ARTIFACT_OUTPUT_DIR`. A failed or timed-out
+hook switches the link back and runs the same command at the previous
+version. The report records both exit codes. If the node exits, a
+supervisor enforces the hook deadline and keeps the install lock until the
+foreground hook stops. The hook must be safe to retry
+and must use the stable path for links it creates. Configure rstack
+on a host after both the symlink-aware rstack hook and this executor are
+installed.
+
+The journal lives under `panewire/artifact-intents` in the state directory.
+On restart, the journal and the raw link target determine whether to
+resume adoption, run an interrupted hook, finish rollback, or replay a
+recorded result. The node clears an intent if the switch never happened.
+An unrecognized link target returns `refused:unexpected_head`. The node
+keeps an interrupted adoption's legacy clone and restores the configured
+link if the first rename already happened. To return to a legacy executor,
+stop the node and move the managed link aside before renaming
+`<dir>.legacy-<attempt>` back to `<dir>`.
+
+The first installed or recovered report for a head starts a rollout
+notice for registered design lanes. The notice remains owed for up to
+24 hours from the install for enrolling recipients, including when no
+lanes are registered. A lane that registers during this window while
+delivery is pending remains eligible for retries after the deadline. Once all
+recipients have been settled, later registrations do not reopen the
+rollout. Each lane gets one notice per head and skips heads older than
+its newest delivered notice. Successful reports include recent Git
+ancestors so the hub can order notices across skipped installs. If the
+available history cannot establish the order, the notice stays owed
+within its window.
 
 On the hub's hosts.toml, pause new orders without pausing reports:
 

@@ -33,3 +33,20 @@ func tryNodeGitOpLock(path string) (func(), error) {
 		}
 	}, nil
 }
+
+// The exclusive-create implementation treats an existing file as a held lock.
+func tryExistingNodeGitOpLock(path string) (func(), error) {
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return func() {}, nil
+	} else if err != nil {
+		return nil, err
+	}
+	return nil, errNodeGitOpBusy
+}
+
+func tryArtifactStoreLock(path string) (*os.File, func(), error) {
+	release, err := tryNodeGitOpLock(path)
+	return nil, release, err
+}
+
+func prepareArtifactHookLock() bool { return false }

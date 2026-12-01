@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -26,6 +27,8 @@ const (
 	artifactInstallCapability  = "artifact_install_v1"
 	artifactProbeInterval      = 10 * time.Minute
 	artifactGitTimeout         = 20 * time.Second
+	artifactAncestorLimit      = 16
+	artifactUnsupportedConfig  = "refused:unsupported_config"
 )
 
 var artifactHeadPattern = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
@@ -42,6 +45,7 @@ type artifactReport struct {
 	State         string    `json:"state"`
 	At            time.Time `json:"at"`
 	Previous      string    `json:"previous,omitempty"`
+	Ancestors     []string  `json:"ancestors,omitempty"`
 	Notice        string    `json:"notice,omitempty"`
 	InstallRC     *int      `json:"install_rc,omitempty"`
 	RollbackRC    *int      `json:"rollback_rc,omitempty"`
@@ -57,10 +61,18 @@ func validArtifactReport(r artifactReport) bool {
 			return false
 		}
 	}
+	if len(r.Ancestors) > artifactAncestorLimit {
+		return false
+	}
+	for _, head := range r.Ancestors {
+		if head == r.InstalledHead || !artifactHeadPattern.MatchString(head) {
+			return false
+		}
+	}
 	switch r.State {
-	case "installed":
+	case "installed", "recovered":
 		return r.InstalledHead != "" && r.Previous != "" && r.Notice != ""
-	case "ready", "failed", "refused:dirty", "refused:branch", "refused:not_fast_forward", "refused:busy", "refused:undeclared", "rolled_back", "rollback_failed", "current":
+	case artifactUnsupportedConfig, "ready", "failed", "refused:dirty", "refused:branch", "refused:not_fast_forward", "refused:busy", "refused:undeclared", "refused:unexpected_head", "rolled_back", "rollback_failed", "current":
 		return true
 	}
 	return false
@@ -75,17 +87,29 @@ func decodeArtifactReports(raw json.RawMessage) []artifactReport {
 }
 
 type nodeArtifact struct {
-	spec     fleet.ArtifactInstall
-	mu       sync.Mutex // Serializes Git probes and installs.
-	reportMu sync.Mutex
-	report   artifactReport
-	probedAt time.Time
+	now               func() time.Time
+	spec              fleet.ArtifactInstall
+	intentPath        string
+	store             string
+	recoveryPending   bool
+	pendingCheckpoint *artifactInstallIntent
+	hookLock          *os.File   // inherited by a hook until it and its children exit
+	mu                sync.Mutex // Serializes Git probes and installs.
+	reportMu          sync.Mutex
+	report            artifactReport
+	probedAt          time.Time
 }
 
 func (client *HubClient) initArtifacts(specs map[string]fleet.ArtifactInstall) {
 	client.artifacts = make(map[string]*nodeArtifact, len(specs))
+	stateDir := panewireStateDir()
 	for name, spec := range specs {
-		client.artifacts[name] = &nodeArtifact{spec: spec, report: artifactReport{Artifact: name}}
+		artifact := &nodeArtifact{now: client.nowUTC, spec: spec, report: artifactReport{Artifact: name}}
+		if stateDir != "" {
+			artifact.intentPath = artifactIntentPath(stateDir, name)
+			artifact.store = filepath.Join(stateDir, "artifacts", name)
+		}
+		client.artifacts[name] = artifact
 	}
 }
 
@@ -121,8 +145,15 @@ func (client *HubClient) runArtifactProbes(ctx context.Context) {
 }
 
 func (client *HubClient) probeArtifacts(ctx context.Context) {
-	for _, artifact := range client.artifacts {
+	for name, artifact := range client.artifacts {
+		if ctx.Err() != nil {
+			return
+		}
 		if artifact.mu.TryLock() {
+			if artifact.recoveryPending && artifact.recoverPending(ctx, name, client.nowUTC()) {
+				artifact.mu.Unlock()
+				continue
+			}
 			artifact.probe(ctx, client.nowUTC())
 			artifact.mu.Unlock()
 		}
@@ -134,11 +165,17 @@ func (a *nodeArtifact) probe(ctx context.Context, now time.Time) {
 		return
 	}
 	a.probedAt = now
-	if !a.isCheckout(ctx) {
+	dir, head := a.directory(), a.installedHead()
+	var out string
+	var err error
+	if head != "" {
+		out, err = a.storeGit(ctx, "ls-remote", "--refs", "origin", a.spec.Ref)
+	} else if a.legacyLayout() {
+		head = a.legacyHead(ctx)
+		out, err = artifactLegacyGit(ctx, dir, "ls-remote", "--refs", "origin", a.spec.Ref)
+	} else {
 		return
 	}
-	head := a.head(ctx)
-	out, err := artifactGit(ctx, a.spec.Dir, "ls-remote", "--refs", "origin", a.spec.Ref)
 	remote := ""
 	fields := strings.Fields(out)
 	if err == nil && len(fields) == 2 && fields[1] == a.spec.Ref && artifactHeadPattern.MatchString(fields[0]) {
@@ -156,19 +193,6 @@ func (a *nodeArtifact) probe(ctx context.Context, now time.Time) {
 	a.report.RemoteHead = remote
 }
 
-func (a *nodeArtifact) isCheckout(ctx context.Context) bool {
-	root, err := artifactGit(ctx, a.spec.Dir, "rev-parse", "--show-toplevel")
-	return err == nil && nodeSamePath(root, a.spec.Dir)
-}
-
-func (a *nodeArtifact) head(ctx context.Context) string {
-	head, err := artifactGit(ctx, a.spec.Dir, "rev-parse", "--verify", "HEAD")
-	if err == nil && artifactHeadPattern.MatchString(head) {
-		return head
-	}
-	return ""
-}
-
 func (client *HubClient) installArtifact(ctx context.Context, args artifactInstallArgs) artifactReport {
 	r := artifactReport{Artifact: args.Artifact, AttemptedHead: args.Head, At: client.nowUTC(), State: "refused:undeclared"}
 	a := client.artifacts[args.Artifact]
@@ -184,6 +208,10 @@ func (client *HubClient) installArtifact(ctx context.Context, args artifactInsta
 		r.State = "failed"
 		return r
 	}
+	if (a.recoveryPending || a.hasArtifactIntent()) && a.recoverPending(context.WithoutCancel(ctx), args.Artifact, r.At) {
+		r.State = "refused:busy"
+		return r
+	}
 	a.reportMu.Lock()
 	r.RemoteHead = a.report.RemoteHead
 	previousReport := a.report
@@ -194,11 +222,12 @@ func (client *HubClient) installArtifact(ctx context.Context, args artifactInsta
 	// Finish a rollback even if the connection disappears during post-install.
 	ctx = context.WithoutCancel(ctx)
 	r = a.install(ctx, args.Head, r)
+	a.recoveryPending = a.hasArtifactIntent()
 	r.At = client.nowUTC()
-	if r.State == "refused:busy" {
+	if r.State == "refused:busy" || r.State == artifactUnsupportedConfig {
 		return r
 	}
-	if r.State == "current" && previousReport.State == "installed" && previousReport.InstalledHead == r.InstalledHead {
+	if r.State == "current" && (previousReport.State == "installed" || previousReport.State == "recovered") && previousReport.InstalledHead == r.InstalledHead {
 		return previousReport
 	}
 	a.reportMu.Lock()
@@ -206,111 +235,6 @@ func (client *HubClient) installArtifact(ctx context.Context, args artifactInsta
 	a.reportMu.Unlock()
 	slog.Info("artifact install", "artifact", r.Artifact, "state", r.State, "install_rc", r.InstallRC, "rollback_rc", r.RollbackRC)
 	return r
-}
-
-func (a *nodeArtifact) install(ctx context.Context, target string, r artifactReport) artifactReport {
-	r.State = "failed"
-	if !a.isCheckout(ctx) {
-		return r
-	}
-	lockPath, err := nodeGitOpLockPath(a.spec.Dir)
-	if err != nil {
-		return r
-	}
-	release, err := tryNodeGitOpLock(lockPath)
-	if errors.Is(err, errNodeGitOpBusy) {
-		r.State = "refused:busy"
-		return r
-	}
-	if err != nil {
-		return r
-	}
-	defer release()
-	r.InstalledHead = a.head(ctx)
-	if r.InstalledHead == "" {
-		return r
-	}
-	status, err := artifactGit(ctx, a.spec.Dir, "status", "--porcelain", "--untracked-files=all")
-	if err != nil {
-		return r
-	}
-	if status != "" {
-		r.State = "refused:dirty"
-		return r
-	}
-	branch, err := artifactGit(ctx, a.spec.Dir, "symbolic-ref", "-q", "HEAD")
-	if err != nil || branch != a.spec.Ref {
-		r.State = "refused:branch"
-		return r
-	}
-	if r.InstalledHead == target {
-		r.State = "current"
-		return r
-	}
-	if _, err = artifactGit(ctx, a.spec.Dir, "fetch", "--no-tags", "origin", a.spec.Ref); err != nil {
-		return r
-	}
-	fetched, err := artifactGit(ctx, a.spec.Dir, "rev-parse", "--verify", "FETCH_HEAD")
-	if err != nil || fetched != target {
-		return r
-	}
-	if _, err = artifactGit(ctx, a.spec.Dir, "merge-base", "--is-ancestor", r.InstalledHead, target); err != nil {
-		r.State = "refused:not_fast_forward"
-		return r
-	}
-	git := func(ctx context.Context, args ...string) ([]byte, error) {
-		out, err := artifactGit(ctx, a.spec.Dir, args...)
-		return []byte(out), err
-	}
-	collision, err := nodeIgnoredCheckoutCollision(ctx, git, a.spec.Dir, r.InstalledHead, target)
-	if err != nil {
-		return r
-	}
-	if collision {
-		r.State = "refused:dirty"
-		return r
-	}
-	if _, err = artifactGit(ctx, a.spec.Dir, "merge", "--ff-only", "--no-overwrite-ignore", target); err != nil {
-		r.InstalledHead = a.head(ctx)
-		return r
-	}
-	r.Previous = r.InstalledHead
-	r.InstalledHead = target
-	rc := a.postInstall(ctx)
-	r.InstallRC = &rc
-	if rc == 0 {
-		r.State = "installed"
-		noticeCtx, cancel := context.WithTimeout(ctx, artifactGitTimeout)
-		r.Notice = artifactNotice(noticeCtx, a.spec.Dir, r.Artifact, r.Previous, target)
-		cancel()
-		return r
-	}
-	r.State = "rollback_failed"
-	if _, err = artifactGit(ctx, a.spec.Dir, "reset", "--hard", r.Previous); err != nil {
-		r.InstalledHead = a.head(ctx)
-		return r
-	}
-	r.InstalledHead = r.Previous
-	restore := a.postInstall(ctx)
-	r.RollbackRC = &restore
-	r.State = "rolled_back"
-	return r
-}
-
-func (a *nodeArtifact) postInstall(ctx context.Context) int {
-	ctx, cancel := context.WithTimeout(ctx, a.spec.Timeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", a.spec.PostInstall)
-	cmd.Dir = a.spec.Dir
-	nodeSetProcessGroup(cmd)
-	if err := cmd.Run(); err != nil {
-		var failure *exec.ExitError
-		if errors.As(err, &failure) && ctx.Err() == nil {
-			return failure.ExitCode()
-		}
-		return -1
-	}
-	return 0
 }
 
 type artifactGitOutput struct{ bytes.Buffer }
@@ -323,13 +247,22 @@ func (b *artifactGitOutput) Write(p []byte) (int, error) {
 	return b.Buffer.Write(p)
 }
 
+func artifactAncestors(ctx context.Context, dir, head string) []string {
+	out, err := artifactGit(ctx, dir, "rev-list", fmt.Sprintf("--max-count=%d", artifactAncestorLimit+1), head)
+	heads := strings.Fields(out)
+	if err != nil || len(heads) < 2 || heads[0] != head {
+		return nil
+	}
+	return heads[1:]
+}
+
 func artifactGit(ctx context.Context, dir string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, artifactGitTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
-	nodeSetProcessGroup(cmd)
+	return artifactGitCommandOutput(newArtifactGitCommand(ctx, dir, args...))
+}
+
+func artifactGitCommandOutput(cmd *exec.Cmd) (string, error) {
 	var output artifactGitOutput
 	cmd.Stdout = &output
 	cmd.WaitDelay = 100 * time.Millisecond
@@ -338,6 +271,21 @@ func artifactGit(ctx context.Context, dir string, args ...string) (string, error
 		return "", err
 	}
 	return strings.TrimSuffix(output.String(), "\n"), nil
+}
+
+func newArtifactGitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	// Preserve Git's global configuration and credential helpers. Do not
+	// inherit Git's process-local environment for another repository.
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "GIT_") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+	nodeSetProcessGroup(cmd)
+	return cmd
 }
 
 func artifactSections(file string) map[string]string {

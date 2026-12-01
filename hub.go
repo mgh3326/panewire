@@ -527,11 +527,14 @@ type HubServer struct {
 	stopNodesValid bool
 	stopNodes      []string
 
-	artifactPassMu   sync.Mutex
-	artifactTargets  map[string]*hubArtifactTarget
-	artifactOrders   map[hubArtifactOrderKey]hubArtifactOrder
-	artifactRollouts map[hubArtifactRolloutKey]*hubArtifactRollout
-	artifactNotify   func(hubJobEventPayload) bool
+	artifactPassMu         sync.Mutex
+	artifactTargets        map[string]*hubArtifactTarget
+	artifactOrders         map[hubArtifactOrderKey]hubArtifactOrder
+	artifactRollouts       map[hubArtifactRolloutKey]*hubArtifactRollout
+	artifactRolloutSeen    map[hubArtifactRolloutKey]bool
+	artifactLatestDelivery map[hubArtifactLaneKey]string
+	artifactParents        map[hubArtifactRolloutKey]map[string]bool
+	artifactNotify         func(hubJobEventPayload) bool
 
 	// replayMu excludes registration changes and report settlement from replay walks.
 	replayMu             sync.RWMutex
@@ -1759,7 +1762,7 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 			}
 			h.mu.Unlock()
 			h.startCapabilityProbeNotices()
-			h.startArtifactPass()
+			h.startArtifactPass(true)
 			h.noteReadinessActions(machineID, heartbeat.Readiness, received)
 			h.publishFleetPublisher(machineID, received)
 			h.publishFleetReadiness(machineID, received)
@@ -2999,6 +3002,7 @@ func (h *HubServer) Sweep() {
 	h.sweepOrphanedJobs(now)
 	h.startLaneStallSweep(now)
 	h.startObligationReconcile()
+	h.startArtifactPass(false)
 	for _, failover := range failovers {
 		h.broadcastFailover(failover)
 	}

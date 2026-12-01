@@ -24,6 +24,9 @@ import (
 // directory, so a test that reaches the node's native quota measurement
 // without a fixture finds no credential instead of the developer's own login.
 func TestMain(m *testing.M) {
+	if rc, handled := artifactHookSupervisor(os.Args[1:], os.Stdout); handled {
+		os.Exit(rc)
+	}
 	// The launch home is the operator's real home, captured before HOME
 	// moves: no test may open ledger state under it (hk 4685).
 	realHome, _ := os.UserHomeDir()

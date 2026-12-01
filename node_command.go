@@ -1048,7 +1048,11 @@ func (client *HubClient) runNodeCommand(ctx context.Context, op string, raw json
 	}
 	switch args := decoded.(type) {
 	case artifactInstallArgs:
-		return client.installArtifact(ctx, args), ""
+		report := client.installArtifact(ctx, args)
+		// Older hubs decode command replies strictly. Send history in the
+		// heartbeat, whose artifact decoder accepts additional fields.
+		report.Ancestors = nil
+		return report, ""
 	case nodePaneCloseArgs:
 		// One acting command at a time per node, so two closes can never
 		// interleave their re-read and close.

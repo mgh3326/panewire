@@ -603,6 +603,10 @@ func (client *HubClient) Run(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	client.recoverArtifactInstalls(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 	client.startSpawnRecovery(ctx, processStart)
 	go client.runCreditRejectionRecovery(ctx)
 	go client.runLaneReconcile(ctx)
@@ -2816,6 +2820,18 @@ func (client *HubClient) heartbeatEvent(ctx context.Context) hubClientEvent {
 			memory.SwapOutPerS = nil
 		}
 		heartbeat.HostMemory = memory
+	}
+	if heartbeat.HostSignals != nil && slices.ContainsFunc(heartbeat.HostSignals.Artifacts, func(report artifactReport) bool {
+		return len(report.Ancestors) != 0
+	}) {
+		if _, fits := marshalHubHeartbeatForWire(heartbeat); !fits {
+			signals := *heartbeat.HostSignals
+			signals.Artifacts = slices.Clone(signals.Artifacts)
+			for i := range signals.Artifacts {
+				signals.Artifacts[i].Ancestors = nil
+			}
+			heartbeat.HostSignals = &signals
+		}
 	}
 	if collectSessions == nil {
 		payload, _ := json.Marshal(heartbeat)
