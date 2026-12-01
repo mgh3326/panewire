@@ -49,6 +49,8 @@ type stallSafetyExamination struct {
 // 4836).
 const stallSafetyConfirmPerPass = 4
 
+const stallBackgroundShellLimit = 6 * time.Hour
+
 // errStallSafetyHKUnset is a manager without an hk job reader: its past-window
 // path can confirm nothing, so it examines nothing.
 var errStallSafetyHKUnset = errors.New("hk job read not configured")
@@ -502,12 +504,21 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		if err != nil {
 			screen = "screen unavailable"
 		}
+		if agent.Harness == "claude" {
+			if count, found := claudeRunningShells(nodeScreenTail(nodeScreenPlain(screen), 4)); found && now.Sub(time.UnixMilli(since)) <= stallBackgroundShellLimit {
+				m.logger.Info("stall safety kept pane waiting on background shells", "job", job.JobID, "pane", agent.PaneID, "reason", "background_shells", "shells", count)
+				cancel()
+				continue
+			} else if found {
+				screen += fmt.Sprintf("\n[stall reason: %d background shells still running for more than 6h]", count)
+			}
+		}
 		explanation, err := m.explain(readCtx, agent.PaneID)
 		if err != nil {
 			explanation = "herdr explanation unavailable"
 		}
-		stop, quota := m.detect(readCtx, job.JobID, agent, screen, explanation, now)
 		cancel()
+		stop, quota := m.detect(ctx, job.JobID, agent, screen, explanation, now)
 		details, err := json.Marshal(stallSafetyDetails{Job: job, Agent: agent, Stop: stop, Quota: quota, Attempt: attempt, Observed: now})
 		if err != nil {
 			return err
@@ -517,6 +528,28 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		}
 	}
 	return m.drain(ctx, now)
+}
+
+// claudeRunningShells recognizes Claude Code's running-shell marker only in
+// the bottom two screen rows, where its turn and footer status are rendered.
+func claudeRunningShells(screen string) (int, bool) {
+	lines := strings.Split(strings.TrimRight(screen, "\n"), "\n")
+	start := len(lines) - 2
+	if start < 0 {
+		start = 0
+	}
+	for _, line := range lines[start:] {
+		for _, rest := range strings.Split(line, "· ")[1:] {
+			var count int
+			if n, _ := fmt.Sscanf(rest, "%d shells still running", &count); n == 1 && count > 0 {
+				return count, true
+			}
+			if n, _ := fmt.Sscanf(rest, "%d shells · ↓ to manage", &count); n == 1 && count > 0 {
+				return count, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func (m *stallSafetyManager) drain(ctx context.Context, now time.Time) error {

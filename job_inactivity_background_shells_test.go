@@ -1,0 +1,59 @@
+package panewire
+
+import (
+	"context"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestStallClaudeBackgroundShells(t *testing.T) {
+	for _, tc := range []struct {
+		name, fixture, harness string
+		above                  bool
+		elapsed                time.Duration
+		wantStall              bool
+	}{
+		{name: "done footer", fixture: "claude_background_shells_done.txt", harness: "claude", elapsed: 31 * time.Minute},
+		{name: "manage footer", fixture: "claude_background_shells_manage.txt", harness: "claude", elapsed: 31 * time.Minute},
+		{name: "six hour bound", fixture: "claude_background_shells_done.txt", harness: "claude", elapsed: 6*time.Hour + time.Minute, wantStall: true},
+		{name: "ordinary output", fixture: "claude_background_shells_output.txt", harness: "claude", elapsed: 31 * time.Minute, wantStall: true},
+		{name: "codex footer", fixture: "claude_background_shells_done.txt", harness: "codex", elapsed: 31 * time.Minute, wantStall: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newRoleStopRig(t, "implementer", time.Hour, `{"tasks":[{"priority":1,"expected":"4h","refs":{"job_id":"job-active"}}]}`)
+			stallSafetyWatcherJournal(t, rig)
+			m, err := newStallSafetyManager(rig.q, rig.manager, 30*time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.busy = func(context.Context, HubActiveJob, HerdrAgentState) (bool, error) { return false, nil }
+			screenBytes, err := os.ReadFile("testdata/" + tc.fixture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			screen := string(screenBytes)
+			m.read = func(context.Context, string) (string, error) { return screen, nil }
+			m.explain = func(context.Context, string) (string, error) { return `{"agent":"codex"}`, nil }
+			m.record = func(context.Context, string, string, string) error { return nil }
+			rig.q.hk.note = func(context.Context, string, string, string) error { return nil }
+			rig.observe("idle", 1, rig.now)
+			agent := HerdrAgentState{PaneID: "workspace:pane-1", WorkspaceID: "workspace", Label: "worker-synthetic", Status: "idle", Harness: tc.harness}
+			for _, at := range []time.Time{rig.now, rig.now.Add(tc.elapsed)} {
+				if err := m.scan(context.Background(), []HerdrAgentState{agent}, at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gotStall := len(rig.owner) > 0
+			if gotStall != tc.wantStall {
+				t.Fatalf("stall events=%v, wantStall=%v", rig.owner, tc.wantStall)
+			}
+			if tc.wantStall && tc.elapsed > stallBackgroundShellLimit {
+				if !strings.Contains(rig.owner[0].Text, "2 background shells still running for more than 6h") {
+					t.Fatalf("stall reason does not name shells: %q", rig.owner[0].Text)
+				}
+			}
+		})
+	}
+}

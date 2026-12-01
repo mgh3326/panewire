@@ -655,7 +655,9 @@ resumes the pane or corrects the classification; if it cannot recover the pane i
 closes the job with a reason, and the owner gets the terminal job notice. A worker
 whose newest decision, blocked, ready or findings event to its owner is newer than
 the last prompt or order delivered to its pane is waiting on its own lane, not
-stalled, and nothing is sent. A later return to work starts a new interval.
+stalled, and nothing is sent. A Claude pane with a running-shells footer is kept
+with reason `background_shells` for up to 6h, after which the stall is raised with
+the shell count. A later return to work starts a new interval.
 A job whose claim is older than the active-job window
 (`PANEWIRE_JOB_ACTIVE_MAX_AGE`, default `72h`) is examined only after hk
 confirms it is still the job on that pane: the hk job record is not terminal,
