@@ -56,6 +56,12 @@ func (client *HubClient) spawnHelloCapabilities(ctx context.Context) []string {
 	capabilities := slices.Clone(hubSpawnCapabilities)
 	if ready {
 		capabilities = append(capabilities, hubCapabilityCloseOps, hubCapabilityHandoverCheck, hubCapabilityCloseMissing, hubCapabilityHandoverSnapshot, hubCapabilitySnapshotStopSeq, hubCapabilityLadderClose)
+		// The deadline capability names the final gate this build enforces and
+		// needs a usable clock-lag bound (hk 7874): without one the node
+		// declines timed admission, so it never advertises the capability.
+		if _, ok := client.ladderTimedAdmissionBound(); ok {
+			capabilities = append(capabilities, hubCapabilityLadderDeadline)
+		}
 	}
 	if client.checkoutSparseReady(ctx) {
 		capabilities = append(capabilities, hubCapabilityCheckoutSparse)

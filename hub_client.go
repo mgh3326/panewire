@@ -294,6 +294,10 @@ type HubClient struct {
 	creditPresenceMu  sync.Mutex
 	creditPresence    *creditPresenceSource // the node's credit pool presence publisher; fixtures set it, a missing one builds the default.
 	nodeCloseSettle   time.Duration         // fixture seam; zero is nodePaneCloseSettle.
+	// ladderClockBound is a fixture seam for the final ladder-close gate's
+	// clock-lag allowance; nil is ladderActBeforeClockBound. It reports false
+	// when no usable bound is configured, which declines timed admission.
+	ladderClockBound func() (time.Duration, bool)
 
 	// hubCloseSettleEvery is the fixture seam for the settle tick and pass
 	// pace; zero is the production cadence.

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/mgh3326/panewire/internal/durable"
 	"github.com/mgh3326/panewire/internal/fleet"
@@ -54,6 +55,27 @@ const (
 	// advertises it; any other node keeps pane.close plus the close marker.
 	hubCapabilityLadderClose = fleet.LadderCloseProtocolV1
 
+	// hubCapabilityLadderDeadline: the node enforces act_before_ms at its final
+	// first-close admission (hk 7874). It is advertised only while this node
+	// can enforce it, so a hub never sends the field to a node that would
+	// ignore it or refuse the shape.
+	hubCapabilityLadderDeadline = "ladder_close_deadline_v1"
+
+	// ladderActBeforeClockBound is the conservative allowance for how far this
+	// node's clock may lag the clock that defined the cutoff: the gate treats
+	// the frame as arriving as late as nowUTC plus this bound, so a node clock
+	// behind the hub's refuses earlier, never later.
+	ladderActBeforeClockBound = 2 * time.Minute
+
+	// ladderActBeforeMaxMS bounds the wire value to a time exactly
+	// representable in a JSON number's float64 consumers and far past any
+	// real deadline; an out-of-range cutoff is invalid_args.
+	ladderActBeforeMaxMS = 1 << 52
+
+	// ladderDeadlinePassed: the final admission gate refused a new execution
+	// at or after its cutoff. Nothing was closed.
+	ladderDeadlinePassed = "act_before_passed"
+
 	// States of a ladder close record. closing is the intent written before
 	// the pane close is asked for; every other state is final.
 	nodeLadderClosing = "closing"
@@ -89,6 +111,49 @@ type nodeLadderCloseArgs struct {
 	AgentStatus  string `json:"agent_status"`
 	Cwd          string `json:"cwd"`
 	AllowUnnamed bool   `json:"allow_unnamed"`
+	// ActBeforeMS is an optional absolute UTC cutoff in milliseconds (hk
+	// 7874). A request without it keeps the legacy behavior. A present value
+	// must be in range, and an expired one is refused at the node's final
+	// admission gate, never silently treated as absent.
+	ActBeforeMS *int64 `json:"act_before_ms,omitempty"`
+}
+
+// validLadderActBefore accepts a present cutoff: strictly positive and inside
+// the wire's exact-integer range.
+func validLadderActBefore(ms int64) bool {
+	return ms > 0 && ms <= ladderActBeforeMaxMS
+}
+
+// ladderTimedAdmissionBound is the lag allowance the final gate adds to
+// nowUTC(). A config that leaves no usable bound declines timed admission
+// rather than falling back to an untimed close.
+func (client *HubClient) ladderTimedAdmissionBound() (time.Duration, bool) {
+	bound := ladderActBeforeClockBound
+	if client.ladderClockBound != nil {
+		var ok bool
+		bound, ok = client.ladderClockBound()
+		if !ok {
+			return 0, false
+		}
+	}
+	if bound <= 0 {
+		return 0, false
+	}
+	return bound, true
+}
+
+// ladderActBeforeExpired reports whether a new execution must be refused at
+// the final admission gate. Equality is refusal. Without a usable clock bound
+// a timed request is refused: the node never runs it as an untimed close.
+func (client *HubClient) ladderActBeforeExpired(args nodeLadderCloseArgs) bool {
+	if args.ActBeforeMS == nil {
+		return false
+	}
+	bound, ok := client.ladderTimedAdmissionBound()
+	if !ok {
+		return true
+	}
+	return !client.nowUTC().Add(bound).Before(time.UnixMilli(*args.ActBeforeMS))
 }
 
 type nodeLadderCloseResult struct {
@@ -99,7 +164,7 @@ type nodeLadderCloseResult struct {
 }
 
 func validNodeLadderCloseArgs(args nodeLadderCloseArgs) bool {
-	return fleet.ValidCloseOpID(args.RequestID) && validLadderKey(args.Job, args.Node, args.Epoch, args.Attempt, args.PaneID) && validNodePaneName(args.Name) && nodePaneClosableStatus[args.AgentStatus] && validNodeCommandPath(args.Cwd)
+	return fleet.ValidCloseOpID(args.RequestID) && validLadderKey(args.Job, args.Node, args.Epoch, args.Attempt, args.PaneID) && validNodePaneName(args.Name) && nodePaneClosableStatus[args.AgentStatus] && validNodeCommandPath(args.Cwd) && (args.ActBeforeMS == nil || validLadderActBefore(*args.ActBeforeMS))
 }
 
 func validLadderKey(job, node string, epoch uint64, attempt, pane string) bool {

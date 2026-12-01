@@ -763,6 +763,35 @@ that node, as in the rollback steps above; the drain itself also waits for the
 hub's acknowledgement of a cancelled close. Remove any remaining barrier marker
 before rolling back. Do not advertise on a hub without the guard.
 
+### `pane.ladder_close`
+
+`args: {request_id, job, node, epoch, attempt, pane_id, name, agent_status, cwd, allow_unnamed[, act_before_ms]}`
+(hk 7874). The legacy shape is exactly the ten required fields; `act_before_ms`
+is an optional absolute UTC cutoff in milliseconds, strictly positive and at
+most `1<<52`. A null, malformed or out-of-range cutoff is `invalid_args`, and a
+node that predates the field decodes the extended shape strictly and refuses it.
+The hub sends the field only to a connection that advertised
+`ladder_close_deadline_v1`; that capability is advertised only where the node
+enforces the gate below and holds a usable clock-lag bound.
+
+The node answers a settled K (a stored `closed`, `gone`, `unknown` or `fenced`)
+before the cutoff is considered, so a replay from before the cutoff still
+answers after it, and a record left `closing` settles to `unknown`. A new
+execution is gated at its final first-close admission: after the last blocking
+guard, with the job's ownership lock held, and immediately before the pane-close
+runner. The comparison adds the named conservative lag bound to `nowUTC()`, so a
+node whose clock may lag the hub refuses early, never late: equality and
+anything later refuse. The refusal uses the ordinary result
+envelope (`state: refused`, `reason: act_before_passed`) and closes nothing.
+When no usable bound is configured the node declines timed admission the same
+way instead of falling back to an untimed close.
+
+On the hub, a timed send checks the cutoff with the hub clock after it acquires
+the writer slot on the connection selected for the capability; a writer held
+across the cutoff writes no frame. A frame admitted before it keeps the
+existing dead-peer write timeout. No production ladder caller sends the field
+yet (hk 7874).
+
 ### `pane.capture`
 
 `args: {pane_id, name, cwd, merged_after, write}`. Saves a pane's output into
