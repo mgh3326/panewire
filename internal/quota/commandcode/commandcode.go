@@ -92,7 +92,12 @@ func (c Config) run(ctx context.Context, args ...string) ([]byte, error) {
 	if err = cmd.Start(); err != nil {
 		return nil, err
 	}
+	// A helper omp started can keep the pipe open after omp itself is killed at
+	// the deadline. Closing the read side then ends the read, so Wait reaps omp
+	// at the deadline instead of leaving it defunct until the helper exits.
+	stopClose := context.AfterFunc(ctx, func() { _ = stdout.Close() })
 	out, readErr := io.ReadAll(io.LimitReader(stdout, outputLimit+1))
+	stopClose()
 	waitErr := cmd.Wait()
 	switch {
 	case ctx.Err() != nil:

@@ -68,7 +68,12 @@ func (a *App) startWatchMode(job string, rearmed bool) error {
 	if e = cmd.Start(); e != nil {
 		return e
 	}
-	return cmd.Process.Release()
+	// The watcher outlives this call, and often the daemon, but while the daemon
+	// runs the watcher is its child: one that ends and is never waited on stays
+	// defunct and takes a process slot for as long as the daemon lives (hk 7992).
+	// Wait only reaps; it neither signals the watcher nor holds it to the daemon.
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // watchCommand builds the watcher's command. The watcher must outlive the
