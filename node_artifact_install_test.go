@@ -1455,9 +1455,9 @@ func TestArtifactLegacyCleanWithLargeIndex(t *testing.T) {
 	}
 	f.previous = f.commit("large index")
 	f.git(f.clone, "pull", "--ff-only")
-	listing := f.git(f.clone, "ls-files", "--stage", "-z")
-	if len(listing) <= 1<<20 {
-		t.Fatalf("fixture stage listing has only %d bytes", len(listing))
+	listing, err := newArtifactGitCommand(t.Context(), f.clone, "ls-files", "--stage", "-z").Output()
+	if err != nil || len(listing) <= 1<<20 {
+		t.Fatalf("fixture stage listing is %d bytes: %v", len(listing), err)
 	}
 	t.Logf("Git stage listing is %d bytes", len(listing))
 	clean, err := artifactLegacyClean(t.Context(), f.clone, f.previous, filepath.Join(f.artifact().store, "tmp"))
@@ -1602,6 +1602,39 @@ func TestArtifactAdoptionUsesFirstOriginURL(t *testing.T) {
 	}
 	if r := f.install(target); r.State != "installed" || r.InstalledHead != target {
 		t.Fatalf("adoption did not use the same first origin: %+v", r)
+	}
+}
+
+func TestArtifactAdoptionHonorsOriginURLReset(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.git(f.clone, "config", "--local", "--replace-all", "remote.origin.url", filepath.Join(t.TempDir(), "retired"))
+	f.git(f.clone, "config", "--local", "--add", "remote.origin.url", "")
+	f.git(f.clone, "config", "--local", "--add", "remote.origin.url", f.origin)
+	assertArtifactAdoptionUsesProbedOrigin(t, f)
+}
+
+func TestArtifactAdoptionUsesCheckoutScopedOriginRewrite(t *testing.T) {
+	f := newArtifactFixture(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	alias := filepath.Join(home, "origin-alias")
+	config := filepath.Join(home, "artifact-config")
+	f.git(f.clone, "config", "--file", config, "remote.origin.url", alias)
+	f.git(f.clone, "config", "--file", config, "url."+f.origin+".insteadOf", alias)
+	f.git(f.clone, "config", "--global", "includeIf.gitdir:"+filepath.Join(f.clone, ".git")+".path", config)
+	assertArtifactAdoptionUsesProbedOrigin(t, f)
+}
+
+func assertArtifactAdoptionUsesProbedOrigin(t *testing.T, f *artifactFixture) {
+	t.Helper()
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	f.client.probeArtifacts(t.Context())
+	if reports := f.client.artifactReports(); len(reports) != 1 || reports[0].RemoteHead != target {
+		t.Fatalf("legacy origin did not advertise the release: %+v", reports)
+	}
+	if r := f.install(target); r.State != "installed" || r.InstalledHead != target {
+		t.Fatalf("adoption did not use the probed origin: %+v", r)
 	}
 }
 

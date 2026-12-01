@@ -1,7 +1,6 @@
 package panewire
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -10,7 +9,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 )
@@ -49,45 +47,8 @@ func (a *nodeArtifact) legacyLayout() bool {
 }
 
 func artifactLegacyGit(ctx context.Context, dir string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, artifactGitTimeout)
-	defer cancel()
-	return artifactGitCommandOutput(artifactLegacyGitCommand(ctx, dir, args...))
-}
-
-func artifactLegacyGitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	options := []string{"--git-dir=" + filepath.Join(dir, ".git"), "--work-tree=" + dir, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"}
-	return newArtifactGitCommand(ctx, dir, append(options, args...)...)
-}
-
-type artifactFirstConfigValue struct {
-	value artifactGitOutput
-	done  bool
-}
-
-func (v *artifactFirstConfigValue) Write(data []byte) (int, error) {
-	if !v.done {
-		prefix, _, found := bytes.Cut(data, []byte{0})
-		if _, err := v.value.Write(prefix); err != nil {
-			return 0, err
-		}
-		v.done = found
-	}
-	return len(data), nil
-}
-
-func artifactLegacyOrigin(ctx context.Context, dir string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, artifactGitTimeout)
-	defer cancel()
-	// Git fetch uses the first URL. Keep it before any insteadOf rewrite,
-	// so fetching in the bare store applies the global rewrite only once.
-	cmd := artifactLegacyGitCommand(ctx, dir, "config", "--includes", "--null", "--get-all", "remote.origin.url")
-	var origin artifactFirstConfigValue
-	cmd.Stdout = &origin
-	cmd.WaitDelay = 100 * time.Millisecond
-	if err := cmd.Run(); err != nil {
-		return "", err
-	}
-	return origin.value.String(), nil
+	return artifactGit(ctx, dir, append(options, args...)...)
 }
 
 func (a *nodeArtifact) legacyHead(ctx context.Context) string {
@@ -340,7 +301,9 @@ func (a *nodeArtifact) checkArtifactAdoption(ctx context.Context, intent artifac
 	if !clean {
 		return "refused:dirty"
 	}
-	origin, err := artifactLegacyOrigin(ctx, dir)
+	// Ask Git for the same effective URL used by the legacy probe, including
+	// URL resets and rewrites scoped to the legacy Git directory.
+	origin, err := artifactLegacyGit(ctx, dir, "remote", "get-url", "origin")
 	if err != nil || origin == "" {
 		return "failed"
 	}
@@ -349,6 +312,12 @@ func (a *nodeArtifact) checkArtifactAdoption(ctx context.Context, intent artifac
 	}
 	if err := a.prepareStore(ctx, origin, intent.Previous); err != nil {
 		return "failed"
+	}
+	// The store has its own config context. Refuse before fetch if another
+	// URL or a second rewrite would send it to a different endpoint.
+	storeOrigin, err := a.storeGit(ctx, "remote", "get-url", "origin")
+	if err != nil || storeOrigin != origin {
+		return artifactUnsupportedConfig
 	}
 	return ""
 }
