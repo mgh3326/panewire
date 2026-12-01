@@ -744,6 +744,12 @@ func (s *laneInboxStore) discardStagedSpawn(parent context.Context, id, roleKey 
 // discardStagedSpawnNoting is discardStagedSpawn with a note written in the same
 // transaction (hk 6115).
 func (s *laneInboxStore) discardStagedSpawnNoting(parent context.Context, id, roleKey string, note stagedNote) error {
+	return s.discardLadderSpawnNoting(parent, id, roleKey, "staged", 0, note)
+}
+
+// discardLadderSpawnNoting also handles a fresh spec conclusively refused
+// before launch. The attempt and absence of a claim are checked at deletion.
+func (s *laneInboxStore) discardLadderSpawnNoting(parent context.Context, id, roleKey, status string, attempt int, note stagedNote) error {
 	ctx, done := s.op(parent)
 	defer done()
 	tx, err := s.beginTx(ctx)
@@ -751,7 +757,7 @@ func (s *laneInboxStore) discardStagedSpawnNoting(parent context.Context, id, ro
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, s.q(`DELETE FROM spawn_operations WHERE request_id=? AND status='staged'`), id)
+	result, err := tx.ExecContext(ctx, s.q(`DELETE FROM spawn_operations WHERE request_id=? AND status=? AND (?=0 OR (attempt=? AND claimed_host='' AND claim_result=''))`), id, status, attempt, attempt)
 	if err != nil {
 		return err
 	}
@@ -909,6 +915,14 @@ func (s *laneInboxStore) writeSpawnOutcome(parent context.Context, task hubSpawn
 		// status leaves the queue (and, failed, owes its hk task comment) in
 		// this transaction, so no crash leaves an ended operation queued or
 		// an unqueued one running (hk 5299).
+		if status == "failed" && proof == "" && staleLadderPRCheckout(task, outcome) {
+			// The ladder will discard this refused spec and retry at the PR
+			// head. Persist the outcome for its waiter without a final notice.
+			if err = s.dequeueSpawn(ctx, tx, task.Request.RequestID); err != nil {
+				return false, err
+			}
+			return true, tx.Commit()
+		}
 		if err = s.endSpawnQueue(ctx, tx, task.Request.RequestID, status); err != nil {
 			return false, err
 		}

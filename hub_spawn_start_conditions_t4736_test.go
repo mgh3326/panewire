@@ -590,7 +590,7 @@ func TestWaitingLadderSuccessorReportsPending(t *testing.T) {
 	newStartConditionSnapshot(t)
 	h, _ := conditionedSpawnHub(t)
 	task := waitingSpawnFixture(t, h, 1, []fleet.StartCondition{{Kind: "task", TaskID: "42", State: "merged"}})
-	result, err := h.escalateAuthorOutcome(t.Context(), nil, hubEscalateAuthorRequest{}, "parent", task.Job, spawnStatusOf(t, h, task.Request.RequestID))
+	result, err := h.escalateAuthorOutcome(t.Context(), nil, hubEscalateAuthorRequest{}, "parent", task.Job, spawnStatusOf(t, h, task.Request.RequestID), nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}

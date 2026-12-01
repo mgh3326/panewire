@@ -431,3 +431,76 @@ func TestEscalateAuthorReplayRechecksTheTaskAfterThePaneProbe(t *testing.T) {
 		})
 	}
 }
+
+func TestEscalateAuthorRechecksStagedPRBeforeActivation(t *testing.T) {
+	for _, state := range []string{"advanced", "closed"} {
+		t.Run(state, func(t *testing.T) {
+			f := newEscalateFixture(t, "pw-staged-pr")
+			f.completeAuthorRecord(t)
+			f.pr = "example/project#77"
+			f.update(func() { f.paneAbsent, f.taskFailAfter = true, 1 })
+			if got, _ := f.escalate(t, nil); got.Code != "pending" {
+				t.Fatalf("want a stage pending the binding read, got %+v", got)
+			}
+			f.update(func() {
+				f.taskFailAfter = 0
+				if state == "closed" {
+					f.prState = "closed"
+				} else {
+					f.prHead = strings.Repeat("d", 40)
+				}
+			})
+			// Provide a fake placement so a stale stage that is wrongly activated
+			// produces an observable landing rather than waiting for a node.
+			got, _ := f.escalate(t, &placedAnywhere)
+			want := "pending"
+			if state == "closed" {
+				want = "task_closed"
+			}
+			if got.Code != want {
+				t.Fatalf("want %s for the %s PR, got %+v", want, state, got)
+			}
+			next := f.job + "-l1"
+			if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next); err == nil {
+				t.Fatal("the stale stage remains")
+			}
+			if state == "advanced" {
+				got, _ := f.escalate(t, &placedAnywhere)
+				stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+				if got.Job != next || err != nil || stage.Request.Repository.Checkout.Sha != f.prHead {
+					t.Fatalf("want a landing at the new PR head, got %+v, err=%v", got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestEscalateAuthorDeferredPRCheckoutStaleAtNodeCanRestage(t *testing.T) {
+	f, _ := deferFixture(t)
+	f.pr = "example/project#77"
+	f.update(func() { f.paneStatus = "working" })
+	first, _ := f.escalate(t, nil)
+	if first.Code != "deferred" {
+		t.Fatalf("want owed step, got %+v", first)
+	}
+	f.completeAuthorRecord(t)
+	f.update(func() { f.paneAbsent = true })
+	stale := hubSpawnOutcome{RC: 81, Stage: "checkout", Reason: "checkout_refused:successor_stale: want=a origin=b", NodeResult: true}
+	got, _ := f.escalate(t, &stale)
+	if got.Code != "deferred" || got.Reason != "head_moved" || got.ExpiresAt != first.ExpiresAt {
+		t.Fatalf("want the original owed window after node stale refusal, got %+v", got)
+	}
+	if _, _, _, err := f.hub.inbox.store.spawnRoleOwner(t.Context(), "42:implementer"); err == nil {
+		t.Fatal("stale successor kept the role")
+	}
+	var notices int
+	if err := f.hub.inbox.store.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM spawn_notifications WHERE job=?", f.job+"-l1").Scan(&notices); err != nil || notices != 0 {
+		t.Fatalf("stale checkout queued a final spawn notice, count=%d err=%v", notices, err)
+	}
+	f.update(func() { f.prHead = strings.Repeat("d", 40) })
+	got, _ = f.escalate(t, &placedAnywhere)
+	stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1")
+	if got.Job != f.job+"-l1" || err != nil || stage.Request.Repository.Checkout.Sha != f.prHead {
+		t.Fatalf("want a landing at the new PR head, got %+v, err=%v", got, err)
+	}
+}

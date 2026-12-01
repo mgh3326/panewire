@@ -51,6 +51,8 @@ type escalateFixture struct {
 	destination *hubAgent
 	job         string
 	pr          string
+	prHead      string
+	prState     string
 	// prepareOutcome is what the holder's node answers worktree.prepare;
 	// empty means the worktree is reusable.
 	prepareOutcome string
@@ -163,7 +165,9 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 			bound, state, err := fx.boundJob(ctx, job)
 			return fleet.TaskStatus{JobID: bound, State: state}, err
 		}, PR: func(context.Context, string) ([]fleet.PRChange, error) {
-			return []fleet.PRChange{{Repo: "example/project", Number: 77, State: "open", Head: escalatePushedHead}}, nil
+			fx.mu.Lock()
+			defer fx.mu.Unlock()
+			return []fleet.PRChange{{Repo: "example/project", Number: 77, State: firstNonempty(fx.prState, "open"), Head: firstNonempty(fx.prHead, escalatePushedHead)}}, nil
 		}, Quota: escalateQuota{rows: []fleet.CatalogRow{
 			{Profile: "sonnet", Effort: "high", Grade: "A", Pool: "claude", Gate: "default", ModelID: "sonnet-m"},
 			{Profile: "sonnet", Effort: "xhigh", Grade: "A+", Pool: "claude", Gate: "escalation", ModelID: "sonnet-m"},

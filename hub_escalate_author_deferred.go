@@ -369,9 +369,15 @@ func (h *HubServer) withdrawExpiredOwedStage(ctx context.Context, deferral ladde
 // owed in the same transaction. The caller has verified there is no binding.
 func (h *HubServer) withdrawUnboundOwedStage(ctx context.Context, deferral ladderDeferral, stage hubSpawnTask, previousHolder, roleKey, reason string) (hubEscalateAuthorResult, error) {
 	now := h.now().UnixMilli()
-	err := h.releaseStagedRowNoting(ctx, stage.Request.RequestID, previousHolder, roleKey, func(ctx context.Context, tx *sql.Tx) error {
+	note := func(ctx context.Context, tx *sql.Tx) error {
 		return h.inbox.store.noteLadderStageWithdrawal(ctx, tx, deferral, reason, now)
-	})
+	}
+	var err error
+	if stage.Status == "failed" && staleLadderPRCheckout(stage, stage.Outcome) {
+		err = h.discardLadderPRCheckout(ctx, stage, roleKey, note)
+	} else {
+		err = h.releaseStagedRowNoting(ctx, stage.Request.RequestID, previousHolder, roleKey, note)
+	}
 	if err != nil {
 		return hubEscalateAuthorResult{}, err
 	}
