@@ -58,9 +58,9 @@ func validArtifactReport(r artifactReport) bool {
 		}
 	}
 	switch r.State {
-	case "installed":
+	case "installed", "recovered":
 		return r.InstalledHead != "" && r.Previous != "" && r.Notice != ""
-	case "ready", "failed", "refused:dirty", "refused:branch", "refused:not_fast_forward", "refused:busy", "refused:undeclared", "rolled_back", "rollback_failed", "current":
+	case "ready", "failed", "refused:dirty", "refused:branch", "refused:not_fast_forward", "refused:busy", "refused:undeclared", "refused:unexpected_head", "rolled_back", "rollback_failed", "current":
 		return true
 	}
 	return false
@@ -75,17 +75,23 @@ func decodeArtifactReports(raw json.RawMessage) []artifactReport {
 }
 
 type nodeArtifact struct {
-	spec     fleet.ArtifactInstall
-	mu       sync.Mutex // Serializes Git probes and installs.
-	reportMu sync.Mutex
-	report   artifactReport
-	probedAt time.Time
+	spec       fleet.ArtifactInstall
+	intentPath string
+	mu         sync.Mutex // Serializes Git probes and installs.
+	reportMu   sync.Mutex
+	report     artifactReport
+	probedAt   time.Time
 }
 
 func (client *HubClient) initArtifacts(specs map[string]fleet.ArtifactInstall) {
 	client.artifacts = make(map[string]*nodeArtifact, len(specs))
+	stateDir := panewireStateDir()
 	for name, spec := range specs {
-		client.artifacts[name] = &nodeArtifact{spec: spec, report: artifactReport{Artifact: name}}
+		artifact := &nodeArtifact{spec: spec, report: artifactReport{Artifact: name}}
+		if stateDir != "" {
+			artifact.intentPath = artifactIntentPath(stateDir, name)
+		}
+		client.artifacts[name] = artifact
 	}
 }
 
@@ -198,7 +204,7 @@ func (client *HubClient) installArtifact(ctx context.Context, args artifactInsta
 	if r.State == "refused:busy" {
 		return r
 	}
-	if r.State == "current" && previousReport.State == "installed" && previousReport.InstalledHead == r.InstalledHead {
+	if r.State == "current" && (previousReport.State == "installed" || previousReport.State == "recovered") && previousReport.InstalledHead == r.InstalledHead {
 		return previousReport
 	}
 	a.reportMu.Lock()
@@ -228,6 +234,19 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 	defer release()
 	r.InstalledHead = a.head(ctx)
 	if r.InstalledHead == "" {
+		return r
+	}
+	if a.intentPath == "" {
+		return r
+	}
+	if _, err := os.Lstat(a.intentPath); !errors.Is(err, os.ErrNotExist) {
+		// Preserve the unresolved recovery status across later orders.
+		a.reportMu.Lock()
+		previous := a.report
+		a.reportMu.Unlock()
+		if !previous.At.IsZero() {
+			return previous
+		}
 		return r
 	}
 	status, err := artifactGit(ctx, a.spec.Dir, "status", "--porcelain", "--untracked-files=all")
@@ -270,31 +289,21 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 		r.State = "refused:dirty"
 		return r
 	}
+	intent := artifactInstallIntent{Artifact: r.Artifact, Previous: r.InstalledHead, Target: target}
+	if err := writeArtifactIntent(a.intentPath, intent); err != nil {
+		slog.Warn("artifact install intent could not be saved", "artifact", r.Artifact, "error", err)
+		return r
+	}
 	if _, err = artifactGit(ctx, a.spec.Dir, "merge", "--ff-only", "--no-overwrite-ignore", target); err != nil {
 		r.InstalledHead = a.head(ctx)
+		if r.InstalledHead == intent.Previous {
+			clearArtifactIntent(a.intentPath)
+		}
 		return r
 	}
-	r.Previous = r.InstalledHead
+	r.Previous = intent.Previous
 	r.InstalledHead = target
-	rc := a.postInstall(ctx)
-	r.InstallRC = &rc
-	if rc == 0 {
-		r.State = "installed"
-		noticeCtx, cancel := context.WithTimeout(ctx, artifactGitTimeout)
-		r.Notice = artifactNotice(noticeCtx, a.spec.Dir, r.Artifact, r.Previous, target)
-		cancel()
-		return r
-	}
-	r.State = "rollback_failed"
-	if _, err = artifactGit(ctx, a.spec.Dir, "reset", "--hard", r.Previous); err != nil {
-		r.InstalledHead = a.head(ctx)
-		return r
-	}
-	r.InstalledHead = r.Previous
-	restore := a.postInstall(ctx)
-	r.RollbackRC = &restore
-	r.State = "rolled_back"
-	return r
+	return a.finishInstall(ctx, intent, r, "installed")
 }
 
 func (a *nodeArtifact) postInstall(ctx context.Context) int {

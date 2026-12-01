@@ -521,11 +521,13 @@ type hubSubscriptionMessage struct {
 // HubServer relays presence and events. Accepted spawns and lane inbox work
 // live in the configured durable store; presence and legacy job fences do not.
 type HubServer struct {
-	artifactPassMu   sync.Mutex
-	artifactTargets  map[string]*hubArtifactTarget
-	artifactOrders   map[hubArtifactOrderKey]hubArtifactOrder
-	artifactRollouts map[hubArtifactRolloutKey]*hubArtifactRollout
-	artifactNotify   func(hubJobEventPayload) bool
+	artifactPassMu         sync.Mutex
+	artifactTargets        map[string]*hubArtifactTarget
+	artifactOrders         map[hubArtifactOrderKey]hubArtifactOrder
+	artifactRollouts       map[hubArtifactRolloutKey]*hubArtifactRollout
+	artifactRolloutSeen    map[hubArtifactRolloutKey]bool
+	artifactLatestDelivery map[hubArtifactLaneKey]hubArtifactDelivery
+	artifactNotify         func(hubJobEventPayload) bool
 
 	// replayMu excludes registration changes and report settlement from replay walks.
 	replayMu             sync.RWMutex
@@ -1750,7 +1752,7 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 			}
 			h.mu.Unlock()
 			h.startCapabilityProbeNotices()
-			h.startArtifactPass()
+			h.startArtifactPass(true)
 			h.noteReadinessActions(machineID, heartbeat.Readiness, received)
 			h.publishFleetPublisher(machineID, received)
 			h.publishFleetReadiness(machineID, received)
@@ -2988,6 +2990,7 @@ func (h *HubServer) Sweep() {
 	h.sweepOrphanedJobs(now)
 	h.startLaneStallSweep(now)
 	h.startObligationReconcile()
+	h.startArtifactPass(false)
 	for _, failover := range failovers {
 		h.broadcastFailover(failover)
 	}

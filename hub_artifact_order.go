@@ -1,11 +1,11 @@
 package panewire
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"maps"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/mgh3326/panewire/internal/fleet"
@@ -13,7 +13,7 @@ import (
 
 type hubArtifactTarget struct {
 	head string
-	seen map[string]bool
+	seen map[string]uint64
 }
 
 type hubArtifactOrderKey struct {
@@ -30,10 +30,19 @@ type hubArtifactRolloutKey struct {
 }
 
 type hubArtifactRollout struct {
-	text       string
-	expires    time.Time
-	recipients []string
-	delivered  map[string]bool
+	text      string
+	installed time.Time
+	previous  string
+	delivered map[string]bool
+}
+
+type hubArtifactLaneKey struct {
+	name, lane string
+}
+
+type hubArtifactDelivery struct {
+	head, previous string
+	installed      time.Time
 }
 
 func (h *HubServer) observeArtifactsLocked(record *hubNodeRecord, reports []artifactReport) {
@@ -45,29 +54,36 @@ func (h *HubServer) observeArtifactsLocked(record *hubNodeRecord, reports []arti
 			}
 			target := h.artifactTargets[r.Artifact]
 			if target == nil {
-				target = &hubArtifactTarget{seen: map[string]bool{}}
+				target = &hubArtifactTarget{seen: map[string]uint64{}}
 				h.artifactTargets[r.Artifact] = target
 			}
-			if !target.seen[r.RemoteHead] {
-				target.seen[r.RemoteHead] = true
+			if target.seen[r.RemoteHead] == 0 {
+				target.seen[r.RemoteHead] = uint64(len(target.seen)) + 1
 				target.head = r.RemoteHead
 			}
 		}
-		if h.inbox != nil && r.State == "installed" && h.now().UTC().Sub(r.At) < artifactRolloutRetention {
-			if h.artifactRollouts == nil {
-				h.artifactRollouts = map[hubArtifactRolloutKey]*hubArtifactRollout{}
-			}
+		if h.inbox != nil && (r.State == "installed" || r.State == "recovered") {
 			key := hubArtifactRolloutKey{r.Artifact, r.InstalledHead}
-			if h.artifactRollouts[key] == nil {
-				h.artifactRollouts[key] = &hubArtifactRollout{text: r.Notice, expires: r.At.Add(artifactRolloutRetention), delivered: map[string]bool{}}
+			if h.artifactRolloutSeen == nil {
+				h.artifactRolloutSeen = make(map[hubArtifactRolloutKey]bool)
+			}
+			if h.artifactRolloutSeen[key] {
+				continue
+			}
+			h.artifactRolloutSeen[key] = true
+			if h.now().UTC().Before(r.At.Add(artifactRolloutRetention)) {
+				if h.artifactRollouts == nil {
+					h.artifactRollouts = make(map[hubArtifactRolloutKey]*hubArtifactRollout)
+				}
+				h.artifactRollouts[key] = &hubArtifactRollout{text: r.Notice, installed: r.At, previous: r.Previous, delivered: map[string]bool{}}
 			}
 		}
 	}
 }
 
-func (h *HubServer) startArtifactPass() {
+func (h *HubServer) startArtifactPass(order bool) {
 	h.mu.Lock()
-	active := len(h.artifactTargets) > 0 || len(h.artifactRollouts) > 0
+	active := order && len(h.artifactTargets) > 0 || len(h.artifactRollouts) > 0
 	h.mu.Unlock()
 	if !active || h.closeCtx.Err() != nil || !h.artifactPassMu.TryLock() {
 		return
@@ -75,7 +91,9 @@ func (h *HubServer) startArtifactPass() {
 	go func() {
 		defer h.artifactPassMu.Unlock()
 		if h.closeCtx.Err() == nil {
-			h.orderArtifacts()
+			if order {
+				h.orderArtifacts()
+			}
 			h.deliverArtifactRollouts()
 		}
 	}()
@@ -170,38 +188,59 @@ func (h *HubServer) deliverArtifactRollouts() {
 	if h.inbox == nil {
 		return
 	}
-	lanes := map[string]bool{}
-	policy := h.inbox.policy
-	for _, lane := range policy.Relay.DesignLanes {
-		if !strings.ContainsAny(lane, "*?[") && policy.designLane(lane) {
-			lanes[lane] = true
-		}
-	}
-	for lane := range h.inboxWakeRoutes() {
-		if policy.designLane(lane) {
-			lanes[lane] = true
-		}
-	}
 	h.mu.Lock()
-	now := h.now().UTC()
-	for key, rollout := range h.artifactRollouts {
-		if !now.Before(rollout.expires) {
-			delete(h.artifactRollouts, key)
-		}
-	}
 	pending := maps.Clone(h.artifactRollouts)
 	h.mu.Unlock()
-	for key, rollout := range pending {
-		if rollout.delivered == nil {
-			continue
+	keys := slices.Collect(maps.Keys(pending))
+	slices.SortFunc(keys, func(a, b hubArtifactRolloutKey) int {
+		if order := pending[a].installed.Compare(pending[b].installed); order != 0 {
+			return order
 		}
-		if rollout.recipients == nil {
-			rollout.recipients = slices.Sorted(maps.Keys(lanes))
+		if order := cmp.Compare(a.name, b.name); order != 0 {
+			return order
 		}
-		for _, lane := range rollout.recipients {
-			if rollout.delivered[lane] {
+		return cmp.Compare(a.head, b.head)
+	})
+	for _, key := range keys {
+		rollout := pending[key]
+		if h.deliverArtifactRollout(key, rollout) {
+			h.mu.Lock()
+			delete(h.artifactRollouts, key)
+			h.mu.Unlock()
+		}
+	}
+}
+
+// The artifact pass owns recipient state. Refresh routes after each batch so
+// a registration during a delivery is included before settling the rollout.
+func (h *HubServer) deliverArtifactRollout(key hubArtifactRolloutKey, rollout *hubArtifactRollout) bool {
+	attempted := make(map[string]bool)
+	delivery := hubArtifactDelivery{head: key.head, previous: rollout.previous, installed: rollout.installed}
+	expires := rollout.installed.Add(artifactRolloutRetention)
+	for {
+		for lane := range h.inboxWakeRoutes() {
+			if _, known := rollout.delivered[lane]; !known && h.inbox.policy.designLane(lane) {
+				rollout.delivered[lane] = false
+			}
+		}
+		if !h.now().UTC().Before(expires) {
+			return true
+		}
+		sent := false
+		for _, lane := range slices.Sorted(maps.Keys(rollout.delivered)) {
+			if rollout.delivered[lane] || attempted[lane] {
 				continue
 			}
+			if !h.now().UTC().Before(expires) {
+				return true
+			}
+			attempted[lane] = true
+			laneKey := hubArtifactLaneKey{key.name, lane}
+			if h.supersededArtifactDelivery(laneKey, delivery) {
+				rollout.delivered[lane] = true
+				continue
+			}
+			sent = true
 			id := key.name + "-rollout-" + utf8PrefixWithin(key.head, 7) + "-" + lane
 			event := hubJobEventPayload{EventID: id, JobID: laneEventTransportID(lane, id), OwnerLane: lane, NotifyType: "order", Text: rollout.text, Host: "hub", Epoch: 1}
 			if h.artifactNotify != nil {
@@ -209,13 +248,47 @@ func (h *HubServer) deliverArtifactRollouts() {
 			} else {
 				rollout.delivered[lane] = h.relayLaneEventContext(h.closeCtx, event, nil).ID != 0
 			}
+			if rollout.delivered[lane] {
+				if h.artifactLatestDelivery == nil {
+					h.artifactLatestDelivery = make(map[hubArtifactLaneKey]hubArtifactDelivery)
+				}
+				h.artifactLatestDelivery[laneKey] = delivery
+			}
 		}
-		if !slices.ContainsFunc(rollout.recipients, func(lane string) bool { return !rollout.delivered[lane] }) {
-			rollout.text = ""
-			rollout.delivered = nil
-			rollout.recipients = nil
+		if !sent {
+			for _, delivered := range rollout.delivered {
+				if !delivered {
+					return false
+				}
+			}
+			return len(rollout.delivered) != 0
 		}
 	}
+}
+
+func (h *HubServer) supersededArtifactDelivery(key hubArtifactLaneKey, next hubArtifactDelivery) bool {
+	latest, ok := h.artifactLatestDelivery[key]
+	if !ok {
+		return false
+	}
+	if latest.head == next.head || latest.previous == next.head {
+		return true
+	}
+	if next.previous == latest.head {
+		return false
+	}
+	// Install times can arrive out of order across nodes. Prefer the hub's
+	// observed order of targets when it knows both heads.
+	h.mu.Lock()
+	var nextRank, latestRank uint64
+	if target := h.artifactTargets[key.name]; target != nil {
+		nextRank, latestRank = target.seen[next.head], target.seen[latest.head]
+	}
+	h.mu.Unlock()
+	if nextRank != 0 && latestRank != 0 {
+		return nextRank < latestRank
+	}
+	return next.installed.Before(latest.installed)
 }
 
 const artifactOrderBudget = 130 * time.Minute

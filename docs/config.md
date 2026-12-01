@@ -2201,9 +2201,25 @@ The hub orders installs on nodes that advertise support and report the
 artifact. The node requires a clean checkout on the configured branch and
 a fast-forward from the current head. A failed or timed-out post-install
 rewinds to the previous head and reruns the same command there. The
-report carries the installer and rollback exit codes. The hub sends a
-rollout notice to design lanes when the first node reports a new
-installation.
+report carries the installer and rollback exit codes.
+
+Before the fast-forward, the node saves an install intent in
+`$XDG_STATE_HOME/panewire/artifact-intents` (by default under
+`~/.local/state`). At startup, the target head makes the node rerun
+post-install and report `recovered` on success. A failure follows the
+same rollback procedure and reports `rolled_back` when the checkout
+returns to the previous head. An interrupted rollback resumes from the
+saved intent. If the fast-forward never happened, the node clears the
+intent without an install report. An unexpected head is left in place
+and reported as `refused:unexpected_head`.
+
+The first installed or recovered report for a head starts a rollout
+notice for registered design lanes. The notice remains owed for up to
+24 hours from the install, including when no lanes are registered. Lanes
+that register while delivery is still pending are included. Once all
+recipients have been settled, later registrations do not reopen the
+rollout. Each lane gets one notice per head and skips heads older than
+its newest delivered notice.
 
 On the hub's hosts.toml, pause new orders without pausing reports:
 

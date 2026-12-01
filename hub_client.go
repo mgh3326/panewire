@@ -603,6 +603,7 @@ func (client *HubClient) Run(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	client.recoverArtifactInstalls(ctx)
 	client.startSpawnRecovery(ctx, processStart)
 	go client.runCreditRejectionRecovery(ctx)
 	go client.runLaneReconcile(ctx)

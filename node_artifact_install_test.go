@@ -2,8 +2,10 @@ package panewire
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/coder/websocket"
 	"github.com/mgh3326/panewire/internal/fleet"
 )
 
@@ -23,6 +26,7 @@ type artifactFixture struct {
 func newArtifactFixture(t *testing.T) *artifactFixture {
 	t.Helper()
 	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", dir)
 	f := &artifactFixture{t: t, origin: filepath.Join(dir, "origin"), clone: filepath.Join(dir, "clone"), client: &HubClient{now: time.Now}}
 	if err := os.Mkdir(f.origin, 0700); err != nil {
 		t.Fatal(err)
@@ -118,8 +122,22 @@ func TestArtifactI3FastForward(t *testing.T) {
 		f := newArtifactFixture(t)
 		f.write(f.origin, "new", "next")
 		head := f.commit("next")
+		hooks := filepath.Join(f.clone, ".git", "hooks")
+		f.git(f.clone, "config", "core.hooksPath", hooks)
+		hook := filepath.Join(hooks, "post-merge")
+		if err := os.WriteFile(hook, []byte("#!/bin/sh\ncp \"$XDG_STATE_HOME/panewire/artifact-intents/rstack.json\" \"$XDG_STATE_HOME/intent-at-merge\"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
 		if got := f.install(head); got.State != "installed" || f.git(f.clone, "rev-parse", "HEAD") != head {
 			t.Fatalf("install: %+v", got)
+		}
+		data, err := os.ReadFile(filepath.Join(os.Getenv("XDG_STATE_HOME"), "intent-at-merge"))
+		var intent artifactInstallIntent
+		if err != nil || json.Unmarshal(data, &intent) != nil || intent.Artifact != "rstack" || intent.Previous != f.previous || intent.Target != head {
+			t.Fatalf("intent at merge: %s (%v)", data, err)
+		}
+		if _, err := os.Stat(artifactIntentPath(panewireStateDir(), "rstack")); !os.IsNotExist(err) {
+			t.Fatalf("completed install intent: %v", err)
 		}
 	})
 	t.Run("divergent", func(t *testing.T) {
@@ -183,5 +201,96 @@ func TestArtifactI9KeepsCommandOutputOffWire(t *testing.T) {
 	got := f.install(head)
 	if len(got.Notice) > 1024 || !utf8.ValidString(got.Notice) {
 		t.Fatalf("unbounded or invalid notice: %q", got.Notice)
+	}
+}
+
+func TestArtifactStartupRecoversInstallIntent(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, marker           string
+		fastForward, fail, unexpected bool
+		interruptedRollback           bool
+	}{
+		{name: "after_fast_forward", state: "recovered", marker: "target\n", fastForward: true},
+		{name: "failed_post_install", state: "rolled_back", marker: "previous\n", fastForward: true, fail: true},
+		{name: "before_fast_forward"},
+		{name: "interrupted_rollback", state: "rolled_back", marker: "previous\n", interruptedRollback: true},
+		{name: "unexpected_head", state: "refused:unexpected_head", unexpected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newArtifactFixture(t)
+			script := "echo target > installed\n"
+			if tc.fail {
+				script = "exit 7\n"
+			}
+			f.write(f.origin, "install.sh", script)
+			target := f.commit("target")
+			f.git(f.clone, "fetch", "origin", "main")
+			intent := fmt.Sprintf(`{"artifact":"rstack","previous":"%s","target":"%s"}`, f.previous, target)
+			if tc.interruptedRollback {
+				intent = fmt.Sprintf(`{"artifact":"rstack","previous":"%s","target":"%s","install_rc":7}`, f.previous, target)
+			}
+			intentDir := filepath.Join(panewireStateDir(), "artifact-intents")
+			f.write(intentDir, "rstack.json", intent)
+			wantHead := f.previous
+			if tc.fastForward {
+				f.git(f.clone, "merge", "--ff-only", target)
+				wantHead = target
+				if tc.fail {
+					wantHead = f.previous
+				}
+			}
+			if tc.unexpected {
+				f.git(f.clone, "commit", "--allow-empty", "-m", "local")
+				wantHead = f.git(f.clone, "rev-parse", "HEAD")
+				f.write(f.clone, "local", "keep")
+			}
+			artifactHostsConfig(t, "")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var reports []artifactReport
+			dialed := false
+			restarted, err := NewHubClient(HubClientConfig{
+				URL: "ws://127.0.0.1:1", AllowInsecureForTests: true, MachineID: "machine-a", Token: "test-token",
+				SpawnConfigPath: filepath.Join(t.TempDir(), "missing.json"),
+				Dial: func(context.Context, string, *websocket.DialOptions) (*websocket.Conn, *http.Response, error) {
+					dialed = true
+					reports = f.client.artifactReports()
+					cancel()
+					return nil, nil, context.Canceled
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec := f.client.artifacts["rstack"].spec
+			f.client = restarted
+			restarted.initArtifacts(map[string]fleet.ArtifactInstall{"rstack": spec})
+			restarted.Run(ctx)
+			if !dialed {
+				t.Fatal("startup did not reach the fake hub")
+			}
+			if tc.state != "" {
+				if len(reports) != 1 || reports[0].State != tc.state || reports[0].InstalledHead != wantHead || !validArtifactReport(reports[0]) {
+					t.Fatalf("startup reports %+v, want %s at %s", reports, tc.state, wantHead)
+				}
+			} else if len(reports) != 0 && (len(reports) != 1 || reports[0].State != "ready") {
+				t.Fatalf("startup reported an install that did not start: %+v", reports)
+			}
+			if got := f.git(f.clone, "rev-parse", "HEAD"); got != wantHead {
+				t.Fatalf("checkout HEAD %s, want %s", got, wantHead)
+			}
+			if marker, err := os.ReadFile(filepath.Join(f.clone, "installed")); tc.marker == "" && !os.IsNotExist(err) || tc.marker != "" && (err != nil || string(marker) != tc.marker) {
+				t.Fatalf("install marker %q (%v), want %q", marker, err, tc.marker)
+			}
+			contents, err := os.ReadFile(filepath.Join(intentDir, "rstack.json"))
+			if tc.unexpected {
+				local, localErr := os.ReadFile(filepath.Join(f.clone, "local"))
+				if err != nil || string(contents) != intent || localErr != nil || string(local) != "keep" {
+					t.Fatalf("unexpected HEAD changed intent or local work: %q (%v), %q (%v)", contents, err, local, localErr)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("intent was not cleared: %q (%v)", contents, err)
+			}
+		})
 	}
 }

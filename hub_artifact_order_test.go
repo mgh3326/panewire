@@ -277,3 +277,128 @@ func TestArtifactStatusShowsFailedRollback(t *testing.T) {
 		t.Fatal(out.String())
 	}
 }
+
+func TestArtifactRolloutOwedUntilReceiversArrive(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		delay time.Duration
+		want  string
+	}{
+		{"within", 23 * time.Hour, "alpha-design"},
+		{"expired", 24*time.Hour + time.Second, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _, _ := spawnNotifyHubLanes(t, "")
+			now := h.now().UTC()
+			h.now = func() time.Time { return now }
+			var lanes []string
+			h.artifactNotify = func(event hubJobEventPayload) bool {
+				lanes = append(lanes, event.OwnerLane)
+				return true
+			}
+			h.mu.Lock()
+			h.observeArtifactsLocked(&hubNodeRecord{}, []artifactReport{{Artifact: "rstack", State: "installed", InstalledHead: strings.Repeat("a", 40), At: now}})
+			h.mu.Unlock()
+			h.deliverArtifactRollouts()
+			now = now.Add(tc.delay)
+			h.reportRelayPath = r20LanesFile(t, `{"lanes":{"alpha-design":{"machine":"machine-b","pane":"w1:p1"}}}`)
+			h.deliverArtifactRollouts()
+			h.deliverArtifactRollouts()
+			if got := strings.Join(lanes, ","); got != tc.want {
+				t.Fatalf("delivered to %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestArtifactRolloutIncludesLaneRegisteredDuringDelivery(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "", "alpha-design")
+	var lanes []string
+	h.artifactNotify = func(event hubJobEventPayload) bool {
+		lanes = append(lanes, event.OwnerLane)
+		if event.OwnerLane == "alpha-design" {
+			h.reportRelayPath = r20LanesFile(t, `{"lanes":{"alpha-design":{"machine":"machine-b","pane":"w1:p1"},"beta-design":{"machine":"machine-b","pane":"w1:p2"}}}`)
+		}
+		return true
+	}
+	h.mu.Lock()
+	h.observeArtifactsLocked(&hubNodeRecord{}, []artifactReport{{Artifact: "rstack", State: "installed", InstalledHead: strings.Repeat("a", 40), At: h.now().UTC()}})
+	h.mu.Unlock()
+	h.deliverArtifactRollouts()
+	h.deliverArtifactRollouts()
+	if got := strings.Join(lanes, ","); got != "alpha-design,beta-design" {
+		t.Fatalf("delivered to %q, want alpha-design,beta-design", got)
+	}
+}
+
+func TestArtifactRolloutSuppressesOlderHead(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "", "alpha-design")
+	now := h.now().UTC()
+	newer, older := strings.Repeat("b", 40), strings.Repeat("a", 40)
+	middle := strings.Repeat("c", 40)
+	var ids []string
+	h.artifactNotify = func(event hubJobEventPayload) bool {
+		ids = append(ids, event.EventID)
+		return true
+	}
+	observe := func(report artifactReport) {
+		h.mu.Lock()
+		h.observeArtifactsLocked(&hubNodeRecord{}, []artifactReport{report})
+		h.mu.Unlock()
+	}
+	observe(artifactReport{Artifact: "rstack", RemoteHead: older})
+	observe(artifactReport{Artifact: "rstack", RemoteHead: middle})
+	observe(artifactReport{Artifact: "rstack", RemoteHead: newer})
+	observe(artifactReport{Artifact: "rstack", State: "installed", InstalledHead: newer, Previous: middle, At: now.Add(-time.Minute)})
+	h.deliverArtifactRollouts()
+	// An older order can finish late on a different node.
+	observe(artifactReport{Artifact: "rstack", State: "installed", InstalledHead: older, At: now})
+	h.deliverArtifactRollouts()
+	if got := strings.Join(ids, ","); got != "rstack-rollout-bbbbbbb-alpha-design" {
+		t.Fatalf("delivered %q, want only the newer head", got)
+	}
+}
+
+func TestArtifactOrderRejectsMalformedNetworkResults(t *testing.T) {
+	artifactHostsConfig(t, "")
+	f := newArtifactFixture(t)
+	f.write(f.origin, "release", "new")
+	head := f.commit("new")
+	f.client.probeArtifacts(t.Context())
+	h, server := t14Hub(t)
+	t.Cleanup(func() { h.Close() })
+	conn := t14Node(t, h, server, false)
+	if err := wsjson.Write(t.Context(), conn, map[string]any{"type": "hello", "machine_id": "machine-a", "version": "test", "accepting": false, "capabilities": []string{artifactInstallCapability}}); err != nil {
+		t.Fatal(err)
+	}
+	sendArtifactHeartbeat(t, conn, f.client)
+	command := nodeCommandRead(t, conn)
+	valid := artifactReport{Artifact: "rstack", InstalledHead: head, Previous: f.previous, State: "installed", Notice: "valid notice", At: h.now().UTC()}
+	var id string
+	if err := json.Unmarshal(command["request_id"], &id); err != nil {
+		t.Fatal(err)
+	}
+	before := h.UnknownMessageCount()
+	for i, mutate := range []func(*artifactReport){
+		func(r *artifactReport) { r.Artifact = "another-artifact" },
+		func(r *artifactReport) { r.InstalledHead = strings.Repeat("z", 40) },
+		func(r *artifactReport) { r.State = "unknown" },
+	} {
+		report := valid
+		mutate(&report)
+		nodeCommandReplyTo(t, conn, command, map[string]any{"result": report})
+		counted := waitUntil(time.Second, func() bool { return h.UnknownMessageCount() == before+uint64(i+1) })
+		h.mu.Lock()
+		order := h.artifactOrders[hubArtifactOrderKey{"machine-a", "rstack"}]
+		reports := h.nodes["machine-a"].artifactReports
+		unchanged := len(reports) == 1 && reports[0].InstalledHead == f.previous && h.nodeCommands[id] != nil && order.inFlight && len(h.artifactRollouts) == 0
+		h.mu.Unlock()
+		if !counted || !unchanged {
+			t.Fatalf("invalid result %d changed command or artifact state (refused=%v, unchanged=%v)", i, counted, unchanged)
+		}
+	}
+	nodeCommandReplyTo(t, conn, command, map[string]any{"result": valid})
+	eventually(t, time.Second, "valid response updates installed head", func() bool {
+		return h.Nodes()[0].Artifacts["rstack"] == head
+	})
+}
