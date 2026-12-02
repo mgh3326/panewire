@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -157,4 +158,41 @@ func releaseLockChild(t *testing.T, role, root string) {
 	}
 	_, _ = fmt.Fprintln(ackOutput, "armed")
 	<-ctx.Done()
+}
+
+// A terminal receipt is reported only once the journal record that backs it is
+// durable. The daemon settles an attempt it could not hand off, and when the
+// release directory cannot be synced it answers "preparing" - never a sealed
+// deferral a reboot could undo - until a later STATUS finds the directory
+// durable.
+func TestReleaseHandoffSealsNothingWhileTheJournalDirectoryIsNotDurable(t *testing.T) {
+	const fixture = "PANEWIRE_TEST_RELEASE_HANDOFF_SYNC_FIXTURE"
+	const faultDir = "PANEWIRE_TEST_RELEASE_HANDOFF_SYNC_FAIL_DIR"
+	if os.Getenv(fixture) == "" {
+		runReleaseTestOverlay(t, "node_artifact_export.go", []string{fixture + "=1"}, func(code string) string {
+			const entry = "func syncArtifactDirectory(dir string) error {\n"
+			if strings.Count(code, entry) != 1 {
+				t.Fatal("could not inject directory sync failure")
+			}
+			code = strings.Replace(code, "import (", "import (\n\t\"syscall\"", 1)
+			return strings.Replace(code, entry, entry+"\tif os.Getenv(\""+faultDir+"\") == dir { return syscall.EIO }\n", 1)
+		})
+		return
+	}
+	w := newReleaseHandoffWorld(t)
+	t.Setenv(nodeReleaseConfigEnv, w.profile)
+	// With no supervisor binary the daemon settles the attempt itself.
+	if err := os.Remove(filepath.Join(w.root, "supervisor")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(faultDir, w.store.releaseDir())
+	result, handled := w.client().beginReleaseHandoff(t.Context(), w.store, w.intent, nil)
+	if !handled || result.Receipt.Sealed || result.State != "preparing" {
+		t.Fatalf("handoff reported %+v while the journal directory was not durable", result)
+	}
+	t.Setenv(faultDir, "")
+	got := w.grant(t)
+	if !got.Receipt.Sealed || got.Receipt.Event != "node.release.deferred" {
+		t.Fatalf("GRANT after the directory became durable = %+v", got)
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -208,8 +209,12 @@ func TestReleaseObserveRecordsExactProcessSet(t *testing.T) {
 // Restart dispatches one command per systemd scope and one per launchd label,
 // so PartOf dependents restart together, and never reports success itself.
 func TestReleaseRestartDispatchesScopedCommandsAndReturnsNothing(t *testing.T) {
+	// Restart runs one command per scope at the same time.
+	var mu sync.Mutex
 	var calls []string
 	services := enrolledReleaseServices{runner: func(_ context.Context, binary string, args ...string) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
 		calls = append(calls, binary+" "+strings.Join(args, " "))
 		return nil, errors.New("manager reply lost after accepting restart")
 	}}

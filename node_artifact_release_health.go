@@ -300,8 +300,7 @@ func (s enrolledReleaseServices) Observe(ctx context.Context, intent releaseHost
 			return releaseHealthUnproven
 		}
 		expected = filepath.Join(s.store.root, link)
-		digest, size, err := releaseExecutableDigest(ctx, expected)
-		if err != nil || digest != intent.Predecessor.Digest || size != intent.Predecessor.Size {
+		if !s.store.releaseFileMatches(ctx, link, intent.Predecessor) {
 			return releaseHealthUnproven
 		}
 	}

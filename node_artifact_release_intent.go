@@ -234,8 +234,9 @@ func (s *releaseArtifactStore) switchReleaseSelector(ctx context.Context, intent
 		if err := verifyReleaseArtifactFile(s.stagedPredecessorPath(intent), intent.Predecessor); err != nil {
 			return errors.New("staged release predecessor cannot be verified")
 		}
-		digest, size, err := releaseExecutableDigest(ctx, filepath.Join(s.root, link))
-		if err != nil || digest != intent.Predecessor.Digest || size != intent.Predecessor.Size {
+		if !s.releaseFileMatches(ctx, link, intent.Predecessor) {
+			// The original is gone, changed, no longer executable or not a
+			// regular file: restore the verified staged copy instead.
 			link = s.stagedPredecessorLink(intent)
 		}
 	}
@@ -253,4 +254,31 @@ func (s *releaseArtifactStore) switchReleaseSelector(ctx context.Context, intent
 		return err
 	}
 	return syncArtifactDirectory(s.root)
+}
+
+// releaseFileMatches reports whether the entry at path, relative to the store
+// root, is still the executable the record names: a regular file, with an
+// execute bit, of the recorded size and digest. It opens the entry without
+// following a link or waiting for a writer, so a special file in its place
+// answers false at once instead of blocking a rollback.
+func (s *releaseArtifactStore) releaseFileMatches(ctx context.Context, path string, record releaseArtifactRecord) bool {
+	root, err := os.OpenRoot(s.root)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	file, err := root.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0100 == 0 || info.Size() != record.Size {
+		return false
+	}
+	hash := sha256.New()
+	if _, err := io.CopyN(hash, &releaseContextReader{ctx: ctx, reader: file}, info.Size()); err != nil {
+		return false
+	}
+	return hex.EncodeToString(hash.Sum(nil)) == record.Digest
 }

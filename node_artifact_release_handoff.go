@@ -49,6 +49,8 @@ func (client *HubClient) grantStagedRelease(ctx context.Context, store *releaseA
 // boundary to stop the daemon at a named point; production passes nil.
 func (client *HubClient) beginReleaseHandoff(ctx context.Context, store *releaseArtifactStore, intent releaseHostIntent, boundary func(string)) (releaseCommandResult, bool) {
 	pending := client.releaseIntentResult(intent)
+	// waiting answers when no journal record can be reported: the hub asks again.
+	waiting := releaseWireResult(intent.Grant, "preparing", "", "", 0, false)
 	config, err := loadNodeReleaseEnrollment()
 	if err != nil || !config.Accept || config.Store != store.root || !slices.Equal(config.Services, intent.Services) {
 		return pending, false
@@ -70,7 +72,7 @@ func (client *HubClient) beginReleaseHandoff(ctx context.Context, store *release
 		return pending, true
 	}
 	if latest.Phase != releaseStaged {
-		return client.releaseIntentResult(*latest), true
+		return client.durableReleaseResult(store, *latest, waiting), true
 	}
 	intent = *latest
 	census := client.releaseCensus(ctx, config, intent.ReviewWaitFrom)
@@ -94,13 +96,26 @@ func (client *HubClient) beginReleaseHandoff(ctx context.Context, store *release
 		supervisor := releaseSupervisor{store: store}
 		step := releaseRecoveryStep{Phase: releaseTerminal, Action: releaseCancel, Event: "node.release.deferred"}
 		if store.selectorState(intent) == releaseSelectorPrevious && supervisor.checkpoint(&intent, step) == nil {
-			return client.releaseIntentResult(intent), true
+			return client.durableReleaseResult(store, intent, waiting), true
 		}
 	}
+	// Report only what the journal holds: a failed checkpoint leaves the
+	// in-memory intent ahead of the disk, so it is never the source.
 	if updated, err := store.hostIntent(); err == nil && updated != nil && updated.Grant == intent.Grant {
-		return client.releaseIntentResult(*updated), true
+		return client.durableReleaseResult(store, *updated, waiting), true
 	}
-	return client.releaseIntentResult(intent), true
+	return waiting, true
+}
+
+// durableReleaseResult reports an intent read back from the journal. A
+// terminal record becomes a sealed receipt only once the release directory
+// is durable, as a replay does: a rename that a reboot can still undo is
+// never reported as settled.
+func (client *HubClient) durableReleaseResult(store *releaseArtifactStore, intent releaseHostIntent, waiting releaseCommandResult) releaseCommandResult {
+	if intent.Phase == releaseTerminal && syncArtifactDirectory(store.releaseDir()) != nil {
+		return waiting
+	}
+	return client.releaseIntentResult(intent)
 }
 
 // startReleaseSupervisor starts the supervisor with the host lock and an
