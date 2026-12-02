@@ -45,17 +45,25 @@ func TestPromptQueuedBannerFromBeforeTheSendIsNotArrivalProof_hk4810(t *testing.
 	fixture := newHerdrFixture(t, promptFixtureSchema(false))
 	defer fixture.Close()
 	const queued = "assistant is working\nPress up to edit queued messages\n"
+	reads := 0
 	fixture.On("agent.list", func() any {
 		return map[string]any{"agents": []any{map[string]any{"agent": "orch", "name": "orch", "label": "orch", "harness": "claude", "pane_id": "p1", "workspace_id": "w1", "cwd": "/work", "revision": 10, "agent_status": "working"}}}
 	})
 	fixture.On("agent.read", func() any {
+		reads++
+		if reads == 3 {
+			// The first two reads are preflight and post-send. Closing on the
+			// next read ends the fake exchange after the unchanged old banner
+			// was classified, without making the test wait for its CLI timeout.
+			fixture.Close()
+		}
 		return map[string]any{"text": queued, "revision": 10}
 	})
 	fixture.On("agent.prompt", func() any { return map[string]any{"accepted": true} })
 	d, _ := startPromptDaemon(t, fixture)
 	defer d.Stop()
 
-	if got := panewire.RunCLI([]string{"prompt", "--from", "sender", "--to", "orch", "--file", promptFile(t), "--timeout", "300ms"}, panewire.CLIConfig{SocketPath: dSocket(d)}); got != panewire.ExitDeliveryFailure {
+	if got := panewire.RunCLI([]string{"prompt", "--from", "sender", "--to", "orch", "--file", promptFile(t), "--timeout", "5s"}, panewire.CLIConfig{SocketPath: dSocket(d)}); got != panewire.ExitDeliveryFailure {
 		t.Fatalf("pre-existing queue banner exit=%d want %d", got, panewire.ExitDeliveryFailure)
 	}
 }
