@@ -2,6 +2,7 @@ package panewire
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -165,11 +166,38 @@ func TestEscalateAuthorWithdrawKeepsFreshRoleFree(t *testing.T) {
 	}
 }
 
-func TestEscalateAuthorWithdrawFencesActivationAcrossHubs(t *testing.T) {
-	f := newLadderCloseFixture(t, "pw-task-withdraw-shared", true)
-	f.stageBoundLiveSuccessor(t)
-	f.fenceAnswer = nodeLadderClosed
-	f.explicitRebind = true
+func TestEscalateAuthorWithdrawRetainsAmbiguousLegacyRole(t *testing.T) {
+	f := newEscalateChainFixture(t, "pw-task-withdraw-legacy-q1", "pw-task-withdraw-legacy", handoverFixtureRequest)
+	f.stageUnboundSuccessor(t, f.hub.now())
+	store := f.hub.inbox.store
+	stage, err := store.latestLadderSpawnForJob(t.Context(), f.job+"-l1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage.Request.LadderStep.RoleFrom = nil
+	payload, err := json.Marshal(stage.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(t.Context(), `UPDATE spawn_operations SET payload=? WHERE request_id=?`, string(payload), stage.Request.RequestID); err != nil {
+		t.Fatal(err)
+	}
+	request := f.request()
+	request.WithdrawReason = "pr_closed"
+	got := f.postEscalateAuthor(t, request, t14OperatorToken, http.StatusServiceUnavailable)
+	if !strings.Contains(got.Reason, "role transfer") {
+		t.Fatalf("withdrawal must name the unresolved role transfer: %+v", got)
+	}
+	if _, job, _, err := store.spawnRoleOwner(t.Context(), "42:implementer"); err != nil || job != stage.Job {
+		t.Fatalf("the stage must retain its role until explicit resolution: %q, %v", job, err)
+	}
+	if withdrawn, err := store.ladderWithdrawn(t.Context(), request); err != nil || withdrawn {
+		t.Fatalf("an unresolved withdrawal must leave no committed notice: %v, %v", withdrawn, err)
+	}
+}
+
+func (f *escalateFixture) newWithdrawalPeer(t *testing.T) (*HubServer, string) {
+	t.Helper()
 	peer, err := NewHubServer(HubServerConfig{
 		Tokens:         map[string]string{"operator": t14OperatorToken},
 		InboxStorePath: f.storePath,
@@ -182,6 +210,15 @@ func TestEscalateAuthorWithdrawFencesActivationAcrossHubs(t *testing.T) {
 	peer.spawnNewApp = f.hub.spawnNewApp
 	server := httptest.NewServer(peer.Handler())
 	t.Cleanup(server.Close)
+	return peer, server.URL + "/v1/jobs/escalate-author"
+}
+
+func TestEscalateAuthorWithdrawFencesActivationAcrossHubs(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-task-withdraw-shared", true)
+	f.stageBoundLiveSuccessor(t)
+	f.fenceAnswer = nodeLadderClosed
+	f.explicitRebind = true
+	_, peerURL := f.newWithdrawalPeer(t)
 	pause, reached, release := pauseLadderCall()
 	defer release()
 	f.hub.ladderBeforeTaskCheck = pause
@@ -195,7 +232,7 @@ func TestEscalateAuthorWithdrawFencesActivationAcrossHubs(t *testing.T) {
 	escalating := f.startEscalateAuthor(t, request)
 	awaitLadderBarrier(t, reached, "the final task check before acceptance")
 	request.WithdrawReason = "pr_merged"
-	status, _, raw := t14HTTP(t, "POST", server.URL+"/v1/jobs/escalate-author", t14OperatorToken, request)
+	status, _, raw := t14HTTP(t, "POST", peerURL, t14OperatorToken, request)
 	var result hubEscalateAuthorResult
 	if err := json.Unmarshal(raw, &result); err != nil || status != http.StatusOK || result.Code != "bound" {
 		t.Fatalf("peer withdrawal: HTTP %d %s (%v)", status, raw, err)
@@ -206,6 +243,168 @@ func TestEscalateAuthorWithdrawFencesActivationAcrossHubs(t *testing.T) {
 		t.Fatalf("settlement after peer withdrawal: HTTP %d %s (%v)", got.status, got.body, err)
 	}
 	f.assertWithdrawnLadderStep(t, request, "")
+}
+
+func TestEscalateAuthorWithdrawNewerOwedRoundFencesOlderStage(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-task-withdraw-older-owed", true)
+	f.answer = nodeLadderClosed
+	f.hub.mu.Lock()
+	f.hub.nodes["machine-a"].capabilities[hubCapabilityLadderDeadline] = true
+	f.hub.nodes["machine-a"].capabilities[hubCapabilityLadderRecovery] = true
+	f.hub.mu.Unlock()
+	older := f.request()
+	f.update(func() { f.paneStatus = "working" })
+	if got := f.postEscalateAuthor(t, older, t14OperatorToken, http.StatusOK); got.Code != deferredCode {
+		t.Fatalf("want deferred, got %+v", got)
+	}
+	f.update(func() { f.paneStatus = "" })
+	peer, peerURL := f.newWithdrawalPeer(t)
+	beforeOldStep, oldStep, releaseOldStep := pauseLadderCall()
+	beforeNewStep, newStep, releaseNewStep := pauseLadderCall()
+	beforeBind, binding, releaseBind := pauseLadderCall()
+	defer releaseOldStep()
+	defer releaseNewStep()
+	defer releaseBind()
+	f.hub.ladderBeforeStep = beforeOldStep
+	f.hub.ladderBeforeBind = beforeBind
+	peer.ladderBeforeStep = beforeNewStep
+	runningOld := f.startEscalateAuthor(t, older)
+	awaitLadderBarrier(t, oldStep, "old owed step")
+	newer := older
+	newer.Round++
+	runningNew := t14HTTPAsync(t, "POST", peerURL, t14OperatorToken, newer)
+	awaitLadderBarrier(t, newStep, "new owed step")
+	if row, found := f.owed(t); !found || row.Round != newer.Round {
+		t.Fatalf("the newer round must own the owed row: %+v, %v", row, found)
+	}
+	releaseOldStep()
+	var finishedOld bool
+	select {
+	case <-binding:
+	case got := <-runningOld:
+		finishedOld = true
+		var result hubEscalateAuthorResult
+		if err := json.Unmarshal(got.body, &result); err != nil || got.status != http.StatusOK || result.Code != "pending" {
+			t.Fatalf("old step after the owed move: HTTP %d %s (%v)", got.status, got.body, err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("old step did not return or reach the binding barrier")
+	}
+	newer.WithdrawReason = "pr_closed"
+	got := t14Result(t, t14HTTPAsync(t, "POST", peerURL, t14OperatorToken, newer))
+	var result hubEscalateAuthorResult
+	if err := json.Unmarshal(got.body, &result); err != nil || got.status != http.StatusOK || result.Code != "withdrawn" {
+		t.Fatalf("withdrawing the newer round: HTTP %d %s (%v)", got.status, got.body, err)
+	}
+	releaseBind()
+	if !finishedOld {
+		t14Result(t, runningOld)
+	}
+	releaseNewStep()
+	t14Result(t, runningNew)
+	f.assertPausedStepWithdrawn(t, newer)
+}
+
+func TestEscalateAuthorWithdrawOwedMoveKeepsAnAlreadyClaimedStage(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-withdraw-claim-wins", true)
+	f.hub.mu.Lock()
+	f.hub.nodes["machine-a"].capabilities[hubCapabilityLadderDeadline] = true
+	f.hub.nodes["machine-a"].capabilities[hubCapabilityLadderRecovery] = true
+	f.hub.mu.Unlock()
+	older := f.request()
+	f.update(func() { f.paneStatus = "working" })
+	if got := f.postEscalateAuthor(t, older, t14OperatorToken, http.StatusOK); got.Code != deferredCode {
+		t.Fatalf("want deferred, got %+v", got)
+	}
+	f.update(func() { f.paneStatus = "" })
+	peer, peerURL := f.newWithdrawalPeer(t)
+	beforeTask, checkingTask, releaseTask := pauseLadderCall()
+	beforeBind, binding, releaseBind := pauseLadderCall()
+	defer releaseTask()
+	defer releaseBind()
+	newApp := peer.spawnNewApp
+	peer.spawnNewApp = func(out, errout io.Writer) (*fleet.App, error) {
+		app, err := newApp(out, errout)
+		if err != nil {
+			return nil, err
+		}
+		taskState := app.TaskState
+		app.TaskState = func(ctx context.Context, task string) (fleet.TaskStatus, error) {
+			beforeTask()
+			return taskState(ctx, task)
+		}
+		return app, nil
+	}
+	f.hub.ladderBeforeBind = beforeBind
+	newer := older
+	newer.Round++
+	runningNew := t14HTTPAsync(t, "POST", peerURL, t14OperatorToken, newer)
+	awaitLadderBarrier(t, checkingTask, "newer round's task check")
+	runningOld := f.startEscalateAuthor(t, older)
+	awaitLadderBarrier(t, binding, "older round's staged claim")
+	releaseTask()
+	got := t14Result(t, runningNew)
+	var result hubEscalateAuthorResult
+	if err := json.Unmarshal(got.body, &result); err != nil || got.status != http.StatusOK || result.Code != "pending" {
+		t.Fatalf("newer move after the older claim: HTTP %d %s (%v)", got.status, got.body, err)
+	}
+	if row, found := f.owed(t); !found || row.Round != older.Round {
+		t.Fatalf("the owed row must remain attached to its stage: %+v, %v", row, found)
+	}
+	request := f.withdrawPausedEscalation(t)
+	releaseBind()
+	t14Result(t, runningOld)
+	f.assertPausedStepWithdrawn(t, request)
+}
+
+func TestEscalateAuthorWithdrawNewerOwedRoundRecoversExistingOlderStage(t *testing.T) {
+	for _, bound := range []bool{false, true} {
+		name := "unbound"
+		if bound {
+			name = "bound"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newLadderCloseFixture(t, "pw-withdraw-older-"+name, true)
+			clock := newDeferClock()
+			f.hub.now = clock.Now
+			f.update(func() { f.paneStatus = "working" })
+			request := f.request()
+			if got := f.postEscalateAuthor(t, request, t14OperatorToken, http.StatusOK); got.Code != deferredCode {
+				t.Fatalf("want deferred, got %+v", got)
+			}
+			if bound {
+				f.stageBoundLiveSuccessor(t)
+				f.fenceAnswer = nodeLadderClosed
+			} else {
+				f.stageUnboundSuccessor(t, clock.Now())
+			}
+			// Emulate a row left behind by a hub where the owed move and
+			// stage claim could each win on a different read.
+			request.Round++
+			payload, err := json.Marshal(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := f.hub.inbox.store
+			if _, err := store.db.ExecContext(t.Context(), `UPDATE ladder_deferred_steps SET round=?,request=? WHERE task_id=? AND pr=?`, request.Round, string(payload), request.Task, request.PR); err != nil {
+				t.Fatal(err)
+			}
+			f.take()
+			request.WithdrawReason = "pr_merged"
+			if bound {
+				f.withdrawLadderStep(t, request, "bound")
+				if ops := commandOps(f.take()); len(ops) != 0 {
+					t.Fatalf("withdraw sent node commands for an older bound close: %v", ops)
+				}
+				clock.Advance(25 * time.Hour)
+				f.hub.expireStagedLadderSteps(t.Context())
+				f.assertWithdrawnLadderStep(t, request, "")
+			} else {
+				f.withdrawLadderStep(t, request, "withdrawn")
+				f.assertPausedStepWithdrawn(t, request)
+			}
+		})
+	}
 }
 
 func TestEscalateAuthorWithdrawBound(t *testing.T) {

@@ -480,6 +480,10 @@ func (s *laneInboxStore) claimSpawnFrom(parent context.Context, request fleet.Su
 // no previousID but a roleKey it claims that role fresh, for a predecessor
 // whose own hold is already released.
 func (s *laneInboxStore) claimSpawnReplacing(parent context.Context, request fleet.Submission, job, owner string, now time.Time, previousID, roleKey, status, replacedFrom string) (hubSpawnTask, bool, error) {
+	return s.claimSpawnReplacingChecked(parent, request, job, owner, now, previousID, roleKey, status, replacedFrom, false)
+}
+
+func (s *laneInboxStore) claimSpawnReplacingChecked(parent context.Context, request fleet.Submission, job, owner string, now time.Time, previousID, roleKey, status, replacedFrom string, requiresOwed bool) (hubSpawnTask, bool, error) {
 	ctx, done := s.op(parent)
 	defer done()
 	spawn, err := fleet.ValidateSubmission(request)
@@ -505,7 +509,11 @@ func (s *laneInboxStore) claimSpawnReplacing(parent context.Context, request fle
 	defer tx.Rollback()
 	if status == "staged" && step != nil {
 		taskID, _, _ := strings.Cut(roleKey, ":")
-		if err := s.guardLadderWrite(ctx, tx, ladderStageRequest(taskID, step)); err != nil {
+		key := ladderStageRequest(taskID, step)
+		if err := s.guardLadderWrite(ctx, tx, key); err != nil {
+			return hubSpawnTask{}, false, err
+		}
+		if err := s.checkLadderOwed(ctx, tx, key, requiresOwed); err != nil {
 			return hubSpawnTask{}, false, err
 		}
 	}

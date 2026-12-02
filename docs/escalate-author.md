@@ -71,9 +71,11 @@ The hub records one owner event with `withdrawn: pr_closed` or
 stage a successor. If an owed round is withdrawn, earlier rounds for the
 same task, job and PR remain superseded.
 
-When a stage claimed a free role, withdrawal frees it again. For pre-upgrade
-stages with a chain-head author, automatic withdrawal frees the role because
-older stages did not record whether they transferred it.
+When a stage claimed a free role, withdrawal frees it again. An older stage
+for a live chain-head author may lack a record of the transfer. If withdrawal
+would have to decide whether to restore that role, the hub keeps the stage
+for operator resolution. Verify the role transfer before using the manual
+release procedure below.
 
 ### Rolling back the hub
 

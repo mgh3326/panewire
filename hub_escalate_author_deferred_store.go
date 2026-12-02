@@ -75,6 +75,19 @@ func (s *laneInboxStore) readLadderDeferral(ctx context.Context, db ladderDeferr
 	return deferral, true, nil
 }
 
+// checkLadderOwed runs under the shared author lock. A claim or deferral
+// cannot overwrite a waiting step or cutoff for a different round.
+func (s *laneInboxStore) checkLadderOwed(ctx context.Context, tx *sql.Tx, key hubEscalateAuthorRequest, required bool) error {
+	current, found, err := s.readLadderDeferral(ctx, tx, key.Task, key.PR)
+	if err != nil {
+		return err
+	}
+	if (!found && required) || (found && (current.Job != key.Job || current.Round != key.Round || current.State != ladderDeferralWaiting)) {
+		return errLadderDeferralMoved
+	}
+	return nil
+}
+
 // openLadderDeferrals lists the rows the sweep works on: owed steps it re-checks,
 // and ended steps whose owner notice is still owed.
 func (s *laneInboxStore) openLadderDeferrals(parent context.Context) ([]ladderDeferral, error) {
@@ -109,6 +122,9 @@ func (s *laneInboxStore) putLadderDeferral(parent context.Context, deferral ladd
 	}
 	defer tx.Rollback()
 	if err := s.guardLadderWrite(ctx, tx, deferral.Request); err != nil {
+		return err
+	}
+	if err := s.checkLadderOwed(ctx, tx, deferral.Request, false); err != nil {
 		return err
 	}
 	if err := s.putLadderDeferralOn(ctx, tx, deferral); err != nil {
@@ -169,6 +185,15 @@ func (s *laneInboxStore) moveLadderDeferral(parent context.Context, from, next l
 	if from.State == ladderDeferralWaiting {
 		if err := s.checkLadderFence(ctx, tx, next.Request); err != nil {
 			return err
+		}
+		if from.Job == next.Job && from.Round != next.Round {
+			// A claim racing this move takes the same author lock. If the
+			// claim won, keep the round attached to its successor.
+			if _, exists, err := s.readLadderWithdrawalStage(ctx, tx, from.Request); err != nil {
+				return err
+			} else if exists {
+				return errLadderDeferralMoved
+			}
 		}
 	}
 	result, err := tx.ExecContext(ctx, s.q(`UPDATE ladder_deferred_steps SET job=?,round=?,request=?,state=?,final_code=?,reason=?,last_ms=?,prompt_ms=? WHERE task_id=? AND pr=? AND job=? AND round=? AND state=?`),

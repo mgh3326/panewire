@@ -490,11 +490,14 @@ func (h *HubServer) runEscalateAuthorStep(ctx context.Context, request hubEscala
 			return hubEscalateAuthorResult{Code: deferredExpiredCode, Reason: deferral.expiryReason()}, nil
 		}
 		err = h.underLadderFence(ctx, request, func() (err error) {
-			prior, _, err = h.inbox.store.claimSpawnReplacing(ctx, next, newJob, owner, h.now().UTC(), previousID, previousRole, "staged", "")
+			prior, _, err = h.inbox.store.claimSpawnReplacingChecked(ctx, next, newJob, owner, h.now().UTC(), previousID, previousRole, "staged", "", deferral != nil)
 			return err
 		})
 		if errors.Is(err, errLadderWithdrawn) {
 			return ladderWithdrawnResult, nil
+		}
+		if errors.Is(err, errLadderDeferralMoved) {
+			return hubEscalateAuthorResult{Code: "pending", Reason: "the owed step changed; retry"}, nil
 		}
 		if err != nil {
 			return h.escalateAuthorRefusal(ctx, request, owner, "claim_refused", err.Error(), false)

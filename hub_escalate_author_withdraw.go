@@ -92,13 +92,13 @@ func ladderStageRequest(task string, step *fleet.LadderStepIdentity) hubEscalate
 	return hubEscalateAuthorRequest{Task: task, Job: step.Parent, PR: step.PR, Round: step.Round}
 }
 
-func ladderWithdrawalRestoreCandidate(stage, holder hubSpawnTask) string {
+func checkLadderWithdrawalRole(stage, holder hubSpawnTask) error {
 	// A legacy stage for a chain head has no record of whether it
 	// transferred the role or acquired a free one.
 	if stage.Request.LadderStep.RoleFrom == nil && hubSpawnFlagArg(holder.Request.Args, "--task") == "" {
-		return ""
+		return fmt.Errorf("stage %s has an unknown role transfer; an operator must resolve it", stage.Request.RequestID)
 	}
-	return holder.Request.RequestID
+	return nil
 }
 
 // underLadderFence runs one durable write of a step with the marker excluded.
@@ -226,9 +226,7 @@ func (h *HubServer) tryEscalateAuthorWithdrawal(ctx context.Context, request hub
 	if err != nil {
 		return hubEscalateAuthorResult{}, err
 	}
-	staged := matchesStage && stage.Status == "staged"
-	bound := staged && stagedLadderClose(stage) != nil
-	if knownOnly && matchesStage && !staged {
+	if knownOnly && matchesStage && stage.Status != "staged" {
 		return hubEscalateAuthorResult{}, nil
 	}
 	deferral, owed, err := store.ladderDeferralFor(ctx, request.Task, request.PR)
@@ -240,7 +238,13 @@ func (h *HubServer) tryEscalateAuthorWithdrawal(ctx context.Context, request hub
 	if !matchesStage && owed && deferral.Job == request.Job && deferral.State != ladderDeferralWaiting {
 		return hubEscalateAuthorResult{Code: "already_ended"}, nil
 	}
-	owed = owed && deferral.Job == request.Job && deferral.Round == request.Round
+	owed = owed && deferral.State == ladderDeferralWaiting && deferral.Job == request.Job && deferral.Round == request.Round
+	// A newer owed round keeps the cutoff for earlier rounds. An older
+	// stage left by a previous hub must not arm a close after that cutoff.
+	step := stage.Request.LadderStep
+	coveredStage := owed && step != nil && step.Parent == request.Job && step.PR == request.PR && step.Round < request.Round
+	staged := (matchesStage || coveredStage) && stage.Status == "staged"
+	bound := staged && stagedLadderClose(stage) != nil
 	running := stage.Job == "" && h.ladderRunning[ladderRunKeyOf(request)] > 0
 	if !matchesStage && !owed && !running {
 		if knownOnly {
@@ -264,7 +268,7 @@ func (h *HubServer) tryEscalateAuthorWithdrawal(ctx context.Context, request hub
 
 	var roleKey, restore string
 	owner := holder.Owner
-	if matchesStage || (running && !owed) {
+	if matchesStage || staged || (running && !owed) {
 		task := hubSpawnFlagArg(holder.Request.Args, "--task")
 		if task != "" && task != request.Task {
 			return hubEscalateAuthorResult{Code: "unknown"}, nil
@@ -294,7 +298,7 @@ func (h *HubServer) tryEscalateAuthorWithdrawal(ctx context.Context, request hub
 			roleKey = fleet.SpawnRoleKey(request.Task, spawn.Role, spawn.ReviewPass)
 			state := escalateAuthorStr(record, "state")
 			if state == "claimed" || state == "spawned" {
-				restore = ladderWithdrawalRestoreCandidate(stage, holder)
+				restore = holder.Request.RequestID
 			}
 		}
 	}
@@ -315,7 +319,7 @@ func (h *HubServer) tryEscalateAuthorWithdrawal(ctx context.Context, request hub
 				return err
 			}
 		}
-		if !bound {
+		if !bound || coveredStage {
 			if err := store.deleteWithdrawnLadderDeferral(ctx, tx, request); err != nil {
 				return err
 			}
@@ -328,6 +332,12 @@ func (h *HubServer) tryEscalateAuthorWithdrawal(ctx context.Context, request hub
 		h.mu.Lock()
 		if job := h.jobs[holder.Job]; job != nil && job.Completed {
 			restore = ""
+		}
+		if restore != "" {
+			if err := checkLadderWithdrawalRole(stage, holder); err != nil {
+				h.mu.Unlock()
+				return hubEscalateAuthorResult{}, err
+			}
 		}
 		err = store.recordLadderWithdrawal(ctx, request, stage, deferral, note)
 		h.mu.Unlock()
@@ -396,12 +406,12 @@ func (s *laneInboxStore) recordLadderWithdrawal(parent context.Context, request 
 	} else if exists {
 		return errLadderWithdrawalChanged
 	}
-	current, matched, err := s.readLadderWithdrawalStage(ctx, tx, request)
+	current, _, err := s.readLadderWithdrawalStage(ctx, tx, request)
 	if err != nil {
 		return err
 	}
 	if current.Request.RequestID != stage.Request.RequestID || current.Status != stage.Status ||
-		(matched && (stagedLadderClose(current) == nil) != (stagedLadderClose(stage) == nil)) {
+		(stage.Status == "staged" && (stagedLadderClose(current) == nil) != (stagedLadderClose(stage) == nil)) {
 		return errLadderWithdrawalChanged
 	}
 	currentOwed, _, err := s.readLadderDeferral(ctx, tx, request.Task, request.PR)

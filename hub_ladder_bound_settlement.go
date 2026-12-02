@@ -737,9 +737,6 @@ func (h *HubServer) releaseBoundStage(ctx context.Context, c boundSettlement, d 
 		state := escalateAuthorStr(record, "state")
 		if state == "claimed" || state == "spawned" {
 			previousID = c.holder.Request.RequestID
-			if f.Withdrawn {
-				previousID = ladderWithdrawalRestoreCandidate(c.stage, c.holder)
-			}
 		}
 	}
 	request := c.request
@@ -800,6 +797,12 @@ func (h *HubServer) releaseBoundStage(ctx context.Context, c boundSettlement, d 
 	h.mu.Lock()
 	if job := h.jobs[c.holder.Job]; previousID != "" && job != nil && job.Completed {
 		previousID = ""
+	}
+	if f.Withdrawn && previousID != "" {
+		if err := checkLadderWithdrawalRole(c.stage, c.holder); err != nil {
+			h.mu.Unlock()
+			return hubEscalateAuthorResult{Code: "pending", Reason: err.Error()}, nil
+		}
 	}
 	err := h.releaseStagedRowNoting(ctx, c.stage.Request.RequestID, previousID, c.roleKey, note)
 	h.mu.Unlock()

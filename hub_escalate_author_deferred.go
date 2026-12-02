@@ -312,6 +312,8 @@ func (h *HubServer) deferLadderStep(ctx context.Context, request hubEscalateAuth
 		deferral.PromptMS = now
 		if err := h.inbox.store.putLadderDeferral(ctx, deferral); errors.Is(err, errLadderWithdrawn) {
 			return ladderWithdrawnResult, nil
+		} else if errors.Is(err, errLadderDeferralMoved) {
+			return hubEscalateAuthorResult{Code: "pending", Reason: "the owed step changed; retry"}, nil
 		} else if err != nil {
 			return hubEscalateAuthorResult{}, err
 		}
@@ -321,6 +323,8 @@ func (h *HubServer) deferLadderStep(ctx context.Context, request hubEscalateAuth
 	}
 	if err := h.inbox.store.putLadderDeferral(ctx, deferral); errors.Is(err, errLadderWithdrawn) {
 		return ladderWithdrawnResult, nil
+	} else if errors.Is(err, errLadderDeferralMoved) {
+		return hubEscalateAuthorResult{Code: "pending", Reason: "the owed step changed; retry"}, nil
 	} else if err != nil {
 		return hubEscalateAuthorResult{}, err
 	}
