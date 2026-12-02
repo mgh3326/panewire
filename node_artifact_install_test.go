@@ -90,6 +90,12 @@ func (f *artifactFixture) install(head string) artifactReport {
 	return result.(artifactReport)
 }
 
+func (f *artifactFixture) advanceRolloutClock() {
+	a := f.artifact()
+	next := a.now().Add(time.Minute)
+	a.now = func() time.Time { return next }
+}
+
 func TestArtifactI1Undeclared(t *testing.T) {
 	f := newArtifactFixture(t)
 	f.client.initArtifacts(nil)
@@ -148,6 +154,7 @@ func TestArtifactI9KeepsCommandOutputOffWire(t *testing.T) {
 	}
 	f.write(f.origin, "install.sh", "exit 0\n")
 	head = f.commit(strings.Repeat("한", 500))
+	f.advanceRolloutClock()
 	got := f.install(head)
 	if len(got.Notice) > 1024 || !utf8.ValidString(got.Notice) {
 		t.Fatalf("unbounded or invalid notice: %q", got.Notice)
@@ -325,6 +332,13 @@ func TestArtifactWriteConfinement(t *testing.T) {
 			legacy := f.clone
 			if r.State == "installed" {
 				legacy = artifactLegacyPath(t, f.clone)
+				if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+					sibling := f.clone + ".prev"
+					if link, err := os.Readlink(sibling); err != nil || link != f.artifact().version(r.Previous) {
+						t.Fatalf("displaced link = %q, %v", link, err)
+					}
+					baseline[filepath.Base(sibling)] = true
+				}
 			}
 			after, err := os.ReadDir(filepath.Dir(f.clone))
 			if err != nil {
@@ -839,6 +853,7 @@ func TestArtifactRetainsCurrentPreviousAndTwoOlder(t *testing.T) {
 	f := newArtifactFixture(t)
 	heads := []string{f.previous}
 	for i := 1; i <= 6; i++ {
+		f.advanceRolloutClock()
 		f.write(f.origin, "release", fmt.Sprint(i))
 		head := f.commit(fmt.Sprintf("release %d", i))
 		if r := f.install(head); r.State != "installed" || r.Previous != heads[len(heads)-1] {
@@ -877,6 +892,7 @@ func TestArtifactDoubleFailureFinalizesAndAllowsNewOrder(t *testing.T) {
 		t.Fatalf("replayed outcome: %+v", reports)
 	}
 	f.write(f.origin, "install.sh", "exit 0\n")
+	f.advanceRolloutClock()
 	if r := f.install(f.commit("fixed hook")); r.State != "installed" {
 		t.Fatalf("new order: %+v", r)
 	}
@@ -1136,12 +1152,15 @@ func TestArtifactRollbackRetainsLastSuccessfulPredecessor(t *testing.T) {
 		t.Fatalf("initial install: %+v", r)
 	}
 	for i := 1; i <= 4; i++ {
+		f.advanceRolloutClock()
 		f.write(f.origin, "install.sh", fmt.Sprintf("exit %d\n", i))
 		failed := f.commit("fail hook")
 		if r := f.install(failed); r.State != "rolled_back" || r.InstalledHead != current {
 			t.Fatalf("rollback %d: %+v", i, r)
 		}
+		rolloutClock := f.artifact().now
 		f.client = f.restarted()
+		f.artifact().now = rolloutClock
 		f.client.recoverArtifactInstalls(t.Context())
 		if _, err := os.Stat(f.artifact().version(f.previous)); err != nil {
 			t.Fatalf("rollback %d pruned the last successful predecessor: %v", i, err)
@@ -1153,6 +1172,7 @@ func TestArtifactStartupPrunesAfterCompletedReportWrite(t *testing.T) {
 	f := newArtifactFixture(t)
 	heads := []string{f.previous}
 	for i := 1; i <= 3; i++ {
+		f.advanceRolloutClock()
 		f.write(f.origin, "release", fmt.Sprint(i))
 		target := f.commit("install")
 		if r := f.install(target); r.State != "installed" {
@@ -1161,6 +1181,7 @@ func TestArtifactStartupPrunesAfterCompletedReportWrite(t *testing.T) {
 		heads = append(heads, target)
 	}
 	f.write(f.origin, "release", "fourth")
+	f.advanceRolloutClock()
 	target := f.commit("install")
 	a := f.artifact()
 	if _, err := a.storeGit(t.Context(), "fetch", "--no-tags", "origin", a.spec.Ref); err != nil {
@@ -1382,6 +1403,7 @@ echo "$!" > "$PANEWIRE_ARTIFACT_OUTPUT_DIR/service-pid"
 	f.client = f.restarted()
 	f.client.recoverArtifactInstalls(t.Context())
 	f.write(f.origin, "install.sh", "exit 0\n")
+	f.advanceRolloutClock()
 	if r := f.install(f.commit("next release")); r.State != "installed" {
 		t.Fatalf("background service retained install lock: %+v", r)
 	}
@@ -1393,6 +1415,7 @@ func TestArtifactStartupPrunesUnswitchedExports(t *testing.T) {
 			f := newArtifactFixture(t)
 			heads := []string{f.previous}
 			for i := 1; i <= 3; i++ {
+				f.advanceRolloutClock()
 				f.write(f.origin, "release", fmt.Sprint(i))
 				target := f.commit("install")
 				if r := f.install(target); r.State != "installed" {

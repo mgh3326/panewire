@@ -2260,12 +2260,23 @@ The executor keeps a bare repository, read-only exports, and per-attempt
 hook output under `$XDG_STATE_HOME/panewire/artifacts/<artifact>`, which
 defaults to `~/.local/state/panewire/artifacts/<artifact>`. Files in this
 store belong to the executor. The configured `dir` becomes a symlink to
-`versions/<head>`. After adoption, updating the symlink by rename keeps
-the configured path available throughout the switch. The node keeps the
-current head, its predecessor from the last successful install, and up to
-two older exports. Commands that
+`versions/<head>`. The node keeps the current head, its predecessor from
+the last successful install, and up to two older exports. Commands that
 need a Git checkout, including `panewire fleet checkout-pull rstack`,
 should use a separate clone.
+
+On macOS and Linux, the executor reserves `<dir>.prev` as a second symlink and
+exchanges it with `<dir>`. It keeps the displaced link and its export.
+If the sibling already points to the requested version, an exchange can
+proceed immediately. Before replacing the sibling to stage a different
+version, the executor waits for a later order at least ten seconds after
+the last exchange. The install returns a retryable busy result during that
+interval. If the filesystem cannot exchange links, the executor returns a
+retryable busy result and logs the affected path. The companion `.switch`
+journal records the last exchange and uses the public link to recover an
+interrupted exchange. If the exchange time was lost, the ten-second interval
+starts when recovery observes it.
+This interval protects lookups that finish within ten seconds of displacement.
 
 Release binary staging keeps its own store at `release/candidates/<digest>`
 and `release/predecessor/<digest>` beneath that executor directory, with one

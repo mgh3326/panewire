@@ -22,16 +22,28 @@ func (a *nodeArtifact) version(head string) string {
 }
 
 func (a *nodeArtifact) installedHead() string {
-	link, err := os.Readlink(a.directory())
+	return a.artifactHeadAt(a.directory())
+}
+
+func (a *nodeArtifact) artifactHeadAt(path string) string {
+	head := a.artifactLinkHeadAt(path)
+	if head == "" {
+		return ""
+	}
+	info, err := os.Lstat(a.version(head))
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	return head
+}
+
+func (a *nodeArtifact) artifactLinkHeadAt(path string) string {
+	link, err := os.Readlink(path)
 	if err != nil || a.store == "" {
 		return ""
 	}
 	head := filepath.Base(link)
 	if !artifactHeadPattern.MatchString(head) || link != a.version(head) {
-		return ""
-	}
-	info, err := os.Lstat(link)
-	if err != nil || !info.IsDir() {
 		return ""
 	}
 	return head
@@ -234,6 +246,17 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 		r.State = "refused:unexpected_head"
 		return r
 	}
+	from := previous
+	if legacy {
+		from = ""
+	}
+	if err := a.preflightArtifactSwitch(from, target); err != nil {
+		var deferred *artifactSwitchDeferral
+		if errors.As(err, &deferred) {
+			r.State = "refused:busy"
+		}
+		return r
+	}
 	if _, err := a.storeGit(ctx, "fetch", "--no-tags", "origin", a.spec.Ref); err != nil {
 		return r
 	}
@@ -262,10 +285,30 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 	}
 	if err := a.switchArtifactVersion(intent, previous, target); err != nil {
 		r.InstalledHead = a.installedHead()
+		var deferred *artifactSwitchDeferral
+		if errors.As(err, &deferred) {
+			a.cleanDeferredArtifactInstall(intent, r)
+			r.State = "refused:busy"
+		}
 		return r
 	}
 	r.Previous, r.InstalledHead = previous, target
 	return a.finishInstall(ctx, intent, r, "installed")
+}
+
+func (a *nodeArtifact) cleanDeferredArtifactInstall(intent artifactInstallIntent, r artifactReport) {
+	// No hook ran. Remove only this attempt's empty output directories.
+	attempt := filepath.Join(a.store, "attempts", intent.Attempt)
+	for _, path := range []string{filepath.Join(attempt, "target"), filepath.Join(attempt, "rollback"), attempt} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("deferred artifact output cleanup failed", "artifact", r.Artifact, "error", err)
+		}
+	}
+	completed := a.completedArtifactReport(r.Artifact, r.InstalledHead)
+	if err := a.retainArtifactVersions(r.InstalledHead, completed.retainedPredecessor()); err != nil {
+		slog.Warn("deferred artifact export retention failed", "artifact", r.Artifact, "error", err)
+	}
+	clearArtifactIntent(a.intentPath)
 }
 
 func (a *nodeArtifact) prepareArtifactAdoption(ctx context.Context, intent artifactInstallIntent) (func(), string) {
@@ -406,11 +449,14 @@ func (a *nodeArtifact) switchArtifactVersion(intent artifactInstallIntent, from,
 	if info, err := os.Lstat(version); err != nil || !info.IsDir() {
 		return errors.New("artifact switch target does not exist")
 	}
-	tmp := dir + ".panewire-" + intent.Attempt
+	return a.publishArtifactLink(dir+".panewire-"+intent.Attempt, dir, from, to)
+}
+
+func replaceArtifactLink(tmp, dir, version string) error {
 	if err := os.Symlink(version, tmp); err != nil {
 		return err
 	}
-	if err := a.publishArtifactLink(tmp, dir, from); err != nil {
+	if err := os.Rename(tmp, dir); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
@@ -431,6 +477,7 @@ func (a *nodeArtifact) retainArtifactVersions(current, previous string) error {
 		return err
 	}
 	var older []os.FileInfo
+	displaced := a.displacedArtifactHead()
 	for _, entry := range versions {
 		name := entry.Name()
 		if !entry.IsDir() || !artifactHeadPattern.MatchString(name) || name == current || name == previous {
@@ -446,6 +493,9 @@ func (a *nodeArtifact) retainArtifactVersions(current, previous string) error {
 		return b.ModTime().Compare(a.ModTime())
 	})
 	for _, info := range older[min(2, len(older)):] {
+		if info.Name() == displaced {
+			continue
+		}
 		if err := removeArtifactVersion(filepath.Join(dir, info.Name())); err != nil {
 			return err
 		}

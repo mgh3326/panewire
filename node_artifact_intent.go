@@ -14,6 +14,20 @@ import (
 
 type artifactInstallPhase string
 
+type artifactSwitchDeferral struct {
+	retryAt time.Time
+	cause   error
+}
+
+func (e *artifactSwitchDeferral) Error() string {
+	if e.cause != nil {
+		return e.cause.Error()
+	}
+	return "artifact displaced link retained until " + e.retryAt.Format(time.RFC3339Nano)
+}
+
+func (e *artifactSwitchDeferral) Unwrap() error { return e.cause }
+
 const (
 	artifactAdopting         artifactInstallPhase = "adopting"
 	artifactPrepared         artifactInstallPhase = "prepared"
@@ -81,14 +95,20 @@ func (a *nodeArtifact) hasArtifactIntent() bool {
 }
 
 func writeArtifactRecord(path string, record any) error {
+	if err := makeArtifactRecordDir(filepath.Dir(path)); err != nil {
+		return err
+	}
+	return writeArtifactRecordInExistingDir(path, record)
+}
+
+// The install checkpoint has already made the exchange journal's parent
+// chain durable. Sync the record and its directory without repeating that walk.
+func writeArtifactRecordInExistingDir(path string, record any) error {
 	data, err := json.Marshal(record)
 	if err != nil {
 		return err
 	}
 	dir := filepath.Dir(path)
-	if err := makeArtifactRecordDir(dir); err != nil {
-		return err
-	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
@@ -168,6 +188,9 @@ func (a *nodeArtifact) recoverInstall(ctx context.Context, name string, now time
 	}
 	a.cleanArtifactSwitch(intent)
 	r.InstalledHead = a.installedHead()
+	if err := a.recoverArtifactLinkExchange(r.InstalledHead); err != nil {
+		return r
+	}
 	if intent.Phase == artifactAdopting {
 		return a.recoverArtifactAdoption(intent, r)
 	}
@@ -400,6 +423,10 @@ func (a *nodeArtifact) rollbackInstall(ctx context.Context, intent artifactInsta
 	if r.InstalledHead != intent.Previous {
 		if err := a.switchArtifactVersion(intent, intent.Target, intent.Previous); err != nil {
 			r.InstalledHead = a.installedHead()
+			var deferred *artifactSwitchDeferral
+			if errors.As(err, &deferred) {
+				r.State = "refused:busy"
+			}
 			return r
 		}
 	}
