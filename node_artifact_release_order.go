@@ -8,6 +8,10 @@ import (
 const (
 	nodeCommandReleaseOrder = "node.release.order"
 	nodeReleaseCapability   = "node_release_v1"
+	// nodeReleaseArmCapability is advertised only by a build whose supervisor
+	// can arm an activation. The hub sends GRANT to no other node, so a build
+	// that only stages and settles is never armed.
+	nodeReleaseArmCapability = "node_release_arm_v1"
 )
 
 // NodeReleaseOrder binds a grant to one platform asset and one attempt on

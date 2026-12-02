@@ -2894,29 +2894,39 @@ too, the pane is already running, so the spawn still commits, but it says so:
 
 ## Node release activation
 
-This slice stages a verified release and records the outcome of preparation.
-A grant for a staged attempt records a deferral after confirming that the
-incumbent is selected. Live activation requires the later handoff slice
-(hk 7971).
+A node can replace its own executable on the hub's order, restart the services
+that share it, and roll back on its own if the new one is unhealthy. The whole
+path is dark. Hub issuing and node acceptance are both off by default, no host
+is enrolled, and live issuing waits for Shiftgate's release-bound final
+success signal after hk 7813. The production order pass has no commit
+provider, so no permit can be reserved even with `issue: true`.
+
+The design is the [activation consult](hk:doc/reports/consult-7676-split/sha256/2935de4afe9eeb96f015aea23d08d9425b2248e549faff4e01483269923e20ff.md)
+split at the GRANT handoff by the [split decision](hk:doc/decisions/2026-12-02/pw-7870-split-at-grant).
+The [round-7 consult](hk:doc/reports/consult-7870-ss/sha256/af091436df893f9818e63f4066551c0bc50bab70c8d281ded1d2fdd98aa21d97.md)
+sets the contract of the post-GRANT half described here. The wire is in
+[node-commands.md](node-commands.md#node-release-order).
+
+### Configuration
 
 - `PANEWIRE_HUB_RELEASE_CONFIG` points to an absolute, mode-0600 JSON file.
   `issue` defaults to `false`. `permit_dir` is the hub's private durable
   directory for the fleet-wide permit. Optional `nodes` maps a primary
   machine ID to its `platform` and complete `machines` roster. Keep issuing
-  off until Shiftgate provides the release-bound final success signal after
-  hk 7813. The production order pass currently has no commit provider.
+  off until Shiftgate provides the final success signal.
 - `PANEWIRE_NODE_RELEASE_CONFIG` points to an absolute, mode-0600 JSON file.
   `accept` defaults to `false`. Retain the profile and its `store` path when
-  turning acceptance off so a staged attempt can settle.
+  turning acceptance off so an attempt can settle.
 
 The private `store` contains a `current` symlink to the incumbent executable
 in the same tree. Preparation reads that selector and records a verified
 predecessor copy. An acceptance profile names the staged executable's trusted
-`origin`, the incumbent `compatible_tags`, and an absolute `supervisor` path
-reserved for the later handoff slice. The `services` roster identifies every
-instance sharing the executable by exact `manager`, `scope`, `name`, and
-authenticated `machine`, with absolute `jobs`, `journal`, and `socket` paths.
-Preparation verifies incumbent service identity and readiness.
+`origin`, the incumbent `compatible_tags`, and the absolute `supervisor` path.
+The `services` roster identifies every instance sharing the executable by
+exact `manager`, `scope`, `name`, and authenticated `machine`, with absolute
+`jobs`, `journal`, and `socket` paths. Preparation verifies incumbent service
+identity and readiness. Switching acceptance off blocks new attempts and lets
+an existing durable attempt settle.
 
 Withdraw the complete roster from placement and finish the
 [close-ops rollback drain](node-commands.md) before preparation. The private
@@ -2924,5 +2934,87 @@ Withdraw the complete roster from placement and finish the
 proof also records the complete sorted comma-separated `machines` roster
 and `settled: true` after checking hub inventory.
 
-See the [split decision](hk:doc/decisions/2026-12-02/pw-7870-split-at-grant)
-and the [activation consult](hk:doc/reports/consult-7676-split/sha256/2935de4afe9eeb96f015aea23d08d9425b2248e549faff4e01483269923e20ff.md).
+### The supervisor
+
+`supervisor` names a stable panewire executable, never the executable the
+selector chooses and never one of its symlinks: a regular file the owner can
+execute and no one else can write, distinct from the running daemon. The
+daemon starts it as `<supervisor> --internal-node-release-supervisor handoff`
+with the host lock as inherited descriptor 3 and an acknowledgement pipe as
+descriptor 4, and a handoff record on standard input. The supervisor
+acknowledges only after it holds the lock and has written the `armed`
+checkpoint. A lost acknowledgement never transfers or undoes ownership, and
+the supervisor outlives the daemon, a failed candidate exec and a reboot.
+
+Run `<supervisor> --internal-node-release-supervisor watch` as a boot service
+outside every managed unit, configured to restart. It resumes any saved attempt
+from the journal and the live selector alone (`recover`), every two seconds, and
+it keeps running when the managed services are stopped. A supervisor retries a
+failed step in its own process, so the watcher is for crashes and reboots. A resumed attempt never arms: only a
+live handoff can switch the selector.
+
+A GRANT reaches the supervisor only after the daemon's final guard: under the
+exclusive side of the spawn hold it rechecks the quiet gates (snapshot age,
+executing spawns, the reviewer census and its 15-minute cap, close-ops
+settlement) and the incumbent selector. Every launch on the host, in any
+process, takes the shared side of the same hold in `tryAdmitTarget`, and a
+journal that is not terminal or staged keeps new launches out, including
+after a reboot.
+
+The supervisor holds the close-ops lock from its first action that can disturb
+a service until the attempt settles, so close admission cannot start during
+the trial or the rollback.
+
+### Phases, deadlines and the two rules
+
+| Phase | Entered by | Deadline | At the deadline, without proof |
+|---|---|---|---|
+| `prepared` | the daemon's handoff | 2 minutes | defer |
+| `armed` | the supervisor, before it switches the selector | 2 minutes | defer if the selector is old |
+| `trial` | the supervisor, after the switch | 3 minutes | roll back |
+| `rollback` | the trial's deadline or a failed trial | 3 minutes | fence |
+| `rollback_local` | the predecessor is healthy locally | none | waits for the hub's confirmation |
+
+Two rules bound every wait:
+
+1. **Every wait is bounded.** Each phase saves its deadline in the journal
+   (`until`), so a restart preserves it. At or after the deadline anything
+   short of proof takes the phase's deadline action. The one exception is
+   `rollback_local` with proven local health.
+2. **Health evidence never fences early.** Before the deadline only
+   structural evidence fences: a selector the phase does not allow, an invalid
+   predecessor copy, or a corrupt intent.
+
+The node classifies the whole roster with one function. A roster is *stale*
+when the manager is idle and a unit has no process, still runs the process
+from before the switch, or runs another executable; only that may restart the
+roster, once per phase, after the restart is journaled. A busy manager (a
+queued job, including one a `PartOf` sibling's restart propagated), a missing
+or changed unit, a probe that cannot answer, a process that is not ready, a
+manager timeout and a health record that cannot be written are all
+*unproven*: nothing acts on them until the deadline. A roster is *local* when
+every unit runs the expected executable as a new, ready process and the node
+saved its health record, and *confirmed* when the hub echoed that record.
+
+### Leaving `recovery_blocked`
+
+A fence refuses every mutation: no selector write and no restart. It is also
+not terminal. While fenced, the supervisor keeps observing read-only and
+finalizes only when it proves the selector, full-roster health and the hub's
+confirmation. It then settles with `rolled_back` when the old executable is
+selected, or `installed` when the target is, and the node accepts launches
+again. A fence that came before any trial (no `trial_started` event) has nothing
+to confirm: once the selector is proven old it settles as `deferred`. The hub holds the fleet permit meanwhile, so a rollback that turns
+healthy after the deadline needs no operator. See
+[the decision](hk:doc/decisions/2026-12-02/pw-7870-split-at-grant) (item 3).
+
+What the supervisor cannot observe stays fenced until an operator repairs it:
+a journal it cannot read keeps launches out, because the node cannot tell what
+state the selector is in.
+
+### Mixed versions
+
+The hub sends GRANT only to a node that advertises `node_release_arm_v1` in
+its hello, and reserves a permit only for such a node. A node built before
+the supervisor existed advertises only `node_release_v1`, is never granted,
+and settles a staged attempt as `deferred` through STATUS.

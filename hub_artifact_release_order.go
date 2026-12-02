@@ -75,7 +75,7 @@ func (h *HubServer) reserveReleaseOrder(store releaseActivationStore, target hub
 	}
 	grant, err := admitReleaseGrant(true, fleet.BuildVersion, committed(), releaseGrantTarget{
 		Machine: machine, Session: releaseHubSession(h, record), Platform: target.Platform,
-		RunningTag: record.remoteMeta["version"], Capable: record.capabilities[nodeReleaseCapability],
+		RunningTag: record.remoteMeta["version"], Capable: record.capabilities[nodeReleaseCapability] && record.capabilities[nodeReleaseArmCapability],
 		Current: record.agent != nil && record.state == "connected", Machines: strings.Join(roster, ","),
 		Sessions: strings.Join(sessions, ","), Withdrawn: true,
 	}, newHubNodeCommandID(), h.now().UTC(), store.reserve)
@@ -123,7 +123,13 @@ func (h *HubServer) observeReleaseOrder(store releaseActivationStore, p Activati
 	if args.Action == releaseCommandPrepare {
 		switch {
 		case result.State == "prepared":
-			args.Action = releaseCommandGrant
+			// Only a node that advertises the arm capability is granted. Any
+			// other node's staged attempt is settled by STATUS, which seals
+			// it deferred with the selector proven old.
+			args.Action = releaseCommandStatus
+			if h.releaseArmCapable(node) {
+				args.Action = releaseCommandGrant
+			}
 		case result.State == "refused" && result.Receipt.Event == "node.release.refused" && !result.Receipt.Sealed:
 			// Acceptance can be disabled after reservation. STATUS can
 			// settle the existing permit without requesting preparation.
@@ -135,6 +141,15 @@ func (h *HubServer) observeReleaseOrder(store releaseActivationStore, p Activati
 				return
 			}
 		}
+	}
+	if health := result.Health; health != nil && health.Grant == p && releaseDigestPattern.MatchString(health.HealthID) &&
+		(health.Version == p.Incumbent || health.Version == p.Order.Release) {
+		// The node reports local health. Echo it back once every roster node
+		// is on a fresh session at that version; the node accepts only its
+		// own record.
+		_, _ = h.callReleaseCommand(node, releaseCommandArgs{
+			Action: releaseCommandConfirm, Permit: p, Version: health.Version, HealthID: health.HealthID,
+		}, func() bool { return h.releaseFreshRosterLocked(p, roster, health.Version) })
 	}
 	receipt := result.Receipt
 	h.mu.Lock()
@@ -148,15 +163,44 @@ func (h *HubServer) observeReleaseOrder(store releaseActivationStore, p Activati
 		ConnectedAt: current.connectedSince, ObservedAt: h.now().UTC(), Current: true,
 	}
 	h.mu.Unlock()
+	if receipt.Event == "node.release.installed" || receipt.Event == "node.release.rolled_back" {
+		// The roster is judged when the permit is about to be freed, by a
+		// callback that takes the hub mutex only to read, never across a disk
+		// write. settle asks again after its history writes.
+		version := receipt.Version
+		peer.Roster = func() bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return h.nodes[p.Order.Machine] == current && h.releaseFreshRosterLocked(p, roster, version)
+		}
+	}
 	for _, event := range result.Events {
 		if err := store.queueReleaseEvent(event); err != nil {
 			return
 		}
 	}
-	if !receipt.Sealed && receipt.Event == "node.release.recovery_blocked" {
+	if !receipt.Sealed && releaseIntermediateEvent(result) {
 		_ = store.queueReleaseEvent(receipt)
 	}
 	_, _ = store.settle(receipt, peer)
+}
+
+// releaseIntermediateEvent reports whether an unsealed result carries a
+// history event worth publishing. Only a sealed result can settle the permit.
+func releaseIntermediateEvent(result releaseCommandResult) bool {
+	switch result.Receipt.Event {
+	case "node.release.trial_started", "node.release.rollback_started", "node.release.recovery_blocked":
+		return true
+	case "node.release.deferred":
+		return result.State == string(releaseRollbackLocal)
+	}
+	return false
+}
+
+func (h *HubServer) releaseArmCapable(node *hubNodeRecord) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return node.capabilities[nodeReleaseArmCapability]
 }
 
 func (h *HubServer) publishReleaseEvent(event releasePermitReceipt) {
@@ -178,7 +222,8 @@ func (h *HubServer) callReleaseCommand(node *hubNodeRecord, args releaseCommandA
 	machine := args.Permit.Order.Machine
 	pending, requestID, _, sent := h.sendNodeCommandWhere(ctx, machine, nodeCommandReleaseOrder, raw, func() bool {
 		current := h.nodes[machine]
-		return current == node && current.state == "connected" && current.capabilities[nodeReleaseCapability] && allowed()
+		return current == node && current.state == "connected" && current.capabilities[nodeReleaseCapability] &&
+			(args.Action != releaseCommandGrant || current.capabilities[nodeReleaseArmCapability]) && allowed()
 	})
 	if !sent {
 		return releaseCommandResult{}, false
@@ -203,4 +248,20 @@ func (h *HubServer) releaseRosterLocked(roster []string, version string, since t
 		}
 	}
 	return len(roster) != 0
+}
+
+// releaseFreshRosterLocked reports whether every roster node reconnected after
+// the grant, on a new session, running version. A node that never restarted,
+// or that reconnected on the grant's own session, proves nothing.
+func (h *HubServer) releaseFreshRosterLocked(p ActivationPermit, roster []string, version string) bool {
+	previous := strings.Split(p.Sessions, ",")
+	if len(previous) != len(roster) || !h.releaseRosterLocked(roster, version, p.GrantedAt) {
+		return false
+	}
+	for i, machine := range roster {
+		if !validHubRequestID(previous[i]) || releaseHubSession(h, h.nodes[machine]) == previous[i] {
+			return false
+		}
+	}
+	return true
 }
