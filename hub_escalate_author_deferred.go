@@ -59,6 +59,7 @@ const (
 // step (a deferred row for its task and PR) is answered from its stored state
 // first; otherwise the step runs and may defer.
 func (h *HubServer) escalateAuthor(ctx context.Context, request hubEscalateAuthorRequest) (hubEscalateAuthorResult, error) {
+	defer h.ladderRunStart(request)()
 	h.ladderMu.Lock()
 	defer h.ladderMu.Unlock()
 	if result, withdrawn, err := h.replayLadderWithdrawal(ctx, request); withdrawn || err != nil {
@@ -175,6 +176,9 @@ func (h *HubServer) escalateAuthorOwed(ctx context.Context, request hubEscalateA
 		// The step ended unlanded already: the same answer, with no new event.
 		return hubEscalateAuthorResult{Code: deferral.FinalCode, Reason: "the deferred step ended: " + deferral.FinalCode, Notified: escalateAuthorNotNotified}, nil
 	}
+	if h.ladderBeforeOwed != nil {
+		h.ladderBeforeOwed()
+	}
 	owner := h.escalateAuthorOwner(ctx, request.Job)
 	// A step that already staged or placed its successor is in progress, not
 	// owed: the window, the rebind (the task now names the successor) and the
@@ -212,10 +216,15 @@ func (h *HubServer) escalateAuthorOwed(ctx context.Context, request hubEscalateA
 		if request.Round != deferral.Round || request.Job != deferral.Job {
 			// The binding names the caller, so the caller's request is the one the
 			// step runs. It is stored before the step, so the answer is kept.
+			from := deferral
 			deferral.Round = request.Round
 			deferral.Job = request.Job
 			deferral.Request = request
-			if err := h.inbox.store.putLadderDeferral(ctx, deferral); err != nil {
+			err := h.underLadderFence(ctx, request, func() error { return h.inbox.store.moveLadderDeferral(ctx, from, deferral) })
+			if errors.Is(err, errLadderWithdrawn) || errors.Is(err, errLadderDeferralMoved) {
+				return ladderWithdrawnResult, nil
+			}
+			if err != nil {
 				return hubEscalateAuthorResult{}, err
 			}
 		}
@@ -274,6 +283,13 @@ func (h *HubServer) settleOwedStep(ctx context.Context, deferral ladderDeferral,
 // ladderPromptInFlight ago. The line is recorded as sent only when the node's
 // relay writer has written it (commitPromptDelivered).
 func (h *HubServer) deferLadderStep(ctx context.Context, request hubEscalateAuthorRequest, reason string, holder hubSpawnTask, prompt bool) (hubEscalateAuthorResult, error) {
+	h.ladderWithdrawalMu.Lock()
+	defer h.ladderWithdrawalMu.Unlock()
+	if err := h.inbox.store.ladderFence(ctx, request); errors.Is(err, errLadderWithdrawn) {
+		return ladderWithdrawnResult, nil
+	} else if err != nil {
+		return hubEscalateAuthorResult{}, err
+	}
 	now := h.now().UnixMilli()
 	deferral, found, err := h.inbox.store.ladderDeferralFor(ctx, request.Task, request.PR)
 	if err != nil {
@@ -403,12 +419,22 @@ func (h *HubServer) expireLadderDeferral(ctx context.Context, deferral ladderDef
 // the event is not recorded, the answer is pending and the row stays a notice:
 // the next call or sweep sends the same event again.
 func (h *HubServer) endLadderDeferral(ctx context.Context, deferral ladderDeferral, code, reason string) (hubEscalateAuthorResult, error) {
+	h.ladderWithdrawalMu.Lock()
+	defer h.ladderWithdrawalMu.Unlock()
+	if err := h.inbox.store.ladderFence(ctx, deferral.Request); errors.Is(err, errLadderWithdrawn) {
+		return ladderWithdrawnResult, nil
+	} else if err != nil {
+		return hubEscalateAuthorResult{}, err
+	}
 	reason = utf8PrefixWithin(reason, ladderDeferralReasonLimit)
+	from := deferral
 	deferral.State = ladderDeferralNotice
 	deferral.FinalCode = code
 	deferral.Reason = reason
 	deferral.LastMS = h.now().UnixMilli()
-	if err := h.inbox.store.putLadderDeferral(ctx, deferral); err != nil {
+	if err := h.inbox.store.moveLadderDeferral(ctx, from, deferral); errors.Is(err, errLadderDeferralMoved) {
+		return ladderWithdrawnResult, nil
+	} else if err != nil {
 		return hubEscalateAuthorResult{}, err
 	}
 	notified, sent, err := h.finishLadderNotice(ctx, deferral)
@@ -443,9 +469,10 @@ func (h *HubServer) finishLadderNotice(ctx context.Context, deferral ladderDefer
 		// An ended author leaves no owed row once its event is out.
 		return notified, true, h.inbox.store.deleteLadderDeferral(ctx, deferral.TaskID, deferral.PR)
 	}
+	from := deferral
 	deferral.State = ladderDeferralEnded
 	deferral.LastMS = h.now().UnixMilli()
-	if err := h.inbox.store.putLadderDeferral(ctx, deferral); err != nil {
+	if err := h.inbox.store.moveLadderDeferral(ctx, from, deferral); err != nil && !errors.Is(err, errLadderDeferralMoved) {
 		return notified, false, err
 	}
 	return notified, true, nil

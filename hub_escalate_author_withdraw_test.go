@@ -101,8 +101,8 @@ func TestEscalateAuthorWithdrawDeferred(t *testing.T) {
 	f.assertWithdrawnLadderStep(t, request, f.job)
 }
 
-func TestEscalateAuthorWithdrawUnbound(t *testing.T) {
-	f, clock := deferFixture(t)
+func (f *escalateFixture) stageUnboundSuccessor(t *testing.T, now time.Time) {
+	t.Helper()
 	request := f.request()
 	store := f.hub.inbox.store
 	holder, err := store.latestSpawnForJob(t.Context(), f.job)
@@ -114,9 +114,15 @@ func TestEscalateAuthorWithdrawUnbound(t *testing.T) {
 		t.Fatal(err)
 	}
 	next.LadderStep = &fleet.LadderStepIdentity{Parent: f.job, Round: request.Round, PR: request.PR}
-	if _, _, err := store.claimSpawnReplacing(t.Context(), next, f.job+"-l1", "parent", clock.Now(), holder.Request.RequestID, "42:implementer", "staged", ""); err != nil {
+	if _, _, err := store.claimSpawnReplacing(t.Context(), next, f.job+"-l1", "parent", now, holder.Request.RequestID, "42:implementer", "staged", ""); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestEscalateAuthorWithdrawUnbound(t *testing.T) {
+	f, clock := deferFixture(t)
+	request := f.request()
+	f.stageUnboundSuccessor(t, clock.Now())
 	request.WithdrawReason = "pr_merged"
 	f.withdrawLadderStep(t, request, "withdrawn")
 	clock.Advance(25 * time.Hour)
@@ -358,4 +364,122 @@ func TestEscalateAuthorWithdrawManualReleaseDropsOwedRow(t *testing.T) {
 	}
 	f.hub.resumeDeferredLadderSteps(t.Context())
 	f.assertWithdrawnLadderStep(t, request, f.job)
+}
+
+// pauseLadderCall blocks the first caller until release.
+func pauseLadderCall() (hook func(), reached chan struct{}, release func()) {
+	reached = make(chan struct{})
+	resume := make(chan struct{})
+	var once sync.Once
+	return func() { once.Do(func() { close(reached); <-resume }) }, reached, sync.OnceFunc(func() { close(resume) })
+}
+
+func awaitLadderBarrier(t *testing.T, c <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-c:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("did not reach %s", what)
+	}
+}
+
+func (f *escalateFixture) withdrawPausedEscalation(t *testing.T) hubEscalateAuthorRequest {
+	t.Helper()
+	request := f.request()
+	request.WithdrawReason = "pr_closed"
+	url := f.server.URL + "/v1/jobs/escalate-author"
+	got := t14Result(t, t14HTTPAsync(t, "POST", url, t14OperatorToken, request))
+	var result hubEscalateAuthorResult
+	if err := json.Unmarshal(got.body, &result); err != nil || got.status != http.StatusOK || result.Code != "withdrawn" {
+		t.Fatalf("withdraw while paused: HTTP %d %s (%v)", got.status, got.body, err)
+	}
+	return request
+}
+
+func (f *escalateFixture) assertPausedStepWithdrawn(t *testing.T, request hubEscalateAuthorRequest) {
+	t.Helper()
+	ops := commandOps(f.take())
+	if ladderActingCloseSent(ops) || slices.Contains(ops, nodeCommandPaneClose) || slices.Contains(ops, nodeCommandJobMarkLost) {
+		t.Errorf("withdrawn step acted on the author: %v", ops)
+	}
+	if row, found := f.owed(t); found {
+		t.Errorf("owed row revived: %s/%s", row.State, row.FinalCode)
+	}
+	f.assertWithdrawnLadderStep(t, request, f.job)
+	rows, err := f.hub.inbox.store.list("parent", false)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("want only the withdrawal event, found %d events, error %v", len(rows), err)
+	}
+}
+
+func TestEscalateAuthorWithdrawFencesStaleStageClaim(t *testing.T) {
+	for _, existing := range []bool{true, false} {
+		name := "first-call"
+		if existing {
+			name = "retry"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newLadderCloseFixture(t, "pw-task-withdraw-claim", true)
+			f.answer = nodeLadderClosed
+			if existing {
+				f.stageUnboundSuccessor(t, f.hub.now())
+			}
+			hook, reached, release := pauseLadderCall()
+			defer release()
+			f.hub.ladderBeforeStep = hook
+			done := f.startEscalateAuthor(t, f.request())
+			awaitLadderBarrier(t, reached, "step entry")
+			request := f.withdrawPausedEscalation(t)
+			release()
+			reply := t14Result(t, done)
+			f.assertPausedStepWithdrawn(t, request)
+			var result hubEscalateAuthorResult
+			if err := json.Unmarshal(reply.body, &result); err != nil || reply.status != http.StatusOK || result.Code != "withdrawn" {
+				t.Fatalf("escalation after withdrawal: HTTP %d %s (%v)", reply.status, reply.body, err)
+			}
+		})
+	}
+}
+
+func TestEscalateAuthorWithdrawDuringOwedResume(t *testing.T) {
+	for _, expires := range []bool{false, true} {
+		name := "before-stage"
+		if expires {
+			name = "past-window"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newLadderCloseFixture(t, "pw-task-withdraw-resume", true)
+			f.answer = nodeLadderClosed
+			f.hub.mu.Lock()
+			f.hub.nodes["machine-a"].capabilities[hubCapabilityLadderDeadline] = true
+			f.hub.nodes["machine-a"].capabilities[hubCapabilityLadderRecovery] = true
+			f.hub.mu.Unlock()
+			clock := newDeferClock()
+			f.hub.now = clock.Now
+			f.update(func() { f.paneStatus = "working" })
+			if got := f.postEscalateAuthor(t, f.request(), t14OperatorToken, http.StatusOK); got.Code != "deferred" {
+				t.Fatalf("want deferred, got %+v", got)
+			}
+			f.update(func() { f.paneStatus = "" })
+			hook, reached, release := pauseLadderCall()
+			defer release()
+			if expires {
+				f.stageUnboundSuccessor(t, clock.Now())
+				clock.Advance(25 * time.Hour)
+				f.hub.ladderBeforeOwed = hook
+			} else {
+				f.hub.ladderBeforeStep = hook
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				f.hub.resumeDeferredLadderSteps(t.Context())
+			}()
+			awaitLadderBarrier(t, reached, "owed resume")
+			request := f.withdrawPausedEscalation(t)
+			release()
+			awaitLadderBarrier(t, done, "owed sweep completion")
+			f.assertPausedStepWithdrawn(t, request)
+		})
+	}
 }

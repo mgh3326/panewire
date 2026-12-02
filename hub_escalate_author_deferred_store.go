@@ -134,6 +134,30 @@ func (s *laneInboxStore) putLadderDeferralOn(ctx context.Context, db ladderDefer
 	return err
 }
 
+// moveLadderDeferral updates a row only while it is still the one the caller
+// read. A row that is gone or moved is errLadderDeferralMoved, never an insert.
+func (s *laneInboxStore) moveLadderDeferral(parent context.Context, from, next ladderDeferral) error {
+	ctx, done := s.op(parent)
+	defer done()
+	request, err := json.Marshal(next.Request)
+	if err != nil {
+		return err
+	}
+	result, err := s.db.ExecContext(ctx, s.q(`UPDATE ladder_deferred_steps SET job=?,round=?,request=?,state=?,final_code=?,reason=?,last_ms=?,prompt_ms=? WHERE task_id=? AND pr=? AND job=? AND round=? AND state=?`),
+		next.Job, next.Round, string(request), next.State, next.FinalCode, next.Reason, next.LastMS, next.PromptMS, next.TaskID, next.PR, from.Job, from.Round, from.State)
+	if err != nil {
+		return err
+	}
+	if n, err := s.dialect.rowsMatched(result); err != nil {
+		return err
+	} else if n != 1 {
+		return errLadderDeferralMoved
+	}
+	return nil
+}
+
+var errLadderDeferralMoved = errors.New("the owed step changed")
+
 // noteLadderStageWithdrawal records the reason in the transaction that releases
 // the stage. The original deferral identity and deadline stay in place.
 func (s *laneInboxStore) noteLadderStageWithdrawal(ctx context.Context, tx *sql.Tx, deferral ladderDeferral, reason string, now int64) error {

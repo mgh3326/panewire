@@ -672,9 +672,11 @@ type HubServer struct {
 	// separately from mu because a Sentry send must not run under the hub lock.
 	heldLoopMu sync.Mutex
 	ladderMu   sync.Mutex
-	// Stage withdrawal shares this lock with the first binding and bound
-	// settlement writes. Capture and close RPCs run outside this lock.
+	// The withdrawal marker and writes that create or settle a step share
+	// this lock. Capture and close RPCs run outside it. The lock order is
+	// ladderMu, ladderWithdrawalMu, the job action lock, then mu.
 	ladderWithdrawalMu sync.Mutex
+	ladderRunning      map[ladderRunKey]int // guarded by ladderWithdrawalMu
 	ladderPlan         func(context.Context, fleet.Submission) error
 	ladderPRTransport  http.RoundTripper
 	// Barriers around the ladder's first close and its bound settlement (hk
@@ -688,6 +690,8 @@ type HubServer struct {
 	// ladderInBind runs inside an owed binding's transaction, just before its
 	// cutoff sample.
 	ladderBeforeBind      func()
+	ladderBeforeStep      func()
+	ladderBeforeOwed      func()
 	ladderInBind          func()
 	ladderAfterCapture    func()
 	ladderAfterBind       func()

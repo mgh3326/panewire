@@ -177,7 +177,7 @@ func (r hubEscalateAuthorRequest) refusal() string {
 	return ""
 }
 
-// escalateAuthorStep starts the successor or returns a refusal. Everything that
+// runEscalateAuthorStep starts the successor or returns a refusal. Everything that
 // can be checked is checked before the old pane is touched: the successor's
 // submission, the rung, the pane and the worktree. A refusal before the pane
 // close changes nothing and the PR goes on to its next round. A busy author, a
@@ -190,7 +190,10 @@ func (r hubEscalateAuthorRequest) refusal() string {
 // stopped half way. A completed author with no pane starts from the pushed
 // PR head and needs no close. deferral is set for a request that is already owed.
 // The caller holds ladderMu.
-func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateAuthorRequest, deferral *ladderDeferral) (hubEscalateAuthorResult, error) {
+func (h *HubServer) runEscalateAuthorStep(ctx context.Context, request hubEscalateAuthorRequest, deferral *ladderDeferral) (hubEscalateAuthorResult, error) {
+	if h.ladderBeforeStep != nil {
+		h.ladderBeforeStep()
+	}
 	holder, err := h.inbox.store.latestSpawnForJob(ctx, request.Job)
 	if err != nil {
 		return h.escalateAuthorRefusal(ctx, request, "", "job_unknown", "no spawn operation for "+request.Job, false)
@@ -485,7 +488,13 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		if deferral != nil && deferral.windowElapsed(h.now()) {
 			return hubEscalateAuthorResult{Code: deferredExpiredCode, Reason: deferral.expiryReason()}, nil
 		}
-		prior, _, err = h.inbox.store.claimSpawnReplacing(ctx, next, newJob, owner, h.now().UTC(), previousID, previousRole, "staged", "")
+		err = h.underLadderFence(ctx, request, func() (err error) {
+			prior, _, err = h.inbox.store.claimSpawnReplacing(ctx, next, newJob, owner, h.now().UTC(), previousID, previousRole, "staged", "")
+			return err
+		})
+		if errors.Is(err, errLadderWithdrawn) {
+			return ladderWithdrawnResult, nil
+		}
 		if err != nil {
 			return h.escalateAuthorRefusal(ctx, request, owner, "claim_refused", err.Error(), false)
 		}
@@ -1057,6 +1066,13 @@ func escalateAuthorRefusalEvent(request hubEscalateAuthorRequest, owner, code, r
 
 // escalateAuthorRefusal files the refusal's lane event and answers the CLI with its code.
 func (h *HubServer) escalateAuthorRefusal(ctx context.Context, request hubEscalateAuthorRequest, owner, code, reason string, ended bool) (hubEscalateAuthorResult, error) {
+	if !ended && request.Task != "" {
+		if err := h.inbox.store.ladderFence(ctx, request); errors.Is(err, errLadderWithdrawn) {
+			return ladderWithdrawnResult, nil
+		} else if err != nil {
+			return hubEscalateAuthorResult{}, err
+		}
+	}
 	relayed := h.relayLaneEventContext(ctx, escalateAuthorRefusalEvent(request, owner, code, reason, ended), nil)
 	return hubEscalateAuthorResult{Code: code, Reason: reason, AuthorEnded: ended, Notified: escalateAuthorNotified(owner, relayed)}, nil
 }
