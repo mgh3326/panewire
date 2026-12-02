@@ -450,7 +450,7 @@ func (a *App) help(cmd string) error {
 		fmt.Fprintln(a.Out, spawnStatusUsage)
 		fmt.Fprintln(a.Out, spawnWithdrawUsage)
 	case "done":
-		fmt.Fprintln(a.Out, "Usage: panewire done JOB [--report PATH] [--result FILE] [--ready-event EVENT_ID] (--ready-event: the event id of the READY this completion concludes, defaulting to the one the job's READY emit recorded; on an inbox-only lane the hub keeps both as one inbox item)")
+		fmt.Fprintln(a.Out, "Usage: panewire done JOB [--report PATH] [--result FILE] [--ready-event EVENT_ID] [--no-pr --reason TEXT] (--ready-event: the event id of the READY this completion concludes, defaulting to the one the job's READY emit recorded; on an inbox-only lane the hub keeps both as one inbox item) (--no-pr --reason TEXT: a deliberate no-PR outcome; an implementer's checkout must still be clean, and its push and PR check is waived; docs/config.md §\"Implementer checkout check\")")
 	case "escalate":
 		fmt.Fprintln(a.Out, "Usage: panewire escalate JOB --question TEXT [--report PATH]")
 	case "escalate-author":

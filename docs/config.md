@@ -1043,6 +1043,37 @@ including `local` when an automatic request falls back to local execution; an
 invalid host id is stored as `unknown` rather than being cut into another id.
 Candidate lists are trimmed in rank order to keep `selection` below hk's 32 KiB
 limit.
+### Implementer checkout check
+
+`panewire done` on an implementer job whose spawn recorded its checkout
+(`job.spawned` `cwd`) records no completion unless the checkout passes two
+checks:
+
+1. no uncommitted tracked changes (`git diff --name-only HEAD`; untracked files
+   do not count);
+2. the branch's head is on origin (`git ls-remote --heads origin`) and an open
+   or merged PR exists for the branch (`gh pr list --head <branch> --state all`).
+
+A refusal names what is missing and exits 2 (usage). It happens before any
+upload or record write, so the worker fixes the checkout and runs `done` again.
+Consult, reviewer and other roles are not checked. The completion the watcher
+records when a worker's READY or DONE lane event follows its report is not
+checked either: only `panewire done` is.
+
+A lookup that cannot be read (git or gh fails, or the recorded checkout is gone)
+warns with `done: … skipped` and completion proceeds. A lookup outage never
+blocks completion.
+
+`--no-pr --reason TEXT` records a deliberate no-PR outcome. It waives the push
+and PR parts; the clean-worktree part still applies. The reason is stored on the
+`job.completed` event as `no_pr: true` and `no_pr_reason`: not blank, at most 512
+bytes. `--reason` requires `--no-pr`, and both are refused for `escalate` and
+`restore`.
+
+A rerun of `done` after its completion is recorded is not judged again. Its
+receipts are repaired as [Completion receipts](#completion-receipts) describe; the
+branch may have been merged and deleted since.
+
 ### Completion receipts
 
 A report's identity is `(job, S)`, `S` the sha256 of its bytes. `panewire done`

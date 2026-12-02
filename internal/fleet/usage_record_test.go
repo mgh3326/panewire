@@ -48,6 +48,9 @@ func claudeSession() map[string]any {
 func doneJob(t *testing.T, a *App) {
 	t.Helper()
 	useFakeHK(t).Handle(hkCommentAnswer)
+	// The job records a checkout (usageJob), so done checks it (hk 7997); this
+	// fixture stands for a clean, PR-backed one.
+	answerPRBackedCheckout(t, a.Runner.(*fakeRunner))
 	path := filepath.Join(a.Jobs, "j", "report.md")
 	if err := os.WriteFile(path, []byte("done\n"), 0o600); err != nil {
 		t.Fatal(err)

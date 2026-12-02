@@ -39,6 +39,9 @@ func callsOf(f *fakeRunner) []string {
 // instead of adopting or completing a half-finished attempt.
 func TestSpawnHoldsOperationLockThroughPublicationAndDoneWaits(t *testing.T) {
 	a, s, f, _ := cmdFixture(t)
+	// The spawn records a checkout, so the done it lets through checks it
+	// (hk 7997): this fixture stands for a clean, PR-backed one.
+	answerPRBackedCheckout(t, f)
 	original := f.Do
 	var once sync.Once
 	var heldAtSend bool

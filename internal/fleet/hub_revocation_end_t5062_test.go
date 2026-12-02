@@ -471,6 +471,9 @@ func TestDoneAndEscalateRevokedDuringSessionRead_t5062(t *testing.T) {
 			hk.Handle(hkCommentAnswer)
 			claudeFixture(t, a.Home)
 			store := usageJob(t, a, claudeSession())
+			// The job records a checkout, so done checks it (hk 7997): this
+			// fixture stands for a clean, PR-backed one.
+			answerPRBackedCheckout(t, f)
 			revoked := false
 			base := f.Do
 			f.Do = func(c Command) Result {

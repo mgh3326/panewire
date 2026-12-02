@@ -36,6 +36,8 @@ func (a *App) lifecycleWithOptions(ctx context.Context, kind string, args []stri
 	question := f.String("question", "", "")
 	resultFile := f.String("result", "", "")
 	readyEvent := f.String("ready-event", "", "")
+	noPR := f.Bool("no-pr", false, "")
+	reason := f.String("reason", "", "")
 	if e := f.Parse(args[1:]); e != nil {
 		return fail(exitUsage, "%v", e)
 	}
@@ -51,6 +53,20 @@ func (a *App) lifecycleWithOptions(ctx context.Context, kind string, args []stri
 	// after the job had completed, and the announcement would be lost.
 	if readyEventSet && !laneevent.ValidID(*readyEvent) {
 		return fail(exitUsage, "--ready-event is not a lane.event id (1 to 512 bytes, no control characters)")
+	}
+	if (flagPassed(f, "no-pr") || flagPassed(f, "reason")) && kind != "done" {
+		return fail(exitUsage, "%s accepts no --no-pr or --reason", kind)
+	}
+	// --no-pr records a deliberate no-PR outcome (hk 7997): its reason is the
+	// record's only evidence, so it is required, bounded and never blank.
+	if *noPR && strings.TrimSpace(*reason) == "" {
+		return fail(exitUsage, "--no-pr requires --reason TEXT")
+	}
+	if !*noPR && flagPassed(f, "reason") {
+		return fail(exitUsage, "--reason requires --no-pr")
+	}
+	if len(*reason) > donePRReasonMaxBytes {
+		return fail(exitUsage, "--reason is longer than %d bytes", donePRReasonMaxBytes)
 	}
 	j, e := a.job(id)
 	if e != nil {
@@ -143,6 +159,16 @@ func (a *App) lifecycleWithOptions(ctx context.Context, kind string, args []stri
 		if j, e = a.adoptBriefSent(ctx, j); e != nil {
 			return e
 		}
+		// The implementer checkout check (hk 7997) runs before anything is
+		// recorded, so a refused done writes nothing. The watcher's completion
+		// is not checked. A job that already completed is a rerun that repairs
+		// receipts (the upload or pin failed after completion); its checkout may
+		// have been merged and its branch deleted since, so it is not re-judged.
+		if !watchResult && j.Ended != "job.completed" {
+			if e = a.doneCheckout(ctx, j, *noPR); e != nil {
+				return e
+			}
+		}
 	}
 	recovered := false
 	if readErr != nil {
@@ -225,7 +251,7 @@ func (a *App) lifecycleWithOptions(ctx context.Context, kind string, args []stri
 		return a.doneReport(ctx, j, doneInput{
 			report: *report, body: body, digest: digest, question: *question, result: result,
 			strict: strictResult, watcher: watchResult, late: late, recovered: recovered,
-			readyEvent: ready,
+			readyEvent: ready, noPRReason: noPRReason(*noPR, *reason),
 		})
 	}
 	return a.escalateReport(ctx, j, *report, *question, body, digest, late)
