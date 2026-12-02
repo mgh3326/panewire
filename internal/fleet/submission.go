@@ -110,7 +110,10 @@ type LadderCloseBinding struct {
 	AllowUnnamed bool   `json:"allow_unnamed,omitempty"`
 }
 
-type Accepted struct{ Job, Request string }
+// Accepted is the hub's answer to a submit. Status is the request's state as
+// the hub holds it when it answers; a replay of a request that already ended
+// carries that terminal state (hk 8056).
+type Accepted struct{ Job, Request, Status string }
 
 type SpawnSubmitter interface {
 	Submit(context.Context, Submission) (Accepted, error)
@@ -174,6 +177,7 @@ func (c *hubHTTP) Submit(ctx context.Context, request Submission) (Accepted, err
 	var response struct {
 		Job     string `json:"job_id"`
 		Request string `json:"request_id"`
+		Status  string `json:"status"`
 		Error   string `json:"error"`
 		Reason  string `json:"reason"`
 		Fix     string `json:"fix"`
@@ -185,7 +189,7 @@ func (c *hubHTTP) Submit(ctx context.Context, request Submission) (Accepted, err
 		}
 		return Accepted{}, fail(exitConfig, "%s; fix: %s", message, firstNonempty(response.Fix, "inspect the hub operation and restore its configuration, then replay the saved request"))
 	}
-	return Accepted{Job: response.Job, Request: response.Request}, nil
+	return Accepted{Job: response.Job, Request: response.Request, Status: response.Status}, nil
 }
 
 // conflictMessage prints what the hub said about a 409: its error, the
@@ -235,7 +239,31 @@ func (a *App) SubmitSpawn(ctx context.Context, s Spawn) error {
 	if err != nil {
 		return fail(ErrorCode(err), "spawn response is uncertain or refused; replay this same command and receipt request=%s: %v", request.RequestID, err)
 	}
-	fmt.Fprintf(a.Out, "ACCEPTED job=%s request=%s\n", accepted.Job, accepted.Request)
+	return a.reportAccepted(ctx, hub, accepted)
+}
+
+// reportAccepted prints the hub's answer to a submit. A replay of a request
+// that already ended gets the hub's answer with that terminal state, so it
+// prints the line `spawn status` prints and exits with the code `spawn status`
+// uses for that state, never ACCEPTED (hk 8056). Every other state, including
+// a retryable request the hub resumed and a pending one, prints ACCEPTED.
+func (a *App) reportAccepted(ctx context.Context, hub HubTransport, accepted Accepted) error {
+	if !spawnReplayEnded(accepted.Status) {
+		fmt.Fprintf(a.Out, "ACCEPTED job=%s request=%s\n", accepted.Job, accepted.Request)
+		return nil
+	}
+	reader, ok := hub.(spawnRecordReader)
+	if !ok {
+		return fail(exitConfig, "hub transport cannot read spawn status; configure a current panewire hub")
+	}
+	record, err := reader.ReadSpawnStatus(ctx, accepted.Request)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(a.Out, record.line())
+	if code := spawnStatusExit(record); code != 0 {
+		return fail(code, "spawn request %s is %s", record.Request, record.State)
+	}
 	return nil
 }
 

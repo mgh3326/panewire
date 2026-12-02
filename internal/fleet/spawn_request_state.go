@@ -79,6 +79,18 @@ func spawnStatusExit(record SpawnStatusRecord) int {
 	return exitWaitTimeout
 }
 
+// spawnReplayEnded reports a state a replayed submit answers with its terminal
+// outcome instead of ACCEPTED (hk 8056). retryable is not here: the hub resumes
+// a retryable request on replay and answers with the resumed state, and a
+// pending request keeps printing ACCEPTED.
+func spawnReplayEnded(state string) bool {
+	switch state {
+	case "failed", "refused", "given_up", "cancelled", "deadline_exceeded":
+		return true
+	}
+	return false
+}
+
 // spawnNeverLanded reports a terminal state in which no pane was started for
 // the request, so a submitter-side job directory the hub never held a record
 // for may go (job_dir_ttl.go). Today only failed qualifies on the wire; the

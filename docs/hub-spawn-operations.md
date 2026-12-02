@@ -116,7 +116,13 @@ A request still in flight exits 85, and one still `parked` exits 91 (see
 Observe an accepted request with `panewire spawn status <request_id>` (`--json`
 for the record), never by rerunning `spawn`: a replay of a `retryable` request
 starts a new attempt and restarts its time limit
-([Time limit](#time-limit)). The command makes one read of
+([Time limit](#time-limit)). Replaying the same `spawn` command (the saved
+submission: same job id, flags and brief) is answered with the request's stored
+state: a request that has ended (`failed`, `refused`, `given_up`, `cancelled` or
+`deadline_exceeded`) prints the `spawn status` line below and exits with that
+state's code, and never prints `ACCEPTED`; a `retryable` request resumes as
+above, and a `pending` or in-flight request prints `ACCEPTED`
+(`internal/fleet/submission.go`, `reportAccepted`). The command makes one read of
 `GET /v1/spawns/<request_id>`, writes no saved submission and does not wait.
 It prints one line — `request=`, `state=` and,
 when the answer carries them, `reason=`, `next_check_at=`, `expires_at=`,
