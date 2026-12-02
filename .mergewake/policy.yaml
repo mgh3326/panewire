@@ -16,7 +16,7 @@ blocking:
     reason: Hub and operator authentication changes can disclose tokens or admit writes immediately.
   - paths: ['*artifact*.go', 'internal/**/*artifact*.go']
     reason: The node install executor changes software installed on fleet hosts (fetch, fast-forward, reset and an install step) before a revert.
-  - paths: ['node_pane_close*.go', 'hub_ladder*.go', 'hub_escalate_author*.go', 'hub_writer.go', 'hub_node_command.go']
+  - paths: ['node_pane_close*.go', 'hub_ladder*.go', 'hub_escalate_author*.go', 'hub_writer.go', 'hub_node_command.go', 'hub_pool_action*.go', 'hub_spawn_unworked_release.go', 'hub_quota_handover.go', 'internal/fleet/close_journal.go', 'internal/fleet/watch_hub_close.go', 'internal/fleet/hub_close_*.go', 'internal/fleet/pane_sweep*.go']
     reason: Ladder and pane-close authority can close a live author pane, strand a stage or start a second successor before a revert.
   - paths: ['.github/workflows/**']
     reason: Workflow changes can execute privileged automation before a revert.
