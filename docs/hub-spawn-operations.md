@@ -134,6 +134,7 @@ state.
 
 A submitter-side job directory the hub never held a record for may be removed
 once its request is `failed`, `refused`, `given_up` or `cancelled`.
+
 ## Time limit
 
 hk 4660; design hk design/2026-11-13/hub-owned-spawn-queue §3 rule 2.
