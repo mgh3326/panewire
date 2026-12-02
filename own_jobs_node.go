@@ -149,7 +149,7 @@ func (client *HubClient) nodeJobReap(ctx context.Context, args nodeJobReapArgs) 
 	if target.pane == "" {
 		return nodeJobReapResult{Outcome: nodeJobReapPaneGone}, ""
 	}
-	row, found, err := client.nodeJobReapRow(ctx, args.Job, target.pane)
+	row, found, err := client.nodeJobReapRow(ctx, args.Job, target.pane, !target.receipted)
 	if err != nil {
 		return nil, "herdr_failed"
 	}
@@ -175,7 +175,7 @@ func (client *HubClient) nodeJobReap(ctx context.Context, args nodeJobReapArgs) 
 		// narrows the race to the close call itself: herdr's pane close
 		// takes only the pane id, so a pane answered between this read and
 		// the close is still closed.
-		fresh, found, err := client.nodeJobReapRow(ctx, args.Job, target.pane)
+		fresh, found, err := client.nodeJobReapRow(ctx, args.Job, target.pane, !target.receipted)
 		if err != nil {
 			return nil, "herdr_failed"
 		}
@@ -216,11 +216,13 @@ func (client *HubClient) nodeJobReap(ctx context.Context, args nodeJobReapArgs) 
 }
 
 // nodeJobReapRow finds the pane's row. An agent row is the pane's live harness.
-// A pane the agent list does not name is read from the pane list: a pane whose
-// harness never started (a failed launch's shell) has a label and no agent. A
-// pane is reported gone only when both lists were read and neither names it,
-// so an unreadable pane list is an error, never an absence.
-func (client *HubClient) nodeJobReapRow(ctx context.Context, job, pane string) (nodeHerdrRow, bool, error) {
+// When shellPanes is set (a failed launch's target, which has no receipt), a
+// pane the agent list does not name is read from the pane list: a pane whose
+// harness never started has a label and no agent. A receipted job keeps its
+// agent-only reading, so an exited agent's pane still reads as gone. A pane
+// is reported gone only when every list it was asked of was read and names
+// neither; an unreadable pane list is an error, never an absence.
+func (client *HubClient) nodeJobReapRow(ctx context.Context, job, pane string, shellPanes bool) (nodeHerdrRow, bool, error) {
 	session := client.herdrSessionFor(job, pane)
 	agents, err := client.readNodeAgentsInSession(ctx, session)
 	if err != nil {
@@ -231,6 +233,9 @@ func (client *HubClient) nodeJobReapRow(ctx context.Context, job, pane string) (
 			return agent, true, nil
 		}
 	}
+	if !shellPanes {
+		return nodeHerdrRow{}, false, nil
+	}
 	panes, err := client.readNodePaneRowsInSession(ctx, session)
 	if err != nil {
 		return nodeHerdrRow{}, false, err
@@ -240,7 +245,7 @@ func (client *HubClient) nodeJobReapRow(ctx context.Context, job, pane string) (
 			// The pane list names a label, not an agent name, and a pane with
 			// no agent has no status that a close may rely on: it is never idle,
 			// so only a forced close takes it.
-			row.Name, row.AgentStatus, row.Agent = row.Label, "", ""
+			row.Name, row.AgentStatus, row.Agent = firstNonempty(row.Label, row.Name), "", ""
 			return row, true, nil
 		}
 	}
@@ -282,7 +287,9 @@ func (client *HubClient) nodeJobReapSettled(ctx context.Context, job string, fir
 		timer.Stop()
 		return false, nil
 	}
-	second, found, err := client.nodeJobReapRow(ctx, job, first.PaneID)
+	// The first read was an agent row, and only its agent status is compared here,
+	// so the second read stays agent-only (a receipted job reads as it always has).
+	second, found, err := client.nodeJobReapRow(ctx, job, first.PaneID, false)
 	if err != nil {
 		return false, err
 	}

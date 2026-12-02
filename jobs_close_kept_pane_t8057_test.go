@@ -101,6 +101,30 @@ func TestJobsCloseKeptFailedLaunchPane(t *testing.T) {
 			pane:    "w1:p1",
 			closes:  1,
 		},
+		// A pane-list row may carry the label under "name" with no "label"
+		// (review 4764282226): the label must still be read.
+		{
+			name:    "pane-list row that names the label as name closes with force",
+			events:  []map[string]any{nodeJobReapClaim("lane-a"), jobsCloseCleanupPending("w1:p1")},
+			agents:  nodeAgentList(),
+			panes:   `{"result":{"panes":[{"pane_id":"w1:p1","name":"job-a","cwd":"/work/a"}]}}`,
+			force:   true,
+			outcome: nodeJobReapClosed,
+			pane:    "w1:p1",
+			closes:  1,
+		},
+		// A receipted job keeps its base reading: an agent that exited and left a
+		// plain shell on the receipt's pane is still pane-gone, not pane-changed
+		// (review 4764282232).
+		{
+			name:    "receipted job whose agent exited reads gone even if a shell holds its pane",
+			events:  []map[string]any{nodeJobReapClaim("lane-a"), nodeJobReapSpawn("lane-a", false)},
+			agents:  nodeAgentList(),
+			panes:   jobsClosePaneList(jobsClosePaneRow("w1:p1", labelRow, "/work/a")),
+			force:   true,
+			outcome: nodeJobReapPaneGone,
+			pane:    "w1:p1",
+		},
 		// Acceptance 2: a pane whose identity cannot be confirmed is never
 		// closed and never reported as gone.
 		{
