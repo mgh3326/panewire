@@ -674,18 +674,36 @@ type HubServer struct {
 	ladderMu          sync.Mutex
 	ladderPlan        func(context.Context, fleet.Submission) error
 	ladderPRTransport http.RoundTripper
-	// Admission barriers for testing transfer on either side of the bind.
-	ladderAfterCapture func()
-	ladderAfterBind    func()
-	heldLoop           map[string]*spawnHeldLoop
-	heldLoopOrder      lruIndex[string]
-	consultTimeout     time.Duration
-	staleAfter         time.Duration
-	keepaliveInterval  time.Duration
-	gracePeriod        time.Duration
-	orphanGrace        time.Duration
-	alertObservations  int
-	logger             *slog.Logger
+	// Barriers around the ladder's first close and its bound settlement (hk
+	// 7934, 7982): a test runs a reassignment while capture is done, moves the
+	// clock past a cutoff, or changes the holder or the task at the fence
+	// reply, after the lost mark, before the final task check and inside the
+	// release transaction. The two commit hooks return an error to simulate a
+	// crash: ladderInCommit before the release or the owed mutation is
+	// durable (the transaction rolls back), ladderAfterCommit after the
+	// release or the activation is durable and before its event is relayed.
+	// ladderInBind runs inside an owed binding's transaction, just before its
+	// cutoff sample.
+	ladderBeforeBind      func()
+	ladderInBind          func()
+	ladderAfterCapture    func()
+	ladderAfterBind       func()
+	ladderBeforeSend      func()
+	ladderBeforeFence     func()
+	ladderAfterVerdict    func()
+	ladderAfterMarkLost   func()
+	ladderBeforeTaskCheck func()
+	ladderInCommit        func() error
+	ladderAfterCommit     func() error
+	heldLoop              map[string]*spawnHeldLoop
+	heldLoopOrder         lruIndex[string]
+	consultTimeout        time.Duration
+	staleAfter            time.Duration
+	keepaliveInterval     time.Duration
+	gracePeriod           time.Duration
+	orphanGrace           time.Duration
+	alertObservations     int
+	logger                *slog.Logger
 	// logFile is the optional --log-file sink; the hub owns it once the CLI
 	// constructor succeeds and Close releases it.
 	logFile *os.File

@@ -532,8 +532,11 @@ func (f *ladderCloseFixture) baseBinding(t *testing.T) fleet.LadderCloseBinding 
 		Epoch: 3, Attempt: "attempt-1", Pane: roleHeldPane, Name: f.job, AgentStatus: "idle", Cwd: "/work/" + f.job + "-checkout"}
 }
 
+// A node missing either deadline extension never gets a first owed close. The
+// capable case this test pinned in PR A (#1016) is enabled by hk 7982 and is
+// covered by TestLadderOwedCloseRunsOnACapableNode.
 func TestLadderOwedPaneCloseStaysUnbound(t *testing.T) {
-	for _, capable := range []bool{true, false} {
+	for _, capable := range []bool{false} {
 		name := "downgraded"
 		if capable {
 			name = "current"
@@ -601,8 +604,9 @@ func TestLadderCommittedOwedRowsSurviveHandlerAndSweeps(t *testing.T) {
 		name, verdict   string
 		capable, marker bool
 	}{
-		{name: "closed current", verdict: nodeLadderClosed, capable: true},
-		{name: "fenced current", verdict: nodeLadderFenced, capable: true},
+		// The two capable-node cases PR A (#1016) retained are settled by hk 7982:
+		// see TestBoundSettlementIsOneDecisionForEveryCaller and
+		// TestBoundSettlementAcceptanceKeepsTheOwedRowUntilThePlacementOutcome.
 		{name: "closed downgraded", verdict: nodeLadderClosed},
 		{name: "legacy marker", capable: true, marker: true},
 	} {
@@ -862,16 +866,22 @@ func TestLadderAmbiguousCommitAndLostReplyInterlockAcrossRestart(t *testing.T) {
 }
 
 func TestLadderExpiryPreservesCloseEvidence(t *testing.T) {
+	// hk 7982 settles what PR A (#1016) retained, by consult-7934-ss PR B item 2:
+	// a closed stage of a live author marks it lost and hands off; an unrelated
+	// loss during the fence ends the step with parent_ended and no successor; a
+	// proven fence with unreadable inventory settles once as pane_not_closed.
 	for _, tc := range []struct {
 		name, verdict, end string
 		inventoryUnknown   bool
 		want               ladderStageOutcome
+		marksLost          bool
+		event              string
 	}{
-		{name: "closed while pane present", verdict: nodeLadderClosed, want: stageKept},
-		{name: "unrelated loss during closed fence", verdict: nodeLadderClosed, end: "quota_stop pool=claude", want: stageKept},
+		{name: "closed while pane present", verdict: nodeLadderClosed, want: stageActivated, marksLost: true},
+		{name: "unrelated loss during closed fence", verdict: nodeLadderClosed, end: "quota_stop pool=claude", want: stageReleased, event: "parent_ended"},
 		{name: "matching end during gone fence", verdict: nodeLadderGone, end: "matching", want: stageActivated},
-		{name: "fenced with unreadable inventory", verdict: nodeLadderFenced, inventoryUnknown: true, want: stageKept},
-		{name: "fenced with present pane", verdict: nodeLadderFenced, want: stageReleased},
+		{name: "fenced with unreadable inventory", verdict: nodeLadderFenced, inventoryUnknown: true, want: stageReleased, event: "pane_not_closed"},
+		{name: "fenced with present pane", verdict: nodeLadderFenced, want: stageReleased, event: "staged_expired"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newLadderCloseFixture(t, "pw-task-7934-expiry", true)
@@ -901,21 +911,15 @@ func TestLadderExpiryPreservesCloseEvidence(t *testing.T) {
 			f.hub.expireStagedLadderSteps(t.Context())
 			commands := f.take()
 			ops := commandOps(commands)
-			if ladderActingCloseSent(ops) || slices.Contains(ops, nodeCommandPaneCapture) || slices.Contains(ops, nodeCommandJobMarkLost) ||
+			if ladderActingCloseSent(ops) || slices.Contains(ops, nodeCommandPaneCapture) || slices.Contains(ops, nodeCommandJobMarkLost) != tc.marksLost ||
 				ladderFenceArgs(t, commands).RequestID != binding.RequestID {
 				t.Fatalf("expiry must use the frozen nonacting fence: %v", ops)
 			}
 			if got := f.stageOutcome(t); got != tc.want {
 				t.Fatalf("expiry stage is %s, want %s", got, tc.want)
 			}
-			if tc.want == stageKept {
-				stage, err := f.hub.inbox.store.spawnTask(t.Context(), id)
-				if err != nil || stagedLadderClose(stage) == nil || *stagedLadderClose(stage) != binding {
-					t.Fatalf("expiry lost the historical binding: %+v err=%v", stage, err)
-				}
-			}
-			if tc.want == stageReleased {
-				assertLadderEvents(t, f, "staged_expired")
+			if tc.event != "" {
+				assertLadderEvents(t, f, tc.event)
 			} else if rows, err := f.hub.inbox.store.list("parent", false); err != nil || len(rows) != 0 {
 				t.Fatalf("expiry filed an unexpected terminal event: %+v err=%v", rows, err)
 			}

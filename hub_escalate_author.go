@@ -85,6 +85,10 @@ type hubEscalateAuthorResult struct {
 	// (task, PR). Reason then names the deferral: busy, dirty, unpushed,
 	// waiting, pane_changed, placement, stage_expired or head_moved.
 	ExpiresAt string `json:"expires_at,omitempty"`
+	// owedSettled marks an answer whose owed row was already settled in the
+	// release transaction of a bound stage (hk 7982); the owed-step wrapper
+	// leaves the row alone.
+	owedSettled bool
 }
 
 const (
@@ -210,24 +214,6 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 	if committed && !sameStep {
 		return hubEscalateAuthorResult{Code: "pending", Reason: "another ladder step owns the committed close; retry its original request"}, nil
 	}
-	var verdict ladderVerdict
-	if committed {
-		verdict, err = h.stagedCloseVerdict(ctx, prior)
-		if err != nil {
-			return hubEscalateAuthorResult{}, err
-		}
-		if verdict.unresolved() {
-			h.escalateAuthorUnresolved(ctx, identity, prior.Owner)
-			return ladderStageKept, nil
-		}
-		if deferral != nil {
-			// Keep the binding, reservation and owed row together until bound
-			// owed outcomes can be settled in one durable operation (hk 7982).
-			return ladderStageKept, nil
-		}
-	}
-	// A committed retry reads the holder after the fence, which may have
-	// waited while HK recorded an independent end or this step's own end.
 	record, exists, err := app.ExistingJob(ctx, request.Job)
 	if err != nil || !exists {
 		if staged {
@@ -322,39 +308,9 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		return h.probeHeldPane(ctx, machine, holder.Outcome.Pane, name)
 	}
 	if committed {
-		live := state == "claimed" || state == "spawned"
-		if !live && !finished && !hkTerminalState(state) {
-			return ladderStageKept, nil
-		}
-		code, why := h.escalateAuthorTaskStop(ctx, app, request)
-		if code == "pending" {
-			return hubEscalateAuthorResult{Code: code, Reason: why}, nil
-		}
-		independentEnd := !live && !finished && !resume
-		if code == "" && independentEnd && verdict.state == nodeLadderClosed {
-			return ladderStageKept, nil
-		}
-		parentEnded := code == "" && (independentEnd || finished && verdict.state == nodeLadderGone)
-		if code == "" && !parentEnded && decideLadder(verdict, live || resume, false) == ladderRelease {
-			if finished {
-				switch probeAuthor().state {
-				case heldPaneUnknown:
-					return ladderStageKept, nil
-				case heldPaneAbsent:
-					parentEnded = true
-				}
-			}
-			code, why = "pane_not_closed", "the author pane could not be closed: "+firstNonempty(verdict.reason, verdict.state)
-		}
-		if code != "" || parentEnded {
-			if err := h.releaseBoundLadderRole(ctx, prior, holder, roleKey, live); err != nil {
-				return hubEscalateAuthorResult{}, err
-			}
-			if parentEnded {
-				return h.escalateAuthorParentEnded(ctx, request, owner), nil
-			}
-			return h.escalateAuthorRefusal(ctx, request, owner, code, why, false)
-		}
+		// A committed binding is settled by the one decision every automatic
+		// caller shares (hk 7982), never by this handler's own reading of it.
+		return h.settleBoundStep(ctx, boundSettlement{app: app, request: request, stage: prior, holder: holder, roleKey: roleKey, owner: owner}, owner, newJob, deferral)
 	}
 	var probe heldProbe
 	probed := false
@@ -595,37 +551,33 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		if code, why := h.escalateAuthorTaskStop(ctx, app, request); code != "" {
 			return cancel(code, why)
 		}
-		if deferral != nil {
-			if deferral.unboundStageExpired(prior, h.now()) {
-				return h.withdrawExpiredOwedStage(ctx, *deferral, prior, previousHolder, roleKey)
-			}
-			return hubEscalateAuthorResult{Code: "pending", Reason: "the owed step still needs a pane close; retry"}, nil
+		if deferral.unboundStageExpired(prior, h.now()) {
+			return h.withdrawExpiredOwedStage(ctx, *deferral, prior, previousHolder, roleKey)
 		}
-		candidate := h.ladderCloseCandidate(ctx, holder, name, probe.row, record)
+		candidate := h.ladderCloseCandidate(ctx, holder, name, probe.row, record, deferral)
 		if candidate == nil {
 			return hubEscalateAuthorResult{Code: "pending", Reason: "the close binding is unavailable; retry"}, nil
 		}
-		var retry bool
-		verdict, retry = h.closeStepLadder(ctx, holder, name, probe.row, prior, *candidate)
-		if retry {
+		bound, verdict, dispatch := h.closeStepLadder(ctx, holder, name, probe.row, prior, *candidate, deferral)
+		switch dispatch {
+		case ladderDispatchExpired:
+			return h.withdrawExpiredOwedStage(ctx, *deferral, prior, previousHolder, roleKey)
+		case ladderDispatchRetry:
 			return hubEscalateAuthorResult{Code: "pending", Reason: "the close binding could not be stored; retry"}, nil
 		}
-		switch decideLadder(verdict, !finished, false) {
-		case ladderKeep:
-			h.escalateAuthorUnresolved(ctx, prior.Request.LadderStep, owner)
-			return ladderStageKept, nil
-		case ladderRelease:
-			if err := h.releaseBoundLadderRole(ctx, prior, holder, roleKey, !finished); err != nil {
+		if stagedLadderClose(bound) == nil {
+			// The capture failed before any binding: nothing was sent and
+			// nothing can act, so the stage is released with the refusal.
+			if err := h.releaseStageToLiveHolder(ctx, prior, holder, roleKey, !finished); err != nil {
 				return hubEscalateAuthorResult{}, fmt.Errorf("cannot cancel staged step: %w", err)
-			}
-			if verdict.state == nodeLadderGone {
-				return h.escalateAuthorParentEnded(ctx, request, owner), nil
-			}
-			if reason, ok := deferReasonForClose(verdict); ok {
-				return h.deferLadderStep(ctx, request, reason, holder, false)
 			}
 			return h.escalateAuthorRefusal(ctx, request, owner, "pane_not_closed", "the author pane could not be closed: "+firstNonempty(verdict.reason, verdict.state), false)
 		}
+		c := boundSettlement{app: app, request: request, stage: bound, holder: holder, roleKey: roleKey, owner: owner}
+		if dispatch == ladderDispatchVerdict {
+			c.reply = &verdict
+		}
+		return h.settleBoundStep(ctx, c, owner, newJob, deferral)
 	}
 	if !resume && !finished {
 		lost, why := h.markHolderJobLostBecause(ctx, app, holder, name, endReason)
@@ -640,9 +592,6 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 			currentState := escalateAuthorStr(current, "state")
 			matchingEnd := currentState == "lost" && escalateAuthorStr(current, "end_reason") == endReason
 			if hkTerminalState(currentState) && !matchingEnd {
-				if verdict.state == nodeLadderClosed {
-					return ladderStageKept, nil
-				}
 				if result, stop, err := h.withdrawStageResult(ctx, prior.Request.RequestID, "", roleKey); stop {
 					return result, err
 				}
@@ -714,6 +663,20 @@ func (h *HubServer) escalateAuthorTaskStop(ctx context.Context, app *fleet.App, 
 		return "task_closed", "the task is " + status.State
 	}
 	return "", ""
+}
+
+// settleBoundStep settles a committed stage for the handler and, once it is
+// accepted, waits for the successor's placement like any other activation.
+func (h *HubServer) settleBoundStep(ctx context.Context, c boundSettlement, owner, newJob string, deferral *ladderDeferral) (hubEscalateAuthorResult, error) {
+	settled, err := h.settleBoundStage(ctx, c)
+	if err != nil || !settled.activated {
+		return settled.result, err
+	}
+	placed, err := h.inbox.store.spawnTask(ctx, c.stage.Request.RequestID)
+	if err != nil {
+		return hubEscalateAuthorResult{Code: "pending", Reason: "successor operation unavailable; retry"}, nil
+	}
+	return h.escalateAuthorOutcome(ctx, c.app, c.request, owner, newJob, placed, deferral)
 }
 
 // reconcileStagedLadderStage is the staged-handoff check every activation path
@@ -833,6 +796,18 @@ func (h *HubServer) activateExpiredLadderStage(ctx context.Context, app *fleet.A
 		return
 	}
 	request := hubEscalateAuthorRequest{Task: taskID, Job: parent, Round: id.Round, PR: id.PR}
+	if stagedLadderClose(task) != nil {
+		// A bound stage is never activated on its own reading: the one decision
+		// reads its verdict, the holder's end and the task (hk 7982).
+		holder, err := h.inbox.store.latestSpawnForJob(ctx, parent)
+		if err == nil {
+			_, err = h.settleBoundStage(ctx, boundSettlement{app: app, request: request, stage: task, holder: holder, roleKey: roleKey, owner: firstNonempty(holder.Owner, task.Owner)})
+		}
+		if err != nil {
+			h.logger.Warn("could not resume the bound stage", "task", taskID, "pr", id.PR, "error", err)
+		}
+		return
+	}
 	_, stop, err := h.reconcileStagedLadderStage(ctx, app, request, task.Owner, task.Request.RequestID, roleKey, "")
 	if err != nil {
 		return
@@ -893,7 +868,10 @@ func (h *HubServer) expireStagedLadderSteps(ctx context.Context) {
 		taskID := firstNonempty(spawn.Task, hkRecordTaskID(record))
 		roleKey := fleet.SpawnRoleKey(taskID, spawn.Role, spawn.ReviewPass)
 		if stagedLadderClose(task) != nil {
-			h.expireBoundLadderStage(ctx, app, task, holder, taskID, roleKey)
+			request := hubEscalateAuthorRequest{Task: taskID, Job: id.Parent, Round: id.Round, PR: id.PR}
+			if _, err := h.settleBoundStage(ctx, boundSettlement{app: app, request: request, stage: task, holder: holder, roleKey: roleKey, owner: owner}); err != nil {
+				h.logger.Warn("could not settle the expired bound stage", "task", taskID, "pr", id.PR, "error", err)
+			}
 			continue
 		}
 		state := escalateAuthorStr(record, "state")
@@ -965,10 +943,21 @@ func (h *HubServer) expireStagedLadderSteps(ctx context.Context) {
 	}
 }
 
-func (h *HubServer) escalateAuthorParentEnded(ctx context.Context, request hubEscalateAuthorRequest, owner string) hubEscalateAuthorResult {
+// The ended-author outcome: the predecessor ended on its own, so the staged
+// successor was released and the step has no successor.
+const (
+	parentEndedCode   = "parent_ended"
+	parentEndedReason = "the predecessor ended independently; its staged successor was released"
+)
+
+func escalateAuthorParentEndedEvent(request hubEscalateAuthorRequest, owner string) hubJobEventPayload {
 	text := fmt.Sprintf("ladder step %s: the predecessor ended independently; the staged successor and its reservation were released (round %d, %s)", request.Job, request.Round, request.PR)
-	relayed := h.relayLaneEventContext(ctx, hubJobEventPayload{EventID: fmt.Sprintf("ladder-step:%s:%d:ended:parent_ended", request.Job, request.Round), JobID: request.Job, OwnerLane: owner, NotifyType: "info", Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1, Notice: ownerNoticeFor(request.Job, "ladder_parent_ended", false)}, nil)
-	return hubEscalateAuthorResult{Code: "parent_ended", Reason: "the predecessor ended independently; its staged successor was released", Notified: escalateAuthorNotified(owner, relayed)}
+	return hubJobEventPayload{EventID: fmt.Sprintf("ladder-step:%s:%d:ended:parent_ended", request.Job, request.Round), JobID: request.Job, OwnerLane: owner, NotifyType: "info", Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1, Notice: ownerNoticeFor(request.Job, "ladder_parent_ended", false)}
+}
+
+func (h *HubServer) escalateAuthorParentEnded(ctx context.Context, request hubEscalateAuthorRequest, owner string) hubEscalateAuthorResult {
+	relayed := h.relayLaneEventContext(ctx, escalateAuthorParentEndedEvent(request, owner), nil)
+	return hubEscalateAuthorResult{Code: parentEndedCode, Reason: parentEndedReason, Notified: escalateAuthorNotified(owner, relayed)}
 }
 
 func escalateCheckoutMatches(tree *nodeWorktree, checkout *fleet.HubCheckout) bool {

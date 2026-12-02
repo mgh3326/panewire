@@ -217,6 +217,9 @@ func (h *HubServer) escalateAuthorOwed(ctx context.Context, request hubEscalateA
 		return result, err
 	}
 	deferral.Request = step
+	if result.owedSettled {
+		return result, nil
+	}
 	return h.settleOwedStep(ctx, deferral, result)
 }
 
@@ -419,10 +422,18 @@ func (h *HubServer) finishLadderNotice(ctx context.Context, deferral ladderDefer
 	if err != nil {
 		return "", false, err
 	}
-	relayed := h.relayLaneEventContext(ctx, escalateAuthorRefusalEvent(deferral.Request, owner, deferral.FinalCode, deferral.Reason, false), nil)
+	event := escalateAuthorRefusalEvent(deferral.Request, owner, deferral.FinalCode, deferral.Reason, false)
+	if deferral.FinalCode == parentEndedCode {
+		event = escalateAuthorParentEndedEvent(deferral.Request, owner)
+	}
+	relayed := h.relayLaneEventContext(ctx, event, nil)
 	notified = escalateAuthorNotified(owner, relayed)
 	if owner != "" && notified != escalateAuthorOwnerLane {
 		return notified, false, nil
+	}
+	if deferral.FinalCode == parentEndedCode {
+		// An ended author leaves no owed row once its event is out.
+		return notified, true, h.inbox.store.deleteLadderDeferral(ctx, deferral.TaskID, deferral.PR)
 	}
 	deferral.State = ladderDeferralEnded
 	deferral.LastMS = h.now().UnixMilli()

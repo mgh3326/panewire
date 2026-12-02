@@ -1388,19 +1388,24 @@ func TestEscalateAuthorUnavailableSelectionWithoutStageDoesNotClose(t *testing.T
 	}
 }
 
-func TestEscalateAuthorKeepsClosedStageWhenParentCompletesDuringMark(t *testing.T) {
+// A close that closed the pane keeps its stage when the author's READY races
+// the mark, and the one bound decision (hk 7982, consult-7934-ss PR B item 2:
+// "completed plus closed may activate") then hands the step off on this very
+// call. Before hk 7982 the handler kept the stage for a later sweep.
+func TestEscalateAuthorActivatesClosedStageWhenParentCompletesDuringMark(t *testing.T) {
 	f := newEscalateFixture(t, "author-completes-during-close")
 	f.markLostCompleted = true
-	result, _ := f.escalate(t, nil)
-	if result.Code != "pending" {
-		t.Fatalf("want pending after a raced completion: %+v", result)
+	placed := placedAnywhere
+	result, _ := f.escalate(t, &placed)
+	if result.Code != "" || result.Job != f.job+"-l1" {
+		t.Fatalf("want the handoff after a raced completion: %+v", result)
 	}
 	stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1")
-	if err != nil || stage.Status != "staged" || stagedLadderClose(stage) == nil {
-		t.Fatalf("historical close lost its binding: %+v err=%v", stage, err)
+	if err != nil || stage.Status == "staged" || stagedLadderClose(stage) == nil {
+		t.Fatalf("the closed stage must leave staged with its binding: status=%q err=%v", stage.Status, err)
 	}
 	if ownerID, _, _, err := f.hub.inbox.store.spawnRoleOwner(t.Context(), "42:implementer"); err != nil || ownerID != stage.Request.RequestID {
-		t.Fatalf("stage lost its reservation: owner=%q err=%v", ownerID, err)
+		t.Fatalf("the successor must hold the role: owner=%q err=%v", ownerID, err)
 	}
 }
 
