@@ -26,16 +26,24 @@ func (a *nodeArtifact) installedHead() string {
 }
 
 func (a *nodeArtifact) artifactHeadAt(path string) string {
+	head := a.artifactLinkHeadAt(path)
+	if head == "" {
+		return ""
+	}
+	info, err := os.Lstat(a.version(head))
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	return head
+}
+
+func (a *nodeArtifact) artifactLinkHeadAt(path string) string {
 	link, err := os.Readlink(path)
 	if err != nil || a.store == "" {
 		return ""
 	}
 	head := filepath.Base(link)
 	if !artifactHeadPattern.MatchString(head) || link != a.version(head) {
-		return ""
-	}
-	info, err := os.Lstat(link)
-	if err != nil || !info.IsDir() {
 		return ""
 	}
 	return head
@@ -238,6 +246,17 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 		r.State = "refused:unexpected_head"
 		return r
 	}
+	from := previous
+	if legacy {
+		from = ""
+	}
+	if err := a.preflightArtifactSwitch(from, target); err != nil {
+		var deferred *artifactSwitchDeferral
+		if errors.As(err, &deferred) {
+			r.State = "refused:busy"
+		}
+		return r
+	}
 	if _, err := a.storeGit(ctx, "fetch", "--no-tags", "origin", a.spec.Ref); err != nil {
 		return r
 	}
@@ -268,13 +287,28 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 		r.InstalledHead = a.installedHead()
 		var deferred *artifactSwitchDeferral
 		if errors.As(err, &deferred) {
-			clearArtifactIntent(a.intentPath)
+			a.cleanDeferredArtifactInstall(intent, r)
 			r.State = "refused:busy"
 		}
 		return r
 	}
 	r.Previous, r.InstalledHead = previous, target
 	return a.finishInstall(ctx, intent, r, "installed")
+}
+
+func (a *nodeArtifact) cleanDeferredArtifactInstall(intent artifactInstallIntent, r artifactReport) {
+	// No hook ran. Remove only this attempt's empty output directories.
+	attempt := filepath.Join(a.store, "attempts", intent.Attempt)
+	for _, path := range []string{filepath.Join(attempt, "target"), filepath.Join(attempt, "rollback"), attempt} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("deferred artifact output cleanup failed", "artifact", r.Artifact, "error", err)
+		}
+	}
+	completed := a.completedArtifactReport(r.Artifact, r.InstalledHead)
+	if err := a.retainArtifactVersions(r.InstalledHead, completed.retainedPredecessor()); err != nil {
+		slog.Warn("deferred artifact export retention failed", "artifact", r.Artifact, "error", err)
+	}
+	clearArtifactIntent(a.intentPath)
 }
 
 func (a *nodeArtifact) prepareArtifactAdoption(ctx context.Context, intent artifactInstallIntent) (func(), string) {

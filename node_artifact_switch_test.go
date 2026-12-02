@@ -5,6 +5,7 @@ package panewire
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,10 +30,19 @@ func TestArtifactNewTargetDefersUntilDisplacedLinkAges(t *testing.T) {
 	if r := f.install(target); r.State != "refused:busy" || r.InstalledHead != first || a.hasArtifactIntent() {
 		t.Fatalf("young displaced link: %+v, pending=%v", r, a.hasArtifactIntent())
 	}
+	if _, err := os.Lstat(a.version(target)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("young sibling deferral exported the new target: %v", err)
+	}
 	if head := a.displacedArtifactHead(); head != f.previous {
 		t.Fatalf("deferral reclaimed displaced head: %q", head)
 	}
 	intent := artifactInstallIntent{Attempt: "typed-deferral"}
+	if _, err := a.storeGit(t.Context(), "fetch", "--no-tags", "origin", a.spec.Ref); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.exportArtifactVersion(t.Context(), target, intent.Attempt); err != nil {
+		t.Fatal(err)
+	}
 	var deferral *artifactSwitchDeferral
 	if err := a.switchArtifactVersion(intent, first, target); !errors.As(err, &deferral) || !deferral.retryAt.Equal(now.Add(time.Nanosecond)) {
 		t.Fatalf("switch error = %v, want deferral to the age boundary", err)
@@ -145,7 +155,7 @@ func TestArtifactRecoveryAcrossSiblingExchange(t *testing.T) {
 }
 
 func TestArtifactExchangeUnsupportedDefers(t *testing.T) {
-	for _, errno := range []syscall.Errno{syscall.EINVAL, syscall.ENOSYS} {
+	for _, errno := range []syscall.Errno{syscall.EINVAL, syscall.ENOSYS, syscall.ENOTSUP} {
 		t.Run(errno.Error(), func(t *testing.T) {
 			f := newArtifactFixture(t)
 			f.write(f.origin, "release", "target")
@@ -169,5 +179,67 @@ func TestArtifactExchangeUnsupportedDefers(t *testing.T) {
 				t.Fatalf("retry after exchange became available: %+v", r)
 			}
 		})
+	}
+}
+
+func TestArtifactDeferralReclaimsUnusedAttemptsAndExports(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "release", "target")
+	intent := f.prepareSwitch(f.commit("target"))
+	a := f.artifact()
+	a.exchangeVersionLinks = func(_, _ string) error { return syscall.EINVAL }
+	for i := range 6 {
+		if err := os.Mkdir(a.version(fmt.Sprintf("%040x", i)), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if r := f.install(intent.Target); r.State != "refused:busy" {
+			t.Fatalf("deferral %d: %+v", i, r)
+		}
+	}
+	attempts, err := os.ReadDir(filepath.Join(a.store, "attempts"))
+	if err != nil || len(attempts) != 0 {
+		t.Fatalf("unused attempts: %v, %v", attempts, err)
+	}
+	versions, err := os.ReadDir(filepath.Join(a.store, "versions"))
+	if err != nil || len(versions) > 4 {
+		t.Fatalf("retained versions: %v, %v", versions, err)
+	}
+	if live, sibling := a.installedHead(), a.artifactHeadAt(f.clone+".prev"); live != intent.Previous || sibling != intent.Target {
+		t.Fatalf("after deferrals: live=%q sibling=%q", live, sibling)
+	}
+}
+
+func TestArtifactSiblingCollisionDefersBeforeAdoption(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	sibling := f.clone + ".prev"
+	if err := os.WriteFile(sibling, []byte("operator data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.install(target); r.State != "refused:busy" || !f.artifact().legacyLayout() {
+		t.Fatalf("collision moved legacy checkout or failed permanently: %+v", r)
+	}
+	if data, err := os.ReadFile(sibling); err != nil || string(data) != "operator data" {
+		t.Fatalf("operator path changed: %q, %v", data, err)
+	}
+	if err := os.Remove(sibling); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.install(target); r.State != "installed" {
+		t.Fatalf("retry after collision cleared: %+v", r)
+	}
+}
+
+func TestArtifactDanglingManagedSiblingCanBeRestaged(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "release", "target")
+	intent := f.prepareSwitch(f.commit("target"))
+	a := f.artifact()
+	if err := os.Symlink(a.version(strings.Repeat("0", 40)), f.clone+".prev"); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.install(intent.Target); r.State != "installed" || a.displacedArtifactHead() != intent.Previous {
+		t.Fatalf("reinstall with dangling managed sibling: %+v", r)
 	}
 }

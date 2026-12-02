@@ -61,29 +61,54 @@ func (a *nodeArtifact) displacedArtifactHead() string {
 	return a.artifactHeadAt(a.directory() + ".prev")
 }
 
+func (a *nodeArtifact) preflightArtifactSwitch(from, to string) error {
+	_, _, err := a.artifactSiblingForSwitch(from, to)
+	return err
+}
+
+// The link target identifies a managed sibling even if an older executor
+// pruned its export. The switch itself validates the new target's export.
+func (a *nodeArtifact) artifactSiblingForSwitch(from, to string) (artifactLinkExchange, bool, error) {
+	exchange, err := a.readArtifactLinkExchange(from)
+	if err != nil {
+		return exchange, false, err
+	}
+	previous := a.directory() + ".prev"
+	head := a.artifactLinkHeadAt(previous)
+	if head == to {
+		return exchange, true, nil
+	}
+	if _, err := os.Lstat(previous); errors.Is(err, os.ErrNotExist) {
+		return exchange, false, nil
+	} else if err != nil {
+		return exchange, false, err
+	}
+	if head == "" {
+		return exchange, false, deferArtifactSwitch(fmt.Errorf("artifact sibling path %q is occupied", previous))
+	}
+	retryAt := exchange.SwappedAt.Add(artifactDisplacedLinkMinAge)
+	if a.now().Before(retryAt) {
+		return exchange, false, &artifactSwitchDeferral{retryAt: retryAt}
+	}
+	return exchange, false, nil
+}
+
+func deferArtifactSwitch(cause error) error {
+	slog.Warn("artifact switch deferred", "error", cause)
+	return &artifactSwitchDeferral{cause: cause}
+}
+
 func (a *nodeArtifact) publishArtifactLink(staged, installed, from, to string) error {
 	version := a.version(to)
 	if from == "" {
 		return replaceArtifactLink(staged, installed, version)
 	}
-	exchange, err := a.readArtifactLinkExchange(from)
+	exchange, siblingReady, err := a.artifactSiblingForSwitch(from, to)
 	if err != nil {
 		return err
 	}
 	previous := installed + ".prev"
-	siblingHead := a.displacedArtifactHead()
-	if siblingHead != to {
-		if _, err := os.Lstat(previous); err == nil {
-			if siblingHead == "" {
-				return errors.New("artifact sibling path is occupied")
-			}
-			retryAt := exchange.SwappedAt.Add(artifactDisplacedLinkMinAge)
-			if a.now().Before(retryAt) {
-				return &artifactSwitchDeferral{retryAt: retryAt}
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
+	if !siblingReady {
 		if err := os.Symlink(version, staged); err != nil {
 			return err
 		}
@@ -114,10 +139,9 @@ func (a *nodeArtifact) publishArtifactLink(staged, installed, from, to string) e
 	}
 	if err := exchangeLinks(previous, installed); err != nil {
 		linkErr := &os.LinkError{Op: "exchange", Old: previous, New: installed, Err: err}
-		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOSYS) {
+		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOTSUP) {
 			cause := fmt.Errorf("artifact link exchange unavailable on filesystem containing %q: %w", installed, linkErr)
-			slog.Warn("artifact switch deferred", "error", cause)
-			return &artifactSwitchDeferral{cause: cause}
+			return deferArtifactSwitch(cause)
 		}
 		return linkErr
 	}
