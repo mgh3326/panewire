@@ -20,7 +20,10 @@ func runReleaseDecisionInChild(t *testing.T) bool {
 	if os.Getenv(releaseDecisionFixtureRoot) != "" {
 		return false
 	}
-	root := t.TempDir()
+	root := filepath.Join(t.TempDir(), "release-store")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
 	incumbent := filepath.Join(root, "incumbent")
 	copyReleaseTestExecutable(t, incumbent)
 	pattern := strings.Split(t.Name(), "/")
