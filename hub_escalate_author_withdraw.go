@@ -79,8 +79,8 @@ func ladderRunKeyOf(r hubEscalateAuthorRequest) ladderRunKey {
 	return ladderRunKey{task: r.Task, job: r.Job, pr: r.PR, round: r.Round}
 }
 
-// ladderRunStart registers a call before it can wait on ladderMu. The
-// count is needed only until the call returns, and does not survive restart.
+// ladderRunStart registers a call after dispatch has selected a runnable
+// step. The count is needed only until that step returns.
 func (h *HubServer) ladderRunStart(r hubEscalateAuthorRequest) func() {
 	h.ladderWithdrawalMu.Lock()
 	defer h.ladderWithdrawalMu.Unlock()
@@ -174,6 +174,11 @@ func (h *HubServer) recordEscalateAuthorWithdrawal(ctx context.Context, request 
 	if err != nil {
 		return hubEscalateAuthorResult{}, err
 	}
+	// A terminal row also answers retries for later rounds of this job.
+	// A queued escalation cannot turn that terminal answer into a live step.
+	if !matchesStage && owed && deferral.Job == request.Job && deferral.State != ladderDeferralWaiting {
+		return hubEscalateAuthorResult{Code: "already_ended"}, nil
+	}
 	owed = owed && deferral.Job == request.Job && deferral.Round == request.Round
 	running := stage.Job == "" && h.ladderRunning[ladderRunKeyOf(request)] > 0
 	if !matchesStage && !owed && !running {
@@ -181,10 +186,6 @@ func (h *HubServer) recordEscalateAuthorWithdrawal(ctx context.Context, request 
 			return hubEscalateAuthorResult{}, nil
 		}
 		return hubEscalateAuthorResult{Code: "unknown"}, nil
-	}
-
-	if !matchesStage && owed && deferral.State != ladderDeferralWaiting {
-		return hubEscalateAuthorResult{Code: "already_ended"}, nil
 	}
 
 	unlock, err := h.poolActionLocks.lock(ctx, request.Job)
@@ -291,7 +292,7 @@ func (s *laneInboxStore) ladderWithdrawalStage(ctx context.Context, r hubEscalat
 }
 
 func (s *laneInboxStore) deleteWithdrawnLadderDeferral(ctx context.Context, tx *sql.Tx, r hubEscalateAuthorRequest) error {
-	_, err := tx.ExecContext(ctx, s.q(`DELETE FROM ladder_deferred_steps WHERE task_id=? AND pr=? AND job=? AND round<=?`), r.Task, r.PR, r.Job, r.Round)
+	_, err := tx.ExecContext(ctx, s.q(`DELETE FROM ladder_deferred_steps WHERE task_id=? AND pr=? AND job=? AND (round=? OR (round<? AND state=?))`), r.Task, r.PR, r.Job, r.Round, r.Round, ladderDeferralWaiting)
 	return err
 }
 

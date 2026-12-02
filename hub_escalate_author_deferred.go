@@ -59,7 +59,9 @@ const (
 // step (a deferred row for its task and PR) is answered from its stored state
 // first; otherwise the step runs and may defer.
 func (h *HubServer) escalateAuthor(ctx context.Context, request hubEscalateAuthorRequest) (hubEscalateAuthorResult, error) {
-	defer h.ladderRunStart(request)()
+	if h.ladderBeforeLock != nil {
+		h.ladderBeforeLock()
+	}
 	h.ladderMu.Lock()
 	defer h.ladderMu.Unlock()
 	if result, withdrawn, err := h.replayLadderWithdrawal(ctx, request); withdrawn || err != nil {
@@ -221,8 +223,11 @@ func (h *HubServer) escalateAuthorOwed(ctx context.Context, request hubEscalateA
 			deferral.Job = request.Job
 			deferral.Request = request
 			err := h.underLadderFence(ctx, request, func() error { return h.inbox.store.moveLadderDeferral(ctx, from, deferral) })
-			if errors.Is(err, errLadderWithdrawn) || errors.Is(err, errLadderDeferralMoved) {
+			if errors.Is(err, errLadderWithdrawn) {
 				return ladderWithdrawnResult, nil
+			}
+			if errors.Is(err, errLadderDeferralMoved) {
+				return hubEscalateAuthorResult{Code: "pending", Reason: "the earlier owed step changed; retry this round"}, nil
 			}
 			if err != nil {
 				return hubEscalateAuthorResult{}, err

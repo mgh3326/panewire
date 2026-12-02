@@ -483,3 +483,71 @@ func TestEscalateAuthorWithdrawDuringOwedResume(t *testing.T) {
 		})
 	}
 }
+
+func TestEscalateAuthorWithdrawOlderRoundLeavesNewerRetryable(t *testing.T) {
+	f, _ := deferFixture(t)
+	f.update(func() { f.paneStatus = "working" })
+	earlier := f.request()
+	if got := f.postEscalateAuthor(t, earlier, t14OperatorToken, http.StatusOK); got.Code != "deferred" {
+		t.Fatalf("want earlier round deferred, got %+v", got)
+	}
+	hook, reached, release := pauseLadderCall()
+	defer release()
+	f.hub.ladderBeforeOwed = hook
+	newer := earlier
+	newer.Round++
+	done := f.startEscalateAuthor(t, newer)
+	awaitLadderBarrier(t, reached, "newer round reading the owed step")
+	earlier.WithdrawReason = "pr_closed"
+	f.withdrawLadderStep(t, earlier, "withdrawn")
+	release()
+	reply := t14Result(t, done)
+	var result hubEscalateAuthorResult
+	if err := json.Unmarshal(reply.body, &result); err != nil || reply.status != http.StatusOK || result.Code != "pending" {
+		t.Fatalf("newer round must remain retryable: HTTP %d %s (%v)", reply.status, reply.body, err)
+	}
+	if result := f.postEscalateAuthor(t, newer, t14OperatorToken, http.StatusOK); result.Code != "deferred" {
+		t.Fatalf("newer round retry got %+v", result)
+	}
+	if row, found := f.owed(t); !found || row.Round != newer.Round || row.State != ladderDeferralWaiting {
+		t.Fatalf("newer round not owed after retry: %+v", row)
+	}
+}
+
+func TestEscalateAuthorWithdrawQueuedRoundPreservesTerminalCutoff(t *testing.T) {
+	f, clock := deferFixture(t)
+	f.update(func() { f.paneStatus = "working" })
+	earlier := f.request()
+	if got := f.postEscalateAuthor(t, earlier, t14OperatorToken, http.StatusOK); got.Code != "deferred" {
+		t.Fatalf("want earlier round deferred, got %+v", got)
+	}
+	clock.Advance(25 * time.Hour)
+	f.hub.resumeDeferredLadderSteps(t.Context())
+	before, found := f.owed(t)
+	if !found || before.State != ladderDeferralEnded || before.FinalCode != deferredExpiredCode {
+		t.Fatalf("expected terminal expiry, got %+v", before)
+	}
+	hook, reached, release := pauseLadderCall()
+	defer release()
+	f.hub.ladderBeforeLock = hook
+	queued := earlier
+	queued.Round++
+	done := f.startEscalateAuthor(t, queued)
+	awaitLadderBarrier(t, reached, "queued escalation")
+	withdraw := queued
+	withdraw.WithdrawReason = "pr_closed"
+	f.withdrawLadderStep(t, withdraw, "already_ended")
+	if after, found := f.owed(t); !found || after != before {
+		t.Fatalf("withdrawal changed terminal cutoff: before %+v, after %+v", before, after)
+	}
+	release()
+	reply := t14Result(t, done)
+	var result hubEscalateAuthorResult
+	if err := json.Unmarshal(reply.body, &result); err != nil || reply.status != http.StatusOK || result.Code != deferredExpiredCode {
+		t.Fatalf("queued escalation lost the expiry: HTTP %d %s (%v)", reply.status, reply.body, err)
+	}
+	queued.Round++
+	if got := f.postEscalateAuthor(t, queued, t14OperatorToken, http.StatusOK); got.Code != deferredExpiredCode {
+		t.Fatalf("later round lost the expiry: %+v", got)
+	}
+}

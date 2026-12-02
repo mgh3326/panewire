@@ -191,6 +191,7 @@ func (r hubEscalateAuthorRequest) refusal() string {
 // PR head and needs no close. deferral is set for a request that is already owed.
 // The caller holds ladderMu.
 func (h *HubServer) runEscalateAuthorStep(ctx context.Context, request hubEscalateAuthorRequest, deferral *ladderDeferral) (hubEscalateAuthorResult, error) {
+	defer h.ladderRunStart(request)()
 	if h.ladderBeforeStep != nil {
 		h.ladderBeforeStep()
 	}

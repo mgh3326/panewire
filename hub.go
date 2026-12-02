@@ -690,6 +690,7 @@ type HubServer struct {
 	// ladderInBind runs inside an owed binding's transaction, just before its
 	// cutoff sample.
 	ladderBeforeBind      func()
+	ladderBeforeLock      func()
 	ladderBeforeStep      func()
 	ladderBeforeOwed      func()
 	ladderInBind          func()
