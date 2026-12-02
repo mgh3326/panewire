@@ -288,3 +288,52 @@ func TestBoundSettlementStageExpiresStrictlyAfterItsDeadline(t *testing.T) {
 		}
 	}
 }
+
+// A recoverable refusal replayed for a step with no owed row is kept owed only
+// by a caller that can name the step's selection (the handler holds the CLI's
+// full request). The expiry sweep and the stage resume hold only the step's
+// identity: a row made from it could not be replayed by the owed sweep, which
+// would end the step with a misleading code. They end the step as the sweep
+// always did, once, with the author's role back and no owed row.
+func TestBoundSettlementRecoverableRefusalCreatesNoRowFromASparseRequest(t *testing.T) {
+	for i, reason := range []string{nodePaneQuestionOpen, nodePaneChanged} {
+		for j, caller := range boundCallers {
+			t.Run(reason+"/"+caller.name, func(t *testing.T) {
+				f := newLadderCloseFixture(t, fmt.Sprintf("pw-task-7982-rr%d%d", i, j), true)
+				f.stageBoundLiveSuccessor(t)
+				f.fenceAnswer = nodeLadderRefused
+				f.extraReplyOverride(t, func(op string) map[string]any {
+					if op == nodeCommandLadderFence {
+						return map[string]any{"result": nodeLadderCloseResult{State: nodeLadderRefused, Reason: reason}}
+					}
+					return nil
+				})
+				f.lateClock()
+				f.take()
+				caller.run(t, f, false)
+				row, found := f.owed(t)
+				got := outcomeOf(t, f)
+				if got.stage != "released" || got.role != f.job {
+					t.Fatalf("the stage is released and the author keeps its role: %v", got)
+				}
+				if caller.name == "handler retry" {
+					req := row.Request
+					if !found || row.State != ladderDeferralWaiting || req.Profile == "" || req.Step == "" || req.FromProfile == "" || len(got.events) != 0 {
+						t.Fatalf("the handler keeps the step owed with the request it was given: found=%v row=%+v events=%v", found, row, got.events)
+					}
+					return
+				}
+				if found {
+					t.Fatalf("a caller that holds only the step's identity must not create an owed row: %+v", row.Request)
+				}
+				if !slices.Equal(got.events, []string{"preflight:pane_not_closed"}) {
+					t.Fatalf("the step ends once as a refusal: %v", got)
+				}
+				f.hub.resumeDeferredLadderSteps(t.Context())
+				if again := outcomeOf(t, f); !slices.Equal(again.events, got.events) {
+					t.Fatalf("the owed sweep has nothing to replay: %v", again)
+				}
+			})
+		}
+	}
+}

@@ -26,8 +26,9 @@ func (t boundTuple) String() string {
 
 // forEveryBoundTuple runs the decision over the whole product: the verdict
 // kinds, the holder kinds, the task kinds, the pane kinds, the owed window
-// (none, open, equality, past), the stage deadline (before, at, after) and
-// whether the verdict is this invocation's own reply.
+// (none, open, equality, past), the stage deadline (before, at, after),
+// whether the verdict is this invocation's own reply and whether the caller
+// carries only the step's identity (a sparse request).
 func forEveryBoundTuple(visit func(boundTuple)) int {
 	verdicts := []boundVerdictKind{verdictUnresolved, verdictClosed, verdictGone, verdictRefusedRecoverable, verdictRefusedFinal, verdictFencedRequest, verdictFencedKey}
 	holders := []holderKind{holderUnreadable, holderLive, holderCompleted, holderEndedExact, holderEndedOther}
@@ -43,16 +44,18 @@ func forEveryBoundTuple(visit func(boundTuple)) int {
 					for _, o := range owed {
 						for _, s := range stages {
 							for _, fresh := range []bool{false, true} {
-								f := boundFacts{Verdict: v, Holder: h, Task: task, Pane: p, Owed: o, Stage: s, Fresh: fresh,
-									TaskCode: "job_mismatch", TaskReason: "the task moved", OwedReason: "busy"}
-								switch v {
-								case verdictRefusedRecoverable:
-									f.VerdictReason = nodePaneQuestionOpen
-								case verdictRefusedFinal:
-									f.VerdictReason = "close_failed"
+								for _, sparse := range []bool{false, true} {
+									f := boundFacts{Verdict: v, Holder: h, Task: task, Pane: p, Owed: o, Stage: s, Fresh: fresh, Sparse: sparse,
+										TaskCode: "job_mismatch", TaskReason: "the task moved", OwedReason: "busy"}
+									switch v {
+									case verdictRefusedRecoverable:
+										f.VerdictReason = nodePaneQuestionOpen
+									case verdictRefusedFinal:
+										f.VerdictReason = "close_failed"
+									}
+									visit(boundTuple{f: f, d: decideBoundSettlement(f)})
+									count++
 								}
-								visit(boundTuple{f: f, d: decideBoundSettlement(f)})
-								count++
 							}
 						}
 					}
@@ -142,7 +145,7 @@ func TestBoundDecisionEveryTupleHasOneWellFormedResult(t *testing.T) {
 			t.Fatalf("a committed row never returns %s: %v", deferredExpiredCode, tu)
 		}
 	})
-	if want := 7 * 5 * 4 * 4 * 4 * 3 * 2; n != want {
+	if want := 7 * 5 * 4 * 4 * 4 * 3 * 2 * 2; n != want {
 		t.Fatalf("enumerated %d tuples, want %d", n, want)
 	}
 	for _, action := range []boundAction{boundRetain, boundMarkLost, boundActivate, boundRelease, boundNeedPane} {
@@ -251,6 +254,11 @@ func TestBoundDecisionSupersessionAndIndependentEnd(t *testing.T) {
 // expired for the stage.
 func TestBoundDecisionFenceAndTimeProperties(t *testing.T) {
 	forEveryBoundTuple(func(tu boundTuple) {
+		// A caller that holds only the step's identity cannot make a row the
+		// owed sweep could replay: with no row yet, it never creates one.
+		if tu.f.Sparse && tu.f.Owed == owedNone && tu.d.Owed == owedDefer {
+			t.Fatalf("a sparse request must not create an owed row: %v", tu)
+		}
 		if tu.d.Owed == owedDefer {
 			if tu.f.Verdict != verdictRefusedRecoverable && tu.f.Verdict != verdictFencedRequest {
 				t.Fatalf("only a recoverable refusal or a request fence keeps the step owed: %v", tu)

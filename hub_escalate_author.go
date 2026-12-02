@@ -943,10 +943,21 @@ func (h *HubServer) expireStagedLadderSteps(ctx context.Context) {
 	}
 }
 
-func (h *HubServer) escalateAuthorParentEnded(ctx context.Context, request hubEscalateAuthorRequest, owner string) hubEscalateAuthorResult {
+// The ended-author outcome: the predecessor ended on its own, so the staged
+// successor was released and the step has no successor.
+const (
+	parentEndedCode   = "parent_ended"
+	parentEndedReason = "the predecessor ended independently; its staged successor was released"
+)
+
+func escalateAuthorParentEndedEvent(request hubEscalateAuthorRequest, owner string) hubJobEventPayload {
 	text := fmt.Sprintf("ladder step %s: the predecessor ended independently; the staged successor and its reservation were released (round %d, %s)", request.Job, request.Round, request.PR)
-	relayed := h.relayLaneEventContext(ctx, hubJobEventPayload{EventID: fmt.Sprintf("ladder-step:%s:%d:ended:parent_ended", request.Job, request.Round), JobID: request.Job, OwnerLane: owner, NotifyType: "info", Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1, Notice: ownerNoticeFor(request.Job, "ladder_parent_ended", false)}, nil)
-	return hubEscalateAuthorResult{Code: "parent_ended", Reason: "the predecessor ended independently; its staged successor was released", Notified: escalateAuthorNotified(owner, relayed)}
+	return hubJobEventPayload{EventID: fmt.Sprintf("ladder-step:%s:%d:ended:parent_ended", request.Job, request.Round), JobID: request.Job, OwnerLane: owner, NotifyType: "info", Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1, Notice: ownerNoticeFor(request.Job, "ladder_parent_ended", false)}
+}
+
+func (h *HubServer) escalateAuthorParentEnded(ctx context.Context, request hubEscalateAuthorRequest, owner string) hubEscalateAuthorResult {
+	relayed := h.relayLaneEventContext(ctx, escalateAuthorParentEndedEvent(request, owner), nil)
+	return hubEscalateAuthorResult{Code: parentEndedCode, Reason: parentEndedReason, Notified: escalateAuthorNotified(owner, relayed)}
 }
 
 func escalateCheckoutMatches(tree *nodeWorktree, checkout *fleet.HubCheckout) bool {

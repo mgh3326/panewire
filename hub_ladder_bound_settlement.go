@@ -169,6 +169,14 @@ const (
 	stageAfter
 )
 
+// namesItsSelection reports whether the request carries what the owed sweep
+// replays a step with: the rung it moves to and the rung it moves from. The
+// handler holds the CLI's full request; the expiry sweep and the stage resume
+// hold only the step's identity.
+func (r hubEscalateAuthorRequest) namesItsSelection() bool {
+	return r.Profile != "" && r.Step != "" && r.FromProfile != ""
+}
+
 // boundFacts is everything one settlement decision depends on.
 type boundFacts struct {
 	Verdict boundVerdictKind
@@ -187,6 +195,11 @@ type boundFacts struct {
 	// OwedReason is the owed row's current deferral reason.
 	OwedReason string
 	Stage      stageClock
+	// Sparse is set when the caller holds only the step's identity (the expiry
+	// sweep and the stage resume), not the request that names its selection.
+	// A deferral made from it could not be replayed, so with no owed row yet
+	// such a caller never creates one.
+	Sparse bool
 }
 
 // boundAction is the stage's disposition.
@@ -381,6 +394,12 @@ func releaseWithAuthorPresent(f boundFacts) boundDecision {
 		if f.Owed.elapsed() {
 			return end("pane_not_closed", windowEnded)
 		}
+		// With no row yet, a caller that holds only the step's identity ends the
+		// step as the expiry always did: a row made from its sparse request
+		// could not be replayed by the owed sweep.
+		if f.Owed == owedNone && f.Sparse {
+			break
+		}
 		reason, _ := deferReasonForClose(ladderVerdict{state: nodeLadderRefused, reason: f.VerdictReason})
 		return owe(reason)
 	case verdictRefusedFinal:
@@ -566,7 +585,8 @@ func (h *HubServer) boundVerdictFor(ctx context.Context, c boundSettlement) (bou
 // holder, the task, then the owed row and the clocks.
 func (h *HubServer) readBoundFacts(ctx context.Context, c boundSettlement, verdict boundVerdict) (boundFacts, map[string]any, *ladderDeferral, error) {
 	id := c.stage.Request.LadderStep
-	facts := boundFacts{Verdict: verdict.kind, VerdictReason: verdict.reason, Fresh: c.reply != nil && c.reply.state == nodeLadderClosed}
+	facts := boundFacts{Verdict: verdict.kind, VerdictReason: verdict.reason, Fresh: c.reply != nil && c.reply.state == nodeLadderClosed,
+		Sparse: !c.request.namesItsSelection()}
 	record, exists, err := c.app.ExistingJob(ctx, id.Parent)
 	if err != nil || !exists {
 		facts.Holder = holderUnreadable
@@ -718,7 +738,12 @@ func (h *HubServer) releaseBoundStage(ctx context.Context, c boundSettlement, d 
 			if deferral == nil {
 				return nil
 			}
-			return h.inbox.store.deleteLadderDeferralTx(ctx, tx, c.request.Task, id.PR)
+			// The row becomes the notice of the ended-author event, which is
+			// relayed after this commit: it is dropped only once that event is
+			// out (finishLadderNotice), so a stop in between loses nothing.
+			settled = *deferral
+			settled.State, settled.FinalCode, settled.Reason, settled.LastMS = ladderDeferralNotice, parentEndedCode, parentEndedReason, now
+			return h.inbox.store.putLadderDeferralTx(ctx, tx, settled)
 		}
 		return nil
 	}
@@ -753,6 +778,16 @@ func (h *HubServer) relayBoundOutcome(ctx context.Context, request hubEscalateAu
 	switch {
 	case d.Owed == owedDefer:
 		result = hubEscalateAuthorResult{Code: deferredCode, Reason: d.Reason, ExpiresAt: settled.deadline().Format(time.RFC3339Nano), Notified: escalateAuthorNotNotified}
+	case d.Event == eventParentEnded && owedRow:
+		notified, sent, err := h.finishLadderNotice(ctx, settled)
+		if err != nil {
+			return hubEscalateAuthorResult{}, err
+		}
+		if !sent {
+			result = hubEscalateAuthorResult{Code: "pending", Reason: ladderNoticePendingReason, Notified: notified}
+		} else {
+			result = hubEscalateAuthorResult{Code: parentEndedCode, Reason: parentEndedReason, Notified: notified}
+		}
 	case d.Event == eventParentEnded:
 		result = h.escalateAuthorParentEnded(ctx, request, owner)
 	case d.Owed == owedEnd && owedRow:

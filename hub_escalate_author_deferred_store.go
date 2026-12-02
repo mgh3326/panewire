@@ -170,13 +170,6 @@ func (s *laneInboxStore) deleteLadderDeferral(parent context.Context, taskID, pr
 	return err
 }
 
-// deleteLadderDeferralTx removes a deferred step inside the caller's
-// transaction.
-func (s *laneInboxStore) deleteLadderDeferralTx(ctx context.Context, tx *sql.Tx, taskID, pr string) error {
-	_, err := tx.ExecContext(ctx, s.q(`DELETE FROM ladder_deferred_steps WHERE task_id=? AND pr=?`), taskID, pr)
-	return err
-}
-
 // scanLadderDeferral reads one row in ladderDeferralColumns order.
 func scanLadderDeferral(row interface{ Scan(dest ...any) error }) (ladderDeferral, error) {
 	var deferral ladderDeferral
