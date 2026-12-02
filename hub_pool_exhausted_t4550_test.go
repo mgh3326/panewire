@@ -456,6 +456,20 @@ func TestPoolExhaustedOnlyAccountWideWindowsTrigger(t *testing.T) {
 	}
 }
 
+func TestFreeLimitRetractionHubCoolingFollowsMergedBucket(t *testing.T) {
+	now := time.Now().UTC()
+	reset := now.Add(time.Hour)
+	quota := &FleetStateQuota{Pool: "devin", AccountKey: sweepDevin, Buckets: []FleetStateBucket{}}
+	quota.Free = &FleetStateFree{State: "available"}
+	if got := poolExhaustionsOf(quota, now); len(got) != 0 {
+		t.Fatalf("retracted free hold still derives cooling: %+v", got)
+	}
+	quota.Free = &FleetStateFree{State: "exhausted", ResetsAt: &reset}
+	if got := poolExhaustionsOf(quota, now); len(got) != 1 || got[0].Cause != poolCauseFreeLimit {
+		t.Fatalf("remaining host free hold did not derive cooling: %+v", got)
+	}
+}
+
 func TestPoolExhaustionCoversOnlyBucketProfiles(t *testing.T) {
 	free := poolExhaustion{Cause: poolCauseFreeLimit}
 	paid := poolExhaustion{Cause: "window:weekly"}

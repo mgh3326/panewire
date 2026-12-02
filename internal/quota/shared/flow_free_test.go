@@ -96,6 +96,46 @@ func TestFreeMergeKeepsAnotherHostsLaterHold(t *testing.T) {
 	}
 }
 
+func TestFreeLimitRetractionPreservesOtherHostsHold(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		other  *time.Time
+		want   string
+		wantAt *time.Time
+	}{
+		{name: "only cleared host", want: FreeAvailable},
+		{name: "other host remains", other: at(2 * time.Hour), want: FreeExhausted, wantAt: at(2 * time.Hour)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			hk := newFakeHK(t)
+			aReset := at(3 * time.Hour)
+			contributions := map[string]FreeContribution{
+				"host-a": {ResetAt: aReset, ObservedAt: testNow.Add(-time.Hour)},
+			}
+			if test.other != nil {
+				contributions["host-b"] = FreeContribution{ResetAt: test.other, ObservedAt: testNow.Add(-30 * time.Minute)}
+			}
+			hk.latest = freeStored(testNow.Add(-time.Minute), &FreeBucket{
+				State: FreeExhausted, ResetsAt: aReset, Contributions: contributions,
+			})
+			cleared := &FreeBucket{State: FreeAvailable, Contributions: map[string]FreeContribution{
+				"host-a": {ResetAt: aReset, ObservedAt: testNow, Retracted: true},
+			}}
+			reading, err := newFreeFlow(cleared).Refresh(t.Context(), hk.client(), testKey, mustMeasureNothing(t))
+			if err != nil || reading.Free == nil || reading.Free.State != test.want {
+				t.Fatalf("free bucket %+v err=%v", reading.Free, err)
+			}
+			if test.wantAt != nil && (reading.Free.ResetsAt == nil || !reading.Free.ResetsAt.Equal(*test.wantAt)) {
+				t.Fatalf("reset = %v, want %v", reading.Free.ResetsAt, *test.wantAt)
+			}
+			published := hk.pub[0]["free_bucket"].(map[string]any)
+			if published["state"] != test.want {
+				t.Fatalf("published free bucket %v", published)
+			}
+		})
+	}
+}
+
 // The free tier does not depend on the paid probe: a failed probe still
 // publishes the free state with no paid window, releases the lease, and is not
 // an error (pacelever's rule).

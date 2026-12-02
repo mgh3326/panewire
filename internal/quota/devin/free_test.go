@@ -429,6 +429,69 @@ func TestObserveFreeLimitWritesAndClearsPrivateRecord(t *testing.T) {
 	if got := LocalFree(cfg)(now); got.State != shared.FreeAvailable {
 		t.Fatalf("cleared free limit = %+v", got)
 	}
+	var oldReader struct {
+		Schema  string `json:"schema"`
+		Records map[string]struct {
+			ResetAt string `json:"reset_at"`
+		} `json:"records"`
+	}
+	data, err = os.ReadFile(path)
+	if err != nil || json.Unmarshal(data, &oldReader) != nil || oldReader.Schema != limitRecordSchema || len(oldReader.Records) != 1 {
+		t.Fatalf("older reader could not parse additive retraction: %s err=%v", data, err)
+	}
+	var cleared limitRecord
+	for _, raw := range docRecords(t, data) {
+		if json.Unmarshal(raw, &cleared) != nil || !cleared.Retracted {
+			t.Fatalf("clear did not persist a retraction: %s", raw)
+		}
+	}
+	now = now.Add(time.Minute)
+	if err := ObserveFreeLimit(cfg, now.Add(3*time.Hour).Format(time.RFC3339Nano), "", "swe-2-high", "job:after-clear", "", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := LocalFree(cfg)(now); got.State != shared.FreeExhausted || got.ResetsAt == nil || !got.ResetsAt.Equal(now.Add(3*time.Hour)) {
+		t.Fatalf("later stop did not replace retraction: %+v", got)
+	}
+}
+
+func TestAccountScopedClearDoesNotRetractHostRecord(t *testing.T) {
+	now := testNow.UTC()
+	home := t.TempDir()
+	files := map[string][]byte{
+		filepath.Join(home, ".local/share/devin/credentials.toml"): []byte("windsurf_api_key = 'fixture-token'"),
+		filepath.Join(home, ".config/devin/config.json"):           []byte(`{"devin":{"org_id":"org-fixture"}}`),
+	}
+	cfg := Config{
+		Home: home, Now: func() time.Time { return now },
+		Hostname: func() (string, error) { return "host-a", nil }, UID: func() int { return 1000 },
+		ReadFile: func(path string) ([]byte, error) {
+			data, ok := files[path]
+			if ok {
+				return data, nil
+			}
+			return os.ReadFile(path)
+		},
+	}
+	if err := ObserveFreeLimit(cfg, now.Add(time.Hour).Format(time.RFC3339Nano), "", "swe-2-high", "job:test", "", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := ObserveFreeLimit(cfg, "", "", "", "", "devin:"+fixtureFP, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := LocalFree(cfg)(now); got.State != shared.FreeExhausted || got.ResetsAt == nil || !got.ResetsAt.Equal(now.Add(time.Hour)) {
+		t.Fatalf("account-scoped clear removed host hold: %+v", got)
+	}
+}
+
+func docRecords(t *testing.T, data []byte) map[string]json.RawMessage {
+	t.Helper()
+	var doc struct {
+		Records map[string]json.RawMessage `json:"records"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	return doc.Records
 }
 
 func TestObserveFreeLimitUnknownResetUsesConservativeHold(t *testing.T) {
