@@ -2,6 +2,7 @@ package panewire_test
 
 import (
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mgh3326/panewire"
@@ -45,13 +46,12 @@ func TestPromptQueuedBannerFromBeforeTheSendIsNotArrivalProof_hk4810(t *testing.
 	fixture := newHerdrFixture(t, promptFixtureSchema(false))
 	defer fixture.Close()
 	const queued = "assistant is working\nPress up to edit queued messages\n"
-	reads := 0
+	var reads atomic.Int32
 	fixture.On("agent.list", func() any {
 		return map[string]any{"agents": []any{map[string]any{"agent": "orch", "name": "orch", "label": "orch", "harness": "claude", "pane_id": "p1", "workspace_id": "w1", "cwd": "/work", "revision": 10, "agent_status": "working"}}}
 	})
 	fixture.On("agent.read", func() any {
-		reads++
-		if reads == 3 {
+		if reads.Add(1) == 3 {
 			// The first two reads are preflight and post-send. Closing on the
 			// next read ends the fake exchange after the unchanged old banner
 			// was classified, without making the test wait for its CLI timeout.
