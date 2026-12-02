@@ -130,6 +130,11 @@ var spawnRefusals = []spawnRefusal{
 	// the words of any row below, so it sits above them all, after the submit
 	// window row that a shell-start fault must never be wrapped into.
 	{match: "SHELL_START_FAULT", code: "shell_start_fault", hint: "The pane's shell did not run the readiness echo: a start-up prompt or file held it before the agent started. Read the screen tail the refusal names, make the executing user's shell start without prompts (on oh-my-zsh, the update check must be off for that user), then replay the same command. No brief was sent."},
+	// hk 8054: the pane's shell printed a launch failure ("command not found",
+	// "fork failed") and its prompt is back, so the harness never ran and no
+	// brief was sent. The text quotes the screen tail, so the row sits above the
+	// substring rows below, as the shell-start row does.
+	{match: harnessNotStartedCode, code: "harness_not_started", hint: "The pane's shell could not start the harness: the command was not found, or the host could not fork it. Read the screen tail the refusal names; on the executing host, put the harness on the shell's PATH (or reinstall it) and free the process limit if forks fail, then replay the same command. No brief was sent; the pane is closed when panewire can prove it is the launch's own, otherwise it is kept for panewire find."},
 	// A full quota at the node's gate (hk 5358). The hub moves an automatic
 	// request on to its next candidate; the refusal reaches the requester only
 	// when none is left, or for a pinned profile. The text names the gate's own
