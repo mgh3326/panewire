@@ -52,6 +52,7 @@ func TestEscalateAuthorRefusalForALiveAuthorReleasesTheStagedSuccessor_t5631(t *
 	}{
 		{name: "task moved to another job", set: func(f *escalateFixture) { f.taskBound = "pw-task-81-q1" }, wantCode: "job_mismatch"},
 		{name: "task closed", set: func(f *escalateFixture) { f.taskState = "merged" }, wantCode: "task_closed"},
+		{name: "PR closed", set: func(f *escalateFixture) { f.hkPRState = "closed" }, wantCode: "task_closed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

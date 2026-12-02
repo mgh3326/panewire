@@ -198,34 +198,44 @@ func TestEscalateAuthorDeferredSweepReadsTheRowUnderTheLock(t *testing.T) {
 // that end is the one every later call gets: the row is kept with its final
 // code, the caller does not start a step of its own, and no second event is filed.
 func TestEscalateAuthorDeferredTaskClosedHandOverKeepsItsEnd(t *testing.T) {
-	f, _ := deferFixture(t)
-	f.update(func() { f.paneStatus = "working" })
-	if result := f.call(t, 0); result.Code != "deferred" {
-		t.Fatalf("setup: want a deferred step, got %+v", result)
-	}
-	holder := f.job + "-q1"
-	f.update(func() { f.paneStatus = ""; f.taskBound = holder; f.taskState = "completed" })
-	caller := f.request()
-	caller.Job = holder
-	result, err := f.hub.escalateAuthor(t.Context(), caller)
-	if err != nil || result.Code != "task_closed" {
-		t.Fatalf("the closed task answers task_closed: err=%v %+v", err, result)
-	}
-	deferral, found := f.owed(t)
-	if !found || deferral.State != ladderDeferralEnded || deferral.FinalCode != "task_closed" {
-		t.Fatalf("the end must be kept with its final code: found=%v %+v", found, deferral)
-	}
-	var texts []string
-	eventually(t, 2*time.Second, "the task_closed event", func() bool {
-		texts = append(texts, f.infoTexts()...)
-		return len(texts) >= 1
-	})
-	if again := f.call(t, 0); again.Code != "task_closed" {
-		t.Fatalf("a retry answers the kept end: %+v", again)
-	}
-	texts = append(texts, f.infoTexts()...)
-	if len(texts) != 1 {
-		t.Fatalf("the end is filed once, got %q", texts)
+	for _, tc := range []struct {
+		name  string
+		close func(*escalateFixture)
+	}{
+		{name: "task closed", close: func(f *escalateFixture) { f.taskState = "completed" }},
+		{name: "PR closed", close: func(f *escalateFixture) { f.hkPRState = "closed" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := deferFixture(t)
+			f.update(func() { f.paneStatus = "working" })
+			if result := f.call(t, 0); result.Code != "deferred" {
+				t.Fatalf("setup: want a deferred step, got %+v", result)
+			}
+			holder := f.job + "-q1"
+			f.update(func() { f.paneStatus = ""; f.taskBound = holder; tc.close(f) })
+			caller := f.request()
+			caller.Job = holder
+			result, err := f.hub.escalateAuthor(t.Context(), caller)
+			if err != nil || result.Code != "task_closed" {
+				t.Fatalf("the closure answers task_closed: err=%v %+v", err, result)
+			}
+			deferral, found := f.owed(t)
+			if !found || deferral.State != ladderDeferralEnded || deferral.FinalCode != "task_closed" {
+				t.Fatalf("the end must be kept with its final code: found=%v %+v", found, deferral)
+			}
+			var texts []string
+			eventually(t, 2*time.Second, "the task_closed event", func() bool {
+				texts = append(texts, f.infoTexts()...)
+				return len(texts) >= 1
+			})
+			if again := f.call(t, 0); again.Code != "task_closed" {
+				t.Fatalf("a retry answers the kept end: %+v", again)
+			}
+			texts = append(texts, f.infoTexts()...)
+			if len(texts) != 1 {
+				t.Fatalf("the end is filed once, got %q", texts)
+			}
+		})
 	}
 }
 

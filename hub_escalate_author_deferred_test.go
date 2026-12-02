@@ -301,6 +301,7 @@ func TestEscalateAuthorDeferredFinalCodes(t *testing.T) {
 		code  string
 	}{
 		{"task closed", func(f *escalateFixture) { f.taskState = "completed" }, "task_closed"},
+		{"PR closed", func(f *escalateFixture) { f.hkPRState = "closed" }, "task_closed"},
 		{"task rebound", func(f *escalateFixture) { f.taskBound = "pw-other-job" }, "job_mismatch"},
 		{"author job ended", func(f *escalateFixture) { f.endHolder("quota_stop pool=claude") }, "job_not_live"},
 		{"author pane gone", func(f *escalateFixture) { f.paneAbsent = true }, "job_not_live"},
