@@ -425,14 +425,16 @@ func startReleaseManagerFixture(t *testing.T, target releaseServiceTarget, selec
 	run("/bin/launchctl", "bootstrap", target.Scope, path)
 }
 
-// removeReleaseFixtureService deletes the unit or label outright.
+// removeReleaseFixtureService deletes the unit or label outright. The roster
+// is already stopped, so the systemd unit is only unlinked: with --now the
+// manager would try to stop a unit that the unlink already unloaded and exit 5.
 func removeReleaseFixtureService(t *testing.T, target releaseServiceTarget) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 	defer cancel()
 	binary, args := "/bin/launchctl", []string{"bootout", target.Scope + "/" + target.Name}
 	if target.Manager == releaseSystemd {
-		binary, args = "/usr/bin/systemctl", []string{"--user", "disable", "--now", "--", target.Name}
+		binary, args = "/usr/bin/systemctl", []string{"--user", "disable", "--", target.Name}
 	}
 	if out, err := exec.CommandContext(ctx, binary, args...).CombinedOutput(); err != nil {
 		t.Fatalf("remove isolated service %s: %v %s", target.Name, err, out)
