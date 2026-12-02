@@ -20,13 +20,6 @@ const (
 	releaseHostIntentMax  = 32 << 10
 )
 
-type releaseActivationPhase string
-
-const (
-	releaseStaged   releaseActivationPhase = "staged"
-	releaseTerminal releaseActivationPhase = "terminal"
-)
-
 var errReleaseUnknownSelector = errors.New("release selector does not select the expected executable")
 
 type releaseHostIntent struct {
@@ -40,6 +33,13 @@ type releaseHostIntent struct {
 	Services       []releaseServiceTarget   `json:"services,omitempty"`
 	Baseline       []releaseServiceProcess  `json:"baseline,omitempty"`
 	ReviewWaitFrom time.Time                `json:"review_wait_from,omitempty"`
+	// Until is the saved deadline of the current phase. The supervisor sets
+	// it when it enters prepared, armed, trial and rollback.
+	Until time.Time `json:"until,omitzero"`
+	// TrialRestart and RestoreRestart are journaled before the restart
+	// command runs, so a crash never replays an ambiguous restart.
+	TrialRestart   bool `json:"trial_restart,omitempty"`
+	RestoreRestart bool `json:"restore_restart,omitempty"`
 }
 
 // Initialize just the private lock and journal directory. Opening the full
@@ -71,7 +71,7 @@ type releaseActivationEvent struct {
 func (i releaseHostIntent) valid() bool {
 	o := i.Grant.Order
 	asset, err := ReleaseAssetName(o.Release, o.Platform)
-	return i.Grant.valid() && err == nil &&
+	return i.Grant.valid() && err == nil && i.Phase.known() &&
 		i.PreviousTag == i.Grant.Incumbent &&
 		fs.ValidPath(i.PreviousLink) && i.PreviousLink != "." && i.PreviousLink != releaseHostSelector &&
 		i.Predecessor.Kind == releaseArtifactPredecessorKind && i.Predecessor.Size > 0 && releaseDigestPattern.MatchString(i.Predecessor.Digest) &&
@@ -162,4 +162,95 @@ func (s *releaseArtifactStore) selectorMatchesIncumbent(ctx context.Context, int
 	}
 	selected, err := root.Readlink(releaseHostSelector)
 	return err == nil && selected == path && ctx.Err() == nil
+}
+
+func (s *releaseArtifactStore) targetReleaseLink(intent releaseHostIntent) string {
+	return filepath.Join("release", "candidates", intent.Candidate.Digest, intent.Candidate.Asset)
+}
+
+func (s *releaseArtifactStore) stagedPredecessorLink(intent releaseHostIntent) string {
+	return filepath.Join("release", "predecessor", intent.Predecessor.Digest, releaseArtifactPredecessorName)
+}
+
+func (s *releaseArtifactStore) stagedPredecessorPath(intent releaseHostIntent) string {
+	return filepath.Join(s.predecessorDigestDir(intent.Predecessor.Digest), releaseArtifactPredecessorName)
+}
+
+// selectorState classifies the live selector. The staged predecessor copy
+// counts as the old executable only once a restore may have selected it.
+func (s *releaseArtifactStore) selectorState(intent releaseHostIntent) releaseSelectorState {
+	root, err := os.OpenRoot(s.root)
+	if err != nil {
+		return releaseSelectorUnreadable
+	}
+	defer root.Close()
+	path, err := root.Readlink(releaseHostSelector)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.EINVAL) {
+			return releaseSelectorUnknown
+		}
+		return releaseSelectorUnreadable
+	}
+	switch path {
+	case intent.PreviousLink:
+		return releaseSelectorPrevious
+	case s.stagedPredecessorLink(intent):
+		switch intent.Phase {
+		case releaseRollback, releaseRollbackLocal, releaseRecoveryBlocked, releaseTerminal:
+			return releaseSelectorPrevious
+		}
+		return releaseSelectorUnknown
+	case s.targetReleaseLink(intent):
+		return releaseSelectorTarget
+	default:
+		return releaseSelectorUnknown
+	}
+}
+
+func releaseExecutableObservation(err error) releaseExecutableProof {
+	if err == nil {
+		return releaseExecutableVerified
+	}
+	var access *os.PathError
+	if errors.As(err, &access) && !errors.Is(err, fs.ErrNotExist) {
+		return releaseExecutableUnreadable
+	}
+	return releaseExecutableInvalid
+}
+
+// switchReleaseSelector atomically replaces the selector once it is proven to
+// be in the from state, and only with an executable that verifies.
+func (s *releaseArtifactStore) switchReleaseSelector(ctx context.Context, intent releaseHostIntent, from, to releaseSelectorState) error {
+	if s.selectorState(intent) != from {
+		return errReleaseUnknownSelector
+	}
+	link := intent.PreviousLink
+	if to == releaseSelectorTarget {
+		link = s.targetReleaseLink(intent)
+		if err := verifyReleaseArtifactFile(filepath.Join(s.root, link), intent.Candidate); err != nil {
+			return err
+		}
+	} else {
+		if err := verifyReleaseArtifactFile(s.stagedPredecessorPath(intent), intent.Predecessor); err != nil {
+			return errors.New("staged release predecessor cannot be verified")
+		}
+		digest, size, err := releaseExecutableDigest(ctx, filepath.Join(s.root, link))
+		if err != nil || digest != intent.Predecessor.Digest || size != intent.Predecessor.Size {
+			link = s.stagedPredecessorLink(intent)
+		}
+	}
+	root, err := os.OpenRoot(s.root)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	tmp := ".activation-" + s.newAttempt()
+	if err := root.Symlink(link, tmp); err != nil {
+		return err
+	}
+	defer root.Remove(tmp)
+	if err := root.Rename(tmp, releaseHostSelector); err != nil {
+		return err
+	}
+	return syncArtifactDirectory(s.root)
 }

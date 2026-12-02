@@ -1695,16 +1695,37 @@ platform, SHA-256 digest, generation, and attempt. The public node-command
 endpoint refuses this operation. The Git `artifact.install` command keeps its
 own wire format.
 
-The release order is disabled by default on both sides. PREPARE stages the
-candidate and predecessor after checking release evidence and preparation
-gates. A GRANT or STATUS for a staged attempt seals `node.release.deferred`
-once the node proves the incumbent selector. The production hub has no
-commit provider for issuing new orders.
+The release order is disabled by default on both sides. Its actions are:
+
+- PREPARE stages the candidate and predecessor after checking release
+  evidence and preparation gates.
+- GRANT asks the node to arm a staged attempt. The hub sends it only to a node
+  that also advertises `node_release_arm_v1`. The node rechecks every gate
+  under its spawn hold, then hands the attempt to its supervisor; any failed
+  gate, or acceptance switched off, seals `node.release.deferred`.
+- STATUS reads the attempt's phase and settles a staged attempt as
+  `node.release.deferred` once the node proves the incumbent selector.
+- CONFIRM echoes the health record a node reported, after the hub sees every
+  roster node on a fresh session at that record's version. The node accepts
+  only a record equal to its own.
+
+A result carries the node's `state` (`preparing`, `prepared`, `armed`,
+`trial`, `rollback`, `rollback_local`, `recovery_blocked`, `terminal`,
+`refused`, `deferred`), its latest receipt, earlier history events, and, while
+an attempt is in flight, its local `health` record. The events are
+`reviewer_wait_elapsed`, `trial_started`, `rollback_started`, `deferred`
+(also recorded when a locally healthy rollback awaits confirmation),
+`recovery_blocked`, and the sealed outcomes `refused`, `deferred`, `current`,
+`installed` and `rolled_back`.
 
 A node replays a durable disposition after a reconnect or acceptance
-switch-off. Only sealed `refused`, `deferred`, and `current` receipts can
-settle the permit. The hub queues release events before freeing the permit
-and replays pending events after a restart. Consumers deduplicate publication
-retries by attempt and event ID. See the
-[configuration and enrollment prerequisites](config.md#node-release-activation)
+switch-off. Only a sealed receipt can settle the permit. `refused`, `deferred`
+and `current` settle as before. `installed` and `rolled_back` settle only when
+the node reconnected on a new session after the grant at the receipt's
+version, and every roster node is on a fresh session at that version; the hub
+checks this immediately before the record that frees the permit and never
+holds its mutex across a disk write. The hub queues release events before
+freeing the permit and replays pending events after a restart. Consumers
+deduplicate publication retries by attempt and event ID. See the
+[configuration, phases and enrollment prerequisites](config.md#node-release-activation)
 and the [split decision](hk:doc/decisions/2026-12-02/pw-7870-split-at-grant).

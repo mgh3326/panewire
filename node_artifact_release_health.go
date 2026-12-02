@@ -2,20 +2,50 @@ package panewire
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
-const releaseObserveLimit = 12 * time.Second
+const (
+	releaseObserveLimit = 12 * time.Second
+	releaseHealthFile   = "health.json"
+	releaseConfirmFile  = "confirmation.json"
+)
+
+// releaseServiceHealthRecord names one observed set of service processes for
+// one grant. The hub confirms it by echoing it back, and the node accepts the
+// confirmation only when it equals the node's own saved record.
+type releaseServiceHealthRecord struct {
+	Grant    ActivationPermit `json:"grant"`
+	Version  string           `json:"version"`
+	HealthID string           `json:"health_id"`
+}
+
+// releaseServiceProbes replaces the process probes in tests; the zero value
+// uses the host's.
+type releaseServiceProbes struct {
+	matches func(ctx context.Context, service releaseManagedService, pid int, path string) (bool, error)
+	ready   func(ctx context.Context, socket string, pid int) bool
+}
+
+type enrolledReleaseServices struct {
+	store  *releaseArtifactStore
+	runner releaseManagerRunner
+	probes releaseServiceProbes
+}
 
 func releaseServiceBaseline(ctx context.Context, targets []releaseServiceTarget, selector string) ([]releaseServiceProcess, error) {
 	ctx, cancel := context.WithTimeout(ctx, releaseObserveLimit)
@@ -227,4 +257,179 @@ func releaseProcessMatches(ctx context.Context, service releaseManagedService, p
 		return false, errors.New("running executable identity unavailable")
 	}
 	return false, nil
+}
+
+func (s enrolledReleaseServices) processMatches(ctx context.Context, service releaseManagedService, pid int, path string) (bool, error) {
+	if s.probes.matches != nil {
+		return s.probes.matches(ctx, service, pid, path)
+	}
+	return releaseProcessMatches(ctx, service, pid, path)
+}
+
+func (s enrolledReleaseServices) processReady(ctx context.Context, socket string, pid int) bool {
+	if s.probes.ready != nil {
+		return s.probes.ready(ctx, socket, pid)
+	}
+	return releaseLocalReadiness(ctx, socket, pid)
+}
+
+// Observe is the one classifier of the enrolled roster. It judges the
+// executable the selector chose (the target's when target is true, otherwise
+// the predecessor's) and returns a typed value with no error to drop: every
+// reading that is not proof is releaseHealthUnproven, which the recovery
+// table bounds by the phase deadline. Only a settled manager that shows a
+// missing, unreplaced or different process is releaseHealthStale, the one
+// observation that may authorize a restart.
+func (s enrolledReleaseServices) Observe(ctx context.Context, intent releaseHostIntent, target bool) releaseHealth {
+	ctx, cancel := context.WithTimeout(ctx, releaseObserveLimit)
+	defer cancel()
+	if len(intent.Services) == 0 || len(intent.Services) != len(intent.Baseline) {
+		return releaseHealthUnproven
+	}
+	version, expected := intent.PreviousTag, ""
+	if target {
+		version, expected = intent.Grant.Order.Release, filepath.Join(s.store.root, s.store.targetReleaseLink(intent))
+		if verifyReleaseArtifactFile(expected, intent.Candidate) != nil {
+			return releaseHealthUnproven
+		}
+	} else {
+		// The original immutable path may still be selected. Verify its
+		// bytes against the staged predecessor before accepting the inode.
+		link, err := activeReleaseExecutable(s.store.root)
+		if err != nil {
+			return releaseHealthUnproven
+		}
+		expected = filepath.Join(s.store.root, link)
+		digest, size, err := releaseExecutableDigest(ctx, expected)
+		if err != nil || digest != intent.Predecessor.Digest || size != intent.Predecessor.Size {
+			return releaseHealthUnproven
+		}
+	}
+	// Sample the manager for the whole roster before any process can
+	// authorize a restart: a queued job on one unit (including one that a
+	// PartOf sibling's restart propagated), a missing unit, a changed profile
+	// or a manager timeout on any unit leaves the roster unproven.
+	selector := filepath.Join(s.store.root, releaseHostSelector)
+	instances := make([]releaseServiceProcess, len(intent.Services))
+	stale := false
+	for i, enrolled := range intent.Services {
+		service := releaseManagedService{target: enrolled, selector: selector, run: s.runner}
+		instance, err := service.process(ctx)
+		if err != nil {
+			return releaseHealthUnproven
+		}
+		stale = stale || instance.PID == 0
+		instances[i] = instance
+	}
+	if stale {
+		return releaseHealthStale
+	}
+	unproven := false
+	for i, enrolled := range intent.Services {
+		service := releaseManagedService{target: enrolled, selector: selector, run: s.runner}
+		instance, err := releaseProcessGeneration(ctx, service, instances[i])
+		if err != nil {
+			unproven = true
+			continue
+		}
+		instances[i] = instance
+		baseline := intent.Baseline[i]
+		if instance.PID == baseline.PID && instance.Generation == baseline.Generation {
+			stale = true
+			continue
+		}
+		matches, err := s.processMatches(ctx, service, instance.PID, expected)
+		switch {
+		case err != nil:
+			unproven = true
+		case !matches:
+			stale = true
+		case !instance.Ready || !s.processReady(ctx, enrolled.Socket, instance.PID):
+			unproven = true
+		}
+	}
+	if stale {
+		return releaseHealthStale
+	}
+	if unproven {
+		return releaseHealthUnproven
+	}
+	raw, err := json.Marshal(instances)
+	if err != nil {
+		return releaseHealthUnproven
+	}
+	local := releaseServiceHealthRecord{
+		Grant: intent.Grant, Version: version, HealthID: fmt.Sprintf("%x", sha256.Sum256(raw)),
+	}
+	if existing := s.store.readReleaseHealth(releaseHealthFile); existing == nil || *existing != local {
+		if err := writeArtifactRecord(filepath.Join(s.store.releaseDir(), releaseHealthFile), local); err != nil {
+			return releaseHealthUnproven
+		}
+	}
+	if existing := s.store.readReleaseHealth(releaseConfirmFile); existing != nil && *existing == local {
+		return releaseHealthConfirmed
+	}
+	return releaseHealthLocal
+}
+
+// Restart asks the managers to restart the whole enrolled roster, one command
+// per launchd label and one per systemd scope so PartOf dependents restart
+// together. A command's exit does not establish what the manager did, so a
+// failure is only logged: the next Observe reconciles, and the supervisor
+// journals the restart before calling this and never replays it.
+func (s enrolledReleaseServices) Restart(ctx context.Context, intent releaseHostIntent) {
+	type managerCommand struct {
+		binary string
+		args   []string
+	}
+	if len(intent.Services) == 0 || len(intent.Services) > releaseMaxServices {
+		slog.Warn("release restart refused an invalid service count", "attempt", intent.Grant.Order.Attempt)
+		return
+	}
+	commands := make([]managerCommand, 0, len(intent.Services))
+	systemdUnits := make(map[string][]string)
+	for _, target := range intent.Services {
+		if !target.valid() {
+			slog.Warn("release restart refused an invalid service target", "attempt", intent.Grant.Order.Attempt)
+			return
+		}
+		if target.Manager == releaseSystemd {
+			systemdUnits[target.Scope] = append(systemdUnits[target.Scope], target.Name)
+		} else {
+			commands = append(commands, managerCommand{"/bin/launchctl", []string{"kickstart", "-k", target.Scope + "/" + target.Name}})
+		}
+	}
+	for _, scope := range []string{"system", "user"} {
+		if units := systemdUnits[scope]; len(units) != 0 {
+			commands = append(commands, managerCommand{"/usr/bin/systemctl", append([]string{"--" + scope, "restart", "--"}, units...)})
+		}
+	}
+	// Observe validated the entire roster before the restart checkpoint.
+	// Checking jobs again here could see work caused by a sibling unit's
+	// PartOf relationship and skip a restart that has already been journaled.
+	failures := make([]error, len(commands))
+	var restarts sync.WaitGroup
+	for i, command := range commands {
+		restarts.Go(func() {
+			_, failures[i] = s.runner(ctx, command.binary, command.args...)
+		})
+	}
+	restarts.Wait()
+	if err := errors.Join(failures...); err != nil {
+		slog.Warn("release restart command did not report success", "attempt", intent.Grant.Order.Attempt, "error", err)
+	}
+}
+
+func (s *releaseArtifactStore) readReleaseHealth(name string) *releaseServiceHealthRecord {
+	dir, err := os.OpenRoot(s.releaseDir())
+	if err != nil {
+		return nil
+	}
+	defer dir.Close()
+	var record releaseServiceHealthRecord
+	ok, err := readPrivateReleaseRecord(dir, name, releaseConfigLimit, &record)
+	if !ok || err != nil || !record.Grant.valid() || !releaseDigestPattern.MatchString(record.HealthID) {
+		return nil
+	}
+	return &record
 }

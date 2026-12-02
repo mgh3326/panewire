@@ -129,7 +129,7 @@ func TestReleaseHubKeepsAndSettlesPermitAfterIssuingDisabled(t *testing.T) {
 	conn := t14Node(t, hub, server, false)
 	if err := wsjson.Write(t.Context(), conn, map[string]any{
 		"type": "hello", "machine_id": "machine-a", "version": grant.Incumbent, "accepting": false,
-		"capabilities": []string{nodeReleaseCapability},
+		"capabilities": []string{nodeReleaseCapability, nodeReleaseArmCapability},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestReleaseHubSettlesAcceptanceDisabledBeforePrepare(t *testing.T) {
 	conn := t14Node(t, hub, server, false)
 	if err := wsjson.Write(t.Context(), conn, map[string]any{
 		"type": "hello", "machine_id": client.machineID, "version": grant.Incumbent,
-		"accepting": false, "capabilities": []string{nodeReleaseCapability},
+		"accepting": false, "capabilities": []string{nodeReleaseCapability, nodeReleaseArmCapability},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +264,7 @@ func TestReleaseHubRechecksIssuingBeforeFirstGrant(t *testing.T) {
 	conn := t14Node(t, hub, server, false)
 	if err := wsjson.Write(t.Context(), conn, map[string]any{
 		"type": "hello", "machine_id": "machine-a", "version": grant.Incumbent, "accepting": false,
-		"capabilities": []string{nodeReleaseCapability},
+		"capabilities": []string{nodeReleaseCapability, nodeReleaseArmCapability},
 	}); err != nil {
 		t.Fatal(err)
 	}

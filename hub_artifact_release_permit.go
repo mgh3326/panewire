@@ -62,6 +62,11 @@ type releasePermitPeer struct {
 	ConnectedAt               time.Time
 	ObservedAt                time.Time
 	Current                   bool
+	// Roster reports whether every node of the permit's roster is still on a
+	// fresh session at the receipt's version. It is required to settle
+	// installed and rolled_back, and the hub answers it under its own lock
+	// without writing to disk inside it.
+	Roster func() bool
 }
 
 func (r releasePermitReceipt) binds(permit ActivationPermit) bool {
@@ -71,8 +76,10 @@ func (r releasePermitReceipt) binds(permit ActivationPermit) bool {
 	switch r.Event {
 	case "node.release.refused", "node.release.deferred":
 		return true
-	case "node.release.current":
+	case "node.release.current", "node.release.installed":
 		return r.Version == permit.Order.Release
+	case "node.release.rolled_back":
+		return r.Version == permit.Incumbent
 	}
 	return false
 }
@@ -87,6 +94,11 @@ func (r releasePermitReceipt) authorizesSettlement(permit ActivationPermit, peer
 		return true
 	case "node.release.current":
 		return (peer.Session == permit.Session || peer.ConnectedAt.After(permit.GrantedAt)) && peer.Version == r.Version
+	case "node.release.installed", "node.release.rolled_back":
+		// The node restarted: its authenticated session must be new, at the
+		// version it reports, and so must every other node of the roster.
+		return peer.ConnectedAt.After(permit.GrantedAt) && peer.Session != permit.Session &&
+			peer.Version == r.Version && peer.Roster != nil && peer.Roster()
 	}
 	return false
 }
@@ -121,6 +133,9 @@ func (p ActivationPermit) valid() bool {
 type releaseActivationStore struct {
 	dir              string
 	beforeEventWrite func()
+	// beforeSettleWrite runs before each record settle writes after its
+	// history event; tests use it to observe the hub's locks during I/O.
+	beforeSettleWrite func()
 }
 
 func openReleaseActivationStore(dir string) (releaseActivationStore, error) {
@@ -245,10 +260,21 @@ func (s releaseActivationStore) settle(receipt releasePermitReceipt, peer releas
 		at = record.Permit.GrantedAt
 	}
 	outcome := releaseOrderDisposition{Permit: record.Permit, Receipt: receipt, SettledAt: at}
+	if s.beforeSettleWrite != nil {
+		s.beforeSettleWrite()
+	}
 	if err := writeArtifactRecord(filepath.Join(s.dir, releaseOrderDispositionName(receipt.Order)), outcome); err != nil {
 		return false, err
 	}
+	// The writes above take time. The roster is asked once more immediately
+	// before the record that frees the permit.
+	if !receipt.authorizesSettlement(record.Permit, peer) {
+		return false, nil
+	}
 	record.Disposition = &receipt
+	if s.beforeSettleWrite != nil {
+		s.beforeSettleWrite()
+	}
 	if err := writeArtifactRecord(filepath.Join(s.dir, releasePermitRecord), record); err != nil {
 		return false, err
 	}
