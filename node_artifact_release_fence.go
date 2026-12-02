@@ -2,12 +2,44 @@ package panewire
 
 import (
 	"errors"
+	"log/slog"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 )
 
 const releaseSpawnFenceName = "spawn-admission.lock"
+
+// releaseFenceWarnInterval bounds the refusal warning: a fence held for hours
+// logs one line per reason per interval, not one per refused launch.
+const releaseFenceWarnInterval = 10 * time.Minute
+
+// releaseFenceLog rate-limits the refusal warning. now is injected so tests
+// can drive the interval with a fake clock.
+type releaseFenceLog struct {
+	now  func() time.Time
+	mu   sync.Mutex
+	last map[string]time.Time
+}
+
+var releaseFenceRefusals = &releaseFenceLog{now: time.Now}
+
+// refuse logs a refused admission under its reason unless the same reason
+// was logged less than releaseFenceWarnInterval ago.
+func (l *releaseFenceLog) refuse(reason string, attrs ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	if last, ok := l.last[reason]; ok && now.Sub(last) < releaseFenceWarnInterval {
+		return
+	}
+	if l.last == nil {
+		l.last = map[string]time.Time{}
+	}
+	l.last[reason] = now
+	slog.Warn("release spawn admission refused", append([]any{"reason", reason}, attrs...)...)
+}
 
 // lockReleaseSpawnFence takes the durable per-executable hold, a flock on a
 // path inside the artifact store. A launched spawn holds the shared side
@@ -45,8 +77,15 @@ func lockReleaseSpawnFence(dir string, exclusive bool) (func(), error) {
 // unreadable state and an unfinished intent fence new work; the caller
 // retries after retry.
 func releaseSpawnAdmission() (unlock func(), retry time.Duration) {
+	return releaseSpawnAdmissionLogged(releaseFenceRefusals)
+}
+
+// releaseSpawnAdmissionLogged is releaseSpawnAdmission with its refusal
+// warnings sent to refusals. Each refusal names its reason once per interval.
+func releaseSpawnAdmissionLogged(refusals *releaseFenceLog) (unlock func(), retry time.Duration) {
 	config, err := loadNodeReleaseEnrollment()
 	if err != nil {
+		refusals.refuse("config", "err", err)
 		return nil, time.Second
 	}
 	if config.Store == "" {
@@ -54,15 +93,23 @@ func releaseSpawnAdmission() (unlock func(), retry time.Duration) {
 	}
 	store := releaseArtifactStore{root: config.Store}
 	if err := store.ensureReleaseDirectory(); err != nil {
+		refusals.refuse("store", "err", err)
 		return nil, time.Second
 	}
 	unlock, err = lockReleaseSpawnFence(store.releaseDir(), false)
 	if err != nil {
+		refusals.refuse("fence", "err", err)
 		return nil, time.Second
 	}
 	intent, err := store.hostIntent()
-	if err != nil || intent != nil && intent.Phase != releaseTerminal && intent.Phase != releaseStaged {
+	if err != nil {
 		unlock()
+		refusals.refuse("journal unreadable", "err", err)
+		return nil, time.Second
+	}
+	if intent != nil && intent.Phase != releaseTerminal && intent.Phase != releaseStaged {
+		unlock()
+		refusals.refuse("journal phase "+string(intent.Phase), "phase", intent.Phase, "attempt", intent.Grant.Order.Attempt)
 		return nil, time.Second
 	}
 	return unlock, 0
