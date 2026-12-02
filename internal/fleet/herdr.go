@@ -643,6 +643,21 @@ func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane stri
 	return nil
 }
 
+// agentWaitTimeoutError marks a wait that ended on herdr's own timeout: the
+// agent was started and never reported idle. The spawn records it so cleanup
+// may close the pane while herdr still reports an unknown status.
+type agentWaitTimeoutError struct{ err error }
+
+func (e agentWaitTimeoutError) Error() string { return e.err.Error() }
+func (e agentWaitTimeoutError) Unwrap() error { return e.err }
+
+// herdrWaitTimedOut reads herdr's timeout answer to an agent wait: the
+// "timeout" error code, or the text "timed out".
+func herdrWaitTimedOut(r Result) bool {
+	out := r.Out + r.Err
+	return strings.Contains(out, `"code":"timeout"`) || strings.Contains(out, "timed out")
+}
+
 // waitAgentIdle waits for the pane's agent to be ready (idle or done). Herdr's
 // default also wakes on blocked, which is not ready for an initial brief. Herdr
 // answers agent_not_found at once for a pane whose agent it has not detected
@@ -659,7 +674,11 @@ func (a *App) waitAgentIdle(ctx context.Context, pane string, timeout time.Durat
 		// pass the initial brief gate.
 		r := a.callWithTimeout(ctx, left+10*time.Second, "herdr", "agent", "wait", pane, "--until", "idle", "--until", "done", "--timeout", fmt.Sprint(left.Milliseconds()))
 		if r.Code == 0 || !strings.Contains(r.Out+r.Err, "agent_not_found") || !a.Now().Before(deadline) {
-			return check(r, "herdr")
+			e := check(r, "herdr")
+			if e != nil && herdrWaitTimedOut(r) {
+				return agentWaitTimeoutError{e}
+			}
+			return e
 		}
 		if e := a.Sleep(ctx, time.Second); e != nil {
 			return e
@@ -833,12 +852,44 @@ func (a *App) codexComposerReady(screen, cwd string, launch Launch) bool {
 		if line != "›" && line != "› Ask Codex to do anything" {
 			return false
 		}
+		// Codex draws unsent follow-ups above an empty composer, which still
+		// shows the placeholder. A brief sent now would join that queue.
+		if codexQueueShownAbove(lines, i) {
+			return false
+		}
 		if i+1 == len(lines) {
 			return true
 		}
 		next := strings.TrimSpace(lines[i+1])
 		return next == "" || codexContextFooter.MatchString(next) ||
 			strings.Contains(next, " · ") && CodexFooterProof(next, launch.ModelID, launch.Effort, cwd, a.Home)
+	}
+	return false
+}
+
+// codexQueueHeadings title the rows Codex draws above its composer for messages
+// it holds unsent. It is the list in node_reap.go (nodeCodexQueueHeadings),
+// which this package cannot import.
+var codexQueueHeadings = []string{
+	"• Messages to be submitted after next tool call",
+	"• Messages to be submitted at end of turn",
+	"• Queued follow-up inputs",
+}
+
+// codexQueueShownAbove reports whether the composer row at lines[composer] sits
+// under a queue preview: a heading, then indented rows for each queued message.
+func codexQueueShownAbove(lines []string, composer int) bool {
+	for i := composer - 1; i >= 0; i-- {
+		line := lines[i]
+		if strings.TrimSpace(line) == "" || line[0] == ' ' || line[0] == '\t' {
+			continue
+		}
+		for _, heading := range codexQueueHeadings {
+			if strings.HasPrefix(line, heading) {
+				return true
+			}
+		}
+		return false
 	}
 	return false
 }
