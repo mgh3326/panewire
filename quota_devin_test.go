@@ -343,7 +343,7 @@ func TestDevinFreeBucketIsPublishedAndRead(t *testing.T) {
 	if err != nil || reading.Free == nil || reading.Free.State != shared.FreeAvailable || len(reading.Buckets) != 2 {
 		t.Fatalf("reading %+v err=%v", reading, err)
 	}
-	if !strings.Contains(string(hk.pubs[0]), `"free_bucket":{"state":"available"}`) {
+	if !strings.Contains(string(hk.pubs[0]), `"free_bucket":{"state":"available","contributions":[]}`) {
 		t.Fatalf("published %s", hk.pubs[0])
 	}
 }

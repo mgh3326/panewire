@@ -32,6 +32,7 @@ type limitRecord struct {
 	Source     string `json:"source,omitempty"`
 	Unparsed   bool   `json:"unparsed,omitempty"`
 	Damaged    bool   `json:"damaged,omitempty"`
+	Retracted  bool   `json:"retracted,omitempty"`
 }
 
 const limitRecordSchema = "pacelever.devin-free-limit.v1"
@@ -57,13 +58,17 @@ func ObserveFreeLimit(cfg Config, resetAt, observedAt, rung, source, accountKey 
 		}
 		identities = []string{"account-" + longFingerprint("account\x00"+fp)}
 	}
-	observed := cfg.now().UTC()
+	now := cfg.now().UTC()
+	observed := now
 	if observedAt != "" {
 		parsed, err := time.Parse(time.RFC3339Nano, observedAt)
 		if err != nil {
 			return fmt.Errorf("%w: observation 시간이 올바르지 않습니다", ErrInvalidFreeLimitObservation)
 		}
 		observed = parsed.UTC()
+	}
+	if observed.After(now.Add(time.Minute)) {
+		return fmt.Errorf("%w: observation 시간이 너무 미래입니다", ErrInvalidFreeLimitObservation)
 	}
 	reset := resetAt
 	if reset != "" {
@@ -98,25 +103,27 @@ func ObserveFreeLimit(cfg Config, resetAt, observedAt, rung, source, accountKey 
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 
 	document := map[string]json.RawMessage{}
-	records, found, readErr := readLimitRecords(cfg)
+	records, _, readErr := readLimitRecords(cfg)
+	recoveredCorruptCache := false
 	if readErr != nil {
 		if clear && accountKey == "" {
-			for _, candidate := range cfg.cachePaths() {
+			for _, candidate := range cfg.cachePaths()[1:] {
 				if err := removeLimitFile(candidate); err != nil {
 					return err
 				}
 			}
-			return nil
-		}
-		if clear && accountKey != "" {
+			// The cache cannot tell us which holds it contained. Replace its
+			// contents with this host's retraction so the shared hold is cleared.
+			records = map[string]json.RawMessage{}
+			document = map[string]json.RawMessage{}
+			recoveredCorruptCache = true
+		} else if clear && accountKey != "" {
 			return clearCorruptLimitFile(path, accountKey)
+		} else {
+			return fmt.Errorf("%w: devin 쿼터 캐시를 읽을 수 없습니다; 복구하려면 quota observe devin-free-limit --clear를 실행하세요", ErrFreeLimitStore)
 		}
-		return fmt.Errorf("%w: devin 쿼터 캐시를 읽을 수 없습니다; 복구하려면 quota observe devin-free-limit --clear를 실행하세요", ErrFreeLimitStore)
 	}
-	if clear && !found {
-		return nil
-	}
-	if data, err := cfg.readFileErr(path); err == nil {
+	if data, err := cfg.readFileErr(path); err == nil && !recoveredCorruptCache {
 		_ = decodeJSONObject(data, &document)
 	}
 	if len(document) == 0 {
@@ -127,7 +134,18 @@ func ObserveFreeLimit(cfg Config, resetAt, observedAt, rung, source, accountKey 
 	}
 	if clear {
 		for _, id := range identities {
-			delete(records, id)
+			retracted := limitRecord{ObservedAt: observed.Format(time.RFC3339Nano), Retracted: true}
+			if raw, ok := records[id]; ok {
+				var previous limitRecord
+				if json.Unmarshal(raw, &previous) == nil {
+					retracted.ResetAt = previous.ResetAt
+				}
+			}
+			encoded, err := json.Marshal(retracted)
+			if err != nil {
+				return fmt.Errorf("%w: devin 쿼터 observation을 인코딩할 수 없습니다", ErrFreeLimitStore)
+			}
+			records[id] = encoded
 		}
 	} else {
 		record := limitRecord{ResetAt: reset, ObservedAt: observed.Format(time.RFC3339Nano), Rung: rung, Source: source, Unparsed: unparsed}
@@ -139,7 +157,7 @@ func ObserveFreeLimit(cfg Config, resetAt, observedAt, rung, source, accountKey 
 			if unparsed {
 				if raw, exists := records[id]; exists {
 					var previous limitRecord
-					if err := json.Unmarshal(raw, &previous); err == nil {
+					if err := json.Unmarshal(raw, &previous); err == nil && !previous.Retracted {
 						previousReset, ok := previous.effectiveReset()
 						newReset, _ := record.effectiveReset()
 						if ok && previousReset.After(observed) && previousReset.After(newReset) {
@@ -153,17 +171,6 @@ func ObserveFreeLimit(cfg Config, resetAt, observedAt, rung, source, accountKey 
 	}
 	cachePaths := cfg.cachePaths()
 	legacyPaths := cachePaths[1:]
-	if clear && len(records) == 0 {
-		if err := removeLimitFile(path); err != nil {
-			return err
-		}
-		for _, candidate := range legacyPaths {
-			if err := removeLimitFile(candidate); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
 	encodedRecords, err := json.Marshal(records)
 	if err != nil {
 		return fmt.Errorf("%w: devin 쿼터 캐시를 인코딩할 수 없습니다", ErrFreeLimitStore)
@@ -290,6 +297,14 @@ func longFingerprint(s string) string {
 // account when a snapshot named one, else this host and user. A host that
 // measures has a login, so both are looked at.
 func (c Config) limitIdentities() []string {
+	ids := []string{c.hostLimitIdentity()}
+	if fp := AccountFP(c); fp != "" {
+		ids = append(ids, "account-"+longFingerprint("account\x00"+fp))
+	}
+	return ids
+}
+
+func (c Config) hostLimitIdentity() string {
 	host := ""
 	if c.Hostname != nil {
 		host, _ = c.Hostname()
@@ -300,11 +315,7 @@ func (c Config) limitIdentities() []string {
 	if c.UID != nil {
 		uid = c.UID()
 	}
-	ids := []string{"host-user-" + longFingerprint(host+"\x00"+strconv.Itoa(uid))}
-	if fp := AccountFP(c); fp != "" {
-		ids = append(ids, "account-"+longFingerprint("account\x00"+fp))
-	}
-	return ids
+	return "host-user-" + longFingerprint(host+"\x00"+strconv.Itoa(uid))
 }
 
 // cachePath is panewire's record path, followed by the legacy pacelever path.
@@ -371,6 +382,16 @@ func conservativeLimitRecord(a, b json.RawMessage) json.RawMessage {
 	rightReset, rightOK := right.effectiveReset()
 	merged := left
 	switch {
+	case left.Retracted && !right.Retracted && left.ObservedAt >= right.ObservedAt:
+		merged = left
+	case right.Retracted && !left.Retracted && right.ObservedAt >= left.ObservedAt:
+		merged = right
+	case left.Retracted && right.Retracted && right.ObservedAt > left.ObservedAt:
+		merged = right
+	case left.Retracted && !right.Retracted:
+		merged = right
+	case right.Retracted && !left.Retracted:
+		merged = left
 	case !leftOK && rightOK:
 		merged = right
 	case leftOK && rightOK && rightReset.After(leftReset):
@@ -412,19 +433,30 @@ func LocalFree(cfg Config) func(now time.Time) *shared.FreeBucket {
 		var store struct {
 			Records *map[string]limitRecord `json:"records"`
 		}
+		_, _, recordsErr := readLimitRecords(cfg)
 		data, err := readLimitFile(cfg)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			return &shared.FreeBucket{State: shared.FreeAvailable}
-		case err != nil || !decodeJSONObject(data, &store) || store.Records == nil:
+		case err != nil || recordsErr != nil || !decodeJSONObject(data, &store) || store.Records == nil:
 			return &shared.FreeBucket{State: shared.FreeUnknown}
 		}
 		records := *store.Records
 		var holds *time.Time
 		unknown := false
+		contributions := []shared.FreeContribution{}
+		var observedAt time.Time
+		applicableRecord := false
 		for _, id := range cfg.limitIdentities() {
 			record, ok := records[id]
 			if !ok {
+				continue
+			}
+			applicableRecord = true
+			if at := parseObservedAt(record.ObservedAt); at.After(observedAt) {
+				observedAt = at
+			}
+			if record.Retracted {
 				continue
 			}
 			if record.Damaged {
@@ -438,12 +470,25 @@ func LocalFree(cfg Config) func(now time.Time) *shared.FreeBucket {
 				holds = &reset
 			}
 		}
+		state := shared.FreeAvailable
 		switch {
 		case holds != nil:
-			return &shared.FreeBucket{State: shared.FreeExhausted, ResetsAt: holds}
+			state = shared.FreeExhausted
 		case unknown:
-			return &shared.FreeBucket{State: shared.FreeUnknown}
+			state = shared.FreeUnknown
 		}
-		return &shared.FreeBucket{State: shared.FreeAvailable}
+		if applicableRecord && !observedAt.IsZero() && !observedAt.After(now.Add(time.Minute)) {
+			contribution := shared.FreeContribution{Host: cfg.hostLimitIdentity(), State: state, ObservedAt: observedAt}
+			if state == shared.FreeExhausted {
+				contribution.ResetsAt = holds
+			}
+			contributions = append(contributions, contribution)
+		}
+		return &shared.FreeBucket{State: state, ResetsAt: holds, Contributions: contributions}
 	}
+}
+
+func parseObservedAt(value string) time.Time {
+	at, _ := time.Parse(time.RFC3339Nano, value)
+	return at
 }

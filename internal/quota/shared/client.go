@@ -38,8 +38,19 @@ type Bucket struct {
 // which has no used percentage. State is one of the Free* constants; ResetsAt
 // is set exactly when the state is FreeExhausted.
 type FreeBucket struct {
-	State    string     `json:"state"`
-	ResetsAt *time.Time `json:"resets_at,omitempty"`
+	State         string             `json:"state"`
+	ResetsAt      *time.Time         `json:"resets_at,omitempty"`
+	Contributions []FreeContribution `json:"contributions,omitzero"`
+}
+
+// FreeContribution preserves the per-host record behind the aggregate bucket.
+// It is additive on the shared wire so older readers continue to use State and
+// ResetsAt while newer readers can retract one host's hold.
+type FreeContribution struct {
+	Host       string     `json:"host"`
+	State      string     `json:"state"`
+	ResetsAt   *time.Time `json:"resets_at,omitempty"`
+	ObservedAt time.Time  `json:"observed_at"`
 }
 
 // Free bucket states.

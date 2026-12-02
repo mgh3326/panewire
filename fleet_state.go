@@ -106,8 +106,9 @@ type FleetStateQuota struct {
 // "available", "exhausted" or "unknown"; ResetsAt is set exactly when it is
 // "exhausted".
 type FleetStateFree struct {
-	State    string     `json:"state"`
-	ResetsAt *time.Time `json:"resets_at,omitempty"`
+	State      string     `json:"state"`
+	ResetsAt   *time.Time `json:"resets_at,omitempty"`
+	ObservedAt time.Time  `json:"observed_at,omitzero"`
 }
 
 type FleetStateBucket struct {
@@ -396,6 +397,9 @@ func fleetStateObservedAt(message FleetStateMessage) time.Time {
 	at := message.MeasuredAt
 	if message.ConfirmedAt != nil && message.ConfirmedAt.After(at) {
 		at = *message.ConfirmedAt
+	}
+	if message.Quota != nil && message.Quota.Free != nil && message.Quota.Free.ObservedAt.After(at) {
+		at = message.Quota.Free.ObservedAt
 	}
 	return at
 }
