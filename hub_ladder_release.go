@@ -139,7 +139,8 @@ func (h *HubServer) releaseLadderStage(ctx context.Context, id, reason string) (
 	if err != nil || !exists {
 		return hubLadderReleaseBody{RequestID: id, Job: step.Parent, Error: "record_unreadable"}, http.StatusServiceUnavailable
 	}
-	roleKey := fleet.SpawnRoleKey(firstNonempty(spawn.Task, hkRecordTaskID(record)), spawn.Role, spawn.ReviewPass)
+	taskID := firstNonempty(spawn.Task, hkRecordTaskID(record))
+	roleKey := fleet.SpawnRoleKey(taskID, spawn.Role, spawn.ReviewPass)
 	// hk's state of the holder is read here, before the lock. Whether the hub has
 	// seen the holder complete is read under h.mu below, at the write.
 	holderState := escalateAuthorStr(record, "state")
@@ -157,6 +158,11 @@ func (h *HubServer) releaseLadderStage(ctx context.Context, id, reason string) (
 	// settled-lost paths (observeJobLost, lateRegisterJobEnd) run (hk 6137).
 	h.ladderWithdrawalMu.Lock()
 	defer h.ladderWithdrawalMu.Unlock()
+	withdrawal := hubEscalateAuthorRequest{Task: taskID, Job: step.Parent, PR: step.PR, Round: step.Round}
+	withdrawn, err := h.inbox.store.ladderWithdrawn(ctx, withdrawal)
+	if err != nil {
+		return hubLadderReleaseBody{RequestID: id, Job: step.Parent, Error: "store_unavailable"}, http.StatusServiceUnavailable
+	}
 	h.mu.Lock()
 	previousID := ""
 	if job := h.jobs[holder.Job]; (holderState == "claimed" || holderState == "spawned") && (job == nil || !job.Completed) {
@@ -169,6 +175,11 @@ func (h *HubServer) releaseLadderStage(ctx context.Context, id, reason string) (
 		return hubLadderReleaseBody{RequestID: id, Job: step.Parent, Error: "hub_error"}, http.StatusServiceUnavailable
 	}
 	err = h.releaseStagedRowNoting(ctx, id, previousID, roleKey, func(ctx context.Context, tx *sql.Tx) error {
+		if withdrawn {
+			if err := h.inbox.store.deleteWithdrawnLadderDeferral(ctx, tx, withdrawal); err != nil {
+				return err
+			}
+		}
 		return h.inbox.store.noteLadderRelease(ctx, tx, id, stage.Job, stage.Owner, payload, now)
 	})
 	h.mu.Unlock()

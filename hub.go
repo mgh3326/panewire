@@ -672,8 +672,8 @@ type HubServer struct {
 	// separately from mu because a Sentry send must not run under the hub lock.
 	heldLoopMu sync.Mutex
 	ladderMu   sync.Mutex
-	// A bound withdrawal and the settlement writes after its verdict share
-	// this lock. Withdrawal can take it while ladderMu spans the close RPC.
+	// Stage withdrawal shares this lock with the first binding and bound
+	// settlement writes. Capture and close RPCs run outside this lock.
 	ladderWithdrawalMu sync.Mutex
 	ladderPlan         func(context.Context, fleet.Submission) error
 	ladderPRTransport  http.RoundTripper

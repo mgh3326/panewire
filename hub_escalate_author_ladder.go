@@ -281,6 +281,10 @@ func (h *HubServer) commitLadderClose(ctx context.Context, holder hubSpawnTask, 
 	if h.ladderBeforeBind != nil {
 		h.ladderBeforeBind()
 	}
+	// The first binding and withdrawal share the staged row's write boundary.
+	// If withdrawal removed it, the staged close CAS cannot arm the close.
+	h.ladderWithdrawalMu.Lock()
+	defer h.ladderWithdrawalMu.Unlock()
 	unlock, err := h.poolActionLocks.lock(ctx, holder.Job)
 	if err != nil {
 		return fleet.LadderCloseBinding{}, ladderDispatchRetry
@@ -578,6 +582,14 @@ func (h *HubServer) releaseStagedRowNoting(ctx context.Context, id, previousID, 
 	return err
 }
 
+// Unbound activation shares the withdrawal boundary. Bound settlement
+// already holds the lock while it reads the marker and commits its decision.
+func (h *HubServer) activateUnboundStagedRow(ctx context.Context, id string, deadlineSeconds int) error {
+	h.ladderWithdrawalMu.Lock()
+	defer h.ladderWithdrawalMu.Unlock()
+	return h.activateStagedRow(ctx, id, deadlineSeconds)
+}
+
 // activateStagedRow moves a staged step to accepted, the handoff every
 // activation path makes, and notes its exit like a release does.
 func (h *HubServer) activateStagedRow(ctx context.Context, id string, deadlineSeconds int) error {
@@ -596,9 +608,8 @@ func (h *HubServer) activateStagedRow(ctx context.Context, id string, deadlineSe
 // would stay made-not-done and the alarm would fire for work that is not stuck.
 // A step that leaves before its deadline never went stale and is not counted: a
 // normal handoff adds neither made nor done, so it cannot dilute the done ratio
-// of the stuck steps the alarm watches. Every caller holds ladderMu, which the
-// expiry pass takes too, so a step cannot go stale between the pass's read and
-// its exit. Docs: docs/loops.md (quota_ladder).
+// of the stuck steps the alarm watches. A committed exit records both edges, and the ledger deduplicates
+// a later report of the same edge. Docs: docs/loops.md (quota_ladder).
 func (h *HubServer) noteStagedExit(stage hubSpawnTask) {
 	if stage.Deadline.UnixMilli() >= h.now().UnixMilli() {
 		return

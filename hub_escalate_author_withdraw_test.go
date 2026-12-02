@@ -7,7 +7,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -167,6 +169,23 @@ func TestEscalateAuthorWithdrawBound(t *testing.T) {
 	}
 }
 
+func (f *escalateFixture) startEscalateAuthor(t *testing.T, request hubEscalateAuthorRequest) <-chan t14HTTPResult {
+	t.Helper()
+	raw, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := httptest.NewRequestWithContext(t.Context(), "POST", "/v1/jobs/escalate-author", bytes.NewReader(raw))
+	call.Header.Set("Authorization", "Bearer "+t14OperatorToken)
+	recorder := httptest.NewRecorder()
+	escalating := make(chan t14HTTPResult, 1)
+	go func() {
+		f.hub.Handler().ServeHTTP(recorder, call)
+		escalating <- t14HTTPResult{status: recorder.Code, body: recorder.Body.Bytes()}
+	}()
+	return escalating
+}
+
 func TestEscalateAuthorWithdrawWhileCloseReplyPending(t *testing.T) {
 	f := newLadderCloseFixture(t, "pw-task-inflight-withdraw", true)
 	closeStarted := make(chan struct{})
@@ -192,18 +211,7 @@ func TestEscalateAuthorWithdrawWhileCloseReplyPending(t *testing.T) {
 
 	request := f.request()
 	url := f.server.URL + "/v1/jobs/escalate-author"
-	raw, err := json.Marshal(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	call := httptest.NewRequestWithContext(t.Context(), "POST", "/v1/jobs/escalate-author", bytes.NewReader(raw))
-	call.Header.Set("Authorization", "Bearer "+t14OperatorToken)
-	recorder := httptest.NewRecorder()
-	escalating := make(chan t14HTTPResult, 1)
-	go func() {
-		f.hub.Handler().ServeHTTP(recorder, call)
-		escalating <- t14HTTPResult{status: recorder.Code, body: recorder.Body.Bytes()}
-	}()
+	escalating := f.startEscalateAuthor(t, request)
 	select {
 	case <-closeStarted:
 	case <-time.After(2 * time.Second):
@@ -270,4 +278,84 @@ func TestEscalateAuthorWithdrawRetriesClosedHolderEnd(t *testing.T) {
 		t.Fatalf("want one lost write attempt per settlement pass, got %v", ops)
 	}
 	f.assertWithdrawnLadderStep(t, request, "")
+}
+
+func TestEscalateAuthorWithdrawBeforeFirstBinding(t *testing.T) {
+	for _, phase := range []string{"capture", "before-bind"} {
+		t.Run(phase, func(t *testing.T) {
+			f := newLadderCloseFixture(t, "pw-task-before-bind-withdraw", true)
+			f.answer = nodeLadderClosed
+			paused := make(chan struct{})
+			resume := make(chan struct{})
+			unpause := sync.OnceFunc(func() { close(resume) })
+			defer unpause()
+			pause := func() {
+				close(paused)
+				<-resume
+			}
+			if phase == "capture" {
+				reply := f.extraReply
+				f.extraReply = func(op string, command map[string]json.RawMessage) map[string]any {
+					if op == nodeCommandPaneCapture {
+						pause()
+					}
+					return reply(op, command)
+				}
+			} else {
+				f.hub.ladderBeforeBind = pause
+			}
+			request := f.request()
+			escalating := f.startEscalateAuthor(t, request)
+			select {
+			case <-paused:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("escalation did not reach %s", phase)
+			}
+			request.WithdrawReason = "pr_closed"
+			url := f.server.URL + "/v1/jobs/escalate-author"
+			withdrawal := t14Result(t, t14HTTPAsync(t, "POST", url, t14OperatorToken, request))
+			var result hubEscalateAuthorResult
+			if err := json.Unmarshal(withdrawal.body, &result); err != nil || withdrawal.status != http.StatusOK || result.Code != "withdrawn" {
+				t.Fatalf("withdrawal during %s: HTTP %d %s (%v)", phase, withdrawal.status, withdrawal.body, err)
+			}
+			f.assertWithdrawnLadderStep(t, request, f.job)
+			unpause()
+			settled := t14Result(t, escalating)
+			if err := json.Unmarshal(settled.body, &result); err != nil || settled.status != http.StatusOK || result.Code != "withdrawn" {
+				t.Fatalf("escalation after withdrawal: HTTP %d %s (%v)", settled.status, settled.body, err)
+			}
+			ops := commandOps(f.take())
+			if slices.Contains(ops, nodeCommandLadderClose) || slices.Contains(ops, nodeCommandPaneClose) || slices.Contains(ops, nodeCommandJobMarkLost) {
+				t.Fatalf("withdrawn unbound stage acted: %v", ops)
+			}
+			f.assertWithdrawnLadderStep(t, request, f.job)
+		})
+	}
+}
+
+func TestEscalateAuthorWithdrawManualReleaseDropsOwedRow(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-task-manual-withdraw", true)
+	f.update(func() { f.paneStatus, f.fenceAnswer = "working", nodeLadderUnknown })
+	request := f.request()
+	if got := f.postEscalateAuthor(t, request, t14OperatorToken, http.StatusOK); got.Code != "deferred" {
+		t.Fatalf("want deferred before staging, got %+v", got)
+	}
+	f.stageBoundLiveSuccessor(t)
+	stage, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-l1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.WithdrawReason = "pr_merged"
+	f.withdrawLadderStep(t, request, "bound")
+	recorder := releaseLadderHTTP(t, f.hub, stage.Request.RequestID, t14OperatorToken, "", "checked the unresolved close")
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("release status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	f.assertWithdrawnLadderStep(t, request, f.job)
+	t14HTTPStatus, _, raw := t14HTTP(t, "GET", f.server.URL+"/v1/spawns/"+stage.Request.RequestID, t14OperatorToken, nil)
+	if t14HTTPStatus != http.StatusNotFound {
+		t.Fatalf("rollback check for the stage: HTTP %d %s", t14HTTPStatus, raw)
+	}
+	f.hub.resumeDeferredLadderSteps(t.Context())
+	f.assertWithdrawnLadderStep(t, request, f.job)
 }

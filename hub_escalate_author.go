@@ -578,6 +578,11 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		case ladderDispatchExpired:
 			return h.withdrawExpiredOwedStage(ctx, *deferral, prior, previousHolder, roleKey)
 		case ladderDispatchRetry:
+			if withdrawn, err := h.inbox.store.ladderWithdrawn(ctx, request); err != nil {
+				return hubEscalateAuthorResult{}, err
+			} else if withdrawn {
+				return hubEscalateAuthorResult{Code: ladderWithdrawnCode, Reason: ladderWithdrawnReason, owedSettled: true}, nil
+			}
 			return hubEscalateAuthorResult{Code: "pending", Reason: "the close binding could not be stored; retry"}, nil
 		}
 		if stagedLadderClose(bound) == nil {
@@ -595,7 +600,14 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 		return h.settleBoundStep(ctx, c, owner, newJob, deferral)
 	}
 	if !resume && !finished {
+		h.ladderWithdrawalMu.Lock()
+		withdrawn, err := h.inbox.store.ladderWithdrawn(ctx, request)
+		if err != nil || withdrawn {
+			h.ladderWithdrawalMu.Unlock()
+			return hubEscalateAuthorResult{Code: ladderWithdrawnCode, Reason: ladderWithdrawnReason, owedSettled: true}, err
+		}
 		lost, why := h.markHolderJobLostBecause(ctx, app, holder, name, endReason)
+		h.ladderWithdrawalMu.Unlock()
 		if !lost {
 			return h.escalateAuthorRefusal(ctx, request, owner, "job_not_marked", why, true)
 		}
@@ -637,7 +649,12 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 	} else if stop {
 		return result, nil
 	}
-	if err := h.activateStagedRow(ctx, next.RequestID, next.DeadlineSeconds); err != nil {
+	if err := h.activateUnboundStagedRow(ctx, next.RequestID, next.DeadlineSeconds); err != nil {
+		if withdrawn, readErr := h.inbox.store.ladderWithdrawn(ctx, request); readErr != nil {
+			return hubEscalateAuthorResult{}, readErr
+		} else if withdrawn {
+			return hubEscalateAuthorResult{Code: ladderWithdrawnCode, Reason: ladderWithdrawnReason, owedSettled: true}, nil
+		}
 		if current, readErr := h.inbox.store.spawnTask(ctx, next.RequestID); readErr == nil && current.Status != "staged" {
 			return h.escalateAuthorOutcome(ctx, app, request, owner, newJob, current, deferral)
 		}
@@ -830,7 +847,7 @@ func (h *HubServer) activateExpiredLadderStage(ctx context.Context, app *fleet.A
 	if stop {
 		return
 	}
-	if h.activateStagedRow(ctx, task.Request.RequestID, task.Request.DeadlineSeconds) != nil {
+	if h.activateUnboundStagedRow(ctx, task.Request.RequestID, task.Request.DeadlineSeconds) != nil {
 		return
 	}
 	select {

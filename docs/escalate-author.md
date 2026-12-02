@@ -75,11 +75,16 @@ same task, job and PR remain superseded.
 
 Before rolling back to a hub that predates withdrawal, pause
 `escalate-author` producers and let the withdrawal-aware hub settle every
-bound withdrawal. Verify that its staged operation is gone using
-`GET /v1/spawns/{request_id}` and confirm it returns HTTP 404. Keep producers
-paused while the older hub runs because it cannot enforce the withdrawal
-records against retries. If a withdrawn stage remains unresolved, keep the
-withdrawal-aware hub running until it settles.
+bound withdrawal. For each bound withdrawal, verify that its
+staged operation is gone using `GET /v1/spawns/{request_id}` and confirm it
+returns HTTP 404. On the withdrawal-aware hub, automatic settlement and a
+successful `panewire hub ladder release` of a withdrawn stage both delete
+the matching owed row in the same transaction as the stage. Verify that the
+stage was removed by one of those paths before relying on the 404 to confirm
+that both are gone. Keep producers paused while the older hub runs because
+it cannot enforce the withdrawal records against retries. If a withdrawn
+stage remains unresolved, keep the withdrawal-aware hub running until it
+settles.
 
 ## Who is the author: the chain head
 

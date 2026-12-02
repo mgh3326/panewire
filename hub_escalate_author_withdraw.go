@@ -67,8 +67,8 @@ func (h *HubServer) replayLadderWithdrawal(ctx context.Context, request hubEscal
 }
 
 func (h *HubServer) withdrawEscalateAuthor(ctx context.Context, request hubEscalateAuthorRequest) (hubEscalateAuthorResult, error) {
-	// A committed close can still be waiting for its node while holding
-	// ladderMu. Try its bound path before taking ladderMu for a release.
+	// A staged step can be waiting for capture or close while holding
+	// ladderMu. Resolve that stage before waiting for ladderMu.
 	result, err := h.recordEscalateAuthorWithdrawal(ctx, request, true)
 	if err != nil || result.Code != "" {
 		return result, err
@@ -78,7 +78,7 @@ func (h *HubServer) withdrawEscalateAuthor(ctx context.Context, request hubEscal
 	return h.recordEscalateAuthorWithdrawal(ctx, request, false)
 }
 
-func (h *HubServer) recordEscalateAuthorWithdrawal(ctx context.Context, request hubEscalateAuthorRequest, boundOnly bool) (hubEscalateAuthorResult, error) {
+func (h *HubServer) recordEscalateAuthorWithdrawal(ctx context.Context, request hubEscalateAuthorRequest, stagedOnly bool) (hubEscalateAuthorResult, error) {
 	h.ladderWithdrawalMu.Lock()
 	defer h.ladderWithdrawalMu.Unlock()
 
@@ -92,8 +92,9 @@ func (h *HubServer) recordEscalateAuthorWithdrawal(ctx context.Context, request 
 	if err != nil {
 		return hubEscalateAuthorResult{}, err
 	}
-	bound := matchesStage && stage.Status == "staged" && stagedLadderClose(stage) != nil
-	if boundOnly && !bound {
+	staged := matchesStage && stage.Status == "staged"
+	bound := staged && stagedLadderClose(stage) != nil
+	if stagedOnly && !staged {
 		return hubEscalateAuthorResult{}, nil
 	}
 	deferral, owed, err := store.ladderDeferralFor(ctx, request.Task, request.PR)
