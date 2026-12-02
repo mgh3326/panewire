@@ -245,11 +245,63 @@ which would run a close the node has no record of) instead of reading the marker
   frozen K through the nonacting fence. A marker remains unresolved, and
   ordinary expiry preserves a historical close when it cannot finish the
   handoff. A proven settlement can release the transfer interlock.
-- An owed step that still needs a pane close stays pending in its original
-  window. An unbound owed step can still expire at the cutoff. A committed
-  owed stage keeps its reservation and owed row for bound settlement
-  (hk 7982). Pane-less placement still proceeds through the fresh-checkout
+- An owed step's first pane close runs only under the conditions in "Bound
+  settlement and owed pane closes (hk 7982)" below; until they hold it stays
+  pending in its original window, and an unbound owed step can still expire at
+  the cutoff. Pane-less placement still proceeds through the fresh-checkout
   path.
+
+## Bound settlement and owed pane closes (hk 7982)
+
+The contract is the round-7 consult, [consult-7934-ss][ss] ("Root cause",
+"Scope / PR B", "Contract / PR B"); the 19-row decision table it maps is the
+original plan's, [consult-7762-split][split]. This section says where the code
+is and what to read first; it does not restate either.
+
+- **One decision.** A stage whose close binding is committed is settled by
+  `settleBoundStage` (`hub_ladder_bound_settlement.go`) and nothing else: the
+  handler's fresh reply and its retries, an automatic cancellation, the bound
+  resume in `activateExpiredLadderStage` and `expireStagedLadderSteps` all call
+  it. It reads, in one order, the typed verdict (`stagedCloseVerdict`: the
+  reply of the close just sent, else the binding's nonacting fence), the
+  holder's hk state and end reason, the task's binding, the owed row and the
+  clocks, and the pane when a fence leaves it open. The pure
+  `decideBoundSettlement` maps those facts to one result: retain, mark the
+  holder lost, activate, or release, with the role, the owed row and the one
+  logical event. `TestBoundDecision*` enumerates the whole product of facts and
+  checks properties of every result, not a copy of the switch.
+- **Fresh facts.** The holder and its end reason are read after the fence and
+  again after every mark-lost; the task is read once more right before the
+  staged-to-accepted CAS. A changed fact is decided again, so an independent
+  loss or a moved task during the fence never activates and never places.
+- **Unresolved evidence retains.** No readable answer, `closing`, `unknown`, a
+  legacy marker and a fence whose scope cannot be proved keep the stage with one
+  decision event (`...:unresolved:esc`). A K fence is final for that K; only a
+  proved request fence inside the original owed window lets the same step
+  restage, under a fresh close id and the original cutoff.
+- **One transaction.** The release, the role, and the owed or notice row commit
+  together, with the cutoff sampled inside it; the event is relayed after the
+  commit and carries a deterministic id, so a retry delivers it once. An owed row
+  stays through acceptance until the placement outcome. The lock order is
+  `ladderMu → job action lock → h.mu`, and the manual release contract (above)
+  is unchanged.
+- **Owed first close.** An owed step's first `pane.ladder_close` carries
+  `act_before_ms` (the owed row's cutoff, frozen in the binding with
+  `request_only`) and is sent only on the exact connection that advertises
+  `ladder_close_v1`, `ladder_close_deadline_v1` and `ladder_close_recovery_v1`;
+  there is no untimed fallback. The cutoff is sampled in the binding's
+  transaction and again at the writer's admission, and the node refuses it at its
+  final gate with a clock-lag bound (hk 7874), at equality too. A frame the
+  hub or the node refuses leaves the K without a verdict and is settled through
+  the fence, never inferred from the send.
+- **Fence scope.** A request-scoped binding is recovered through the request
+  fence (hk 7875). A replayed fence does not say whether it was a request or a K
+  tombstone, so the hub asks again with a request id it has never used (a
+  nonacting probe the node answers from the K first); that id is never used for
+  an acting close, and an unreadable probe proves nothing.
+
+[ss]: hk doc `reports/consult-7934-ss/sha256/acbedd40a48441b9d777fc1aeda43977d94b6f5e1c740f60b830926f1b777d10.md`
+[split]: hk doc `reports/consult-7762-split/sha256/42378023049569fe7432281c3cfdacf58785008bb2289e5c8c480a8c745b6e41.md`
 
 ## Releasing an unresolved stage (hk 6115)
 
@@ -425,7 +477,11 @@ without that token keeps mergewake's own bound.
 
   The hub samples the deadline inside the binding transaction before commit.
   A binding that passes this check follows the node verdict even if the commit
-  finishes after `expires_at`.
+  finishes after `expires_at`. Since hk 7982 the hard guarantee holds for the
+  first close: the owed step's frame carries `act_before_ms = expires_at`, and
+  the writer and the node each refuse it at or after the cutoff (see "Bound
+  settlement and owed pane closes"); a verdict recorded before the cutoff is
+  still recovered and followed after it.
 - **Dirty or unpushed.** The hub queues one relay line to the author,
   `[panewire] commit and push your work; the ladder step to <rung> follows`,
   through the node's relay queue, never by typing into the pane. The flag is

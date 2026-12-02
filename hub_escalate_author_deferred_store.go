@@ -99,20 +99,37 @@ func (s *laneInboxStore) openLadderDeferrals(parent context.Context) ([]ladderDe
 func (s *laneInboxStore) putLadderDeferral(parent context.Context, deferral ladderDeferral) error {
 	ctx, done := s.op(parent)
 	defer done()
+	return s.putLadderDeferralOn(ctx, s.db, deferral)
+}
+
+// putLadderDeferralTx is putLadderDeferral inside the caller's transaction, so
+// a stage release and its owed or notice row commit together (hk 7982).
+func (s *laneInboxStore) putLadderDeferralTx(ctx context.Context, tx *sql.Tx, deferral ladderDeferral) error {
+	return s.putLadderDeferralOn(ctx, tx, deferral)
+}
+
+// ladderDeferralExec is the statements a deferral write needs, which a
+// database and a transaction both provide.
+type ladderDeferralExec interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func (s *laneInboxStore) putLadderDeferralOn(ctx context.Context, db ladderDeferralExec, deferral ladderDeferral) error {
 	request, err := json.Marshal(deferral.Request)
 	if err != nil {
 		return err
 	}
 	var stored int
-	if err := s.db.QueryRowContext(ctx, s.q(`SELECT COUNT(*) FROM ladder_deferred_steps WHERE task_id=? AND pr=?`), deferral.TaskID, deferral.PR).Scan(&stored); err != nil {
+	if err := db.QueryRowContext(ctx, s.q(`SELECT COUNT(*) FROM ladder_deferred_steps WHERE task_id=? AND pr=?`), deferral.TaskID, deferral.PR).Scan(&stored); err != nil {
 		return err
 	}
 	if stored == 0 {
-		_, err = s.db.ExecContext(ctx, s.q(`INSERT INTO ladder_deferred_steps(`+ladderDeferralColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,0)`),
+		_, err = db.ExecContext(ctx, s.q(`INSERT INTO ladder_deferred_steps(`+ladderDeferralColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,0)`),
 			deferral.TaskID, deferral.PR, deferral.Job, deferral.Round, string(request), deferral.State, deferral.FinalCode, deferral.Reason, deferral.FirstMS, deferral.LastMS, deferral.PromptMS)
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, s.q(`UPDATE ladder_deferred_steps SET job=?,round=?,request=?,state=?,final_code=?,reason=?,last_ms=?,prompt_ms=? WHERE task_id=? AND pr=?`),
+	_, err = db.ExecContext(ctx, s.q(`UPDATE ladder_deferred_steps SET job=?,round=?,request=?,state=?,final_code=?,reason=?,last_ms=?,prompt_ms=? WHERE task_id=? AND pr=?`),
 		deferral.Job, deferral.Round, string(request), deferral.State, deferral.FinalCode, deferral.Reason, deferral.LastMS, deferral.PromptMS, deferral.TaskID, deferral.PR)
 	return err
 }
@@ -150,6 +167,13 @@ func (s *laneInboxStore) deleteLadderDeferral(parent context.Context, taskID, pr
 	ctx, done := s.op(parent)
 	defer done()
 	_, err := s.db.ExecContext(ctx, s.q(`DELETE FROM ladder_deferred_steps WHERE task_id=? AND pr=?`), taskID, pr)
+	return err
+}
+
+// deleteLadderDeferralTx removes a deferred step inside the caller's
+// transaction.
+func (s *laneInboxStore) deleteLadderDeferralTx(ctx context.Context, tx *sql.Tx, taskID, pr string) error {
+	_, err := tx.ExecContext(ctx, s.q(`DELETE FROM ladder_deferred_steps WHERE task_id=? AND pr=?`), taskID, pr)
 	return err
 }
 

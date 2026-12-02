@@ -217,6 +217,9 @@ func (h *HubServer) escalateAuthorOwed(ctx context.Context, request hubEscalateA
 		return result, err
 	}
 	deferral.Request = step
+	if result.owedSettled {
+		return result, nil
+	}
 	return h.settleOwedStep(ctx, deferral, result)
 }
 
