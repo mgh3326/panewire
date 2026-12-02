@@ -17,6 +17,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 
 	"github.com/mgh3326/panewire/internal/fleet"
+	"github.com/mgh3326/panewire/internal/quota/shared"
 )
 
 const (
@@ -467,6 +468,44 @@ func TestFreeLimitRetractionHubCoolingFollowsMergedBucket(t *testing.T) {
 	quota.Free = &FleetStateFree{State: "exhausted", ResetsAt: &reset}
 	if got := poolExhaustionsOf(quota, now); len(got) != 1 || got[0].Cause != poolCauseFreeLimit {
 		t.Fatalf("remaining host free hold did not derive cooling: %+v", got)
+	}
+}
+
+func TestFreeLimitRetractionUsesFreeObservationTimeForSupersession(t *testing.T) {
+	measured := time.Date(2026, 11, 5, 8, 0, 0, 0, time.UTC)
+	clearedAt := measured.Add(time.Minute)
+	reset := measured.Add(2 * time.Hour)
+	hub := &HubServer{fleetState: newFleetStateStore()}
+	hub.stateStore().publish(FleetStateMessage{
+		Host: "host-a", Kind: fleetStateKindQuota, Key: sweepDevin, MeasuredAt: measured, ReceivedAt: measured,
+		Quota: &FleetStateQuota{Pool: "devin", AccountKey: sweepDevin, Buckets: []FleetStateBucket{}, Free: &FleetStateFree{State: "exhausted", ResetsAt: &reset, ObservedAt: measured}},
+	}, 0)
+	hub.stateStore().publish(FleetStateMessage{
+		Host: "host-b", Kind: fleetStateKindQuota, Key: sweepDevin, MeasuredAt: measured.Add(-time.Hour), ReceivedAt: clearedAt,
+		Quota: &FleetStateQuota{Pool: "devin", AccountKey: sweepDevin, Buckets: []FleetStateBucket{}, Free: &FleetStateFree{State: "available", ObservedAt: clearedAt}},
+	}, 0)
+	e := poolExhaustion{Pool: "devin", Account: sweepDevin, Cause: poolCauseFreeLimit, Reset: reset}
+	if !hub.exhaustionSuperseded(e, measured) {
+		t.Fatal("later free retraction did not supersede an older paid measurement")
+	}
+}
+
+func TestFreeLimitFleetStateCarriesContributionObservationTime(t *testing.T) {
+	measured := time.Date(2026, 11, 5, 8, 0, 0, 0, time.UTC)
+	observed := measured.Add(time.Minute)
+	reading := shared.Reading{
+		Key: sweepDevin, MeasuredAt: measured,
+		Free: &shared.FreeBucket{State: shared.FreeAvailable, Contributions: []shared.FreeContribution{{
+			Host: "host-user-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", State: shared.FreeAvailable, ObservedAt: observed,
+		}}},
+	}
+	publish, ok := fleetQuotaFromReading("devin", reading, observed)
+	if !ok || publish.Quota.Free == nil || !publish.Quota.Free.ObservedAt.Equal(observed) {
+		t.Fatalf("free observation time was lost in fleet state: ok=%v publish=%+v", ok, publish)
+	}
+	message := FleetStateMessage{MeasuredAt: publish.MeasuredAt, Quota: publish.Quota}
+	if !fleetStateObservedAt(message).Equal(observed) {
+		t.Fatalf("hub ordering time = %v, want %v", fleetStateObservedAt(message), observed)
 	}
 }
 

@@ -132,8 +132,23 @@ func TestQuotaObserveDevinFreeLimitUsesNativeWriter(t *testing.T) {
 	if code := runQuotaCLI([]string{"observe", "devin-free-limit", "--clear"}, &out, &errOut); code != 0 {
 		t.Fatalf("clear corrupt record code=%d stderr=%q", code, errOut.String())
 	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("corrupt record remains after clear: %v", err)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("clear did not replace malformed cache with a retraction: %v", err)
+	}
+	var document struct {
+		Schema  string `json:"schema"`
+		Records map[string]struct {
+			Retracted bool `json:"retracted"`
+		} `json:"records"`
+	}
+	if err := json.Unmarshal(data, &document); err != nil || document.Schema != "pacelever.devin-free-limit.v1" || len(document.Records) == 0 {
+		t.Fatalf("clear did not persist a usable retraction document: %s err=%v", data, err)
+	}
+	for id, record := range document.Records {
+		if !strings.HasPrefix(id, "host-user-") || !record.Retracted {
+			t.Fatalf("malformed-cache clear record %q = %+v", id, record)
+		}
 	}
 	cacheObstacle := filepath.Join(t.TempDir(), "cache-is-a-file")
 	if err := os.WriteFile(cacheObstacle, []byte("x"), 0o600); err != nil {

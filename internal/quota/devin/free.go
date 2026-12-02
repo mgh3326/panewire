@@ -58,13 +58,17 @@ func ObserveFreeLimit(cfg Config, resetAt, observedAt, rung, source, accountKey 
 		}
 		identities = []string{"account-" + longFingerprint("account\x00"+fp)}
 	}
-	observed := cfg.now().UTC()
+	now := cfg.now().UTC()
+	observed := now
 	if observedAt != "" {
 		parsed, err := time.Parse(time.RFC3339Nano, observedAt)
 		if err != nil {
 			return fmt.Errorf("%w: observation 시간이 올바르지 않습니다", ErrInvalidFreeLimitObservation)
 		}
 		observed = parsed.UTC()
+	}
+	if observed.After(now.Add(time.Minute)) {
+		return fmt.Errorf("%w: observation 시간이 너무 미래입니다", ErrInvalidFreeLimitObservation)
 	}
 	reset := resetAt
 	if reset != "" {
@@ -100,21 +104,26 @@ func ObserveFreeLimit(cfg Config, resetAt, observedAt, rung, source, accountKey 
 
 	document := map[string]json.RawMessage{}
 	records, _, readErr := readLimitRecords(cfg)
+	recoveredCorruptCache := false
 	if readErr != nil {
 		if clear && accountKey == "" {
-			for _, candidate := range cfg.cachePaths() {
+			for _, candidate := range cfg.cachePaths()[1:] {
 				if err := removeLimitFile(candidate); err != nil {
 					return err
 				}
 			}
-			return nil
-		}
-		if clear && accountKey != "" {
+			// The cache cannot tell us which holds it contained. Replace its
+			// contents with this host's retraction so the shared hold is cleared.
+			records = map[string]json.RawMessage{}
+			document = map[string]json.RawMessage{}
+			recoveredCorruptCache = true
+		} else if clear && accountKey != "" {
 			return clearCorruptLimitFile(path, accountKey)
+		} else {
+			return fmt.Errorf("%w: devin 쿼터 캐시를 읽을 수 없습니다; 복구하려면 quota observe devin-free-limit --clear를 실행하세요", ErrFreeLimitStore)
 		}
-		return fmt.Errorf("%w: devin 쿼터 캐시를 읽을 수 없습니다; 복구하려면 quota observe devin-free-limit --clear를 실행하세요", ErrFreeLimitStore)
 	}
-	if data, err := cfg.readFileErr(path); err == nil {
+	if data, err := cfg.readFileErr(path); err == nil && !recoveredCorruptCache {
 		_ = decodeJSONObject(data, &document)
 	}
 	if len(document) == 0 {
@@ -424,7 +433,7 @@ func LocalFree(cfg Config) func(now time.Time) *shared.FreeBucket {
 		var store struct {
 			Records *map[string]limitRecord `json:"records"`
 		}
-		rawRecords, _, recordsErr := readLimitRecords(cfg)
+		_, _, recordsErr := readLimitRecords(cfg)
 		data, err := readLimitFile(cfg)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
@@ -435,36 +444,17 @@ func LocalFree(cfg Config) func(now time.Time) *shared.FreeBucket {
 		records := *store.Records
 		var holds *time.Time
 		unknown := false
-		contribution := shared.FreeContribution{}
-		hostID := cfg.hostLimitIdentity()
-		raw, hasHostRecord := rawRecords[hostID]
-		if !hasHostRecord {
-			var contributionAt time.Time
-			for _, raw := range rawRecords {
-				var record limitRecord
-				if json.Unmarshal(raw, &record) != nil {
-					continue
-				}
-				observedAt := parseObservedAt(record.ObservedAt)
-				if observedAt.After(contributionAt) {
-					contributionAt = observedAt
-					contribution = sharedContribution(record, observedAt)
-				}
-			}
-		} else {
-			var record limitRecord
-			if json.Unmarshal(raw, &record) == nil {
-				contribution = sharedContribution(record, parseObservedAt(record.ObservedAt))
-			}
-		}
-		contributions := map[string]shared.FreeContribution{}
-		if !contribution.ObservedAt.IsZero() {
-			contributions[hostID] = contribution
-		}
+		contributions := []shared.FreeContribution{}
+		var observedAt time.Time
+		applicableRecord := false
 		for _, id := range cfg.limitIdentities() {
 			record, ok := records[id]
 			if !ok {
 				continue
+			}
+			applicableRecord = true
+			if at := parseObservedAt(record.ObservedAt); at.After(observedAt) {
+				observedAt = at
 			}
 			if record.Retracted {
 				continue
@@ -480,22 +470,22 @@ func LocalFree(cfg Config) func(now time.Time) *shared.FreeBucket {
 				holds = &reset
 			}
 		}
+		state := shared.FreeAvailable
 		switch {
 		case holds != nil:
-			return &shared.FreeBucket{State: shared.FreeExhausted, ResetsAt: holds, Contributions: contributions}
+			state = shared.FreeExhausted
 		case unknown:
-			return &shared.FreeBucket{State: shared.FreeUnknown, Contributions: contributions}
+			state = shared.FreeUnknown
 		}
-		return &shared.FreeBucket{State: shared.FreeAvailable, Contributions: contributions}
+		if applicableRecord && !observedAt.IsZero() && !observedAt.After(now.Add(time.Minute)) {
+			contribution := shared.FreeContribution{Host: cfg.hostLimitIdentity(), State: state, ObservedAt: observedAt}
+			if state == shared.FreeExhausted {
+				contribution.ResetsAt = holds
+			}
+			contributions = append(contributions, contribution)
+		}
+		return &shared.FreeBucket{State: state, ResetsAt: holds, Contributions: contributions}
 	}
-}
-
-func sharedContribution(record limitRecord, observedAt time.Time) shared.FreeContribution {
-	contribution := shared.FreeContribution{ObservedAt: observedAt, Retracted: record.Retracted}
-	if reset, ok := record.effectiveReset(); ok {
-		contribution.ResetAt = &reset
-	}
-	return contribution
 }
 
 func parseObservedAt(value string) time.Time {

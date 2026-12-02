@@ -109,21 +109,24 @@ func TestFreeLimitRetractionPreservesOtherHostsHold(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			hk := newFakeHK(t)
 			aReset := at(3 * time.Hour)
-			contributions := map[string]FreeContribution{
-				"host-a": {ResetAt: aReset, ObservedAt: testNow.Add(-time.Hour)},
+			contributions := []FreeContribution{
+				{Host: "host-user-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", State: FreeExhausted, ResetsAt: aReset, ObservedAt: testNow.Add(-time.Hour)},
 			}
 			if test.other != nil {
-				contributions["host-b"] = FreeContribution{ResetAt: test.other, ObservedAt: testNow.Add(-30 * time.Minute)}
+				contributions = append(contributions, FreeContribution{Host: "host-user-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", State: FreeExhausted, ResetsAt: test.other, ObservedAt: testNow.Add(-30 * time.Minute)})
 			}
 			hk.latest = freeStored(testNow.Add(-time.Minute), &FreeBucket{
 				State: FreeExhausted, ResetsAt: aReset, Contributions: contributions,
 			})
-			cleared := &FreeBucket{State: FreeAvailable, Contributions: map[string]FreeContribution{
-				"host-a": {ResetAt: aReset, ObservedAt: testNow, Retracted: true},
+			cleared := &FreeBucket{State: FreeAvailable, Contributions: []FreeContribution{
+				{Host: "host-user-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", State: FreeAvailable, ObservedAt: testNow},
 			}}
 			reading, err := newFreeFlow(cleared).Refresh(t.Context(), hk.client(), testKey, mustMeasureNothing(t))
 			if err != nil || reading.Free == nil || reading.Free.State != test.want {
 				t.Fatalf("free bucket %+v err=%v", reading.Free, err)
+			}
+			if len(reading.Free.Contributions) != len(cleared.Contributions)+len(testOtherContribution(test.other)) || reading.Free.Contributions[0].Host != "host-user-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" || reading.Free.Contributions[0].State != FreeAvailable {
+				t.Fatalf("returned contributions did not round-trip the host retraction: %+v", reading.Free.Contributions)
 			}
 			if test.wantAt != nil && (reading.Free.ResetsAt == nil || !reading.Free.ResetsAt.Equal(*test.wantAt)) {
 				t.Fatalf("reset = %v, want %v", reading.Free.ResetsAt, *test.wantAt)
@@ -132,7 +135,54 @@ func TestFreeLimitRetractionPreservesOtherHostsHold(t *testing.T) {
 			if published["state"] != test.want {
 				t.Fatalf("published free bucket %v", published)
 			}
+			rows, ok := published["contributions"].([]any)
+			if !ok || len(rows) != len(cleared.Contributions)+len(testOtherContribution(test.other)) {
+				t.Fatalf("published contributions = %#v", published["contributions"])
+			}
+			first, ok := rows[0].(map[string]any)
+			if !ok || first["host"] != "host-user-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" || first["state"] != FreeAvailable || first["observed_at"] != testNow.Format(time.RFC3339Nano) {
+				t.Fatalf("published host contribution = %#v", rows[0])
+			}
 		})
+	}
+}
+
+func testOtherContribution(reset *time.Time) []FreeContribution {
+	if reset == nil {
+		return nil
+	}
+	return []FreeContribution{{Host: "host-user-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", State: FreeExhausted, ResetsAt: reset}}
+}
+
+func TestFreeMergeKeepsUnattributedLegacyAggregate(t *testing.T) {
+	reset := at(3 * time.Hour)
+	prior := &FreeBucket{State: FreeExhausted, ResetsAt: reset}
+	local := &FreeBucket{State: FreeAvailable, Contributions: []FreeContribution{{
+		Host: "host-user-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", State: FreeAvailable, ObservedAt: testNow,
+	}}}
+	got := mergeFree(prior, local, testNow)
+	if got.State != FreeExhausted || got.ResetsAt == nil || !got.ResetsAt.Equal(*reset) {
+		t.Fatalf("unattributed aggregate was retracted by a host clear: %+v", got)
+	}
+	newWriter := &FreeBucket{State: FreeAvailable, Contributions: []FreeContribution{{
+		Host: "host-user-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", State: FreeAvailable, ObservedAt: testNow.Add(time.Minute),
+	}}}
+	got = mergeFree(got, newWriter, testNow.Add(time.Minute))
+	if got.State != FreeExhausted || got.ResetsAt == nil || !got.ResetsAt.Equal(*reset) {
+		t.Fatalf("unattributed aggregate was lost on a later merge: %+v", got)
+	}
+}
+
+func TestFreeMergePreservesLocalUnknownWithoutActiveHold(t *testing.T) {
+	local := &FreeBucket{State: FreeUnknown, Contributions: []FreeContribution{{
+		Host: "host-user-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", State: FreeUnknown, ObservedAt: testNow,
+	}}}
+	prior := &FreeBucket{State: FreeAvailable, Contributions: []FreeContribution{{
+		Host: "host-user-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", State: FreeAvailable, ObservedAt: testNow.Add(-time.Hour),
+	}}}
+	got := mergeFree(prior, local, testNow)
+	if got.State != FreeUnknown || len(got.Contributions) != 1 || got.Contributions[0].State != FreeUnknown {
+		t.Fatalf("local unknown was lost: %+v", got)
 	}
 }
 

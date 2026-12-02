@@ -254,6 +254,11 @@ func fleetQuotaFromReading(pool string, reading shared.Reading, now time.Time) (
 			at := reading.Free.ResetsAt.UTC()
 			free.ResetsAt = &at
 		}
+		for _, contribution := range reading.Free.Contributions {
+			if contribution.ObservedAt.After(free.ObservedAt) {
+				free.ObservedAt = contribution.ObservedAt.UTC()
+			}
+		}
 		quotaValue.Free = free
 	}
 	if len(quotaValue.Buckets) == 0 && quotaValue.Free == nil {

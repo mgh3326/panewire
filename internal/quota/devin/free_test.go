@@ -85,6 +85,33 @@ func TestLocalFree(t *testing.T) {
 	}
 }
 
+func TestLocalFreeContributionUsesApplicableIdentitiesAndLongestHold(t *testing.T) {
+	observed := testNow.Add(-time.Minute)
+	short := testNow.Add(time.Hour)
+	long := testNow.Add(3 * time.Hour)
+	foreign := testNow.Add(5 * time.Hour)
+	files := limits(record(hostUserID("host-a", 1000), short.Format(time.RFC3339Nano), observed.Format(time.RFC3339Nano)) + "," +
+		record(accountID(fixtureFP), long.Format(time.RFC3339Nano), observed.Add(time.Second).Format(time.RFC3339Nano)) + "," +
+		record(accountID("fedcba9876543210"), foreign.Format(time.RFC3339Nano), observed.Add(2*time.Second).Format(time.RFC3339Nano)))
+	got := LocalFree(config(files, nil))(testNow)
+	if got.State != shared.FreeExhausted || got.ResetsAt == nil || !got.ResetsAt.Equal(long) || len(got.Contributions) != 1 {
+		t.Fatalf("local free state/contribution = %+v", got)
+	}
+	contribution := got.Contributions[0]
+	if contribution.Host != hostUserID("host-a", 1000) || contribution.State != shared.FreeExhausted || contribution.ResetsAt == nil || !contribution.ResetsAt.Equal(long) || !contribution.ObservedAt.Equal(observed.Add(time.Second)) {
+		t.Fatalf("contribution did not reflect this host's applicable records: %+v", contribution)
+	}
+}
+
+func TestObserveFreeLimitRejectsContributionTimestampOverOneMinuteAhead(t *testing.T) {
+	now := testNow.UTC()
+	cfg := Config{Home: t.TempDir(), Now: func() time.Time { return now }, Hostname: func() (string, error) { return "host-a", nil }, UID: func() int { return 1000 }}
+	err := ObserveFreeLimit(cfg, now.Add(time.Hour).Format(time.RFC3339Nano), now.Add(time.Minute+time.Second).Format(time.RFC3339Nano), "swe-2-high", "job:test", "", false, false)
+	if !errors.Is(err, ErrInvalidFreeLimitObservation) {
+		t.Fatalf("future observed_at error = %v, want invalid observation", err)
+	}
+}
+
 func TestPaceleverCacheEnvOverride(t *testing.T) {
 	files := loginFiles()
 	files["/elsewhere/devin-free-limit.json"] = `{"records":{` + record(hostUserID("host-a", 1000), testNow.Add(time.Hour).Format(time.RFC3339), testNow.Format(time.RFC3339)) + `}}`

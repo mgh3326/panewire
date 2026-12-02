@@ -1,10 +1,10 @@
 package shared
 
-import "time"
-
-// A pool with a free tier (devin) publishes the tier's availability next to its
-// paid windows. These are pacelever's rules for that state (shared_devin.go),
-// so a reading either writer publishes is read the same by both.
+import (
+	"slices"
+	"strings"
+	"time"
+)
 
 // NormalizeFree is b as a reader sees it at now, and whether it is well formed.
 // An exhausted state needs a reset; one whose reset has passed reads as
@@ -29,9 +29,7 @@ func NormalizeFree(b *FreeBucket, now time.Time) (*FreeBucket, bool) {
 }
 
 // freeNeedsPublish reports whether this host's own free state must reach the
-// store although the stored reading is fresh: a locally recorded exceed must
-// not wait for the reading to age, and a host without that record must not
-// clear another host's active hold.
+// store although the stored reading is fresh.
 func freeNeedsPublish(stored, local *FreeBucket, now time.Time) bool {
 	prior, ok := NormalizeFree(stored, now)
 	if !ok || prior == nil {
@@ -46,62 +44,89 @@ func freeNeedsPublish(stored, local *FreeBucket, now time.Time) bool {
 	return local.State == FreeExhausted && (prior.State != FreeExhausted || local.ResetsAt.After(*prior.ResetsAt))
 }
 
-// mergeFree is the state to publish: another host's active, later hold wins
-// over this host's weaker record.
+// mergeFree upserts this host's latest contribution and recomputes the
+// aggregate explicitly. The store preserves, but does not derive, this field.
 func mergeFree(stored, local *FreeBucket, now time.Time) *FreeBucket {
 	prior, ok := NormalizeFree(stored, now)
-	contributions := map[string]FreeContribution{}
+	byHost := make(map[string]FreeContribution)
+	priorLatest := activeContributionReset(prior, now)
+	unattributedAggregate := ok && prior != nil && prior.State == FreeExhausted &&
+		(priorLatest == nil || prior.ResetsAt.After(*priorLatest))
 	if ok && prior != nil {
-		for id, contribution := range prior.Contributions {
-			contributions[id] = contribution
-		}
-		if len(prior.Contributions) == 0 && prior.State == FreeExhausted {
-			contributions["legacy-aggregate"] = FreeContribution{ResetAt: prior.ResetsAt}
+		for _, contribution := range prior.Contributions {
+			byHost[contribution.Host] = contribution
 		}
 	}
-	for id, contribution := range local.Contributions {
-		previous, exists := contributions[id]
-		if !exists || contribution.ObservedAt.After(previous.ObservedAt) || contribution.ObservedAt.Equal(previous.ObservedAt) && previous.Retracted && !contribution.Retracted {
-			contributions[id] = contribution
+	for _, contribution := range local.Contributions {
+		previous, exists := byHost[contribution.Host]
+		if !exists || !contribution.ObservedAt.Before(previous.ObservedAt) {
+			byHost[contribution.Host] = contribution
 		}
 	}
-	if legacy, exists := contributions["legacy-aggregate"]; exists && legacy.ResetAt != nil {
-		for id, contribution := range local.Contributions {
-			if id != "legacy-aggregate" && contribution.Retracted && contribution.ResetAt != nil && contribution.ResetAt.Equal(*legacy.ResetAt) && contribution.ObservedAt.After(time.Time{}) {
-				delete(contributions, "legacy-aggregate")
+	contributions := make([]FreeContribution, 0, len(byHost))
+	for _, contribution := range byHost {
+		contributions = append(contributions, contribution)
+	}
+	slices.SortFunc(contributions, func(left, right FreeContribution) int {
+		return strings.Compare(left.Host, right.Host)
+	})
+
+	var latest *time.Time
+	unknown := local.State == FreeUnknown
+	for _, contribution := range contributions {
+		if contribution.State == FreeUnknown {
+			unknown = true
+		}
+		if contribution.State != FreeExhausted || contribution.ResetsAt == nil || !contribution.ResetsAt.After(now) {
+			continue
+		}
+		if latest == nil || contribution.ResetsAt.After(*latest) {
+			latest = contribution.ResetsAt
+		}
+	}
+	if local.State == FreeExhausted && local.ResetsAt != nil && local.ResetsAt.After(now) && (latest == nil || local.ResetsAt.After(*latest)) {
+		latest = local.ResetsAt
+	}
+	if latest != nil {
+		return &FreeBucket{State: FreeExhausted, ResetsAt: latest, Contributions: contributions}
+	}
+	// Preserve an aggregate that was not covered by the previously stored
+	// contribution list. A reset match by itself cannot identify its writer.
+	if unattributedAggregate {
+		return &FreeBucket{State: prior.State, ResetsAt: prior.ResetsAt, Contributions: contributions}
+	}
+	if unknown || ok && prior != nil && len(prior.Contributions) == 0 && prior.State == FreeUnknown {
+		return &FreeBucket{State: FreeUnknown, Contributions: contributions}
+	}
+	return &FreeBucket{State: FreeAvailable, Contributions: contributions}
+}
+
+func activeContributionReset(bucket *FreeBucket, now time.Time) *time.Time {
+	if bucket == nil {
+		return nil
+	}
+	var latest *time.Time
+	for _, contribution := range bucket.Contributions {
+		if contribution.State != FreeExhausted || contribution.ResetsAt == nil || !contribution.ResetsAt.After(now) {
+			continue
+		}
+		if latest == nil || contribution.ResetsAt.After(*latest) {
+			latest = contribution.ResetsAt
+		}
+	}
+	return latest
+}
+
+func localContributionsNeedPublish(stored, local []FreeContribution) bool {
+	for _, contribution := range local {
+		var other *FreeContribution
+		for i := range stored {
+			if stored[i].Host == contribution.Host {
+				other = &stored[i]
 				break
 			}
 		}
-	}
-	if len(contributions) > 0 {
-		var latest *time.Time
-		for _, contribution := range contributions {
-			if contribution.Retracted || contribution.ResetAt == nil || !contribution.ResetAt.After(now) {
-				continue
-			}
-			if latest == nil || contribution.ResetAt.After(*latest) {
-				latest = contribution.ResetAt
-			}
-		}
-		if latest != nil {
-			return &FreeBucket{State: FreeExhausted, ResetsAt: latest, Contributions: contributions}
-		}
-		return &FreeBucket{State: FreeAvailable, Contributions: contributions}
-	}
-	// Older shared readings carry only the aggregate. Keep them conservative
-	// until a host-keyed contribution can account for the hold.
-	if ok && prior != nil && prior.State == FreeExhausted {
-		if local.State != FreeExhausted || local.ResetsAt == nil || prior.ResetsAt.After(*local.ResetsAt) {
-			return prior
-		}
-	}
-	return &FreeBucket{State: local.State, ResetsAt: local.ResetsAt, Contributions: contributions}
-}
-
-func localContributionsNeedPublish(stored, local map[string]FreeContribution) bool {
-	for id, contribution := range local {
-		other, ok := stored[id]
-		if !ok || contribution.Retracted != other.Retracted || !contribution.ObservedAt.Equal(other.ObservedAt) || !sameReset(contribution.ResetAt, other.ResetAt) {
+		if other == nil || contribution.State != other.State || !contribution.ObservedAt.Equal(other.ObservedAt) || !sameReset(contribution.ResetsAt, other.ResetsAt) {
 			return true
 		}
 	}
