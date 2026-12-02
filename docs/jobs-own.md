@@ -49,6 +49,18 @@ herdr on that node:
   row for that pane id must still carry the receipt's label. A pane id is
   host-local and reused, so a different label means the pane is not the job's
   (`pane-changed`).
+- a launch that failed before its receipt was written names its kept pane in
+  its `job.cleanup_pending` or `job.cleanup_refused` record, and its label in
+  the cleanup record or the claim. That pane is closed only by a forced close
+  whose herdr label matches, and a label that does not match is
+  `identity_unconfirmed`: the record is evidence, not a receipt, so another
+  label does not prove another pane. A failed launch's pane that is still a
+  plain shell has no agent, so it reads from `herdr pane list`. A failed
+  launch records no `cwd` or `keep` flag, so only the pane id and label are
+  checked.
+- a pane is `pane-gone` only when herdr's agent list and pane list were both
+  read and neither names it. An unreadable pane list refuses the close
+  (`herdr_failed`) rather than reading the pane as gone.
 - a job spawned with `--keep` is never closed while its pane exists
   (`protected`), with or without `--force`. Once its pane is gone the record
   settles as `pane-gone`, like any other job.
@@ -78,10 +90,12 @@ the caller, lane, job, machine, pane and outcome.
 | `OK job=… machine=… pane=… outcome=closed released=<lane>` | The pane was closed; the named lane rows were retired. |
 | `OK … outcome=pane-gone pane=<pane>` | The node verified that pane is gone; the lane rows pointing at it were retired. |
 | `OK … outcome=pane-gone pane=-` | The job's ledger names no pane, so nothing was verified and nothing was retired. |
+| `jobs close refused: … (identity_unconfirmed)` | The pane is listed under a label that is not the job's, and the job has no receipt. Nothing is closed. |
 | `jobs close refused: … (job-working)` | The pane is still working; use `--force` to close it anyway. |
 | `jobs close refused: … (pane-blocked)` | The pane waits at a prompt; use `--force`. |
 | `jobs close refused: … (protected)` | The job was spawned with `--keep`. |
-| `jobs close refused: … (pane-changed)` | The pane is no longer the job's, or its composer is not proven empty. |
+| `jobs close refused: … (pane-changed)` | The pane is no longer the job's, or its composer is not proven empty. A failed launch's shell pane has no agent status, so it is refused here until `--force`. |
+| `jobs close refused: … (identity_unconfirmed): pane <id>` | A failed launch's pane is listed, but its label is not the job's. The pane is not closed. |
 | `jobs unavailable: … (close_unconfirmed)` | The node did not answer, or the command could not be written to it and may still have arrived; the pane may already be closed. Inspect it before retrying. |
 
 ## Rollout
