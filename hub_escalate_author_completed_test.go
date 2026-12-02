@@ -358,6 +358,7 @@ func TestExpiredStagedLadderStageOfACompletedAuthorRechecksTheTaskBeforeActivati
 	}{
 		{name: "task rebound to another job", set: func(f *escalateFixture) { f.taskBound = "pw-task-71-q1" }, wantInfo: "job_mismatch"},
 		{name: "task closed", set: func(f *escalateFixture) { f.taskState = "merged" }, wantInfo: "task_closed"},
+		{name: "PR closed", set: func(f *escalateFixture) { f.hkPRState = "closed" }, wantInfo: "task_closed"},
 		{name: "task unreadable", set: func(f *escalateFixture) { f.taskFailAfter = 1; f.taskReads = 1 }, wantStaged: true},
 	}
 	for _, tc := range cases {
@@ -434,6 +435,7 @@ func TestEscalateAuthorReplayRechecksTheTaskAfterThePaneProbe(t *testing.T) {
 	}{
 		{name: "rebound during the probe", set: func(f *escalateFixture) { f.rebindTo, f.rebindAfterReads = "pw-task-74-q1", 1 }, wantCode: "job_mismatch"},
 		{name: "closed during the probe", set: func(f *escalateFixture) { f.taskState = "merged" }, wantCode: "task_closed"},
+		{name: "PR closed", set: func(f *escalateFixture) { f.hkPRState = "closed" }, wantCode: "task_closed"},
 		{name: "unreadable after the probe", set: func(f *escalateFixture) { f.taskFailAfter = 1 }, wantCode: "pending", wantStaged: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

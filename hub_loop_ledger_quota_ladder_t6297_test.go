@@ -79,6 +79,7 @@ func TestQuotaLadderStaleStageLeavingOutsideThePassCountsDone_t6297(t *testing.T
 	}{
 		{name: "task moved to another job", set: func(f *escalateFixture) { f.taskBound = "pw-task-6297-supersede-q1" }, wantCode: "job_mismatch"},
 		{name: "task closed", set: func(f *escalateFixture) { f.taskState = "merged" }, wantCode: "task_closed"},
+		{name: "PR closed", set: func(f *escalateFixture) { f.hkPRState = "closed" }, wantCode: "task_closed"},
 	} {
 		t.Run("supersedes the stage: "+tc.name, func(t *testing.T) {
 			f := newEscalateFixture(t, "pw-task-6297-supersede")

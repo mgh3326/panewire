@@ -649,7 +649,7 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 // replacement started with --parent-job rebinds the task, holds no task role of
 // its own, and leaves the old author's record and pane behind, so the record's
 // own task id and the free role prove nothing. code is "" when the step goes
-// on, "pending" for an unreadable binding (a retry, not a refusal), or the
+// on, "pending" when the task binding or PR state is unreadable, or the
 // refusal code job_mismatch or task_closed.
 func (h *HubServer) escalateAuthorTaskStop(ctx context.Context, app *fleet.App, request hubEscalateAuthorRequest) (code, reason string) {
 	status, err := app.TaskStatus(ctx, request.Task)
@@ -660,7 +660,19 @@ func (h *HubServer) escalateAuthorTaskStop(ctx context.Context, app *fleet.App, 
 		return "job_mismatch", "the current implementer is " + firstNonempty(status.JobID, "no job") + " (the task is bound to it), not " + request.Job
 	case hkTaskTerminalState(status.State):
 		// The PR the step was asked for is done: there is no author to replace.
-		return "task_closed", "the task is " + status.State
+		return taskClosedCode, "the task is " + status.State
+	}
+	// Mergewake records the PR's state in hk. A merged or closed PR has
+	// no author to replace even while its task stays open.
+	changes, err := app.PRs(ctx, request.Task)
+	if err != nil {
+		return "pending", "the PR's state is unreadable; retry"
+	}
+	repo, number, _ := strings.Cut(request.PR, "#")
+	for _, change := range changes {
+		if strings.EqualFold(change.Repo, repo) && strconv.Itoa(change.Number) == number && prStatusHKTerminal(change.State) {
+			return taskClosedCode, "the PR is " + change.State
+		}
 	}
 	return "", ""
 }

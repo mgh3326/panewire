@@ -59,6 +59,10 @@ type escalateFixture struct {
 	rebindArgs     []string
 	prReadCode     int
 	prState        string
+	// An empty hkPRState leaves only the example/project PR linked.
+	hkPRState      string
+	hkOtherPRState string
+	hkPRFail       bool
 	// prepareOutcome is what the holder's node answers worktree.prepare;
 	// empty means the worktree is reusable.
 	prepareOutcome string
@@ -182,7 +186,17 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 			fx.taskBound = successor
 			return nil
 		}, PR: func(context.Context, string) ([]fleet.PRChange, error) {
-			return []fleet.PRChange{{Repo: "example/project", Number: 77, State: "open", Head: escalatePushedHead}}, nil
+			fx.mu.Lock()
+			state, otherState, fail := fx.hkPRState, firstNonempty(fx.hkOtherPRState, "open"), fx.hkPRFail
+			fx.mu.Unlock()
+			if fail {
+				return nil, errors.New("changes read failed")
+			}
+			changes := []fleet.PRChange{{Repo: "example/project", Number: 77, State: otherState, Head: escalatePushedHead}}
+			if state != "" {
+				changes = append(changes, fleet.PRChange{Repo: "MGH3326/PaneWire", Number: 77, State: state, Head: escalatePushedHead})
+			}
+			return changes, nil
 		}, Quota: escalateQuota{rows: []fleet.CatalogRow{
 			{Profile: "sonnet", Effort: "high", Grade: "A", Pool: "claude", Gate: "default", ModelID: "sonnet-m"},
 			{Profile: "sonnet", Effort: "xhigh", Grade: "A+", Pool: "claude", Gate: "escalation", ModelID: "sonnet-m"},

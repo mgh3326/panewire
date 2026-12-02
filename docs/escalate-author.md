@@ -271,9 +271,10 @@ is and what to read first; it does not restate either.
   logical event. `TestBoundDecision*` enumerates the whole product of facts and
   checks properties of every result, not a copy of the switch.
 - **Fresh facts.** The holder and its end reason are read after the fence and
-  again after every mark-lost; the task is read once more right before the
-  staged-to-accepted CAS. A changed fact is decided again, so an independent
-  loss or a moved task during the fence never activates and never places.
+  again after every mark-lost; the task binding and the PR state are read once
+  more right before the staged-to-accepted CAS. A changed fact is decided
+  again, so an independent loss or a moved task during the fence never
+  activates and never places.
 - **Unresolved evidence retains.** No readable answer, `closing`, `unknown`, a
   legacy marker and a fence whose scope cannot be proved keep the stage with one
   decision event (`...:unresolved:esc`). A K fence is final for that K; only a
@@ -505,13 +506,16 @@ without that token keeps mergewake's own bound.
   | code | when |
   | --- | --- |
   | `deferred_expired` | 24 h after the first call; the event names the last reason |
-  | `task_closed` | the task is closed (for any job of the chain) |
+  | `task_closed` | the task is closed or hk records the PR as merged or closed (for any job of the chain) |
   | `job_mismatch` | the task is rebound to another job |
   | `job_not_live` | the author's job or pane ended |
 
-  A refusal after the pane close stays rc 1, as before. When the PR is merged
-  or closed, the hub learns it only through the task's state: the owed step
-  ends as `task_closed`, or at the window's end.
+  A refusal after the pane close stays rc 1, as before. The gate reads the
+  PR's state from hk's change record for the task. A merged or closed PR ends
+  the step as `task_closed`. An unreadable change list returns `pending` so
+  the caller can retry. A PR that closes after the gate's last read and before
+  the close binding commits or the staged-to-accepted compare-and-set can
+  still land. A task that closes in that interval has the same window.
 - **Other refusals end the owed step with their code.** A refusal before the
   close that is not in the table above (a worktree that cannot be read, a
   placement refusal other than the quota gate's, `no_rung`, and so on) ends the
