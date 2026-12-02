@@ -408,7 +408,7 @@ func TestLadderBoundVerdictClassificationProduct(t *testing.T) {
 
 // Re-run the entire fact product with a requester withdrawal. It must
 // preserve the close interlock while the verdict is unresolved, and must
-// never mark, activate or re-owe a settled step.
+// never activate or re-owe a settled step.
 func TestLadderBoundDecisionWithdrawalProduct(t *testing.T) {
 	forEveryBoundTuple(func(tu boundTuple) {
 		tu.f.Withdrawn = true
@@ -416,6 +416,12 @@ func TestLadderBoundDecisionWithdrawalProduct(t *testing.T) {
 		if tu.f.Verdict == verdictUnresolved || tu.f.Holder == holderUnreadable {
 			if !tu.retained() || tu.d.Owed != owedLeave {
 				t.Fatalf("withdrawal must retain while the verdict or holder is unresolved: %v", tu)
+			}
+			return
+		}
+		if tu.settledClose() && tu.f.Holder == holderLive {
+			if !tu.marks() {
+				t.Fatalf("withdrawal must settle the live holder's recorded end: %v", tu)
 			}
 			return
 		}

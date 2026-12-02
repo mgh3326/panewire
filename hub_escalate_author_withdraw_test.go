@@ -1,10 +1,12 @@
 package panewire
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -163,4 +165,109 @@ func TestEscalateAuthorWithdrawBound(t *testing.T) {
 			f.withdrawLadderStep(t, request, "already_ended")
 		})
 	}
+}
+
+func TestEscalateAuthorWithdrawWhileCloseReplyPending(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-task-inflight-withdraw", true)
+	closeStarted := make(chan struct{})
+	sendClosed := make(chan struct{})
+	defer func() {
+		select {
+		case <-sendClosed:
+		default:
+			close(sendClosed)
+		}
+	}()
+	f.mu.Lock()
+	reply := f.extraReply
+	f.extraReply = func(op string, command map[string]json.RawMessage) map[string]any {
+		if op == nodeCommandLadderClose {
+			close(closeStarted)
+			<-sendClosed
+			return map[string]any{"result": nodeLadderCloseResult{State: nodeLadderClosed}}
+		}
+		return reply(op, command)
+	}
+	f.mu.Unlock()
+
+	request := f.request()
+	url := f.server.URL + "/v1/jobs/escalate-author"
+	raw, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := httptest.NewRequestWithContext(t.Context(), "POST", "/v1/jobs/escalate-author", bytes.NewReader(raw))
+	call.Header.Set("Authorization", "Bearer "+t14OperatorToken)
+	recorder := httptest.NewRecorder()
+	escalating := make(chan t14HTTPResult, 1)
+	go func() {
+		f.hub.Handler().ServeHTTP(recorder, call)
+		escalating <- t14HTTPResult{status: recorder.Code, body: recorder.Body.Bytes()}
+	}()
+	select {
+	case <-closeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("node did not receive the acting close")
+	}
+	request.WithdrawReason = "pr_closed"
+	withdrawal := t14Result(t, t14HTTPAsync(t, "POST", url, t14OperatorToken, request))
+	var result hubEscalateAuthorResult
+	if err := json.Unmarshal(withdrawal.body, &result); err != nil || withdrawal.status != http.StatusOK || result.Code != "bound" {
+		t.Fatalf("withdrawal while the close is blocked: HTTP %d %s (%v)", withdrawal.status, withdrawal.body, err)
+	}
+	close(sendClosed)
+	settled := t14Result(t, escalating)
+	if err := json.Unmarshal(settled.body, &result); err != nil || settled.status != http.StatusOK || result.Code != "withdrawn" {
+		t.Fatalf("settling the closed verdict: HTTP %d %s (%v)", settled.status, settled.body, err)
+	}
+	f.assertWithdrawnLadderStep(t, request, "")
+}
+
+func TestEscalateAuthorWithdrawPreservesEarlierRoundSupersession(t *testing.T) {
+	f, _ := deferFixture(t)
+	f.update(func() { f.paneStatus = "working" })
+	earlier := f.request()
+	later := earlier
+	later.Round++
+	for _, r := range []hubEscalateAuthorRequest{earlier, later} {
+		if got := f.postEscalateAuthor(t, r, t14OperatorToken, http.StatusOK); got.Code != "deferred" {
+			t.Fatalf("round %d got %+v", r.Round, got)
+		}
+	}
+	later.WithdrawReason = "pr_closed"
+	f.withdrawLadderStep(t, later, "withdrawn")
+	f.take()
+	if got := f.postEscalateAuthor(t, earlier, t14OperatorToken, http.StatusOK); got.Code != deferredSupersededCode {
+		t.Fatalf("earlier round became runnable after withdrawal: %+v", got)
+	}
+	if ops := commandOps(f.take()); len(ops) != 0 {
+		t.Fatalf("superseded round sent node commands: %v", ops)
+	}
+	f.assertWithdrawnLadderStep(t, later, f.job)
+}
+
+func TestEscalateAuthorWithdrawRetriesClosedHolderEnd(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-task-withdraw-write-lost", true)
+	f.stageBoundLiveSuccessor(t)
+	f.update(func() { f.fenceAnswer, f.markLostFails = nodeLadderClosed, true })
+	request := f.request()
+	request.WithdrawReason = "pr_merged"
+	f.withdrawLadderStep(t, request, "bound")
+	f.hub.expireStagedLadderSteps(t.Context())
+	if got := f.stageOutcome(t); got != stageKept {
+		t.Fatalf("failed lost mark discarded the recovery stage: %s", got)
+	}
+	f.update(func() { f.markLostFails = false })
+	f.hub.expireStagedLadderSteps(t.Context())
+	ops := commandOps(f.take())
+	var marks int
+	for _, op := range ops {
+		if op == nodeCommandJobMarkLost {
+			marks++
+		}
+	}
+	if marks != 2 {
+		t.Fatalf("want one lost write attempt per settlement pass, got %v", ops)
+	}
+	f.assertWithdrawnLadderStep(t, request, "")
 }

@@ -64,6 +64,11 @@ func (h *HubServer) escalateAuthor(ctx context.Context, request hubEscalateAutho
 	if result, withdrawn, err := h.replayLadderWithdrawal(ctx, request); withdrawn || err != nil {
 		return result, err
 	}
+	if superseded, err := h.inbox.store.ladderWithdrawalSupersedes(ctx, request); err != nil {
+		return hubEscalateAuthorResult{}, err
+	} else if superseded {
+		return hubEscalateAuthorResult{Code: deferredSupersededCode, Reason: "a later round of this PR was withdrawn"}, nil
+	}
 	deferral, found, err := h.inbox.store.ladderDeferralFor(ctx, request.Task, request.PR)
 	if err != nil {
 		return hubEscalateAuthorResult{}, err

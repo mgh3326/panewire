@@ -289,6 +289,7 @@ const (
 //     one decision event, whatever else is true.
 //  2. A fact the decision needs and cannot read retains it, with no event.
 //  3. A requester withdrawal supersedes the stage once the verdict settles.
+//     A positive close verdict still settles the live holder's end first.
 //  4. A task that moved or closed supersedes the stage: it is released and
 //     never marks or places.
 //  5. A holder that ended independently releases the stage, never activates.
@@ -313,8 +314,8 @@ func decideBoundSettlement(f boundFacts) boundDecision {
 		return retain(eventNone, pendingHolderUnreadable)
 	case f.Withdrawn:
 		role := restoreIfLive(f.Holder)
-		if f.Verdict == verdictClosed || f.Verdict == verdictGone {
-			role = roleFree
+		if (f.Verdict == verdictClosed || f.Verdict == verdictGone) && f.Holder == holderLive {
+			return boundDecision{Action: boundMarkLost}
 		}
 		return boundDecision{Action: boundRelease, Role: role, Owed: owedWithdraw, Code: ladderWithdrawnCode, Reason: ladderWithdrawnReason}
 	case f.Task == taskUnreadable:
@@ -498,6 +499,10 @@ func (h *HubServer) settleBoundStage(ctx context.Context, c boundSettlement) (bo
 		h.escalateAuthorUnresolved(ctx, id, firstNonempty(c.owner, c.holder.Owner, c.stage.Owner))
 		return boundResult{result: hubEscalateAuthorResult{Code: "pending", Reason: d.Reason}}, nil
 	}
+	// The close RPC is over. Keep the withdrawal marker and the stage outcome
+	// mutually exclusive through the writes that settle this verdict.
+	h.ladderWithdrawalMu.Lock()
+	defer h.ladderWithdrawalMu.Unlock()
 	pane := paneNotRead
 	// confirmed is set once the holder's node answered that it wrote this
 	// step's end: hk may not show it yet, but a record that still reads live is
@@ -536,6 +541,9 @@ func (h *HubServer) settleBoundStage(ctx context.Context, c boundSettlement) (bo
 		case boundMarkLost:
 			endReason := fleet.LadderStepEndReason(id.Round, c.stage.Job)
 			lost, why := h.markHolderJobLostBecause(ctx, c.app, c.holder, heldAgentName(c.holder, record), endReason)
+			if !lost && facts.Withdrawn {
+				return boundResult{result: hubEscalateAuthorResult{Code: "pending", Reason: "the closed holder's job end could not be recorded; retry"}}, nil
+			}
 			if !lost {
 				result, err := h.escalateAuthorRefusal(ctx, c.request, owner, "job_not_marked", why, true)
 				return boundResult{result: result}, err

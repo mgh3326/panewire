@@ -670,10 +670,13 @@ type HubServer struct {
 	fleetEvents func(time.Time, fleetEvent) bool
 	// heldLoop counts held role reservations per role key; heldLoopMu guards it
 	// separately from mu because a Sentry send must not run under the hub lock.
-	heldLoopMu        sync.Mutex
-	ladderMu          sync.Mutex
-	ladderPlan        func(context.Context, fleet.Submission) error
-	ladderPRTransport http.RoundTripper
+	heldLoopMu sync.Mutex
+	ladderMu   sync.Mutex
+	// A bound withdrawal and the settlement writes after its verdict share
+	// this lock. Withdrawal can take it while ladderMu spans the close RPC.
+	ladderWithdrawalMu sync.Mutex
+	ladderPlan         func(context.Context, fleet.Submission) error
+	ladderPRTransport  http.RoundTripper
 	// Barriers around the ladder's first close and its bound settlement (hk
 	// 7934, 7982): a test runs a reassignment while capture is done, moves the
 	// clock past a cutoff, or changes the holder or the task at the fence

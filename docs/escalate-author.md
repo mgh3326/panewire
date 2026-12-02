@@ -68,7 +68,18 @@ stdout.
 
 The hub records one owner event with `withdrawn: pr_closed` or
 `withdrawn: pr_merged`. Later escalation retries for the same key cannot
-stage a successor.
+stage a successor. If an owed round is withdrawn, earlier rounds for the
+same task, job and PR remain superseded.
+
+### Rolling back the hub
+
+Before rolling back to a hub that predates withdrawal, pause
+`escalate-author` producers and let the withdrawal-aware hub settle every
+bound withdrawal. Verify that its staged operation is gone using
+`GET /v1/spawns/{request_id}` and confirm it returns HTTP 404. Keep producers
+paused while the older hub runs because it cannot enforce the withdrawal
+records against retries. If a withdrawn stage remains unresolved, keep the
+withdrawal-aware hub running until it settles.
 
 ## Who is the author: the chain head
 

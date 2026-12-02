@@ -19,8 +19,27 @@ const (
 // The release outbox holds the durable withdrawal record and its one notice.
 // Its synthetic request ID is distinct from a spawn request ID and stays the
 // same across retries, including requests that supply a different reason.
+func ladderWithdrawalPrefix(r hubEscalateAuthorRequest) string {
+	return fmt.Sprintf("withdraw-%x-", sha256.Sum256([]byte(fmt.Sprintf("%s:%s:%s", r.Task, r.Job, r.PR))))
+}
+
 func ladderWithdrawalID(r hubEscalateAuthorRequest) string {
-	return fmt.Sprintf("withdraw-%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%s:%s:%d", r.Task, r.Job, r.PR, r.Round))))
+	return fmt.Sprintf("%s%019d", ladderWithdrawalPrefix(r), r.Round)
+}
+
+// A withdrawal must preserve the owed row's supersession of earlier rounds
+// even after that row is removed. The fixed-width round sorts numerically.
+func (s *laneInboxStore) ladderWithdrawalSupersedes(parent context.Context, r hubEscalateAuthorRequest) (bool, error) {
+	ctx, done := s.op(parent)
+	defer done()
+	prefix := ladderReleaseEventPrefix + ladderWithdrawalPrefix(r)
+	var match int
+	err := s.db.QueryRowContext(ctx, s.q(`SELECT 1 FROM spawn_notifications WHERE event_id > ? AND event_id LIKE ? LIMIT 1`),
+		ladderReleaseEventPrefix+ladderWithdrawalID(r), prefix+"%").Scan(&match)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return match == 1, err
 }
 
 func (s *laneInboxStore) ladderWithdrawn(ctx context.Context, request hubEscalateAuthorRequest) (bool, error) {
@@ -48,8 +67,20 @@ func (h *HubServer) replayLadderWithdrawal(ctx context.Context, request hubEscal
 }
 
 func (h *HubServer) withdrawEscalateAuthor(ctx context.Context, request hubEscalateAuthorRequest) (hubEscalateAuthorResult, error) {
+	// A committed close can still be waiting for its node while holding
+	// ladderMu. Try its bound path before taking ladderMu for a release.
+	result, err := h.recordEscalateAuthorWithdrawal(ctx, request, true)
+	if err != nil || result.Code != "" {
+		return result, err
+	}
 	h.ladderMu.Lock()
 	defer h.ladderMu.Unlock()
+	return h.recordEscalateAuthorWithdrawal(ctx, request, false)
+}
+
+func (h *HubServer) recordEscalateAuthorWithdrawal(ctx context.Context, request hubEscalateAuthorRequest, boundOnly bool) (hubEscalateAuthorResult, error) {
+	h.ladderWithdrawalMu.Lock()
+	defer h.ladderWithdrawalMu.Unlock()
 
 	store := h.inbox.store
 	if withdrawn, err := store.ladderWithdrawn(ctx, request); err != nil {
@@ -57,16 +88,19 @@ func (h *HubServer) withdrawEscalateAuthor(ctx context.Context, request hubEscal
 	} else if withdrawn {
 		return hubEscalateAuthorResult{Code: "already_ended"}, nil
 	}
+	stage, matchesStage, err := store.ladderWithdrawalStage(ctx, request)
+	if err != nil {
+		return hubEscalateAuthorResult{}, err
+	}
+	bound := matchesStage && stage.Status == "staged" && stagedLadderClose(stage) != nil
+	if boundOnly && !bound {
+		return hubEscalateAuthorResult{}, nil
+	}
 	deferral, owed, err := store.ladderDeferralFor(ctx, request.Task, request.PR)
 	if err != nil {
 		return hubEscalateAuthorResult{}, err
 	}
 	owed = owed && deferral.Job == request.Job && deferral.Round == request.Round
-
-	stage, matchesStage, err := store.ladderWithdrawalStage(ctx, request)
-	if err != nil {
-		return hubEscalateAuthorResult{}, err
-	}
 	if !matchesStage && !owed {
 		return hubEscalateAuthorResult{Code: "unknown"}, nil
 	}
@@ -121,7 +155,6 @@ func (h *HubServer) withdrawEscalateAuthor(ctx context.Context, request hubEscal
 		}
 	}
 
-	bound := matchesStage && stagedLadderClose(stage) != nil
 	reason := "withdrawn: " + request.WithdrawReason
 	id := ladderWithdrawalID(request)
 	payload, err := json.Marshal(ladderReleaseRecord{

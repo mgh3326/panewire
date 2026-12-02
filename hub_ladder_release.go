@@ -155,6 +155,8 @@ func (h *HubServer) releaseLadderStage(ctx context.Context, id, reason string) (
 	// A holder restored here that completes later is not freed by completion:
 	// observeJobCompletion does not call releaseEndedJobRole, which only the
 	// settled-lost paths (observeJobLost, lateRegisterJobEnd) run (hk 6137).
+	h.ladderWithdrawalMu.Lock()
+	defer h.ladderWithdrawalMu.Unlock()
 	h.mu.Lock()
 	previousID := ""
 	if job := h.jobs[holder.Job]; (holderState == "claimed" || holderState == "spawned") && (job == nil || !job.Completed) {
