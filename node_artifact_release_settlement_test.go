@@ -43,16 +43,10 @@ func testReleaseStatusWithRunningImage(t *testing.T, stored, selected string, re
 	store, _ := releaseArtifactTestStore(t)
 	ready := filepath.Join(store.root, "started")
 	incumbent := filepath.Join(store.root, stored)
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := os.MkdirAll(filepath.Dir(incumbent), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Link(self, incumbent); err != nil {
-		t.Fatal(err)
-	}
+	copyReleaseTestExecutable(t, incumbent)
 	selector := filepath.Join(store.root, releaseHostSelector)
 	if err := os.Symlink(selected, selector); err != nil {
 		t.Fatal(err)
@@ -102,6 +96,30 @@ func testReleaseStatusWithRunningImage(t *testing.T, stored, selected string, re
 	}
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("running-image fixture: %v\n%s", err, output.Bytes())
+	}
+}
+
+func copyReleaseTestExecutable(t *testing.T, incumbent string) {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A hardlink shares the parent's vnode. Darwin may report the original
+	// test binary's path for that mapping, even when the child used this path.
+	if _, _, err := copyReleaseExecutable(t.Context(), self, incumbent); err != nil {
+		t.Fatal(err)
+	}
+	sourceInfo, err := os.Stat(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incumbentInfo, err := os.Stat(incumbent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(sourceInfo, incumbentInfo) {
+		t.Fatal("fixture executable shares the parent test binary's inode")
 	}
 }
 

@@ -186,6 +186,9 @@ func TestReleaseHubKeepsAndSettlesPermitAfterIssuingDisabled(t *testing.T) {
 }
 
 func TestReleaseHubSettlesAcceptanceDisabledBeforePrepare(t *testing.T) {
+	if runReleaseDecisionInChild(t) {
+		return
+	}
 	nodeStore, client, grant := currentReleaseDecisionFixture(t)
 	t.Setenv(nodeReleaseConfigEnv, writeReleaseDisabledConfig(t, nodeStore.root))
 	t.Setenv(hubReleaseConfigEnv, "")

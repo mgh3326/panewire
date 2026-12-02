@@ -3,22 +3,48 @@ package panewire
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
+
+const releaseDecisionFixtureRoot = "PANEWIRE_TEST_RELEASE_DECISION_ROOT"
+
+// runReleaseDecisionInChild keeps the selector and the running executable on
+// the same pathname throughout the test, with a fresh store for each child.
+func runReleaseDecisionInChild(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(releaseDecisionFixtureRoot) != "" {
+		return false
+	}
+	root := t.TempDir()
+	incumbent := filepath.Join(root, "incumbent")
+	copyReleaseTestExecutable(t, incumbent)
+	pattern := strings.Split(t.Name(), "/")
+	for i, name := range pattern {
+		pattern[i] = "^" + regexp.QuoteMeta(name) + "$"
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, incumbent, "-test.run="+strings.Join(pattern, "/"))
+	cmd.Env = append(cmd.Environ(), releaseDecisionFixtureRoot+"="+root)
+	cmd.WaitDelay = time.Second
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("release decision fixture: %v\n%s", err, output)
+	}
+	return true
+}
 
 func currentReleaseDecisionFixture(t *testing.T) (*releaseArtifactStore, *HubClient, ActivationPermit) {
 	t.Helper()
-	store, root := releaseArtifactTestStore(t)
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
+	root := os.Getenv(releaseDecisionFixtureRoot)
+	if root == "" {
+		t.Fatal("release decision tests require runReleaseDecisionInChild")
 	}
-	link := filepath.Join(root, "incumbent")
-	if err := os.Link(self, link); err != nil {
-		t.Fatal(err)
-	}
+	store := releaseArtifactTestStoreAt(t, root)
 	if err := os.Symlink("incumbent", filepath.Join(root, releaseHostSelector)); err != nil {
 		t.Fatal(err)
 	}
@@ -28,6 +54,9 @@ func currentReleaseDecisionFixture(t *testing.T) (*releaseArtifactStore, *HubCli
 }
 
 func TestReleaseDecisionCurrentRequiresRunningDigest(t *testing.T) {
+	if runReleaseDecisionInChild(t) {
+		return
+	}
 	store, client, grant := currentReleaseDecisionFixture(t)
 	grant.Order.Release = grant.Incumbent
 	digest, _, err := releaseExecutableDigest(t.Context(), filepath.Join(store.root, "incumbent"))
@@ -40,6 +69,9 @@ func TestReleaseDecisionCurrentRequiresRunningDigest(t *testing.T) {
 }
 
 func TestReleaseDecisionMissingIntentRequiresProvenIncumbent(t *testing.T) {
+	if runReleaseDecisionInChild(t) {
+		return
+	}
 	store, client, grant := currentReleaseDecisionFixture(t)
 	client.version = grant.Order.Release
 	result := client.closeUnstartedRelease(t.Context(), store, grant)
@@ -54,6 +86,9 @@ func TestReleaseDecisionMissingIntentRequiresProvenIncumbent(t *testing.T) {
 }
 
 func TestReleaseDecisionUnavailableOriginDefers(t *testing.T) {
+	if runReleaseDecisionInChild(t) {
+		return
+	}
 	store, client, grant := currentReleaseDecisionFixture(t)
 	origin := newReleaseArtifactTestFixture(t, grant.Order.Release, releaseArtifactTestScript(grant.Order.Release))
 	origin.manifestStatus = 503
@@ -63,6 +98,9 @@ func TestReleaseDecisionUnavailableOriginDefers(t *testing.T) {
 }
 
 func TestReleasePrepareDefersUnavailableIncumbentRead(t *testing.T) {
+	if runReleaseDecisionInChild(t) {
+		return
+	}
 	store, client, grant := currentReleaseDecisionFixture(t)
 	grant.Order.Release = grant.Incumbent
 	digest, _, err := releaseExecutableDigest(t.Context(), filepath.Join(store.root, "incumbent"))
@@ -92,6 +130,9 @@ func TestReleasePrepareDefersUnavailableIncumbentRead(t *testing.T) {
 }
 
 func TestReleaseDecisionIneligibleDigestRefusedAndNeverRetried(t *testing.T) {
+	if runReleaseDecisionInChild(t) {
+		return
+	}
 	store, client, grant := currentReleaseDecisionFixture(t)
 	origin := newReleaseArtifactTestFixture(t, grant.Order.Release, releaseArtifactTestScript(grant.Order.Release))
 	grant.Order.Digest = origin.request().Digest

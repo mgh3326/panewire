@@ -111,6 +111,9 @@ func TestReleaseOutboxReplaysAfterSettlementAndPublicationFailure(t *testing.T) 
 }
 
 func TestReleasePublishedRecoveryNoticeDoesNotStrandRepair(t *testing.T) {
+	if runReleaseDecisionInChild(t) {
+		return
+	}
 	dir := filepath.Join(t.TempDir(), "permit")
 	store, err := openReleaseActivationStore(dir)
 	if err != nil {

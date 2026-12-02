@@ -77,6 +77,9 @@ func runReleaseTestOverlay(t *testing.T, source string, bindings []string, rewri
 
 func testReleasePrepareThenGrant(t *testing.T, reviewerCapped bool) {
 	t.Helper()
+	if runReleaseDecisionInChild(t) {
+		return
+	}
 	store, client, grant := currentReleaseDecisionFixture(t)
 	config := testReleaseEnrollment(store.root)
 	grant.Order.Platform = runtime.GOOS + "/" + runtime.GOARCH
