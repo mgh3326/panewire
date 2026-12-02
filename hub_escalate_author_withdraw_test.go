@@ -1,0 +1,166 @@
+package panewire
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/panewire/internal/fleet"
+)
+
+func (f *escalateFixture) postEscalateAuthor(t *testing.T, request hubEscalateAuthorRequest, token string, wantStatus int) hubEscalateAuthorResult {
+	t.Helper()
+	status, _, raw := t14HTTP(t, "POST", f.server.URL+"/v1/jobs/escalate-author", token, request)
+	if status != wantStatus {
+		t.Fatalf("HTTP %d, want %d: %s", status, wantStatus, raw)
+	}
+	var result hubEscalateAuthorResult
+	if status != http.StatusUnauthorized {
+		if err := json.Unmarshal(raw, &result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return result
+}
+
+func (f *escalateFixture) withdrawLadderStep(t *testing.T, request hubEscalateAuthorRequest, want string) {
+	t.Helper()
+	result := f.postEscalateAuthor(t, request, t14OperatorToken, http.StatusOK)
+	if result.Code != want {
+		t.Fatalf("withdraw got %+v, want %s", result, want)
+	}
+}
+
+func (f *escalateFixture) assertWithdrawnLadderStep(t *testing.T, request hubEscalateAuthorRequest, wantRole string) {
+	t.Helper()
+	store := f.hub.inbox.store
+	if stage, err := store.latestLadderSpawnForJob(t.Context(), f.job+"-l1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("successor operation survives: %s, %v", stage.Status, err)
+	}
+	if row, found := f.owed(t); found {
+		t.Fatalf("owed row survives: %+v", row)
+	}
+	_, role, _, err := store.spawnRoleOwner(t.Context(), "42:implementer")
+	if role != wantRole || (wantRole == "" && !errors.Is(err, sql.ErrNoRows)) || (wantRole != "" && err != nil) {
+		t.Fatalf("role owner %q, %v; want %q", role, err, wantRole)
+	}
+	rows, err := store.list("parent", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notices []string
+	for _, row := range rows {
+		if strings.Contains(row.Event.Text, "withdrawn:") {
+			notices = append(notices, row.Event.Text)
+		}
+	}
+	if len(notices) != 1 || !strings.Contains(notices[0], "withdrawn: "+request.WithdrawReason) {
+		t.Fatalf("want exactly one withdrawal notice for %s, got %q", request.WithdrawReason, notices)
+	}
+}
+
+func TestEscalateAuthorWithdrawDeferred(t *testing.T) {
+	f, clock := deferFixture(t)
+	f.update(func() { f.paneStatus = "working" })
+	request := f.request()
+	if got := f.postEscalateAuthor(t, request, t14OperatorToken, http.StatusOK); got.Code != "deferred" || got.ExpiresAt == "" {
+		t.Fatalf("want deferred with expiry, got %+v", got)
+	}
+	request.WithdrawReason = "pr_closed"
+	f.postEscalateAuthor(t, request, "node-token", http.StatusUnauthorized)
+	wrong := request
+	wrong.Round++
+	f.withdrawLadderStep(t, wrong, "unknown")
+	if row, found := f.owed(t); !found || row.Round != request.Round {
+		t.Fatalf("withdrawing a different round changed the owed step: %+v", row)
+	}
+	f.withdrawLadderStep(t, request, "withdrawn")
+	f.assertWithdrawnLadderStep(t, request, f.job)
+
+	f.update(func() { f.paneStatus = "" })
+	f.hub.resumeDeferredLadderSteps(t.Context())
+	clock.Advance(25 * time.Hour)
+	f.hub.expireStagedLadderSteps(t.Context())
+	f.hub.resumeDeferredLadderSteps(t.Context())
+	retry := request
+	retry.WithdrawReason = ""
+	if got := f.postEscalateAuthor(t, retry, t14OperatorToken, http.StatusOK); got.Code != "withdrawn" {
+		t.Fatalf("retry after withdrawal got %+v", got)
+	}
+	retry.WithdrawReason = "pr_merged"
+	f.withdrawLadderStep(t, retry, "already_ended")
+	f.withdrawLadderStep(t, wrong, "unknown")
+	f.assertWithdrawnLadderStep(t, request, f.job)
+}
+
+func TestEscalateAuthorWithdrawUnbound(t *testing.T) {
+	f, clock := deferFixture(t)
+	request := f.request()
+	store := f.hub.inbox.store
+	holder, err := store.latestSpawnForJob(t.Context(), f.job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := escalateAuthorSubmission(holder.Request, request, f.job+"-l1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.LadderStep = &fleet.LadderStepIdentity{Parent: f.job, Round: request.Round, PR: request.PR}
+	if _, _, err := store.claimSpawnReplacing(t.Context(), next, f.job+"-l1", "parent", clock.Now(), holder.Request.RequestID, "42:implementer", "staged", ""); err != nil {
+		t.Fatal(err)
+	}
+	request.WithdrawReason = "pr_merged"
+	f.withdrawLadderStep(t, request, "withdrawn")
+	clock.Advance(25 * time.Hour)
+	f.hub.expireStagedLadderSteps(t.Context())
+	f.hub.resumeDeferredLadderSteps(t.Context())
+	f.withdrawLadderStep(t, request, "already_ended")
+	f.assertWithdrawnLadderStep(t, request, f.job)
+}
+
+func TestEscalateAuthorWithdrawBound(t *testing.T) {
+	for _, via := range []string{"expiry", "owed-resume", "handler-retry"} {
+		t.Run(via, func(t *testing.T) {
+			f := newLadderCloseFixture(t, "pw-task-bound-withdraw", true)
+			clock := newDeferClock()
+			f.hub.now = clock.Now
+			f.update(func() { f.paneStatus = "working" })
+			request := f.request()
+			if got := f.postEscalateAuthor(t, request, t14OperatorToken, http.StatusOK); got.Code != "deferred" {
+				t.Fatalf("want deferred before staging, got %+v", got)
+			}
+			f.stageBoundLiveSuccessor(t)
+			f.update(func() { f.fenceAnswer = nodeLadderClosed })
+			f.take()
+			request.WithdrawReason = "pr_merged"
+			f.withdrawLadderStep(t, request, "bound")
+			if ops := commandOps(f.take()); len(ops) != 0 {
+				t.Fatalf("withdraw sent node commands for a bound close: %v", ops)
+			}
+			if got := f.stageOutcome(t); got != stageKept {
+				t.Fatalf("withdraw touched the bound stage: %s", got)
+			}
+			f.withdrawLadderStep(t, request, "already_ended")
+
+			switch via {
+			case "expiry":
+				clock.Advance(25 * time.Hour)
+				f.hub.expireStagedLadderSteps(t.Context())
+			case "owed-resume":
+				f.hub.resumeDeferredLadderSteps(t.Context())
+			case "handler-retry":
+				retry := request
+				retry.WithdrawReason = ""
+				if got := f.postEscalateAuthor(t, retry, t14OperatorToken, http.StatusOK); got.Code != "withdrawn" {
+					t.Fatalf("settling a withdrawn step got %+v", got)
+				}
+			}
+			f.assertWithdrawnLadderStep(t, request, "")
+			f.withdrawLadderStep(t, request, "already_ended")
+		})
+	}
+}

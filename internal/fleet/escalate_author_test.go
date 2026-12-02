@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -415,5 +416,42 @@ func TestEscalateAuthorLiveRecordCatalogOutageStillReachesHub(t *testing.T) {
 	err := a.escalateAuthorCmd(t.Context(), []string{"--task", "42", "--job", "job-a", "--pr", "mgh3326/panewire#77", "--round", "5", "--findings-file", writeFindings(t, `[]`)})
 	if err != nil || hub.calls != 1 {
 		t.Fatalf("err=%v calls=%d", err, hub.calls)
+	}
+}
+
+func TestEscalateAuthorWithdrawCLI(t *testing.T) {
+	args := []string{"escalate-author", "withdraw", "--task", "42", "--job", "job-a",
+		"--pr", "mgh3326/panewire#77", "--round", "5", "--reason", "pr_merged"}
+	for _, code := range []string{"withdrawn", "bound", "already_ended", "unknown"} {
+		t.Run(code, func(t *testing.T) {
+			out := new(bytes.Buffer)
+			hub := &fakeEscalateHub{result: EscalateAuthorResult{Code: code}}
+			app := &App{Out: out, Hub: hub}
+			if err := app.Run(t.Context(), args); exitCode(err) != 0 || out.String() != "code="+code+"\n" {
+				t.Fatalf("exit=%d err=%v stdout=%q", exitCode(err), err, out.String())
+			}
+			want := EscalateAuthorRequest{Task: "42", Job: "job-a", PR: "mgh3326/panewire#77", Round: 5, WithdrawReason: "pr_merged"}
+			if hub.calls != 1 || hub.request != want {
+				t.Fatalf("calls=%d request=%+v, want one request %+v", hub.calls, hub.request, want)
+			}
+		})
+	}
+
+	hub := &fakeEscalateHub{}
+	app := &App{Out: new(bytes.Buffer), Hub: hub}
+	args[len(args)-1] = "invalid"
+	if err := app.Run(t.Context(), args); exitCode(err) != exitUsage || hub.calls != 0 {
+		t.Fatalf("invalid reason: exit=%d err=%v hub calls=%d", exitCode(err), err, hub.calls)
+	}
+}
+
+func TestEscalateAuthorCLIDeferredHasDistinctStatus(t *testing.T) {
+	app, hub := escalateCLIFixture(t, "sonnet", "high", true)
+	hub.result = EscalateAuthorResult{Code: "deferred", Reason: "waiting", ExpiresAt: "2026-12-03T06:46:25Z"}
+	out := new(bytes.Buffer)
+	app.Out = out
+	err := app.Run(t.Context(), []string{"escalate-author", "--task", "42", "--job", "job-a", "--pr", "mgh3326/panewire#77", "--round", "5", "--findings-file", writeFindings(t, `[]`)})
+	if exitCode(err) != exitTimeout || out.String() != "PENDING code=deferred reason=waiting expires_at=2026-12-03T06:46:25Z\n" {
+		t.Fatalf("exit=%d err=%v stdout=%q", exitCode(err), err, out.String())
 	}
 }

@@ -54,6 +54,7 @@ type hubEscalateAuthorRequest struct {
 	Job                  string `json:"job"`
 	PR                   string `json:"pr"`
 	Round                int    `json:"round"`
+	WithdrawReason       string `json:"withdraw_reason,omitempty"`
 	Findings             string `json:"findings"`
 	Grade                string `json:"grade"`
 	FromProfile          string `json:"from_profile"`
@@ -126,7 +127,11 @@ func (h *HubServer) handleEscalateAuthor(w http.ResponseWriter, r *http.Request)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), escalateAuthorWait+30*time.Second)
 	defer cancel()
-	result, err := h.escalateAuthor(ctx, request)
+	operation := h.escalateAuthor
+	if request.WithdrawReason != "" {
+		operation = h.withdrawEscalateAuthor
+	}
+	result, err := operation(ctx, request)
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, hubEscalateAuthorResult{Code: "hub_error", Reason: err.Error()})
 		return
@@ -152,6 +157,16 @@ func (r hubEscalateAuthorRequest) refusal() string {
 		return "pr must be owner/repo#N"
 	case r.Round < 1:
 		return "round must be at least 1"
+	}
+	if r.WithdrawReason != "" {
+		switch r.WithdrawReason {
+		case "pr_closed", "pr_merged":
+			return ""
+		default:
+			return "withdraw_reason must be pr_closed or pr_merged"
+		}
+	}
+	switch {
 	case r.Findings == "" || len(r.Findings) > escalateAuthorFindingsMax:
 		return "findings must be a non-empty JSON array within the bound"
 	case json.Unmarshal([]byte(r.Findings), &[]json.RawMessage{}) != nil:

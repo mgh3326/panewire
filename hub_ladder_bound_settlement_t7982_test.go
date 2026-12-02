@@ -89,7 +89,7 @@ func (t boundTuple) factsReadable() bool {
 
 // Every tuple has exactly one well-formed result, and the result is a function
 // of the facts alone (a caller cannot change it by being a different caller).
-func TestBoundDecisionEveryTupleHasOneWellFormedResult(t *testing.T) {
+func TestLadderBoundDecisionEveryTupleHasOneWellFormedResult(t *testing.T) {
 	seen := map[boundAction]int{}
 	events := map[boundEvent]int{}
 	n := forEveryBoundTuple(func(tu boundTuple) {
@@ -163,7 +163,7 @@ func TestBoundDecisionEveryTupleHasOneWellFormedResult(t *testing.T) {
 // Unresolved close evidence retains the stage with the one decision event,
 // whatever else is true; a fact the decision needs and cannot read retains it
 // silently.
-func TestBoundDecisionRetentionProperties(t *testing.T) {
+func TestLadderBoundDecisionRetentionProperties(t *testing.T) {
 	forEveryBoundTuple(func(tu boundTuple) {
 		if tu.f.Verdict == verdictUnresolved {
 			if !tu.retained() || tu.d.Event != eventUnresolved {
@@ -186,7 +186,7 @@ func TestBoundDecisionRetentionProperties(t *testing.T) {
 
 // Activation needs a current task and positive history, and nothing else
 // activates; a live holder is marked lost first.
-func TestBoundDecisionActivationProperties(t *testing.T) {
+func TestLadderBoundDecisionActivationProperties(t *testing.T) {
 	activations := 0
 	forEveryBoundTuple(func(tu boundTuple) {
 		if tu.activates() {
@@ -230,7 +230,7 @@ func TestBoundDecisionActivationProperties(t *testing.T) {
 // An independent end (lost for another reason, or escalated) and a superseded
 // task never activate, never mark and never place; a superseded task wins
 // over every verdict.
-func TestBoundDecisionSupersessionAndIndependentEnd(t *testing.T) {
+func TestLadderBoundDecisionSupersessionAndIndependentEnd(t *testing.T) {
 	forEveryBoundTuple(func(tu boundTuple) {
 		if tu.f.Verdict == verdictUnresolved || !tu.factsReadable() {
 			return
@@ -252,7 +252,7 @@ func TestBoundDecisionSupersessionAndIndependentEnd(t *testing.T) {
 // A K fence is final; a request fence permits another attempt only inside the
 // original owed window. Equality is elapsed for the owed cutoff and not
 // expired for the stage.
-func TestBoundDecisionFenceAndTimeProperties(t *testing.T) {
+func TestLadderBoundDecisionFenceAndTimeProperties(t *testing.T) {
 	forEveryBoundTuple(func(tu boundTuple) {
 		// A caller that holds only the step's identity cannot make a row the
 		// owed sweep could replay: with no row yet, it never creates one.
@@ -294,7 +294,7 @@ func TestBoundDecisionFenceAndTimeProperties(t *testing.T) {
 
 // A fence is read with the pane: confirmed absence of a completed author ends
 // the step, and replacing it with an unreadable inventory never does.
-func TestBoundDecisionPaneProperties(t *testing.T) {
+func TestLadderBoundDecisionPaneProperties(t *testing.T) {
 	forEveryBoundTuple(func(tu boundTuple) {
 		if tu.d.Event == eventParentEnded && tu.nothingClosed() && tu.f.Holder != holderEndedOther && tu.f.Task == taskCurrent {
 			// A refusal or a fence ends the author only on the inventory's
@@ -340,7 +340,7 @@ func TestBoundDecisionPaneProperties(t *testing.T) {
 
 // A release gives the role back only to a live holder; every other holder
 // keeps whatever the hub already did with it.
-func TestBoundDecisionRoleDisposition(t *testing.T) {
+func TestLadderBoundDecisionRoleDisposition(t *testing.T) {
 	forEveryBoundTuple(func(tu boundTuple) {
 		if tu.d.Role == roleRestore && tu.f.Holder != holderLive {
 			t.Fatalf("only a live holder gets its role back: %v", tu)
@@ -354,7 +354,7 @@ func TestBoundDecisionRoleDisposition(t *testing.T) {
 // The wire answer is typed once, by the binding's mode: a marker binding and
 // an unscoped request fence are never settled, and a fence's scope comes from
 // the answer's replay bit and a fresh-ID probe, never from the answer's text.
-func TestBoundVerdictClassificationProduct(t *testing.T) {
+func TestLadderBoundVerdictClassificationProduct(t *testing.T) {
 	states := []string{nodeLadderClosing, nodeLadderUnknown, nodeLadderClosed, nodeLadderGone, nodeLadderRefused, nodeLadderFenced, "something-else"}
 	modes := []bindingMode{bindingNone, bindingMarker, bindingKey, bindingRequest}
 	scopes := []fenceScope{"", fenceScopeRequest, fenceScopeKey, fenceScopeUnproven}
@@ -404,4 +404,26 @@ func TestBoundVerdictClassificationProduct(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Re-run the entire fact product with a requester withdrawal. It must
+// preserve the close interlock while the verdict is unresolved, and must
+// never mark, activate or re-owe a settled step.
+func TestLadderBoundDecisionWithdrawalProduct(t *testing.T) {
+	forEveryBoundTuple(func(tu boundTuple) {
+		tu.f.Withdrawn = true
+		tu.d = decideBoundSettlement(tu.f)
+		if tu.f.Verdict == verdictUnresolved || tu.f.Holder == holderUnreadable {
+			if !tu.retained() || tu.d.Owed != owedLeave {
+				t.Fatalf("withdrawal must retain while the verdict or holder is unresolved: %v", tu)
+			}
+			return
+		}
+		if !tu.releases() || tu.d.Owed != owedWithdraw || tu.d.Event != eventNone {
+			t.Fatalf("withdrawal must release and drop the owed step without another notice: %v", tu)
+		}
+		if (tu.settledClose() || tu.f.Holder != holderLive) && tu.d.Role != roleFree {
+			t.Fatalf("withdrawal must free the role after a close or holder end: %v", tu)
+		}
+	})
 }

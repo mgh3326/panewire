@@ -44,6 +44,7 @@ type EscalateAuthorRequest struct {
 	Job                  string `json:"job"`
 	PR                   string `json:"pr"`
 	Round                int    `json:"round"`
+	WithdrawReason       string `json:"withdraw_reason,omitempty"`
 	Findings             string `json:"findings"`
 	Grade                string `json:"grade"`
 	FromProfile          string `json:"from_profile"`
@@ -114,14 +115,22 @@ func (c *hubHTTP) EscalateAuthor(ctx context.Context, request EscalateAuthorRequ
 }
 
 func (a *App) escalateAuthorCmd(ctx context.Context, args []string) error {
-	var task, job, pr, findingsPath string
+	var task, job, pr, findingsPath, reason string
+	withdraw := len(args) > 0 && args[0] == "withdraw"
+	if withdraw {
+		args = args[1:]
+	}
 	var round int
 	f := flags("escalate-author")
 	f.StringVar(&task, "task", "", "task id")
 	f.StringVar(&job, "job", "", "the author job to replace")
 	f.StringVar(&pr, "pr", "", "owner/repo#number")
 	f.IntVar(&round, "round", 0, "the review round that ended without a pass")
-	f.StringVar(&findingsPath, "findings-file", "", "JSON array of findings")
+	if withdraw {
+		f.StringVar(&reason, "reason", "", "pr_closed or pr_merged")
+	} else {
+		f.StringVar(&findingsPath, "findings-file", "", "JSON array of findings")
+	}
 	if e := f.Parse(args); e != nil {
 		return fail(exitUsage, "%v", e)
 	}
@@ -139,6 +148,22 @@ func (a *App) escalateAuthorCmd(ctx context.Context, args []string) error {
 	}
 	if round < 1 {
 		return fail(exitUsage, "escalate-author needs --round N (N >= 1)")
+	}
+	if withdraw {
+		if reason != "pr_closed" && reason != "pr_merged" {
+			return fail(exitUsage, "escalate-author withdraw needs --reason pr_closed or pr_merged")
+		}
+		result, err := a.sendEscalateAuthor(ctx, EscalateAuthorRequest{Task: task, Job: job, PR: pr, Round: round, WithdrawReason: reason})
+		if err != nil {
+			return err
+		}
+		switch result.Code {
+		case "withdrawn", "bound", "already_ended", "unknown":
+			fmt.Fprintf(a.Out, "code=%s\n", result.Code)
+			return nil
+		default:
+			return fail(exitConfig, "unexpected escalate-author withdraw answer: %q", result.Code)
+		}
 	}
 	findings, err := readEscalateFindings(findingsPath)
 	if err != nil {
@@ -188,15 +213,7 @@ func (a *App) escalateAuthorCmd(ctx context.Context, args []string) error {
 	} else {
 		a.warn("consult seat not resolved: %v", err)
 	}
-	hub, err := a.hub()
-	if err != nil {
-		return err
-	}
-	escalator, ok := hub.(EscalateAuthorer)
-	if !ok {
-		return fail(exitConfig, "hub transport cannot escalate an author; upgrade the configured transport")
-	}
-	result, err := escalator.EscalateAuthor(ctx, request)
+	result, err := a.sendEscalateAuthor(ctx, request)
 	if err != nil {
 		return err
 	}
@@ -222,6 +239,18 @@ func (a *App) escalateAuthorCmd(ctx context.Context, args []string) error {
 	}
 	fmt.Fprintf(a.Out, "ESCALATED job=%s rung=%s\n", result.Job, result.Rung)
 	return nil
+}
+
+func (a *App) sendEscalateAuthor(ctx context.Context, request EscalateAuthorRequest) (EscalateAuthorResult, error) {
+	hub, err := a.hub()
+	if err != nil {
+		return EscalateAuthorResult{}, err
+	}
+	escalator, ok := hub.(EscalateAuthorer)
+	if !ok {
+		return EscalateAuthorResult{}, fail(exitConfig, "hub transport cannot escalate an author; upgrade the configured transport")
+	}
+	return escalator.EscalateAuthor(ctx, request)
 }
 
 // escalateAuthorJobRecord reads the author's job record, which names the rung

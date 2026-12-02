@@ -455,6 +455,7 @@ func (a *App) help(cmd string) error {
 		fmt.Fprintln(a.Out, "Usage: panewire escalate JOB --question TEXT [--report PATH]")
 	case "escalate-author":
 		fmt.Fprintln(a.Out, "Usage: panewire escalate-author --task ID --job JOB --pr owner/repo#N --round N --findings-file PATH (rc 2: intact refusal; rc 1: ended or unconfirmed; rc 124: pending)")
+		fmt.Fprintln(a.Out, "       panewire escalate-author withdraw --task ID --job JOB --pr owner/repo#N --round N --reason pr_closed|pr_merged")
 	case "restore":
 		fmt.Fprintln(a.Out, "Usage: panewire restore JOB (rebind a released job to its verified existing pane)")
 	case "reap", "prune":

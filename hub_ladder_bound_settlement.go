@@ -199,7 +199,8 @@ type boundFacts struct {
 	// sweep and the stage resume), not the request that names its selection.
 	// A deferral made from it could not be replayed, so with no owed row yet
 	// such a caller never creates one.
-	Sparse bool
+	Sparse    bool
+	Withdrawn bool
 }
 
 // boundAction is the stage's disposition.
@@ -244,6 +245,8 @@ const (
 	owedEnd
 	// owedDrop deletes the row: the author ended and the step has no successor.
 	owedDrop
+	// owedWithdraw drops the exact owed row. Its notice is already in the outbox.
+	owedWithdraw
 )
 
 // boundEvent is the one logical lane event a settlement owes.
@@ -285,13 +288,14 @@ const (
 //  1. Close evidence that may hide a close (unresolved) retains the stage with
 //     one decision event, whatever else is true.
 //  2. A fact the decision needs and cannot read retains it, with no event.
-//  3. A task that moved or closed supersedes the stage: it is released and
+//  3. A requester withdrawal supersedes the stage once the verdict settles.
+//  4. A task that moved or closed supersedes the stage: it is released and
 //     never marks or places.
-//  4. A holder that ended independently releases the stage, never activates.
-//  5. closed activates (a live holder is marked lost first; a completed one
+//  5. A holder that ended independently releases the stage, never activates.
+//  6. closed activates (a live holder is marked lost first; a completed one
 //     needs the pane gone unless the reply is this invocation's own); gone
 //     activates a live holder and ends a completed one.
-//  6. Nothing closed (a refusal or a fence): a fence needs the pane. A
+//  7. Nothing closed (a refusal or a fence): a fence needs the pane. A
 //     completed author whose pane is gone ended on its own; a live one's end is
 //     awaited. Otherwise the step stays owed only for a recoverable refusal or
 //     a request fence inside the original window (with the pane seen), and
@@ -307,6 +311,12 @@ func decideBoundSettlement(f boundFacts) boundDecision {
 	switch {
 	case f.Holder == holderUnreadable:
 		return retain(eventNone, pendingHolderUnreadable)
+	case f.Withdrawn:
+		role := restoreIfLive(f.Holder)
+		if f.Verdict == verdictClosed || f.Verdict == verdictGone {
+			role = roleFree
+		}
+		return boundDecision{Action: boundRelease, Role: role, Owed: owedWithdraw, Code: ladderWithdrawnCode, Reason: ladderWithdrawnReason}
 	case f.Task == taskUnreadable:
 		return retain(eventNone, pendingTaskUnreadable)
 	}
@@ -593,6 +603,14 @@ func (h *HubServer) readBoundFacts(ctx context.Context, c boundSettlement, verdi
 	} else {
 		facts.Holder = classifyBoundHolder(record, fleet.LadderStepEndReason(id.Round, c.stage.Job))
 	}
+	withdrawn, err := h.inbox.store.ladderWithdrawn(ctx, c.request)
+	if err != nil {
+		return facts, nil, nil, err
+	}
+	facts.Withdrawn = withdrawn
+	if withdrawn {
+		return facts, record, nil, nil
+	}
 	code, why := h.escalateAuthorTaskStop(ctx, c.app, c.request)
 	facts.Task, facts.TaskCode, facts.TaskReason = taskFromStop(code), code, why
 	deferral, found, err := h.inbox.store.ladderDeferralFor(ctx, c.request.Task, id.PR)
@@ -716,6 +734,8 @@ func (h *HubServer) releaseBoundStage(ctx context.Context, c boundSettlement, d 
 			}
 		}
 		switch d.Owed {
+		case owedWithdraw:
+			return h.inbox.store.deleteWithdrawnLadderDeferral(ctx, tx, request)
 		case owedDefer:
 			next := ladderDeferral{TaskID: c.request.Task, PR: id.PR, Job: id.Parent, Round: id.Round, Request: request, State: ladderDeferralWaiting, FirstMS: now}
 			if deferral != nil {
@@ -776,6 +796,8 @@ func (h *HubServer) releaseBoundStage(ctx context.Context, c boundSettlement, d 
 func (h *HubServer) relayBoundOutcome(ctx context.Context, request hubEscalateAuthorRequest, owner string, d boundDecision, settled ladderDeferral, owedRow bool) (hubEscalateAuthorResult, error) {
 	var result hubEscalateAuthorResult
 	switch {
+	case d.Owed == owedWithdraw:
+		result = hubEscalateAuthorResult{Code: d.Code, Reason: d.Reason}
 	case d.Owed == owedDefer:
 		result = hubEscalateAuthorResult{Code: deferredCode, Reason: d.Reason, ExpiresAt: settled.deadline().Format(time.RFC3339Nano), Notified: escalateAuthorNotNotified}
 	case d.Event == eventParentEnded && owedRow:

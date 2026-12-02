@@ -47,6 +47,29 @@ A stored submission with the retired `worker` role is refused as
 receives a decision event; the existing author's reservation remains until the
 job ends and the ordinary cleanup releases it.
 
+## Withdrawing a ladder step
+
+```sh
+panewire escalate-author withdraw --task ID --job JOB --pr owner/repo#N --round N --reason REASON
+```
+
+Mergewake calls this when it sees a PR close or merge, using the same
+credential and the original escalation's task, job, PR and round. Use
+`pr_closed` or `pr_merged` for `REASON`. The command prints `code=<code>` on
+stdout.
+
+| rc | code | meaning |
+| --- | --- | --- |
+| 0 | `withdrawn` | The owed or unbound step ended. The live holder gets its role back and any owed row is removed. |
+| 0 | `bound` | The committed close is left to settle. Settlement releases the stage without placing a successor. |
+| 0 | `already_ended`, `unknown` | The step already ended or the key is unknown. No state changes. |
+| 2 | | Invalid command arguments. |
+| other | | The request failed. |
+
+The hub records one owner event with `withdrawn: pr_closed` or
+`withdrawn: pr_merged`. Later escalation retries for the same key cannot
+stage a successor.
+
 ## Who is the author: the chain head
 
 The author a step replaces is the **chain head**: the job the task's binding

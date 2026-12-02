@@ -61,6 +61,9 @@ const (
 func (h *HubServer) escalateAuthor(ctx context.Context, request hubEscalateAuthorRequest) (hubEscalateAuthorResult, error) {
 	h.ladderMu.Lock()
 	defer h.ladderMu.Unlock()
+	if result, withdrawn, err := h.replayLadderWithdrawal(ctx, request); withdrawn || err != nil {
+		return result, err
+	}
 	deferral, found, err := h.inbox.store.ladderDeferralFor(ctx, request.Task, request.PR)
 	if err != nil {
 		return hubEscalateAuthorResult{}, err
@@ -502,6 +505,9 @@ func (h *HubServer) resumeLadderDeferral(ctx context.Context, taskID, pr string)
 	case ladderDeferralNotice:
 		_, _, err = h.finishLadderNotice(ctx, deferral)
 	case ladderDeferralWaiting:
+		if _, withdrawn, err := h.replayLadderWithdrawal(ctx, deferral.Request); withdrawn || err != nil {
+			return err
+		}
 		_, err = h.escalateAuthorOwed(ctx, deferral.Request, deferral)
 	}
 	return err
