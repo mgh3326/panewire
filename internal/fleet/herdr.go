@@ -528,7 +528,18 @@ func (a *App) start(ctx context.Context, s Spawn, seat Seat, l Launch, pane stri
 	} else {
 		args = append([]string{"agent", "start", s.Label, "--kind", seat.Kind, "--pane", pane, "--timeout", fmt.Sprint(startTimeout.Milliseconds()), "--"}, argv...)
 	}
-	startResult := a.callWithTimeout(ctx, startTimeout+10*time.Second, "herdr", args...)
+	// An agent start is watched for a shell that never ran the harness
+	// (harness_not_started.go). A pane run (devin, cmd) is not.
+	var startResult Result
+	if seat.Kind == "devin" || seat.Kind == "cmd" {
+		startResult = a.callWithTimeout(ctx, startTimeout+10*time.Second, "herdr", args...)
+	} else {
+		r, e := a.runAgentStart(ctx, seat.Kind, pane, startTimeout+10*time.Second, args)
+		if e != nil {
+			return e
+		}
+		startResult = r
+	}
 	if e := check(startResult, "herdr"); e != nil {
 		if ctx.Err() != nil && !errors.Is(ctx.Err(), context.Canceled) {
 			return agentStartCutError{e}

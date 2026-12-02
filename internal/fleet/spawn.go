@@ -1432,6 +1432,10 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	// agentStartCut: the launch cutoff interrupted the agent-start command
 	// itself. A cutoff during its later readiness proof uses session-aware cleanup.
 	agentStartCut := false
+	// harnessNotStarted: the pane's shell printed a launch failure and its prompt
+	// is back, so no harness ran (harness_not_started.go). Its cleanup takes the
+	// same proof as a killed agent start, with no cleanup_pending hold.
+	harnessNotStarted := false
 	// The row records the grant this attempt starts under, so its release
 	// finds the row whatever grant the job holds by then (hk 5294).
 	quotaEpoch, e := jobowner.Epoch(a.Jobs, s.Job)
@@ -1448,7 +1452,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 				switch {
 				case unstarted:
 					closeErr = a.closeUnstartedSpawn(cleanup, s, tab, pane, seat.Kind)
-				case agentStartCut:
+				case agentStartCut, harnessNotStarted:
 					closeErr = a.closeKilledAgentStart(cleanup, s, tab, pane, seat.Kind)
 				default:
 					closeErr = a.closeFailedSpawn(cleanup, s, pane, seat.Kind, harnessSession, briefMayHaveBeenSent, ErrorCode(err) == exitSubmitUnconfirmed)
@@ -1664,6 +1668,8 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 		_, unstarted = e.(unstartedError)
 		var cut agentStartCutError
 		agentStartCut = errors.As(e, &cut)
+		var notStarted *harnessNotStartedError
+		harnessNotStarted = errors.As(e, &notStarted)
 		// Herdr can start Codex and return its own readiness timeout before
 		// the launch context expires. Let cleanup prove the created pane.
 		if seat.Kind == "codex" && strings.Contains(e.Error(), "timed out waiting for agent startup") {
