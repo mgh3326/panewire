@@ -1432,6 +1432,9 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	// agentStartCut: the launch cutoff interrupted the agent-start command
 	// itself. A cutoff during its later readiness proof uses session-aware cleanup.
 	agentStartCut := false
+	// idleWaitTimedOut: herdr's own timeout ended the initial agent wait after
+	// the session was confirmed, so the pane may show an unknown status.
+	idleWaitTimedOut := false
 	// harnessNotStarted: the pane's shell printed a launch failure and its prompt
 	// is back, so no harness ran (harness_not_started.go). Its cleanup takes the
 	// same proof as a killed agent start, with no cleanup_pending hold.
@@ -1455,7 +1458,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 				case agentStartCut, harnessNotStarted:
 					closeErr = a.closeKilledAgentStart(cleanup, s, tab, pane, seat.Kind)
 				default:
-					closeErr = a.closeFailedSpawn(cleanup, s, pane, seat.Kind, harnessSession, briefMayHaveBeenSent, ErrorCode(err) == exitSubmitUnconfirmed)
+					closeErr = a.closeFailedSpawn(cleanup, s, pane, seat.Kind, harnessSession, briefMayHaveBeenSent, idleWaitTimedOut || ErrorCode(err) == exitSubmitUnconfirmed)
 				}
 				if closeErr != nil {
 					retrySafe = false
@@ -1680,8 +1683,11 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	idleTimeout := landingIdleTimeout(seat.Kind, time.Duration(integer(a.Config.Local, "shell_ready_timeout_ms", 120000))*time.Millisecond)
 	idleDeadline := a.Now().Add(idleTimeout)
 	if e = a.waitAgentIdle(launchCtx, pane, idleTimeout); e != nil {
+		var timedOut agentWaitTimeoutError
+		idleWaitTimedOut = errors.As(e, &timedOut)
 		if trustErr := a.checkTrustPrompt(launchCtx, seat.Kind, pane, s.CWD); trustErr != nil {
 			e = trustErr
+			idleWaitTimedOut = false
 		}
 		return a.launchBudgetSpent(launchCtx, ctx, e)
 	}

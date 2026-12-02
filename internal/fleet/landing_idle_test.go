@@ -145,6 +145,10 @@ func TestCodexLandingReviewer(t *testing.T) {
 		{name: "unknown_then_idle", status: "unknown", recovers: true},
 		{name: "composer_then_ready", status: "done", recovers: true, composerDelay: true},
 		{name: "startup_timeout", status: "unknown", closes: true, waitTimeout: true},
+		{name: "startup_timeout_confirmed_session", status: "unknown", closes: true, waitTimeout: true, sessionMode: "confirmed"},
+		{name: "startup_timeout_confirmed_session_wrong_cwd", status: "unknown", waitTimeout: true, sessionMode: "confirmed", mismatch: "cwd"},
+		{name: "startup_timeout_confirmed_session_wrong_label", status: "unknown", waitTimeout: true, sessionMode: "confirmed", mismatch: "label"},
+		{name: "startup_timeout_confirmed_session_changed", status: "unknown", waitTimeout: true, sessionMode: "changed_after_start"},
 		{name: "agent_start_timeout", status: "working", closes: true, startTimeout: true},
 		{name: "working_session_appears", status: "working", closes: true, sessionMode: "during_gate"},
 		{name: "unknown_session_appears", status: "unknown", closes: true, sessionMode: "during_gate"},
@@ -152,6 +156,7 @@ func TestCodexLandingReviewer(t *testing.T) {
 		{name: "session_appears_during_cleanup", status: "working", closes: true, sessionMode: "during_cleanup"},
 		{name: "compact_model_footer", status: "idle", recovers: true, screenOverride: "• finished the last step\n\n› Ask Codex to do anything\n  example-model high · ~/tree"},
 		{name: "compact_composer_footer", status: "idle", recovers: true, screenOverride: codexScreenEmpty()},
+		{name: "queued_follow_up_inputs", status: "idle", closes: true, screenOverride: codexQueuedFollowUpScreen},
 		{name: "occupied_composer", status: "idle", closes: true, screenOverride: "› finish my draft\n"},
 		{name: "transcript_without_composer", status: "idle", closes: true, screenOverride: "› Ask Codex to do anything\n\n• An earlier response.\n"},
 		{name: "working", status: "working", closes: true},
@@ -234,6 +239,13 @@ func TestCodexLandingReviewer(t *testing.T) {
 					session := "null"
 					sessionID := ""
 					switch tc.sessionMode {
+					case "confirmed":
+						sessionID = "session-1"
+					case "changed_after_start":
+						sessionID = "session-1"
+						if waited {
+							sessionID = "session-2"
+						}
 					case "during_gate":
 						if statusReads > 1 {
 							sessionID = "session-1"
@@ -291,7 +303,8 @@ func TestCodexLandingReviewer(t *testing.T) {
 			if pointer != "" || err == nil || closed != tc.closes {
 				t.Fatalf("failed landing: submitted=%v closed=%v want closed=%v err=%v", pointer != "", closed, tc.closes, err)
 			}
-			if (tc.mismatch != "" || tc.sessionMode == "replace_at_gate") && SpawnRefusalCode(err.Error(), code(err)) != "state_conflict" {
+			// A startup timeout keeps its own error; cleanup refuses by closing nothing.
+			if (tc.mismatch != "" && !tc.waitTimeout || tc.sessionMode == "replace_at_gate") && SpawnRefusalCode(err.Error(), code(err)) != "state_conflict" {
 				t.Fatalf("identity mismatch classified incorrectly: rc=%d err=%v", code(err), err)
 			}
 			if tc.closes && !tc.waitTimeout && !tc.startTimeout && SpawnRefusalCode(err.Error(), code(err)) != "submit_unconfirmed" {
@@ -304,5 +317,35 @@ func TestCodexLandingReviewer(t *testing.T) {
 				t.Fatalf("landing stopped before the readiness bound: %s", a.Now().Sub(waitedAt))
 			}
 		})
+	}
+}
+
+// codexQueuedFollowUpScreen is Codex's pending input preview over an empty
+// composer that still shows the placeholder (node_reap_composer_test.go).
+const codexQueuedFollowUpScreen = "• Queued follow-up inputs\n" +
+	"  ↳ a message the agent has not read\n" +
+	"    ⇧← edit last queued message\n" +
+	"\n" +
+	"› Ask Codex to do anything\n\n" +
+	"example-model high · ~/tree"
+
+func TestCodexComposerReadyHoldsBehindQueuedInputs(t *testing.T) {
+	a := testApp(t)
+	cwd := filepath.Join(a.Home, "tree")
+	launch := Launch{ModelID: "example-model", Effort: "high"}
+	composer := "› Ask Codex to do anything\n\nexample-model high · ~/tree"
+	for _, tc := range []struct {
+		name, screen string
+		ready        bool
+	}{
+		{"empty composer", composer, true},
+		{"queued follow-ups", codexQueuedFollowUpScreen, false},
+		{"queued after next tool call", "• Messages to be submitted after next tool call\n  ↳ one\n\n" + composer, false},
+		{"queued at end of turn", "• Messages to be submitted at end of turn\n  ↳ one\n  ↳ two\n\n" + composer, false},
+		{"old heading far above", "• Queued follow-up inputs\n  ↳ one\n\nplain row\n\n" + composer, true},
+	} {
+		if got := a.codexComposerReady(tc.screen, cwd, launch); got != tc.ready {
+			t.Errorf("%s: ready = %v, want %v", tc.name, got, tc.ready)
+		}
 	}
 }
