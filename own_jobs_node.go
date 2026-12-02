@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/herdrpanes"
 )
 
 // job.reap is the node half of `panewire jobs close`: the hub has already
@@ -24,6 +26,10 @@ const (
 	nodeJobReapProtected     = "protected"
 	nodeJobReapOwnerMismatch = "owner-mismatch"
 	nodeJobReapNotAJob       = "not-a-job"
+	// nodeJobReapIdentityUnconfirmed: the pane is listed, but nothing the
+	// ledger proves ties it to the job (a failed launch recorded no receipt),
+	// so it is neither closed nor reported gone.
+	nodeJobReapIdentityUnconfirmed = "identity_unconfirmed"
 )
 
 type nodeJobReapArgs struct {
@@ -56,36 +62,68 @@ func validNodeJobReapResult(result nodeJobReapResult) bool {
 	switch result.Outcome {
 	case nodeJobReapClosed:
 		return nodeCommandPaneIDPattern.MatchString(result.Pane)
-	case nodeJobReapPaneGone, nodeJobReapPaneChanged, nodeJobReapJobWorking, nodeJobReapPaneBlocked, nodeJobReapProtected, nodeJobReapOwnerMismatch, nodeJobReapNotAJob:
+	case nodeJobReapPaneGone, nodeJobReapPaneChanged, nodeJobReapIdentityUnconfirmed, nodeJobReapJobWorking, nodeJobReapPaneBlocked, nodeJobReapProtected, nodeJobReapOwnerMismatch, nodeJobReapNotAJob:
 		return result.Pane == "" || nodeCommandPaneIDPattern.MatchString(result.Pane)
 	}
 	return false
 }
 
 // nodeJobReapTarget is what the job's ledger says about the attempt to close:
-// the newest claim's owner lane, the spawn receipt's pane and label, and the
-// receipt's keep flag. A claim after a reclaim wins the owner; the receipt is
-// the only place the pane is named.
+// the newest claim's owner lane, the pane and label the job's identity names,
+// and the receipt's keep flag. A claim after a reclaim wins the owner.
+//
+// The pane comes from the spawn receipt (job.spawned) when there is one. A
+// launch that failed before its receipt was written leaves no receipt: it
+// keeps its pane under job.cleanup_pending or job.cleanup_refused, and its
+// label comes from the cleanup record or else the claim. Those records are
+// evidence, not the spawn's receipt, so receipted tells the two apart.
 type nodeJobReapTarget struct {
 	owner, pane, label string
 	keep               bool
+	receipted          bool
+}
+
+// nodeJobFailedLaunchKind is a cleanup record a failed launch wrote for the
+// pane it kept open (spawn_cleanup.go, spawn.go markSpawnUncertain).
+func nodeJobFailedLaunchKind(kind string) bool {
+	return kind == "job.cleanup_pending" || kind == "job.cleanup_refused"
 }
 
 func nodeJobReapTargetFrom(events []nodeJobLedgerEvent) nodeJobReapTarget {
 	var target nodeJobReapTarget
+	claimLabel := ""
 	for _, event := range events {
 		switch {
 		case nodeJobClaimKind(event.kind):
-			target.owner = event.owner
+			target.owner, claimLabel = event.owner, event.label
 		case event.kind == "job.spawned":
 			target.pane, target.label = event.pane, event.label
+			target.receipted = true
 			if target.owner == "" {
 				target.owner = event.owner
 			}
+		case nodeJobFailedLaunchKind(event.kind) && event.pane != "" && !target.receipted:
+			// The newest failed launch names the pane until a receipt does.
+			target.pane, target.label = event.pane, event.label
 		}
 		target.keep = target.keep || event.keep
 	}
+	if !target.receipted && target.label == "" {
+		target.label = claimLabel
+	}
 	return target
+}
+
+// mismatchOutcome is the refusal for a pane whose label is not the job's. A
+// receipt names its pane authoritatively, so another label means another pane:
+// pane-changed. A failed launch wrote no receipt, so its record only names a
+// pane that could not be verified; a different label leaves the identity
+// unconfirmed, and the pane is neither closed nor reported gone.
+func (target nodeJobReapTarget) mismatchOutcome() string {
+	if target.receipted {
+		return nodeJobReapPaneChanged
+	}
+	return nodeJobReapIdentityUnconfirmed
 }
 
 // nodeJobReap closes the pane of a job this node ran, or names why it did not.
@@ -120,10 +158,10 @@ func (client *HubClient) nodeJobReap(ctx context.Context, args nodeJobReapArgs) 
 		// record settles like any other job's (hk 5295).
 		return nodeJobReapResult{Outcome: nodeJobReapPaneGone, Pane: target.pane}, ""
 	}
-	// A pane id is host-local and reused, so the label the job's own receipt
-	// names is what proves the pane still runs this job.
+	// A pane id is host-local and reused, so the label the job names is what
+	// proves the pane still runs this job.
 	if target.label == "" || row.Name != target.label {
-		return nodeJobReapResult{Outcome: nodeJobReapPaneChanged, Pane: target.pane}, ""
+		return nodeJobReapResult{Outcome: target.mismatchOutcome(), Pane: target.pane}, ""
 	}
 	// A kept job's pane that is still the job's is protected, with or without force.
 	if target.keep {
@@ -145,7 +183,7 @@ func (client *HubClient) nodeJobReap(ctx context.Context, args nodeJobReapArgs) 
 			return nodeJobReapResult{Outcome: nodeJobReapPaneGone, Pane: target.pane}, ""
 		}
 		if target.label == "" || fresh.Name != target.label {
-			return nodeJobReapResult{Outcome: nodeJobReapPaneChanged, Pane: target.pane}, ""
+			return nodeJobReapResult{Outcome: target.mismatchOutcome(), Pane: target.pane}, ""
 		}
 		switch {
 		case fresh.AgentStatus == "working":
@@ -177,10 +215,14 @@ func (client *HubClient) nodeJobReap(ctx context.Context, args nodeJobReapArgs) 
 	return nodeJobReapResult{Outcome: nodeJobReapClosed, Pane: target.pane}, ""
 }
 
-// nodeJobReapRow finds the pane's agent row. A pane that is not an agent — a
-// plain shell reusing the id — is not the job's pane, and reads as gone.
+// nodeJobReapRow finds the pane's row. An agent row is the pane's live harness.
+// A pane the agent list does not name is read from the pane list: a pane whose
+// harness never started (a failed launch's shell) has a label and no agent. A
+// pane is reported gone only when both lists were read and neither names it,
+// so an unreadable pane list is an error, never an absence.
 func (client *HubClient) nodeJobReapRow(ctx context.Context, job, pane string) (nodeHerdrRow, bool, error) {
-	agents, err := client.readNodeAgentsInSession(ctx, client.herdrSessionFor(job, pane))
+	session := client.herdrSessionFor(job, pane)
+	agents, err := client.readNodeAgentsInSession(ctx, session)
 	if err != nil {
 		return nodeHerdrRow{}, false, err
 	}
@@ -189,7 +231,32 @@ func (client *HubClient) nodeJobReapRow(ctx context.Context, job, pane string) (
 			return agent, true, nil
 		}
 	}
+	panes, err := client.readNodePaneRowsInSession(ctx, session)
+	if err != nil {
+		return nodeHerdrRow{}, false, err
+	}
+	for _, row := range panes {
+		if row.PaneID == pane {
+			// The pane list names a label, not an agent name, and a pane with
+			// no agent has no status that a close may rely on: it is never idle,
+			// so only a forced close takes it.
+			row.Name, row.AgentStatus, row.Agent = row.Label, "", ""
+			return row, true, nil
+		}
+	}
 	return nodeHerdrRow{}, false, nil
+}
+
+// readNodePaneRowsInSession reads `herdr pane list`, which names every pane,
+// agent or plain shell. A reply that cannot be read is an error, not an empty
+// list.
+func (client *HubClient) readNodePaneRowsInSession(ctx context.Context, session string) ([]nodeHerdrRow, error) {
+	var rows []nodeHerdrRow
+	_, err := herdrpanes.List(ctx, client.nodeHerdrRunnerForSession(session), func(output []byte) (err error) {
+		rows, err = nodeHerdrRows(output, "panes")
+		return err
+	})
+	return rows, err
 }
 
 // nodeJobReapSettled is pane.close's two-read settle for a job close: the

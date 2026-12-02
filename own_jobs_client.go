@@ -187,6 +187,7 @@ func ownJobsRefusal(stderr io.Writer, response *http.Response, command string) i
 		Refusal string `json:"refusal"`
 		Failure string `json:"failure"`
 		Error   string `json:"error"`
+		Pane    string `json:"pane"`
 	}
 	raw, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
 	_ = json.Unmarshal(raw, &body)
@@ -212,6 +213,9 @@ func ownJobsRefusal(stderr io.Writer, response *http.Response, command string) i
 		}
 	}
 	reason := ownJobsReason(code)
+	if code == nodeJobReapIdentityUnconfirmed && body.Pane != "" {
+		reason += ": pane " + body.Pane
+	}
 	if response.StatusCode >= http.StatusInternalServerError {
 		fmt.Fprintf(stderr, "jobs unavailable: %s (%s)\n", reason, code)
 		return ExitInternal
@@ -232,6 +236,8 @@ func ownJobsReason(code string) string {
 		return "the job was spawned with --keep; its pane is protected"
 	case nodeJobReapPaneChanged:
 		return "the pane is no longer the job's"
+	case nodeJobReapIdentityUnconfirmed:
+		return "the pane's identity is not confirmed as the job's; it was not closed"
 	case nodeJobReapNotAJob:
 		return "the job's machine has no directory for it; the hub's record is stale"
 	case nodeJobReapOwnerMismatch, "owner_mismatch":

@@ -73,7 +73,10 @@ func TestNodeJobReapSafety(t *testing.T) {
 			if composer == "" {
 				composer = "❯ "
 			}
-			fake := &nodeFakeHerdr{agents: []string{nodeAgentList(nodeAgentJSON(pane, label, test.listed, "/work/a"))}, read: nodeReapScreen(composer)}
+			// The pane list is read too: a pane reads as gone only when both lists
+			// were read and neither names it (hk 8057).
+			listed := nodeAgentJSON(pane, label, test.listed, "/work/a")
+			fake := &nodeFakeHerdr{agents: []string{nodeAgentList(listed)}, panes: `{"result":{"panes":[` + listed + `]}}`, read: nodeReapScreen(composer)}
 			client := &HubClient{jobsInboxRoot: inbox, nodeHerdr: fake.run, nodeCloseSettle: time.Millisecond}
 			result, code := nodeRun(t, client, nodeCommandJobReap, nodeJobReapArgs{Job: "job-a", Lane: "lane-a", Force: test.force})
 			if code != "" || result["outcome"] != test.outcome {

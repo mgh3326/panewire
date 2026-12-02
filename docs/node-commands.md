@@ -1019,9 +1019,13 @@ this process.
 
 The node reads `<inbox>/jobs/<job>/events` and takes the owner lane from the
 newest claim, and the pane, label and keep flag from the `job.spawned` receipt.
-It then re-reads `herdr agent list` and requires the row for that pane id to
-carry the receipt's label; a pane id is host-local and reused, so a different
-label is another pane. `pane.close`'s settle applies to a non-forced close:
+A launch that failed before its receipt names its kept pane in its
+`job.cleanup_pending` or `job.cleanup_refused` record instead; its label is the
+cleanup record's or else the claim's, and it has no keep flag. The node re-reads
+`herdr agent list` and, when the agent list does not name the pane, `herdr pane
+list`, and requires the row for that pane id to carry the label; a pane id is
+host-local and reused, so a different label is another pane. A pane is reported
+gone only when both lists were read and neither names it. `pane.close`'s settle applies to a non-forced close:
 two matching reads one interval apart, an unchanged `state_change_seq` where
 herdr reports one, and an empty composer both times. A forced close carrying
 `expect` re-reads the verified pane just before closing and refuses when the
@@ -1035,7 +1039,8 @@ answered between the recheck and the close is still closed.
 | --- | --- | --- |
 | `closed` | the closed pane | Matched and `herdr pane close` succeeded. |
 | `pane-gone` | the receipt's pane, when it names one | No such agent pane; nothing to close. With no pane, the ledger names none and the node verified nothing. |
-| `pane-changed` | the receipt's pane | The pane carries another label, is in no closable status, its composer is not proven empty, or a forced `expect` recheck found it no longer as proven and not finished; not closed. |
+| `pane-changed` | the receipt's pane | The pane carries another label, is in no closable status, its composer is not proven empty, or a forced `expect` recheck found it no longer as proven and not finished; not closed. A failed launch's shell pane has no agent status, so it is refused here until `force`. |
+| `identity_unconfirmed` | the failed launch's pane | The pane is listed under another label, and the job has no receipt, so its record does not prove the pane is the job's; not closed and never `pane-gone`. |
 | `job-working` | the receipt's pane | The pane is `working`; plain `force` closes it, but a forced close carrying `expect` refuses. Not closed. |
 | `pane-blocked` | the receipt's pane | The pane waits at a prompt; `force` closes it. Not closed. |
 | `protected` | the receipt's pane | The job was spawned with `--keep`; never closed, whatever `force` says. |
