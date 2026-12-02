@@ -37,6 +37,9 @@ type doneInput struct {
 	// readyEvent is --ready-event: the event id of the READY this completion
 	// concludes, announced as the completion's result_id.
 	readyEvent string
+	// noPRReason is --reason of --no-pr: the deliberate no-PR outcome the
+	// completion records (hk 7997). "" when --no-pr was not given.
+	noPRReason string
 }
 
 // settledReceipt is a job.record_settled receipt: the hk record is terminal
@@ -314,6 +317,10 @@ func (a *App) doneReport(ctx context.Context, j Job, in doneInput) error {
 		// never written, so it names the READY too.
 		if in.readyEvent != "" {
 			p["result_id"] = in.readyEvent
+		}
+		if in.noPRReason != "" {
+			p["no_pr"] = true
+			p["no_pr_reason"] = in.noPRReason
 		}
 		if e := a.event(ctx, id, "job.completed", p); e != nil {
 			return e
