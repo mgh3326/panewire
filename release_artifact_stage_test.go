@@ -27,6 +27,11 @@ const releaseArtifactTestTag = "v1.2.3"
 func releaseArtifactTestStore(t *testing.T) (*releaseArtifactStore, string) {
 	t.Helper()
 	root := filepath.Join(t.TempDir(), "release-store")
+	return releaseArtifactTestStoreAt(t, root), root
+}
+
+func releaseArtifactTestStoreAt(t *testing.T, root string) *releaseArtifactStore {
+	t.Helper()
 	store, err := openReleaseArtifactStore(root, func() time.Time {
 		return time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	})
@@ -34,7 +39,7 @@ func releaseArtifactTestStore(t *testing.T) (*releaseArtifactStore, string) {
 		t.Fatalf("open store: %v", err)
 	}
 	store.retryDelay = 0
-	return store, root
+	return store
 }
 
 // releaseArtifactTestScript is the controlled candidate executable: it prints

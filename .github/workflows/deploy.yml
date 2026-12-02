@@ -147,6 +147,10 @@ jobs:
           ref: ${{ needs.candidate.outputs.sha }}
       - uses: ./.github/actions/setup-go-cached
       - run: scripts/ci-test-shard.sh ${{ matrix.shard }}
+        env:
+          # Release fixtures and cross-builds can exhaust the default 10m
+          # across a shard on the hosted macOS runner.
+          GOFLAGS: -timeout=15m
 
   release:
     needs: candidate
