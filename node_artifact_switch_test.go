@@ -1,3 +1,5 @@
+//go:build darwin || linux
+
 package panewire
 
 import (
@@ -5,6 +7,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -135,6 +139,34 @@ func TestArtifactRecoveryAcrossSiblingExchange(t *testing.T) {
 			f.write(f.origin, "release", "following crash")
 			if r := f.install(f.commit("next target")); r.State != "refused:busy" || a.displacedArtifactHead() != first {
 				t.Fatalf("recovery did not protect the displaced link: %+v", r)
+			}
+		})
+	}
+}
+
+func TestArtifactExchangeUnsupportedDefers(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.EINVAL, syscall.ENOSYS} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			f := newArtifactFixture(t)
+			f.write(f.origin, "release", "target")
+			intent := f.prepareSwitch(f.commit("target"))
+			a := f.artifact()
+			a.exchangeVersionLinks = func(_, _ string) error { return errno }
+
+			err := a.switchArtifactVersion(intent, intent.Previous, intent.Target)
+			var deferred *artifactSwitchDeferral
+			if !errors.As(err, &deferred) || !errors.Is(err, errno) || !strings.Contains(err.Error(), a.directory()) {
+				t.Fatalf("switch error = %v, want a deferral identifying the filesystem and wrapping %v", err, errno)
+			}
+			if head := a.installedHead(); head != intent.Previous {
+				t.Fatalf("installed head = %q, want %q", head, intent.Previous)
+			}
+			if r := f.install(intent.Target); r.State != "refused:busy" || r.InstalledHead != intent.Previous || a.hasArtifactIntent() {
+				t.Fatalf("install with unavailable exchange: %+v, pending=%v", r, a.hasArtifactIntent())
+			}
+			a.exchangeVersionLinks = nil
+			if r := f.install(intent.Target); r.State != "installed" || r.InstalledHead != intent.Target {
+				t.Fatalf("retry after exchange became available: %+v", r)
 			}
 		})
 	}

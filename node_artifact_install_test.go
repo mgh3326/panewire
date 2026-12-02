@@ -332,7 +332,7 @@ func TestArtifactWriteConfinement(t *testing.T) {
 			legacy := f.clone
 			if r.State == "installed" {
 				legacy = artifactLegacyPath(t, f.clone)
-				if runtime.GOOS == "darwin" {
+				if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 					sibling := f.clone + ".prev"
 					if link, err := os.Readlink(sibling); err != nil || link != f.artifact().version(r.Previous) {
 						t.Fatalf("displaced link = %q, %v", link, err)

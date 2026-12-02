@@ -16,11 +16,17 @@ type artifactInstallPhase string
 
 type artifactSwitchDeferral struct {
 	retryAt time.Time
+	cause   error
 }
 
 func (e *artifactSwitchDeferral) Error() string {
+	if e.cause != nil {
+		return e.cause.Error()
+	}
 	return "artifact displaced link retained until " + e.retryAt.Format(time.RFC3339Nano)
 }
+
+func (e *artifactSwitchDeferral) Unwrap() error { return e.cause }
 
 const (
 	artifactAdopting         artifactInstallPhase = "adopting"
@@ -89,14 +95,20 @@ func (a *nodeArtifact) hasArtifactIntent() bool {
 }
 
 func writeArtifactRecord(path string, record any) error {
+	if err := makeArtifactRecordDir(filepath.Dir(path)); err != nil {
+		return err
+	}
+	return writeArtifactRecordInExistingDir(path, record)
+}
+
+// The install checkpoint has already made the exchange journal's parent
+// chain durable. Sync the record and its directory without repeating that walk.
+func writeArtifactRecordInExistingDir(path string, record any) error {
 	data, err := json.Marshal(record)
 	if err != nil {
 		return err
 	}
 	dir := filepath.Dir(path)
-	if err := makeArtifactRecordDir(dir); err != nil {
-		return err
-	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err

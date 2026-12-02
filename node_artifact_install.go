@@ -99,10 +99,11 @@ type nodeArtifact struct {
 	report            artifactReport
 	probedAt          time.Time
 
-	beforeSiblingReplace  func() // Test hook after staging the new sibling link.
-	afterSiblingReplace   func() // Test hook before recording the pending exchange.
-	beforeVersionExchange func() // Test hook after recording the pending exchange.
-	afterVersionExchange  func() // Test hook before recording the completed exchange.
+	exchangeVersionLinks  func(string, string) error // Test override for the exchange syscall.
+	beforeSiblingReplace  func()                     // Test hook after staging the new sibling link.
+	afterSiblingReplace   func()                     // Test hook before recording the pending exchange.
+	beforeVersionExchange func()                     // Test hook after recording the pending exchange.
+	afterVersionExchange  func()                     // Test hook before recording the completed exchange.
 }
 
 func (client *HubClient) initArtifacts(specs map[string]fleet.ArtifactInstall) {
