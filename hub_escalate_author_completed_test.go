@@ -570,7 +570,7 @@ func TestEscalateAuthorLateStaleCheckoutReleasesReservationAndKeepsOperation(t *
 			store := f.hub.inbox.store
 			next := f.job + "-l1"
 			stage := f.stagePaneLessCheckout(t)
-			if err := f.hub.activateStagedRow(t.Context(), stage.Request.RequestID, stage.Request.DeadlineSeconds); err != nil {
+			if err := f.hub.activateStagedRow(t.Context(), f.request().Task, stage); err != nil {
 				t.Fatal(err)
 			}
 			active, err := store.spawnTask(t.Context(), stage.Request.RequestID)

@@ -566,7 +566,7 @@ func TestStagedConditionedRowIsNeverSweptToWaiting(t *testing.T) {
 	if reserved != 1 {
 		t.Fatalf("staged row lost its reservation")
 	}
-	if err := store.activateStagedSpawn(t.Context(), task.Request.RequestID, time.Now(), 600); err != nil {
+	if err := store.activateStagedSpawn(t.Context(), hubEscalateAuthorRequest{}, task.Request.RequestID, time.Now(), 600); err != nil {
 		t.Fatal(err)
 	}
 	activated, err := h.inbox.store.spawnTask(t.Context(), task.Request.RequestID)

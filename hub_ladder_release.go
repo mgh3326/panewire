@@ -159,14 +159,10 @@ func (h *HubServer) releaseLadderStage(ctx context.Context, id, reason string) (
 	h.ladderWithdrawalMu.Lock()
 	defer h.ladderWithdrawalMu.Unlock()
 	withdrawal := hubEscalateAuthorRequest{Task: taskID, Job: step.Parent, PR: step.PR, Round: step.Round}
-	withdrawn, err := h.inbox.store.ladderWithdrawn(ctx, withdrawal)
-	if err != nil {
-		return hubLadderReleaseBody{RequestID: id, Job: step.Parent, Error: "store_unavailable"}, http.StatusServiceUnavailable
-	}
 	h.mu.Lock()
 	previousID := ""
 	if job := h.jobs[holder.Job]; (holderState == "claimed" || holderState == "spawned") && (job == nil || !job.Completed) {
-		previousID = holder.Request.RequestID
+		previousID = ladderRoleToRestore(stage, holder.Request.RequestID)
 	}
 	notice := ladderReleaseNotice(step, id, previousID != "", reason)
 	payload, err := json.Marshal(ladderReleaseRecord{Body: body, Notice: notice})
@@ -175,6 +171,10 @@ func (h *HubServer) releaseLadderStage(ctx context.Context, id, reason string) (
 		return hubLadderReleaseBody{RequestID: id, Job: step.Parent, Error: "hub_error"}, http.StatusServiceUnavailable
 	}
 	err = h.releaseStagedRowNoting(ctx, id, previousID, roleKey, func(ctx context.Context, tx *sql.Tx) error {
+		withdrawn, err := h.inbox.store.ladderWithdrawnOn(ctx, tx, withdrawal)
+		if err != nil {
+			return err
+		}
 		if withdrawn {
 			if err := h.inbox.store.deleteWithdrawnLadderDeferral(ctx, tx, withdrawal); err != nil {
 				return err

@@ -402,7 +402,7 @@ func TestStagedActivationRespectsTheLimit_t4660(t *testing.T) {
 	// Activated inside the limit: the 150 s wait is capped at expires_at.
 	task := stage(1, 120)
 	*clock = clock.Add(10 * time.Second)
-	if err := h.inbox.store.activateStagedSpawn(t.Context(), task.Request.RequestID, *clock, 150); err != nil {
+	if err := h.inbox.store.activateStagedSpawn(t.Context(), hubEscalateAuthorRequest{}, task.Request.RequestID, *clock, 150); err != nil {
 		t.Fatal(err)
 	}
 	saved, err := h.inbox.store.spawnTask(t.Context(), task.Request.RequestID)
@@ -412,7 +412,7 @@ func TestStagedActivationRespectsTheLimit_t4660(t *testing.T) {
 	// Activated past the limit: given up on the first pass, never placed.
 	late := stage(2, 60)
 	*clock = clock.Add(2 * time.Minute)
-	if err := h.inbox.store.activateStagedSpawn(t.Context(), late.Request.RequestID, *clock, 150); err != nil {
+	if err := h.inbox.store.activateStagedSpawn(t.Context(), hubEscalateAuthorRequest{}, late.Request.RequestID, *clock, 150); err != nil {
 		t.Fatal(err)
 	}
 	saved, err = h.inbox.store.spawnTask(t.Context(), late.Request.RequestID)

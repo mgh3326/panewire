@@ -179,7 +179,7 @@ func TestLadderReleaseRefusals(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := f.hub.inbox.store.activateStagedSpawn(t.Context(), stage.Request.RequestID, time.Now(), 600); err != nil {
+		if err := f.hub.inbox.store.activateStagedSpawn(t.Context(), f.request(), stage.Request.RequestID, time.Now(), 600); err != nil {
 			t.Fatal(err)
 		}
 		recorder := releaseLadderHTTP(t, f.hub, stage.Request.RequestID, t14OperatorToken, "", "too late")

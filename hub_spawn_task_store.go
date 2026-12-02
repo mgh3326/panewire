@@ -486,6 +486,12 @@ func (s *laneInboxStore) claimSpawnReplacing(parent context.Context, request fle
 	if err != nil {
 		return hubSpawnTask{}, false, err
 	}
+	step := request.LadderStep
+	if status == "staged" && step != nil {
+		stored := *step
+		stored.RoleFrom = &previousID
+		request.LadderStep = &stored
+	}
 	raw, err := json.Marshal(request)
 	if err != nil {
 		return hubSpawnTask{}, false, err
@@ -497,6 +503,12 @@ func (s *laneInboxStore) claimSpawnReplacing(parent context.Context, request fle
 		return hubSpawnTask{}, false, err
 	}
 	defer tx.Rollback()
+	if status == "staged" && step != nil {
+		taskID, _, _ := strings.Cut(roleKey, ":")
+		if err := s.guardLadderWrite(ctx, tx, ladderStageRequest(taskID, step)); err != nil {
+			return hubSpawnTask{}, false, err
+		}
+	}
 	var oldHash, oldOwner string
 	err = tx.QueryRowContext(ctx, s.q(`SELECT fingerprint,owner FROM spawn_operations WHERE request_id=?`), request.RequestID).Scan(&oldHash, &oldOwner)
 	if err == nil {
@@ -651,43 +663,7 @@ func (s *laneInboxStore) bindStagedCloseBeforeExpiry(parent context.Context, id 
 	return binding, nil
 }
 
-func (s *laneInboxStore) activateStagedSpawn(parent context.Context, id string, now time.Time, deadlineSeconds int) error {
-	ctx, done := s.op(parent)
-	defer done()
-	// The landing wait never outlasts the request's limit: a successor
-	// activated at or past it has a deadline already passed, and the first
-	// pass gives it up unsent instead of placing it (hk 4660).
-	deadline := now.Add(time.Duration(deadlineSeconds) * time.Second).UnixMilli()
-	result, err := s.db.ExecContext(ctx, s.q(`UPDATE spawn_operations SET status='accepted', claimed_ms=0, deadline_ms=CASE WHEN expires_ms>0 AND expires_ms<? THEN expires_ms ELSE ? END WHERE request_id=? AND status='staged'`), deadline, deadline, id)
-	if err != nil {
-		return err
-	}
-	if n, _ := s.dialect.rowsMatched(result); n != 1 {
-		return errSpawnClaimed
-	}
-	s.noteWork(readSpawnScan)
-	return nil
-}
-
-// stagedNote writes a row in the transaction that releases a staged step.
-type stagedNote func(ctx context.Context, tx *sql.Tx) error
-
-func writeStagedNote(ctx context.Context, tx *sql.Tx, note stagedNote) error {
-	if note == nil {
-		return nil
-	}
-	return note(ctx, tx)
-}
-
-// cancelStagedSpawn restores the old holder only while the staged step has
-// not been activated. Both changes commit together.
-func (s *laneInboxStore) cancelStagedSpawn(parent context.Context, id, previousID, roleKey string) error {
-	return s.cancelStagedSpawnNoting(parent, id, previousID, roleKey, nil)
-}
-
-// cancelStagedSpawnNoting is cancelStagedSpawn with a note written in the same
-// transaction: the note lands only when the release commits (hk 6115).
-func (s *laneInboxStore) cancelStagedSpawnNoting(parent context.Context, id, previousID, roleKey string, note stagedNote) error {
+func (s *laneInboxStore) activateStagedSpawn(parent context.Context, r hubEscalateAuthorRequest, id string, now time.Time, deadlineSeconds int) error {
 	ctx, done := s.op(parent)
 	defer done()
 	tx, err := s.beginTx(ctx)
@@ -695,6 +671,77 @@ func (s *laneInboxStore) cancelStagedSpawnNoting(parent context.Context, id, pre
 		return err
 	}
 	defer tx.Rollback()
+	if r.Job != "" {
+		if err := s.guardLadderWrite(ctx, tx, r); err != nil {
+			return err
+		}
+	}
+	// The landing wait never outlasts the request's limit: a successor
+	// activated at or past it has a deadline already passed, and the first
+	// pass gives it up unsent instead of placing it (hk 4660).
+	deadline := now.Add(time.Duration(deadlineSeconds) * time.Second).UnixMilli()
+	result, err := tx.ExecContext(ctx, s.q(`UPDATE spawn_operations SET status='accepted', claimed_ms=0, deadline_ms=CASE WHEN expires_ms>0 AND expires_ms<? THEN expires_ms ELSE ? END WHERE request_id=? AND status='staged'`), deadline, deadline, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := s.dialect.rowsMatched(result); n != 1 {
+		return errSpawnClaimed
+	}
+	return s.commitNoting(tx, readSpawnScan)
+}
+
+// stagedNote writes a row in the transaction that releases a staged step.
+type stagedNote func(ctx context.Context, tx *sql.Tx) error
+
+// cancelStagedSpawn restores the old holder only while the staged step has
+// not been activated. Both changes commit together.
+func (s *laneInboxStore) cancelStagedSpawn(ctx context.Context, id, previousID, roleKey string) error {
+	return s.releaseStagedSpawn(ctx, hubSpawnTask{Request: fleet.Submission{RequestID: id}}, previousID, roleKey, nil)
+}
+
+func (s *laneInboxStore) discardStagedSpawn(ctx context.Context, id, roleKey string) error {
+	return s.cancelStagedSpawn(ctx, id, "", roleKey)
+}
+
+func (s *laneInboxStore) releaseStagedSpawn(parent context.Context, stage hubSpawnTask, previousID, roleKey string, note stagedNote) error {
+	ctx, done := s.op(parent)
+	defer done()
+	tx, err := s.beginTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if step := stage.Request.LadderStep; step != nil {
+		if err := s.lockLadderAuthor(ctx, tx, step.Parent); err != nil {
+			return err
+		}
+	}
+	if err := s.releaseStagedSpawnTx(ctx, tx, stage, previousID, roleKey); err != nil {
+		return err
+	}
+	if note == nil {
+		return tx.Commit()
+	}
+	if err := note(ctx, tx); err != nil {
+		return err
+	}
+	return s.commitNoting(tx, readSpawnNotice)
+}
+
+// ladderRoleToRestore applies the recorded transfer to a candidate that the
+// caller has verified is live. Legacy stages used the caller's candidate alone.
+func ladderRoleToRestore(stage hubSpawnTask, candidate string) string {
+	step := stage.Request.LadderStep
+	if step != nil && step.RoleFrom != nil && *step.RoleFrom != candidate {
+		return ""
+	}
+	return candidate
+}
+
+// releaseStagedSpawnTx removes the stage and its reservation as one operation.
+// A role returns only to the live reservation the stage took it from.
+func (s *laneInboxStore) releaseStagedSpawnTx(ctx context.Context, tx *sql.Tx, stage hubSpawnTask, previousID, roleKey string) error {
+	id := stage.Request.RequestID
 	result, err := tx.ExecContext(ctx, s.q(`DELETE FROM spawn_operations WHERE request_id=? AND status='staged'`), id)
 	if err != nil {
 		return err
@@ -711,6 +758,10 @@ func (s *laneInboxStore) cancelStagedSpawnNoting(parent context.Context, id, pre
 	}
 	if n, _ := s.dialect.rowsMatched(result); n != 1 {
 		return errSpawnClaimed
+	}
+	previousID = ladderRoleToRestore(stage, previousID)
+	if previousID == "" {
+		return nil
 	}
 	result, err = tx.ExecContext(ctx, s.q(`UPDATE spawn_reservations SET task_role=? WHERE request_id=? AND task_role IS NULL`), roleKey, previousID)
 	if err != nil {
@@ -719,60 +770,7 @@ func (s *laneInboxStore) cancelStagedSpawnNoting(parent context.Context, id, pre
 	if n, _ := s.dialect.rowsMatched(result); n != 1 {
 		return errSpawnClaimed
 	}
-	if err = writeStagedNote(ctx, tx, note); err != nil {
-		return err
-	}
-	return s.commitStagedNoting(tx, note)
-}
-
-// commitStagedNoting commits a staged release. A release that wrote a note
-// gives the spawn notice loop work, so the notice is relayed on the commit
-// instead of waiting for the backstop (hk 6152). A withdraw without a note
-// gives no work.
-func (s *laneInboxStore) commitStagedNoting(tx *sql.Tx, note stagedNote) error {
-	if note == nil {
-		return tx.Commit()
-	}
-	return s.commitNoting(tx, readSpawnNotice)
-}
-
-// discardStagedSpawn releases a staged role when its predecessor ended for a
-// different reason. It never restores a reservation to a terminal job.
-func (s *laneInboxStore) discardStagedSpawn(parent context.Context, id, roleKey string) error {
-	return s.discardStagedSpawnNoting(parent, id, roleKey, nil)
-}
-
-// discardStagedSpawnNoting is discardStagedSpawn with a note written in the same
-// transaction (hk 6115).
-func (s *laneInboxStore) discardStagedSpawnNoting(parent context.Context, id, roleKey string, note stagedNote) error {
-	ctx, done := s.op(parent)
-	defer done()
-	tx, err := s.beginTx(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, s.q(`DELETE FROM spawn_operations WHERE request_id=? AND status='staged'`), id)
-	if err != nil {
-		return err
-	}
-	if n, _ := s.dialect.rowsMatched(result); n != 1 {
-		return errSpawnClaimed
-	}
-	if err = s.dequeueSpawn(ctx, tx, id); err != nil {
-		return err
-	}
-	result, err = tx.ExecContext(ctx, s.q(`DELETE FROM spawn_reservations WHERE request_id=? AND task_role=?`), id, roleKey)
-	if err != nil {
-		return err
-	}
-	if n, _ := s.dialect.rowsMatched(result); n != 1 {
-		return errSpawnClaimed
-	}
-	if err = writeStagedNote(ctx, tx, note); err != nil {
-		return err
-	}
-	return s.commitStagedNoting(tx, note)
+	return nil
 }
 
 // Bind the immutable destination without claiming it was sent. Only the
@@ -1282,7 +1280,11 @@ const ladderCheckoutStaleReason = "ladder_checkout_stale"
 func (s *laneInboxStore) latestLadderSpawnForJob(parent context.Context, job string) (hubSpawnTask, error) {
 	ctx, done := s.op(parent)
 	defer done()
-	return scanSpawnTask(s.db.QueryRowContext(ctx, s.q(`SELECT `+spawnTaskColumns+` FROM spawn_operations WHERE job=? AND replaced_reason<>? ORDER BY created_ms DESC,request_id DESC LIMIT 1`), job, ladderCheckoutStaleReason))
+	return s.readLatestLadderSpawn(ctx, s.db, job)
+}
+
+func (s *laneInboxStore) readLatestLadderSpawn(ctx context.Context, db ladderDeferralExec, job string) (hubSpawnTask, error) {
+	return scanSpawnTask(db.QueryRowContext(ctx, s.q(`SELECT `+spawnTaskColumns+` FROM spawn_operations WHERE job=? AND replaced_reason<>? ORDER BY created_ms DESC,request_id DESC LIMIT 1`), job, ladderCheckoutStaleReason))
 }
 
 // boundLadderStageForParent reads the staged ladder successor of parent whose

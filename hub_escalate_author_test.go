@@ -46,6 +46,7 @@ const escalatePushedHead = "cccccccccccccccccccccccccccccccccccccccc"
 
 type escalateFixture struct {
 	hub            *HubServer
+	storePath      string
 	server         *httptest.Server
 	node           *websocket.Conn
 	jobs           *quotaJobs
@@ -144,9 +145,10 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 	t.Setenv(crashReportDSNEnv, "")
 	_, client, stop := newFakeHandoffkeep(t)
 	t.Cleanup(stop)
+	storePath := filepath.Join(t.TempDir(), "inbox.sqlite3")
 	hub, err := NewHubServer(HubServerConfig{
 		Tokens:          map[string]string{"operator": t14OperatorToken, "machine-a": "node-token", "machine-b": "desk-token"},
-		InboxStorePath:  filepath.Join(t.TempDir(), "inbox.sqlite3"),
+		InboxStorePath:  storePath,
 		ReportRelayPath: r20LanesFile(t, `{"lanes":{"parent":{"machine":"machine-b","pane":"w1:p1"}}}`),
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 		handoffkeep:     client,
@@ -222,7 +224,7 @@ func newEscalateChainFixture(t *testing.T, job, predecessor string, successor fu
 			t.Fatal(err)
 		}
 	}
-	f := &escalateFixture{hub: hub, server: server, node: node, jobs: jobs, destination: destination, job: job}
+	f := &escalateFixture{hub: hub, storePath: storePath, server: server, node: node, jobs: jobs, destination: destination, job: job}
 	fx = f
 	t.Setenv("GH_TOKEN", "")
 	t.Setenv("GITHUB_TOKEN", "")

@@ -60,7 +60,11 @@ const ladderDeferralTable = `CREATE TABLE IF NOT EXISTS ladder_deferred_steps (t
 func (s *laneInboxStore) ladderDeferralFor(parent context.Context, taskID, pr string) (ladderDeferral, bool, error) {
 	ctx, done := s.op(parent)
 	defer done()
-	row := s.db.QueryRowContext(ctx, s.q(`SELECT `+ladderDeferralColumns+` FROM ladder_deferred_steps WHERE task_id=? AND pr=?`), taskID, pr)
+	return s.readLadderDeferral(ctx, s.db, taskID, pr)
+}
+
+func (s *laneInboxStore) readLadderDeferral(ctx context.Context, db ladderDeferralExec, taskID, pr string) (ladderDeferral, bool, error) {
+	row := db.QueryRowContext(ctx, s.q(`SELECT `+ladderDeferralColumns+` FROM ladder_deferred_steps WHERE task_id=? AND pr=?`), taskID, pr)
 	deferral, err := scanLadderDeferral(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ladderDeferral{}, false, nil
@@ -99,7 +103,18 @@ func (s *laneInboxStore) openLadderDeferrals(parent context.Context) ([]ladderDe
 func (s *laneInboxStore) putLadderDeferral(parent context.Context, deferral ladderDeferral) error {
 	ctx, done := s.op(parent)
 	defer done()
-	return s.putLadderDeferralOn(ctx, s.db, deferral)
+	tx, err := s.beginTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.guardLadderWrite(ctx, tx, deferral.Request); err != nil {
+		return err
+	}
+	if err := s.putLadderDeferralOn(ctx, tx, deferral); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // putLadderDeferralTx is putLadderDeferral inside the caller's transaction, so
@@ -143,7 +158,20 @@ func (s *laneInboxStore) moveLadderDeferral(parent context.Context, from, next l
 	if err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx, s.q(`UPDATE ladder_deferred_steps SET job=?,round=?,request=?,state=?,final_code=?,reason=?,last_ms=?,prompt_ms=? WHERE task_id=? AND pr=? AND job=? AND round=? AND state=?`),
+	tx, err := s.beginTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.lockLadderAuthor(ctx, tx, next.Job); err != nil {
+		return err
+	}
+	if from.State == ladderDeferralWaiting {
+		if err := s.checkLadderFence(ctx, tx, next.Request); err != nil {
+			return err
+		}
+	}
+	result, err := tx.ExecContext(ctx, s.q(`UPDATE ladder_deferred_steps SET job=?,round=?,request=?,state=?,final_code=?,reason=?,last_ms=?,prompt_ms=? WHERE task_id=? AND pr=? AND job=? AND round=? AND state=?`),
 		next.Job, next.Round, string(request), next.State, next.FinalCode, next.Reason, next.LastMS, next.PromptMS, next.TaskID, next.PR, from.Job, from.Round, from.State)
 	if err != nil {
 		return err
@@ -153,7 +181,7 @@ func (s *laneInboxStore) moveLadderDeferral(parent context.Context, from, next l
 	} else if n != 1 {
 		return errLadderDeferralMoved
 	}
-	return nil
+	return tx.Commit()
 }
 
 var errLadderDeferralMoved = errors.New("the owed step changed")

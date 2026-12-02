@@ -32,9 +32,17 @@ func ladderWithdrawalID(r hubEscalateAuthorRequest) string {
 func (s *laneInboxStore) ladderWithdrawalSupersedes(parent context.Context, r hubEscalateAuthorRequest) (bool, error) {
 	ctx, done := s.op(parent)
 	defer done()
+	return s.ladderWithdrawalAtOrAbove(ctx, s.db, r, false)
+}
+
+func (s *laneInboxStore) ladderWithdrawalAtOrAbove(ctx context.Context, db ladderDeferralExec, r hubEscalateAuthorRequest, inclusive bool) (bool, error) {
 	prefix := ladderReleaseEventPrefix + ladderWithdrawalPrefix(r)
+	op := ">"
+	if inclusive {
+		op = ">="
+	}
 	var match int
-	err := s.db.QueryRowContext(ctx, s.q(`SELECT 1 FROM spawn_notifications WHERE event_id > ? AND event_id LIKE ? LIMIT 1`),
+	err := db.QueryRowContext(ctx, s.q(`SELECT 1 FROM spawn_notifications WHERE event_id `+op+` ? AND event_id LIKE ? LIMIT 1`),
 		ladderReleaseEventPrefix+ladderWithdrawalID(r), prefix+"%").Scan(&match)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -48,16 +56,49 @@ var errLadderWithdrawn = errors.New(ladderWithdrawnReason)
 // already holds ladderMu. It bars creating a stage or owed row at or below
 // the withdrawn round. The withdrawal transaction removes the unbound stage
 // and owed row it ends. A bound stage stays until settlement.
-// The caller holds ladderWithdrawalMu from this check through its write.
+// This read is also used for dispatch and replay. The store repeats it under
+// the author lock at the write boundary.
 func (s *laneInboxStore) ladderFence(ctx context.Context, r hubEscalateAuthorRequest) error {
-	withdrawn, err := s.ladderWithdrawn(ctx, r)
-	if err == nil && !withdrawn {
-		withdrawn, err = s.ladderWithdrawalSupersedes(ctx, r)
-	}
+	ctx, done := s.op(ctx)
+	defer done()
+	return s.checkLadderFence(ctx, s.db, r)
+}
+
+func (s *laneInboxStore) checkLadderFence(ctx context.Context, db ladderDeferralExec, r hubEscalateAuthorRequest) error {
+	withdrawn, err := s.ladderWithdrawalAtOrAbove(ctx, db, r, true)
 	if err == nil && withdrawn {
 		return errLadderWithdrawn
 	}
 	return err
+}
+
+// lockLadderAuthor serializes writes for a step across hub processes. The
+// author operation exists before the first stage or deferral, and stays put
+// when the task role moves. Take this write lock before reading the marker or
+// writing a stage or deferral. Using a write also takes SQLite's writer lock.
+func (s *laneInboxStore) lockLadderAuthor(ctx context.Context, tx *sql.Tx, job string) error {
+	_, err := tx.ExecContext(ctx, s.q(`UPDATE spawn_operations SET job=job WHERE job=?`), job)
+	return err
+}
+
+func (s *laneInboxStore) guardLadderWrite(ctx context.Context, tx *sql.Tx, r hubEscalateAuthorRequest) error {
+	if err := s.lockLadderAuthor(ctx, tx, r.Job); err != nil {
+		return err
+	}
+	return s.checkLadderFence(ctx, tx, r)
+}
+
+func ladderStageRequest(task string, step *fleet.LadderStepIdentity) hubEscalateAuthorRequest {
+	return hubEscalateAuthorRequest{Task: task, Job: step.Parent, PR: step.PR, Round: step.Round}
+}
+
+func ladderWithdrawalRestoreCandidate(stage, holder hubSpawnTask) string {
+	// A legacy stage for a chain head has no record of whether it
+	// transferred the role or acquired a free one.
+	if stage.Request.LadderStep.RoleFrom == nil && hubSpawnFlagArg(holder.Request.Args, "--task") == "" {
+		return ""
+	}
+	return holder.Request.RequestID
 }
 
 // underLadderFence runs one durable write of a step with the marker excluded.
@@ -116,8 +157,19 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 }
 
 func (s *laneInboxStore) ladderWithdrawn(ctx context.Context, request hubEscalateAuthorRequest) (bool, error) {
-	_, _, found, err := s.ladderReleaseNotice(ctx, ladderWithdrawalID(request))
-	return found, err
+	ctx, done := s.op(ctx)
+	defer done()
+	return s.ladderWithdrawnOn(ctx, s.db, request)
+}
+
+func (s *laneInboxStore) ladderWithdrawnOn(ctx context.Context, db ladderDeferralExec, request hubEscalateAuthorRequest) (bool, error) {
+	id := ladderWithdrawalID(request)
+	var found int
+	err := db.QueryRowContext(ctx, s.q(`SELECT 1 FROM spawn_notifications WHERE event_id=? AND request_id=?`), ladderReleaseEventPrefix+id, id).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return found == 1, err
 }
 
 // replayLadderWithdrawal is called under ladderMu. A marked bound stage may
@@ -154,7 +206,16 @@ func (h *HubServer) withdrawEscalateAuthor(ctx context.Context, request hubEscal
 func (h *HubServer) recordEscalateAuthorWithdrawal(ctx context.Context, request hubEscalateAuthorRequest, knownOnly bool) (hubEscalateAuthorResult, error) {
 	h.ladderWithdrawalMu.Lock()
 	defer h.ladderWithdrawalMu.Unlock()
+	for range 3 {
+		result, err := h.tryEscalateAuthorWithdrawal(ctx, request, knownOnly)
+		if !errors.Is(err, errLadderWithdrawalChanged) {
+			return result, err
+		}
+	}
+	return hubEscalateAuthorResult{}, errLadderWithdrawalChanged
+}
 
+func (h *HubServer) tryEscalateAuthorWithdrawal(ctx context.Context, request hubEscalateAuthorRequest, knownOnly bool) (hubEscalateAuthorResult, error) {
 	store := h.inbox.store
 	if withdrawn, err := store.ladderWithdrawn(ctx, request); err != nil {
 		return hubEscalateAuthorResult{}, err
@@ -233,7 +294,7 @@ func (h *HubServer) recordEscalateAuthorWithdrawal(ctx context.Context, request 
 			roleKey = fleet.SpawnRoleKey(request.Task, spawn.Role, spawn.ReviewPass)
 			state := escalateAuthorStr(record, "state")
 			if state == "claimed" || state == "spawned" {
-				restore = holder.Request.RequestID
+				restore = ladderWithdrawalRestoreCandidate(stage, holder)
 			}
 		}
 	}
@@ -249,6 +310,11 @@ func (h *HubServer) recordEscalateAuthorWithdrawal(ctx context.Context, request 
 	}
 	now := h.now()
 	note := func(ctx context.Context, tx *sql.Tx) error {
+		if staged && !bound {
+			if err := store.releaseStagedSpawnTx(ctx, tx, stage, restore, roleKey); err != nil {
+				return err
+			}
+		}
 		if !bound {
 			if err := store.deleteWithdrawnLadderDeferral(ctx, tx, request); err != nil {
 				return err
@@ -258,15 +324,18 @@ func (h *HubServer) recordEscalateAuthorWithdrawal(ctx context.Context, request 
 	}
 	code := ladderWithdrawnCode
 	switch {
-	case matchesStage && !bound:
+	case staged && !bound:
 		h.mu.Lock()
 		if job := h.jobs[holder.Job]; job != nil && job.Completed {
 			restore = ""
 		}
-		err = h.releaseStagedRowNoting(ctx, stage.Request.RequestID, restore, roleKey, note)
+		err = store.recordLadderWithdrawal(ctx, request, stage, deferral, note)
 		h.mu.Unlock()
+		if err == nil {
+			h.noteStagedExit(stage)
+		}
 	default:
-		err = store.recordLadderWithdrawal(ctx, note)
+		err = store.recordLadderWithdrawal(ctx, request, stage, deferral, note)
 		if bound {
 			code = "bound"
 		}
@@ -279,11 +348,17 @@ func (h *HubServer) recordEscalateAuthorWithdrawal(ctx context.Context, request 
 }
 
 func (s *laneInboxStore) ladderWithdrawalStage(ctx context.Context, r hubEscalateAuthorRequest) (hubSpawnTask, bool, error) {
+	ctx, done := s.op(ctx)
+	defer done()
+	return s.readLadderWithdrawalStage(ctx, s.db, r)
+}
+
+func (s *laneInboxStore) readLadderWithdrawalStage(ctx context.Context, db ladderDeferralExec, r hubEscalateAuthorRequest) (hubSpawnTask, bool, error) {
 	next, _, ok := escalateAuthorJob(r.Job)
 	if !ok {
 		return hubSpawnTask{}, false, nil
 	}
-	stage, err := s.latestLadderSpawnForJob(ctx, next)
+	stage, err := s.readLatestLadderSpawn(ctx, db, next)
 	if errors.Is(err, sql.ErrNoRows) {
 		return hubSpawnTask{}, false, nil
 	}
@@ -296,7 +371,9 @@ func (s *laneInboxStore) deleteWithdrawnLadderDeferral(ctx context.Context, tx *
 	return err
 }
 
-func (s *laneInboxStore) recordLadderWithdrawal(parent context.Context, note stagedNote) error {
+var errLadderWithdrawalChanged = errors.New("the ladder step changed during withdrawal; retry")
+
+func (s *laneInboxStore) recordLadderWithdrawal(parent context.Context, request hubEscalateAuthorRequest, stage hubSpawnTask, deferral ladderDeferral, note stagedNote) error {
 	ctx, done := s.op(parent)
 	defer done()
 	tx, err := s.beginTx(ctx)
@@ -304,8 +381,38 @@ func (s *laneInboxStore) recordLadderWithdrawal(parent context.Context, note sta
 		return err
 	}
 	defer tx.Rollback()
+	if err := s.lockLadderAuthor(ctx, tx, request.Job); err != nil {
+		return err
+	}
+	if stage.Status == "staged" {
+		// The binding CAS writes this row directly. Lock it before checking
+		// whether the observed unbound stage has acquired a binding.
+		if _, err := tx.ExecContext(ctx, s.q(`UPDATE spawn_operations SET job=job WHERE request_id=? AND status='staged'`), stage.Request.RequestID); err != nil {
+			return err
+		}
+	}
+	if exists, err := s.ladderWithdrawnOn(ctx, tx, request); err != nil {
+		return err
+	} else if exists {
+		return errLadderWithdrawalChanged
+	}
+	current, matched, err := s.readLadderWithdrawalStage(ctx, tx, request)
+	if err != nil {
+		return err
+	}
+	if current.Request.RequestID != stage.Request.RequestID || current.Status != stage.Status ||
+		(matched && (stagedLadderClose(current) == nil) != (stagedLadderClose(stage) == nil)) {
+		return errLadderWithdrawalChanged
+	}
+	currentOwed, _, err := s.readLadderDeferral(ctx, tx, request.Task, request.PR)
+	if err != nil {
+		return err
+	}
+	if currentOwed.Job != deferral.Job || currentOwed.Round != deferral.Round || currentOwed.State != deferral.State {
+		return errLadderWithdrawalChanged
+	}
 	if err := note(ctx, tx); err != nil {
 		return err
 	}
-	return s.commitStagedNoting(tx, note)
+	return s.commitNoting(tx, readSpawnNotice)
 }

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -130,6 +132,80 @@ func TestEscalateAuthorWithdrawUnbound(t *testing.T) {
 	f.hub.resumeDeferredLadderSteps(t.Context())
 	f.withdrawLadderStep(t, request, "already_ended")
 	f.assertWithdrawnLadderStep(t, request, f.job)
+}
+
+func TestEscalateAuthorWithdrawKeepsFreshRoleFree(t *testing.T) {
+	f := newEscalateChainFixture(t, "pw-task-withdraw-q1", "pw-task-withdraw", handoverFixtureRequest)
+	store := f.hub.inbox.store
+	holder, err := store.latestSpawnForJob(t.Context(), f.job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(t.Context(), `UPDATE spawn_reservations SET task_role=NULL WHERE request_id=?`, holder.Request.RequestID); err != nil {
+		t.Fatal(err)
+	}
+	pause, reached, release := pauseLadderCall()
+	defer release()
+	f.hub.ladderBeforeBind = pause
+	escalating := f.startEscalateAuthor(t, f.request())
+	awaitLadderBarrier(t, reached, "first binding")
+	if _, job, _, err := store.spawnRoleOwner(t.Context(), "42:implementer"); err != nil || job != f.job+"-l1" {
+		t.Fatalf("the stage must claim the free role: %q, %v", job, err)
+	}
+	request := f.withdrawPausedEscalation(t)
+	release()
+	got := t14Result(t, escalating)
+	var result hubEscalateAuthorResult
+	if err := json.Unmarshal(got.body, &result); err != nil || got.status != http.StatusOK || result.Code != "withdrawn" {
+		t.Fatalf("escalation after withdrawal: HTTP %d %s (%v)", got.status, got.body, err)
+	}
+	f.assertWithdrawnLadderStep(t, request, "")
+	if ops := commandOps(f.take()); ladderActingCloseSent(ops) {
+		t.Fatalf("withdrawn step sent a close: %v", ops)
+	}
+}
+
+func TestEscalateAuthorWithdrawFencesActivationAcrossHubs(t *testing.T) {
+	f := newLadderCloseFixture(t, "pw-task-withdraw-shared", true)
+	f.stageBoundLiveSuccessor(t)
+	f.fenceAnswer = nodeLadderClosed
+	f.explicitRebind = true
+	peer, err := NewHubServer(HubServerConfig{
+		Tokens:         map[string]string{"operator": t14OperatorToken},
+		InboxStorePath: f.storePath,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { peer.Close() })
+	peer.spawnNewApp = f.hub.spawnNewApp
+	server := httptest.NewServer(peer.Handler())
+	t.Cleanup(server.Close)
+	pause, reached, release := pauseLadderCall()
+	defer release()
+	f.hub.ladderBeforeTaskCheck = pause
+	f.hub.ladderAfterCommit = func() error {
+		if f.stageOutcome(t) == stageActivated {
+			return errors.New("withdrawn stage was accepted")
+		}
+		return nil
+	}
+	request := f.request()
+	escalating := f.startEscalateAuthor(t, request)
+	awaitLadderBarrier(t, reached, "the final task check before acceptance")
+	request.WithdrawReason = "pr_merged"
+	status, _, raw := t14HTTP(t, "POST", server.URL+"/v1/jobs/escalate-author", t14OperatorToken, request)
+	var result hubEscalateAuthorResult
+	if err := json.Unmarshal(raw, &result); err != nil || status != http.StatusOK || result.Code != "bound" {
+		t.Fatalf("peer withdrawal: HTTP %d %s (%v)", status, raw, err)
+	}
+	release()
+	got := t14Result(t, escalating)
+	if err := json.Unmarshal(got.body, &result); err != nil || got.status != http.StatusOK || result.Code != "withdrawn" {
+		t.Fatalf("settlement after peer withdrawal: HTTP %d %s (%v)", got.status, got.body, err)
+	}
+	f.assertWithdrawnLadderStep(t, request, "")
 }
 
 func TestEscalateAuthorWithdrawBound(t *testing.T) {

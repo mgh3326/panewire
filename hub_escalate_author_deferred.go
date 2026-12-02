@@ -310,14 +310,18 @@ func (h *HubServer) deferLadderStep(ctx context.Context, request hubEscalateAuth
 	deferral.LastMS = now
 	if prompt && !deferral.Prompted && !ladderPromptQueued(deferral, now) {
 		deferral.PromptMS = now
-		if err := h.inbox.store.putLadderDeferral(ctx, deferral); err != nil {
+		if err := h.inbox.store.putLadderDeferral(ctx, deferral); errors.Is(err, errLadderWithdrawn) {
+			return ladderWithdrawnResult, nil
+		} else if err != nil {
 			return hubEscalateAuthorResult{}, err
 		}
 		if !h.queueCommitPrompt(holder, request, h.commitPromptDelivered(deferral.TaskID, deferral.PR, deferral.Round)) {
 			deferral.PromptMS = 0
 		}
 	}
-	if err := h.inbox.store.putLadderDeferral(ctx, deferral); err != nil {
+	if err := h.inbox.store.putLadderDeferral(ctx, deferral); errors.Is(err, errLadderWithdrawn) {
+		return ladderWithdrawnResult, nil
+	} else if err != nil {
 		return hubEscalateAuthorResult{}, err
 	}
 	return hubEscalateAuthorResult{
@@ -437,7 +441,7 @@ func (h *HubServer) endLadderDeferral(ctx context.Context, deferral ladderDeferr
 	deferral.FinalCode = code
 	deferral.Reason = reason
 	deferral.LastMS = h.now().UnixMilli()
-	if err := h.inbox.store.moveLadderDeferral(ctx, from, deferral); errors.Is(err, errLadderDeferralMoved) {
+	if err := h.inbox.store.moveLadderDeferral(ctx, from, deferral); errors.Is(err, errLadderDeferralMoved) || errors.Is(err, errLadderWithdrawn) {
 		return ladderWithdrawnResult, nil
 	} else if err != nil {
 		return hubEscalateAuthorResult{}, err

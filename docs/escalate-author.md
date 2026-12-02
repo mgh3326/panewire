@@ -60,7 +60,7 @@ stdout.
 
 | rc | code | meaning |
 | --- | --- | --- |
-| 0 | `withdrawn` | The owed or unbound step ended. The live holder gets its role back and any owed row is removed. |
+| 0 | `withdrawn` | The owed or unbound step ended. The hub restores a transferred role to its live holder and removes any owed row. |
 | 0 | `bound` | The committed close is left to settle. Settlement releases the stage without placing a successor. |
 | 0 | `already_ended`, `unknown` | The step already ended or the key is unknown. No state changes. |
 | 2 | | Invalid command arguments. |
@@ -70,6 +70,10 @@ The hub records one owner event with `withdrawn: pr_closed` or
 `withdrawn: pr_merged`. Later escalation retries for the same key cannot
 stage a successor. If an owed round is withdrawn, earlier rounds for the
 same task, job and PR remain superseded.
+
+When a stage claimed a free role, withdrawal frees it again. For pre-upgrade
+stages with a chain-head author, automatic withdrawal frees the role because
+older stages did not record whether they transferred it.
 
 ### Rolling back the hub
 

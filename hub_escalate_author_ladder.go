@@ -569,14 +569,15 @@ func (h *HubServer) releaseStagedRow(ctx context.Context, id, previousID, roleKe
 // transaction as the release, so the note exists exactly when the release does.
 // Every release goes through here, so the quota_ladder exit is noted here too.
 func (h *HubServer) releaseStagedRowNoting(ctx context.Context, id, previousID, roleKey string, note stagedNote) error {
-	stage, readErr := h.inbox.store.spawnTask(ctx, id)
-	var err error
-	if previousID == "" {
-		err = h.inbox.store.discardStagedSpawnNoting(ctx, id, roleKey, note)
-	} else {
-		err = h.inbox.store.cancelStagedSpawnNoting(ctx, id, previousID, roleKey, note)
+	stage, err := h.inbox.store.spawnTask(ctx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errSpawnClaimed
+		}
+		return err
 	}
-	if err == nil && readErr == nil {
+	err = h.inbox.store.releaseStagedSpawn(ctx, stage, previousID, roleKey, note)
+	if err == nil {
 		h.noteStagedExit(stage)
 	}
 	return err
@@ -584,18 +585,18 @@ func (h *HubServer) releaseStagedRowNoting(ctx context.Context, id, previousID, 
 
 // Unbound activation shares the withdrawal boundary. Bound settlement
 // already holds the lock while it reads the marker and commits its decision.
-func (h *HubServer) activateUnboundStagedRow(ctx context.Context, id string, deadlineSeconds int) error {
+func (h *HubServer) activateUnboundStagedRow(ctx context.Context, taskID string, stage hubSpawnTask) error {
 	h.ladderWithdrawalMu.Lock()
 	defer h.ladderWithdrawalMu.Unlock()
-	return h.activateStagedRow(ctx, id, deadlineSeconds)
+	return h.activateStagedRow(ctx, taskID, stage)
 }
 
 // activateStagedRow moves a staged step to accepted, the handoff every
 // activation path makes, and notes its exit like a release does.
-func (h *HubServer) activateStagedRow(ctx context.Context, id string, deadlineSeconds int) error {
-	stage, readErr := h.inbox.store.spawnTask(ctx, id)
-	err := h.inbox.store.activateStagedSpawn(ctx, id, h.now().UTC(), deadlineSeconds)
-	if err == nil && readErr == nil {
+func (h *HubServer) activateStagedRow(ctx context.Context, taskID string, stage hubSpawnTask) error {
+	request := ladderStageRequest(taskID, stage.Request.LadderStep)
+	err := h.inbox.store.activateStagedSpawn(ctx, request, stage.Request.RequestID, h.now().UTC(), stage.Request.DeadlineSeconds)
+	if err == nil {
 		h.noteStagedExit(stage)
 	}
 	return err

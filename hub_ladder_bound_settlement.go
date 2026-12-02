@@ -561,7 +561,11 @@ func (h *HubServer) settleBoundStage(ctx context.Context, c boundSettlement) (bo
 			// may have moved or closed since the facts were read.
 			code, why := h.escalateAuthorTaskStop(ctx, c.app, c.request)
 			if code == "" {
-				return h.activateBoundStage(ctx, c)
+				result, err := h.activateBoundStage(ctx, c)
+				if errors.Is(err, errLadderWithdrawn) {
+					continue
+				}
+				return result, err
 			}
 			// A changed task is a changed fact: decide again with it.
 			if code == "pending" {
@@ -572,7 +576,7 @@ func (h *HubServer) settleBoundStage(ctx context.Context, c boundSettlement) (bo
 			fallthrough
 		case boundRelease:
 			result, err := h.releaseBoundStage(ctx, c, d, facts, deferral, owner)
-			if errors.Is(err, errBoundWindowClosed) {
+			if errors.Is(err, errBoundWindowClosed) || errors.Is(err, errLadderWithdrawalChanged) {
 				continue
 			}
 			return boundResult{result: result}, err
@@ -611,8 +615,9 @@ func (h *HubServer) readBoundFacts(ctx context.Context, c boundSettlement, verdi
 	} else {
 		facts.Holder = classifyBoundHolder(record, fleet.LadderStepEndReason(id.Round, c.stage.Job))
 	}
-	withdrawn, err := h.inbox.store.ladderWithdrawn(ctx, c.request)
-	if err != nil {
+	err = h.inbox.store.ladderFence(ctx, ladderStageRequest(c.request.Task, id))
+	withdrawn := errors.Is(err, errLadderWithdrawn)
+	if err != nil && !withdrawn {
 		return facts, nil, nil, err
 	}
 	facts.Withdrawn = withdrawn
@@ -690,7 +695,10 @@ func (h *HubServer) probeBoundHolder(ctx context.Context, holder hubSpawnTask, r
 // placement outcome ends it. A stage another caller already accepted is that
 // caller's activation, whose placement this one then follows.
 func (h *HubServer) activateBoundStage(ctx context.Context, c boundSettlement) (boundResult, error) {
-	err := h.activateStagedRow(ctx, c.stage.Request.RequestID, c.stage.Request.DeadlineSeconds)
+	err := h.activateStagedRow(ctx, c.request.Task, c.stage)
+	if errors.Is(err, errLadderWithdrawn) {
+		return boundResult{}, err
+	}
 	if err != nil {
 		current, readErr := h.inbox.store.spawnTask(ctx, c.stage.Request.RequestID)
 		switch {
@@ -729,6 +737,9 @@ func (h *HubServer) releaseBoundStage(ctx context.Context, c boundSettlement, d 
 		state := escalateAuthorStr(record, "state")
 		if state == "claimed" || state == "spawned" {
 			previousID = c.holder.Request.RequestID
+			if f.Withdrawn {
+				previousID = ladderWithdrawalRestoreCandidate(c.stage, c.holder)
+			}
 		}
 	}
 	request := c.request
@@ -736,6 +747,14 @@ func (h *HubServer) releaseBoundStage(ctx context.Context, c boundSettlement, d 
 	now := h.now().UnixMilli()
 	var settled ladderDeferral
 	note := func(ctx context.Context, tx *sql.Tx) error {
+		err := h.inbox.store.checkLadderFence(ctx, tx, request)
+		withdrawn := errors.Is(err, errLadderWithdrawn)
+		if err != nil && !withdrawn {
+			return err
+		}
+		if withdrawn != f.Withdrawn {
+			return errLadderWithdrawalChanged
+		}
 		if h.ladderInCommit != nil {
 			if err := h.ladderInCommit(); err != nil {
 				return err
@@ -785,9 +804,6 @@ func (h *HubServer) releaseBoundStage(ctx context.Context, c boundSettlement, d 
 	err := h.releaseStagedRowNoting(ctx, c.stage.Request.RequestID, previousID, c.roleKey, note)
 	h.mu.Unlock()
 	if err != nil {
-		if errors.Is(err, errBoundWindowClosed) {
-			return hubEscalateAuthorResult{}, err
-		}
 		return hubEscalateAuthorResult{}, fmt.Errorf("cannot release staged step: %w", err)
 	}
 	if h.ladderAfterCommit != nil {

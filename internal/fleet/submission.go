@@ -80,6 +80,9 @@ type LadderStepIdentity struct {
 	// Close is the close binding frozen on the stage before any close is sent
 	// (hk 5865). The first write wins; a later step for the same stage reuses it.
 	Close *LadderCloseBinding `json:"close,omitempty"`
+	// RoleFrom is set by the staged claim. An empty value means that the
+	// stage claimed a free role. An absent value denotes a legacy stage.
+	RoleFrom *string `json:"role_from,omitempty"`
 }
 
 // The protocols a stage's close runs under.

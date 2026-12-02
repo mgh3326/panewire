@@ -659,7 +659,7 @@ func (h *HubServer) runEscalateAuthorStep(ctx context.Context, request hubEscala
 	} else if stop {
 		return result, nil
 	}
-	if err := h.activateUnboundStagedRow(ctx, next.RequestID, next.DeadlineSeconds); err != nil {
+	if err := h.activateUnboundStagedRow(ctx, request.Task, prior); err != nil {
 		if withdrawn, readErr := h.inbox.store.ladderWithdrawn(ctx, request); readErr != nil {
 			return hubEscalateAuthorResult{}, readErr
 		} else if withdrawn {
@@ -857,7 +857,7 @@ func (h *HubServer) activateExpiredLadderStage(ctx context.Context, app *fleet.A
 	if stop {
 		return
 	}
-	if h.activateUnboundStagedRow(ctx, task.Request.RequestID, task.Request.DeadlineSeconds) != nil {
+	if h.activateUnboundStagedRow(ctx, taskID, task) != nil {
 		return
 	}
 	select {
