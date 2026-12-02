@@ -111,3 +111,21 @@ func TestDevinAccountGateUsesPerWindowFreshness_hk7958(t *testing.T) {
 		}
 	})
 }
+
+// TestDevinStaleWeeklyBucketJudgesFreeRungOnFreeBucket_hk7964: a stored Devin
+// observation whose 7d bucket reads 100% but whose reset has passed carries a
+// stale paid value. Through account-bound admission the free rung is judged on
+// its free bucket alone: admitted with the free-bucket basis.
+func TestDevinStaleWeeklyBucketJudgesFreeRungOnFreeBucket_hk7964(t *testing.T) {
+	request := QuotaRequest{Profile: "devin-swe2-medium", Effort: "medium", Role: "implementer", AccountKey: "devin:0123456789abcdef"}
+	weeklyReset := switchNow.Add(-time.Minute)
+	observation := &shared.Observation{
+		Kind: shared.KindAuto, MeasuredAt: switchNow.Add(-time.Minute), FreeBucket: &shared.FreeBucket{State: shared.FreeAvailable},
+		Buckets: []shared.Bucket{{Window: "7d", UsedPct: 100, Scope: "account", ResetsAt: &weeklyReset}},
+	}
+	a := devinAccountGate(t, observation)
+	d, _ := a.nativeVerdict(context.Background(), request, true)
+	if !d.OK || d.Exit != gateAdmitted || d.Basis != freeBasisPrefix+"swe-2-medium" {
+		t.Fatalf("stale paid weekly value must leave the free rung on its free bucket: %+v", d)
+	}
+}
