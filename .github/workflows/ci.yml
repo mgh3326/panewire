@@ -62,6 +62,7 @@ jobs:
     # scripts/ci-test-shard.sh. The shards together run every test in
     # `go test -list .` (ci_workflow_test.go checks the matrix covers all of
     # them), so the pull request path runs the same tests as `go test ./...`.
+    # Each root-package shard allows 15 minutes for slow hosted-runner variance.
     name: shard (${{ matrix.shard }})
     if: ${{ github.event_name == 'pull_request' }}
     strategy:
@@ -143,7 +144,7 @@ jobs:
   post-shard:
     # The main stage's root-package tests, split across runners by the same
     # scripts/ci-test-shard.sh as the pull request shard job (hk 5492). Each
-    # shard runs under the default go test timeout. The shards together run
+    # shard runs with a 15-minute Go test timeout. The shards together run
     # every test in `go test -list .` (ci_workflow_shard_test.go checks it).
     # Runner and gate follow post-test: a reviewed main push may use the
     # PANEWIRE_POST_LINUX_RUNNER variable; every other run uses ubuntu-latest.

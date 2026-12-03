@@ -374,17 +374,22 @@ func (m *stallSafetyManager) completedTurnOrder(ctx context.Context, job HubActi
 		found = err == nil && !completeAt.IsZero()
 	}
 	doneAt, doneFound := m.lastDone(ctx, job)
-	if !found && !doneFound {
-		return false, false, time.Time{}, nil
-	}
 	delivered, err := m.lastDelivery(ctx, job, pane)
 	if err != nil {
+		if !found && !doneFound {
+			return false, false, time.Time{}, nil
+		}
 		// A done cannot be ordered without the delivery time, so it is no
 		// completion here. A lane completion keeps the error it always had.
 		if found {
 			return true, false, time.Time{}, err
 		}
 		return false, false, time.Time{}, nil
+	}
+	if !found && !doneFound {
+		// Return the newest first-delivery time even without a completion
+		// marker; scan uses it to distinguish new work from harness activity.
+		return false, false, delivered, nil
 	}
 	// A done older than the last delivery is a prior round and counts for
 	// nothing. A newer one is a completion at its own time, as a READY lane
@@ -393,7 +398,7 @@ func (m *stallSafetyManager) completedTurnOrder(ctx context.Context, job HubActi
 		completeAt, found = doneAt, true
 	}
 	if !found {
-		return false, false, time.Time{}, nil
+		return false, false, delivered, nil
 	}
 	return true, delivered.After(completeAt), delivered, nil
 }
@@ -541,6 +546,22 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		}
 		stop, quota := m.detect(readCtx, job.JobID, agent, screen, explanation, now)
 		cancel()
+		if !quota {
+			previousSince, examined, err := m.state.lastExaminationSince(ctx, job.JobID, agent.PaneID, attempt)
+			if err != nil {
+				return err
+			}
+			if examined {
+				asked, askedFound, err := m.lastAsk(ctx, agent.PaneID, job.OwnerLane)
+				if err != nil {
+					return err
+				}
+				previousAt := time.UnixMilli(previousSince)
+				if !orderAt.After(previousAt) && (!askedFound || !asked.After(previousAt)) {
+					continue
+				}
+			}
+		}
 		if expiredShellCount > 0 {
 			screen += fmt.Sprintf("\n[stall reason: %d background shells still running for more than 6h]", expiredShellCount)
 		}

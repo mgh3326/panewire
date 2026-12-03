@@ -130,6 +130,20 @@ func (s *stallSafetyState) episodeStart(ctx context.Context, job, pane, attempt 
 	return since, err == nil, err
 }
 
+// lastExaminationSince returns the newest completed scan observation for this
+// job attempt. A later idle episode only warrants another non-quota
+// examination after a new delivery or worker lane event.
+func (s *stallSafetyState) lastExaminationSince(ctx context.Context, job, pane, attempt string) (int64, bool, error) {
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	var since int64
+	var count int
+	if err := s.store.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(since_ms),0),COUNT(*) FROM stall_safety_examinations WHERE job=? AND pane=? AND attempt=? AND details<>''`, job, pane, attempt).Scan(&since, &count); err != nil {
+		return 0, false, err
+	}
+	return since, count != 0, nil
+}
+
 // recordExamination saves the bounded, redacted evidence before publishing any
 // external effects. The first writer owns the episode's evidence.
 func (s *stallSafetyState) recordExamination(ctx context.Context, job, pane, attempt string, since int64, screen, explanation, details string) (bool, error) {
