@@ -64,10 +64,15 @@ func (h *HubServer) sweepDrainWakes(ctx context.Context, now time.Time) {
 	}
 	h.drainWakeSettle(ctx)
 	h.loopTick(loopLaneStallDrainWake)
-	if h.drainWakeUnreported() {
+	if unreported, overdue := h.drainWakeReportLag(now); unreported {
 		// A connected host has not heartbeated its active jobs since its hello,
 		// so every lane count is a lower bound. Observe nothing; keep each lane's state.
-		h.loopNoteSilentError(loopLaneStallDrainWake, "hub_drain_wake.go:unreported", nil)
+		// Inside drainWakeReportGrace of its connect this is a normal reconnect, not an error.
+		if overdue {
+			h.loopNoteSilentError(loopLaneStallDrainWake, "hub_drain_wake.go:unreported", nil)
+		} else {
+			h.loopClearSilent("hub_drain_wake.go:unreported")
+		}
 		return
 	}
 	h.loopClearSilent("hub_drain_wake.go:unreported")
@@ -224,17 +229,35 @@ func (h *HubServer) drainWakeLaneStep(ctx context.Context, lane string, state *d
 	h.emitFleet(fleetEvent{Kind: "drain_wake", Job: lane, Outcome: "sent", Reason: "drained", Detail: fmt.Sprintf("lane=%s backlog=%d in_flight=%d pane=%s", lane, backlog, inFlight, route.Pane)})
 }
 
-// drainWakeUnreported reports whether a connected host has not yet heartbeated
-// its active jobs since its hello. The hello empties activeJobs, so until that
-// heartbeat a drain read is not a drain (hk 4567).
-func (h *HubServer) drainWakeUnreported() bool {
-	unreported, _ := h.drainWakeNodeReportStatus()
-	return len(unreported) != 0
+// drainWakeReportGrace is how long a connected host may stay unreported after
+// it connects before the sweep counts the skip as a silent error. The first
+// heartbeat carries the active jobs, so a shorter wait is a normal reconnect.
+// The stale-after bound (30s by default) measures connection liveness, not how
+// late a first report can land, so it does not fit here.
+const drainWakeReportGrace = 2 * time.Minute
+
+// drainWakeReportLag reports whether a connected host has not yet heartbeated
+// its active jobs since its hello (unreported), and whether one of them has
+// stayed unreported past drainWakeReportGrace since its connect (overdue). The
+// hello empties activeJobs, so until that heartbeat a drain read is not a drain
+// (hk 4567). The connect time is the record's stateSince: a repeated hello on
+// the same connection keeps it.
+func (h *HubServer) drainWakeReportLag(now time.Time) (unreported, overdue bool) {
+	auth := h.auth.Load()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ids, _ := h.drainWakeNodeReportStatusLocked(auth)
+	for _, machineID := range ids {
+		if now.Sub(h.nodes[machineID].stateSince) > drainWakeReportGrace {
+			overdue = true
+		}
+	}
+	return len(ids) != 0, overdue
 }
 
 // drainWakeNodeReportStatus snapshots connected nodes whose reports are still
 // owed and configured nodes that are disconnected. The connected state comes
-// from the same registration state used by drainWakeUnreported.
+// from the same registration state used by drainWakeReportLag.
 func (h *HubServer) drainWakeNodeReportStatus() (unreported, offline []string) {
 	auth := h.auth.Load()
 	h.mu.Lock()
