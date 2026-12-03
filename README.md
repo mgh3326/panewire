@@ -141,6 +141,7 @@ those authenticated machine IDs; other nodes remain visible as
 See [docs/hub-r6.md](docs/hub-r6.md) for token-file formats, CLI examples, the
 closed WebSocket vocabulary, and the systemd + Cloudflare tunnel deployment checklist (host oci).
 How the hub stops on SIGTERM and how a node redials: [docs/hub-drain.md](docs/hub-drain.md).
+How the hub watches its own database, and the out-of-band `GET /v1/health/database`: [docs/hub-database-health.md](docs/hub-database-health.md).
 [docs/runbooks/hub-log-access.md](docs/runbooks/hub-log-access.md) says where hub
 logs are read on oci.
 

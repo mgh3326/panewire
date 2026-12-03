@@ -540,6 +540,7 @@ type HubServer struct {
 	replayMu             sync.RWMutex
 	undeliverableMu      sync.Mutex
 	inbox                *hubInbox
+	dbHealth             *hubDatabaseHealth
 	spawnTraceOnce       sync.Once
 	spawnSentry          *sentry.Client
 	spawnCoordinatorOnce sync.Once
@@ -1186,6 +1187,7 @@ func NewHubServer(config HubServerConfig) (*HubServer, error) {
 	}
 	if hub.inbox != nil {
 		hub.inbox.store.landingIntent = hub.supersedeLandingOf
+		hub.dbHealth = newHubDatabaseHealth(hub)
 	}
 	hub.prepareInbox()
 	if hub.inbox != nil {
@@ -1286,6 +1288,7 @@ func (h *HubServer) Close() error {
 func (h *HubServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.handleHealthz)
+	mux.HandleFunc("GET /v1/health/database", h.handleDatabaseHealth)
 	mux.HandleFunc("GET /ui", h.handleUI)
 	mux.HandleFunc("GET /ui/data.json", h.handleUIData)
 	mux.HandleFunc("GET /v1/nodes", h.handleNodes)
@@ -3047,6 +3050,9 @@ func (h *HubServer) RunMaintenance(ctx context.Context) {
 	go h.runStaleReplayNotice(ctx)
 	go h.runLaneRelease(ctx.Done())
 	go h.runPaneSweep(ctx)
+	if h.dbHealth != nil {
+		go h.runDatabaseHealth(ctx)
+	}
 	go h.runReviewerEnd(ctx)
 	go h.runEagerRoleRelease(ctx)
 	go h.runPoolTriggers(ctx)

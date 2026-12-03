@@ -59,9 +59,12 @@ func hubDatabaseError(step string, err error) error {
 	if errors.As(err, &reduced) {
 		return reduced
 	}
+	var certErr *hubMySQLCertError
 	var pgErr *pgconn.PgError
 	var myErr *mysql.MySQLError
 	switch {
+	case errors.As(err, &certErr):
+		return &hubDatabaseErr{certErr.reduced(step)}
 	case errors.As(err, &pgErr):
 		return &hubDatabaseErr{fmt.Sprintf("hub database %s failed: SQLSTATE %s", step, pgErr.Code)}
 	case errors.As(err, &myErr):
