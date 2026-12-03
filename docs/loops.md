@@ -161,6 +161,9 @@ current date's bucket:
 Thresholds (`3`, `20`, `10%`) live in `hub_loop_ledger.go` (`loopStaleIntervals`,
 `loopMadeFloor`, `loopDoneRatio`). At most one notice per mechanism per day;
 several reasons for one mechanism share its one line.
+The stale clock of a node's rows starts no earlier than its live hub session's
+connect, and a machine with no live session is not judged stale (hk 8194), so
+a restart or reconnect is not a stale loop.
 
 ## Node mechanisms (hk 5117, track A2)
 

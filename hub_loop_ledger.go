@@ -1093,12 +1093,54 @@ func (h *HubServer) observeNodeLoops(machineID string, loops *hubNodeLoopsPayloa
 	}
 }
 
+// nodeSessionClock is a machine's hub session as the loop notices read it: when
+// its current session connected, and whether that session is live now.
+type nodeSessionClock struct {
+	connectedSince time.Time
+	live           bool
+}
+
+// nodeSessionClocks snapshots every known machine's session. It takes h.mu,
+// so the caller must not hold the loop ledger's mu.
+func (h *HubServer) nodeSessionClocks() map[string]nodeSessionClock {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	clocks := make(map[string]nodeSessionClock, len(h.nodes))
+	for machine, record := range h.nodes {
+		clocks[machine] = nodeSessionClock{connectedSince: record.connectedSince, live: record.state == "connected"}
+	}
+	return clocks
+}
+
+// nodeNoticeStaleFrom is the instant a row's staleness is measured from: the
+// newest report's last tick (its receipt minus the age it carried), or, for a
+// row with no tick yet in the newest epoch, that epoch's start. ok is false
+// when the row has no readable clock at all.
+func nodeNoticeStaleFrom(row loopsRowEntry, apparentTicks map[string]time.Time, epochStarted time.Time) (from time.Time, ok bool) {
+	if apparentTick, has := apparentTicks[row.Mechanism]; has {
+		return apparentTick, true
+	}
+	if row.LastTick == "" {
+		return epochStarted, !epochStarted.IsZero()
+	}
+	last, err := time.Parse(time.RFC3339, row.LastTick)
+	return last, err == nil
+}
+
 // nodeLoopNoticeHits applies the hub's three notice conditions to every
 // reporting machine's current-day rows, through the same lane. An unknown
 // machine (heartbeats but no loops field) never hits: the hub raises no
 // notice for it.
+//
+// The stale rule counts a loop only while its machine has a live hub session,
+// and measures from the later of the row's last tick and the session's
+// connect, so a node restart or a hub-session reconnect starts the clock
+// afresh and a loop must miss three intervals of a live session to be stale
+// (hk 8194). The root cause was the tick clock alone: a report's receipt minus
+// its age kept aging through the gap in which no report could arrive.
 func (h *HubServer) nodeLoopNoticeHits(now time.Time) []loopNoticeHit {
 	date := loopDateOf(now)
+	sessions := h.nodeSessionClocks()
 	st := h.loopLedger()
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -1108,21 +1150,21 @@ func (h *HubServer) nodeLoopNoticeHits(now time.Time) []loopNoticeHit {
 		if !ok || len(byEpoch) == 0 {
 			continue
 		}
+		// A machine the hub holds no session record for is judged by its
+		// reports alone; every machine that heartbeats has one (hub.go).
+		session, known := sessions[machine]
+		judgeStale := !known || session.live
 		rows, apparentTicks, epochStarted := mergeNodeEpochRows(machine, byEpoch)
 		for _, row := range rows {
 			interval := time.Duration(row.IntervalS) * time.Second
-			if interval > 0 {
-				if apparentTick, ok := apparentTicks[row.Mechanism]; ok {
-					apparentAge := now.Sub(apparentTick)
-					if apparentAge > loopStaleIntervals*interval {
+			if interval > 0 && judgeStale {
+				if from, ok := nodeNoticeStaleFrom(row, apparentTicks, epochStarted); ok {
+					if session.connectedSince.After(from) {
+						from = session.connectedSince
+					}
+					if now.Sub(from) > loopStaleIntervals*interval {
 						hits = append(hits, loopNoticeHit{Machine: machine, Mechanism: loopMechanism(row.Mechanism), Reason: fmt.Sprintf("last_tick older than %d intervals", loopStaleIntervals)})
 					}
-				} else if row.LastTick == "" {
-					if !epochStarted.IsZero() && now.Sub(epochStarted) > loopStaleIntervals*interval {
-						hits = append(hits, loopNoticeHit{Machine: machine, Mechanism: loopMechanism(row.Mechanism), Reason: fmt.Sprintf("last_tick older than %d intervals", loopStaleIntervals)})
-					}
-				} else if last, err := time.Parse(time.RFC3339, row.LastTick); err == nil && now.Sub(last) > loopStaleIntervals*interval {
-					hits = append(hits, loopNoticeHit{Machine: machine, Mechanism: loopMechanism(row.Mechanism), Reason: fmt.Sprintf("last_tick older than %d intervals", loopStaleIntervals)})
 				}
 			}
 			if nodeLoopKindOf(nodeLoopMechanism(row.Mechanism)) == nodeLoopKindFlow &&

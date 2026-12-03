@@ -75,6 +75,42 @@ func (r *laneReconciler) pass(ctx context.Context, jobs []HubActiveJob, now time
 	}
 }
 
+// countLaneListFailures wraps the pass's lane list read. The read's failure is
+// swallowed by the pass (nil lanes still reconcile the pending jobs), so it
+// counts as a silent error, once per streak per day. A read made with no live
+// hub session is a restart or reconnect, which the node already logs ("hub
+// unavailable; retrying"): it is not silent, and it leaves an earlier streak
+// standing (hk 8194).
+func (client *HubClient) countLaneListFailures(list func(context.Context) (map[string]hubLaneProjection, error)) func(context.Context) (map[string]hubLaneProjection, error) {
+	return func(ctx context.Context) (map[string]hubLaneProjection, error) {
+		connected := client.hubSessionLive()
+		lanes, err := list(ctx)
+		switch {
+		case err == nil:
+			client.nodeLoopClearSilent("hub_lane_reconcile.go:list")
+		case connected:
+			client.nodeLoopNoteSilentError(nodeLaneReconcile, "hub_lane_reconcile.go:list", err)
+		}
+		return lanes, err
+	}
+}
+
+// hubSessionLive reports whether the node's current hub session has not ended.
+// serveConnection publishes its connection as signalsPeer and closes the
+// connection's closed channel when it returns.
+func (client *HubClient) hubSessionLive() bool {
+	peer := client.signalsPeer.Load()
+	if peer == nil {
+		return false
+	}
+	select {
+	case <-peer.closed:
+		return false
+	default:
+		return true
+	}
+}
+
 func (client *HubClient) runLaneReconcile(ctx context.Context) {
 	if client.jobsInboxRoot == "" {
 		return
@@ -83,19 +119,7 @@ func (client *HubClient) runLaneReconcile(ctx context.Context) {
 	if client.laneReconcileList != nil {
 		list = client.laneReconcileList
 	}
-	// The lane list read is swallowed by the pass (nil lanes still reconcile
-	// the pending jobs), so its failure would vanish without the ledger: it
-	// counts as a silent error, once per streak per day.
-	inner := list
-	list = func(ctx context.Context) (map[string]hubLaneProjection, error) {
-		lanes, err := inner(ctx)
-		if err != nil {
-			client.nodeLoopNoteSilentError(nodeLaneReconcile, "hub_lane_reconcile.go:list", err)
-		} else {
-			client.nodeLoopClearSilent("hub_lane_reconcile.go:list")
-		}
-		return lanes, err
-	}
+	list = client.countLaneListFailures(list)
 	r := laneReconciler{list: list, pending: func(job HubActiveJob) bool {
 		return pendingLaneRegistration(filepath.Join(client.jobsInboxRoot, "jobs", job.JobID, "events"))
 	}, register: func(ctx context.Context, job HubActiveJob) error {
