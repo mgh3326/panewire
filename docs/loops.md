@@ -154,13 +154,16 @@ The notice goes to `--loops-notice-lane` (default `panewire-design`), one
 lane.event line per hit mechanism. It fires when any of these holds on the
 current date's bucket:
 
-- `last_tick` is older than three intervals for the mechanism;
+- `last_tick` is older than the larger of three intervals and the 60-second
+  minimum quiet time;
 - `made` ≥ 20 and `done` = 0, or `done/made` < 10% (flow mechanisms only);
 - a previously silent error path counted ≥ 1 today.
 
-Thresholds (`3`, `20`, `10%`) live in `hub_loop_ledger.go` (`loopStaleIntervals`,
-`loopMadeFloor`, `loopDoneRatio`). At most one notice per mechanism per day;
-several reasons for one mechanism share its one line.
+Thresholds (`3`, `60s`, `20`, `10%`) live in `hub_loop_ledger.go`
+(`loopStaleIntervals`, `loopStaleFloor`, `loopMadeFloor`, `loopDoneRatio`).
+Intervals of 20 seconds or more retain their three-interval threshold. At most
+one notice per mechanism per day; several reasons for one mechanism share its
+one line.
 The stale clock of a node's rows starts no earlier than its live hub session's
 connect, and a machine with no live session is not judged stale (hk 8194), so
 a restart or reconnect is not a stale loop.
@@ -227,9 +230,9 @@ The hub applies the same three rules to every machine's rows, through the
 same `--loops-notice-lane`, one line per machine and mechanism:
 `loop <mechanism>: <reasons> (machine <id>, day <date>)`. A fresh node gets
 the same grace a fresh hub gets: a never-ticked loop is stale only once the
-node has been seen longer than three intervals. A known machine with no
-heartbeat at all on a closed date gets one `no_report` line when that date's
-row is written, and no row.
+node has been seen longer than the larger of three intervals and 60 seconds.
+A known machine with no heartbeat at all on a closed date gets one
+`no_report` line when that date's row is written, and no row.
 
 The hub identifies a process by its reported epoch. If two processes share a
 machine id and alternate reports, each epoch can repeatedly appear new and

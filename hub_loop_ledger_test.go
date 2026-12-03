@@ -55,7 +55,7 @@ func loopLedgerCountLines(logs *bytes.Buffer, substr string) int {
 
 // Missing epochs are the legacy two-field payload. Their never-ticked rows
 // age from the machine's first heartbeat rather than the latest receipt.
-func TestNodeLoopMissingEpochGoesStaleAfterThreeIntervals(t *testing.T) {
+func TestNodeLoopMissingEpochGoesStaleAfterMinimumQuietTime(t *testing.T) {
 	start := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
 	now := start
 	h := loopLedgerTestHub(t, &now, nil)
@@ -66,14 +66,14 @@ func TestNodeLoopMissingEpochGoesStaleAfterThreeIntervals(t *testing.T) {
 	loops.Epoch = ""
 	h.observeNodeLoops("machine-a", loops, start.Add(time.Second))
 
-	now = start.Add(31 * time.Second)
+	now = start.Add(61 * time.Second)
 	hits := h.nodeLoopNoticeHits(now)
 	for _, hit := range hits {
 		if hit.Machine == "machine-a" && hit.Mechanism == loopMechanism(nodeTaskPaneSweep) && strings.Contains(hit.Reason, "intervals") {
 			return
 		}
 	}
-	t.Fatalf("missing-epoch never-ticked loop did not go stale after three intervals: %+v", hits)
+	t.Fatalf("missing-epoch never-ticked loop did not go stale after 61s: %+v", hits)
 }
 
 func TestNodeLoopEpochStartPersistsAcrossDateAndReports(t *testing.T) {
@@ -158,7 +158,7 @@ func TestLoopLedgerSpawnScanErrorCountsLogsRowAndNotice(t *testing.T) {
 }
 
 // A loop that stops ticking notices after three intervals on a fake clock.
-func TestLoopLedgerStaleNoticeAfterThreeIntervals(t *testing.T) {
+func TestLoopLedgerStaleNoticeAfterMinimumQuietTime(t *testing.T) {
 	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
 	h := loopLedgerTestHub(t, &now, nil)
 
@@ -168,7 +168,7 @@ func TestLoopLedgerStaleNoticeAfterThreeIntervals(t *testing.T) {
 	if hits := h.loopsStaleHits(now); len(hits) != 0 {
 		t.Fatalf("fresh ledger stale hits=%v, want none", hits)
 	}
-	now = now.Add(3*h.loopInterval(loopSpawnCoordinator) + time.Second)
+	now = now.Add(loopStaleFloor + time.Second)
 	hits := h.loopsStaleHits(now)
 	found := false
 	for _, m := range hits {
@@ -177,8 +177,91 @@ func TestLoopLedgerStaleNoticeAfterThreeIntervals(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("stale hits=%v, want spawn_coordinator after three intervals", hits)
+		t.Fatalf("stale hits=%v, want spawn_coordinator after minimum quiet time", hits)
 	}
+}
+
+func TestLoopStaleFloorForShortHubInterval(t *testing.T) {
+	start := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+	now := start
+	h := loopLedgerTestHub(t, &now, nil)
+	h.loopTick(loopInbox)
+
+	now = start.Add(time.Second)
+	if hits := h.loopsStaleHits(now); containsLoopMechanism(hits, loopInbox) {
+		t.Fatalf("inbox stale after 1s: %v", hits)
+	}
+
+	now = start.Add(61 * time.Second)
+	hits := h.loopsStaleHits(now)
+	if !containsLoopMechanism(hits, loopInbox) {
+		t.Fatalf("inbox not stale after 61s: %v", hits)
+	}
+	for _, hit := range h.loopNoticeHits(now) {
+		if hit.Mechanism == loopInbox {
+			if hit.Reason != "last_tick older than 3 intervals (min 60s)" {
+				t.Fatalf("inbox stale reason = %q", hit.Reason)
+			}
+			return
+		}
+	}
+	t.Fatal("inbox stale notice missing")
+}
+
+func TestLoopStaleFloorForNeverTickedHubMechanism(t *testing.T) {
+	start := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+	now := start
+	h := loopLedgerTestHub(t, &now, nil)
+	h.startedAt = start
+
+	now = start.Add(60 * time.Second)
+	if hits := h.loopsStaleHits(now); containsLoopMechanism(hits, loopInbox) {
+		t.Fatalf("never-ticked inbox stale at 60s: %v", hits)
+	}
+
+	now = start.Add(61 * time.Second)
+	if hits := h.loopsStaleHits(now); !containsLoopMechanism(hits, loopInbox) {
+		t.Fatalf("never-ticked inbox not stale after 61s: %v", hits)
+	}
+}
+
+func TestNodeLoopLongIntervalKeepsThreeIntervalThreshold(t *testing.T) {
+	start := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+	now := start
+	h := loopLedgerTestHub(t, &now, nil)
+	h.observeNodeLoops("machine-a", &hubNodeLoopsPayload{
+		Date: loopDateOf(start),
+		Rows: []hubNodeLoopRow{{Mechanism: string(nodeTaskPaneSweep), IntervalS: 300, LastTick: start.Format(time.RFC3339)}},
+	}, start)
+
+	now = start.Add(900 * time.Second)
+	if hits := h.nodeLoopNoticeHits(now); hasNodeStaleHit(hits, "machine-a", loopMechanism(nodeTaskPaneSweep)) {
+		t.Fatalf("300s node interval stale at exactly 900s: %+v", hits)
+	}
+
+	now = start.Add(901 * time.Second)
+	hits := h.nodeLoopNoticeHits(now)
+	if !hasNodeStaleHit(hits, "machine-a", loopMechanism(nodeTaskPaneSweep)) {
+		t.Fatalf("300s node interval not stale after 901s: %+v", hits)
+	}
+}
+
+func containsLoopMechanism(hits []loopMechanism, want loopMechanism) bool {
+	for _, hit := range hits {
+		if hit == want {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNodeStaleHit(hits []loopNoticeHit, machine string, mechanism loopMechanism) bool {
+	for _, hit := range hits {
+		if hit.Machine == machine && hit.Mechanism == mechanism && strings.Contains(hit.Reason, "last_tick older") {
+			return true
+		}
+	}
+	return false
 }
 
 // A healthy run has rows for every mechanism and no notice.
@@ -329,8 +412,9 @@ func TestLoopLedgerNoticeAtMostOnePerMechanismPerDay(t *testing.T) {
 	h := loopLedgerTestHub(t, &now, nil)
 	ctx := context.Background()
 
+	h.loopTick(loopInbox)
 	h.loopNoteSilentError(loopInbox, "hub_inbox.go:pendingBatches", errors.New("boom"))
-	now = now.Add(time.Second)
+	now = now.Add(61 * time.Second)
 	inboxHits := 0
 	for _, hit := range h.loopNoticeHits(now) {
 		if hit.Mechanism == loopInbox {
