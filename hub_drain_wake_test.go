@@ -604,3 +604,83 @@ func TestDrainWakeConfig(t *testing.T) {
 		}
 	}
 }
+
+// drainWakeConnectAt connects host-a at the clock's now and stamps its connect
+// time as a real first hello does. The rig seeds host-a's record with no
+// stateSince, and a repeated hello keeps that value, so the test sets it here.
+func drainWakeConnectAt(rig *t3602Rig, clock *t3602Clock) {
+	rig.h.connect("host-a", "test", "fixture", rig.agent, true)
+	rig.h.mu.Lock()
+	rig.h.nodes["host-a"].stateSince = clock.Now()
+	rig.h.mu.Unlock()
+}
+
+// A host that connected 10 s ago and has not yet reported its active jobs is
+// inside drainWakeReportGrace (hk 8210): the sweep is skipped (it never reaches
+// a lane, so drainWake gains no entry), counts no silent error, and sends no line.
+func TestDrainWakeReportGraceYoungUnreportedNoSilentError(t *testing.T) {
+	rig, clock := t4473Rig(t, []t4473Task{
+		{ID: 1, Project: "handoffkeep", State: "backlog"},
+	})
+	drainWakeConnectAt(rig, clock)
+	clock.advance(10 * time.Second)
+	t4473Sweep(rig)
+	if got := len(rig.h.drainWake); got != 0 {
+		t.Fatalf("a sweep 10s after connect, before the first report, reached %d lanes", got)
+	}
+	if got := t4473Lines(rig); len(got) != 0 {
+		t.Fatalf("a sweep 10s after connect, before the first report, sent %q", got)
+	}
+	if got := rig.h.loopSnapshot()[loopLaneStallDrainWake].SilentErrors; got != 0 {
+		t.Fatalf("silent errors=%d 10s after connect, want 0", got)
+	}
+}
+
+// A host still unreported past drainWakeReportGrace since its connect keeps
+// the sweep skipped and counts one silent error, as the skip did before the
+// grace existed (hk 8210).
+func TestDrainWakeReportGraceOverdueCountsSilentError(t *testing.T) {
+	rig, clock := t4473Rig(t, []t4473Task{
+		{ID: 1, Project: "handoffkeep", State: "backlog"},
+	})
+	drainWakeConnectAt(rig, clock)
+	clock.advance(drainWakeReportGrace + time.Second)
+	t4473Sweep(rig)
+	if got := len(rig.h.drainWake); got != 0 {
+		t.Fatalf("an overdue unreported host let the sweep reach %d lanes", got)
+	}
+	if got := rig.h.loopSnapshot()[loopLaneStallDrainWake].SilentErrors; got != 1 {
+		t.Fatalf("silent errors=%d past the grace, want 1", got)
+	}
+}
+
+// Once every connected host has reported, the sweep runs again (it reaches
+// the lane) and the silent streak clears (hk 8210): the next overdue host
+// counts afresh.
+func TestDrainWakeReportGraceClearsStreakWhenReported(t *testing.T) {
+	rig, clock := t4473Rig(t, []t4473Task{
+		{ID: 1, Project: "handoffkeep", State: "backlog"},
+	})
+	drainWakeConnectAt(rig, clock)
+	clock.advance(drainWakeReportGrace + time.Second)
+	t4473Sweep(rig)
+	const key = "hub_drain_wake.go:unreported"
+	st := rig.h.loopLedger()
+	st.mu.Lock()
+	_, streaking := st.silentStreak[key]
+	st.mu.Unlock()
+	if !streaking {
+		t.Fatalf("overdue unreported host did not open a silent streak")
+	}
+	rig.h.observeActiveJobs("host-a", nil, clock.Now())
+	t4473Sweep(rig)
+	if got := len(rig.h.drainWake); got == 0 {
+		t.Fatalf("sweep did not reach the lane once every host reported")
+	}
+	st.mu.Lock()
+	_, streaking = st.silentStreak[key]
+	st.mu.Unlock()
+	if streaking {
+		t.Fatalf("silent streak still open after every host reported")
+	}
+}
