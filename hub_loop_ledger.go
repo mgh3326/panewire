@@ -117,6 +117,9 @@ const (
 	// loopStaleIntervals fires when last_tick is older than this many
 	// intervals for the mechanism.
 	loopStaleIntervals = 3
+	// loopStaleFloor prevents short-interval loops from firing transient
+	// stale notices during a slow maintenance pass.
+	loopStaleFloor = 60 * time.Second
 	// loopMadeFloor and loopDoneRatio fire when the day's made >= floor
 	// and (done == 0 or done/made < ratio).
 	loopMadeFloor = 20
@@ -180,7 +183,7 @@ type loopLedgerState struct {
 	nodeHbDays map[string]map[string]bool
 	// nodeFirstSeen is the first heartbeat time per machine. It gives a fresh
 	// node the same grace the hub's own startedAt gives a fresh hub: a slow
-	// loop is never stale before the node could have ticked three intervals.
+	// loop is never stale before its effective stale threshold.
 	nodeFirstSeen map[string]time.Time
 	// nodeEpochReceipts keeps the newest process epoch's first and latest hub
 	// receipt per machine, including across UTC daily report buckets.
@@ -481,7 +484,8 @@ func (h *HubServer) loopSnapshot() map[loopMechanism]loopStat {
 
 // loopInterval is the mechanism's expected tick interval. A non-positive
 // interval means the loop is configured off; loopsStaleHits skips it.
-// Stale detection compares now-last_tick against three intervals.
+// Stale detection compares now-last_tick against the larger of three
+// intervals and loopStaleFloor.
 func (h *HubServer) loopInterval(m loopMechanism) time.Duration {
 	switch m {
 	case loopSpawnCoordinator:
@@ -531,6 +535,18 @@ func (h *HubServer) loopInterval(m loopMechanism) time.Duration {
 		return reviewerEndInterval
 	}
 	return time.Minute
+}
+
+// loopStale reports whether a loop has been quiet beyond its effective stale
+// threshold and describes the threshold used for a resulting notice.
+func loopStale(now, from time.Time, interval time.Duration) (bool, string) {
+	threshold := loopStaleIntervals * interval
+	reason := fmt.Sprintf("last_tick older than %d intervals", loopStaleIntervals)
+	if loopStaleFloor > threshold {
+		threshold = loopStaleFloor
+		reason += fmt.Sprintf(" (min %ds)", int(loopStaleFloor/time.Second))
+	}
+	return now.Sub(from) > threshold, reason
 }
 
 type loopsRowEntry struct {
@@ -917,11 +933,12 @@ func (h *HubServer) loopBackoffRowRetry(now time.Time) {
 	st.rowRetryAfter = now.Add(loopsRowRetryAfter)
 }
 
-// loopsStaleHits returns the mechanisms whose last tick is older than three
-// intervals at now. Liveness is process-lifetime, not bucketed: a mechanism
-// that ticked yesterday is alive today until three intervals pass without a
-// tick. A mechanism that never ticked is stale once the hub has been up
-// longer than three intervals. A disabled interval (<= 0) is never stale.
+// loopsStaleHits returns the mechanisms whose last tick is older than the
+// effective stale threshold at now. Liveness is process-lifetime, not
+// bucketed: a mechanism that ticked yesterday is alive today until its stale
+// threshold passes without a tick. A mechanism that never ticked is stale
+// once the hub has been up longer than that threshold. A disabled interval
+// (<= 0) is never stale.
 func (h *HubServer) loopsStaleHits(now time.Time) []loopMechanism {
 	st := h.loopLedger()
 	st.mu.Lock()
@@ -934,12 +951,16 @@ func (h *HubServer) loopsStaleHits(now time.Time) []loopMechanism {
 		}
 		lastTick := st.lastTick[m]
 		if lastTick.IsZero() {
-			if !h.startedAt.IsZero() && now.Sub(h.startedAt) > loopStaleIntervals*interval {
-				hits = append(hits, m)
+			if !h.startedAt.IsZero() {
+				stale, _ := loopStale(now, h.startedAt, interval)
+				if stale {
+					hits = append(hits, m)
+				}
 			}
 			continue
 		}
-		if now.Sub(lastTick) > loopStaleIntervals*interval {
+		stale, _ := loopStale(now, lastTick, interval)
+		if stale {
 			hits = append(hits, m)
 		}
 	}
@@ -1001,7 +1022,8 @@ type loopNoticeHit struct {
 func (h *HubServer) loopNoticeHits(now time.Time) []loopNoticeHit {
 	var hits []loopNoticeHit
 	for _, m := range h.loopsStaleHits(now) {
-		hits = append(hits, loopNoticeHit{Machine: "hub", Mechanism: m, Reason: fmt.Sprintf("last_tick older than %d intervals", loopStaleIntervals)})
+		_, reason := loopStale(now, now, h.loopInterval(m))
+		hits = append(hits, loopNoticeHit{Machine: "hub", Mechanism: m, Reason: reason})
 	}
 	for _, m := range h.loopsProgressHits() {
 		hits = append(hits, loopNoticeHit{Machine: "hub", Mechanism: m, Reason: fmt.Sprintf("made >= %d with done/made < %.0f%%", loopMadeFloor, loopDoneRatio*100)})
@@ -1135,8 +1157,8 @@ func nodeNoticeStaleFrom(row loopsRowEntry, apparentTicks map[string]time.Time, 
 // The stale rule counts a loop only while its machine has a live hub session,
 // and measures from the later of the row's last tick and the session's
 // connect, so a node restart or a hub-session reconnect starts the clock
-// afresh and a loop must miss three intervals of a live session to be stale
-// (hk 8194). The root cause was the tick clock alone: a report's receipt minus
+// afresh and a loop must miss its effective stale threshold in a live session
+// to be stale (hk 8194). The root cause was the tick clock alone: a report's receipt minus
 // its age kept aging through the gap in which no report could arrive.
 func (h *HubServer) nodeLoopNoticeHits(now time.Time) []loopNoticeHit {
 	date := loopDateOf(now)
@@ -1162,8 +1184,8 @@ func (h *HubServer) nodeLoopNoticeHits(now time.Time) []loopNoticeHit {
 					if session.connectedSince.After(from) {
 						from = session.connectedSince
 					}
-					if now.Sub(from) > loopStaleIntervals*interval {
-						hits = append(hits, loopNoticeHit{Machine: machine, Mechanism: loopMechanism(row.Mechanism), Reason: fmt.Sprintf("last_tick older than %d intervals", loopStaleIntervals)})
+					if stale, reason := loopStale(now, from, interval); stale {
+						hits = append(hits, loopNoticeHit{Machine: machine, Mechanism: loopMechanism(row.Mechanism), Reason: reason})
 					}
 				}
 			}
