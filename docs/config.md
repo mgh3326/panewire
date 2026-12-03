@@ -658,6 +658,13 @@ the last prompt or order delivered to its pane is waiting on its own lane, not
 stalled, and nothing is sent. A Claude pane with a running-shells footer is kept
 with reason `background_shells` for up to 6h, after which the stall is raised with
 the shell count. A later return to work starts a new interval.
+A brief return to `working` without a new prompt or order delivery and without a
+new worker lane event does not reopen an examination already made for the same
+job attempt. This covers idle harness activity such as compaction. A prompt or
+order counts at its first delivery time; replaying it does not reopen the
+examination. A later worker lane event or a newly delivered prompt/order allows
+the next idle episode to be examined. Quota stops are still checked in every
+idle episode.
 A job whose claim is older than the active-job window
 (`PANEWIRE_JOB_ACTIVE_MAX_AGE`, default `72h`) is examined only after hk
 confirms it is still the job on that pane: the hk job record is not terminal,
