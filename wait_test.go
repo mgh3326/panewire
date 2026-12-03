@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mgh3326/panewire/internal/durable"
 	panewire "github.com/mgh3326/panewire"
+	"github.com/mgh3326/panewire/internal/durable"
 )
 
 func TestFileWaitRequiresSettleAndHashesOnce(t *testing.T) {
