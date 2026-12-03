@@ -71,3 +71,25 @@ func TestLaneListFailureCountsOnlyWithLiveHubSession(t *testing.T) {
 		t.Fatalf("silent errors after a clear and a new streak=%d, want 2", got)
 	}
 }
+
+// TestLaneListFailureStartedLiveButSessionEndedNotCounted pins hk 8199: a
+// lane-list read that starts with a live hub session and fails after that
+// session closed is a restart or reconnect, not a silent error. The session
+// sample must hold at both ends of the read.
+func TestLaneListFailureStartedLiveButSessionEndedNotCounted(t *testing.T) {
+	now := time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC)
+	client := &HubClient{now: func() time.Time { return now }}
+	session := &hubClientConnection{closed: make(chan struct{})}
+	client.signalsPeer.Store(session)
+	read := client.countLaneListFailures(func(context.Context) (map[string]hubLaneProjection, error) {
+		close(session.closed)
+		return nil, errors.New("lane list interrupted by session end")
+	})
+
+	if _, err := read(context.Background()); err == nil {
+		t.Fatal("lane list read succeeded, want the fixture failure")
+	}
+	if got := client.nodeLoopSnapshot()[nodeLaneReconcile].SilentErrors; got != 0 {
+		t.Fatalf("silent errors for a read that ended with its session=%d, want 0", got)
+	}
+}

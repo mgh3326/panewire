@@ -77,10 +77,11 @@ func (r *laneReconciler) pass(ctx context.Context, jobs []HubActiveJob, now time
 
 // countLaneListFailures wraps the pass's lane list read. The read's failure is
 // swallowed by the pass (nil lanes still reconcile the pending jobs), so it
-// counts as a silent error, once per streak per day. A read made with no live
-// hub session is a restart or reconnect, which the node already logs ("hub
-// unavailable; retrying"): it is not silent, and it leaves an earlier streak
-// standing (hk 8194).
+// counts as a silent error, once per streak per day. A failure counts only when
+// the hub session was live both before and after the read: a read that starts
+// live and dies with the session is a restart or reconnect, which the node
+// already logs ("hub unavailable; retrying"). Such a failure is not silent, and
+// it leaves an earlier streak standing (hk 8194, hk 8199).
 func (client *HubClient) countLaneListFailures(list func(context.Context) (map[string]hubLaneProjection, error)) func(context.Context) (map[string]hubLaneProjection, error) {
 	return func(ctx context.Context) (map[string]hubLaneProjection, error) {
 		connected := client.hubSessionLive()
@@ -88,7 +89,7 @@ func (client *HubClient) countLaneListFailures(list func(context.Context) (map[s
 		switch {
 		case err == nil:
 			client.nodeLoopClearSilent("hub_lane_reconcile.go:list")
-		case connected:
+		case connected && client.hubSessionLive():
 			client.nodeLoopNoteSilentError(nodeLaneReconcile, "hub_lane_reconcile.go:list", err)
 		}
 		return lanes, err
