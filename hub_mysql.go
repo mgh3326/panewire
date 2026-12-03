@@ -378,29 +378,84 @@ func hubMySQLPinnedCA(path string) (*tls.Config, error) {
 		// the certificate does not carry, so VerifyConnection does the chain
 		// check instead.
 		InsecureSkipVerify: true, //nolint:gosec
-		VerifyConnection:   hubMySQLVerifyChain(roots),
+		VerifyConnection:   hubMySQLVerifyChain(roots, time.Now),
 	}, nil
 }
 
+// hubMySQLCertError is a server certificate chain that roots does not verify.
+// It carries only public facts of the certificate the server presented: the
+// failure class, the leaf's issuer common name, its notBefore and the SHA-256
+// of its DER. It never names the host, port, user or database (hk 8177).
+type hubMySQLCertError struct {
+	reason    string
+	presented bool
+	issuerCN  string
+	notBefore time.Time
+	sha256    string
+}
+
+func (e *hubMySQLCertError) Error() string { return "hub database certificate " + e.reason }
+
+// reduced is the log text for a failed step: the failure class, then the
+// presented certificate's public facts when the server presented one.
+func (e *hubMySQLCertError) reduced(step string) string {
+	msg := fmt.Sprintf("hub database %s failed: certificate %s", step, e.reason)
+	if e.presented {
+		msg += fmt.Sprintf(" (presented: issuer CN=%s, notBefore %s, sha256 %s)",
+			e.issuerCN, e.notBefore.UTC().Format(time.RFC3339), e.sha256)
+	}
+	return msg
+}
+
 // hubMySQLVerifyChain verifies the server's certificate chain against roots,
-// for server authentication, at the current time. It does not compare names.
-func hubMySQLVerifyChain(roots *x509.CertPool) func(tls.ConnectionState) error {
+// for server authentication, at now(). It does not compare names. A failure
+// returns a *hubMySQLCertError, which hubDatabaseError reduces for the log.
+func hubMySQLVerifyChain(roots *x509.CertPool, now func() time.Time) func(tls.ConnectionState) error {
 	return func(state tls.ConnectionState) error {
 		if len(state.PeerCertificates) == 0 {
-			return errors.New("hub database certificate verification failed")
+			return &hubMySQLCertError{reason: "not verified"}
 		}
+		leaf := state.PeerCertificates[0]
 		intermediates := x509.NewCertPool()
 		for _, cert := range state.PeerCertificates[1:] {
 			intermediates.AddCert(cert)
 		}
-		if _, err := state.PeerCertificates[0].Verify(x509.VerifyOptions{
-			Roots: roots, Intermediates: intermediates,
+		at := now()
+		_, err := leaf.Verify(x509.VerifyOptions{
+			Roots: roots, Intermediates: intermediates, CurrentTime: at,
 			KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		}); err != nil {
-			return errors.New("hub database certificate verification failed")
+		})
+		if err == nil {
+			return nil
 		}
-		return nil
+		certErr := &hubMySQLCertError{
+			reason: "not verified", presented: true, issuerCN: leaf.Issuer.CommonName,
+			notBefore: leaf.NotBefore, sha256: hubMySQLFingerprint(leaf.Raw),
+		}
+		var unknown x509.UnknownAuthorityError
+		var invalid x509.CertificateInvalidError
+		switch {
+		case errors.As(err, &unknown):
+			certErr.reason = "not signed by the pinned CA"
+		case errors.As(err, &invalid) && invalid.Reason == x509.Expired:
+			certErr.reason = "expired"
+			if invalid.Cert != nil && at.Before(invalid.Cert.NotBefore) {
+				certErr.reason = "not yet valid"
+			}
+		}
+		return certErr
 	}
+}
+
+// hubMySQLFingerprint is the SHA-256 of a certificate's DER in the
+// colon-separated upper-case form that certificate pins are compared by.
+func hubMySQLFingerprint(der []byte) string {
+	sum := sha256.Sum256(der)
+	parts := make([]string, len(sum))
+	for i, b := range sum {
+		parts[i] = fmt.Sprintf("%02X", b)
+	}
+	return strings.Join(parts, ":")
 }
 
 // openLaneInboxStoreMySQL opens the hub store on MySQL and applies the

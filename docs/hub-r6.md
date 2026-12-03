@@ -74,6 +74,7 @@ Endpoints are:
 | Endpoint | Authentication | Purpose |
 | --- | --- | --- |
 | `GET /healthz` | none | local health response |
+| `GET /v1/health/database` | none | the hub's own database state: `200` or `503` ([hub-database-health.md](hub-database-health.md)) |
 | `GET /v1/nodes` | `Authorization: Bearer` operator token | sorted presence list |
 | `WS /v1/agent` | `X-Panewire-Machine-ID` plus that node's bearer token | node connection |
 | `WS /v1/events` | operator bearer token | all-node event subscription |
