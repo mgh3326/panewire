@@ -100,6 +100,32 @@ func TestStallCompletedJobNewOrderUsesDeliveryTime(t *testing.T) {
 	}
 }
 
+func TestStallCompletedTurnReturnsDeliveryAfterOlderDone(t *testing.T) {
+	rig := newRoleStopRig(t, "implementer", time.Hour, `{"tasks":[{"priority":1,"expected":"4h","refs":{"job_id":"job-active"}}]}`)
+	stallSafetyWatcherJournal(t, rig)
+	ctx := context.Background()
+	m := newStallReplayManager(t, rig)
+	job, ok := rig.q.jobForPane(ctx, "workspace:pane-1")
+	if !ok {
+		t.Fatal("fixture job not found")
+	}
+	doneAt := rig.now.Add(time.Minute)
+	deliveryAt := rig.now.Add(2 * time.Minute)
+	writeStallCompletedRecord(t, rig, doneAt)
+	pane := "workspace:pane-1"
+	if err := rig.store.RecordRelayDelivered(ctx, "owner", 7428, pane, "revived-order", deliveryAt); err != nil {
+		t.Fatal(err)
+	}
+
+	found, newOrder, orderAt, err := m.completedTurnOrder(ctx, job, pane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found || newOrder || !orderAt.Equal(deliveryAt) {
+		t.Fatalf("completion found=%t new order=%t orderAt=%v, want no completion and delivery at %v", found, newOrder, orderAt, deliveryAt)
+	}
+}
+
 func TestStallESCStillSuppressesAfterReadyAndOrder(t *testing.T) {
 	rig := newRoleStopRig(t, "implementer", time.Hour, `{"tasks":[{"priority":1,"expected":"4h","refs":{"job_id":"job-active"}}]}`)
 	stallSafetyWatcherJournal(t, rig)

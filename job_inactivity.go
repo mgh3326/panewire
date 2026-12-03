@@ -398,7 +398,7 @@ func (m *stallSafetyManager) completedTurnOrder(ctx context.Context, job HubActi
 		completeAt, found = doneAt, true
 	}
 	if !found {
-		return false, false, time.Time{}, nil
+		return false, false, delivered, nil
 	}
 	return true, delivered.After(completeAt), delivered, nil
 }
