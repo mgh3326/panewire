@@ -40,8 +40,8 @@ type stallSafetyDetails struct {
 
 type stallSafetyExamination struct {
 	job, pane, attempt, screen, explanation, details, actionResult string
-	since                                                          int64
-	hkDone, actionDone                                             int
+	id, since                                                      int64
+	hkDone, actionDone, legacyIdentity                             int
 }
 
 // stallSafetyConfirmPerPass bounds the hk job reads one scan pass makes, so a
@@ -89,8 +89,9 @@ type stallSafetyManager struct {
 	// lastAsk is the newest lane event the pane sent its owner lane that asks
 	// for something; lastDelivery is the newest prompt or order delivered to the
 	// job's pane. A worker that asked after its last delivery is waiting.
-	lastAsk      func(context.Context, string, string) (time.Time, bool, error)
-	lastComplete func(context.Context, string, string) (time.Time, bool, error)
+	lastAsk        func(context.Context, string, string) (time.Time, bool, error)
+	workerActivity func(context.Context, string, string) (time.Time, bool, error)
+	lastComplete   func(context.Context, string, string) (time.Time, bool, error)
 	// lastDone is the job's newest panewire done record (jobDoneAt). It is a
 	// completion only when it is newer than the last delivery.
 	lastDone     func(context.Context, HubActiveJob) (time.Time, bool)
@@ -158,6 +159,9 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 	m.lookup = q.jobForPane
 	m.lastAsk = func(_ context.Context, pane, owner string) (time.Time, bool, error) {
 		return laneOwnerAskAt(q.root, pane, owner)
+	}
+	m.workerActivity = func(_ context.Context, pane, owner string) (time.Time, bool, error) {
+		return laneOwnerWorkerActivityAt(q.root, pane, owner)
 	}
 	m.lastComplete = func(_ context.Context, pane, owner string) (time.Time, bool, error) {
 		return laneOwnerCompletionAt(q.root, pane, owner)
@@ -334,6 +338,9 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 		at := time.UnixMilli(r.since).UTC()
 		idle := m.idleMinutes(detail, r.since)
 		if err := stallLaneEvent(q.root, q.enqueue, m.designLane, "stall:"+key, "blocked", stallDesignText(r.job, r.pane, owner, idle, key, r.screen), r.pane, at, nil); err != nil {
+			return "", err
+		}
+		if err := m.state.markRaised(ctx, r.id); err != nil {
 			return "", err
 		}
 		if owner != m.designLane {
@@ -547,17 +554,16 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		stop, quota := m.detect(readCtx, job.JobID, agent, screen, explanation, now)
 		cancel()
 		if !quota {
-			previousSince, examined, err := m.state.lastExaminationSince(ctx, job.JobID, agent.PaneID, attempt)
+			previousAt, examined, err := m.state.lastExaminationWatermark(ctx, job.JobID, agent.PaneID, attempt)
 			if err != nil {
 				return err
 			}
 			if examined {
-				asked, askedFound, err := m.lastAsk(ctx, agent.PaneID, job.OwnerLane)
+				activity, activityFound, err := m.workerActivity(ctx, agent.PaneID, job.OwnerLane)
 				if err != nil {
 					return err
 				}
-				previousAt := time.UnixMilli(previousSince)
-				if !orderAt.After(previousAt) && (!askedFound || !asked.After(previousAt)) {
+				if !orderAt.After(previousAt) && (!activityFound || !activity.After(previousAt)) {
 					continue
 				}
 			}
@@ -569,7 +575,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		if err != nil {
 			return err
 		}
-		if _, err = m.state.recordExamination(ctx, job.JobID, agent.PaneID, attempt, since, screen, explanation, string(details)); err != nil {
+		if _, err = m.state.recordExamination(ctx, job.JobID, agent.PaneID, attempt, since, now, screen, explanation, string(details)); err != nil {
 			return err
 		}
 	}
@@ -606,7 +612,7 @@ func claudeRunningShells(screen string) (int, bool) {
 
 func (m *stallSafetyManager) drain(ctx context.Context, now time.Time) error {
 	m.state.store.mu.Lock()
-	rows, err := m.state.store.db.QueryContext(ctx, `SELECT job,pane,attempt,since_ms,screen,explanation,details,hk_done,action_done,action_result FROM stall_safety_examinations WHERE details<>'' AND (hk_done=0 OR action_done=0)`)
+	rows, err := m.state.store.db.QueryContext(ctx, `SELECT id,job,pane,attempt,since_ms,screen,explanation,details,hk_done,action_done,action_result,legacy_identity FROM stall_safety_examinations WHERE details<>'' AND (hk_done=0 OR action_done=0)`)
 	if err != nil {
 		m.state.store.mu.Unlock()
 		return err
@@ -614,7 +620,7 @@ func (m *stallSafetyManager) drain(ctx context.Context, now time.Time) error {
 	var pending []stallSafetyExamination
 	for rows.Next() {
 		var r stallSafetyExamination
-		if err = rows.Scan(&r.job, &r.pane, &r.attempt, &r.since, &r.screen, &r.explanation, &r.details, &r.hkDone, &r.actionDone, &r.actionResult); err != nil {
+		if err = rows.Scan(&r.id, &r.job, &r.pane, &r.attempt, &r.since, &r.screen, &r.explanation, &r.details, &r.hkDone, &r.actionDone, &r.actionResult, &r.legacyIdentity); err != nil {
 			break
 		}
 		pending = append(pending, r)
@@ -632,12 +638,35 @@ func (m *stallSafetyManager) drain(ctx context.Context, now time.Time) error {
 		if err := json.Unmarshal([]byte(r.details), &details); err != nil {
 			return err
 		}
-		sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d", r.job, r.pane, r.attempt, r.since)))
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d", r.job, r.pane, r.attempt, r.id)))
 		key := hex.EncodeToString(sum[:])
+		if !details.Quota {
+			raised, err := laneOwnerEventIDExists(m.root, m.designLane, "stall:"+key)
+			if err != nil {
+				return err
+			}
+			if !raised && r.legacyIdentity != 0 {
+				legacySum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d", r.job, r.pane, r.attempt, r.since)))
+				raised, err = laneOwnerEventIDExists(m.root, m.designLane, "stall:"+hex.EncodeToString(legacySum[:]))
+				if err != nil {
+					return err
+				}
+			}
+			if raised {
+				if err := m.state.markRaised(ctx, r.id); err != nil {
+					return err
+				}
+			}
+		}
 		if r.actionDone == 0 {
 			result, actErr := m.act(ctx, r, details, key, now)
 			if actErr == nil {
 				r.actionResult = result
+				if strings.HasPrefix(result, "blocked event recorded for ") || result == "quota stop submitted to policy" {
+					if err := m.state.markRaised(ctx, r.id); err != nil {
+						return err
+					}
+				}
 				if err := m.mark(ctx, r, "action_done"); err != nil {
 					return err
 				}
@@ -667,12 +696,12 @@ func (m *stallSafetyManager) mark(ctx context.Context, r stallSafetyExamination,
 	}
 	m.state.store.mu.Lock()
 	defer m.state.store.mu.Unlock()
-	query := `UPDATE stall_safety_examinations SET hk_done=1 WHERE job=? AND pane=? AND attempt=? AND since_ms=?`
+	query := `UPDATE stall_safety_examinations SET hk_done=1 WHERE id=?`
 	if column == "action_done" {
-		_, err := m.state.store.db.ExecContext(ctx, `UPDATE stall_safety_examinations SET action_done=1,action_result=?,hk_done=0 WHERE job=? AND pane=? AND attempt=? AND since_ms=?`, r.actionResult, r.job, r.pane, r.attempt, r.since)
+		_, err := m.state.store.db.ExecContext(ctx, `UPDATE stall_safety_examinations SET action_done=1,action_result=?,hk_done=0 WHERE id=?`, r.actionResult, r.id)
 		return err
 	}
-	_, err := m.state.store.db.ExecContext(ctx, query, r.job, r.pane, r.attempt, r.since)
+	_, err := m.state.store.db.ExecContext(ctx, query, r.id)
 	return err
 }
 

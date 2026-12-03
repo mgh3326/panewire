@@ -3,6 +3,8 @@ package panewire
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -18,11 +20,113 @@ func newStallSafetyState(store *Store) (*stallSafetyState, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, err = store.db.Exec(`CREATE TABLE IF NOT EXISTS stall_safety_examinations (job TEXT NOT NULL, pane TEXT NOT NULL, attempt TEXT NOT NULL, since_ms INTEGER NOT NULL, screen TEXT NOT NULL, explanation TEXT NOT NULL, details TEXT NOT NULL DEFAULT '', hk_done INTEGER NOT NULL DEFAULT 0, action_done INTEGER NOT NULL DEFAULT 0, action_result TEXT NOT NULL DEFAULT '', PRIMARY KEY(job,pane,attempt,since_ms))`)
+	_, err = store.db.Exec(`CREATE TABLE IF NOT EXISTS stall_safety_examinations (id INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL, pane TEXT NOT NULL, attempt TEXT NOT NULL, since_ms INTEGER NOT NULL, screen TEXT NOT NULL, explanation TEXT NOT NULL, details TEXT NOT NULL DEFAULT '', hk_done INTEGER NOT NULL DEFAULT 0, action_done INTEGER NOT NULL DEFAULT 0, action_result TEXT NOT NULL DEFAULT '', observed_ns INTEGER NOT NULL DEFAULT 0, raised INTEGER NOT NULL DEFAULT 0, legacy_identity INTEGER NOT NULL DEFAULT 0)`)
 	if err != nil {
 		return nil, err
 	}
+	for _, column := range []string{"observed_ns INTEGER NOT NULL DEFAULT 0", "raised INTEGER NOT NULL DEFAULT 0", "legacy_identity INTEGER NOT NULL DEFAULT 0"} {
+		if _, err := store.db.Exec(`ALTER TABLE stall_safety_examinations ADD COLUMN ` + column); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return nil, err
+		}
+	}
+	if err := migrateStallExaminationIdentity(store.db); err != nil {
+		return nil, err
+	}
+	if err := migrateStallExaminationWatermarks(store.db); err != nil {
+		return nil, err
+	}
 	return &stallSafetyState{store: store}, nil
+}
+
+func migrateStallExaminationIdentity(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(stall_safety_examinations)`)
+	if err != nil {
+		return err
+	}
+	var hasID bool
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, kind string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &kind, &notNull, &defaultValue, &primaryKey); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == "id" && primaryKey == 1 {
+			hasID = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if hasID {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`CREATE TABLE stall_safety_examinations_new (id INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL, pane TEXT NOT NULL, attempt TEXT NOT NULL, since_ms INTEGER NOT NULL, screen TEXT NOT NULL, explanation TEXT NOT NULL, details TEXT NOT NULL DEFAULT '', hk_done INTEGER NOT NULL DEFAULT 0, action_done INTEGER NOT NULL DEFAULT 0, action_result TEXT NOT NULL DEFAULT '', observed_ns INTEGER NOT NULL DEFAULT 0, raised INTEGER NOT NULL DEFAULT 0, legacy_identity INTEGER NOT NULL DEFAULT 0)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO stall_safety_examinations_new(job,pane,attempt,since_ms,screen,explanation,details,hk_done,action_done,action_result,observed_ns,raised,legacy_identity) SELECT job,pane,attempt,since_ms,screen,explanation,details,hk_done,action_done,action_result,observed_ns,raised,1 FROM stall_safety_examinations ORDER BY rowid`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DROP TABLE stall_safety_examinations`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`ALTER TABLE stall_safety_examinations_new RENAME TO stall_safety_examinations`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func migrateStallExaminationWatermarks(db *sql.DB) error {
+	rows, err := db.Query(`SELECT id,job,pane,attempt,details,action_result,observed_ns FROM stall_safety_examinations WHERE details<>'' AND (observed_ns=0 OR (raised=0 AND action_done=1))`)
+	if err != nil {
+		return err
+	}
+	type prior struct {
+		job, pane, attempt, result string
+		id, observed               int64
+		details                    string
+	}
+	var candidates []prior
+	for rows.Next() {
+		var row prior
+		if err := rows.Scan(&row.id, &row.job, &row.pane, &row.attempt, &row.details, &row.result, &row.observed); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		candidates = append(candidates, row)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, row := range candidates {
+		var details stallSafetyDetails
+		if err := json.Unmarshal([]byte(row.details), &details); err != nil {
+			continue
+		}
+		observed := row.observed
+		if observed == 0 && !details.Observed.IsZero() {
+			observed = details.Observed.UnixNano()
+		}
+		raised := strings.HasPrefix(row.result, "blocked event recorded for ") || row.result == "quota stop submitted to policy"
+		if _, err := db.Exec(`UPDATE stall_safety_examinations SET observed_ns=?,raised=CASE WHEN ? THEN 1 ELSE raised END WHERE id=?`, observed, raised, row.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *stallSafetyState) observe(ctx context.Context, job, pane, attempt string, working, busy bool, seq int64, now time.Time, limit time.Duration) (bool, error) {
@@ -130,23 +234,23 @@ func (s *stallSafetyState) episodeStart(ctx context.Context, job, pane, attempt 
 	return since, err == nil, err
 }
 
-// lastExaminationSince returns the newest completed scan observation for this
-// job attempt. A later idle episode only warrants another non-quota
-// examination after a new delivery or worker lane event.
-func (s *stallSafetyState) lastExaminationSince(ctx context.Context, job, pane, attempt string) (int64, bool, error) {
+// lastExaminationWatermark returns the newest raised notice's scan observation
+// for this job attempt. A later idle episode only warrants another non-quota
+// examination after a newer delivery or worker lane event.
+func (s *stallSafetyState) lastExaminationWatermark(ctx context.Context, job, pane, attempt string) (time.Time, bool, error) {
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
-	var since int64
+	var observed int64
 	var count int
-	if err := s.store.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(since_ms),0),COUNT(*) FROM stall_safety_examinations WHERE job=? AND pane=? AND attempt=? AND details<>''`, job, pane, attempt).Scan(&since, &count); err != nil {
-		return 0, false, err
+	if err := s.store.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(observed_ns),0),COUNT(*) FROM stall_safety_examinations WHERE job=? AND pane=? AND attempt=? AND raised=1`, job, pane, attempt).Scan(&observed, &count); err != nil {
+		return time.Time{}, false, err
 	}
-	return since, count != 0, nil
+	return time.Unix(0, observed), count != 0, nil
 }
 
 // recordExamination saves the bounded, redacted evidence before publishing any
 // external effects. The first writer owns the episode's evidence.
-func (s *stallSafetyState) recordExamination(ctx context.Context, job, pane, attempt string, since int64, screen, explanation, details string) (bool, error) {
+func (s *stallSafetyState) recordExamination(ctx context.Context, job, pane, attempt string, since int64, observed time.Time, screen, explanation, details string) (bool, error) {
 	screen = stallExaminationExcerpt(redactSecrets(screen))
 	explanation = stallExaminationExcerpt(redactSecrets(explanation))
 	s.store.mu.Lock()
@@ -156,7 +260,7 @@ func (s *stallSafetyState) recordExamination(ctx context.Context, job, pane, att
 		return false, err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO stall_safety_examinations(job,pane,attempt,since_ms,screen,explanation,details) VALUES(?,?,?,?,?,?,?)`, job, pane, attempt, since, screen, explanation, details)
+	result, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO stall_safety_examinations(job,pane,attempt,since_ms,screen,explanation,details,observed_ns) VALUES(?,?,?,?,?,?,?,?)`, job, pane, attempt, since, screen, explanation, details, observed.UnixNano())
 	if err != nil {
 		return false, err
 	}
@@ -168,4 +272,11 @@ func (s *stallSafetyState) recordExamination(ctx context.Context, job, pane, att
 		return false, err
 	}
 	return true, tx.Commit()
+}
+
+func (s *stallSafetyState) markRaised(ctx context.Context, id int64) error {
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	_, err := s.store.db.ExecContext(ctx, `UPDATE stall_safety_examinations SET raised=1 WHERE id=?`, id)
+	return err
 }

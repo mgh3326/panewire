@@ -28,6 +28,42 @@ func laneOwnerAskAt(inboxRoot, pane, owner string) (time.Time, bool, error) {
 	return laneOwnerEventAt(inboxRoot, pane, owner, stallAskNotifyTypes, false, false)
 }
 
+func laneOwnerWorkerActivityAt(inboxRoot, pane, owner string) (time.Time, bool, error) {
+	return laneOwnerEventAt(inboxRoot, pane, owner, nil, false, false)
+}
+
+func laneOwnerEventIDExists(inboxRoot, owner, eventID string) (bool, error) {
+	dir := filepath.Join(inboxRoot, "events-lane")
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() || info.Size() > laneEventFrameMax {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		var record emitRecord
+		if json.Unmarshal(body, &record) != nil {
+			continue
+		}
+		if record.Type == "lane.event" && record.NotifyType == "blocked" && record.OwnerLane == owner && record.EventID == eventID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func laneOwnerCompletionAt(inboxRoot, pane, owner string) (time.Time, bool, error) {
 	return laneOwnerEventAt(inboxRoot, pane, owner, stallCompletionNotifyTypes, true, true)
 }
@@ -116,7 +152,7 @@ func laneOwnerEventAt(inboxRoot, pane, owner string, notifyTypes map[string]bool
 		if record.Type != "lane.event" || record.PaneID != pane || record.OwnerLane != owner {
 			continue
 		}
-		if !notifyTypes[record.NotifyType] && !(markerCompletion && stallCompletionMarker.MatchString(record.Text)) {
+		if (notifyTypes != nil && !notifyTypes[record.NotifyType]) && !(markerCompletion && stallCompletionMarker.MatchString(record.Text)) {
 			continue
 		}
 		// The stall net's own notices carry the pane too, and a design-lane
