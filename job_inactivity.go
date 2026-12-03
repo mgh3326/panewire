@@ -584,6 +584,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 
 // claudeRunningShells recognizes complete Claude Code running-shell markers
 // only in the bottom footer rows, where its turn and footer status are rendered.
+// Claude Code prints the singular "1 shell" as well as "<n> shells".
 func claudeRunningShells(screen string) (int, bool) {
 	lines := strings.Split(strings.TrimRight(screen, "\n"), "\n")
 	start := len(lines) - 3
@@ -593,21 +594,35 @@ func claudeRunningShells(screen string) (int, bool) {
 	for _, line := range lines[start:] {
 		segments := strings.Split(line, "· ")[1:]
 		for i, segment := range segments {
-			if strings.HasSuffix(segment, " shells still running") {
-				count, err := strconv.Atoi(strings.TrimSuffix(segment, " shells still running"))
-				if err == nil && count > 0 {
-					return count, true
-				}
+			if count, ok := claudeShellCount(segment, " still running"); ok {
+				return count, true
 			}
-			if i+1 < len(segments) && strings.HasSuffix(segment, " shells ") && strings.HasPrefix(segments[i+1], "↓ to manage") {
-				count, err := strconv.Atoi(strings.TrimSuffix(segment, " shells "))
-				if err == nil && count > 0 {
+			if i+1 < len(segments) && strings.HasPrefix(segments[i+1], "↓ to manage") {
+				if count, ok := claudeShellCount(segment, " "); ok {
 					return count, true
 				}
 			}
 		}
 	}
 	return 0, false
+}
+
+// claudeShellCount returns n when segment is "<n> shell" or "<n> shells"
+// followed by rest, with n > 0.
+func claudeShellCount(segment, rest string) (int, bool) {
+	head, ok := strings.CutSuffix(segment, rest)
+	if !ok {
+		return 0, false
+	}
+	digits, ok := strings.CutSuffix(head, " shells")
+	if !ok {
+		digits, ok = strings.CutSuffix(head, " shell")
+	}
+	if !ok {
+		return 0, false
+	}
+	count, err := strconv.Atoi(digits)
+	return count, err == nil && count > 0
 }
 
 func (m *stallSafetyManager) drain(ctx context.Context, now time.Time) error {
