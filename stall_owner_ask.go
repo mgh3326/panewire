@@ -15,6 +15,7 @@ import (
 // waits on the owner: a question, a block, a finished pass or a READY. The
 // owner already holds such a question, so the stall net sends nothing for it.
 var stallAskNotifyTypes = map[string]bool{"decision": true, "blocked": true, "ready": true, "findings": true}
+var stallWorkerActivityNotifyTypes = map[string]bool{"info": true, "decision": true, "blocked": true, "ready": true, "findings": true}
 var stallCompletionNotifyTypes = map[string]bool{"findings": true}
 
 var stallCompletionMarker = regexp.MustCompile(`^(\[[^\]]*\]\s*)?(READY|DONE)\b`)
@@ -26,6 +27,10 @@ var stallCompletionMarker = regexp.MustCompile(`^(\[[^\]]*\]\s*)?(READY|DONE)\b`
 // created_at does not parse is not evidence, so the stall stays a stall.
 func laneOwnerAskAt(inboxRoot, pane, owner string) (time.Time, bool, error) {
 	return laneOwnerEventAt(inboxRoot, pane, owner, stallAskNotifyTypes, false, false)
+}
+
+func laneOwnerWorkerActivityAt(inboxRoot, pane, owner string) (time.Time, bool, error) {
+	return laneOwnerEventAt(inboxRoot, pane, owner, stallWorkerActivityNotifyTypes, false, false)
 }
 
 func laneOwnerCompletionAt(inboxRoot, pane, owner string) (time.Time, bool, error) {

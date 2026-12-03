@@ -659,11 +659,16 @@ stalled, and nothing is sent. A Claude pane with a running-shells footer is kept
 with reason `background_shells` for up to 6h, after which the stall is raised with
 the shell count. A later return to work starts a new interval.
 A brief return to `working` without a new prompt or order delivery and without a
-new worker lane event does not reopen an examination already made for the same
-job attempt. This covers idle harness activity such as compaction. A prompt or
-order counts at its first delivery time; replaying it does not reopen the
-examination. A later worker lane event or a newly delivered prompt/order allows
-the next idle episode to be examined. Quota stops are still checked in every
+new worker lane event does not reopen an examination whose stall notice was
+raised for the same job attempt. This covers idle harness activity such as
+compaction. Signals are compared with the observation time of that examination,
+so a delivery or lane event already visible during it is not counted again. A
+prompt or order counts at its first delivery time; replaying it does not reopen
+the examination. Any later worker lane event, including `info`, or a newly
+delivered prompt/order allows the next idle episode to be examined. Only
+decision, blocked, ready, and findings events suppress a notice while the worker
+is waiting on its own lane. A cancelled examination whose pane changed state
+does not suppress the next idle episode. Quota stops are still checked in every
 idle episode.
 A job whose claim is older than the active-job window
 (`PANEWIRE_JOB_ACTIVE_MAX_AGE`, default `72h`) is examined only after hk

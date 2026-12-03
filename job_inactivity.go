@@ -89,8 +89,9 @@ type stallSafetyManager struct {
 	// lastAsk is the newest lane event the pane sent its owner lane that asks
 	// for something; lastDelivery is the newest prompt or order delivered to the
 	// job's pane. A worker that asked after its last delivery is waiting.
-	lastAsk      func(context.Context, string, string) (time.Time, bool, error)
-	lastComplete func(context.Context, string, string) (time.Time, bool, error)
+	lastAsk        func(context.Context, string, string) (time.Time, bool, error)
+	workerActivity func(context.Context, string, string) (time.Time, bool, error)
+	lastComplete   func(context.Context, string, string) (time.Time, bool, error)
 	// lastDone is the job's newest panewire done record (jobDoneAt). It is a
 	// completion only when it is newer than the last delivery.
 	lastDone     func(context.Context, HubActiveJob) (time.Time, bool)
@@ -158,6 +159,9 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 	m.lookup = q.jobForPane
 	m.lastAsk = func(_ context.Context, pane, owner string) (time.Time, bool, error) {
 		return laneOwnerAskAt(q.root, pane, owner)
+	}
+	m.workerActivity = func(_ context.Context, pane, owner string) (time.Time, bool, error) {
+		return laneOwnerWorkerActivityAt(q.root, pane, owner)
 	}
 	m.lastComplete = func(_ context.Context, pane, owner string) (time.Time, bool, error) {
 		return laneOwnerCompletionAt(q.root, pane, owner)
@@ -547,17 +551,16 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		stop, quota := m.detect(readCtx, job.JobID, agent, screen, explanation, now)
 		cancel()
 		if !quota {
-			previousSince, examined, err := m.state.lastExaminationSince(ctx, job.JobID, agent.PaneID, attempt)
+			previousAt, examined, err := m.state.lastExaminationWatermark(ctx, job.JobID, agent.PaneID, attempt)
 			if err != nil {
 				return err
 			}
 			if examined {
-				asked, askedFound, err := m.lastAsk(ctx, agent.PaneID, job.OwnerLane)
+				activity, activityFound, err := m.workerActivity(ctx, agent.PaneID, job.OwnerLane)
 				if err != nil {
 					return err
 				}
-				previousAt := time.UnixMilli(previousSince)
-				if !orderAt.After(previousAt) && (!askedFound || !asked.After(previousAt)) {
+				if !orderAt.After(previousAt) && (!activityFound || !activity.After(previousAt)) {
 					continue
 				}
 			}
@@ -569,7 +572,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		if err != nil {
 			return err
 		}
-		if _, err = m.state.recordExamination(ctx, job.JobID, agent.PaneID, attempt, since, screen, explanation, string(details)); err != nil {
+		if _, err = m.state.recordExamination(ctx, job.JobID, agent.PaneID, attempt, since, now, screen, explanation, string(details)); err != nil {
 			return err
 		}
 	}
@@ -638,6 +641,11 @@ func (m *stallSafetyManager) drain(ctx context.Context, now time.Time) error {
 			result, actErr := m.act(ctx, r, details, key, now)
 			if actErr == nil {
 				r.actionResult = result
+				if strings.HasPrefix(result, "blocked event recorded for ") || result == "quota stop submitted to policy" {
+					if err := m.state.markRaised(ctx, r.job, r.pane, r.attempt, r.since); err != nil {
+						return err
+					}
+				}
 				if err := m.mark(ctx, r, "action_done"); err != nil {
 					return err
 				}
