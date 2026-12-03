@@ -1,0 +1,3 @@
+ordinary output
+✻ Baked for 34s · done 2:17 AM · 1 shell still running
+❯

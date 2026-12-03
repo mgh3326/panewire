@@ -21,6 +21,8 @@ func TestStallClaudeBackgroundShells(t *testing.T) {
 	}{
 		{name: "done footer", fixture: "claude_background_shells_done.txt", harness: "claude", elapsed: 31 * time.Minute},
 		{name: "manage footer", fixture: "claude_background_shells_manage.txt", harness: "claude", elapsed: 31 * time.Minute},
+		{name: "single done footer", fixture: "claude_background_shells_single_done.txt", harness: "claude", elapsed: 31 * time.Minute},
+		{name: "single manage footer", fixture: "claude_background_shells_single_manage.txt", harness: "claude", elapsed: 31 * time.Minute},
 		{name: "six hour bound", fixture: "claude_background_shells_done.txt", harness: "claude", elapsed: 6*time.Hour + time.Minute, wantStall: true},
 		{name: "ordinary output", fixture: "claude_background_shells_output.txt", harness: "claude", elapsed: 31 * time.Minute, wantStall: true},
 		{name: "numeric footer text", fixture: "claude_background_shells_numeric.txt", harness: "claude", elapsed: 31 * time.Minute, wantStall: true},
@@ -74,6 +76,33 @@ func TestStallClaudeBackgroundShells(t *testing.T) {
 				if !strings.Contains(rig.owner[0].Text, "2 background shells still running for more than 6h") {
 					t.Fatalf("stall reason does not name shells: %q", rig.owner[0].Text)
 				}
+			}
+		})
+	}
+}
+
+func TestClaudeRunningShellsMarkers(t *testing.T) {
+	for _, tc := range []struct {
+		name, screen string
+		wantCount    int
+		wantFound    bool
+	}{
+		{name: "singular done footer", screen: "✻ Baked for 34s · done 2:17 AM · 1 shell still running\n❯", wantCount: 1, wantFound: true},
+		{name: "singular manage footer", screen: "⏵⏵ bypass permissions on · PR #1048 · 1 shell · ↓ to manage", wantCount: 1, wantFound: true},
+		{name: "plural done footer", screen: "✻ Churned for 2m 9s · done 1:25 PM · 2 shells still running\n❯", wantCount: 2, wantFound: true},
+		{name: "plural manage footer", screen: "⏵⏵ bypass permissions on · PR #1003 · 2 shells · ↓ to manage\n❯", wantCount: 2, wantFound: true},
+		{name: "zero shells manage footer", screen: "⏵⏵ bypass permissions on · PR #1003 · 0 shells · ↓ to manage\n❯"},
+		{name: "zero shells done footer", screen: "✻ Done · 0 shells still running\n❯"},
+		{name: "singular without manage hint", screen: "✻ Done · 1 shell\n❯"},
+		{name: "singular interrupt footer", screen: "⏵⏵ bypass permissions on · PR #1048 · 1 shell · esc to interrupt · ↓ to manage\n❯"},
+		{name: "singular marker above bottom rows", screen: "✻ Baked · 1 shell still running\none\ntwo\nthree\n❯"},
+		{name: "singular prose without separator", screen: "1 shell still running\n❯"},
+		{name: "singular word without marker tail", screen: "I saw · 1 shells in the log\n❯"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			count, found := claudeRunningShells(tc.screen)
+			if count != tc.wantCount || found != tc.wantFound {
+				t.Fatalf("claudeRunningShells() = (%d, %v), want (%d, %v)", count, found, tc.wantCount, tc.wantFound)
 			}
 		})
 	}
