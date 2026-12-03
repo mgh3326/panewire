@@ -20,14 +20,17 @@ func newStallSafetyState(store *Store) (*stallSafetyState, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, err = store.db.Exec(`CREATE TABLE IF NOT EXISTS stall_safety_examinations (job TEXT NOT NULL, pane TEXT NOT NULL, attempt TEXT NOT NULL, since_ms INTEGER NOT NULL, screen TEXT NOT NULL, explanation TEXT NOT NULL, details TEXT NOT NULL DEFAULT '', hk_done INTEGER NOT NULL DEFAULT 0, action_done INTEGER NOT NULL DEFAULT 0, action_result TEXT NOT NULL DEFAULT '', observed_ns INTEGER NOT NULL DEFAULT 0, raised INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(job,pane,attempt,since_ms))`)
+	_, err = store.db.Exec(`CREATE TABLE IF NOT EXISTS stall_safety_examinations (id INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL, pane TEXT NOT NULL, attempt TEXT NOT NULL, since_ms INTEGER NOT NULL, screen TEXT NOT NULL, explanation TEXT NOT NULL, details TEXT NOT NULL DEFAULT '', hk_done INTEGER NOT NULL DEFAULT 0, action_done INTEGER NOT NULL DEFAULT 0, action_result TEXT NOT NULL DEFAULT '', observed_ns INTEGER NOT NULL DEFAULT 0, raised INTEGER NOT NULL DEFAULT 0, legacy_identity INTEGER NOT NULL DEFAULT 0)`)
 	if err != nil {
 		return nil, err
 	}
-	for _, column := range []string{"observed_ns INTEGER NOT NULL DEFAULT 0", "raised INTEGER NOT NULL DEFAULT 0"} {
+	for _, column := range []string{"observed_ns INTEGER NOT NULL DEFAULT 0", "raised INTEGER NOT NULL DEFAULT 0", "legacy_identity INTEGER NOT NULL DEFAULT 0"} {
 		if _, err := store.db.Exec(`ALTER TABLE stall_safety_examinations ADD COLUMN ` + column); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return nil, err
 		}
+	}
+	if err := migrateStallExaminationIdentity(store.db); err != nil {
+		return nil, err
 	}
 	if err := migrateStallExaminationWatermarks(store.db); err != nil {
 		return nil, err
@@ -35,26 +38,72 @@ func newStallSafetyState(store *Store) (*stallSafetyState, error) {
 	return &stallSafetyState{store: store}, nil
 }
 
+func migrateStallExaminationIdentity(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(stall_safety_examinations)`)
+	if err != nil {
+		return err
+	}
+	var hasID bool
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, kind string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &kind, &notNull, &defaultValue, &primaryKey); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == "id" && primaryKey == 1 {
+			hasID = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if hasID {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`CREATE TABLE stall_safety_examinations_new (id INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL, pane TEXT NOT NULL, attempt TEXT NOT NULL, since_ms INTEGER NOT NULL, screen TEXT NOT NULL, explanation TEXT NOT NULL, details TEXT NOT NULL DEFAULT '', hk_done INTEGER NOT NULL DEFAULT 0, action_done INTEGER NOT NULL DEFAULT 0, action_result TEXT NOT NULL DEFAULT '', observed_ns INTEGER NOT NULL DEFAULT 0, raised INTEGER NOT NULL DEFAULT 0, legacy_identity INTEGER NOT NULL DEFAULT 0)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO stall_safety_examinations_new(job,pane,attempt,since_ms,screen,explanation,details,hk_done,action_done,action_result,observed_ns,raised,legacy_identity) SELECT job,pane,attempt,since_ms,screen,explanation,details,hk_done,action_done,action_result,observed_ns,raised,1 FROM stall_safety_examinations ORDER BY rowid`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DROP TABLE stall_safety_examinations`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`ALTER TABLE stall_safety_examinations_new RENAME TO stall_safety_examinations`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func migrateStallExaminationWatermarks(db *sql.DB) error {
-	rows, err := db.Query(`SELECT job,pane,attempt,since_ms,details,action_result FROM stall_safety_examinations WHERE raised=0 AND action_done=1 AND details<>''`)
+	rows, err := db.Query(`SELECT id,job,pane,attempt,details,action_result,observed_ns FROM stall_safety_examinations WHERE details<>'' AND (observed_ns=0 OR (raised=0 AND action_done=1))`)
 	if err != nil {
 		return err
 	}
 	type prior struct {
 		job, pane, attempt, result string
-		since                      int64
+		id, observed               int64
 		details                    string
 	}
 	var candidates []prior
 	for rows.Next() {
 		var row prior
-		if err := rows.Scan(&row.job, &row.pane, &row.attempt, &row.since, &row.details, &row.result); err != nil {
+		if err := rows.Scan(&row.id, &row.job, &row.pane, &row.attempt, &row.details, &row.result, &row.observed); err != nil {
 			_ = rows.Close()
 			return err
 		}
-		if strings.HasPrefix(row.result, "blocked event recorded for ") || row.result == "quota stop submitted to policy" {
-			candidates = append(candidates, row)
-		}
+		candidates = append(candidates, row)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -68,7 +117,12 @@ func migrateStallExaminationWatermarks(db *sql.DB) error {
 		if err := json.Unmarshal([]byte(row.details), &details); err != nil {
 			continue
 		}
-		if _, err := db.Exec(`UPDATE stall_safety_examinations SET observed_ns=?,raised=1 WHERE job=? AND pane=? AND attempt=? AND since_ms=?`, details.Observed.UnixNano(), row.job, row.pane, row.attempt, row.since); err != nil {
+		observed := row.observed
+		if observed == 0 && !details.Observed.IsZero() {
+			observed = details.Observed.UnixNano()
+		}
+		raised := strings.HasPrefix(row.result, "blocked event recorded for ") || row.result == "quota stop submitted to policy"
+		if _, err := db.Exec(`UPDATE stall_safety_examinations SET observed_ns=?,raised=CASE WHEN ? THEN 1 ELSE raised END WHERE id=?`, observed, raised, row.id); err != nil {
 			return err
 		}
 	}
@@ -220,9 +274,9 @@ func (s *stallSafetyState) recordExamination(ctx context.Context, job, pane, att
 	return true, tx.Commit()
 }
 
-func (s *stallSafetyState) markRaised(ctx context.Context, job, pane, attempt string, since int64) error {
+func (s *stallSafetyState) markRaised(ctx context.Context, id int64) error {
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
-	_, err := s.store.db.ExecContext(ctx, `UPDATE stall_safety_examinations SET raised=1 WHERE job=? AND pane=? AND attempt=? AND since_ms=?`, job, pane, attempt, since)
+	_, err := s.store.db.ExecContext(ctx, `UPDATE stall_safety_examinations SET raised=1 WHERE id=?`, id)
 	return err
 }

@@ -34,8 +34,8 @@ func TestStallSafetyEpisode(t *testing.T) {
 	if saved, err := state.recordExamination(ctx, "job", "pane", "attempt-1", start.Add(31*time.Minute).UnixMilli(), start.Add(31*time.Minute), "last lines token=secretvalue123", "idle", ""); err != nil || !saved {
 		t.Fatalf("record: saved=%v err=%v", saved, err)
 	}
-	if saved, err := state.recordExamination(ctx, "job", "pane", "attempt-1", start.Add(31*time.Minute).UnixMilli(), start.Add(31*time.Minute), "different", "different", ""); err != nil || saved {
-		t.Fatalf("duplicate: saved=%v err=%v", saved, err)
+	if saved, err := state.recordExamination(ctx, "job", "pane", "attempt-1", start.Add(31*time.Minute).UnixMilli(), start.Add(31*time.Minute), "different", "different", ""); err != nil || !saved {
+		t.Fatalf("reused episode start: saved=%v err=%v", saved, err)
 	}
 	state, err = newStallSafetyState(store)
 	if err != nil {
