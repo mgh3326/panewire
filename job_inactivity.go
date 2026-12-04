@@ -65,6 +65,11 @@ type stallSafetyConfirmation struct {
 	logged bool
 }
 
+type stallSafetyTaskVerdict struct {
+	terminal bool
+	at       time.Time
+}
+
 type stallSafetyManager struct {
 	state        *stallSafetyState
 	root         string
@@ -99,9 +104,10 @@ type stallSafetyManager struct {
 	// designLane receives every unrecognised stall (--stall-design-lane).
 	designLane string
 	// confirmMu guards the per-job hk verdicts and the pass's hk read budget.
-	confirmMu   sync.Mutex
-	confirmed   map[string]stallSafetyConfirmation
-	confirmPass int
+	confirmMu      sync.Mutex
+	confirmed      map[string]stallSafetyConfirmation
+	completedTasks map[string]stallSafetyTaskVerdict
+	confirmPass    int
 }
 
 func (d *Daemon) initStallSafety() error {
@@ -155,7 +161,7 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 	if limit <= 0 {
 		limit = 30 * time.Minute
 	}
-	m := &stallSafetyManager{state: state, root: q.root, limit: limit, now: time.Now, logger: q.logger, confirmed: map[string]stallSafetyConfirmation{}, designLane: defaultStallDesignLane}
+	m := &stallSafetyManager{state: state, root: q.root, limit: limit, now: time.Now, logger: q.logger, confirmed: map[string]stallSafetyConfirmation{}, completedTasks: map[string]stallSafetyTaskVerdict{}, designLane: defaultStallDesignLane}
 	m.lookup = q.jobForPane
 	m.lastAsk = func(_ context.Context, pane, owner string) (time.Time, bool, error) {
 		return laneOwnerAskAt(q.root, pane, owner)
@@ -444,6 +450,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 	oldRead := false
 	for _, agent := range agents {
 		job, ok := m.lookup(ctx, agent.PaneID)
+		completedNewOrder := false
 		if !ok {
 			// The pane may still host a job that started before the active
 			// window. Only hk can say it is still running; until it does, the
@@ -457,6 +464,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 				_, newOrder, _, err := m.completedTurnOrder(ctx, completed, agent.PaneID)
 				if err == nil && newOrder {
 					job, ok = completed, true
+					completedNewOrder = true
 				}
 			}
 			if ok {
@@ -474,6 +482,9 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 			}
 		}
 		if !ok || job.OwnerLane == "" {
+			continue
+		}
+		if completedNewOrder && m.completedTask(ctx, job, now) {
 			continue
 		}
 		if agent.Status == "working" || agent.Status == "unknown" {
@@ -703,6 +714,48 @@ func (m *stallSafetyManager) drain(ctx context.Context, now time.Time) error {
 		}
 	}
 	return nil
+}
+
+// completedTask reports whether hk says the completed job's linked task is
+// terminal. A missing or unreadable record cannot suppress examination. Reads
+// share the per-pass budget with old-job vouching, and verdicts are cached per
+// job for the examination interval.
+func (m *stallSafetyManager) completedTask(ctx context.Context, job HubActiveJob, now time.Time) bool {
+	m.confirmMu.Lock()
+	if entry, ok := m.completedTasks[job.JobID]; ok && now.Sub(entry.at) < m.limit {
+		m.confirmMu.Unlock()
+		return entry.terminal
+	}
+	if m.confirmPass >= stallSafetyConfirmPerPass {
+		m.confirmMu.Unlock()
+		return false
+	}
+	m.confirmPass++
+	m.confirmMu.Unlock()
+
+	terminal := false
+	if record, err := m.hkJob(ctx, job.JobID); err == nil {
+		if task, ok := hkRecordTask(record); ok && task != "" {
+			if body, err := m.hkTask(ctx, task); err == nil {
+				var bound struct {
+					State string `json:"state"`
+					Refs  struct {
+						Job string `json:"job_id"`
+					} `json:"refs"`
+				}
+				if json.Unmarshal(body, &bound) == nil && bound.Refs.Job == job.JobID {
+					switch bound.State {
+					case "merged", "deployed", "completed", "done", "dropped", "duplicate":
+						terminal = true
+					}
+				}
+			}
+		}
+	}
+	m.confirmMu.Lock()
+	m.completedTasks[job.JobID] = stallSafetyTaskVerdict{terminal: terminal, at: now}
+	m.confirmMu.Unlock()
+	return terminal
 }
 
 func (m *stallSafetyManager) mark(ctx context.Context, r stallSafetyExamination, column string) error {
