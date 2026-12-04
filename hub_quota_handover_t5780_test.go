@@ -3,6 +3,7 @@ package panewire
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -152,6 +153,52 @@ func TestAnnouncedImplementerScreenStopIsHandedOverThroughTheGuardedPath_t5780(t
 		if relay.Kind == "job.lost" {
 			t.Fatalf("the announced stop was filed as a loss for its owner: %+v", relay)
 		}
+	}
+}
+
+func TestAnnouncedCommandcodeCreditMarksAccountBeforeReplacement(t *testing.T) {
+	const job, account = "pw-commandcode-credit-stop", "commandcode:0123456789abcdef"
+	f := newQuotaReplaceFixture(t, "reviewer", job)
+	event := relayedQuotaStop(job, "commandcode")
+	event.EventID = "cc-credit-stop"
+	event.Reason += " account=" + account
+	done := make(chan quotaReplaceResult, 1)
+	go func() {
+		next, ok := f.hub.replaceQuotaStoppedAck(t.Context(), "machine-a", event, nil, nil)
+		done <- quotaReplaceResult{next, ok}
+	}()
+	f.serveCommands(t, 1)
+	if !f.hub.accountCreditMarkHeld(account, f.hub.now()) {
+		t.Fatal("the announced Command Code account was not marked before replacement started")
+	}
+	f.serveCommands(t, 2)
+	var successor hubSpawnTask
+	eventually(t, 2*time.Second, "the Command Code successor to be claimed", func() bool {
+		var err error
+		successor, err = f.hub.inbox.store.latestSpawnForJob(t.Context(), job+"-q1")
+		return err == nil
+	})
+	if _, err := f.hub.inbox.store.completeSpawn(t.Context(), successor, hubSpawnOutcome{RC: 0, Stage: "done", Host: quotaPlaced, Pane: "w9:p1", Profile: "sonnet"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.serveCommands(t, 1)
+	select {
+	case result := <-done:
+		if !result.ok || result.job != job+"-q1" {
+			t.Fatalf("replacement = %+v", result)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the replacement did not finish")
+	}
+	if !f.hub.accountCreditMarkHeld(account, f.hub.now()) {
+		t.Fatal("the announced Command Code account was not durably marked")
+	}
+	successor, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), job+"-q1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(successor.Request.Args, "--exclude-pool") {
+		t.Fatalf("successor excludes the healthy Command Code pool: %v", successor.Request.Args)
 	}
 }
 

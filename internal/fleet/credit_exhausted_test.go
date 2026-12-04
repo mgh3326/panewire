@@ -273,6 +273,23 @@ func TestOmpCreditCommandcodeInsufficientQuotaHK8423(t *testing.T) {
 	}
 }
 
+func TestCommandcodeCreditRejectionUsesDurableAccountHandoff(t *testing.T) {
+	a := testApp(t)
+	a.Config.Quota = map[string]any{"accounts": map[string]any{"commandcode": "0123456789abcdef"}}
+	stop := quotastop.Stop{Pool: "commandcode", AccountKey: "commandcode:0123456789abcdef", CreditExhaustedAt: a.Now()}
+	if err := a.publishCreditRejection(context.Background(), Job{}, stop); err != nil {
+		t.Fatal(err)
+	}
+	payload := quotaStopPayload(Job{Pane: "w:p1"}, stop)
+	if got := payload["account_key"]; got != stop.AccountKey {
+		t.Fatalf("quota-stop payload account_key = %v, want %q", got, stop.AccountKey)
+	}
+	a.Config.Quota = nil
+	if err := a.publishCreditRejection(context.Background(), Job{}, quotastop.Stop{Pool: "commandcode", CreditExhaustedAt: a.Now()}); !errors.Is(err, errCreditAccountUnidentifiable) {
+		t.Fatalf("missing account error = %v, want unidentifiable", err)
+	}
+}
+
 func TestOmpCreditSessionID(t *testing.T) {
 	a := testApp(t)
 	dir := filepath.Join(a.Home, ".omp", "agent", "sessions", "test")
@@ -405,6 +422,22 @@ func TestCreditPermanentPublishFailureDoesNotRearmUntilAccountIsKnown(t *testing
 	}
 	if notices != 1 {
 		t.Fatalf("operator notices = %d, want one", notices)
+	}
+}
+
+func TestCommandcodeCreditWithoutAccountKeepsWatcherRearmable(t *testing.T) {
+	a, _, _, _ := quotaStopFixture(t, "implementer", "idle", "")
+	at := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	putEvent(t, a, "j", "job.spawned", map[string]any{"pane_id": "w:p1", "role": "implementer", "pool": "commandcode"})
+	putEvent(t, a, "j", "job.credit_rejection", map[string]any{"pool": "commandcode", "at": at})
+	putEvent(t, a, "j", "job.credit_publication_paused", map[string]any{"pool": "commandcode", "at": at})
+	a.Config.Quota = nil
+	starts := 0
+	if err := a.rearmWatchers(func(string) error { starts++; return nil }, func(string) {}, true); err != nil {
+		t.Fatal(err)
+	}
+	if starts != 1 {
+		t.Fatalf("a pending Command Code stop without an account rearmed %d watchers, want 1", starts)
 	}
 }
 

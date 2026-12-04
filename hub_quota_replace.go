@@ -81,6 +81,7 @@ func quotaPaneStopped(status string, fenced bool) bool {
 const quotaReplaceMax = 2
 
 var quotaReplaceChain = regexp.MustCompile(`(-q[0-9]+)+$`)
+var quotaAccountCreditKey = regexp.MustCompile(`^commandcode:[0-9a-f]{16}$`)
 
 // quotaReplacementJob names the successor of old: "<old>-q<n>" (shortened to
 // herdr's agent name limit by successorName), where n counts the replacements
@@ -439,6 +440,15 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	}
 	if holder.Status != "succeeded" || spawnHolderHost(holder) != machine {
 		return skip("holder_state", "status", holder.Status)
+	}
+	account := quotaStopReasonAccount(event.Reason)
+	if account != "" {
+		if !quotaAccountCreditKey.MatchString(account) {
+			return retryLater("invalid_account_key")
+		}
+		if err := h.markAccountCreditExhausted("commandcode", account, h.now()); err != nil {
+			return retryLater("account_credit_mark_unavailable", "error", err.Error())
+		}
 	}
 	if guarded {
 		// The job's lock is held through the hand-over: it serializes overlapping
