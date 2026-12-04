@@ -182,8 +182,11 @@ func nodeWorktreeList(ctx context.Context, git relayCommandRunner, args nodeWork
 			result.NextCursor = nodeListCursor(snapshot, i)
 			break
 		}
-		status := nodeListStatus(pageCtx, git, rows[i].Path)
-		if len(result.Worktrees) > 0 && status.Error == "status unavailable" && pageCtx.Err() != nil {
+		status, pageExpired := nodeListStatus(pageCtx, git, rows[i].Path)
+		if pageExpired {
+			if len(result.Worktrees) == 0 {
+				return "deadline before first row", "herdr_failed"
+			}
 			result.NextCursor = nodeListCursor(snapshot, i)
 			break
 		}
@@ -224,24 +227,29 @@ func nodeWorktreeListGitDiagnosis(stderr []byte) string {
 	return ""
 }
 
-func nodeListStatus(ctx context.Context, git relayCommandRunner, path string) nodeWorktreeStatus {
+// nodeListStatus reports whether the page deadline interrupted the probe.
+// Its own shorter timeout only makes the row's status unavailable.
+func nodeListStatus(ctx context.Context, git relayCommandRunner, path string) (status nodeWorktreeStatus, pageExpired bool) {
 	// Refuse symlink components before passing the reported path to Git.
 	clean := filepath.Clean(path)
 	resolved, err := filepath.EvalSymlinks(clean)
 	if err != nil || resolved != clean {
-		return nodeWorktreeStatus{Error: "worktree unavailable or symlinked"}
+		return nodeWorktreeStatus{Error: "worktree unavailable or symlinked"}, false
 	}
 	info, err := os.Stat(clean)
 	if err != nil || !info.IsDir() {
-		return nodeWorktreeStatus{Error: "worktree unavailable"}
+		return nodeWorktreeStatus{Error: "worktree unavailable"}, false
 	}
 	statusCtx, cancel := context.WithTimeout(ctx, nodeWorktreeStatusBudget)
 	defer cancel()
 	out, err := git(statusCtx, "--no-optional-locks", "-C", clean, "status", "--porcelain=v2", "--ignored", "-z")
 	if err != nil {
-		return nodeWorktreeStatus{Error: "status unavailable"}
+		pageDeadline, hasPageDeadline := ctx.Deadline()
+		probeDeadline, _ := statusCtx.Deadline()
+		pageExpired := hasPageDeadline && pageDeadline.Equal(probeDeadline) &&
+			errors.Is(statusCtx.Err(), context.DeadlineExceeded)
+		return nodeWorktreeStatus{Error: "status unavailable"}, pageExpired
 	}
-	var status nodeWorktreeStatus
 	skipRenamePath := false
 	for _, record := range strings.Split(string(out), "\x00") {
 		if skipRenamePath {
@@ -264,5 +272,5 @@ func nodeListStatus(ctx context.Context, git relayCommandRunner, path string) no
 			}
 		}
 	}
-	return status
+	return status, false
 }

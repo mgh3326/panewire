@@ -238,7 +238,7 @@ func TestNodeWorktreeListSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	called := false
-	status := nodeListStatus(t.Context(), func(context.Context, ...string) ([]byte, error) { called = true; return nil, nil }, link)
+	status, _ := nodeListStatus(t.Context(), func(context.Context, ...string) ([]byte, error) { called = true; return nil, nil }, link)
 	if called || status.Error == "" {
 		t.Fatal(status, called)
 	}
@@ -368,4 +368,38 @@ func TestNodeWorktreeListReturnsCursorWhenStatusConsumesPageBudget(t *testing.T)
 		page.Worktrees[0].Path != second || page.Worktrees[0].Status.Error != "" || page.NextCursor != "" {
 		t.Fatalf("code=%q result=%+v, want second row and no further cursor", code, result)
 	}
+}
+
+func TestNodeWorktreeListPageDeadlineInterruptsFirstProbe(t *testing.T) {
+	path, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(path, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	git := func(ctx context.Context, args ...string) ([]byte, error) {
+		if args[3] == "worktree" {
+			return []byte("worktree " + path + "\x00\x00"), nil
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	t.Run("page deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), nodeWorktreePageReplyBudget+150*time.Millisecond)
+		defer cancel()
+		result, code := nodeWorktreeList(ctx, git, nodeWorktreeListArgs{Common: path})
+		if code != "herdr_failed" || result != "deadline before first row" {
+			t.Fatalf("code=%q result=%+v, want deadline before first row", code, result)
+		}
+	})
+	t.Run("probe deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		result, code := nodeWorktreeList(ctx, git, nodeWorktreeListArgs{Common: path})
+		page, ok := result.(nodeWorktreeListResult)
+		if code != "" || !ok || len(page.Worktrees) != 1 || page.Worktrees[0].Status.Error != "status unavailable" {
+			t.Fatalf("code=%q result=%+v, want one row with a status error", code, result)
+		}
+	})
 }
