@@ -397,7 +397,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 	// prompt, afterEdge the rule that closes the composer. A status row drawn
 	// right under that rule is boxed. Claude's continue footer under a boxed
 	// usage row starts the status area: every row below it is chrome.
-	afterPrompt, afterEdge, boxed, statusArea := false, false, false, false
+	afterPrompt, afterEdge, boxed, statusArea, areaRows := false, false, false, false, false
 	for _, raw := range strings.Split(strings.ReplaceAll(screen, "\r", ""), "\n") {
 		line := strings.TrimSpace(raw)
 		indent := len(raw) - len(strings.TrimLeft(raw, " \t"))
@@ -405,14 +405,20 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 		afterEdge = ruleLine(line) && afterPrompt
 		afterPrompt = promptChrome(line)
 		switch {
-		case statusArea && userTurn(line):
-			// A prompt mark below the status area is a user turn, or the live
-			// composer under a usage screen quoted above (hk 8475 review). Either
-			// ends the stop, as it ends any other status.
+		case statusArea && promptChrome(line):
+			// The bare composer drawn below the status area is the live composer
+			// of a screen quoted above (hk 8475 review): it ends the stop.
 			later = true
-		case statusArea:
+		case statusArea && userTurn(line) && areaRows:
+			// A prompt-marked row after statusline rows is typed input, not the
+			// statusline's own first row, so it ends the stop (hk 8475).
+			later = true
+		case statusArea && !isStatus(strings.TrimLeft(line, statusPrefixes)):
 			// Claude's status rows are chrome and are not kept in the block, so
-			// no statusline text can change the stop's pool or reset.
+			// no statusline text can change the stop's pool or reset. A row that
+			// isStatus accepts is a new limit, not chrome: it falls through and
+			// starts a new status (hk 8475 review).
+			areaRows = true
 		case line == "" || ruleLine(line):
 			open = open && line == ""
 			gap = gap || line == ""
@@ -456,6 +462,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 				tail = append(tail, line)
 			} else if isStatus(line) {
 				status, tail, found, later, open = line, nil, true, false, false
+				statusArea = false
 				boxed = prevEdge
 				retry = ""
 				limitOpen, limitIndent = (devin.MatchString(line) || devinRequest.MatchString(line) || devinPaidAnchor.MatchString(line)) && !requestLimitComplete(line), indent
@@ -486,7 +493,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 				// Under a boxed usage row it opens the status area (hk 8475).
 				tail = append(tail, line)
 				if boxed && claudeContinue.MatchString(line) {
-					statusArea = true
+					statusArea, areaRows = true, false
 				}
 			} else {
 				later = true

@@ -141,3 +141,35 @@ func TestClassifyClaudeStatusAreaStatuslineResetIsIgnored(t *testing.T) {
 		t.Fatalf("ClassifyAgent = (%+v, %v), want reset %v from the footer", got, ok, want)
 	}
 }
+
+// hk 8475 review (round 2): an older boxed footer stays on screen, then a later
+// stop draws the composer above a new boxed usage footer and its continue row.
+// The new footer is a new stop with its own reset, not chrome of the old one.
+func TestClassifyClaudeStatusAreaNewStopAfterOldFooter(t *testing.T) {
+	local := time.FixedZone("Asia/Seoul", 9*3600)
+	now := time.Date(2026, 12, 4, 19, 20, 0, 0, time.UTC)
+	want := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC) // 9:00am KST on 2026-12-05
+	const newFooter = "  ⚠ Usage limit reached · limit resets 9:00am\n" +
+		"    Continuing automatically at 9:00am · Esc to cancel · /usage-credits to continue now\n"
+	screen := claudeUsagePrompt + claudeStatusAreaFooter + claudeUsagePrompt + newFooter
+	got, ok := ClassifyAgent(screen, "claude", now, local)
+	if !ok || !got.Reset.Equal(want) || !got.AutoContinue {
+		t.Fatalf("ClassifyAgent = (%+v, %v), want the 9:00am AutoContinue stop reset %v", got, ok, want)
+	}
+}
+
+// hk 8475 review (round 2): a statusline row that starts with a prompt glyph is
+// the statusline's own first row under the continue footer, not typed input. It
+// is chrome, so the stop stands as it did at base (where a single such row
+// after the footer was no later output).
+func TestClassifyClaudeStatusAreaPromptGlyphStatuslineRowIsChrome(t *testing.T) {
+	local := time.FixedZone("Asia/Seoul", 9*3600)
+	now := time.Date(2026, 12, 4, 19, 20, 0, 0, time.UTC)
+	want := time.Date(2026, 12, 4, 22, 20, 0, 0, time.UTC)
+	const footer = "  ⚠ Usage limit reached · limit resets 7:20am\n" +
+		"    Continuing automatically at 7:20am · Esc to cancel · /usage-credits to continue now\n"
+	got, ok := ClassifyAgent(claudeUsagePrompt+footer+"  ❯ main · ctx 74%\n", "claude", now, local)
+	if !ok || !got.Reset.Equal(want) || !got.AutoContinue {
+		t.Fatalf("ClassifyAgent = (%+v, %v), want the 7:20am AutoContinue stop", got, ok)
+	}
+}
