@@ -124,7 +124,7 @@ func (a *App) rearmWatchers(start func(string) error, log func(string), pendingO
 		if pendingOnly && !pendingCredit {
 			continue
 		}
-		if pendingOnly && creditPublicationPaused(j, credit) && !creditPublicationAccountReady(a, j, credit) {
+		if pendingOnly && credit.Pool != "commandcode" && creditPublicationPaused(j, credit) && !creditPublicationAccountReady(a, j, credit) {
 			continue
 		}
 		if (view.Reaped || j.Pane == "") && !pendingCredit || a.watchActive(id) {
@@ -312,7 +312,16 @@ func (a *App) watch(ctx context.Context, args []string) error {
 				creditAttempts++
 				a.warn("credit rejection publication failed (attempt %d): %v", creditAttempts, err)
 				if errors.Is(err, errCreditAccountMismatch) || errors.Is(err, errCreditAccountUnidentifiable) || creditAttempts >= 3 {
-					return a.pauseCreditPublication(ctx, j, credit, err)
+					if pauseErr := a.pauseCreditPublication(ctx, j, credit, err); pauseErr != nil {
+						return pauseErr
+					}
+					if credit.Pool == "commandcode" && errors.Is(err, errCreditAccountUnidentifiable) {
+						if err := a.Sleep(ctx, 5*time.Second); err != nil {
+							return err
+						}
+						continue
+					}
+					return nil
 				}
 				if err := a.Sleep(ctx, 5*time.Second); err != nil {
 					return err
@@ -399,6 +408,9 @@ func (a *App) watch(ctx context.Context, args []string) error {
 			if stop, ok := a.creditStopped(j, paneAgent); ok && !stop.CreditExhaustedAt.Equal(lastCredit) && !creditRejectionPublished(j, stop) {
 				credit = stop
 				payload := map[string]any{"pool": stop.Pool, "at": stop.CreditExhaustedAt.UTC().Format(time.RFC3339Nano)}
+				if stop.AccountKey != "" {
+					payload["account_key"] = stop.AccountKey
+				}
 				if paneAgent.StateChangeSeq != nil {
 					payload["state_change_seq"] = *paneAgent.StateChangeSeq
 				}
@@ -418,7 +430,16 @@ func (a *App) watch(ctx context.Context, args []string) error {
 				creditAttempts++
 				a.warn("credit rejection publication failed (attempt %d): %v", creditAttempts, err)
 				if errors.Is(err, errCreditAccountMismatch) || errors.Is(err, errCreditAccountUnidentifiable) || creditAttempts >= 3 {
-					return a.pauseCreditPublication(ctx, j, credit, err)
+					if pauseErr := a.pauseCreditPublication(ctx, j, credit, err); pauseErr != nil {
+						return pauseErr
+					}
+					if credit.Pool == "commandcode" && errors.Is(err, errCreditAccountUnidentifiable) {
+						if err := a.Sleep(ctx, 5*time.Second); err != nil {
+							return err
+						}
+						continue
+					}
+					return nil
 				}
 				if err := a.Sleep(ctx, 5*time.Second); err != nil {
 					return err

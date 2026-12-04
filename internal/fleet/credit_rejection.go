@@ -29,6 +29,27 @@ var (
 
 func (a *App) publishCreditRejection(ctx context.Context, j Job, stop quotastop.Stop) error {
 	key := str(j.Receipt, "account_key")
+	if stop.AccountKey != "" {
+		if key != "" && key != stop.AccountKey {
+			return errCreditAccountMismatch
+		}
+		key = stop.AccountKey
+	}
+	if stop.Pool == "commandcode" {
+		if key == "" {
+			var err error
+			key, err = manualAccountKey(a, stop.Pool)
+			if err != nil {
+				return fmt.Errorf("%w: %s", errCreditAccountUnidentifiable, err)
+			}
+		}
+		if !validAccountKey(key) || accountPool(key) != stop.Pool {
+			return errCreditAccountMismatch
+		}
+		// Command Code selection consumes the hub's durable account mark. The
+		// watcher carries this key to the hub replacement, which writes that mark.
+		return nil
+	}
 	if key != "" && (!validAccountKey(key) || accountPool(key) != stop.Pool) {
 		return errCreditAccountMismatch
 	}

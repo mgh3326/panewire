@@ -75,7 +75,7 @@ func pendingCreditRejection(j Job) (quotastop.Stop, bool) {
 		case "job.credit_rejection":
 			at, err := time.Parse(time.RFC3339Nano, str(ev.Payload, "at"))
 			if err == nil {
-				pending = quotastop.Stop{Pool: str(ev.Payload, "pool"), CreditExhaustedAt: at}
+				pending = quotastop.Stop{Pool: str(ev.Payload, "pool"), AccountKey: str(ev.Payload, "account_key"), CreditExhaustedAt: at}
 			}
 		case "job.credit_published":
 			if str(ev.Payload, "pool") == pending.Pool && str(ev.Payload, "at") == pending.CreditExhaustedAt.UTC().Format(time.RFC3339Nano) {
@@ -186,6 +186,12 @@ func (a *App) creditStopped(j Job, ag Agent) (quotastop.Stop, bool) {
 	}
 	if slices.Contains(spawnRoles, j.QuotaRole()) {
 		if stop, ok := ompCreditStop(a.Home, j); ok {
+			if stop.Pool == "commandcode" {
+				stop.AccountKey = str(j.Receipt, "account_key")
+				if stop.AccountKey == "" {
+					stop.AccountKey, _ = manualAccountKey(a, stop.Pool)
+				}
+			}
 			return stop, true
 		}
 	}
@@ -305,6 +311,9 @@ func (h quotaHandOff) expired(now time.Time, ag Agent, present bool) bool {
 
 func quotaStopPayload(j Job, stop quotastop.Stop) map[string]any {
 	payload := map[string]any{"pane_id": j.Pane, "reason": "quota_stop", "pool": stop.Pool}
+	if stop.AccountKey != "" {
+		payload["account_key"] = stop.AccountKey
+	}
 	if !stop.Reset.IsZero() {
 		payload["reset_at"] = stop.Reset.UTC().Format(time.RFC3339)
 	}

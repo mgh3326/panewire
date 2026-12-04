@@ -351,6 +351,9 @@ func appendHubJobRelayEvents(events []hubScannedRelayEvent, jobsDir string, job 
 				// close with it (hk 5690).
 				reason += " seq=" + strconv.FormatInt(event.Payload.StateChangeSeq, 10)
 			}
+			if event.Payload.AccountKey != "" {
+				reason += " account=" + event.Payload.AccountKey
+			}
 		}
 		// The event file name is the job event's durable identity: it is
 		// unique per emission, stable across node restarts, and shared by
@@ -488,6 +491,7 @@ type hubInboxEvent struct {
 		Pool           string `json:"pool"`
 		ResetAt        string `json:"reset_at"`
 		StateChangeSeq int64  `json:"state_change_seq"`
+		AccountKey     string `json:"account_key"`
 		Question       string `json:"question"`
 		PR             string `json:"pr"`
 		Head           string `json:"head"`
