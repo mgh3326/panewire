@@ -76,8 +76,30 @@ func quotaStopReasonAccount(reason string) string {
 	return ""
 }
 
+func quotaStopReasonAccountMarkOnly(reason string) bool {
+	for _, field := range strings.Fields(reason) {
+		if field == "account_mark_only=1" {
+			return true
+		}
+	}
+	return false
+}
+
+func quotaStopReasonCreditExhaustedAt(reason string) (time.Time, bool) {
+	for _, field := range strings.Fields(reason) {
+		if value, ok := strings.CutPrefix(field, "credit_exhausted_at="); ok {
+			at, err := time.Parse(time.RFC3339Nano, value)
+			return at.UTC(), err == nil
+		}
+	}
+	return time.Time{}, false
+}
+
 // Pool cooling is held in hub memory and is lost on hub restart.
 func (h *HubServer) observePoolCooling(reason string, now time.Time) bool {
+	if quotaStopReasonAccountMarkOnly(reason) {
+		return false
+	}
 	pool, reset := quotaStopReasonFields(reason)
 	if pool == "" {
 		return false
