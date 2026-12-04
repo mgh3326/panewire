@@ -7,13 +7,20 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+)
+
+const (
+	nodeWorktreeStatusBudget    = 500 * time.Millisecond
+	nodeWorktreePageReplyBudget = 250 * time.Millisecond
 )
 
 type nodeWorktreeListArgs struct {
@@ -114,7 +121,12 @@ func nodeWorktreeList(ctx context.Context, git relayCommandRunner, args nodeWork
 	}
 	out, err := git(ctx, "--no-optional-locks", "-C", args.Common, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
-		return nil, "herdr_failed"
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			prefix := fmt.Sprintf("git worktree list rc=%d", exit.ExitCode())
+			return nodeCommandStderrDetail(prefix, exit.Stderr), "herdr_failed"
+		}
+		return "git worktree list could not run", "herdr_failed"
 	}
 	var rows []nodeListedWorktree
 	for _, field := range strings.Split(string(out), "\x00") {
@@ -148,16 +160,24 @@ func nodeWorktreeList(ctx context.Context, git relayCommandRunner, args nodeWork
 	if args.Limit != nil {
 		limit = *args.Limit
 	}
+	// Bound status collection separately so a slow final probe leaves time
+	// to return the rows already collected and a cursor.
+	statusCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		statusCtx, cancel = context.WithDeadline(ctx, deadline.Add(-nodeWorktreePageReplyBudget))
+		defer cancel()
+	}
 	result := nodeWorktreeListResult{Worktrees: make([]nodeListedWorktree, 0), Total: len(rows)}
 	for i := start; i < len(rows) && i < start+limit; i++ {
-		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 250*time.Millisecond {
+		if statusCtx.Err() != nil {
 			if len(result.Worktrees) == 0 {
-				return nil, "herdr_failed"
+				return "deadline before first row", "herdr_failed"
 			}
 			result.NextCursor = nodeListCursor(snapshot, i)
 			break
 		}
-		rows[i].Status = nodeListStatus(ctx, git, rows[i].Path)
+		rows[i].Status = nodeListStatus(statusCtx, git, rows[i].Path)
 		result.Worktrees = append(result.Worktrees, rows[i])
 		result.NextCursor = ""
 		if i+1 < len(rows) {
@@ -187,7 +207,7 @@ func nodeListStatus(ctx context.Context, git relayCommandRunner, path string) no
 	if err != nil || !info.IsDir() {
 		return nodeWorktreeStatus{Error: "worktree unavailable"}
 	}
-	statusCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	statusCtx, cancel := context.WithTimeout(ctx, nodeWorktreeStatusBudget)
 	defer cancel()
 	out, err := git(statusCtx, "--no-optional-locks", "-C", clean, "status", "--porcelain=v2", "--ignored", "-z")
 	if err != nil {

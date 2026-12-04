@@ -1237,11 +1237,19 @@ are upgraded if callers rely on that distinction, and the same dependency holds
 on rollback: rolling a hub back to a build without the feature causes connected
 nodes to fall back to the generic `invalid_args` reply.
 
+For hubs advertising `worktree_list_failure_detail`, `herdr_failed` carries a
+one-line detail of at most 240 bytes. A Git exit reports `git worktree list`,
+the exit status and the last stderr line if present. A page that runs out of
+time before it starts its first row reports `deadline before first row`.
+Other hubs receive the bare error code.
+
 A cursor is valid only for the same repository snapshot and node process. If
 Git's worktree list changes or the node restarts, start again without a cursor.
 The node may return fewer than `limit` rows to keep the result under 28 KiB.
 The `worktree.inspect` scope authorizes this operation on the same machines.
 Status uses Git with optional locks disabled and refuses symlinked paths.
+Each status probe has up to 500 ms. The node may end a page early to reserve
+time for the reply. Use its cursor to continue.
 
 `panewire node worktree-list --hub-url <url> --hub-token-env <env> --host <machine> --common <path> [--all]`
 prints one JSON object per worktree. Without `--all`, it prints the first page;

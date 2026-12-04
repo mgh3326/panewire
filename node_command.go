@@ -188,6 +188,9 @@ const hubFeaturePaneCaptureDoc = "pane_capture_doc"
 // is the four-field invalid_args an older hub accepts.
 const hubFeatureWorktreeListDetail = "worktree_list_detail"
 
+// Hubs advertising only worktree_list_detail still refuse herdr_failed details.
+const hubFeatureWorktreeListFailureDetail = "worktree_list_failure_detail"
+
 type nodeWorktree struct {
 	Path      string `json:"path"`
 	Branch    string `json:"branch"`
@@ -1104,7 +1107,9 @@ func (client *HubClient) handleNodeCommand(ctx context.Context, peer *hubClientC
 		}
 	}
 	reply.Error = code
-	if code == "done_failed" || (code == "invalid_args" && message.CommandOp == nodeCommandWorktreeList && peer.acceptsWorktreeListDetail.Load()) {
+	if code == "done_failed" || message.CommandOp == nodeCommandWorktreeList &&
+		(code == "invalid_args" && peer.acceptsWorktreeListDetail.Load() ||
+			code == "herdr_failed" && peer.acceptsWorktreeListFailureDetail.Load()) {
 		reply.Detail, _ = result.(string)
 	}
 	if message.CommandOp == nodeCommandJobResult {
