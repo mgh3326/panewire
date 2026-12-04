@@ -74,11 +74,39 @@ func quotaStopReasonCreditExhaustedAt(reason string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+const quotaStopCreditTimestampSkew = 5 * time.Minute
+
+// quotaStopReasonValidatedCreditExhaustedAt accepts a relayed provider time
+// only when it agrees with both the hub's announcement time and its current
+// clock. The node controls the payload timestamp; without this bound a future
+// value extends the durable account mark and a stale value can expire it
+// immediately. Small future clock skew is clamped to hub time.
+func quotaStopReasonValidatedCreditExhaustedAt(reason string, now time.Time) (time.Time, bool) {
+	creditAt, ok := quotaStopReasonCreditExhaustedAt(reason)
+	if !ok {
+		return time.Time{}, false
+	}
+	announcedAt, ok := quotaStopReasonAt(reason)
+	if !ok || !withinTimeSkew(creditAt, now, quotaStopCreditTimestampSkew) ||
+		!withinTimeSkew(announcedAt, now, quotaStopCreditTimestampSkew) ||
+		!withinTimeSkew(creditAt, announcedAt, quotaStopCreditTimestampSkew) {
+		return time.Time{}, false
+	}
+	if creditAt.After(now) {
+		creditAt = now
+	}
+	return creditAt.UTC(), true
+}
+
+func withinTimeSkew(a, b time.Time, skew time.Duration) bool {
+	return !a.Before(b.Add(-skew)) && !a.After(b.Add(skew))
+}
+
 // Pool cooling is held in hub memory and is lost on hub restart.
 func (h *HubServer) observePoolCooling(reason string, now time.Time) bool {
 	pool, _ := quotaStopReasonFields(reason)
 	if pool == "commandcode" {
-		if _, creditStop := quotaStopReasonCreditExhaustedAt(reason); creditStop {
+		if _, creditStop := quotaStopReasonValidatedCreditExhaustedAt(reason, now); creditStop {
 			return false
 		}
 	}

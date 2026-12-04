@@ -94,7 +94,7 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 	// outcome, never an account key supplied by the node.
 	exhaustion.Pool = pool
 	if stopPool, _ := quotaStopReasonFields(event.Reason); stopPool == "commandcode" {
-		if _, creditStop := quotaStopReasonCreditExhaustedAt(event.Reason); creditStop {
+		if _, creditStop := quotaStopReasonValidatedCreditExhaustedAt(event.Reason, h.now()); creditStop {
 			exhaustion.Account = holder.Outcome.AccountKey
 		}
 	}

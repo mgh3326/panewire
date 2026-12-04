@@ -443,7 +443,7 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	}
 	account := ""
 	stopPool, _ := quotaStopReasonFields(event.Reason)
-	if at, creditStop := quotaStopReasonCreditExhaustedAt(event.Reason); stopPool == "commandcode" && creditStop {
+	if at, creditStop := quotaStopReasonValidatedCreditExhaustedAt(event.Reason, h.now()); stopPool == "commandcode" && creditStop {
 		account = holder.Outcome.AccountKey
 		if account != "" {
 			if !quotaAccountCreditKey.MatchString(account) {
