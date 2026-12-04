@@ -46,8 +46,8 @@ func (a *App) publishCreditRejection(ctx context.Context, j Job, stop quotastop.
 		if !validAccountKey(key) || accountPool(key) != stop.Pool {
 			return errCreditAccountMismatch
 		}
-		// Command Code selection consumes the hub's durable account mark. The
-		// watcher carries this key to the hub replacement, which writes that mark.
+		// The watcher queues a durable account-mark relay before publishing this
+		// rejection. The mark is independent of whether the hub replaces the job.
 		return nil
 	}
 	if key != "" && (!validAccountKey(key) || accountPool(key) != stop.Pool) {

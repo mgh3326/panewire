@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Stop is evidence from a single visible screen, not proof that sending
@@ -81,7 +83,7 @@ var (
 	// insufficient_quota / "You exceeded your current quota" (the errors
 	// credit_rejection.go reads from a session).
 	creditAnthropic = regexp.MustCompile(`(?i)credit balance is too low`)
-	creditOpenAI    = regexp.MustCompile(`(?i)insufficient_quota|exceeded your current quota`)
+	creditOpenAI    = regexp.MustCompile(`(?i)^(?:(?:⏺\s*)?(?:(?:api )?error:\s*)?429\b.*(?:insufficient_quota|exceeded your current quota)|(?:error:\s*)?you exceeded your current quota)`)
 	// creditCommandcode is the Command Code provider's rejection as omp renders
 	// it as an error row. It anchors on the status and omp's error prefixes,
 	// never on the sentence anywhere in ordinary output. The sentence itself
@@ -389,13 +391,13 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 				// text remains a prefix of a complete provider error.
 				status += " " + line
 				tail = nil
-			} else if found && creditCommandcodeRowStart.MatchString(status) && !creditCommandcodeComplete(status) {
+			} else if found && creditCommandcodeRowStart.MatchString(status) && !creditCommandcodeComplete(status) && !isStatus(line) {
 				// An invalid continuation closes this candidate. Do not reinterpret
 				// a trailing insufficient_quota fragment as a new OpenAI error.
 				later = true
 			} else if found && creditCommandcodeComplete(status) && ompModelFooterRow(line) {
 				tail = append(tail, line)
-			} else if found && creditCommandcodeComplete(status) && creditContinuationRow(line) {
+			} else if found && creditCommandcodeComplete(status) && creditCommandcodeContinuationRow(line) {
 				// Keep omp's known wrapped error tail with the status row even if
 				// a fragment such as insufficient_quota resembles OpenAI's error.
 				tail = append(tail, line)
@@ -502,7 +504,7 @@ func CreditExhausted(screen string) (string, bool) {
 	}{{"anthropic-api", creditAnthropic}, {"commandcode", creditCommandcode}, {"openai-api", creditOpenAI}} {
 		if provider.line.MatchString(line) {
 			if provider.pool == "commandcode" && !creditCommandcodeComplete(line) {
-				continue
+				return "", false
 			}
 			return provider.pool, true
 		}
@@ -520,13 +522,16 @@ func creditCommandcodeRow(line string) bool {
 	if !creditCommandcodeRowStart.MatchString(line) {
 		return false
 	}
-	return creditCommandcodePrefix(line)
+	return creditCommandcodePrefix(line) || creditCommandcode400.MatchString(line)
 }
 
 func creditCommandcodeComplete(text string) bool {
 	text, _, _ = strings.Cut(text, "\n")
 	if !creditCommandcode.MatchString(text) {
 		return false
+	}
+	if creditCommandcode400.MatchString(text) {
+		return true
 	}
 	flat := creditCommandcodeFlat(text)
 	if flat == "youhaveinsufficientcreditstomakethisrequest" {
@@ -547,13 +552,35 @@ func creditCommandcodeComplete(text string) bool {
 }
 
 func ompModelFooterRow(line string) bool {
+	var model string
 	for _, glyph := range []string{"○", "◔", "◑", "◒", "◕", "◉", "⬢"} {
-		if rest, ok := strings.CutPrefix(line, glyph+" "); ok && strings.TrimSpace(rest) != "" {
-			return true
+		if rest, ok := strings.CutPrefix(line, glyph+" "); ok {
+			model = strings.TrimSpace(rest)
+			break
 		}
 	}
-	return false
+	if model == "" {
+		return false
+	}
+	model, _, _ = strings.Cut(model, " > ")
+	words := strings.Fields(model)
+	if len(words) == 1 {
+		return hasModelVersion(words[0])
+	}
+	for _, word := range words {
+		first, _ := utf8.DecodeRuneInString(word)
+		if !unicode.IsUpper(first) && !hasModelVersion(word) {
+			return false
+		}
+	}
+	return true
 }
+
+func hasModelVersion(word string) bool {
+	return strings.IndexFunc(word, func(r rune) bool { return r >= '0' && r <= '9' }) >= 0
+}
+
+var creditCommandcode400 = regexp.MustCompile(`(?i)^(?:⏺\s*)?(?:api error:\s*)?(?:(?:original )?error:\s*)?400\s+you have insufficient credits to make this request`)
 
 func creditCommandcodePrefix(text string) bool {
 	flat := creditCommandcodeFlat(text)
@@ -592,7 +619,11 @@ func creditDiagnosticRow(line string) bool {
 func creditContinuationRow(line string) bool {
 	line = strings.TrimLeft(line, statusPrefixes)
 	lower := strings.ToLower(line)
-	return strings.HasPrefix(lower, "(type=") || strings.HasPrefix(lower, "please purchase more credits") || strings.HasPrefix(lower, "purchase more credits") || strings.HasPrefix(lower, "using the service")
+	return strings.HasPrefix(lower, "(type=") || strings.HasPrefix(lower, "please purchase more credits") || strings.HasPrefix(lower, "purchase more credits")
+}
+
+func creditCommandcodeContinuationRow(line string) bool {
+	return creditContinuationRow(line) || strings.HasPrefix(strings.ToLower(strings.TrimLeft(line, statusPrefixes)), "using the service")
 }
 
 func creditCommandcodeWrapContinues(status, line string) bool {

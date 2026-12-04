@@ -304,7 +304,11 @@ func spawnReceiptForRepair(events []Event) map[string]any {
 			parent = str(event.Payload, "task_inherited_from")
 		case "job.spawned":
 			receipt = event.Payload
-		case "job.lost", "job.revoked", "job.reaped":
+		case "job.lost":
+			if !boolean(event.Payload, "account_mark_only", false) {
+				receipt = nil
+			}
+		case "job.revoked", "job.reaped":
 			receipt = nil
 		}
 	}
