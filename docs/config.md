@@ -644,7 +644,9 @@ new order has been first delivered to the pane after the event. A replay keeps
 the event's original first-delivery time and does not count as a new order. A
 new order first delivered after READY or a findings reply reopens examination;
 an idle pane past the limit can then be raised as a stall. ESC suppresses the
-examination for the current attempt. Each examination records
+examination for the current attempt. When the candidate is a completed job
+with a new order, a linked hk task in a terminal state is left unexamined.
+Each examination records
 bounded, redacted screen and herdr state excerpts in hk. A recognised quota stop uses
 the role's quota-stop path. Any other stall goes to the design lane named by
 `--stall-design-lane` (default `panewire-design`) as one blocked event naming the
