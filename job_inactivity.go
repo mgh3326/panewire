@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -446,6 +447,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 	m.confirmMu.Lock()
 	m.confirmPass = 0
 	m.confirmMu.Unlock()
+	agents = m.prioritizeCompletedTaskRefreshes(ctx, agents, now)
 	var old map[string]HubActiveJob
 	oldRead := false
 	for _, agent := range agents {
@@ -484,8 +486,11 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		if !ok || job.OwnerLane == "" {
 			continue
 		}
-		if completedNewOrder && m.completedTask(ctx, job, now) {
-			continue
+		if completedNewOrder {
+			terminal, deferred := m.completedTask(ctx, job, now, false)
+			if terminal || deferred {
+				continue
+			}
 		}
 		if agent.Status == "working" || agent.Status == "unknown" {
 			if _, err := m.state.observe(ctx, job.JobID, agent.PaneID, "", true, false, 0, now, m.limit); err != nil {
@@ -535,6 +540,12 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		}
 		if !due {
 			continue
+		}
+		if completedNewOrder {
+			terminal, deferred := m.completedTask(ctx, job, now, true)
+			if terminal || deferred {
+				continue
+			}
 		}
 		since, active, err := m.state.episodeStart(ctx, job.JobID, agent.PaneID, attempt)
 		if err != nil {
@@ -716,38 +727,68 @@ func (m *stallSafetyManager) drain(ctx context.Context, now time.Time) error {
 	return nil
 }
 
-// completedTask reports whether hk says the completed job's linked task is
-// terminal. A missing or unreadable record cannot suppress examination. Reads
-// share the per-pass budget with old-job vouching, and verdicts are cached per
-// job for the examination interval.
-func (m *stallSafetyManager) completedTask(ctx context.Context, job HubActiveJob, now time.Time) bool {
-	m.confirmMu.Lock()
-	if entry, ok := m.completedTasks[job.JobID]; ok && now.Sub(entry.at) < m.limit {
+// prioritizeCompletedTaskRefreshes moves jobs whose completed-order
+// examination is due and has a cached nonterminal task verdict ahead of other
+// scans that may use the shared hk read budget.
+func (m *stallSafetyManager) prioritizeCompletedTaskRefreshes(ctx context.Context, agents []HerdrAgentState, now time.Time) []HerdrAgentState {
+	priority := make(map[string]bool)
+	for _, agent := range agents {
+		if _, ok := m.lookup(ctx, agent.PaneID); ok {
+			continue
+		}
+		job, found, err := m.completedJob(ctx, agent.PaneID)
+		if err != nil || !found {
+			continue
+		}
+		_, newOrder, orderAt, err := m.completedTurnOrder(ctx, job, agent.PaneID)
+		if err != nil || !newOrder {
+			continue
+		}
+		m.confirmMu.Lock()
+		entry, cached := m.completedTasks[job.JobID]
 		m.confirmMu.Unlock()
-		return entry.terminal
+		if cached && !entry.terminal && now.After(orderAt.Add(m.limit)) {
+			priority[agent.PaneID] = true
+		}
+	}
+	ordered := append([]HerdrAgentState(nil), agents...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return priority[ordered[i].PaneID] && !priority[ordered[j].PaneID]
+	})
+	return ordered
+}
+
+// completedTask reports whether hk says the completed job's linked task is
+// terminal, and whether the caller must defer because this pass has no read
+// budget. A missing or unreadable record cannot suppress examination. Reads
+// share the per-pass budget with old-job vouching. A cached nonterminal verdict
+// is refreshed when the examination becomes due; cached terminal verdicts
+// remain reusable.
+func (m *stallSafetyManager) completedTask(ctx context.Context, job HubActiveJob, now time.Time, refreshDue bool) (terminal, deferred bool) {
+	m.confirmMu.Lock()
+	if entry, ok := m.completedTasks[job.JobID]; ok && (entry.terminal || !refreshDue || entry.at.Equal(now)) {
+		m.confirmMu.Unlock()
+		return entry.terminal, false
 	}
 	if m.confirmPass >= stallSafetyConfirmPerPass {
 		m.confirmMu.Unlock()
-		return false
+		return false, true
 	}
 	m.confirmPass++
 	m.confirmMu.Unlock()
 
-	terminal := false
 	if record, err := m.hkJob(ctx, job.JobID); err == nil {
 		if task, ok := hkRecordTask(record); ok && task != "" {
 			if body, err := m.hkTask(ctx, task); err == nil {
 				var bound struct {
-					State string `json:"state"`
-					Refs  struct {
+					State    string `json:"state"`
+					Category string `json:"category"`
+					Refs     struct {
 						Job string `json:"job_id"`
 					} `json:"refs"`
 				}
 				if json.Unmarshal(body, &bound) == nil && bound.Refs.Job == job.JobID {
-					switch bound.State {
-					case "merged", "deployed", "completed", "done", "dropped", "duplicate":
-						terminal = true
-					}
+					terminal = fleet.TaskStatus{State: bound.State, Category: bound.Category}.Ended()
 				}
 			}
 		}
@@ -755,7 +796,7 @@ func (m *stallSafetyManager) completedTask(ctx context.Context, job HubActiveJob
 	m.confirmMu.Lock()
 	m.completedTasks[job.JobID] = stallSafetyTaskVerdict{terminal: terminal, at: now}
 	m.confirmMu.Unlock()
-	return terminal
+	return terminal, false
 }
 
 func (m *stallSafetyManager) mark(ctx context.Context, r stallSafetyExamination, column string) error {
