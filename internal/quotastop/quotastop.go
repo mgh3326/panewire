@@ -79,12 +79,11 @@ var (
 	creditAnthropic = regexp.MustCompile(`(?i)credit balance is too low`)
 	creditOpenAI    = regexp.MustCompile(`(?i)insufficient_quota|exceeded your current quota`)
 	// creditCommandcode is the Command Code provider's rejection as omp renders
-	// it as the status row ("400 You have insufficient credits to make this
-	// request. Please purchase more credits to continue using the service.
-	// (type=invalid_request_error", hk 5138). It anchors on the rendered error
-	// row — the status, omp's "API Error:" prefix and the "⏺" mark — never on
-	// the sentence anywhere in ordinary output, and never on a bare "400".
-	creditCommandcode = regexp.MustCompile(`(?i)^(?:⏺\s*)?(?:api error:\s*)?400\s+you have insufficient credits to make this request`)
+	// it as an error row. It anchors on the status and omp's error prefixes,
+	// never on the sentence anywhere in ordinary output. The sentence itself
+	// may wrap, so creditCommandcodeRowStart also gates its continuation.
+	creditCommandcode         = regexp.MustCompile(`(?i)^(?:⏺\s*)?(?:api error:\s*)?(?:(?:original )?error:\s*)?(?:400|429)\s+you have insufficient credits to make this request`)
+	creditCommandcodeRowStart = regexp.MustCompile(`(?i)^(?:⏺\s*)?(?:api error:\s*)?(?:(?:original )?error:\s*)?(?:400|429)\s+you have insufficient credits to make`)
 	// limitCommandcode is the Command Code provider's window limit as omp
 	// renders it as the error row ("Error: 429 You've reached your 5-hour usage
 	// limit for your plan. Your limit resets at 2026-11-18T08:31:56.856Z. Please
@@ -161,11 +160,11 @@ func classifyStatus(screen string, now time.Time, local *time.Location) (Stop, b
 		// The provider's own rejection is a stop on the pool it names (hk 4982).
 		out.Pool = "anthropic-api"
 		out.CreditExhaustedAt = now.UTC()
-	case creditOpenAI.MatchString(screen):
-		out.Pool = "openai-api"
-		out.CreditExhaustedAt = now.UTC()
 	case creditCommandcode.MatchString(screen):
 		out.Pool = "commandcode"
+		out.CreditExhaustedAt = now.UTC()
+	case creditOpenAI.MatchString(screen):
+		out.Pool = "openai-api"
 		out.CreditExhaustedAt = now.UTC()
 	case limitCommandcodeFull(screen):
 		// A window limit, not a dialog: its "upgrade your plan" text is not a
@@ -376,7 +375,16 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 			open, gap = true, false
 		default:
 			line = strings.TrimLeft(line, statusPrefixes)
-			if isStatus(line) {
+			if found && creditCommandcodeRowStart.MatchString(status) && !creditCommandcode.MatchString(status) && creditCommandcodeWrapContinues(status, line) {
+				// The Command Code sentence can wrap at a word boundary. Continue
+				// only while the joined row is still a prefix of that sentence.
+				status += " " + line
+				tail = nil
+			} else if found && creditCommandcode.MatchString(status) && creditContinuationRow(line) {
+				// Keep omp's known wrapped error tail with the status row even if
+				// a fragment such as insufficient_quota resembles OpenAI's error.
+				tail = append(tail, line)
+			} else if isStatus(line) {
 				status, tail, found, later, open = line, nil, true, false, false
 				retry = ""
 				limitOpen, limitIndent = (devin.MatchString(line) || devinRequest.MatchString(line) || devinPaidAnchor.MatchString(line)) && !requestLimitComplete(line), indent
@@ -476,7 +484,7 @@ func CreditExhausted(screen string) (string, bool) {
 	for _, provider := range []struct {
 		pool string
 		line *regexp.Regexp
-	}{{"anthropic-api", creditAnthropic}, {"openai-api", creditOpenAI}, {"commandcode", creditCommandcode}} {
+	}{{"anthropic-api", creditAnthropic}, {"commandcode", creditCommandcode}, {"openai-api", creditOpenAI}} {
 		if provider.line.MatchString(line) {
 			return provider.pool, true
 		}
@@ -487,7 +495,7 @@ func CreditExhausted(screen string) (string, bool) {
 // creditRow reports a row that is a provider credit-exhausted rejection.
 func creditRow(line string) bool {
 	line = strings.TrimLeft(line, statusPrefixes)
-	return creditAnthropic.MatchString(line) || creditOpenAI.MatchString(line) || creditCommandcode.MatchString(line)
+	return creditAnthropic.MatchString(line) || creditOpenAI.MatchString(line) || creditCommandcodeRowStart.MatchString(line)
 }
 
 // creditDiagnosticRow reports omp's diagnostic line under a provider
@@ -505,7 +513,18 @@ func creditDiagnosticRow(line string) bool {
 func creditContinuationRow(line string) bool {
 	line = strings.TrimLeft(line, statusPrefixes)
 	lower := strings.ToLower(line)
-	return strings.HasPrefix(lower, "(type=") || strings.HasPrefix(lower, "please purchase more credits") || strings.HasPrefix(lower, "purchase more credits")
+	return strings.HasPrefix(lower, "(type=") || strings.HasPrefix(lower, "please purchase more credits") || strings.HasPrefix(lower, "purchase more credits") || strings.HasPrefix(lower, "using the service")
+}
+
+func creditCommandcodeWrapContinues(status, line string) bool {
+	joined := strings.ToLower(strings.Join(strings.Fields(status+" "+line), " "))
+	const sentence = "you have insufficient credits to make this request"
+	const prefix = "you have insufficient credits to make"
+	i := strings.Index(joined, prefix)
+	if i < 0 {
+		return false
+	}
+	return strings.HasPrefix(sentence, joined[i:]) || strings.HasPrefix(joined[i:], sentence)
 }
 
 // limitRetryRow reports the first row of omp's retry notice under a
@@ -605,6 +624,9 @@ func promptChrome(line string) bool {
 // Devin's working-directory row above the composer (devinCwdRow).
 func footerLine(line string) bool {
 	lower := strings.ToLower(line)
+	if strings.HasPrefix(line, "◔ ") {
+		return true
+	}
 	for _, prefix := range []string{"choose an option:", "1. wait", "2. upgrade", "1. stop", "2. use", "swe-2", "esc to", "press enter", "select an option"} {
 		if strings.HasPrefix(lower, prefix) {
 			return true

@@ -254,6 +254,25 @@ func TestOmpCreditOpenAIProviderError(t *testing.T) {
 	}
 }
 
+func TestOmpCreditCommandcodeInsufficientQuotaHK8423(t *testing.T) {
+	a := testApp(t)
+	dir := filepath.Join(a.Home, ".omp", "agent", "sessions", "test")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "session.jsonl")
+	header := `{"type":"session","cwd":"/tmp/project"}` + "\n"
+	rejection := `{"type":"message","timestamp":"2026-12-04T06:50:00Z","message":{"role":"assistant","stopReason":"error","errorStatus":429,"provider":"openai","errorMessage":"429 {\"error\":{\"type\":\"rate_limit_error\",\"param\":\"insufficient_quota\",\"message\":\"You have insufficient credits to make this request\"}}"}}` + "\n"
+	if err := os.WriteFile(path, []byte(header+rejection), 0600); err != nil {
+		t.Fatal(err)
+	}
+	job := Job{Receipt: map[string]any{"pool": "commandcode", "cwd": "/tmp/project", "harness_session": map[string]any{"kind": "omp", "id": path}}}
+	stop, ok := ompCreditStop(a.Home, job)
+	if !ok || stop.Pool != "commandcode" || !stop.CreditExhaustedAt.Equal(time.Date(2026, 12, 4, 6, 50, 0, 0, time.UTC)) {
+		t.Fatalf("ompCreditStop = (%+v, %t), want commandcode credit stop", stop, ok)
+	}
+}
+
 func TestOmpCreditSessionID(t *testing.T) {
 	a := testApp(t)
 	dir := filepath.Join(a.Home, ".omp", "agent", "sessions", "test")

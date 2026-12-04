@@ -344,6 +344,42 @@ func TestStallWaitingDoesNotHoldQuotaStop(t *testing.T) {
 	}
 }
 
+func TestStallCommandcodeCreditUsesQuotaStopPathHK8423(t *testing.T) {
+	rig := newRoleStopRig(t, "implementer", time.Hour, `{"tasks":[{"priority":3,"expected":"4h","refs":{"job_id":"job-active"}}]}`)
+	stallSafetyWatcherJournal(t, rig)
+	const screen = "Error: Retry failed after 1 attempts: Provider requested 1800000ms wait, exceeds retry.maxDelayMs (300000ms).\n" +
+		"Original error: 429 You have insufficient credits to make this request. Please purchase more credits to continue\n" +
+		"using the service. (type=rate_limit_error param=insufficient_quota)\n◔ DeepSeek V4.1 Flash\n"
+	var detected quotastop.Stop
+	notes := runStallDesignScan(t, rig, func(m *stallSafetyManager) {
+		m.read = func(context.Context, string) (string, error) { return screen, nil }
+		m.detect = func(_ context.Context, _ string, _ HerdrAgentState, pane, _ string, now time.Time) (quotastop.Stop, bool) {
+			stop, _, ok := quotastop.Detect(pane, "omp", "", quotastop.DevinSessionEvidence{}, now, time.UTC)
+			detected = stop
+			return stop, ok
+		}
+	})
+	if detected.Pool != "commandcode" || detected.CreditExhaustedAt.IsZero() {
+		t.Fatalf("stall detector stop = %+v, want Command Code credit exhaustion", detected)
+	}
+	if len(notes) != 1 || !strings.Contains(notes[0], "quota stop submitted to policy") {
+		t.Fatalf("stall notes = %v, want one quota-stop policy record", notes)
+	}
+	var pool, decision string
+	if err := rig.store.db.QueryRow(`SELECT pool,decision FROM quota_stop_decisions WHERE decision<>'' ORDER BY created LIMIT 1`).Scan(&pool, &decision); err != nil || pool != "commandcode" || decision != "handover" {
+		t.Fatalf("quota decision = pool %q decision %q err %v, want commandcode handover", pool, decision, err)
+	}
+	rig.manager.Tick(context.Background(), rig.now.Add(33*time.Minute))
+	if len(rig.announce) != 1 || rig.announce[0].Pool != "commandcode" {
+		t.Fatalf("quota handovers = %+v, want one Command Code handover", rig.announce)
+	}
+	for _, event := range rig.owner {
+		if event.OwnerLane == "panewire-design" && event.NotifyType == "blocked" {
+			t.Fatalf("quota stop was sent to stall design lane: %+v", event)
+		}
+	}
+}
+
 // TestStallWaitingClosesWhenWorkerResumes: a worker that asked, waited, and then
 // went back to work must close its pending examination on the next pass. A
 // pending row that keeps retrying after the worker resumed is the churn the
