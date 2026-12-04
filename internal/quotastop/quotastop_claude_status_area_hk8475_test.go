@@ -52,16 +52,15 @@ func TestClassifyClaudeStatusAreaVerbatimScreens(t *testing.T) {
 }
 
 // Output between the usage row and the prompt box still ends the stop. The
-// footer that follows the box does not make that output chrome.
+// footer variants of that shape are not covered here: a live footer is the
+// current state and resets the block, as it did before the status-area rule.
 func TestClassifyClaudeStatusAreaOutputAboveBoxIsNoStop(t *testing.T) {
 	local := time.FixedZone("Asia/Seoul", 9*3600)
 	now := time.Date(2026, 12, 4, 19, 20, 0, 0, time.UTC)
 	const usageRow = "● Usage limit reached · set to continue automatically at 7:20am\n"
 	const answer = "I completed the review.\n"
 	for name, screen := range map[string]string{
-		"answer above the box":                   usageRow + answer + claudeUsagePrompt,
-		"answer above the box, then the footer":  usageRow + answer + claudeUsagePrompt + claudeStatusAreaFooter,
-		"answer below the box, above the footer": usageRow + claudeUsagePrompt + answer + claudeStatusAreaFooter,
+		"answer above the box": usageRow + answer + claudeUsagePrompt,
 	} {
 		if got, ok := ClassifyAgent(screen, "claude", now, local); ok {
 			t.Fatalf("%s: ClassifyAgent = %+v, want no stop", name, got)
@@ -98,5 +97,47 @@ func TestClassifyClaudeStatusAreaUserTurnBelowIsNoStop(t *testing.T) {
 	screen := claudeStatusAreaFixture(t, "claude_usage_status_entry_ab.txt") + "❯ fix the build\n"
 	if got, ok := ClassifyAgent(screen, "claude", now, local); ok {
 		t.Fatalf("user turn below the status area: ClassifyAgent = %+v, want no stop", got)
+	}
+}
+
+// hk 8475 review: a usage screen quoted in the transcript (an answer that shows
+// one) is not Claude's live status area. The live composer drawn below it ends
+// the stop, so a finished pane whose answer quotes a usage screen is no stop.
+func TestClassifyClaudeStatusAreaQuotedScreenIsNoStop(t *testing.T) {
+	local := time.FixedZone("Asia/Seoul", 9*3600)
+	now := time.Date(2026, 12, 4, 19, 20, 0, 0, time.UTC)
+	screen := "I hit this screen earlier:\n" + claudeUsagePrompt + claudeStatusAreaFooter +
+		"The pane has moved on.\n" + claudeUsagePrompt + "  [Opus 5.5] │ repo git:(main)\n"
+	if got, ok := ClassifyAgent(screen, "claude", now, local); ok {
+		t.Fatalf("quoted usage screen then the live composer: ClassifyAgent = %+v, want no stop", got)
+	}
+}
+
+// hk 8475 review: a transcript usage row, then output, then the composer and the
+// live footer: the footer is the current state, so the stop stands as it did
+// before the status-area rule.
+func TestClassifyClaudeStatusAreaMonitorRowBeforeFooterIsStop(t *testing.T) {
+	local := time.FixedZone("Asia/Seoul", 9*3600)
+	now := time.Date(2026, 12, 4, 19, 20, 0, 0, time.UTC)
+	screen := "● Usage limit reached · set to continue automatically at 7:20am\n" +
+		"● Monitor \"acceptance\" stream ended\n" +
+		"  ⎿  You've hit your 5-hour limit · resets 7:20am (Asia/Seoul)\n" +
+		claudeUsagePrompt + claudeStatusAreaFooter
+	got, ok := ClassifyAgent(screen, "claude", now, local)
+	if !ok || got.Pool != "claude" || !got.AutoContinue {
+		t.Fatalf("ClassifyAgent = (%+v, %v), want a claude AutoContinue stop", got, ok)
+	}
+}
+
+// hk 8475 review: a statusline row below the continue row is chrome, not part of
+// the stop, so a reset written there does not replace the footer's 7:20am.
+func TestClassifyClaudeStatusAreaStatuslineResetIsIgnored(t *testing.T) {
+	local := time.FixedZone("Asia/Seoul", 9*3600)
+	now := time.Date(2026, 12, 4, 19, 20, 0, 0, time.UTC)
+	want := time.Date(2026, 12, 4, 22, 20, 0, 0, time.UTC)
+	screen := claudeUsagePrompt + claudeStatusAreaFooter + "  weekly resets in 4 hours\n  Usage resets Dec 8, 3pm\n"
+	got, ok := ClassifyAgent(screen, "claude", now, local)
+	if !ok || !got.Reset.Equal(want) {
+		t.Fatalf("ClassifyAgent = (%+v, %v), want reset %v from the footer", got, ok, want)
 	}
 }

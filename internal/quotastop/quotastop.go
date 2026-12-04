@@ -405,12 +405,14 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 		afterEdge = ruleLine(line) && afterPrompt
 		afterPrompt = promptChrome(line)
 		switch {
-		case statusArea && userTurn(line) && !promptChrome(line):
-			// A prompt-marked row below the footer is a user turn, not chrome:
-			// it ends the stop, as a user turn after any other status does.
+		case statusArea && userTurn(line):
+			// A prompt mark below the status area is a user turn, or the live
+			// composer under a usage screen quoted above (hk 8475 review). Either
+			// ends the stop, as it ends any other status.
 			later = true
 		case statusArea:
-			tail = append(tail, line)
+			// Claude's status rows are chrome and are not kept in the block, so
+			// no statusline text can change the stop's pool or reset.
 		case line == "" || ruleLine(line):
 			open = open && line == ""
 			gap = gap || line == ""
@@ -453,12 +455,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 				// a fragment such as insufficient_quota resembles OpenAI's error.
 				tail = append(tail, line)
 			} else if isStatus(line) {
-				// Output after a transcript usage row ("● Usage limit reached ·")
-				// still ends that stop when Claude's footer follows (hk 8475): the
-				// footer does not make the output above it chrome. A new transcript
-				// row after output is a new stop, as before.
-				keepLater := later && found && strings.HasPrefix(status, "●") && claudeUsage.MatchString(status) && claudeUsage.MatchString(line) && !strings.HasPrefix(line, "●")
-				status, tail, found, later, open = line, nil, true, keepLater, false
+				status, tail, found, later, open = line, nil, true, false, false
 				boxed = prevEdge
 				retry = ""
 				limitOpen, limitIndent = (devin.MatchString(line) || devinRequest.MatchString(line) || devinPaidAnchor.MatchString(line)) && !requestLimitComplete(line), indent
