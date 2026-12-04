@@ -1223,8 +1223,10 @@ The node sorts worktrees by path and returns `worktrees`, `total`, and
 `next_cursor`. Each row has `path`, `branch`, `head`, `detached`, and `status`.
 Status contains `dirty`, `untracked`, and `ignored`; `error` is present when
 status cannot be read. Dirty includes tracked changes and untracked entries.
-Ignored and untracked counts follow Git's porcelain output, including collapsed
-directories. Missing worktrees remain in the list with a status error.
+Untracked counts follow Git's porcelain output; the ignored count is the number
+of entries `git status --ignored` would print, with an ignored directory counted
+once rather than once per file below it. Missing worktrees remain in the list
+with a status error.
 
 If `common` does not exist or is not a Git directory (a main checkout with a
 `.git` entry, or a git directory with `HEAD` and `objects`), the node answers
@@ -1248,10 +1250,14 @@ Git's worktree list changes or the node restarts, start again without a cursor.
 The node may return fewer than `limit` rows to keep the result under 28 KiB.
 The `worktree.inspect` scope authorizes this operation on the same machines.
 Status uses Git with optional locks disabled and refuses symlinked paths.
-Each row has up to 500 ms for its path checks and Git status. Enumeration
-leaves a full budget for the first row. When the time remaining before the
-reply reserve is shorter than a full row budget, the node ends the page with
-a cursor at the next row. Use the cursor to continue.
+It reads dirty and untracked from `git status --porcelain=v2` and the ignored
+count from `git ls-files --others --ignored --exclude-standard --directory`,
+counting a listed ignored directory once even when ls-files also names files
+below it; that matches `git status --ignored`'s collapsed count. Each row has up
+to 2 s for its path checks and both Git probes. Enumeration leaves a full budget
+for the first row. When the time remaining before the reply reserve is shorter
+than a full row budget, the node ends the page with a cursor at the next row.
+Use the cursor to continue.
 
 `panewire node worktree-list --hub-url <url> --hub-token-env <env> --host <machine> --common <path> [--all]`
 prints one JSON object per worktree. Without `--all`, it prints the first page;
