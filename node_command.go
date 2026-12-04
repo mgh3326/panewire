@@ -1067,8 +1067,8 @@ type nodeCommandReply struct {
 }
 
 // nodeCommandRunBudget is the run deadline for op: a checkout pull fetches and
-// may run an install, and a checkout sweep removes every stale *-checkout
-// worktree, so both get longer budgets than the default.
+// may run an install, a checkout sweep removes stale checkouts, and a worktree
+// listing reserves time for its first status probe and reply.
 func nodeCommandRunBudget(op string) time.Duration {
 	if op == nodeCommandCheckoutPull {
 		return nodeCheckoutPullRunTimeout
@@ -1078,6 +1078,9 @@ func nodeCommandRunBudget(op string) time.Duration {
 	}
 	if op == nodeCommandHandoverSnapshot {
 		return nodeHandoverSnapshotRunTimeout + time.Second
+	}
+	if op == nodeCommandWorktreeList {
+		return nodeCommandRunTimeout + nodeWorktreeStatusBudget + nodeWorktreePageReplyBudget
 	}
 	return nodeCommandRunTimeout
 }

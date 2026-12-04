@@ -177,7 +177,7 @@ func TestNodeWorktreeListEnumerationDeadline(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(common, ".git"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), nodeWorktreePageReplyBudget+50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), nodeWorktreePageReplyBudget+nodeWorktreeStatusBudget+50*time.Millisecond)
 	defer cancel()
 	git := func(ctx context.Context, _ ...string) ([]byte, error) {
 		<-ctx.Done()

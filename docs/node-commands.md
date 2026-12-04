@@ -1240,7 +1240,7 @@ nodes to fall back to the generic `invalid_args` reply.
 For hubs advertising `worktree_list_failure_detail`, `herdr_failed` carries a
 one-line detail of at most 240 bytes. A Git exit reports `git worktree list`,
 the exit status and a fixed diagnosis when Git reports a recognized error. A
-page that runs out of time during enumeration or before its first row reports `deadline before first row`.
+page that runs out of time during enumeration reports `deadline before first row`.
 Other hubs receive the bare error code.
 
 A cursor is valid only for the same repository snapshot and node process. If
@@ -1248,8 +1248,10 @@ Git's worktree list changes or the node restarts, start again without a cursor.
 The node may return fewer than `limit` rows to keep the result under 28 KiB.
 The `worktree.inspect` scope authorizes this operation on the same machines.
 Status uses Git with optional locks disabled and refuses symlinked paths.
-Each status probe has up to 500 ms. The node may end a page early to reserve
-time for the reply. Use its cursor to continue.
+Each row has up to 500 ms for its path checks and Git status. Enumeration
+leaves a full budget for the first row. When the time remaining before the
+reply reserve is shorter than a full row budget, the node ends the page with
+a cursor at the next row. Use the cursor to continue.
 
 `panewire node worktree-list --hub-url <url> --hub-token-env <env> --host <machine> --common <path> [--all]`
 prints one JSON object per worktree. Without `--all`, it prints the first page;
