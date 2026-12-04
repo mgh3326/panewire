@@ -1333,7 +1333,7 @@ func escalateAuthorSubmission(old fleet.Submission, request hubEscalateAuthorReq
 		return fleet.Submission{}, err
 	}
 	next.Args = args
-	next.Brief = escalateAuthorBrief(old.Brief, request)
+	next.Brief = escalateAuthorBrief(old.Brief, request, args)
 	if old.Repository.Checkout != nil && (old.Repository.Checkout.Mode == "branch" || old.Repository.Checkout.Mode == fleet.HubCheckoutSuccessor) {
 		checkout := *old.Repository.Checkout
 		checkout.Sha = ""
@@ -1398,9 +1398,10 @@ func escalateAuthorArgs(old []string, request hubEscalateAuthorRequest, newJob s
 	if report := hubSpawnArg(old, "--report-relative"); strings.HasPrefix(report, request.Job+"/") {
 		set("--report-relative", newJob+strings.TrimPrefix(report, request.Job))
 	}
-	// An author spawned without a report gives a successor that has --parent-job
-	// and must still name one (hk 8305).
-	args = hubSpawnDefaultReport(args, newJob)
+	// The successor has --parent-job set to the author, so it must name a report
+	// under its own job. An author spawned with a report under its own parent's
+	// directory leaves one there after the rewrite above (hk 8305, hk 8449).
+	args = hubSpawnSuccessorReport(args, newJob)
 	// A pinned rung needs the containment an auto spawn did not have.
 	if !has("--containment") && !has("--operator-request") {
 		set("--containment", "hk:"+request.Task)
@@ -1413,8 +1414,17 @@ func escalateAuthorArgs(old []string, request hubEscalateAuthorRequest, newJob s
 // findings so far and the consult seat the hub resolved. The findings and the
 // consult line are kept whole; the original brief gives way if the whole would
 // pass the hub's brief bound.
-func escalateAuthorBrief(old string, request hubEscalateAuthorRequest) string {
-	tail := fmt.Sprintf("\n\n## Ladder step (round %d, %s)\n\nThis PR has not passed after %d review rounds. You replace job %s at a higher rung: %s@%s -> %s@%s. You run on the same worktree and branch; continue from the branch as it stands, do not start over.\n\nFindings so far (JSON: ref, severity, path, line, title, body):\n%s\n", request.Round, request.PR, request.Round, request.Job, request.FromProfile, firstNonempty(request.FromEffort, "default"), request.Profile, firstNonempty(request.Effort, "default"), request.Findings)
+func escalateAuthorBrief(old string, request hubEscalateAuthorRequest, args []string) string {
+	// The successor's report is the one its args name. The author's brief may
+	// name the author's own report path, so the tail says which path replaces
+	// it; it sits before the findings so a truncated tail keeps it (hk 8449).
+	reportLine := ""
+	if rel := hubSpawnArg(args, "--report-relative"); rel != "" {
+		reportLine = fmt.Sprintf("Write your report to the --report-relative path %s (relative to the node's jobs directory). It replaces any report path named earlier in this brief.\n\n", rel)
+	} else if abs := hubSpawnArg(args, "--report"); abs != "" {
+		reportLine = fmt.Sprintf("Write your report to the --report path %s. It replaces any report path named earlier in this brief.\n\n", abs)
+	}
+	tail := fmt.Sprintf("\n\n## Ladder step (round %d, %s)\n\nThis PR has not passed after %d review rounds. You replace job %s at a higher rung: %s@%s -> %s@%s. You run on the same worktree and branch; continue from the branch as it stands, do not start over.\n\n%sFindings so far (JSON: ref, severity, path, line, title, body):\n%s\n", request.Round, request.PR, request.Round, request.Job, request.FromProfile, firstNonempty(request.FromEffort, "default"), request.Profile, firstNonempty(request.Effort, "default"), reportLine, request.Findings)
 	if request.ConsultSeat != "" {
 		tail += "\nConsult seat: " + request.ConsultSeat + " (one grade above your seat, another family). Ask it for the root cause and give it every finding above.\n"
 	}
