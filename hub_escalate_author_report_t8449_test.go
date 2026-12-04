@@ -2,6 +2,7 @@ package panewire
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mgh3326/panewire/internal/fleet"
@@ -48,6 +49,34 @@ func TestEscalateAuthorSuccessorReportUnderGrandparentIsReplaced(t *testing.T) {
 				t.Fatalf("successor report-relative %q, want %q", spawn.ReportRelative, want)
 			}
 		})
+	}
+}
+
+// The author's brief names its own report path (P/x.md). The successor writes
+// its report elsewhere, so its brief must say which path replaces that one,
+// and the line must survive a brief cut to the bound (hk 8449 review r4800519921).
+func TestEscalateAuthorSuccessorBriefNamesItsReport(t *testing.T) {
+	const grandparent, job, successor = "pw-task-1", "pw-task-56", "pw-task-56-l1"
+	request := hubEscalateAuthorRequest{Task: "42", Job: job, PR: "o/r#1", Round: 5, Findings: "[]", Grade: "A", FromProfile: "auto", Profile: "sonnet", Effort: "xhigh", Step: "same_model_next_effort"}
+	wantLine := "Write your report to the --report-relative path " + successor + "/report.md (relative to the node's jobs directory). It replaces any report path named earlier in this brief."
+	old := escalateHolderRequest(job)
+	old.Args = append(withoutEscalateAuthorFlags(old.Args, "report", "report-relative", "parent-job"), "--parent-job", grandparent, "--report-relative", grandparent+"/x.md")
+	old.Brief = "Fix the thing. Write your report to " + grandparent + "/x.md."
+	next, err := escalateAuthorSubmission(old, request, successor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(next.Brief, wantLine) {
+		t.Fatalf("successor brief does not name its report:\n%s", next.Brief)
+	}
+	long := old
+	long.Brief = strings.Repeat("x", hubSpawnMaxBriefBytes)
+	next, err = escalateAuthorSubmission(long, request, successor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(next.Brief) > hubSpawnMaxBriefBytes || !strings.Contains(next.Brief, wantLine) {
+		t.Fatalf("truncated successor brief lost its report line (len %d)", len(next.Brief))
 	}
 }
 
