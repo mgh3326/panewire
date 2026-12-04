@@ -121,6 +121,9 @@ func (v *ledgerView) apply(ev Event) {
 	case "job.reaped":
 		v.Reaped = true
 	case "job.lost":
+		if boolean(p, "account_mark_only", false) {
+			return
+		}
 		v.Ended = ev.Kind
 		if hubCloseSettledLoss(ev) {
 			v.Settled, v.SettledMark = true, ev.name

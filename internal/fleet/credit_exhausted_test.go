@@ -425,7 +425,7 @@ func TestCreditPermanentPublishFailureDoesNotRearmUntilAccountIsKnown(t *testing
 	}
 }
 
-func TestCommandcodeCreditWithoutAccountKeepsWatcherRearmable(t *testing.T) {
+func TestCommandcodeCreditWithoutAccountPausesAndWaitsForRearm(t *testing.T) {
 	a, _, _, _ := quotaStopFixture(t, "implementer", "idle", "")
 	at := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
 	putEvent(t, a, "j", "job.spawned", map[string]any{"pane_id": "w:p1", "role": "implementer", "pool": "commandcode"})
@@ -436,8 +436,93 @@ func TestCommandcodeCreditWithoutAccountKeepsWatcherRearmable(t *testing.T) {
 	if err := a.rearmWatchers(func(string) error { starts++; return nil }, func(string) {}, true); err != nil {
 		t.Fatal(err)
 	}
+	if starts != 0 {
+		t.Fatalf("a pending Command Code stop without an account rearmed %d watchers, want 0", starts)
+	}
+	a.Config.Quota = map[string]any{"accounts": map[string]any{"commandcode": "0123456789abcdef"}}
+	if err := a.rearmWatchers(func(string) error { starts++; return nil }, func(string) {}, true); err != nil {
+		t.Fatal(err)
+	}
 	if starts != 1 {
-		t.Fatalf("a pending Command Code stop without an account rearmed %d watchers, want 1", starts)
+		t.Fatalf("a pending Command Code stop with a now-known account rearmed %d watchers, want 1", starts)
+	}
+}
+
+func TestSettledCommandcodeCreditWithoutAccountPausesAndExits(t *testing.T) {
+	a, _, _, _ := quotaStopFixture(t, "implementer", "idle", "")
+	at := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	putEvent(t, a, "j", "job.credit_rejection", map[string]any{"pool": "commandcode", "at": at})
+	putEvent(t, a, "j", "job.lost", map[string]any{"reason": hubCloseLostReason, "final": true})
+	a.Config.Quota = nil
+	sleeps := 0
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a.Sleep = func(context.Context, time.Duration) error {
+		sleeps++
+		cancel()
+		return context.Canceled
+	}
+	if err := a.watch(ctx, []string{"j"}); err != nil {
+		t.Fatal(err)
+	}
+	if sleeps != 0 {
+		t.Fatalf("settled missing-account watcher slept %d times, want immediate exit after pause", sleeps)
+	}
+	job, err := a.job("j")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop, ok := pendingCreditRejection(job)
+	if !ok || !creditPublicationPaused(job, stop) {
+		t.Fatal("settled missing-account rejection was not durably paused")
+	}
+}
+
+func TestCommandcodeMarkOnlyRelayIsDurableAndDoesNotEndJob(t *testing.T) {
+	a, _, _, _ := quotaStopFixture(t, "implementer", "idle", "")
+	at := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC)
+	stop := quotastop.Stop{Pool: "commandcode", AccountKey: "commandcode:0123456789abcdef", CreditExhaustedAt: at}
+	job, err := a.job("j")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.queueCommandcodeCreditMark(context.Background(), job, stop); err != nil {
+		t.Fatal(err)
+	}
+	job, err = a.job("j")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	for _, event := range job.Events {
+		if event.Kind == "job.lost" && boolean(event.Payload, "account_mark_only", false) {
+			count++
+			if str(event.Payload, "account_key") != stop.AccountKey || str(event.Payload, "credit_exhausted_at") != at.Format(time.RFC3339Nano) {
+				t.Fatalf("mark-only relay payload = %+v", event.Payload)
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("durable account mark relays = %d, want 1", count)
+	}
+	if got := viewLedger(job.Events).Ended; got != "" {
+		t.Fatalf("account mark-only relay ended local job as %q", got)
+	}
+	if err := a.queueCommandcodeCreditMark(context.Background(), job, stop); err != nil {
+		t.Fatal(err)
+	}
+	job, err = a.job("j")
+	if err != nil {
+		t.Fatal(err)
+	}
+	count = 0
+	for _, event := range job.Events {
+		if event.Kind == "job.lost" && boolean(event.Payload, "account_mark_only", false) {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("replaying mark helper wrote %d relays, want one", count)
 	}
 }
 
