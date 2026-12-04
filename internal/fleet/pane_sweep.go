@@ -194,7 +194,7 @@ const (
 
 // taskEndedStates are the hk task states that end a task when the record
 // carries no category.
-var taskEndedStates = []string{"merged", "deployed", "done", "dropped", "canceled"}
+var taskEndedStates = []string{"merged", "deployed", "done", "dropped", "canceled", "completed", "duplicate"}
 
 // Ended reports whether nobody works the task any more: hk's completed or
 // canceled category (merged, deployed, dropped, canceled), or, for a record

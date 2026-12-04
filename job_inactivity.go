@@ -69,6 +69,7 @@ type stallSafetyConfirmation struct {
 type stallSafetyTaskVerdict struct {
 	terminal bool
 	at       time.Time
+	orderAt  time.Time
 }
 
 type stallSafetyManager struct {
@@ -105,10 +106,11 @@ type stallSafetyManager struct {
 	// designLane receives every unrecognised stall (--stall-design-lane).
 	designLane string
 	// confirmMu guards the per-job hk verdicts and the pass's hk read budget.
-	confirmMu      sync.Mutex
-	confirmed      map[string]stallSafetyConfirmation
-	completedTasks map[string]stallSafetyTaskVerdict
-	confirmPass    int
+	confirmMu       sync.Mutex
+	confirmed       map[string]stallSafetyConfirmation
+	completedTasks  map[string]stallSafetyTaskVerdict
+	confirmPass     int
+	confirmRotation int
 }
 
 func (d *Daemon) initStallSafety() error {
@@ -446,13 +448,25 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 	}
 	m.confirmMu.Lock()
 	m.confirmPass = 0
+	rotation := 0
+	if len(agents) > 0 {
+		rotation = m.confirmRotation % len(agents)
+		m.confirmRotation = (rotation + 1) % len(agents)
+	}
 	m.confirmMu.Unlock()
+	if rotation > 0 {
+		rotated := make([]HerdrAgentState, 0, len(agents))
+		rotated = append(rotated, agents[rotation:]...)
+		rotated = append(rotated, agents[:rotation]...)
+		agents = rotated
+	}
 	agents = m.prioritizeCompletedTaskRefreshes(ctx, agents, now)
 	var old map[string]HubActiveJob
 	oldRead := false
 	for _, agent := range agents {
 		job, ok := m.lookup(ctx, agent.PaneID)
 		completedNewOrder := false
+		completedOrderAt := time.Time{}
 		if !ok {
 			// The pane may still host a job that started before the active
 			// window. Only hk can say it is still running; until it does, the
@@ -463,10 +477,11 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 			if completed, found, err := m.completedJob(ctx, agent.PaneID); err != nil {
 				continue
 			} else if found {
-				_, newOrder, _, err := m.completedTurnOrder(ctx, completed, agent.PaneID)
+				_, newOrder, orderAt, err := m.completedTurnOrder(ctx, completed, agent.PaneID)
 				if err == nil && newOrder {
 					job, ok = completed, true
 					completedNewOrder = true
+					completedOrderAt = orderAt
 				}
 			}
 			if ok {
@@ -487,7 +502,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 			continue
 		}
 		if completedNewOrder {
-			terminal, deferred := m.completedTask(ctx, job, now, false)
+			terminal, deferred := m.completedTask(ctx, job, now, completedOrderAt, false)
 			if terminal || deferred {
 				continue
 			}
@@ -542,7 +557,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 			continue
 		}
 		if completedNewOrder {
-			terminal, deferred := m.completedTask(ctx, job, now, true)
+			terminal, deferred := m.completedTask(ctx, job, now, orderAt, true)
 			if terminal || deferred {
 				continue
 			}
@@ -727,9 +742,8 @@ func (m *stallSafetyManager) drain(ctx context.Context, now time.Time) error {
 	return nil
 }
 
-// prioritizeCompletedTaskRefreshes moves jobs whose completed-order
-// examination is due and has a cached nonterminal task verdict ahead of other
-// scans that may use the shared hk read budget.
+// prioritizeCompletedTaskRefreshes moves due completed-order candidates that
+// need an hk verdict ahead of other scans that may use the shared read budget.
 func (m *stallSafetyManager) prioritizeCompletedTaskRefreshes(ctx context.Context, agents []HerdrAgentState, now time.Time) []HerdrAgentState {
 	priority := make(map[string]bool)
 	for _, agent := range agents {
@@ -747,7 +761,8 @@ func (m *stallSafetyManager) prioritizeCompletedTaskRefreshes(ctx context.Contex
 		m.confirmMu.Lock()
 		entry, cached := m.completedTasks[job.JobID]
 		m.confirmMu.Unlock()
-		if cached && !entry.terminal && now.After(orderAt.Add(m.limit)) {
+		needsRead := !cached || !entry.terminal || !entry.orderAt.Equal(orderAt)
+		if needsRead && now.After(orderAt.Add(m.limit)) {
 			priority[agent.PaneID] = true
 		}
 	}
@@ -762,13 +777,16 @@ func (m *stallSafetyManager) prioritizeCompletedTaskRefreshes(ctx context.Contex
 // terminal, and whether the caller must defer because this pass has no read
 // budget. A missing or unreadable record cannot suppress examination. Reads
 // share the per-pass budget with old-job vouching. A cached nonterminal verdict
-// is refreshed when the examination becomes due; cached terminal verdicts
-// remain reusable.
-func (m *stallSafetyManager) completedTask(ctx context.Context, job HubActiveJob, now time.Time, refreshDue bool) (terminal, deferred bool) {
+// is refreshed when the examination becomes due. Cached terminal verdicts
+// remain reusable for the same order and are rechecked when a new order arrives.
+func (m *stallSafetyManager) completedTask(ctx context.Context, job HubActiveJob, now, orderAt time.Time, refreshDue bool) (terminal, deferred bool) {
 	m.confirmMu.Lock()
-	if entry, ok := m.completedTasks[job.JobID]; ok && (entry.terminal || !refreshDue || entry.at.Equal(now)) {
-		m.confirmMu.Unlock()
-		return entry.terminal, false
+	if entry, ok := m.completedTasks[job.JobID]; ok {
+		sameOrder := entry.orderAt.Equal(orderAt)
+		if sameOrder && (entry.terminal || !refreshDue || entry.at.Equal(now)) {
+			m.confirmMu.Unlock()
+			return entry.terminal, false
+		}
 	}
 	if m.confirmPass >= stallSafetyConfirmPerPass {
 		m.confirmMu.Unlock()
@@ -794,7 +812,7 @@ func (m *stallSafetyManager) completedTask(ctx context.Context, job HubActiveJob
 		}
 	}
 	m.confirmMu.Lock()
-	m.completedTasks[job.JobID] = stallSafetyTaskVerdict{terminal: terminal, at: now}
+	m.completedTasks[job.JobID] = stallSafetyTaskVerdict{terminal: terminal, at: now, orderAt: orderAt}
 	m.confirmMu.Unlock()
 	return terminal, false
 }
