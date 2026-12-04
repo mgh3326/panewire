@@ -85,7 +85,7 @@ var (
 	claudeSelfContinue = regexp.MustCompile(`(?i)\bset to continue automatically\b`)
 	// usageClock reads a Claude usage-limit reset: "limit resets 9:10pm" on the
 	// footer row or "at 9:10pm" on the continue row. Host-local, no date.
-	usageClock = regexp.MustCompile(`(?i)\b(?:at|resets)\s+([0-9]{1,2}:[0-9]{2}\s*(?:AM|PM)?|[0-9]{1,2}\s*(?:AM|PM))(?:\s+(UTC|GMT|Z))?`)
+	usageClock = regexp.MustCompile(`(?i)\b(?:at|resets)\s+([0-9]{1,2}:[0-9]{2}\s*(?:AM|PM)?|[0-9]{1,2}\s*(?:AM|PM))(?:(?:\s+|\s*\(\s*)(UTC|GMT|Z)\b\)?)?`)
 	// codexSignal is codex's usage-limit sentence. The CLI renders the provider's
 	// own message, which spells the apostrophe U+2019 ("You’ve"; hk 4982, the
 	// 2026-11-16 codex stop), so both apostrophes are accepted.

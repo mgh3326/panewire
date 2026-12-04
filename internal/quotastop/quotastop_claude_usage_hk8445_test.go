@@ -154,3 +154,17 @@ func TestClassifyClaudeUsageLimitTranscriptRowWithTurnSummary(t *testing.T) {
 		t.Fatal("output after the turn summary was read as the usage stop")
 	}
 }
+
+// mergewake (hk 8445): a reset written with its zone in parentheses ("resets
+// 9pm (UTC)", the form the package fixtures use) is a UTC instant, not host
+// time. On a UTC+9 host 9pm UTC is 21:00 UTC, not 21:00 local.
+func TestClassifyClaudeUsageLimitParenthesisedZone(t *testing.T) {
+	local := time.FixedZone("KST", 9*3600)
+	now := time.Date(2026, 12, 4, 18, 26, 0, 0, local)
+	want := time.Date(2026, 12, 4, 21, 0, 0, 0, time.UTC)
+	screen := "  ⚠ Usage limit reached · limit resets 9pm (UTC) · clau.de/wrap-up\n" + claudeUsagePrompt
+	got, ok := ClassifyAgent(screen, "claude", now, local)
+	if !ok || !got.Reset.Equal(want) {
+		t.Fatalf("resets 9pm (UTC) on a UTC+9 host: ClassifyAgent = (%+v, %v), want reset %v", got, ok, want)
+	}
+}
