@@ -76,6 +76,13 @@ var (
 	// itself ("Continuing automatically at 9:10pm · Esc to cancel …"). It is
 	// chrome under a claudeUsage row only, and it marks AutoContinue.
 	claudeContinue = regexp.MustCompile(`(?im)^continuing automatically at\s+[0-9]{1,2}(?::[0-9]{2})?\s*(?:am|pm)?(?:\s*·|\s*$)`)
+	// claudeTurnSummary is the turn-summary row Claude draws after a turn ends
+	// on a usage limit ("✻ Crunched for 1m 30s · done 6:26 PM", hk 8445). It is
+	// chrome directly under a claudeUsage row; any later output still ends the stop.
+	claudeTurnSummary = regexp.MustCompile(`(?i)^[✻✢✳✶✽*·]\s+\S+\s+for\s+[0-9hms\s]+·\s+done\s+[0-9:]+\s*(?:am|pm)?$`)
+	// claudeSelfContinue is the transcript row's own promise that Claude
+	// continues at the reset ("set to continue automatically at 9:10pm").
+	claudeSelfContinue = regexp.MustCompile(`(?i)\bset to continue automatically\b`)
 	// usageClock reads a Claude usage-limit reset: "limit resets 9:10pm" on the
 	// footer row or "at 9:10pm" on the continue row. Host-local, no date.
 	usageClock = regexp.MustCompile(`(?i)\b(?:at|resets)\s+([0-9]{1,2}:[0-9]{2}\s*(?:AM|PM)?|[0-9]{1,2}\s*(?:AM|PM))(?:\s+(UTC|GMT|Z))?`)
@@ -179,7 +186,7 @@ func classifyStatus(screen string, now time.Time, local *time.Location) (Stop, b
 	case claudeUsage.MatchString(screen):
 		out.Pool = "claude"
 		usage = true
-		out.AutoContinue = claudeContinue.MatchString(screen)
+		out.AutoContinue = claudeContinue.MatchString(screen) || claudeSelfContinue.MatchString(screen)
 	case creditAnthropic.MatchString(screen):
 		// The provider's own rejection is a stop on the pool it names (hk 4982).
 		out.Pool = "anthropic-api"
@@ -456,7 +463,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 				// harness's chrome, not output: the rejection stays the last
 				// activity.
 				tail = append(tail, line)
-			} else if found && claudeUsage.MatchString(status) && claudeContinue.MatchString(line) {
+			} else if found && claudeUsage.MatchString(status) && (claudeContinue.MatchString(line) || claudeTurnSummary.MatchString(line)) {
 				// Claude's footer under its usage-limit row: it says the pane
 				// continues at the reset by itself (hk 8445). Chrome, not output.
 				tail = append(tail, line)

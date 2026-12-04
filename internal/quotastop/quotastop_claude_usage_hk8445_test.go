@@ -135,3 +135,22 @@ func TestClassifyClaudeUsageLimitOnTheHourReset(t *testing.T) {
 		}
 	}
 }
+
+// mergewake (hk 8445, od-ab9cae1587): the transcript row alone, followed by
+// Claude's turn-summary row, is the usage stop. The summary is chrome; output
+// after it is not. The transcript row's own "set to continue automatically"
+// marks AutoContinue, so a resume is still never typed into it.
+func TestClassifyClaudeUsageLimitTranscriptRowWithTurnSummary(t *testing.T) {
+	local := time.FixedZone("KST", 9*3600)
+	now := time.Date(2026, 12, 4, 18, 26, 0, 0, local)
+	want := time.Date(2026, 12, 4, 21, 10, 0, 0, local).UTC()
+	const transcript = "● Usage limit reached · set to continue automatically at 9:10pm\n✻ Crunched for 1m 30s · done 6:26 PM\n"
+
+	got, ok := ClassifyAgent(transcript+claudeUsagePrompt, "claude", now, local)
+	if !ok || got.Pool != "claude" || !got.Reset.Equal(want) || !got.AutoContinue {
+		t.Fatalf("transcript and summary: ClassifyAgent = (%+v, %v), want a claude AutoContinue stop reset %v", got, ok, want)
+	}
+	if _, ok := ClassifyAgent(transcript+"I completed the review.\n"+claudeUsagePrompt, "claude", now, local); ok {
+		t.Fatal("output after the turn summary was read as the usage stop")
+	}
+}
