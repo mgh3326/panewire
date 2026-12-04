@@ -168,10 +168,12 @@ func (h *HubServer) handOffAccountCreditStopped(ctx context.Context, task hubSpa
 		h.logger.Warn("account credit hand-off skipped while draining grant rows", "job", task.Job, "account", exhaustion.Account)
 		return false
 	}
+	at := h.now().UTC()
 	event := hubJobEventPayload{
-		JobID:     task.Job,
-		Epoch:     1,
-		Reason:    fmt.Sprintf("quota_stop pool=%s account=%s", exhaustion.Pool, exhaustion.Account),
+		JobID: task.Job,
+		Epoch: 1,
+		Reason: fmt.Sprintf("quota_stop pool=%s account=%s at=%d credit_exhausted_at=%s",
+			exhaustion.Pool, exhaustion.Account, at.Unix(), at.Format(time.RFC3339Nano)),
 		OwnerLane: task.Owner,
 		Host:      machine,
 	}

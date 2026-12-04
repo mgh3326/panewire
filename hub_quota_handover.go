@@ -90,9 +90,14 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 	if id := hkRecordTaskID(record); id != "" {
 		taskID = id
 	}
-	// The stop's own band is the pool the successor leaves; an account-scoped
-	// stop leaves only the account (handoverExclude).
-	exhaustion.Pool, exhaustion.Account = pool, quotaStopReasonAccount(event.Reason)
+	// A Command Code credit stop is account-scoped using the hub's placement
+	// outcome, never an account key supplied by the node.
+	exhaustion.Pool = pool
+	if stopPool, _ := quotaStopReasonFields(event.Reason); stopPool == "commandcode" {
+		if _, creditStop := quotaStopReasonValidatedCreditExhaustedAt(event.Reason, h.now()); creditStop {
+			exhaustion.Account = holder.Outcome.AccountKey
+		}
+	}
 	if stopPool, _ := quotaStopReasonFields(event.Reason); stopPool != "" && spawnargs.ValuePattern.MatchString(stopPool) {
 		exhaustion.Band = fleet.BandKey(stopPool)
 	}

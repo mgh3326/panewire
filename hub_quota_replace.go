@@ -81,6 +81,7 @@ func quotaPaneStopped(status string, fenced bool) bool {
 const quotaReplaceMax = 2
 
 var quotaReplaceChain = regexp.MustCompile(`(-q[0-9]+)+$`)
+var quotaAccountCreditKey = regexp.MustCompile(`^commandcode:[0-9a-f]{16}$`)
 
 // quotaReplacementJob names the successor of old: "<old>-q<n>" (shortened to
 // herdr's agent name limit by successorName), where n counts the replacements
@@ -440,6 +441,19 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	if holder.Status != "succeeded" || spawnHolderHost(holder) != machine {
 		return skip("holder_state", "status", holder.Status)
 	}
+	account := ""
+	stopPool, _ := quotaStopReasonFields(event.Reason)
+	if at, creditStop := quotaStopReasonValidatedCreditExhaustedAt(event.Reason, h.now()); stopPool == "commandcode" && creditStop {
+		account = holder.Outcome.AccountKey
+		if account != "" {
+			if !quotaAccountCreditKey.MatchString(account) {
+				return retryLater("invalid_account_key")
+			}
+			if err := h.markAccountCreditExhausted("commandcode", account, at); err != nil {
+				return retryLater("account_credit_mark_unavailable", "error", err.Error())
+			}
+		}
+	}
 	if guarded {
 		// The job's lock is held through the hand-over: it serializes overlapping
 		// deliveries of one announcement.
@@ -493,7 +507,7 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	if stopPool, _ := quotaStopReasonFields(event.Reason); stopPool != "" && spawnargs.ValuePattern.MatchString(stopPool) {
 		exclude = fleet.BandKey(stopPool)
 	}
-	if quotaStopReasonAccount(event.Reason) != "" {
+	if account != "" {
 		// An account-scoped stop says one account ran out, not the pool: the
 		// successor must be able to take the pool's other accounts, and the
 		// durable account mark keeps it off the spent one (hk 5138).

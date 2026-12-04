@@ -62,26 +62,58 @@ func quotaStopReasonAt(reason string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// quotaStopReasonAccount returns the account a quota_stop reason names
-// ("quota_stop pool=<p> account=<key>"), or "" when it names none. A
-// commandcode credit stop is scoped to one account, so its successor excludes
-// no pool: the account mark keeps it off the spent account while the pool's
-// other accounts stay placeable (hk 5138).
-func quotaStopReasonAccount(reason string) string {
+// quotaStopReasonCreditExhaustedAt returns the timestamp of a provider credit
+// rejection carried by a quota-stop handoff.
+func quotaStopReasonCreditExhaustedAt(reason string) (time.Time, bool) {
 	for _, field := range strings.Fields(reason) {
-		if account, ok := strings.CutPrefix(field, "account="); ok {
-			return account
+		if value, ok := strings.CutPrefix(field, "credit_exhausted_at="); ok {
+			at, err := time.Parse(time.RFC3339Nano, value)
+			return at.UTC(), err == nil
 		}
 	}
-	return ""
+	return time.Time{}, false
+}
+
+const quotaStopCreditTimestampSkew = 5 * time.Minute
+
+// quotaStopReasonValidatedCreditExhaustedAt accepts a relayed provider time
+// when it agrees with the stop announcement, is not too far in the future,
+// and is still within the durable account mark's lifetime. Relays may be
+// delayed, so age alone does not invalidate a timestamp until that lifetime
+// expires. Small future clock skew is clamped to hub time.
+func quotaStopReasonValidatedCreditExhaustedAt(reason string, now time.Time) (time.Time, bool) {
+	creditAt, ok := quotaStopReasonCreditExhaustedAt(reason)
+	if !ok {
+		return time.Time{}, false
+	}
+	announcedAt, ok := quotaStopReasonAt(reason)
+	if !ok || !withinTimeSkew(creditAt, announcedAt, quotaStopCreditTimestampSkew) ||
+		creditAt.After(now.Add(quotaStopCreditTimestampSkew)) || announcedAt.After(now.Add(quotaStopCreditTimestampSkew)) ||
+		!now.Before(creditAt.Add(fleet.AccountCreditMarkTTL)) || !now.Before(announcedAt.Add(fleet.AccountCreditMarkTTL)) {
+		return time.Time{}, false
+	}
+	if creditAt.After(now) {
+		creditAt = now
+	}
+	return creditAt.UTC(), true
+}
+
+func withinTimeSkew(a, b time.Time, skew time.Duration) bool {
+	return !a.Before(b.Add(-skew)) && !a.After(b.Add(skew))
 }
 
 // Pool cooling is held in hub memory and is lost on hub restart.
 func (h *HubServer) observePoolCooling(reason string, now time.Time) bool {
-	pool, reset := quotaStopReasonFields(reason)
+	pool, _ := quotaStopReasonFields(reason)
+	if pool == "commandcode" {
+		if _, creditStop := quotaStopReasonValidatedCreditExhaustedAt(reason, now); creditStop {
+			return false
+		}
+	}
 	if pool == "" {
 		return false
 	}
+	_, reset := quotaStopReasonFields(reason)
 	// A stop of the catalog pool devin is a paid-band stop: the SWE-2 free
 	// rungs draw on the free band and cool apart under their own key, so the
 	// paid stop holds only the paid band (fleet.BandKey, hk 4582).

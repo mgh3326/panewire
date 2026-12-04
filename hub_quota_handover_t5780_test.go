@@ -3,6 +3,8 @@ package panewire
 import (
 	"context"
 	"encoding/json"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -152,6 +154,154 @@ func TestAnnouncedImplementerScreenStopIsHandedOverThroughTheGuardedPath_t5780(t
 		if relay.Kind == "job.lost" {
 			t.Fatalf("the announced stop was filed as a loss for its owner: %+v", relay)
 		}
+	}
+}
+
+func TestAnnouncedCommandcodeCreditMarksAccountBeforeReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		account        string
+		creditOffset   time.Duration
+		expectMark     bool
+		expectClamp    bool
+		expectPoolCool bool
+	}{
+		{name: "hub placement account", account: "commandcode:0123456789abcdef", creditOffset: -time.Minute, expectMark: true},
+		{name: "small future skew is clamped", account: "commandcode:0123456789abcdef", creditOffset: 2 * time.Minute, expectMark: true, expectClamp: true},
+		{name: "future credit time is rejected", account: "commandcode:0123456789abcdef", creditOffset: 24 * time.Hour, expectPoolCool: true},
+		{name: "stale credit time is rejected", account: "commandcode:0123456789abcdef", creditOffset: -48 * time.Hour, expectPoolCool: true},
+		{name: "missing account", creditOffset: -time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const job = "pw-commandcode-credit-stop"
+			f := newQuotaReplaceFixture(t, "reviewer", job)
+			if tc.account != "" {
+				setQuotaHolderAccountKey(t, f, tc.account)
+			}
+			now := f.hub.now()
+			at := now.Add(tc.creditOffset).UTC().Format(time.RFC3339Nano)
+			event := relayedQuotaStop(job, "commandcode")
+			event.EventID = "cc-credit-stop"
+			event.Reason += " at=" + strconv.FormatInt(now.Unix(), 10) + " credit_exhausted_at=" + at
+			done := make(chan quotaReplaceResult, 1)
+			go func() {
+				next, ok := f.hub.replaceQuotaStoppedAck(t.Context(), "machine-a", event, nil, nil)
+				done <- quotaReplaceResult{next, ok}
+			}()
+			f.serveCommands(t, 1)
+			if tc.expectMark && !f.hub.accountCreditMarkHeld(tc.account, f.hub.now()) {
+				t.Fatal("the hub placement account was not marked before replacement started")
+			}
+			if tc.account != "" && !tc.expectMark && f.hub.accountCreditMarkHeld(tc.account, f.hub.now()) {
+				t.Fatal("an out-of-window credit timestamp marked the account")
+			}
+			if tc.expectClamp {
+				f.hub.mu.Lock()
+				marked := f.hub.accountCreditMarks[tc.account].Marked
+				f.hub.mu.Unlock()
+				if marked.After(now.Add(time.Second)) {
+					t.Fatalf("future-skewed account mark was not clamped: %s > %s", marked, now)
+				}
+			}
+			if cooled := f.hub.observePoolCooling(event.Reason, f.hub.now()); cooled != tc.expectPoolCool {
+				t.Fatalf("pool cooling=%t, want %t", cooled, tc.expectPoolCool)
+			}
+			f.serveCommands(t, 2)
+			var successor hubSpawnTask
+			eventually(t, 2*time.Second, "the Command Code successor to be claimed", func() bool {
+				var err error
+				successor, err = f.hub.inbox.store.latestSpawnForJob(t.Context(), job+"-q1")
+				return err == nil
+			})
+			if _, err := f.hub.inbox.store.completeSpawn(t.Context(), successor, hubSpawnOutcome{RC: 0, Stage: "done", Host: quotaPlaced, Pane: "w9:p1", Profile: "sonnet"}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			f.serveCommands(t, 1)
+			select {
+			case result := <-done:
+				if !result.ok || result.job != job+"-q1" {
+					t.Fatalf("replacement = %+v", result)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("the replacement did not finish")
+			}
+			if tc.expectMark && !f.hub.accountCreditMarkHeld(tc.account, f.hub.now()) {
+				t.Fatal("the hub placement account was not durably marked")
+			}
+			successor, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), job+"-q1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.account == "" {
+				if !slices.Contains(successor.Request.Args, "--exclude-pool") || !slices.Contains(successor.Request.Args, "commandcode") {
+					t.Fatalf("successor with unknown account does not exclude Command Code: %v", successor.Request.Args)
+				}
+			} else if tc.expectPoolCool && (!slices.Contains(successor.Request.Args, "--exclude-pool") || !slices.Contains(successor.Request.Args, "commandcode")) {
+				t.Fatalf("successor with rejected timestamp does not exclude Command Code: %v", successor.Request.Args)
+			} else if tc.expectMark && slices.Contains(successor.Request.Args, "--exclude-pool") {
+				t.Fatalf("successor excludes the healthy Command Code pool: %v", successor.Request.Args)
+			}
+		})
+	}
+}
+
+func TestAnnouncedImplementerRejectsOutOfWindowCommandcodeCreditTime(t *testing.T) {
+	const job = "pw-commandcode-guarded-credit-stop"
+	f := announcedFixture(t, job)
+	account := "commandcode:0123456789abcdef"
+	setQuotaHolderAccountKey(t, f, account)
+	now := f.hub.now()
+	event := stopEvent(job, "cc-guarded-credit-stop")
+	event.Reason = "quota_stop pool=commandcode seq=7 at=" + strconv.FormatInt(now.Unix(), 10) +
+		" credit_exhausted_at=" + now.Add(24*time.Hour).UTC().Format(time.RFC3339Nano)
+	settled, filed := deliver(t, f, event, func() {
+		answerHandoverCheck(t, f, handoverReadReply(job))
+	})
+	if settled != 1 || filed != 0 {
+		t.Fatalf("settled=%d filed=%d, want the guarded hand-over to settle", settled, filed)
+	}
+	if f.hub.accountCreditMarkHeld(account, f.hub.now()) {
+		t.Fatal("the future timestamp marked the Command Code account")
+	}
+	handover := readOnlyPoolAction(t, f.hub).Data.Handover
+	if handover == nil || hubSpawnArg(handover.Successor.Args, "--exclude-pool") != "commandcode" {
+		t.Fatalf("guarded successor does not exclude Command Code after rejecting the timestamp: %+v", handover)
+	}
+}
+
+func TestAnnouncedImplementerAcceptsDelayedCommandcodeCreditTime(t *testing.T) {
+	const job = "pw-commandcode-delayed-credit-stop"
+	f := announcedFixture(t, job)
+	account := "commandcode:0123456789abcdef"
+	setQuotaHolderAccountKey(t, f, account)
+	observedAt := f.hub.now().Add(-6 * time.Minute)
+	event := stopEvent(job, "cc-delayed-credit-stop")
+	event.Reason = "quota_stop pool=commandcode seq=7 at=" + strconv.FormatInt(observedAt.Unix(), 10) +
+		" credit_exhausted_at=" + observedAt.UTC().Format(time.RFC3339Nano)
+	settled, filed := deliver(t, f, event, func() {
+		answerHandoverCheck(t, f, handoverReadReply(job))
+	})
+	if settled != 1 || filed != 0 {
+		t.Fatalf("settled=%d filed=%d, want the guarded hand-over to settle", settled, filed)
+	}
+	if !f.hub.accountCreditMarkHeld(account, f.hub.now()) {
+		t.Fatal("the delayed credit rejection did not mark the hub placement account")
+	}
+	handover := readOnlyPoolAction(t, f.hub).Data.Handover
+	if handover == nil || hubSpawnArg(handover.Successor.Args, "--exclude-pool") != "" {
+		t.Fatalf("delayed account-scoped successor excludes a pool: %+v", handover)
+	}
+}
+
+func setQuotaHolderAccountKey(t *testing.T, f *quotaReplaceFixture, account string) {
+	t.Helper()
+	f.holder.Outcome.AccountKey = account
+	raw, err := json.Marshal(f.holder.Outcome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.hub.inbox.store.db.ExecContext(t.Context(), "UPDATE spawn_operations SET result=? WHERE request_id=? AND attempt=?", string(raw), f.holder.Request.RequestID, f.holder.Attempt); err != nil {
+		t.Fatal(err)
 	}
 }
 

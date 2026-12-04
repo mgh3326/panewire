@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Stop is evidence from a single visible screen, not proof that sending
@@ -77,14 +78,14 @@ var (
 	// insufficient_quota / "You exceeded your current quota" (the errors
 	// credit_rejection.go reads from a session).
 	creditAnthropic = regexp.MustCompile(`(?i)credit balance is too low`)
-	creditOpenAI    = regexp.MustCompile(`(?i)insufficient_quota|exceeded your current quota`)
+	creditOpenAI    = regexp.MustCompile(`(?i)^(?:(?:⏺\s*)?(?:(?:api )?error:\s*)?429\b.*(?:insufficient_quota|exceeded your current quota)|(?:error:\s*)?you exceeded your current quota)`)
 	// creditCommandcode is the Command Code provider's rejection as omp renders
-	// it as the status row ("400 You have insufficient credits to make this
-	// request. Please purchase more credits to continue using the service.
-	// (type=invalid_request_error", hk 5138). It anchors on the rendered error
-	// row — the status, omp's "API Error:" prefix and the "⏺" mark — never on
-	// the sentence anywhere in ordinary output, and never on a bare "400".
-	creditCommandcode = regexp.MustCompile(`(?i)^(?:⏺\s*)?(?:api error:\s*)?400\s+you have insufficient credits to make this request`)
+	// it as an error row. It anchors on the status and omp's error prefixes,
+	// never on the sentence anywhere in ordinary output. The sentence itself
+	// may wrap, so creditCommandcodeRowStart also gates its continuation.
+	creditCommandcode         = regexp.MustCompile(`(?i)^(?:⏺\s*)?(?:api error:\s*)?(?:(?:original )?error:\s*)?(?:400|429)\s+you have insufficient credits to make this request`)
+	creditCommandcodeHeadFlat = regexp.MustCompile(`(?i)^(?:⏺)?(?:apierror:)?(?:(?:original)?error:)?(?:400|429)`)
+	creditCommandcodeRowStart = regexp.MustCompile(`(?i)^(?:⏺\s*)?(?:api error:\s*)?(?:(?:original )?error:\s*)?(?:400|429)\b`)
 	// limitCommandcode is the Command Code provider's window limit as omp
 	// renders it as the error row ("Error: 429 You've reached your 5-hour usage
 	// limit for your plan. Your limit resets at 2026-11-18T08:31:56.856Z. Please
@@ -161,11 +162,14 @@ func classifyStatus(screen string, now time.Time, local *time.Location) (Stop, b
 		// The provider's own rejection is a stop on the pool it names (hk 4982).
 		out.Pool = "anthropic-api"
 		out.CreditExhaustedAt = now.UTC()
+	case creditCommandcode.MatchString(screen):
+		if !creditCommandcodeComplete(screen) {
+			return out, false
+		}
+		out.Pool = "commandcode"
+		out.CreditExhaustedAt = now.UTC()
 	case creditOpenAI.MatchString(screen):
 		out.Pool = "openai-api"
-		out.CreditExhaustedAt = now.UTC()
-	case creditCommandcode.MatchString(screen):
-		out.Pool = "commandcode"
 		out.CreditExhaustedAt = now.UTC()
 	case limitCommandcodeFull(screen):
 		// A window limit, not a dialog: its "upgrade your plan" text is not a
@@ -376,7 +380,23 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 			open, gap = true, false
 		default:
 			line = strings.TrimLeft(line, statusPrefixes)
-			if isStatus(line) {
+			if found && creditCommandcodeRow(status) && !creditCommandcodeComplete(status) && creditCommandcodeWrapContinues(status, line) {
+				// The Command Code error can wrap at any row boundary, including
+				// inside its provider type suffix. Continue only while the joined
+				// text remains a prefix of a complete provider error.
+				status += " " + line
+				tail = nil
+			} else if found && creditCommandcodeRow(status) && !creditCommandcodeComplete(status) && !isStatus(line) {
+				// An invalid continuation closes this candidate. Do not reinterpret
+				// a trailing insufficient_quota fragment as a new OpenAI error.
+				later = true
+			} else if found && creditCommandcodeComplete(status) && ompModelFooterRow(line) {
+				tail = append(tail, line)
+			} else if found && creditCommandcodeComplete(status) && creditCommandcodeContinuationRow(line) {
+				// Keep omp's known wrapped error tail with the status row even if
+				// a fragment such as insufficient_quota resembles OpenAI's error.
+				tail = append(tail, line)
+			} else if isStatus(line) {
 				status, tail, found, later, open = line, nil, true, false, false
 				retry = ""
 				limitOpen, limitIndent = (devin.MatchString(line) || devinRequest.MatchString(line) || devinPaidAnchor.MatchString(line)) && !requestLimitComplete(line), indent
@@ -476,8 +496,11 @@ func CreditExhausted(screen string) (string, bool) {
 	for _, provider := range []struct {
 		pool string
 		line *regexp.Regexp
-	}{{"anthropic-api", creditAnthropic}, {"openai-api", creditOpenAI}, {"commandcode", creditCommandcode}} {
+	}{{"anthropic-api", creditAnthropic}, {"commandcode", creditCommandcode}, {"openai-api", creditOpenAI}} {
 		if provider.line.MatchString(line) {
+			if provider.pool == "commandcode" && !creditCommandcodeComplete(line) {
+				return "", false
+			}
 			return provider.pool, true
 		}
 	}
@@ -487,7 +510,93 @@ func CreditExhausted(screen string) (string, bool) {
 // creditRow reports a row that is a provider credit-exhausted rejection.
 func creditRow(line string) bool {
 	line = strings.TrimLeft(line, statusPrefixes)
-	return creditAnthropic.MatchString(line) || creditOpenAI.MatchString(line) || creditCommandcode.MatchString(line)
+	return creditAnthropic.MatchString(line) || creditOpenAI.MatchString(line) || creditCommandcodeRow(line)
+}
+
+func creditCommandcodeRow(line string) bool {
+	if !creditCommandcodeRowStart.MatchString(line) {
+		return false
+	}
+	return creditCommandcodePrefix(line) || creditCommandcode400.MatchString(line)
+}
+
+func creditCommandcodeComplete(text string) bool {
+	text, _, _ = strings.Cut(text, "\n")
+	if !creditCommandcode.MatchString(text) {
+		return false
+	}
+	if creditCommandcode400.MatchString(text) {
+		return true
+	}
+	flat := creditCommandcodeFlat(text)
+	if flat == "youhaveinsufficientcreditstomakethisrequest" {
+		// The earlier Command Code 400 renderer ended at this sentence.
+		return true
+	}
+	if flat == "youhaveinsufficientcreditstomakethisrequest.pleasepurchasemorecreditstocontinueusingtheservice.(type=invalid_request_error" || flat == "youhaveinsufficientcreditstomakethisrequest.(type=invalid_request_error" {
+		// Captured 400 screens end their row after the type name, before the
+		// closing parenthesis. Keep that existing rendered form readable.
+		return true
+	}
+	for _, message := range creditCommandcodeMessages {
+		if flat == message {
+			return true
+		}
+	}
+	return false
+}
+
+func ompModelFooterRow(line string) bool {
+	var model string
+	for _, glyph := range []string{"○", "◔", "◑", "◒", "◕", "◉", "⬢"} {
+		if rest, ok := strings.CutPrefix(line, glyph+" "); ok {
+			model = strings.TrimSpace(rest)
+			break
+		}
+	}
+	if model == "" {
+		return false
+	}
+	model, _, _ = strings.Cut(model, " > ")
+	for _, token := range strings.Fields(model) {
+		if hasModelVersion(token) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasModelVersion(word string) bool {
+	hasLetter := strings.IndexFunc(word, unicode.IsLetter) >= 0
+	hasDigit := strings.IndexFunc(word, func(r rune) bool { return r >= '0' && r <= '9' }) >= 0
+	return hasLetter && hasDigit
+}
+
+var creditCommandcode400 = regexp.MustCompile(`(?i)^(?:⏺\s*)?(?:api error:\s*)?(?:(?:original )?error:\s*)?400\s+you have insufficient credits to make this request`)
+
+func creditCommandcodePrefix(text string) bool {
+	flat := creditCommandcodeFlat(text)
+	if flat == "" {
+		return false
+	}
+	for _, message := range creditCommandcodeMessages {
+		if strings.HasPrefix(message, flat) {
+			return true
+		}
+	}
+	return false
+}
+
+func creditCommandcodeFlat(text string) string {
+	text = strings.ToLower(strings.Join(strings.Fields(text), ""))
+	return creditCommandcodeHeadFlat.ReplaceAllString(text, "")
+}
+
+var creditCommandcodeMessages = []string{
+	"youhaveinsufficientcreditstomakethisrequest.pleasepurchasemorecreditstocontinueusingtheservice.(type=invalid_request_error)",
+	"youhaveinsufficientcreditstomakethisrequest.(type=invalid_request_error",
+	"youhaveinsufficientcreditstomakethisrequest.pleasepurchasemorecreditstocontinueusingtheservice.(type=rate_limit_errorparam=insufficient_quota)",
+	"youhaveinsufficientcreditstomakethisrequest.(type=rate_limit_errorparam=insufficient_quota)",
 }
 
 // creditDiagnosticRow reports omp's diagnostic line under a provider
@@ -506,6 +615,14 @@ func creditContinuationRow(line string) bool {
 	line = strings.TrimLeft(line, statusPrefixes)
 	lower := strings.ToLower(line)
 	return strings.HasPrefix(lower, "(type=") || strings.HasPrefix(lower, "please purchase more credits") || strings.HasPrefix(lower, "purchase more credits")
+}
+
+func creditCommandcodeContinuationRow(line string) bool {
+	return creditContinuationRow(line) || strings.HasPrefix(strings.ToLower(strings.TrimLeft(line, statusPrefixes)), "using the service")
+}
+
+func creditCommandcodeWrapContinues(status, line string) bool {
+	return creditCommandcodePrefix(status + " " + line)
 }
 
 // limitRetryRow reports the first row of omp's retry notice under a

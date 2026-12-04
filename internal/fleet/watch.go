@@ -312,7 +312,10 @@ func (a *App) watch(ctx context.Context, args []string) error {
 				creditAttempts++
 				a.warn("credit rejection publication failed (attempt %d): %v", creditAttempts, err)
 				if errors.Is(err, errCreditAccountMismatch) || errors.Is(err, errCreditAccountUnidentifiable) || creditAttempts >= 3 {
-					return a.pauseCreditPublication(ctx, j, credit, err)
+					if pauseErr := a.pauseCreditPublication(ctx, j, credit, err); pauseErr != nil {
+						return pauseErr
+					}
+					return nil
 				}
 				if err := a.Sleep(ctx, 5*time.Second); err != nil {
 					return err
@@ -418,7 +421,10 @@ func (a *App) watch(ctx context.Context, args []string) error {
 				creditAttempts++
 				a.warn("credit rejection publication failed (attempt %d): %v", creditAttempts, err)
 				if errors.Is(err, errCreditAccountMismatch) || errors.Is(err, errCreditAccountUnidentifiable) || creditAttempts >= 3 {
-					return a.pauseCreditPublication(ctx, j, credit, err)
+					if pauseErr := a.pauseCreditPublication(ctx, j, credit, err); pauseErr != nil {
+						return pauseErr
+					}
+					return nil
 				}
 				if err := a.Sleep(ctx, 5*time.Second); err != nil {
 					return err

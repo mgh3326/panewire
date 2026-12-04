@@ -254,6 +254,32 @@ func TestOmpCreditOpenAIProviderError(t *testing.T) {
 	}
 }
 
+func TestOmpCreditCommandcodeInsufficientQuotaHK8423(t *testing.T) {
+	a := testApp(t)
+	dir := filepath.Join(a.Home, ".omp", "agent", "sessions", "test")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "session.jsonl")
+	header := `{"type":"session","cwd":"/tmp/project"}` + "\n"
+	rejection := `{"type":"message","timestamp":"2026-12-04T06:50:00Z","message":{"role":"assistant","stopReason":"error","errorStatus":429,"provider":"openai","errorMessage":"429 {\"error\":{\"type\":\"rate_limit_error\",\"param\":\"insufficient_quota\",\"message\":\"You have insufficient credits to make this request\"}}"}}` + "\n"
+	if err := os.WriteFile(path, []byte(header+rejection), 0600); err != nil {
+		t.Fatal(err)
+	}
+	job := Job{Receipt: map[string]any{"pool": "commandcode", "cwd": "/tmp/project", "harness_session": map[string]any{"kind": "omp", "id": path}}}
+	if _, ok := ompCreditStop(a.Home, job); ok {
+		t.Fatal("ompCreditStop recognized a Command Code rejection outside its pool-scoped contract")
+	}
+}
+
+func TestPendingCommandcodeCreditRejectionUsesQuotaStopPath(t *testing.T) {
+	at := time.Date(2026, 12, 4, 6, 50, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	job := Job{Events: []Event{{Kind: "job.credit_rejection", Payload: map[string]any{"pool": "commandcode", "at": at}}}}
+	if stop, ok := pendingCreditRejection(job); ok {
+		t.Fatalf("pending credit rejection = (%+v, true), want legacy Command Code record ignored", stop)
+	}
+}
+
 func TestOmpCreditSessionID(t *testing.T) {
 	a := testApp(t)
 	dir := filepath.Join(a.Home, ".omp", "agent", "sessions", "test")

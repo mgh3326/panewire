@@ -351,6 +351,9 @@ func appendHubJobRelayEvents(events []hubScannedRelayEvent, jobsDir string, job 
 				// close with it (hk 5690).
 				reason += " seq=" + strconv.FormatInt(event.Payload.StateChangeSeq, 10)
 			}
+			if event.Payload.CreditExhaustedAt != "" {
+				reason += " credit_exhausted_at=" + event.Payload.CreditExhaustedAt
+			}
 		}
 		// The event file name is the job event's durable identity: it is
 		// unique per emission, stable across node restarts, and shared by
@@ -473,29 +476,30 @@ type hubInboxEvent struct {
 	// Notice is an info lane.event's job notice (hk 5454), written by panewire emit --notice-job.
 	Notice  *ownerInfoNotice `json:"notice,omitempty"`
 	Payload struct {
-		OwnerEpoch     uint64 `json:"owner_epoch,omitempty"`
-		Late           bool   `json:"late,omitempty"`
-		AgentLabel     string `json:"agent_label"`
-		OwnerLane      string `json:"owner_lane"`
-		ParentLane     string `json:"parent_lane"`
-		Label          string `json:"label"`
-		Host           string `json:"host"`
-		Report         string `json:"report"`
-		ReportPath     string `json:"report_path"`
-		ReportLastLine string `json:"report_last_line"`
-		Reason         string `json:"reason"`
-		Final          bool   `json:"final,omitempty"`
-		Pool           string `json:"pool"`
-		ResetAt        string `json:"reset_at"`
-		StateChangeSeq int64  `json:"state_change_seq"`
-		Question       string `json:"question"`
-		PR             string `json:"pr"`
-		Head           string `json:"head"`
-		PaneID         string `json:"pane_id"`
-		ResultID       string `json:"result_id,omitempty"`
-		Role           string `json:"role"`
-		Profile        string `json:"profile"`
-		TLevel         string `json:"t_level"`
+		OwnerEpoch        uint64 `json:"owner_epoch,omitempty"`
+		Late              bool   `json:"late,omitempty"`
+		AgentLabel        string `json:"agent_label"`
+		OwnerLane         string `json:"owner_lane"`
+		ParentLane        string `json:"parent_lane"`
+		Label             string `json:"label"`
+		Host              string `json:"host"`
+		Report            string `json:"report"`
+		ReportPath        string `json:"report_path"`
+		ReportLastLine    string `json:"report_last_line"`
+		Reason            string `json:"reason"`
+		Final             bool   `json:"final,omitempty"`
+		Pool              string `json:"pool"`
+		ResetAt           string `json:"reset_at"`
+		StateChangeSeq    int64  `json:"state_change_seq"`
+		CreditExhaustedAt string `json:"credit_exhausted_at,omitempty"`
+		Question          string `json:"question"`
+		PR                string `json:"pr"`
+		Head              string `json:"head"`
+		PaneID            string `json:"pane_id"`
+		ResultID          string `json:"result_id,omitempty"`
+		Role              string `json:"role"`
+		Profile           string `json:"profile"`
+		TLevel            string `json:"t_level"`
 	} `json:"payload"`
 }
 

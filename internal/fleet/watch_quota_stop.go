@@ -75,7 +75,15 @@ func pendingCreditRejection(j Job) (quotastop.Stop, bool) {
 		case "job.credit_rejection":
 			at, err := time.Parse(time.RFC3339Nano, str(ev.Payload, "at"))
 			if err == nil {
-				pending = quotastop.Stop{Pool: str(ev.Payload, "pool"), CreditExhaustedAt: at}
+				pool := str(ev.Payload, "pool")
+				if pool == "commandcode" {
+					// Older watcher versions recorded this pool through the
+					// pool-scoped API path. Command Code is handed off by the
+					// quota-stop manager so the hub can use its placement account.
+					pending = quotastop.Stop{}
+				} else {
+					pending = quotastop.Stop{Pool: pool, CreditExhaustedAt: at}
+				}
 			}
 		case "job.credit_published":
 			if str(ev.Payload, "pool") == pending.Pool && str(ev.Payload, "at") == pending.CreditExhaustedAt.UTC().Format(time.RFC3339Nano) {
