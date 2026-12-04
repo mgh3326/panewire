@@ -19,13 +19,11 @@ import (
 )
 
 const (
-	// nodeWorktreeStatusBudget is one row's whole status probe. Measured on a
-	// loaded Mac with auto_trader's ~90 worktrees, `git status
-	// --porcelain=v2 --ignored -z` reached 1.4 s (p99) and `git status
-	// --porcelain=v2 -z` plus `git ls-files --others --ignored` stayed under
-	// 100 ms; the former is what a 500 ms budget cut short, leaving killed
-	// scans queued in uninterruptible I/O. Two seconds fits every sample on
-	// the loaded host and leaves the next page's enumeration a quiet disk.
+	// nodeWorktreeStatusBudget is one row's whole status probe. `git status
+	// --porcelain=v2 --ignored -z` reached 1.4 s on a loaded Mac with
+	// auto_trader's ~90 worktrees; the old 500 ms budget cut those scans short
+	// and left killed processes queued in uninterruptible I/O, starving the
+	// next page's enumeration. Two seconds fits every measured sample.
 	nodeWorktreeStatusBudget    = 2 * time.Second
 	nodeWorktreePageReplyBudget = 250 * time.Millisecond
 )
@@ -250,13 +248,7 @@ func nodeListStatus(ctx context.Context, git relayCommandRunner, path string) no
 	if err != nil || !info.IsDir() {
 		return nodeWorktreeStatus{Error: "worktree unavailable"}
 	}
-	// `status --ignored` walks every ignored file and took 270-370 ms on the
-	// test host and 0.45-0.64 s live, while the two probes below answer the
-	// same dirty, untracked and ignored fields in about 60 ms. The ignored
-	// count comes from ls-files: it is cheaper because it never stats tracked
-	// files, and collapsing entries below an ignored directory reproduces
-	// status --ignored's collapsed count byte for byte.
-	out, err := git(statusCtx, "--no-optional-locks", "-C", clean, "status", "--porcelain=v2", "-z")
+	out, err := git(statusCtx, "--no-optional-locks", "-C", clean, "status", "--porcelain=v2", "--ignored", "-z")
 	if err != nil {
 		return unavailable
 	}
@@ -274,6 +266,8 @@ func nodeListStatus(ctx context.Context, git relayCommandRunner, path string) no
 		case '?':
 			status.Untracked++
 			status.Dirty = true
+		case '!':
+			status.Ignored++
 		case '1', '2', 'u':
 			status.Dirty = true
 			if record[0] == '2' {
@@ -281,46 +275,5 @@ func nodeListStatus(ctx context.Context, git relayCommandRunner, path string) no
 			}
 		}
 	}
-	if statusCtx.Err() != nil {
-		return unavailable
-	}
-	ignored, err := git(statusCtx, "--no-optional-locks", "-C", clean, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")
-	if err != nil {
-		return unavailable
-	}
-	status.Ignored = nodeIgnoredEntryCount(ignored)
 	return status
-}
-
-// nodeIgnoredEntryCount counts the entries `git status --ignored` would print:
-// ls-files --directory names an ignored directory with a trailing slash and can
-// still name files below it, while status collapses those into the directory.
-func nodeIgnoredEntryCount(out []byte) int {
-	entries := strings.Split(string(out), "\x00")
-	dirs := make(map[string]struct{}, len(entries))
-	for _, entry := range entries {
-		if strings.HasSuffix(entry, "/") {
-			dirs[entry] = struct{}{}
-		}
-	}
-	count := 0
-	for _, entry := range entries {
-		if entry == "" {
-			continue
-		}
-		collapsed := false
-		for i := range len(entry) {
-			if entry[i] != '/' {
-				continue
-			}
-			if _, ok := dirs[entry[:i+1]]; ok && entry != entry[:i+1] {
-				collapsed = true
-				break
-			}
-		}
-		if !collapsed {
-			count++
-		}
-	}
-	return count
 }

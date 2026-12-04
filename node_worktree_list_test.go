@@ -309,16 +309,13 @@ func TestNodeWorktreeListSlowStatus(t *testing.T) {
 		if args[3] == "worktree" {
 			return []byte("worktree " + path + "\x00\x00"), nil
 		}
-		if args[3] == "ls-files" {
-			return []byte("ignored/\x00"), nil
-		}
 		// A slow status on a loaded Mac: the old 500 ms budget killed this scan
 		// and left it queued in uninterruptible I/O.
 		timer := time.NewTimer(1200 * time.Millisecond)
 		defer timer.Stop()
 		select {
 		case <-timer.C:
-			return []byte("? new\x00"), nil
+			return []byte("? new\x00! ignored/\x00"), nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -331,7 +328,12 @@ func TestNodeWorktreeListSlowStatus(t *testing.T) {
 	}
 }
 
-func TestNodeWorktreeListIgnoredCountCollapsesDirectories(t *testing.T) {
+// TestNodeWorktreeListStatusProbeUsesIgnored: the single status probe must
+// carry --ignored so the row reports Git's collapsed ignored count and the
+// probe's output stays bounded. A separate ls-files probe emitted one entry per
+// file below an ignored tree and changed the count under
+// status.showUntrackedFiles=no.
+func TestNodeWorktreeListStatusProbeUsesIgnored(t *testing.T) {
 	path, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -346,39 +348,52 @@ func TestNodeWorktreeListIgnoredCountCollapsesDirectories(t *testing.T) {
 			return []byte("worktree " + path + "\x00\x00"), nil
 		case "status":
 			statusArgs = args
-			return []byte("? new\x00"), nil
-		case "ls-files":
-			// status --ignored would print cache/ and logs/a.log; ls-files also
-			// names cache/file below the ignored directory.
-			return []byte("cache/\x00cache/file\x00logs/a.log\x00"), nil
+			return []byte("! build/\x00"), nil
 		}
 		return nil, os.ErrInvalid
 	}
 	result, code := nodeWorktreeList(t.Context(), git, nodeWorktreeListArgs{Common: path})
 	page, ok := result.(nodeWorktreeListResult)
-	want := nodeWorktreeStatus{Dirty: true, Untracked: 1, Ignored: 2}
+	want := nodeWorktreeStatus{Ignored: 1}
 	if code != "" || !ok || len(page.Worktrees) != 1 || page.Worktrees[0].Status != want {
 		t.Fatalf("code=%q result=%+v, want one worktree with status %+v", code, result, want)
 	}
-	if slices.Contains(statusArgs, "--ignored") {
-		t.Fatalf("status probe still walks ignored files: %v", statusArgs)
+	if !slices.Contains(statusArgs, "--ignored") {
+		t.Fatalf("status probe lost the ignored scan: %v", statusArgs)
 	}
 }
 
-func TestNodeIgnoredEntryCount(t *testing.T) {
-	for _, tc := range []struct {
-		raw  string
-		want int
-	}{
-		{"", 0},
-		{"cache/\x00", 1},
-		{"cache/\x00cache/file\x00", 1},
-		{"logs/a.log\x00", 1},
-		{"a/\x00a/x\x00ab/\x00ab/c\x00", 2},
-	} {
-		if got := nodeIgnoredEntryCount([]byte(tc.raw)); got != tc.want {
-			t.Fatalf("%q: got %d want %d", tc.raw, got, tc.want)
+// TestNodeWorktreeListHonorsStatusShowUntrackedFiles: the row's ignored count
+// must follow the same config as git status, which reports no ignored entries
+// when status.showUntrackedFiles is no.
+func TestNodeWorktreeListHonorsStatusShowUntrackedFiles(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("git", append([]string{"-C", root}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
 		}
+	}
+	runGit("init", ".")
+	runGit("config", "user.email", "fixture@example.invalid")
+	runGit("config", "user.name", "fixture")
+	runGit("config", "status.showUntrackedFiles", "no")
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("*.o\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "built.o"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".gitignore")
+	runGit("commit", "-m", "fixture")
+	client := &HubClient{}
+	result, code := nodeWorktreeList(t.Context(), client.nodeGitRunner(), nodeWorktreeListArgs{Common: root})
+	page, ok := result.(nodeWorktreeListResult)
+	if code != "" || !ok || len(page.Worktrees) != 1 || page.Worktrees[0].Status != (nodeWorktreeStatus{}) {
+		t.Fatalf("code=%q result=%+v, want a clean row with no ignored entries", code, result)
 	}
 }
 
@@ -399,9 +414,6 @@ func TestNodeWorktreeListReturnsCursorWhenStatusConsumesPageBudget(t *testing.T)
 	git := func(ctx context.Context, args ...string) ([]byte, error) {
 		if args[3] == "worktree" {
 			return []byte("worktree " + first + "\x00\x00worktree " + second + "\x00\x00"), nil
-		}
-		if args[3] == "ls-files" {
-			return nil, nil
 		}
 		if firstPage {
 			if args[2] == second {
@@ -474,10 +486,7 @@ func TestNodeWorktreeListLateEnumerationLeavesFullFirstProbe(t *testing.T) {
 	defer cancel()
 	git := func(ctx context.Context, args ...string) ([]byte, error) {
 		delay := 350 * time.Millisecond
-		out := []byte("ignored/\x00")
-		if args[3] == "status" {
-			out = []byte("")
-		}
+		out := []byte("! ignored/\x00")
 		if args[3] == "worktree" {
 			deadline, _ := ctx.Deadline()
 			delay = time.Until(deadline) - 50*time.Millisecond
