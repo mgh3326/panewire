@@ -1,0 +1,41 @@
+```
+           플레이어 출발, 24.8초 초록에 정지선 통과
+      37 -- queue-take-checks.txt, queue-take-done.txt, queue-take-run.json, signal-queue.tsv, queue-frames.tsv:
+         - 같은 실행의 검사와 수치
+      37 +- queue-take-checks.txt, queue-take-result.txt, queue-take-run.json, signal-queue.tsv, queue-frames.ts
+         +v: 같은 실행의 검사와 수치
+      38  - red-on-main-9c44df4.log: main 코드에 대한 엔진 없는 테스트 결과
+
+  Ran 1 shell command
+
+● traffic-drive and the sweep evidence are now on hk 8455, including the videos and their manifest. I'm waiting on the
+  Unity pure checks before writing the final manifest and PR body.
+
+✻ Sautéed for 2m 51s · done 3:28 AM
+
+● Background command "Run the Unity pure checks at final head" completed (exit code 0)
+
+  Ran 3 shell commands
+
+● The pure checks pass, and the only FAIL lines are three intentional negative fixtures; main and the tracked tree are
+  unchanged. Since the later commits landed after my full dotnet run, I'm re-running the lints, the dotnet suite and
+  the CI-tool tests on the final head. · summary
+
+  Ran 3 shell commands
+
+● The manifest and dots body are on hk 8455, and the PR body is drafted. I'm waiting for the final full test run before
+  filling in that line and marking the PR ready.
+
+✻ Sautéed for 40s · done 3:37 AM
+
+● Background command "Run lints, full dotnet and CI tool tests" completed (exit code 0)
+  ⎿  You've hit your 5-hour limit · resets 7:20am (Asia/Seoul)
+
+● Usage limit reached · set to continue automatically at 7:20am
+
+───────────────────────────────────────────────────────────────────────────────────────────────────── pa-signal-queue ─
+❯
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · limit resets 7:20am
+    Continuing automatically at 7:20am · Esc to cancel · /usage-credits to continue now
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #1057

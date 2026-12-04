@@ -1,0 +1,41 @@
+```
+
+
+● Now the pure module that turns each source's rows into order records.
+
+● Write(app/services/candidate_outcomes/records.py)
+  ⎿  Wrote 618 lines to app/services/candidate_outcomes/records.py
+       1 """Order records read out of each order journal and ledger (pure, hk 8468).
+       2
+       3 A record is one order (or one refusal, or one planned-but-never-sent leg) tied
+       4 to one level plan id by the row itself. A fill is only what a ledger or a journal
+       5 proved; a send response body or a price bar never counts. Quantities that cannot
+       6 be proven are ``None``, never zero.
+       7 """
+       8
+       9 from collections.abc import Iterable, Mapping, Sequence
+      10 from dataclasses import dataclass
+     … +608 lines
+
+  Ran 1 shell command
+  ⎿  Referenced file app/services/candidate_outcomes/records.py
+  ⎿  Read app/services/candidate_outcomes/models.py (269 lines)
+  ⎿  Read app/services/candidate_outcomes/__init__.py (7 lines)
+  ⎿  Referenced file ../herdr-inbox/jobs/athk8468-outcome-classes/brief-delivered.md
+  ⎿  Read tests/services/level_plans/_fake_db.py (129 lines)
+  ⎿  Skills restored (robin-mode)
+
+● The usage limit has been reached, so I won't attempt the rest of the build. I'll check the file in hand, then commit,
+  push and leave resume notes.
+
+  Ran 1 shell command
+  ⎿  You've hit your 5-hour limit · resets 7:20am (Asia/Seoul)
+
+● Usage limit reached · set to continue automatically at 7:20am
+
+──────────────────────────────────────────────────────────────────────────────────────────── athk8468-outcome-classes ─
+❯
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · limit resets 7:20am · clau.de/wrap-up
+    Continuing automatically at 7:20am · Esc to cancel · /usage-credits to continue now
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

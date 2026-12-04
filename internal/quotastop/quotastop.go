@@ -393,10 +393,24 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 	// later agent output; the flag clears at the banner's closing sentence or
 	// at any row that ends the block.
 	limitOpen, limitIndent := false, 0
+	// Claude's composer (hk 8475): afterPrompt marks the row after the empty
+	// prompt, afterEdge the rule that closes the composer. A status row drawn
+	// right under that rule is boxed. Claude's continue footer under a boxed
+	// usage row starts the status area: every row below it is chrome.
+	afterPrompt, afterEdge, boxed, statusArea := false, false, false, false
 	for _, raw := range strings.Split(strings.ReplaceAll(screen, "\r", ""), "\n") {
 		line := strings.TrimSpace(raw)
 		indent := len(raw) - len(strings.TrimLeft(raw, " \t"))
+		prevEdge := afterEdge
+		afterEdge = ruleLine(line) && afterPrompt
+		afterPrompt = promptChrome(line)
 		switch {
+		case statusArea && userTurn(line) && !promptChrome(line):
+			// A prompt-marked row below the footer is a user turn, not chrome:
+			// it ends the stop, as a user turn after any other status does.
+			later = true
+		case statusArea:
+			tail = append(tail, line)
 		case line == "" || ruleLine(line):
 			open = open && line == ""
 			gap = gap || line == ""
@@ -439,7 +453,13 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 				// a fragment such as insufficient_quota resembles OpenAI's error.
 				tail = append(tail, line)
 			} else if isStatus(line) {
-				status, tail, found, later, open = line, nil, true, false, false
+				// Output after a transcript usage row ("● Usage limit reached ·")
+				// still ends that stop when Claude's footer follows (hk 8475): the
+				// footer does not make the output above it chrome. A new transcript
+				// row after output is a new stop, as before.
+				keepLater := later && found && strings.HasPrefix(status, "●") && claudeUsage.MatchString(status) && claudeUsage.MatchString(line) && !strings.HasPrefix(line, "●")
+				status, tail, found, later, open = line, nil, true, keepLater, false
+				boxed = prevEdge
 				retry = ""
 				limitOpen, limitIndent = (devin.MatchString(line) || devinRequest.MatchString(line) || devinPaidAnchor.MatchString(line)) && !requestLimitComplete(line), indent
 			} else if found && limitCommandcodeStart.MatchString(status) && !limitMessageDone(status) && limitMessagePrefix(status+" "+line) {
@@ -466,7 +486,11 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 			} else if found && claudeUsage.MatchString(status) && (claudeContinue.MatchString(line) || claudeTurnSummary.MatchString(line)) {
 				// Claude's footer under its usage-limit row: it says the pane
 				// continues at the reset by itself (hk 8445). Chrome, not output.
+				// Under a boxed usage row it opens the status area (hk 8475).
 				tail = append(tail, line)
+				if boxed && claudeContinue.MatchString(line) {
+					statusArea = true
+				}
 			} else {
 				later = true
 				limitOpen = false

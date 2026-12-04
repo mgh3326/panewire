@@ -1,0 +1,41 @@
+```
+      6 ``meta.entry_ab`` while it is unsent, and the one send goes through the same
+      7 recorder CAS as every other leg. Targets, stops, expiry and supersede are the
+      8 shared executor rules.
+      9 """
+     … +386 lines
+
+  Searched for 1 pattern, ran 4 shell commands · 1 failed
+
+● I've written the A/B signal rules, runner, guard exemption and CLI flags. Now I'm running the existing executor tests
+  to check nothing regressed before adding the report and new tests.
+
+  Searched for 1 pattern, read 1 file, ran 2 shell commands, recalled 1 memory
+
+● Existing executor tests pass (365). Committing this unit before writing the new tests.
+
+  Ran 1 shell command
+
+● Now the report: a per-style section, and keeping the A/B rows out of the existing passive/marketable cohort.
+
+  Ran 1 shell command
+
+● Writing the tests turned up two gaps in the signal module: the final session bar after close wasn't counted for B,
+  and bars already watched would be mislabelled as replay after a restart. I'm fixing both there first. · summary
+
+  Read 1 file, ran 1 shell command
+
+● Usage limit hit, so I'm only closing out safely: check the existing tests, commit and push with handoff notes, and
+  tell the design lane.
+
+  Ran 1 shell command
+  ⎿  You've hit your 5-hour limit · resets 7:20am (Asia/Seoul)
+
+● Usage limit reached · set to continue automatically at 7:20am
+
+─────────────────────────────────────────────────────────────────────────────────────────────────── athk8466-entry-ab ─
+❯
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · limit resets 7:20am · clau.de/wrap-up
+    Continuing automatically at 7:20am · Esc to cancel · /usage-credits to continue now
+  ⏵⏵ bypass permissions on (shift+tab to cycle)
