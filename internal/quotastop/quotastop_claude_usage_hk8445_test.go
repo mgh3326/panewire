@@ -113,3 +113,25 @@ func TestClassifyClaudeUsageLimitOptionMenuIsChoice(t *testing.T) {
 		t.Fatalf("option menu: Classify = (%+v, %v), want a choice stop", got, ok)
 	}
 }
+
+// Claude writes an on-the-hour reset without minutes ("resets 9pm"), as the
+// other fixtures in this package do. The continue row and the transcript row
+// must both read it (mergewake, hk 8445).
+func TestClassifyClaudeUsageLimitOnTheHourReset(t *testing.T) {
+	local := time.FixedZone("KST", 9*3600)
+	now := time.Date(2026, 12, 4, 18, 26, 0, 0, local)
+	want := time.Date(2026, 12, 4, 21, 0, 0, 0, local).UTC()
+	footer := "  ⚠ Usage limit reached · limit resets 9pm · clau.de/wrap-up\n    Continuing automatically at 9pm · Esc to cancel · /usage-credits to continue now\n" + claudeUsagePrompt
+	for name, screen := range map[string]string{
+		"footer and continue row": footer,
+		"transcript row alone":    "● Usage limit reached · set to continue automatically at 9pm\n" + claudeUsagePrompt,
+	} {
+		got, ok := ClassifyAgent(screen, "claude", now, local)
+		if !ok || got.Pool != "claude" || !got.Reset.Equal(want) {
+			t.Fatalf("%s: ClassifyAgent = (%+v, %v), want claude stop reset %v", name, got, ok, want)
+		}
+		if name == "footer and continue row" && !got.AutoContinue {
+			t.Fatalf("%s: AutoContinue not set", name)
+		}
+	}
+}

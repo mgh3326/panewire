@@ -75,10 +75,10 @@ var (
 	// claudeContinue is the footer row Claude draws while it continues by
 	// itself ("Continuing automatically at 9:10pm · Esc to cancel …"). It is
 	// chrome under a claudeUsage row only, and it marks AutoContinue.
-	claudeContinue = regexp.MustCompile(`(?im)^continuing automatically at\s+[0-9]{1,2}:[0-9]{2}\s*(?:am|pm)?(?:\s*·|\s*$)`)
+	claudeContinue = regexp.MustCompile(`(?im)^continuing automatically at\s+[0-9]{1,2}(?::[0-9]{2})?\s*(?:am|pm)?(?:\s*·|\s*$)`)
 	// usageClock reads a Claude usage-limit reset: "limit resets 9:10pm" on the
 	// footer row or "at 9:10pm" on the continue row. Host-local, no date.
-	usageClock = regexp.MustCompile(`(?i)\b(?:at|resets)\s+([0-9]{1,2}:[0-9]{2}\s*(?:AM|PM)?)(?:\s+(UTC|GMT|Z))?`)
+	usageClock = regexp.MustCompile(`(?i)\b(?:at|resets)\s+([0-9]{1,2}:[0-9]{2}\s*(?:AM|PM)?|[0-9]{1,2}\s*(?:AM|PM))(?:\s+(UTC|GMT|Z))?`)
 	// codexSignal is codex's usage-limit sentence. The CLI renders the provider's
 	// own message, which spells the apostrophe U+2019 ("You’ve"; hk 4982, the
 	// 2026-11-16 codex stop), so both apostrophes are accepted.
@@ -284,6 +284,10 @@ func classifyStatus(screen string, now time.Time, local *time.Location) (Stop, b
 		layout := "15:04"
 		if strings.Contains(clock, "M") {
 			layout = "3:04PM"
+			if !strings.Contains(clock, ":") {
+				// Claude writes an on-the-hour reset as "9pm" (hk 8445).
+				layout = "3PM"
+			}
 		}
 		zone := local
 		if len(m) > 2 && m[2] != "" {
