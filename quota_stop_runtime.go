@@ -184,9 +184,7 @@ func newQuotaStopManager(s *Store, root string, act bool, logger *slog.Logger) (
 			return relayInjectResult{Outcome: relayInjectMaybeInPane, Evidence: "harness_changed"}
 		}
 		return relayInjectForHarnessGuarded(sendCtx, pane, harness, text, nil, func(screen string) bool {
-			stop, ok := quotastop.ClassifyAgent(screen, harness, time.Now(), time.Local)
-			_, composerOK := relayComposer(harness, screen)
-			return ok && stop.SamePool(pool) && !stop.Choice && composerOK
+			return quotaResumeScreenOK(pool, harness, screen, time.Now(), time.Local)
 		})
 	}
 	return q, nil
@@ -1031,6 +1029,14 @@ func (q *quotaStopManager) tick(ctx context.Context, now time.Time, advanceSettl
 		_, agent := herdrQuotaSignal(explainCtx, r.pane)
 		cancelExplain()
 		stop, classified := quotastop.ClassifyAgent(screen, agent, now, time.Local)
+		if classified && stop.AutoContinue && stop.SamePool(r.pool) && !stop.Choice {
+			// Claude's footer says the pane continues at the reset by itself (hk
+			// 8445). A typed resume may cancel that continue, so none is typed:
+			// the action is closed and the pane is left to continue on its own.
+			q.update(ctx, r.id, "action_recorded", 1)
+			q.clearQuotaWait(ctx, r.pane, now)
+			continue
+		}
 		if !classified || !stop.SamePool(r.pool) || stop.Choice {
 			q.failResume(ctx, r.id, r.pane, "screen_changed_or_dialog", now)
 			continue
@@ -1246,6 +1252,17 @@ func (q *quotaStopManager) update(ctx context.Context, id, col string, value int
 	defer q.store.mu.Unlock()
 	_, _ = q.store.db.ExecContext(ctx, `UPDATE quota_stop_decisions SET `+col+`=? WHERE event_id=?`, value, id)
 }
+
+// quotaResumeScreenOK reports whether a typed resume may go into a pane whose
+// screen still shows the stop of pool. A dialog, another pool, a missing
+// composer, and Claude's self-continuing footer (AutoContinue, hk 8445) all
+// refuse it: typing under that footer may cancel Claude's own continue.
+func quotaResumeScreenOK(pool, harness, screen string, now time.Time, local *time.Location) bool {
+	stop, ok := quotastop.ClassifyAgent(screen, harness, now, local)
+	_, composerOK := relayComposer(harness, screen)
+	return ok && stop.SamePool(pool) && !stop.Choice && !stop.AutoContinue && composerOK
+}
+
 func (q *quotaStopManager) failResume(ctx context.Context, id, pane, reason string, now time.Time) {
 	q.store.mu.Lock()
 	_, _ = q.store.db.ExecContext(ctx, `UPDATE quota_stop_decisions SET decision='handover',reason=?,hk_recorded=0 WHERE event_id=?`, reason, id)

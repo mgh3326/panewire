@@ -27,6 +27,11 @@ type Stop struct {
 	// refuse to close a pane that left that state (hk 5690). It is not part of
 	// what a screen shows and no classifier sets it.
 	PaneSeq int64
+	// AutoContinue marks a Claude usage-limit stop whose footer says Claude
+	// continues by itself at the reset ("Continuing automatically at …", hk
+	// 8445). A typed resume may cancel that continue, so no resume is typed
+	// into such a pane.
+	AutoContinue bool
 }
 
 // SamePool reports whether pool names this stop's pool. A stop whose pool the
@@ -62,6 +67,18 @@ var (
 	// statusBlock joins the continuation.
 	devinRequest = regexp.MustCompile(`(?i)reached request rate limit(?:\s|[·.…:]|$)`)
 	claude       = regexp.MustCompile(`(?i)^you've hit your (?:(?:weekly|session) )?limit(?:\s|[·.:]|$)`)
+	// claudeUsage is Claude Code's usage-limit row (hk 8445): the transcript
+	// mark ● or the footer mark ⚠ (the footer mark is trimmed by statusPrefixes
+	// before the match), then the literal "Usage limit reached ·". Claude
+	// continues by itself at the reset; the reset is read by usageClock.
+	claudeUsage = regexp.MustCompile(`(?i)^(?:●\s*)?usage limit reached\s+·`)
+	// claudeContinue is the footer row Claude draws while it continues by
+	// itself ("Continuing automatically at 9:10pm · Esc to cancel …"). It is
+	// chrome under a claudeUsage row only, and it marks AutoContinue.
+	claudeContinue = regexp.MustCompile(`(?im)^continuing automatically at\s+[0-9]{1,2}:[0-9]{2}\s*(?:am|pm)?(?:\s*·|\s*$)`)
+	// usageClock reads a Claude usage-limit reset: "limit resets 9:10pm" on the
+	// footer row or "at 9:10pm" on the continue row. Host-local, no date.
+	usageClock = regexp.MustCompile(`(?i)\b(?:at|resets)\s+([0-9]{1,2}:[0-9]{2}\s*(?:AM|PM)?)(?:\s+(UTC|GMT|Z))?`)
 	// codexSignal is codex's usage-limit sentence. The CLI renders the provider's
 	// own message, which spells the apostrophe U+2019 ("You’ve"; hk 4982, the
 	// 2026-11-16 codex stop), so both apostrophes are accepted.
@@ -146,6 +163,7 @@ func ClassifyAgent(screen, agent string, now time.Time, local *time.Location) (S
 // the activity rule. screen is that block, never the whole pane.
 func classifyStatus(screen string, now time.Time, local *time.Location) (Stop, bool) {
 	var out Stop
+	usage := false
 	switch {
 	case devin.MatchString(screen):
 		out.Pool = "devin-free"
@@ -158,6 +176,10 @@ func classifyStatus(screen string, now time.Time, local *time.Location) (Stop, b
 		out.Pool = "codex"
 	case claude.MatchString(screen):
 		out.Pool = "claude"
+	case claudeUsage.MatchString(screen):
+		out.Pool = "claude"
+		usage = true
+		out.AutoContinue = claudeContinue.MatchString(screen)
 	case creditAnthropic.MatchString(screen):
 		// The provider's own rejection is a stop on the pool it names (hk 4982).
 		out.Pool = "anthropic-api"
@@ -185,7 +207,13 @@ func classifyStatus(screen string, now time.Time, local *time.Location) (Stop, b
 	default:
 		return out, false
 	}
-	out.Choice = isChoiceScreen(out.Pool, strings.ToLower(screen))
+	if usage {
+		// The footer's "/usage-credits to continue now" is a command hint, not a
+		// dialog: only a real option menu makes a usage stop a choice.
+		out.Choice = strings.Contains(strings.ToLower(screen), "choose an option")
+	} else {
+		out.Choice = isChoiceScreen(out.Pool, strings.ToLower(screen))
+	}
 	if m := relative.FindStringSubmatch(screen); m != nil {
 		d, ok := relativeSpan(m[1], m[2])
 		if ok && m[3] != "" {
@@ -247,6 +275,9 @@ func classifyStatus(screen string, now time.Time, local *time.Location) (Stop, b
 	clockMatch := codex.FindStringSubmatch(screen)
 	if len(clockMatch) == 0 && (out.Pool == "devin-free" || out.Pool == "devin") {
 		clockMatch = atClock.FindStringSubmatch(screen)
+	}
+	if usage {
+		clockMatch = usageClock.FindStringSubmatch(screen)
 	}
 	if m := clockMatch; m != nil {
 		clock := strings.ToUpper(strings.ReplaceAll(m[1], " ", ""))
@@ -421,6 +452,10 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 				// harness's chrome, not output: the rejection stays the last
 				// activity.
 				tail = append(tail, line)
+			} else if found && claudeUsage.MatchString(status) && claudeContinue.MatchString(line) {
+				// Claude's footer under its usage-limit row: it says the pane
+				// continues at the reset by itself (hk 8445). Chrome, not output.
+				tail = append(tail, line)
 			} else {
 				later = true
 				limitOpen = false
@@ -464,7 +499,7 @@ func requestLimitComplete(text string) bool {
 // credit-exhausted rejection: both are a stop on the pool they name.
 func limitRow(line string) bool {
 	line = strings.TrimLeft(line, statusPrefixes)
-	return devin.MatchString(line) || devinPaid.MatchString(line) || devinPaidAnchor.MatchString(line) || devinRequest.MatchString(line) || claude.MatchString(line) || codexSignal.MatchString(line) || creditRow(line) || limitCommandcodeRow(line)
+	return devin.MatchString(line) || devinPaid.MatchString(line) || devinPaidAnchor.MatchString(line) || devinRequest.MatchString(line) || claude.MatchString(line) || claudeUsage.MatchString(line) || codexSignal.MatchString(line) || creditRow(line) || limitCommandcodeRow(line)
 }
 
 // limitCommandcodeFull reports a screen block that opens with the whole
