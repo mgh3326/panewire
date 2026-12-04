@@ -117,6 +117,14 @@ func newQuotaStopManager(s *Store, root string, act bool, logger *slog.Logger) (
 			}
 		}
 	}
+	// auto_continue marks a wait decided on Claude's self-continuing usage
+	// footer (hk 8445): at the reset the pane has usually resumed on its own, so
+	// the due check must not read that as a changed screen (mergewake).
+	if !storeHasColumn(s.db, "quota_stop_decisions", "auto_continue") {
+		if _, err := s.db.Exec(`ALTER TABLE quota_stop_decisions ADD COLUMN auto_continue INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return nil, err
+		}
+	}
 	for _, column := range []string{"role", "owner", "attempt"} {
 		if !storeHasColumn(s.db, "quota_stop_decisions", column) {
 			if _, err := s.db.Exec(`ALTER TABLE quota_stop_decisions ADD COLUMN ` + column + ` TEXT NOT NULL DEFAULT ''`); err != nil {
@@ -184,9 +192,7 @@ func newQuotaStopManager(s *Store, root string, act bool, logger *slog.Logger) (
 			return relayInjectResult{Outcome: relayInjectMaybeInPane, Evidence: "harness_changed"}
 		}
 		return relayInjectForHarnessGuarded(sendCtx, pane, harness, text, nil, func(screen string) bool {
-			stop, ok := quotastop.ClassifyAgent(screen, harness, time.Now(), time.Local)
-			_, composerOK := relayComposer(harness, screen)
-			return ok && stop.SamePool(pool) && !stop.Choice && composerOK
+			return quotaResumeScreenOK(pool, harness, screen, time.Now(), time.Local)
 		})
 	}
 	return q, nil
@@ -846,6 +852,16 @@ func (q *quotaStopManager) actOnQuotaStop(ctx context.Context, c idleWakeCandida
 	if !stop.CreditExhaustedAt.IsZero() {
 		creditAt = stop.CreditExhaustedAt.UTC().Format(time.RFC3339Nano)
 	}
+	if stop.AutoContinue && decision == "wait" {
+		// Written before the wait is recorded, so a tick never reads a wait
+		// without its flag; the row is undecided until recordDecisionFor.
+		q.store.mu.Lock()
+		_, err := q.store.db.ExecContext(dbCtx, `UPDATE quota_stop_decisions SET auto_continue=1 WHERE event_id=?`, c.EventID)
+		q.store.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
 	recorded, err := q.recordDecisionFor(dbCtx, c, job.Role, now, stop.Pool, reset, decision, reason, policy.ResumeText, due, creditAt)
 	if err != nil || !recorded || decision != "wait" {
 		return err
@@ -912,7 +928,7 @@ func (q *quotaStopManager) tick(ctx context.Context, now time.Time, advanceSettl
 	q.retryQuotaClears(ctx, now)
 	// The outbox is drained separately from the one-per-wake screen read.
 	q.store.mu.Lock()
-	rows, err := q.store.db.QueryContext(ctx, `SELECT event_id,job,pane,label,pool,reset,decision,reason,resume_text,due,attempted,hk_recorded,action_recorded,created,action_retry,role,owner,attempt,wait_until,wait_requested,wait_adopted,credit_exhausted_at FROM quota_stop_decisions WHERE decision<>'' AND ((hk_recorded=0 AND hk_retry<=?) OR (action_recorded=0 AND action_retry<=? AND (decision='handover' OR due<=? OR (decision='wait' AND role='reviewer' AND wait_adopted=0)))) ORDER BY action_recorded, event_id LIMIT 1`, now.UnixMilli(), now.UnixMilli(), now.UnixMilli())
+	rows, err := q.store.db.QueryContext(ctx, `SELECT event_id,job,pane,label,pool,reset,decision,reason,resume_text,due,attempted,hk_recorded,action_recorded,created,action_retry,role,owner,attempt,wait_until,wait_requested,wait_adopted,credit_exhausted_at,auto_continue FROM quota_stop_decisions WHERE decision<>'' AND ((hk_recorded=0 AND hk_retry<=?) OR (action_recorded=0 AND action_retry<=? AND (decision='handover' OR due<=? OR (decision='wait' AND role='reviewer' AND wait_adopted=0)))) ORDER BY action_recorded, event_id LIMIT 1`, now.UnixMilli(), now.UnixMilli(), now.UnixMilli())
 	if err != nil {
 		q.store.mu.Unlock()
 		return
@@ -923,11 +939,12 @@ func (q *quotaStopManager) tick(ctx context.Context, now time.Time, advanceSettl
 		waitUntil, waitRequested, waitAdopted                                           int64
 		attempted, hk, action                                                           int
 		creditAt                                                                        string
+		autoContinue                                                                    int
 	}
 	var pending []row
 	for rows.Next() {
 		var r row
-		if rows.Scan(&r.id, &r.job, &r.pane, &r.label, &r.pool, &r.reset, &r.decision, &r.reason, &r.text, &r.due, &r.attempted, &r.hk, &r.action, &r.created, &r.actionRetry, &r.role, &r.owner, &r.attempt, &r.waitUntil, &r.waitRequested, &r.waitAdopted, &r.creditAt) == nil {
+		if rows.Scan(&r.id, &r.job, &r.pane, &r.label, &r.pool, &r.reset, &r.decision, &r.reason, &r.text, &r.due, &r.attempted, &r.hk, &r.action, &r.created, &r.actionRetry, &r.role, &r.owner, &r.attempt, &r.waitUntil, &r.waitRequested, &r.waitAdopted, &r.creditAt, &r.autoContinue) == nil {
 			pending = append(pending, r)
 		}
 	}
@@ -1031,6 +1048,17 @@ func (q *quotaStopManager) tick(ctx context.Context, now time.Time, advanceSettl
 		_, agent := herdrQuotaSignal(explainCtx, r.pane)
 		cancelExplain()
 		stop, classified := quotastop.ClassifyAgent(screen, agent, now, time.Local)
+		if r.autoContinue == 1 && !(classified && stop.Choice) {
+			// The wait was decided on Claude's self-continuing footer (hk 8445).
+			// At the reset Claude has usually resumed already, so the screen shows
+			// its output or no stop: that is the resume, not a changed screen. A
+			// typed resume could cancel a continue still under way, so nothing is
+			// typed and nothing is handed over; the action is closed. A dialog
+			// still hands over below.
+			q.update(ctx, r.id, "action_recorded", 1)
+			q.clearQuotaWait(ctx, r.pane, now)
+			continue
+		}
 		if !classified || !stop.SamePool(r.pool) || stop.Choice {
 			q.failResume(ctx, r.id, r.pane, "screen_changed_or_dialog", now)
 			continue
@@ -1246,6 +1274,17 @@ func (q *quotaStopManager) update(ctx context.Context, id, col string, value int
 	defer q.store.mu.Unlock()
 	_, _ = q.store.db.ExecContext(ctx, `UPDATE quota_stop_decisions SET `+col+`=? WHERE event_id=?`, value, id)
 }
+
+// quotaResumeScreenOK reports whether a typed resume may go into a pane whose
+// screen still shows the stop of pool. A dialog, another pool, a missing
+// composer, and Claude's self-continuing footer (AutoContinue, hk 8445) all
+// refuse it: typing under that footer may cancel Claude's own continue.
+func quotaResumeScreenOK(pool, harness, screen string, now time.Time, local *time.Location) bool {
+	stop, ok := quotastop.ClassifyAgent(screen, harness, now, local)
+	_, composerOK := relayComposer(harness, screen)
+	return ok && stop.SamePool(pool) && !stop.Choice && !stop.AutoContinue && composerOK
+}
+
 func (q *quotaStopManager) failResume(ctx context.Context, id, pane, reason string, now time.Time) {
 	q.store.mu.Lock()
 	_, _ = q.store.db.ExecContext(ctx, `UPDATE quota_stop_decisions SET decision='handover',reason=?,hk_recorded=0 WHERE event_id=?`, reason, id)
