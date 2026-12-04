@@ -7,13 +7,20 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+)
+
+const (
+	nodeWorktreeStatusBudget    = 500 * time.Millisecond
+	nodeWorktreePageReplyBudget = 250 * time.Millisecond
 )
 
 type nodeWorktreeListArgs struct {
@@ -112,9 +119,29 @@ func nodeWorktreeList(ctx context.Context, git relayCommandRunner, args nodeWork
 	if !nodeCommonDirIsGit(args.Common) {
 		return nodeWorktreeListCommonDirMissing, "invalid_args"
 	}
-	out, err := git(ctx, "--no-optional-locks", "-C", args.Common, "worktree", "list", "--porcelain", "-z")
+	// Enumeration ends early enough to leave a full first probe and a reply.
+	enumCtx := ctx
+	var pageCutoff time.Time
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		pageCutoff = deadline.Add(-nodeWorktreePageReplyBudget)
+		enumCtx, cancel = context.WithDeadline(ctx, pageCutoff.Add(-nodeWorktreeStatusBudget))
+		defer cancel()
+	}
+	out, err := git(enumCtx, "--no-optional-locks", "-C", args.Common, "worktree", "list", "--porcelain", "-z")
+	if errors.Is(enumCtx.Err(), context.DeadlineExceeded) {
+		return "deadline before first row", "herdr_failed"
+	}
 	if err != nil {
-		return nil, "herdr_failed"
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			prefix := fmt.Sprintf("git worktree list rc=%d", exit.ExitCode())
+			if diagnosis := nodeWorktreeListGitDiagnosis(exit.Stderr); diagnosis != "" {
+				prefix += ": " + diagnosis
+			}
+			return prefix, "herdr_failed"
+		}
+		return "git worktree list could not run", "herdr_failed"
 	}
 	var rows []nodeListedWorktree
 	for _, field := range strings.Split(string(out), "\x00") {
@@ -144,16 +171,17 @@ func nodeWorktreeList(ctx context.Context, git relayCommandRunner, args nodeWork
 			return nil, "invalid_args"
 		}
 	}
+	// Parsing, sorting and validating the cursor also consume enumeration time.
+	if errors.Is(enumCtx.Err(), context.DeadlineExceeded) {
+		return "deadline before first row", "herdr_failed"
+	}
 	limit := 50
 	if args.Limit != nil {
 		limit = *args.Limit
 	}
 	result := nodeWorktreeListResult{Worktrees: make([]nodeListedWorktree, 0), Total: len(rows)}
 	for i := start; i < len(rows) && i < start+limit; i++ {
-		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 250*time.Millisecond {
-			if len(result.Worktrees) == 0 {
-				return nil, "herdr_failed"
-			}
+		if i > start && !pageCutoff.IsZero() && time.Until(pageCutoff) < nodeWorktreeStatusBudget {
 			result.NextCursor = nodeListCursor(snapshot, i)
 			break
 		}
@@ -176,22 +204,48 @@ func nodeWorktreeList(ctx context.Context, git relayCommandRunner, args nodeWork
 	return result, ""
 }
 
+// Git may quote local configuration values or other data in stderr. Match
+// known diagnostics and return only fixed text.
+func nodeWorktreeListGitDiagnosis(stderr []byte) string {
+	for _, line := range strings.Split(string(stderr), "\n") {
+		switch {
+		case strings.HasPrefix(line, "fatal: detected dubious ownership"):
+			return "dubious repository ownership"
+		case strings.HasPrefix(line, "fatal: bad boolean config value"),
+			strings.HasPrefix(line, "fatal: bad config line"),
+			strings.HasPrefix(line, "error: bad config line"):
+			return "invalid Git configuration"
+		case strings.HasPrefix(line, "fatal: not a git repository"):
+			return "not a Git repository"
+		}
+	}
+	return ""
+}
+
 func nodeListStatus(ctx context.Context, git relayCommandRunner, path string) nodeWorktreeStatus {
+	statusCtx, cancel := context.WithTimeout(ctx, nodeWorktreeStatusBudget)
+	defer cancel()
+	unavailable := nodeWorktreeStatus{Error: "status unavailable"}
+
 	// Refuse symlink components before passing the reported path to Git.
 	clean := filepath.Clean(path)
 	resolved, err := filepath.EvalSymlinks(clean)
+	if statusCtx.Err() != nil {
+		return unavailable
+	}
 	if err != nil || resolved != clean {
 		return nodeWorktreeStatus{Error: "worktree unavailable or symlinked"}
 	}
 	info, err := os.Stat(clean)
+	if statusCtx.Err() != nil {
+		return unavailable
+	}
 	if err != nil || !info.IsDir() {
 		return nodeWorktreeStatus{Error: "worktree unavailable"}
 	}
-	statusCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	defer cancel()
 	out, err := git(statusCtx, "--no-optional-locks", "-C", clean, "status", "--porcelain=v2", "--ignored", "-z")
 	if err != nil {
-		return nodeWorktreeStatus{Error: "status unavailable"}
+		return unavailable
 	}
 	var status nodeWorktreeStatus
 	skipRenamePath := false

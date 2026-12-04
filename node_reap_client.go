@@ -19,11 +19,12 @@ const nodeReapClientTimeout = hubNodeCommandWait + 5*time.Second
 // not a service whose scopes name this op on this machine.
 var ErrNodeReapRefused = errors.New("hub refused the reap credential")
 
-// NodeReapError is any other non-200 hub answer, carrying its closed error
+// NodeReapError is a hub or node command refusal, carrying its closed error
 // code ("node_unavailable", "node_timeout", "done_failed", ...).
 type NodeReapError struct {
 	Status int
 	Code   string
+	Detail string
 }
 
 func (e *NodeReapError) Error() string { return fmt.Sprintf("hub %d %s", e.Status, e.Code) }
@@ -100,6 +101,7 @@ func (client *NodeReapClient) command(ctx context.Context, machine, op string, a
 	var body struct {
 		Result json.RawMessage `json:"result"`
 		Error  string          `json:"error"`
+		Detail string          `json:"detail"`
 	}
 	decodeErr := json.Unmarshal(contents, &body)
 	switch {
@@ -107,6 +109,8 @@ func (client *NodeReapClient) command(ctx context.Context, machine, op string, a
 		return ErrNodeReapRefused
 	case response.StatusCode != http.StatusOK:
 		return &NodeReapError{Status: response.StatusCode, Code: body.Error}
+	case op == nodeCommandWorktreeList && decodeErr == nil && validNodeCommandError(body.Error):
+		return &NodeReapError{Status: response.StatusCode, Code: body.Error, Detail: body.Detail}
 	case decodeErr != nil || len(body.Result) == 0:
 		return errors.New("hub answered without a result")
 	}
@@ -233,7 +237,11 @@ func (connect nodeReapConnect) run(stdout, stderr io.Writer, deps hubCLIDeps, ca
 		fmt.Fprintln(stderr, "node reap refused: the credential does not cover this op and machine")
 		return ExitConditionInvalid
 	case errors.As(err, &hubErr):
-		fmt.Fprintln(stderr, "node reap failed:", hubErr.Code)
+		if hubErr.Detail != "" {
+			fmt.Fprintf(stderr, "node reap failed: %s %q\n", hubErr.Code, hubErr.Detail)
+		} else {
+			fmt.Fprintln(stderr, "node reap failed:", hubErr.Code)
+		}
 		return ExitDaemonUnavailable
 	case err != nil:
 		fmt.Fprintln(stderr, "node reap unavailable")

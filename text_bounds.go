@@ -17,6 +17,8 @@ import (
 
 const hubRelayPayloadTextLimit = 240
 
+const nodeCommandDetailLimit = 240
+
 const launchFaultScreenTailLimit = 1024
 
 // ladderDeferralReasonLimit bounds the reason an owed ladder step stores and

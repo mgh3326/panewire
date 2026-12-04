@@ -790,7 +790,8 @@ type hubClientConnection struct {
 	acceptsPaneCaptureDoc atomic.Bool
 	// acceptsWorktreeListDetail is the same for hubFeatureWorktreeListDetail
 	// (node_command.go).
-	acceptsWorktreeListDetail atomic.Bool
+	acceptsWorktreeListDetail        atomic.Bool
+	acceptsWorktreeListFailureDetail atomic.Bool
 	// acceptsHostActivity is the same for hubFeatureHostActivity
 	// (host_activity.go).
 	acceptsHostActivity atomic.Bool
@@ -2378,6 +2379,7 @@ func (client *HubClient) serveConnection(ctx context.Context, connection *websoc
 				peer.acceptsLaneEventLong.Store(slices.Contains(message.Features, hubFeatureLaneEventLong))
 				peer.acceptsPaneCaptureDoc.Store(slices.Contains(message.Features, hubFeaturePaneCaptureDoc))
 				peer.acceptsWorktreeListDetail.Store(slices.Contains(message.Features, hubFeatureWorktreeListDetail))
+				peer.acceptsWorktreeListFailureDetail.Store(slices.Contains(message.Features, hubFeatureWorktreeListFailureDetail))
 				peer.acceptsHostActivity.Store(slices.Contains(message.Features, hubFeatureHostActivity))
 				peer.acceptsCheckoutPull.Store(slices.Contains(message.Features, hubFeatureCheckoutPull))
 				peer.acceptsEndedPanes.Store(slices.Contains(message.Features, hubFeatureEndedPanes))

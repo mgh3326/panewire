@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNodeWorktreeList(t *testing.T) {
@@ -292,5 +293,159 @@ func TestHubNodeCommandWorktreeListDetailAccepted(t *testing.T) {
 	}
 	if _, ok := parseHubNodeCommandResult(reply(nodeCommandPaneRead, "invalid_args")); ok {
 		t.Fatal("detail on another op's invalid_args must be refused")
+	}
+}
+
+func TestNodeWorktreeListSlowStatus(t *testing.T) {
+	path, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(path, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	git := func(ctx context.Context, args ...string) ([]byte, error) {
+		if args[3] == "worktree" {
+			return []byte("worktree " + path + "\x00\x00"), nil
+		}
+		// Simulate an ignored-file traversal within the observed 250–346 ms range.
+		timer := time.NewTimer(325 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			return []byte("? new\x00! ignored/\x00"), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	result, code := nodeWorktreeList(t.Context(), git, nodeWorktreeListArgs{Common: path})
+	page, ok := result.(nodeWorktreeListResult)
+	want := nodeWorktreeStatus{Dirty: true, Untracked: 1, Ignored: 1}
+	if code != "" || !ok || len(page.Worktrees) != 1 || page.Worktrees[0].Status != want {
+		t.Fatalf("code=%q result=%+v, want one worktree with status %+v", code, result, want)
+	}
+}
+
+func TestNodeWorktreeListReturnsCursorWhenStatusConsumesPageBudget(t *testing.T) {
+	path, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{".git", "first", "second"} {
+		if err := os.Mkdir(filepath.Join(path, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	first := filepath.Join(path, "first")
+	second := filepath.Join(path, "second")
+	firstPage := true
+	git := func(ctx context.Context, args ...string) ([]byte, error) {
+		if args[3] == "worktree" {
+			return []byte("worktree " + first + "\x00\x00worktree " + second + "\x00\x00"), nil
+		}
+		if firstPage {
+			if args[2] == second {
+				t.Fatal("second probe started without its full budget")
+			}
+			// Simulate a first probe that leaves less than 500 ms on the page.
+			timer := time.NewTimer(350 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return nil, nil
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), nodeWorktreePageReplyBudget+nodeWorktreeStatusBudget+150*time.Millisecond)
+	defer cancel()
+	result, code := nodeWorktreeList(ctx, git, nodeWorktreeListArgs{Common: path})
+	page, ok := result.(nodeWorktreeListResult)
+	if code != "" || !ok || page.Total != 2 || len(page.Worktrees) != 1 ||
+		page.Worktrees[0].Path != first || page.Worktrees[0].Status.Error != "" || page.NextCursor == "" {
+		t.Fatalf("code=%q result=%+v, want first row and a cursor at the next row", code, result)
+	}
+
+	firstPage = false
+	result, code = nodeWorktreeList(t.Context(), git, nodeWorktreeListArgs{Common: path, Cursor: page.NextCursor})
+	page, ok = result.(nodeWorktreeListResult)
+	if code != "" || !ok || page.Total != 2 || len(page.Worktrees) != 1 ||
+		page.Worktrees[0].Path != second || page.Worktrees[0].Status.Error != "" || page.NextCursor != "" {
+		t.Fatalf("code=%q result=%+v, want second row and no further cursor", code, result)
+	}
+}
+
+func TestNodeWorktreeListProbeDeadlineReturnsRowError(t *testing.T) {
+	path, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(path, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	git := func(ctx context.Context, args ...string) ([]byte, error) {
+		if args[3] == "worktree" {
+			return []byte("worktree " + path + "\x00\x00"), nil
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result, code := nodeWorktreeList(ctx, git, nodeWorktreeListArgs{Common: path})
+	page, ok := result.(nodeWorktreeListResult)
+	if code != "" || !ok || len(page.Worktrees) != 1 || page.Worktrees[0].Status.Error != "status unavailable" {
+		t.Fatalf("code=%q result=%+v, want one row with a status error", code, result)
+	}
+}
+
+func TestNodeWorktreeListLateEnumerationLeavesFullFirstProbe(t *testing.T) {
+	path, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(path, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	budget := 400*time.Millisecond + nodeCommandRunBudget(nodeCommandWorktreeList) - nodeCommandRunTimeout
+	ctx, cancel := context.WithTimeout(t.Context(), budget)
+	defer cancel()
+	git := func(ctx context.Context, args ...string) ([]byte, error) {
+		delay := 350 * time.Millisecond
+		out := []byte("! ignored/\x00")
+		if args[3] == "worktree" {
+			deadline, _ := ctx.Deadline()
+			delay = time.Until(deadline) - 50*time.Millisecond
+			out = []byte("worktree " + path + "\x00\x00")
+		}
+		// Simulate enumeration finishing near its cutoff and a slow status.
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			return out, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	result, code := nodeWorktreeList(ctx, git, nodeWorktreeListArgs{Common: path})
+	page, ok := result.(nodeWorktreeListResult)
+	if code != "" || !ok || len(page.Worktrees) != 1 || page.Worktrees[0].Status != (nodeWorktreeStatus{Ignored: 1}) {
+		t.Fatalf("code=%q result=%+v, want one row with the ignored count", code, result)
+	}
+}
+
+func TestNodeWorktreeListExpiredPreflightReportsRowError(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	status := nodeListStatus(ctx, func(context.Context, ...string) ([]byte, error) {
+		t.Fatal("Git started after the row budget expired")
+		return nil, nil
+	}, filepath.Join(t.TempDir(), "missing"))
+	if status.Error != "status unavailable" {
+		t.Fatalf("status=%+v, want an unavailable status after the probe deadline", status)
 	}
 }
