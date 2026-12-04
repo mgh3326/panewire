@@ -2049,6 +2049,13 @@ func safeReport(root, job, parent, path string) error {
 	}
 	return fail(exitUsage, "report must be under the job or parent job directory")
 }
+
+// ReportAllowed is the report rule Spawn applies to a --report path, exported
+// so the hub can test a successor's report against the node's check (hk 8449).
+func ReportAllowed(jobs, job, parent, path string) error {
+	return safeReport(jobs, job, parent, path)
+}
+
 func within(root, path string) bool {
 	rel, e := filepath.Rel(root, path)
 	return e == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))

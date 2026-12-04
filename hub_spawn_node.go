@@ -1014,6 +1014,21 @@ func hubSpawnDefaultReport(args []string, job string) []string {
 	return args
 }
 
+// hubSpawnSuccessorReport gives a successor whose --parent-job is the job it
+// replaces a report under its own job directory (hk 8449). Unlike
+// hubSpawnDefaultReport it also replaces a --report-relative under any other
+// directory: an author spawned with `--parent-job P --report-relative P/x.md`
+// hands its successor P/x.md, and the node refuses that report, because P is
+// neither the successor nor its parent (internal/fleet safeReport). An absolute
+// --report is left as it is.
+func hubSpawnSuccessorReport(args []string, job string) []string {
+	if hubSpawnArg(args, "--report") != "" || strings.HasPrefix(hubSpawnArg(args, "--report-relative"), job+"/") {
+		return args
+	}
+	args = withoutEscalateAuthorFlags(args, "report-relative")
+	return append(args, "--report-relative", job+"/report.md")
+}
+
 // hubSpawnFlagArg returns the value of flag in a hub spawn's argv, read as
 // strict flag/value pairs: the element after a flag is its value and never
 // matches as a flag itself, so --purpose "--parent-job=x" cannot forge a
