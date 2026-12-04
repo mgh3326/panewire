@@ -122,6 +122,9 @@ func (a *App) endedByResultPosted(ctx context.Context, id string, strictHK bool)
 	for _, ev := range ledgerOrder(j.Events) {
 		switch ev.Kind {
 		case "job.lost":
+			if boolean(ev.Payload, "account_mark_only", false) {
+				continue
+			}
 			ledgerEnded = str(ev.Payload, "reason") == ReviewerResultPosted
 		case "job.claim", "job.claimed", "job.reclaim", "job.spawned", "job.reprompted",
 			"job.completed", "job.joined", "job.revoked", "job.handed_off":

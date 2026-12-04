@@ -317,6 +317,17 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
+	if quotaStopReasonAccountMarkOnly(event.Reason) {
+		account := quotaStopReasonAccount(event.Reason)
+		at, hasAt := quotaStopReasonCreditExhaustedAt(event.Reason)
+		if !quotaAccountCreditKey.MatchString(account) || !hasAt {
+			return retryLater("invalid_account_mark")
+		}
+		if err := h.markAccountCreditExhausted("commandcode", account, at); err != nil {
+			return retryLater("account_credit_mark_unavailable", "error", err.Error())
+		}
+		return skip("account_marked")
+	}
 	// The existing quota replacement also closes and writes this job. Order
 	// it with pool-action admission so neither can overwrite the other's end.
 	unlockJob, free := h.lockWithoutPoolAction(ctx, event.JobID)
