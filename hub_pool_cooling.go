@@ -77,19 +77,19 @@ func quotaStopReasonCreditExhaustedAt(reason string) (time.Time, bool) {
 const quotaStopCreditTimestampSkew = 5 * time.Minute
 
 // quotaStopReasonValidatedCreditExhaustedAt accepts a relayed provider time
-// only when it agrees with both the hub's announcement time and its current
-// clock. The node controls the payload timestamp; without this bound a future
-// value extends the durable account mark and a stale value can expire it
-// immediately. Small future clock skew is clamped to hub time.
+// when it agrees with the stop announcement, is not too far in the future,
+// and is still within the durable account mark's lifetime. Relays may be
+// delayed, so age alone does not invalidate a timestamp until that lifetime
+// expires. Small future clock skew is clamped to hub time.
 func quotaStopReasonValidatedCreditExhaustedAt(reason string, now time.Time) (time.Time, bool) {
 	creditAt, ok := quotaStopReasonCreditExhaustedAt(reason)
 	if !ok {
 		return time.Time{}, false
 	}
 	announcedAt, ok := quotaStopReasonAt(reason)
-	if !ok || !withinTimeSkew(creditAt, now, quotaStopCreditTimestampSkew) ||
-		!withinTimeSkew(announcedAt, now, quotaStopCreditTimestampSkew) ||
-		!withinTimeSkew(creditAt, announcedAt, quotaStopCreditTimestampSkew) {
+	if !ok || !withinTimeSkew(creditAt, announcedAt, quotaStopCreditTimestampSkew) ||
+		creditAt.After(now.Add(quotaStopCreditTimestampSkew)) || announcedAt.After(now.Add(quotaStopCreditTimestampSkew)) ||
+		!now.Before(creditAt.Add(fleet.AccountCreditMarkTTL)) || !now.Before(announcedAt.Add(fleet.AccountCreditMarkTTL)) {
 		return time.Time{}, false
 	}
 	if creditAt.After(now) {

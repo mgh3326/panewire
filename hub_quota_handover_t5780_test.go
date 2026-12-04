@@ -269,6 +269,30 @@ func TestAnnouncedImplementerRejectsOutOfWindowCommandcodeCreditTime(t *testing.
 	}
 }
 
+func TestAnnouncedImplementerAcceptsDelayedCommandcodeCreditTime(t *testing.T) {
+	const job = "pw-commandcode-delayed-credit-stop"
+	f := announcedFixture(t, job)
+	account := "commandcode:0123456789abcdef"
+	setQuotaHolderAccountKey(t, f, account)
+	observedAt := f.hub.now().Add(-6 * time.Minute)
+	event := stopEvent(job, "cc-delayed-credit-stop")
+	event.Reason = "quota_stop pool=commandcode seq=7 at=" + strconv.FormatInt(observedAt.Unix(), 10) +
+		" credit_exhausted_at=" + observedAt.UTC().Format(time.RFC3339Nano)
+	settled, filed := deliver(t, f, event, func() {
+		answerHandoverCheck(t, f, handoverReadReply(job))
+	})
+	if settled != 1 || filed != 0 {
+		t.Fatalf("settled=%d filed=%d, want the guarded hand-over to settle", settled, filed)
+	}
+	if !f.hub.accountCreditMarkHeld(account, f.hub.now()) {
+		t.Fatal("the delayed credit rejection did not mark the hub placement account")
+	}
+	handover := readOnlyPoolAction(t, f.hub).Data.Handover
+	if handover == nil || hubSpawnArg(handover.Successor.Args, "--exclude-pool") != "" {
+		t.Fatalf("delayed account-scoped successor excludes a pool: %+v", handover)
+	}
+}
+
 func setQuotaHolderAccountKey(t *testing.T, f *quotaReplaceFixture, account string) {
 	t.Helper()
 	f.holder.Outcome.AccountKey = account

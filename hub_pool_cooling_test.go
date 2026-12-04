@@ -2,12 +2,40 @@ package panewire
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/fleet"
 )
+
+func TestQuotaStopReasonValidatedCreditExhaustedAtAgeBounds(t *testing.T) {
+	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name         string
+		age          time.Duration
+		wantAccepted bool
+	}{
+		{name: "delayed relay within mark TTL", age: 6 * time.Minute, wantAccepted: true},
+		{name: "event beyond mark TTL", age: fleet.AccountCreditMarkTTL + time.Nanosecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			creditAt := now.Add(-tc.age)
+			announcedAt := creditAt
+			reason := fmt.Sprintf("quota_stop pool=commandcode at=%d credit_exhausted_at=%s", announcedAt.Unix(), creditAt.Format(time.RFC3339Nano))
+			got, ok := quotaStopReasonValidatedCreditExhaustedAt(reason, now)
+			if ok != tc.wantAccepted {
+				t.Fatalf("validated timestamp accepted=%t, want %t (age=%v)", ok, tc.wantAccepted, tc.age)
+			}
+			if ok && !got.Equal(creditAt) {
+				t.Fatalf("validated timestamp=%s, want original provider time %s", got, creditAt)
+			}
+		})
+	}
+}
 
 func TestQuotaStopCoolingRelayAndExpiry(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
