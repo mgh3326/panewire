@@ -328,6 +328,41 @@ func quotaStopPayload(j Job, stop quotastop.Stop) map[string]any {
 	return payload
 }
 
+// queueCommandcodeCreditMark leaves the account rejection in the durable node
+// outbox before the watcher closes the local credit publication. The relay is
+// an account mark only: it never ends or replaces this job.
+func (a *App) queueCommandcodeCreditMark(ctx context.Context, j Job, stop quotastop.Stop) error {
+	if stop.Pool != "commandcode" {
+		return nil
+	}
+	key := stop.AccountKey
+	if key == "" {
+		key = str(j.Receipt, "account_key")
+	}
+	if key == "" {
+		var err error
+		key, err = manualAccountKey(a, stop.Pool)
+		if err != nil {
+			return fmt.Errorf("%w: %s", errCreditAccountUnidentifiable, err)
+		}
+	}
+	if !validAccountKey(key) || accountPool(key) != stop.Pool {
+		return errCreditAccountMismatch
+	}
+	at := stop.CreditExhaustedAt.UTC().Format(time.RFC3339Nano)
+	for _, event := range j.Events {
+		if event.Kind == "job.lost" && str(event.Payload, "reason") == "quota_stop" &&
+			str(event.Payload, "pool") == stop.Pool && str(event.Payload, "account_key") == key &&
+			str(event.Payload, "credit_exhausted_at") == at && boolean(event.Payload, "account_mark_only", false) {
+			return nil
+		}
+	}
+	stop.AccountKey = key
+	payload := quotaStopPayload(j, stop)
+	payload["account_mark_only"] = true
+	return a.event(ctx, j.ID, "job.lost", payload)
+}
+
 // AnnounceQuotaStop records job.lost reason "quota_stop" for job on the node's
 // jobs root without ending its hk record: the quota-stop manager's hand-over of
 // an implementer (hk 3334). The hub replaces the job and closes the pane;

@@ -124,7 +124,7 @@ func (a *App) rearmWatchers(start func(string) error, log func(string), pendingO
 		if pendingOnly && !pendingCredit {
 			continue
 		}
-		if pendingOnly && credit.Pool != "commandcode" && creditPublicationPaused(j, credit) && !creditPublicationAccountReady(a, j, credit) {
+		if pendingOnly && creditPublicationPaused(j, credit) && !creditPublicationAccountReady(a, j, credit) {
 			continue
 		}
 		if (view.Reaped || j.Pane == "") && !pendingCredit || a.watchActive(id) {
@@ -315,18 +315,15 @@ func (a *App) watch(ctx context.Context, args []string) error {
 					if pauseErr := a.pauseCreditPublication(ctx, j, credit, err); pauseErr != nil {
 						return pauseErr
 					}
-					if credit.Pool == "commandcode" && errors.Is(err, errCreditAccountUnidentifiable) {
-						if err := a.Sleep(ctx, 5*time.Second); err != nil {
-							return err
-						}
-						continue
-					}
 					return nil
 				}
 				if err := a.Sleep(ctx, 5*time.Second); err != nil {
 					return err
 				}
 				continue
+			}
+			if err := a.queueCommandcodeCreditMark(ctx, j, credit); err != nil {
+				return err
 			}
 			return a.event(ctx, id, "job.credit_published", map[string]any{"pool": credit.Pool, "at": credit.CreditExhaustedAt.UTC().Format(time.RFC3339Nano)})
 		}
@@ -433,12 +430,6 @@ func (a *App) watch(ctx context.Context, args []string) error {
 					if pauseErr := a.pauseCreditPublication(ctx, j, credit, err); pauseErr != nil {
 						return pauseErr
 					}
-					if credit.Pool == "commandcode" && errors.Is(err, errCreditAccountUnidentifiable) {
-						if err := a.Sleep(ctx, 5*time.Second); err != nil {
-							return err
-						}
-						continue
-					}
 					return nil
 				}
 				if err := a.Sleep(ctx, 5*time.Second); err != nil {
@@ -448,6 +439,9 @@ func (a *App) watch(ctx context.Context, args []string) error {
 			}
 			creditAttempts = 0
 			lastCredit = credit.CreditExhaustedAt
+			if err := a.queueCommandcodeCreditMark(ctx, j, credit); err != nil {
+				return err
+			}
 			published := map[string]any{"pool": credit.Pool, "at": credit.CreditExhaustedAt.UTC().Format(time.RFC3339Nano)}
 			if view.Ended == "" && !view.Reaped && !workerEscalated(j) && j.QuotaRole() != "consult" && !handOff.active {
 				// The pane may have resumed while the rejection was being
