@@ -1398,6 +1398,9 @@ func escalateAuthorArgs(old []string, request hubEscalateAuthorRequest, newJob s
 	if report := hubSpawnArg(old, "--report-relative"); strings.HasPrefix(report, request.Job+"/") {
 		set("--report-relative", newJob+strings.TrimPrefix(report, request.Job))
 	}
+	// An author spawned without a report gives a successor that has --parent-job
+	// and must still name one (hk 8305).
+	args = hubSpawnDefaultReport(args, newJob)
 	// A pinned rung needs the containment an auto spawn did not have.
 	if !has("--containment") && !has("--operator-request") {
 		set("--containment", "hk:"+request.Task)

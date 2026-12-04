@@ -82,9 +82,7 @@ func launchFaultSuccessorRequest(task hubSpawnTask, host string) (fleet.Submissi
 		}
 		next.Args = append(next.Args, "--report-relative", job+"/report.md")
 	}
-	if hubSpawnArg(next.Args, "--report") == "" && hubSpawnArg(next.Args, "--report-relative") == "" {
-		next.Args = append(next.Args, "--report-relative", job+"/report.md")
-	}
+	next.Args = hubSpawnDefaultReport(next.Args, job)
 	next.Args = excludeHostArg(next.Args, host)
 	next.ParentJobExplicit = false
 	if _, err := fleet.ValidateSubmission(next); err != nil {

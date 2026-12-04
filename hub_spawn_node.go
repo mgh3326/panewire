@@ -1003,6 +1003,17 @@ func hubSpawnArg(args []string, flag string) string {
 	return ""
 }
 
+// hubSpawnDefaultReport gives a hub-built --parent-job spawn its report when
+// args name neither --report nor --report-relative: the report goes under the
+// successor's own job directory. internal/fleet's Spawn refuses a --parent-job
+// spawn without a report (`--parent-job requires --report`).
+func hubSpawnDefaultReport(args []string, job string) []string {
+	if hubSpawnArg(args, "--report") == "" && hubSpawnArg(args, "--report-relative") == "" {
+		args = append(args, "--report-relative", job+"/report.md")
+	}
+	return args
+}
+
 // hubSpawnFlagArg returns the value of flag in a hub spawn's argv, read as
 // strict flag/value pairs: the element after a flag is its value and never
 // matches as a flag itself, so --purpose "--parent-job=x" cannot forge a
