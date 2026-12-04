@@ -322,9 +322,6 @@ func (a *App) watch(ctx context.Context, args []string) error {
 				}
 				continue
 			}
-			if err := a.queueCommandcodeCreditMark(ctx, j, credit); err != nil {
-				return err
-			}
 			return a.event(ctx, id, "job.credit_published", map[string]any{"pool": credit.Pool, "at": credit.CreditExhaustedAt.UTC().Format(time.RFC3339Nano)})
 		}
 		// Observation state belongs to the attempt it was read on: a
@@ -405,9 +402,6 @@ func (a *App) watch(ctx context.Context, args []string) error {
 			if stop, ok := a.creditStopped(j, paneAgent); ok && !stop.CreditExhaustedAt.Equal(lastCredit) && !creditRejectionPublished(j, stop) {
 				credit = stop
 				payload := map[string]any{"pool": stop.Pool, "at": stop.CreditExhaustedAt.UTC().Format(time.RFC3339Nano)}
-				if stop.AccountKey != "" {
-					payload["account_key"] = stop.AccountKey
-				}
 				if paneAgent.StateChangeSeq != nil {
 					payload["state_change_seq"] = *paneAgent.StateChangeSeq
 				}
@@ -439,9 +433,6 @@ func (a *App) watch(ctx context.Context, args []string) error {
 			}
 			creditAttempts = 0
 			lastCredit = credit.CreditExhaustedAt
-			if err := a.queueCommandcodeCreditMark(ctx, j, credit); err != nil {
-				return err
-			}
 			published := map[string]any{"pool": credit.Pool, "at": credit.CreditExhaustedAt.UTC().Format(time.RFC3339Nano)}
 			if view.Ended == "" && !view.Reaped && !workerEscalated(j) && j.QuotaRole() != "consult" && !handOff.active {
 				// The pane may have resumed while the rejection was being

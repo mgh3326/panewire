@@ -149,7 +149,7 @@ func TestQuotaHandOverRetiresReusedPaneTerminally_t5808(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	q.handOver(t.Context(), "ev-reuse", "job-a", "w1:pR", "claude", "", "attempt-1", time.Now())
+	q.handOver(t.Context(), "ev-reuse", "job-a", "w1:pR", "claude", "", "attempt-1", "", time.Now())
 
 	var recorded int
 	var retry int64

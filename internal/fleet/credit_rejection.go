@@ -29,27 +29,6 @@ var (
 
 func (a *App) publishCreditRejection(ctx context.Context, j Job, stop quotastop.Stop) error {
 	key := str(j.Receipt, "account_key")
-	if stop.AccountKey != "" {
-		if key != "" && key != stop.AccountKey {
-			return errCreditAccountMismatch
-		}
-		key = stop.AccountKey
-	}
-	if stop.Pool == "commandcode" {
-		if key == "" {
-			var err error
-			key, err = manualAccountKey(a, stop.Pool)
-			if err != nil {
-				return fmt.Errorf("%w: %s", errCreditAccountUnidentifiable, err)
-			}
-		}
-		if !validAccountKey(key) || accountPool(key) != stop.Pool {
-			return errCreditAccountMismatch
-		}
-		// The watcher queues a durable account-mark relay before publishing this
-		// rejection. The mark is independent of whether the hub replaces the job.
-		return nil
-	}
 	if key != "" && (!validAccountKey(key) || accountPool(key) != stop.Pool) {
 		return errCreditAccountMismatch
 	}
@@ -176,7 +155,6 @@ func ompCreditStop(home string, j Job) (quotastop.Stop, bool) {
 		Error struct {
 			Type    string `json:"type"`
 			Code    string `json:"code"`
-			Param   string `json:"param"`
 			Message string `json:"message"`
 		} `json:"error"`
 	}
@@ -190,10 +168,6 @@ func ompCreditStop(home string, j Job) (quotastop.Stop, bool) {
 		}
 	case "openai-api":
 		if m.Provider != "openai" || m.ErrorStatus != 429 || response.Error.Code != "insufficient_quota" {
-			return quotastop.Stop{}, false
-		}
-	case "commandcode":
-		if m.Provider != "openai" || m.ErrorStatus != 429 || response.Error.Type != "rate_limit_error" || response.Error.Param != "insufficient_quota" {
 			return quotastop.Stop{}, false
 		}
 	default:

@@ -351,12 +351,6 @@ func appendHubJobRelayEvents(events []hubScannedRelayEvent, jobsDir string, job 
 				// close with it (hk 5690).
 				reason += " seq=" + strconv.FormatInt(event.Payload.StateChangeSeq, 10)
 			}
-			if event.Payload.AccountKey != "" {
-				reason += " account=" + event.Payload.AccountKey
-			}
-			if event.Payload.AccountMarkOnly {
-				reason += " account_mark_only=1"
-			}
 			if event.Payload.CreditExhaustedAt != "" {
 				reason += " credit_exhausted_at=" + event.Payload.CreditExhaustedAt
 			}
@@ -497,8 +491,6 @@ type hubInboxEvent struct {
 		Pool              string `json:"pool"`
 		ResetAt           string `json:"reset_at"`
 		StateChangeSeq    int64  `json:"state_change_seq"`
-		AccountKey        string `json:"account_key"`
-		AccountMarkOnly   bool   `json:"account_mark_only,omitempty"`
 		CreditExhaustedAt string `json:"credit_exhausted_at,omitempty"`
 		Question          string `json:"question"`
 		PR                string `json:"pr"`

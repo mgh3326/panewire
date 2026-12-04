@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 )
 
 // Stop is evidence from a single visible screen, not proof that sending
@@ -17,12 +16,8 @@ import (
 type Stop struct {
 	CreditExhaustedAt time.Time
 	Pool              string
-	// AccountKey identifies the exhausted account when a provider rejection
-	// names one through the job receipt. It is carried to the hub so account
-	// scoped pools can mark the account before replacing the job.
-	AccountKey string
-	Reset      time.Time
-	Choice     bool
+	Reset             time.Time
+	Choice            bool
 	// PoolFromProfile marks a stop whose text names the Devin account limit
 	// but not the rung that drew it (Devin's request rate limit, hk 4644):
 	// the caller names the pool from the running profile instead.
@@ -90,7 +85,7 @@ var (
 	// may wrap, so creditCommandcodeRowStart also gates its continuation.
 	creditCommandcode         = regexp.MustCompile(`(?i)^(?:⏺\s*)?(?:api error:\s*)?(?:(?:original )?error:\s*)?(?:400|429)\s+you have insufficient credits to make this request`)
 	creditCommandcodeHeadFlat = regexp.MustCompile(`(?i)^(?:⏺)?(?:apierror:)?(?:(?:original)?error:)?(?:400|429)`)
-	creditCommandcodeRowStart = regexp.MustCompile(`(?i)^(?:⏺\s*)?(?:api error:\s*)?(?:(?:original )?error:\s*)?(?:400|429)\s+you have insufficient credits to make`)
+	creditCommandcodeRowStart = regexp.MustCompile(`(?i)^(?:⏺\s*)?(?:api error:\s*)?(?:(?:original )?error:\s*)?(?:400|429)\b`)
 	// limitCommandcode is the Command Code provider's window limit as omp
 	// renders it as the error row ("Error: 429 You've reached your 5-hour usage
 	// limit for your plan. Your limit resets at 2026-11-18T08:31:56.856Z. Please
@@ -385,13 +380,13 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 			open, gap = true, false
 		default:
 			line = strings.TrimLeft(line, statusPrefixes)
-			if found && creditCommandcodeRowStart.MatchString(status) && !creditCommandcodeComplete(status) && creditCommandcodeWrapContinues(status, line) {
+			if found && creditCommandcodeRow(status) && !creditCommandcodeComplete(status) && creditCommandcodeWrapContinues(status, line) {
 				// The Command Code error can wrap at any row boundary, including
 				// inside its provider type suffix. Continue only while the joined
 				// text remains a prefix of a complete provider error.
 				status += " " + line
 				tail = nil
-			} else if found && creditCommandcodeRowStart.MatchString(status) && !creditCommandcodeComplete(status) && !isStatus(line) {
+			} else if found && creditCommandcodeRow(status) && !creditCommandcodeComplete(status) && !isStatus(line) {
 				// An invalid continuation closes this candidate. Do not reinterpret
 				// a trailing insufficient_quota fragment as a new OpenAI error.
 				later = true
@@ -563,27 +558,27 @@ func ompModelFooterRow(line string) bool {
 		return false
 	}
 	model, _, _ = strings.Cut(model, " > ")
-	words := strings.Fields(model)
-	if len(words) == 1 {
-		return hasModelVersion(words[0])
-	}
-	for _, word := range words {
-		first, _ := utf8.DecodeRuneInString(word)
-		if !unicode.IsUpper(first) && !hasModelVersion(word) {
-			return false
+	for _, token := range strings.Fields(model) {
+		if hasModelVersion(token) {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 func hasModelVersion(word string) bool {
-	return strings.IndexFunc(word, func(r rune) bool { return r >= '0' && r <= '9' }) >= 0
+	hasLetter := strings.IndexFunc(word, unicode.IsLetter) >= 0
+	hasDigit := strings.IndexFunc(word, func(r rune) bool { return r >= '0' && r <= '9' }) >= 0
+	return hasLetter && hasDigit
 }
 
 var creditCommandcode400 = regexp.MustCompile(`(?i)^(?:⏺\s*)?(?:api error:\s*)?(?:(?:original )?error:\s*)?400\s+you have insufficient credits to make this request`)
 
 func creditCommandcodePrefix(text string) bool {
 	flat := creditCommandcodeFlat(text)
+	if flat == "" {
+		return false
+	}
 	for _, message := range creditCommandcodeMessages {
 		if strings.HasPrefix(message, flat) {
 			return true

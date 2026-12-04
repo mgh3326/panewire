@@ -62,29 +62,8 @@ func quotaStopReasonAt(reason string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// quotaStopReasonAccount returns the account a quota_stop reason names
-// ("quota_stop pool=<p> account=<key>"), or "" when it names none. A
-// commandcode credit stop is scoped to one account, so its successor excludes
-// no pool: the account mark keeps it off the spent account while the pool's
-// other accounts stay placeable (hk 5138).
-func quotaStopReasonAccount(reason string) string {
-	for _, field := range strings.Fields(reason) {
-		if account, ok := strings.CutPrefix(field, "account="); ok {
-			return account
-		}
-	}
-	return ""
-}
-
-func quotaStopReasonAccountMarkOnly(reason string) bool {
-	for _, field := range strings.Fields(reason) {
-		if field == "account_mark_only=1" {
-			return true
-		}
-	}
-	return false
-}
-
+// quotaStopReasonCreditExhaustedAt returns the timestamp of a provider credit
+// rejection carried by a quota-stop handoff.
 func quotaStopReasonCreditExhaustedAt(reason string) (time.Time, bool) {
 	for _, field := range strings.Fields(reason) {
 		if value, ok := strings.CutPrefix(field, "credit_exhausted_at="); ok {
@@ -97,13 +76,16 @@ func quotaStopReasonCreditExhaustedAt(reason string) (time.Time, bool) {
 
 // Pool cooling is held in hub memory and is lost on hub restart.
 func (h *HubServer) observePoolCooling(reason string, now time.Time) bool {
-	if quotaStopReasonAccountMarkOnly(reason) {
-		return false
+	pool, _ := quotaStopReasonFields(reason)
+	if pool == "commandcode" {
+		if _, creditStop := quotaStopReasonCreditExhaustedAt(reason); creditStop {
+			return false
+		}
 	}
-	pool, reset := quotaStopReasonFields(reason)
 	if pool == "" {
 		return false
 	}
+	_, reset := quotaStopReasonFields(reason)
 	// A stop of the catalog pool devin is a paid-band stop: the SWE-2 free
 	// rungs draw on the free band and cool apart under their own key, so the
 	// paid stop holds only the paid band (fleet.BandKey, hk 4582).

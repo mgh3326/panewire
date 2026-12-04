@@ -157,48 +157,81 @@ func TestAnnouncedImplementerScreenStopIsHandedOverThroughTheGuardedPath_t5780(t
 }
 
 func TestAnnouncedCommandcodeCreditMarksAccountBeforeReplacement(t *testing.T) {
-	const job, account = "pw-commandcode-credit-stop", "commandcode:0123456789abcdef"
-	f := newQuotaReplaceFixture(t, "reviewer", job)
-	event := relayedQuotaStop(job, "commandcode")
-	event.EventID = "cc-credit-stop"
-	event.Reason += " account=" + account
-	done := make(chan quotaReplaceResult, 1)
-	go func() {
-		next, ok := f.hub.replaceQuotaStoppedAck(t.Context(), "machine-a", event, nil, nil)
-		done <- quotaReplaceResult{next, ok}
-	}()
-	f.serveCommands(t, 1)
-	if !f.hub.accountCreditMarkHeld(account, f.hub.now()) {
-		t.Fatal("the announced Command Code account was not marked before replacement started")
+	for _, tc := range []struct {
+		name    string
+		account string
+	}{
+		{name: "hub placement account", account: "commandcode:0123456789abcdef"},
+		{name: "missing account"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const job = "pw-commandcode-credit-stop"
+			f := newQuotaReplaceFixture(t, "reviewer", job)
+			if tc.account != "" {
+				setQuotaHolderAccountKey(t, f, tc.account)
+			}
+			at := f.hub.now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+			event := relayedQuotaStop(job, "commandcode")
+			event.EventID = "cc-credit-stop"
+			event.Reason += " credit_exhausted_at=" + at
+			done := make(chan quotaReplaceResult, 1)
+			go func() {
+				next, ok := f.hub.replaceQuotaStoppedAck(t.Context(), "machine-a", event, nil, nil)
+				done <- quotaReplaceResult{next, ok}
+			}()
+			f.serveCommands(t, 1)
+			if tc.account != "" && !f.hub.accountCreditMarkHeld(tc.account, f.hub.now()) {
+				t.Fatal("the hub placement account was not marked before replacement started")
+			}
+			if f.hub.observePoolCooling(event.Reason, f.hub.now()) {
+				t.Fatal("an account-scoped credit stop cooled the entire pool")
+			}
+			f.serveCommands(t, 2)
+			var successor hubSpawnTask
+			eventually(t, 2*time.Second, "the Command Code successor to be claimed", func() bool {
+				var err error
+				successor, err = f.hub.inbox.store.latestSpawnForJob(t.Context(), job+"-q1")
+				return err == nil
+			})
+			if _, err := f.hub.inbox.store.completeSpawn(t.Context(), successor, hubSpawnOutcome{RC: 0, Stage: "done", Host: quotaPlaced, Pane: "w9:p1", Profile: "sonnet"}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			f.serveCommands(t, 1)
+			select {
+			case result := <-done:
+				if !result.ok || result.job != job+"-q1" {
+					t.Fatalf("replacement = %+v", result)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("the replacement did not finish")
+			}
+			if tc.account != "" && !f.hub.accountCreditMarkHeld(tc.account, f.hub.now()) {
+				t.Fatal("the hub placement account was not durably marked")
+			}
+			successor, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), job+"-q1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.account == "" {
+				if !slices.Contains(successor.Request.Args, "--exclude-pool") || !slices.Contains(successor.Request.Args, "commandcode") {
+					t.Fatalf("successor with unknown account does not exclude Command Code: %v", successor.Request.Args)
+				}
+			} else if slices.Contains(successor.Request.Args, "--exclude-pool") {
+				t.Fatalf("successor excludes the healthy Command Code pool: %v", successor.Request.Args)
+			}
+		})
 	}
-	f.serveCommands(t, 2)
-	var successor hubSpawnTask
-	eventually(t, 2*time.Second, "the Command Code successor to be claimed", func() bool {
-		var err error
-		successor, err = f.hub.inbox.store.latestSpawnForJob(t.Context(), job+"-q1")
-		return err == nil
-	})
-	if _, err := f.hub.inbox.store.completeSpawn(t.Context(), successor, hubSpawnOutcome{RC: 0, Stage: "done", Host: quotaPlaced, Pane: "w9:p1", Profile: "sonnet"}, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	f.serveCommands(t, 1)
-	select {
-	case result := <-done:
-		if !result.ok || result.job != job+"-q1" {
-			t.Fatalf("replacement = %+v", result)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("the replacement did not finish")
-	}
-	if !f.hub.accountCreditMarkHeld(account, f.hub.now()) {
-		t.Fatal("the announced Command Code account was not durably marked")
-	}
-	successor, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), job+"-q1")
+}
+
+func setQuotaHolderAccountKey(t *testing.T, f *quotaReplaceFixture, account string) {
+	t.Helper()
+	f.holder.Outcome.AccountKey = account
+	raw, err := json.Marshal(f.holder.Outcome)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if slices.Contains(successor.Request.Args, "--exclude-pool") {
-		t.Fatalf("successor excludes the healthy Command Code pool: %v", successor.Request.Args)
+	if _, err := f.hub.inbox.store.db.ExecContext(t.Context(), "UPDATE spawn_operations SET result=? WHERE request_id=? AND attempt=?", string(raw), f.holder.Request.RequestID, f.holder.Attempt); err != nil {
+		t.Fatal(err)
 	}
 }
 

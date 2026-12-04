@@ -305,9 +305,7 @@ func spawnReceiptForRepair(events []Event) map[string]any {
 		case "job.spawned":
 			receipt = event.Payload
 		case "job.lost":
-			if !boolean(event.Payload, "account_mark_only", false) {
-				receipt = nil
-			}
+			receipt = nil
 		case "job.revoked", "job.reaped":
 			receipt = nil
 		}

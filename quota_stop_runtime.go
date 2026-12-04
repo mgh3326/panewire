@@ -102,6 +102,11 @@ func newQuotaStopManager(s *Store, root string, act bool, logger *slog.Logger) (
 			return nil, err
 		}
 	}
+	if !storeHasColumn(s.db, "quota_stop_decisions", "credit_exhausted_at") {
+		if _, err := s.db.Exec(`ALTER TABLE quota_stop_decisions ADD COLUMN credit_exhausted_at TEXT NOT NULL DEFAULT ''`); err != nil {
+			return nil, err
+		}
+	}
 	// wait_until, wait_requested and wait_adopted are a reviewer wait's handshake
 	// (hk 5749): when the watcher is asked to hold the job until, when the request
 	// was written and when its acknowledgement was seen, in milliseconds.
@@ -547,7 +552,7 @@ func (q *quotaStopManager) observe(ctx context.Context, c idleWakeCandidate, now
 		q.logger.Info("quota-stop observation", append([]any{"pane", c.PaneID, "outcome", reason}, timing...)...)
 		dbCtx, done := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer done()
-		q.recordDecisionFor(dbCtx, c, job.Role, now, "unknown", "unknown", "handover", reason, "", 0)
+		q.recordDecisionFor(dbCtx, c, job.Role, now, "unknown", "unknown", "handover", reason, "", 0, "")
 		return
 	}
 	rule, agent := herdrQuotaSignal(readCtx, c.PaneID)
@@ -566,11 +571,10 @@ func (q *quotaStopManager) observe(ctx context.Context, c idleWakeCandidate, now
 	if !ok {
 		return
 	}
-	// A provider credit rejection is recognised, then left alone: the job
-	// watcher publishes it and the hub's credit trigger sweeps the pool
-	// (hk 4625). Resuming or handing over here would race that path with a
-	// second decision on the same stop (hk 4982).
-	if !stop.CreditExhaustedAt.IsZero() {
+	// Pool-scoped API credit rejections are left to the job watcher and hub
+	// trigger. Command Code credit is account-scoped, so its quota-stop
+	// handoff lets the hub mark the account from its placement record.
+	if !stop.CreditExhaustedAt.IsZero() && stop.Pool != "commandcode" {
 		return
 	}
 	// recordDecisionFor logs a failed write itself; there is nothing more to do here.
@@ -838,7 +842,11 @@ func (q *quotaStopManager) actOnQuotaStop(ctx context.Context, c idleWakeCandida
 		due = stop.Reset.Add(time.Duration(1+int(sum[0])%5) * time.Second).UnixMilli()
 	}
 	q.logger.Info("quota-stop action", "pane", c.PaneID, "basis", basis, "pool", stop.Pool, "decision", decision, "reason", reason)
-	recorded, err := q.recordDecisionFor(dbCtx, c, job.Role, now, stop.Pool, reset, decision, reason, policy.ResumeText, due)
+	creditAt := ""
+	if !stop.CreditExhaustedAt.IsZero() {
+		creditAt = stop.CreditExhaustedAt.UTC().Format(time.RFC3339Nano)
+	}
+	recorded, err := q.recordDecisionFor(dbCtx, c, job.Role, now, stop.Pool, reset, decision, reason, policy.ResumeText, due, creditAt)
 	if err != nil || !recorded || decision != "wait" {
 		return err
 	}
@@ -869,7 +877,7 @@ func (q *quotaStopManager) actOnQuotaStop(ctx context.Context, c idleWakeCandida
 // recordDecision deduplicates known resets exactly; unknown resets are scoped
 // to an hour so a later independent stop on a reused pane is still reported.
 func (q *quotaStopManager) recordDecision(ctx context.Context, c idleWakeCandidate, now time.Time, pool, reset, decision, reason, resume string, due int64) error {
-	_, err := q.recordDecisionFor(ctx, c, "", now, pool, reset, decision, reason, resume, due)
+	_, err := q.recordDecisionFor(ctx, c, "", now, pool, reset, decision, reason, resume, due, "")
 	return err
 }
 
@@ -877,10 +885,10 @@ func (q *quotaStopManager) recordDecision(ctx context.Context, c idleWakeCandida
 // decision is left for the manager to act on even in shadow mode. recorded is
 // false when a duplicate decision or an existing pane+reset left the row as it
 // was, so a caller can tell that this call decided nothing.
-func (q *quotaStopManager) recordDecisionFor(ctx context.Context, c idleWakeCandidate, role string, now time.Time, pool, reset, decision, reason, resume string, due int64) (recorded bool, err error) {
+func (q *quotaStopManager) recordDecisionFor(ctx context.Context, c idleWakeCandidate, role string, now time.Time, pool, reset, decision, reason, resume string, due int64, creditAt string) (recorded bool, err error) {
 	shadow := !q.act && !quotaActsOn(role, pool)
 	q.store.mu.Lock()
-	result, err := q.store.db.ExecContext(ctx, `UPDATE quota_stop_decisions SET pool=?,reset=?,decision=?,reason=?,resume_text=?,due=?,action_recorded=? WHERE event_id=? AND decision='' AND NOT EXISTS (SELECT 1 FROM quota_stop_decisions d WHERE d.pane=? AND d.reset=? AND d.decision<>'' AND d.event_id<>? AND (? <> 'unknown' OR d.created / 3600000 = ?))`, pool, reset, decision, reason, resume, due, boolInt(shadow), c.EventID, c.PaneID, reset, c.EventID, reset, now.UnixMilli()/3600000)
+	result, err := q.store.db.ExecContext(ctx, `UPDATE quota_stop_decisions SET pool=?,reset=?,decision=?,reason=?,resume_text=?,due=?,action_recorded=?,credit_exhausted_at=? WHERE event_id=? AND decision='' AND NOT EXISTS (SELECT 1 FROM quota_stop_decisions d WHERE d.pane=? AND d.reset=? AND d.decision<>'' AND d.event_id<>? AND (? <> 'unknown' OR d.created / 3600000 = ?))`, pool, reset, decision, reason, resume, due, boolInt(shadow), creditAt, c.EventID, c.PaneID, reset, c.EventID, reset, now.UnixMilli()/3600000)
 	q.store.mu.Unlock()
 	if err != nil {
 		q.logger.Warn("quota-stop decision was not recorded", "error", err)
@@ -904,7 +912,7 @@ func (q *quotaStopManager) tick(ctx context.Context, now time.Time, advanceSettl
 	q.retryQuotaClears(ctx, now)
 	// The outbox is drained separately from the one-per-wake screen read.
 	q.store.mu.Lock()
-	rows, err := q.store.db.QueryContext(ctx, `SELECT event_id,job,pane,label,pool,reset,decision,reason,resume_text,due,attempted,hk_recorded,action_recorded,created,action_retry,role,owner,attempt,wait_until,wait_requested,wait_adopted FROM quota_stop_decisions WHERE decision<>'' AND ((hk_recorded=0 AND hk_retry<=?) OR (action_recorded=0 AND action_retry<=? AND (decision='handover' OR due<=? OR (decision='wait' AND role='reviewer' AND wait_adopted=0)))) ORDER BY action_recorded, event_id LIMIT 1`, now.UnixMilli(), now.UnixMilli(), now.UnixMilli())
+	rows, err := q.store.db.QueryContext(ctx, `SELECT event_id,job,pane,label,pool,reset,decision,reason,resume_text,due,attempted,hk_recorded,action_recorded,created,action_retry,role,owner,attempt,wait_until,wait_requested,wait_adopted,credit_exhausted_at FROM quota_stop_decisions WHERE decision<>'' AND ((hk_recorded=0 AND hk_retry<=?) OR (action_recorded=0 AND action_retry<=? AND (decision='handover' OR due<=? OR (decision='wait' AND role='reviewer' AND wait_adopted=0)))) ORDER BY action_recorded, event_id LIMIT 1`, now.UnixMilli(), now.UnixMilli(), now.UnixMilli())
 	if err != nil {
 		q.store.mu.Unlock()
 		return
@@ -914,11 +922,12 @@ func (q *quotaStopManager) tick(ctx context.Context, now time.Time, advanceSettl
 		due, created, actionRetry                                                       int64
 		waitUntil, waitRequested, waitAdopted                                           int64
 		attempted, hk, action                                                           int
+		creditAt                                                                        string
 	}
 	var pending []row
 	for rows.Next() {
 		var r row
-		if rows.Scan(&r.id, &r.job, &r.pane, &r.label, &r.pool, &r.reset, &r.decision, &r.reason, &r.text, &r.due, &r.attempted, &r.hk, &r.action, &r.created, &r.actionRetry, &r.role, &r.owner, &r.attempt, &r.waitUntil, &r.waitRequested, &r.waitAdopted) == nil {
+		if rows.Scan(&r.id, &r.job, &r.pane, &r.label, &r.pool, &r.reset, &r.decision, &r.reason, &r.text, &r.due, &r.attempted, &r.hk, &r.action, &r.created, &r.actionRetry, &r.role, &r.owner, &r.attempt, &r.waitUntil, &r.waitRequested, &r.waitAdopted, &r.creditAt) == nil {
 			pending = append(pending, r)
 		}
 	}
@@ -952,7 +961,7 @@ func (q *quotaStopManager) tick(ctx context.Context, now time.Time, advanceSettl
 			continue
 		}
 		if r.decision == "handover" && quotaActsOn(r.role, r.pool) {
-			q.handOver(ctx, r.id, r.job, r.pane, r.pool, r.reset, r.attempt, now)
+			q.handOver(ctx, r.id, r.job, r.pane, r.pool, r.reset, r.attempt, r.creditAt, now)
 			continue
 		}
 		if r.decision == "handover" {
@@ -1165,10 +1174,13 @@ func (q *quotaStopManager) reviewerWaitStands(job, attempt string, until int64) 
 // handed_over_to=<new job>; it sends the owner the info lane event. When it
 // cannot, the job's watcher ends the job after its grace, without a
 // replacement. A write that fails is retried after a backoff.
-func (q *quotaStopManager) handOver(ctx context.Context, id, job, pane, pool, reset, attempt string, now time.Time) {
+func (q *quotaStopManager) handOver(ctx context.Context, id, job, pane, pool, reset, attempt, creditAt string, now time.Time) {
 	stop := quotastop.Stop{Pool: pool, PaneSeq: q.observedSeq(ctx, id)}
 	if at, err := time.Parse(time.RFC3339, reset); err == nil {
 		stop.Reset = at
+	}
+	if at, err := time.Parse(time.RFC3339Nano, creditAt); err == nil {
+		stop.CreditExhaustedAt = at.UTC()
 	}
 	if q.announce == nil {
 		q.backoffAction(ctx, id, now)

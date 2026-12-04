@@ -317,17 +317,6 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	if quotaStopReasonAccountMarkOnly(event.Reason) {
-		account := quotaStopReasonAccount(event.Reason)
-		at, hasAt := quotaStopReasonCreditExhaustedAt(event.Reason)
-		if !quotaAccountCreditKey.MatchString(account) || !hasAt {
-			return retryLater("invalid_account_mark")
-		}
-		if err := h.markAccountCreditExhausted("commandcode", account, at); err != nil {
-			return retryLater("account_credit_mark_unavailable", "error", err.Error())
-		}
-		return skip("account_marked")
-	}
 	// The existing quota replacement also closes and writes this job. Order
 	// it with pool-action admission so neither can overwrite the other's end.
 	unlockJob, free := h.lockWithoutPoolAction(ctx, event.JobID)
@@ -452,13 +441,17 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	if holder.Status != "succeeded" || spawnHolderHost(holder) != machine {
 		return skip("holder_state", "status", holder.Status)
 	}
-	account := quotaStopReasonAccount(event.Reason)
-	if account != "" {
-		if !quotaAccountCreditKey.MatchString(account) {
-			return retryLater("invalid_account_key")
-		}
-		if err := h.markAccountCreditExhausted("commandcode", account, h.now()); err != nil {
-			return retryLater("account_credit_mark_unavailable", "error", err.Error())
+	account := ""
+	stopPool, _ := quotaStopReasonFields(event.Reason)
+	if at, creditStop := quotaStopReasonCreditExhaustedAt(event.Reason); stopPool == "commandcode" && creditStop {
+		account = holder.Outcome.AccountKey
+		if account != "" {
+			if !quotaAccountCreditKey.MatchString(account) {
+				return retryLater("invalid_account_key")
+			}
+			if err := h.markAccountCreditExhausted("commandcode", account, at); err != nil {
+				return retryLater("account_credit_mark_unavailable", "error", err.Error())
+			}
 		}
 	}
 	if guarded {
@@ -514,7 +507,7 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	if stopPool, _ := quotaStopReasonFields(event.Reason); stopPool != "" && spawnargs.ValuePattern.MatchString(stopPool) {
 		exclude = fleet.BandKey(stopPool)
 	}
-	if quotaStopReasonAccount(event.Reason) != "" {
+	if account != "" {
 		// An account-scoped stop says one account ran out, not the pool: the
 		// successor must be able to take the pool's other accounts, and the
 		// durable account mark keeps it off the spent one (hk 5138).

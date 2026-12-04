@@ -61,36 +61,6 @@ func relayedQuotaStop(job, pool string) hubJobEventPayload {
 	return hubJobEventPayload{JobID: job, Epoch: 1, Reason: "quota_stop pool=" + pool + " reset_at=2026-11-19T05:59:11Z reset_observed=1 seq=7", OwnerLane: "parent"}
 }
 
-func TestRelayedCommandcodeAccountMarkOnlyDoesNotReplaceOrEndJob(t *testing.T) {
-	f := newQuotaReplaceFixture(t, "reviewer", "mwr-mark-only")
-	f.hub.quotaReplaceBudget = 100 * time.Millisecond
-	at := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC)
-	event := relayedQuotaStop(f.job, "commandcode")
-	event.Reason += " account=" + ccMarkAccountA + " account_mark_only=1 credit_exhausted_at=" + at.Format(time.RFC3339Nano)
-	acked := 0
-	if job, ok := f.hub.replaceQuotaStoppedAck(t.Context(), "machine-a", event, func() { acked++ }, nil); ok || job != "" {
-		t.Fatalf("mark-only relay replacement=(%q, %t), want no replacement", job, ok)
-	}
-	if acked != 1 {
-		t.Fatalf("mark-only relay acknowledgements=%d, want 1", acked)
-	}
-	if got := f.hub.fleetSnapshot(at).AccountCreditExhausted[ccMarkAccountA]; !got.Equal(at) {
-		t.Fatalf("durable account mark = %v, want %v", got, at)
-	}
-	if f.hub.observePoolCooling(event.Reason, at) {
-		t.Fatal("account mark-only relay triggered pool cooling")
-	}
-	if _, ok := f.hub.fleetSnapshot(at).Cooling["commandcode"]; ok {
-		t.Fatal("account mark-only relay cooled the whole Command Code pool")
-	}
-	if got, _ := f.jobs.records[f.job]["state"].(string); got != "spawned" {
-		t.Fatalf("mark-only relay changed job state to %q, want spawned", got)
-	}
-	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), f.job+"-q1"); err == nil {
-		t.Fatal("mark-only relay spawned a replacement")
-	}
-}
-
 // hk 5690, the root cause of the 2026-11-19 losses: the hub began a replacement
 // only for the bare reason "quota_stop", but every relayed announcement carries
 // "pool=" and "reset_at=", so no announced stop was ever replaced. The relayed

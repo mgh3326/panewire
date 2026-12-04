@@ -75,7 +75,15 @@ func pendingCreditRejection(j Job) (quotastop.Stop, bool) {
 		case "job.credit_rejection":
 			at, err := time.Parse(time.RFC3339Nano, str(ev.Payload, "at"))
 			if err == nil {
-				pending = quotastop.Stop{Pool: str(ev.Payload, "pool"), AccountKey: str(ev.Payload, "account_key"), CreditExhaustedAt: at}
+				pool := str(ev.Payload, "pool")
+				if pool == "commandcode" {
+					// Older watcher versions recorded this pool through the
+					// pool-scoped API path. Command Code is handed off by the
+					// quota-stop manager so the hub can use its placement account.
+					pending = quotastop.Stop{}
+				} else {
+					pending = quotastop.Stop{Pool: pool, CreditExhaustedAt: at}
+				}
 			}
 		case "job.credit_published":
 			if str(ev.Payload, "pool") == pending.Pool && str(ev.Payload, "at") == pending.CreditExhaustedAt.UTC().Format(time.RFC3339Nano) {
@@ -186,12 +194,6 @@ func (a *App) creditStopped(j Job, ag Agent) (quotastop.Stop, bool) {
 	}
 	if slices.Contains(spawnRoles, j.QuotaRole()) {
 		if stop, ok := ompCreditStop(a.Home, j); ok {
-			if stop.Pool == "commandcode" {
-				stop.AccountKey = str(j.Receipt, "account_key")
-				if stop.AccountKey == "" {
-					stop.AccountKey, _ = manualAccountKey(a, stop.Pool)
-				}
-			}
 			return stop, true
 		}
 	}
@@ -311,9 +313,6 @@ func (h quotaHandOff) expired(now time.Time, ag Agent, present bool) bool {
 
 func quotaStopPayload(j Job, stop quotastop.Stop) map[string]any {
 	payload := map[string]any{"pane_id": j.Pane, "reason": "quota_stop", "pool": stop.Pool}
-	if stop.AccountKey != "" {
-		payload["account_key"] = stop.AccountKey
-	}
 	if !stop.Reset.IsZero() {
 		payload["reset_at"] = stop.Reset.UTC().Format(time.RFC3339)
 	}
@@ -326,41 +325,6 @@ func quotaStopPayload(j Job, stop quotastop.Stop) map[string]any {
 		payload["state_change_seq"] = stop.PaneSeq
 	}
 	return payload
-}
-
-// queueCommandcodeCreditMark leaves the account rejection in the durable node
-// outbox before the watcher closes the local credit publication. The relay is
-// an account mark only: it never ends or replaces this job.
-func (a *App) queueCommandcodeCreditMark(ctx context.Context, j Job, stop quotastop.Stop) error {
-	if stop.Pool != "commandcode" {
-		return nil
-	}
-	key := stop.AccountKey
-	if key == "" {
-		key = str(j.Receipt, "account_key")
-	}
-	if key == "" {
-		var err error
-		key, err = manualAccountKey(a, stop.Pool)
-		if err != nil {
-			return fmt.Errorf("%w: %s", errCreditAccountUnidentifiable, err)
-		}
-	}
-	if !validAccountKey(key) || accountPool(key) != stop.Pool {
-		return errCreditAccountMismatch
-	}
-	at := stop.CreditExhaustedAt.UTC().Format(time.RFC3339Nano)
-	for _, event := range j.Events {
-		if event.Kind == "job.lost" && str(event.Payload, "reason") == "quota_stop" &&
-			str(event.Payload, "pool") == stop.Pool && str(event.Payload, "account_key") == key &&
-			str(event.Payload, "credit_exhausted_at") == at && boolean(event.Payload, "account_mark_only", false) {
-			return nil
-		}
-	}
-	stop.AccountKey = key
-	payload := quotaStopPayload(j, stop)
-	payload["account_mark_only"] = true
-	return a.event(ctx, j.ID, "job.lost", payload)
 }
 
 // AnnounceQuotaStop records job.lost reason "quota_stop" for job on the node's

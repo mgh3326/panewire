@@ -27,6 +27,7 @@ func TestCreditExhaustedCommandcodeOmpRenderingsHK8423(t *testing.T) {
 		{"old 400 form", old400 + "\n", true},
 		{"old 400 form with closing type parenthesis", "400 You have insufficient credits to make this request. (type=invalid_request_error)\n", true},
 		{"ordinary prose", "The error says You have insufficient credits to make this request.\n", false},
+		{"answer footer followed by output", "Original error: 429 You have insufficient credits to make this request. Please purchase more credits to continue using the service. (type=rate_limit_error param=insufficient_quota)\n◉ The Answer Is\nThe request completed.\n", false},
 		{"code block", "```\n429 You have insufficient credits to make this request\n```\n", false},
 		{"wrong status", "Original error: 401 You have insufficient credits to make this request\n", false},
 		{"later ordinary output", original + "\nI will retry with a smaller prompt.\n", false},
@@ -63,8 +64,8 @@ func TestCreditExhaustedCommandcodeOmpRenderingsHK8423(t *testing.T) {
 			}
 		})
 	}
-	if _, ok := Classify("Original error: 429 You have insufficient credits to make this request. Please purchase more credits to continue using the service. (type=rate_limit_error param=insufficient_quota)\n◔ Claude Opus\n", now, time.UTC); !ok {
-		t.Fatal("a versionless model-name footer invalidated the Command Code stop")
+	if _, ok := Classify("Original error: 429 You have insufficient credits to make this request. Please purchase more credits to continue using the service. (type=rate_limit_error param=insufficient_quota)\n◔ Claude Opus\n", now, time.UTC); ok {
+		t.Fatal("a footer without a version-bearing model token kept the Command Code stop")
 	}
 	for _, pool := range []string{"anthropic-api", "openai-api"} {
 		t.Run("generic continuation is not chrome for "+pool, func(t *testing.T) {
@@ -86,5 +87,25 @@ func TestCreditExhaustedCommandcodeOmpRenderingsHK8423(t *testing.T) {
 	}
 	if _, ok := Classify("ordinary output\n◑ DeepSeek V4.1 Flash\n", now, time.UTC); ok {
 		t.Fatal("an omp footer without an error status became a stop")
+	}
+}
+
+func TestCreditExhaustedCommandcodeEveryWordWrapHK8423(t *testing.T) {
+	const message = "You have insufficient credits to make this request. Please purchase more credits to continue using the service. (type=rate_limit_error param=insufficient_quota)"
+	const first = "Original error: 429 "
+	words := strings.Fields(message)
+	now := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC)
+	for split := 1; split < len(words); split++ {
+		screen := first + strings.Join(words[:split], " ") + "\n" + strings.Join(words[split:], " ") + "\n"
+		t.Run(strings.Join(words[:split], "_"), func(t *testing.T) {
+			stop, ok := Classify(screen, now, time.UTC)
+			if !ok || stop.Pool != "commandcode" || !stop.CreditExhaustedAt.Equal(now) {
+				t.Fatalf("Classify = (%+v, %t), want Command Code credit stop", stop, ok)
+			}
+			pool, ok := CreditExhausted(screen)
+			if !ok || pool != "commandcode" {
+				t.Fatalf("CreditExhausted = (%q, %t), want Command Code credit stop", pool, ok)
+			}
+		})
 	}
 }
