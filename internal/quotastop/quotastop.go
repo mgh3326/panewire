@@ -397,7 +397,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 	// prompt, afterEdge the rule that closes the composer. A status row drawn
 	// right under that rule is boxed. Claude's continue footer under a boxed
 	// usage row starts the status area: every row below it is chrome.
-	afterPrompt, afterEdge, boxed, statusArea, areaRows := false, false, false, false, false
+	afterPrompt, afterEdge, boxed, statusArea := false, false, false, false
 	for _, raw := range strings.Split(strings.ReplaceAll(screen, "\r", ""), "\n") {
 		line := strings.TrimSpace(raw)
 		indent := len(raw) - len(strings.TrimLeft(raw, " \t"))
@@ -405,20 +405,17 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 		afterEdge = ruleLine(line) && afterPrompt
 		afterPrompt = promptChrome(line)
 		switch {
-		case statusArea && promptChrome(line):
-			// The bare composer drawn below the status area is the live composer
-			// of a screen quoted above (hk 8475 review): it ends the stop.
-			later = true
-		case statusArea && userTurn(line) && areaRows:
-			// A prompt-marked row after statusline rows is typed input, not the
-			// statusline's own first row, so it ends the stop (hk 8475).
+		case statusArea && indent == 0 && line != "" && !isStatus(strings.TrimLeft(line, statusPrefixes)):
+			// Flush-left rows under the continue footer are not Claude's status area
+			// (hk 8475 review): a typed turn, a composer, or transcript output shows
+			// the pane has moved on, and the stop ends even with no composer after it.
 			later = true
 		case statusArea && !isStatus(strings.TrimLeft(line, statusPrefixes)):
-			// Claude's status rows are chrome and are not kept in the block, so
-			// no statusline text can change the stop's pool or reset. A row that
-			// isStatus accepts is a new limit, not chrome: it falls through and
-			// starts a new status (hk 8475 review).
-			areaRows = true
+			// Indented rows under the continue footer are the statusline hook's and
+			// the permission row, chrome whatever their wording. They are not kept in
+			// the block, so no statusline text can change the stop's pool or reset. A
+			// row that isStatus accepts is a new limit: it falls through and starts a
+			// new status.
 		case line == "" || ruleLine(line):
 			open = open && line == ""
 			gap = gap || line == ""
@@ -493,7 +490,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 				// Under a boxed usage row it opens the status area (hk 8475).
 				tail = append(tail, line)
 				if boxed && claudeContinue.MatchString(line) {
-					statusArea, areaRows = true, false
+					statusArea = true
 				}
 			} else {
 				later = true

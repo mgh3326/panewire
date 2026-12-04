@@ -173,3 +173,37 @@ func TestClassifyClaudeStatusAreaPromptGlyphStatuslineRowIsChrome(t *testing.T) 
 		t.Fatalf("ClassifyAgent = (%+v, %v), want the 7:20am AutoContinue stop", got, ok)
 	}
 }
+
+// hk 8475 review (round 3): the statusline is indented under the continue footer.
+// Output that is flush-left after it (the transcript, a typed turn, a composer)
+// is not the statusline, so the stop ends even with no composer after it: the
+// pane has resumed.
+func TestClassifyClaudeStatusAreaOutputUnderFooterIsNoStop(t *testing.T) {
+	local := time.FixedZone("Asia/Seoul", 9*3600)
+	now := time.Date(2026, 12, 4, 19, 20, 0, 0, time.UTC)
+	const footer = "  ⚠ Usage limit reached · limit resets 7:20am\n" +
+		"    Continuing automatically at 7:20am · Esc to cancel · /usage-credits to continue now\n"
+	for name, screen := range map[string]string{
+		"output, no composer":       claudeUsagePrompt + footer + "⏺ Resumed, fixing the test now.\n",
+		"typed turn then output":    claudeUsagePrompt + footer + "❯ continue\n⏺ Resumed, fixing the test now.\n",
+		"composer after the footer": claudeUsagePrompt + footer + claudeUsagePrompt,
+	} {
+		if got, ok := ClassifyAgent(screen, "claude", now, local); ok {
+			t.Fatalf("%s: ClassifyAgent = %+v, want no stop", name, got)
+		}
+	}
+}
+
+// hk 8475 review (round 3): an indented prompt-led statusline row after another
+// hook row is the statusline's, not typed input, so the stop stands.
+func TestClassifyClaudeStatusAreaIndentedGlyphHookRowIsChrome(t *testing.T) {
+	local := time.FixedZone("Asia/Seoul", 9*3600)
+	now := time.Date(2026, 12, 4, 19, 20, 0, 0, time.UTC)
+	want := time.Date(2026, 12, 4, 22, 20, 0, 0, time.UTC)
+	const footer = "  ⚠ Usage limit reached · limit resets 7:20am\n" +
+		"    Continuing automatically at 7:20am · Esc to cancel · /usage-credits to continue now\n"
+	got, ok := ClassifyAgent(claudeUsagePrompt+footer+"  [Opus 5.5] │ repo git:(main)\n  ❯ main · ctx 74%\n", "claude", now, local)
+	if !ok || !got.Reset.Equal(want) || !got.AutoContinue {
+		t.Fatalf("ClassifyAgent = (%+v, %v), want the 7:20am AutoContinue stop", got, ok)
+	}
+}
