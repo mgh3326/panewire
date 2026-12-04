@@ -344,7 +344,7 @@ func TestNodeWorktreeListReturnsCursorWhenStatusConsumesPageBudget(t *testing.T)
 		if args[3] == "worktree" {
 			return []byte("worktree " + first + "\x00\x00worktree " + second + "\x00\x00"), nil
 		}
-		if slow {
+		if slow && args[2] == second {
 			// Simulate a traversal that takes all of the page's status budget.
 			<-ctx.Done()
 			return nil, ctx.Err()
@@ -357,8 +357,8 @@ func TestNodeWorktreeListReturnsCursorWhenStatusConsumesPageBudget(t *testing.T)
 	result, code := nodeWorktreeList(ctx, git, nodeWorktreeListArgs{Common: path})
 	page, ok := result.(nodeWorktreeListResult)
 	if code != "" || !ok || page.Total != 2 || len(page.Worktrees) != 1 ||
-		page.Worktrees[0].Path != first || page.Worktrees[0].Status.Error != "status unavailable" || page.NextCursor == "" {
-		t.Fatalf("code=%q result=%+v, want first row with a status error and a cursor", code, result)
+		page.Worktrees[0].Path != first || page.Worktrees[0].Status.Error != "" || page.NextCursor == "" {
+		t.Fatalf("code=%q result=%+v, want first row and a cursor at the interrupted probe", code, result)
 	}
 
 	slow = false

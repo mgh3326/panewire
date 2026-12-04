@@ -119,12 +119,25 @@ func nodeWorktreeList(ctx context.Context, git relayCommandRunner, args nodeWork
 	if !nodeCommonDirIsGit(args.Common) {
 		return nodeWorktreeListCommonDirMissing, "invalid_args"
 	}
-	out, err := git(ctx, "--no-optional-locks", "-C", args.Common, "worktree", "list", "--porcelain", "-z")
+	// Reserve time for both an enumeration failure reply and a partial page.
+	pageCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		pageCtx, cancel = context.WithDeadline(ctx, deadline.Add(-nodeWorktreePageReplyBudget))
+		defer cancel()
+	}
+	out, err := git(pageCtx, "--no-optional-locks", "-C", args.Common, "worktree", "list", "--porcelain", "-z")
+	if errors.Is(pageCtx.Err(), context.DeadlineExceeded) {
+		return "deadline before first row", "herdr_failed"
+	}
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
 			prefix := fmt.Sprintf("git worktree list rc=%d", exit.ExitCode())
-			return nodeCommandStderrDetail(prefix, exit.Stderr), "herdr_failed"
+			if diagnosis := nodeWorktreeListGitDiagnosis(exit.Stderr); diagnosis != "" {
+				prefix += ": " + diagnosis
+			}
+			return prefix, "herdr_failed"
 		}
 		return "git worktree list could not run", "herdr_failed"
 	}
@@ -160,24 +173,21 @@ func nodeWorktreeList(ctx context.Context, git relayCommandRunner, args nodeWork
 	if args.Limit != nil {
 		limit = *args.Limit
 	}
-	// Bound status collection separately so a slow final probe leaves time
-	// to return the rows already collected and a cursor.
-	statusCtx := ctx
-	if deadline, ok := ctx.Deadline(); ok {
-		var cancel context.CancelFunc
-		statusCtx, cancel = context.WithDeadline(ctx, deadline.Add(-nodeWorktreePageReplyBudget))
-		defer cancel()
-	}
 	result := nodeWorktreeListResult{Worktrees: make([]nodeListedWorktree, 0), Total: len(rows)}
 	for i := start; i < len(rows) && i < start+limit; i++ {
-		if statusCtx.Err() != nil {
+		if pageCtx.Err() != nil {
 			if len(result.Worktrees) == 0 {
 				return "deadline before first row", "herdr_failed"
 			}
 			result.NextCursor = nodeListCursor(snapshot, i)
 			break
 		}
-		rows[i].Status = nodeListStatus(statusCtx, git, rows[i].Path)
+		status := nodeListStatus(pageCtx, git, rows[i].Path)
+		if len(result.Worktrees) > 0 && status.Error == "status unavailable" && pageCtx.Err() != nil {
+			result.NextCursor = nodeListCursor(snapshot, i)
+			break
+		}
+		rows[i].Status = status
 		result.Worktrees = append(result.Worktrees, rows[i])
 		result.NextCursor = ""
 		if i+1 < len(rows) {
@@ -194,6 +204,24 @@ func nodeWorktreeList(ctx context.Context, git relayCommandRunner, args nodeWork
 		}
 	}
 	return result, ""
+}
+
+// Git may quote local configuration values or other data in stderr. Match
+// known diagnostics and return only fixed text.
+func nodeWorktreeListGitDiagnosis(stderr []byte) string {
+	for _, line := range strings.Split(string(stderr), "\n") {
+		switch {
+		case strings.HasPrefix(line, "fatal: detected dubious ownership"):
+			return "dubious repository ownership"
+		case strings.HasPrefix(line, "fatal: bad boolean config value"),
+			strings.HasPrefix(line, "fatal: bad config line"),
+			strings.HasPrefix(line, "error: bad config line"):
+			return "invalid Git configuration"
+		case strings.HasPrefix(line, "fatal: not a git repository"):
+			return "not a Git repository"
+		}
+	}
+	return ""
 }
 
 func nodeListStatus(ctx context.Context, git relayCommandRunner, path string) nodeWorktreeStatus {

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -90,7 +91,8 @@ func parseHubNodeCommandResult(raw []byte) (hubNodeCommandResult, bool) {
 		}
 		if detail, found := fields["detail"]; found {
 			detailed := result.Error == "done_failed" || result.Op == nodeCommandWorktreeList && (result.Error == "invalid_args" || result.Error == "herdr_failed")
-			if len(fields) != 5 || !detailed || json.Unmarshal(detail, &result.Detail) != nil || len(result.Detail) > nodeCommandDetailLimit || !utf8.ValidString(result.Detail) || strings.ContainsAny(result.Detail, "\r\n") {
+			if len(fields) != 5 || !detailed || json.Unmarshal(detail, &result.Detail) != nil || len(result.Detail) > nodeCommandDetailLimit || !utf8.ValidString(result.Detail) || strings.ContainsAny(result.Detail, "\r\n") ||
+				result.Op == nodeCommandWorktreeList && strings.IndexFunc(result.Detail, unicode.IsControl) >= 0 {
 				return hubNodeCommandResult{}, false
 			}
 		} else if len(fields) != 4 {

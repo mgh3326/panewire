@@ -19,26 +19,6 @@ const hubRelayPayloadTextLimit = 240
 
 const nodeCommandDetailLimit = 240
 
-// nodeCommandStderrDetail keeps the step and exit status followed by the last
-// diagnostic line, within the node.command.result detail field's byte limit.
-func nodeCommandStderrDetail(prefix string, stderr []byte) string {
-	line := strings.TrimSpace(string(stderr))
-	if i := strings.LastIndexAny(line, "\r\n"); i >= 0 {
-		line = strings.TrimSpace(line[i+1:])
-	}
-	if line == "" {
-		return prefix
-	}
-	line = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || unicode.IsSpace(r) {
-			return ' '
-		}
-		return r
-	}, line)
-	prefix += ": "
-	return prefix + utf8PrefixWithin(line, nodeCommandDetailLimit-len(prefix))
-}
-
 const launchFaultScreenTailLimit = 1024
 
 // ladderDeferralReasonLimit bounds the reason an owed ladder step stores and

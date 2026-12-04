@@ -1239,8 +1239,8 @@ nodes to fall back to the generic `invalid_args` reply.
 
 For hubs advertising `worktree_list_failure_detail`, `herdr_failed` carries a
 one-line detail of at most 240 bytes. A Git exit reports `git worktree list`,
-the exit status and the last stderr line if present. A page that runs out of
-time before it starts its first row reports `deadline before first row`.
+the exit status and a fixed diagnosis when Git reports a recognized error. A
+page that runs out of time during enumeration or before its first row reports `deadline before first row`.
 Other hubs receive the bare error code.
 
 A cursor is valid only for the same repository snapshot and node process. If

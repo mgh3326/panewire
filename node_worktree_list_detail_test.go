@@ -104,7 +104,7 @@ func TestNodeWorktreeListGitFailureDetail(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := &HubClient{nodeGit: func(ctx context.Context, args ...string) ([]byte, error) {
-		return exec.CommandContext(ctx, "/bin/sh", "-c", "printf 'earlier line\\nlast diagnostic\\n' >&2; exit 128").Output()
+		return exec.CommandContext(ctx, "/bin/sh", "-c", "printf 'earlier line\\nfatal: bad boolean config value SECRET_FIXTURE for core.bare\\n' >&2; exit 128").Output()
 	}}
 	for _, enabled := range []bool{false, true} {
 		payload := worktreeListReplyOverPeer(t, t.Context(), client, common, func(peer *hubClientConnection) {
@@ -114,7 +114,7 @@ func TestNodeWorktreeListGitFailureDetail(t *testing.T) {
 		result, ok := parseHubNodeCommandResult(payload)
 		want := ""
 		if enabled {
-			want = "git worktree list rc=128: last diagnostic"
+			want = "git worktree list rc=128: invalid Git configuration"
 		}
 		if !ok || result.Error != "herdr_failed" || result.Detail != want {
 			t.Fatalf("reply=%s want detail=%q", payload, want)
@@ -132,12 +132,9 @@ func TestNodeWorktreeListDeadlineDetail(t *testing.T) {
 	client := &HubClient{nodeGit: func(context.Context, ...string) ([]byte, error) {
 		return []byte("worktree " + common + "\x00\x00"), nil
 	}}
-	payload := worktreeListReplyOverPeer(t, ctx, client, common, func(peer *hubClientConnection) {
-		peer.acceptsWorktreeListFailureDetail.Store(true)
-	})
-	result, ok := parseHubNodeCommandResult(payload)
-	if !ok || result.Error != "herdr_failed" || result.Detail != "deadline before first row" {
-		t.Fatalf("reply=%s", payload)
+	result, code := nodeWorktreeList(ctx, client.nodeGit, nodeWorktreeListArgs{Common: common})
+	if code != "herdr_failed" || result != "deadline before first row" {
+		t.Fatalf("result=%v code=%q", result, code)
 	}
 }
 
@@ -154,8 +151,40 @@ func TestNodeWorktreeListCLIGitFailureDetail(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	args := []string{"worktree-list", "--hub-url", fixture.server.URL, "--hub-token-env", operator, "--host", "node-a", "--common", dir, "--all"}
-	code := runNodeCLI(args, &stdout, &stderr, hubCLIDeps{AllowInsecureForTests: true})
-	if code != ExitDaemonUnavailable || stdout.Len() != 0 || !strings.Contains(stderr.String(), "herdr_failed git worktree list rc=128: fatal: not a git repository") {
+	deps := hubCLIDeps{AllowInsecureForTests: true}
+	probe := slices.Clone(args)
+	probe[len(probe)-2] = filepath.Join(dir, "missing")
+	eventually(t, 5*time.Second, "node received hub features", func() bool {
+		var probeStderr bytes.Buffer
+		runNodeCLI(probe, &bytes.Buffer{}, &probeStderr, deps)
+		return strings.Contains(probeStderr.String(), nodeWorktreeListCommonDirMissing)
+	})
+	code := runNodeCLI(args, &stdout, &stderr, deps)
+	if code != ExitDaemonUnavailable || stdout.Len() != 0 || !strings.Contains(stderr.String(), `herdr_failed "git worktree list rc=128: not a Git repository"`) {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestWorktreeListHubRejectsTerminalControlDetail(t *testing.T) {
+	payload := []byte(`{"type":"node.command.result","request_id":"cmd-1","op":"worktree.list","error":"herdr_failed","detail":"git error\u001b[2J"}`)
+	if _, ok := parseHubNodeCommandResult(payload); ok {
+		t.Fatal("hub accepted terminal escape in worktree.list detail")
+	}
+}
+
+func TestNodeWorktreeListEnumerationDeadline(t *testing.T) {
+	common := t.TempDir()
+	if err := os.Mkdir(filepath.Join(common, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), nodeWorktreePageReplyBudget+50*time.Millisecond)
+	defer cancel()
+	git := func(ctx context.Context, _ ...string) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	result, code := nodeWorktreeList(ctx, git, nodeWorktreeListArgs{Common: common})
+	if code != "herdr_failed" || result != "deadline before first row" || ctx.Err() != nil {
+		t.Fatalf("result=%v code=%q command context=%v", result, code, ctx.Err())
 	}
 }

@@ -238,7 +238,7 @@ func (connect nodeReapConnect) run(stdout, stderr io.Writer, deps hubCLIDeps, ca
 		return ExitConditionInvalid
 	case errors.As(err, &hubErr):
 		if hubErr.Detail != "" {
-			fmt.Fprintln(stderr, "node reap failed:", hubErr.Code, hubErr.Detail)
+			fmt.Fprintf(stderr, "node reap failed: %s %q\n", hubErr.Code, hubErr.Detail)
 		} else {
 			fmt.Fprintln(stderr, "node reap failed:", hubErr.Code)
 		}
