@@ -1115,11 +1115,11 @@ func (h *HubServer) observeNodeLoops(machineID string, loops *hubNodeLoopsPayloa
 	}
 }
 
-// nodeSessionClock is a machine's hub session as the loop notices read it: when
-// its current session connected, and whether that session is live now.
+// nodeSessionClock records the start of the machine's current connected state,
+// including recovery from a stale state on the same socket.
 type nodeSessionClock struct {
-	connectedSince time.Time
-	live           bool
+	liveSince time.Time
+	live      bool
 }
 
 // nodeSessionClocks snapshots every known machine's session. It takes h.mu,
@@ -1129,7 +1129,7 @@ func (h *HubServer) nodeSessionClocks() map[string]nodeSessionClock {
 	defer h.mu.Unlock()
 	clocks := make(map[string]nodeSessionClock, len(h.nodes))
 	for machine, record := range h.nodes {
-		clocks[machine] = nodeSessionClock{connectedSince: record.connectedSince, live: record.state == "connected"}
+		clocks[machine] = nodeSessionClock{liveSince: record.stateSince, live: record.state == "connected"}
 	}
 	return clocks
 }
@@ -1155,11 +1155,9 @@ func nodeNoticeStaleFrom(row loopsRowEntry, apparentTicks map[string]time.Time, 
 // notice for it.
 //
 // The stale rule counts a loop only while its machine has a live hub session,
-// and measures from the later of the row's last tick and the session's
-// connect, so a node restart or a hub-session reconnect starts the clock
-// afresh and a loop must miss its effective stale threshold in a live session
-// to be stale (hk 8194). The root cause was the tick clock alone: a report's receipt minus
-// its age kept aging through the gap in which no report could arrive.
+// and measures from the later of the row's last tick and the start of the
+// current connected state (docs/loops.md). A pong can restore that state on
+// the same socket before a heartbeat delivers ticks from the stale period.
 func (h *HubServer) nodeLoopNoticeHits(now time.Time) []loopNoticeHit {
 	date := loopDateOf(now)
 	sessions := h.nodeSessionClocks()
@@ -1181,8 +1179,8 @@ func (h *HubServer) nodeLoopNoticeHits(now time.Time) []loopNoticeHit {
 			interval := time.Duration(row.IntervalS) * time.Second
 			if interval > 0 && judgeStale {
 				if from, ok := nodeNoticeStaleFrom(row, apparentTicks, epochStarted); ok {
-					if session.connectedSince.After(from) {
-						from = session.connectedSince
+					if session.liveSince.After(from) {
+						from = session.liveSince
 					}
 					if stale, reason := loopStale(now, from, interval); stale {
 						hits = append(hits, loopNoticeHit{Machine: machine, Mechanism: loopMechanism(row.Mechanism), Reason: reason})
