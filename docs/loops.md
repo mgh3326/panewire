@@ -164,9 +164,11 @@ Thresholds (`3`, `60s`, `20`, `10%`) live in `hub_loop_ledger.go`
 Intervals of 20 seconds or more retain their three-interval threshold. At most
 one notice per mechanism per day; several reasons for one mechanism share its
 one line.
-The stale clock of a node's rows starts no earlier than its live hub session's
-connect, and a machine with no live session is not judged stale (hk 8194), so
-a restart or reconnect is not a stale loop.
+The hub judges node loop staleness only while the machine is connected. The
+stale clock starts no earlier than the machine's latest transition to
+connected, whether it opened a new session (hk 8194) or recovered from
+stale on the same socket (hk 8505). A keepalive can restore connectivity
+before the next heartbeat carries fresh loop ticks.
 
 ## Node mechanisms (hk 5117, track A2)
 
