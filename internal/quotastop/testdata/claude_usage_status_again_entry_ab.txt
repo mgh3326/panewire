@@ -1,0 +1,41 @@
+```
+  the previous reviewed head and passes on the new one, and claims only what that test shows; when no test can be
+  written (such as for a document line or build file), say so in one clause. | ack: panewire inbox list --lane
+  athk8466-entry-ab --unread; read each item, act on it or record its disposition, then panewire inbox ack <id>;
+  acknowledging does not resolve a finding
+
+● Usage limit reached again · set to continue automatically at 12:20pm
+  ⎿  You've hit your 5-hour limit · resets 12:20pm (Asia/Seoul)
+
+❯ [r871564qr9q] [replayed after hub restart - first sent 2026-12-05 08:08:17 KST - may be a duplicate, do not re-run]
+  (같은 내용이 두 번 보이면 재실행 금지) [event] athk8466-entry-ab :: [mergewake] FINDINGS (re-sent: no ack in 15m0s)
+  mgh3326/auto_trader#3004 head=b78e1d4 | 4 finding(s) for lane athk8466-entry-ab: 1) medium
+  app/services/level_plan_mock_executor/entry_ab_runner.py:229
+  https://github.com/mgh3326/auto_trader/pull/3004#discussion_r4806918694; 2) medium
+  app/services/level_plan_mock_executor/entry_ab_runner.py:238
+  https://github.com/mgh3326/auto_trader/pull/3004#discussion_r4806911189; 3) medium
+  app/services/level_plan_mock_executor/entry_ab_runner.py:320
+  https://github.com/mgh3326/auto_trader/pull/3004#discussion_r4806911195; 4) low
+  app/services/level_plan_mock_executor/entry_ab_runner.py:223
+  https://github.com/mgh3326/auto_trader/pull/3004#discussion_r4806918703 | rule: this head has no open critical/high
+  finding; defer each open medium/low finding to ONE follow-up hk task for this PR (this PR task's project and lane,
+  kind fix, title "PR #3004 follow-ups: ..."), answer each open medium thread "disposition: defer hk <id>", and push
+  nothing more for them; the PR merges at this head once required checks pass, and a failed required check is still
+  fixed in the PR | critical/high/Major: fix commit or dismissal evidence (command+output or disproving code line);
+  accepted replies: "Fixed in <sha>", "Dismiss: <evidence>", "Disposition: fixed <sha>", "Disposition: dismiss
+  <evidence>", or "Disposition: defer <hk task>" (defer only for nonblocking findings); fixes require a commit in the
+  PR after the finding; reply to every other with a disposition. A "Fixed in <sha>" reply names a test that fails on
+  the previous reviewed head and passes on the new one, and claims only what that test shows; when no test can be
+  written (such as for a document line or build file), say so in one clause. | ack: panewire inbox list --lane
+  athk8466-entry-ab --unread; read each item, act on it or record its disposition, then panewire inbox ack <id>;
+  acknowledging does not resolve a finding
+
+● Usage limit reached again · set to continue automatically at 12:20pm
+  ⎿  You've hit your 5-hour limit · resets 12:20pm (Asia/Seoul)
+                                                                               ✔ Update installed · /restart to apply
+─────────────────────────────────────────────────────────────────────────────────────────────────── athk8466-entry-ab ─
+❯
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · limit resets 12:20pm
+    Continuing automatically at 12:20pm · Esc to cancel · /usage-credits to continue now
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #3004

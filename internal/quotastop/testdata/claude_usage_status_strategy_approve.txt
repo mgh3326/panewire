@@ -1,0 +1,41 @@
+```
+❯ [r871472q60q] [replayed after hub restart - first sent 2026-12-05 03:49:50 KST - may be a duplicate, do not re-run]…
+  mgh3326/factortrail#52 head=b03eb61 | 1 finding(s) for lane fthk8470-strategy-approve-align: 1) advisory
+  internal/providers/autotrader/strategies.go:89 https://github.com/mgh3326/factortrail/pull/52#discussion_r4804373398
+  | the reviewer marked these outside the PR's Acceptance contract: the owner decides (dismiss, defer to an hk task,
+  or widen the contract); they do not block
+
+⏺ Usage limit reached again · set to continue automatically at 7:20am
+  ⎿  You've hit your 5-hour limit · resets 7:20am (Asia/Seoul)
+
+❯ [r8714813pat] (같은 내용이 두 번 보이면 재실행 금지) [event] fthk8470-strategy-approve-align :: [mergewake] FINDINGS
+  (re-sent: no ack in 15m0s) mgh3326/factortrail#52 head=b03eb61 | 5 finding(s) for lane
+  fthk8470-strategy-approve-align: 1) high [blocks merge] internal/providers/autotrader/strategies.go:45
+  https://github.com/mgh3326/factortrail/pull/52#discussion_r4804369093; 2) high [blocks merge]
+  internal/providers/autotrader/strategies.go:45
+  https://github.com/mgh3326/factortrail/pull/52#discussion_r4804373362; 3) medium
+  internal/providers/autotrader/strategies.go:89
+  https://github.com/mgh3326/factortrail/pull/52#discussion_r4804369101; 4) medium
+  internal/providers/autotrader/strategies.go:200
+  https://github.com/mgh3326/factortrail/pull/52#discussion_r4804373377; 5) low internal/board/strategies.html:94
+  https://github.com/mgh3326/factortrail/pull/52#discussion_r4804373387 | critical/high/Major: fix commit or dismissal
+  evidence (command+output or disproving code line); accepted replies: "Fixed in <sha>", "Dismiss: <evidence>",
+  "Disposition: fixed <sha>", "Disposition: dismiss <evidence>", or "Disposition: defer <hk task>" (defer only for
+  nonblocking findings); fixes require a commit in the PR after the finding; reply to every other with a disposition.
+  A "Fixed in <sha>" reply names a test that fa 1 new message (click) ↓ wed head and passes on the new one, and claims
+
+⏺ How is Claude doing this session? (optional)
+  1: Bad    2: Fine   3: Good   0: Dismiss
+                                                                               ✔ Update installed · /restart to apply
+───────────────────────────────────────────────────────────────────────────────────── fthk8470-strategy-approve-align ─
+❯
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · limit resets 7:20am
+    Continuing automatically at 7:20am · Esc to cancel · /usage-credits to continue now
+  [Haiku 5.5] │ factortrail.fthk8470-strategy-approve-align git:(wk/fthk8470-strategy-approve-align)
+  fthk8470-strategy-approve-align │ ⏱️  33m
+  Context ██████░░░░ 56% │ Usage ⚠ Limit reached (resets in 3h 6m)
+  1 CLAUDE.md | 1 hooks
+  ◐ Edit: .../report.md | ◐ Bash: .../factortra... | ✓ Bash ×6 | ✓ Write ×2
+  ✓ mcp__claude_ai_handodffkeep__task_comment ×1
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #52
