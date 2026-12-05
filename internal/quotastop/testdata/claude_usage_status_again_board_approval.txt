@@ -1,0 +1,41 @@
+```
+
+❯ [r871553dqfr] (같은 내용이 두 번 보이면 재실행 금지) [event] athk8469-board-approval :: [mergewake] BLOCKED
+  mgh3326/auto_trader#3001 head=468cd81 | check_absent:PR gate | lane=athk8469-board-approval via task 8469 job
+  athk8469-board-approval
+  ⎿  You've hit your 5-hour limit · resets 12:20pm (Asia/Seoul)
+
+⏺ Usage limit reached · set to continue automatically at 12:20pm
+
+❯ [r871554ibcv] (같은 내용이 두 번 보이면 재실행 금지) [event] athk8469-board-approval :: [mergewake] BLOCKED
+  mgh3326/auto_trader#3001 head=468cd81 | check_absent:PR gate; base_stale_fresh_path:alembic/versions/** |
+  lane=athk8469-board-approval via task 8469 job athk8469-board-approval
+
+⏺ Usage limit reached again · set to continue automatically at 12:20pm
+  ⎿  You've hit your 5-hour limit · resets 12:20pm (Asia/Seoul)
+
+❯ [r871560ucm2] (같은 내용이 두 번 보이면 재실행 금지) [event] athk8469-board-approval :: [mergewake] BLOCKED
+  mgh3326/auto_trader#3001 head=87e389b | check_absent:PR gate | lane=athk8469-board-approval via task 8469 job
+  athk8469-board-approval
+
+⏺ Usage limit reached again · set to continue automatically at 12:20pm
+  ⎿  You've hit your 5-hour limit · resets 12:20pm (Asia/Seoul)
+
+❯ [r871563nnlz] (같은 내용이 두 번 보이면 재실행 금지) [event] athk8469-board-approval :: [mergewake] BLOCKED
+  mgh3326/auto_trader#3001 head=87e389b | check_failed:PR gate | lane=athk8469-board-approval via task 8469 job
+  athk8469-board-approval
+
+⏺ Usage limit reached again · set to continue automatically at 12:20pm
+  ⎿  You've hit your 5-hour limit · resets 12:20pm (Asia/Seoul)
+                                                                               ✔ Update installed · /restart to apply
+───────────────────────────────────────────────────────────────────────────────────────────── athk8469-board-approval ─
+❯
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · limit resets 12:20pm
+    Continuing automatically at 12:20pm · Esc to cancel · /usage-credits to continue now
+  [Opus 5.5] │ auto_trader.athk8469-board-approval git:(wk/athk8469-board-approval) │ athk8469-board-approval
+  ⏱️  4h 22m
+  Context ████████░░ 78% │ Usage ⚠ Limit reached (resets in 4h 17m)
+  2 CLAUDE.md | 1 hooks
+  ✓ Bash ×20
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #3001

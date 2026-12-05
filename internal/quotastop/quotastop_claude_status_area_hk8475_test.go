@@ -221,3 +221,26 @@ func TestClassifyClaudeStatusAreaQuotedLimitAfterTypedTurnIsNoStop(t *testing.T)
 		t.Fatalf("quoted limit after a typed turn: ClassifyAgent = %+v, want no stop", got)
 	}
 }
+
+// The second evidence doc (evidence/2026-12-05/pw-claude-usage-status-area-2)
+// adds three verbatim screens: a "Usage limit reached again" transcript row
+// (⏺), a right-aligned "✔ Update installed" row above the composer, and Claude's
+// feedback survey between the usage rows and the box. Each is a claude stop with
+// AutoContinue reset 12:20pm Asia/Seoul (03:20Z), and the survey is not a choice.
+func TestClassifyClaudeStatusAreaSecondEvidenceScreens(t *testing.T) {
+	local := time.FixedZone("Asia/Seoul", 9*3600)
+	now := time.Date(2026, 12, 5, 2, 0, 0, 0, time.UTC)
+	want := time.Date(2026, 12, 5, 3, 20, 0, 0, time.UTC)
+	for _, name := range []string{
+		"claude_usage_status_again_board_approval.txt",
+		"claude_usage_status_again_entry_ab.txt",
+		"claude_usage_status_survey_outcome_classes.txt",
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, ok := ClassifyAgent(claudeStatusAreaFixture(t, name), "claude", now, local)
+			if !ok || got.Pool != "claude" || !got.Reset.Equal(want) || !got.AutoContinue || got.Choice {
+				t.Fatalf("ClassifyAgent = (%+v, %v), want a claude AutoContinue stop reset %v, not a choice", got, ok, want)
+			}
+		})
+	}
+}
