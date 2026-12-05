@@ -1,0 +1,42 @@
+  pull/3014#discussion_r4811120892 coderabbitai major app/services/execution_intent_gateway/
+  upbit_live_forwarder.py:536, no reply; 7) https://github.com/mgh3326/auto_trader/pull/3014#discussion_r4811120894
+  coderabbitai major app/services/execution_intent_gateway/upbit_live_forwarder.py:556, no reply; and 2 more | a
+  block-class thread clears when it is resolved, or with a reply of Fixed in <sha> or Dismiss: <evidence> | latest
+  review pass on fd90b5d posted no holding finding; the threads above hold from earlier passes | lane=athk8500-upbit-
+  e1 via task 8500 job athk8500-upbit-e1-strategy (partial pane scan)
+
+
+■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec
+10th, 2026 4:38 PM.
+
+
+› [r8718246jcu] (같은 내용이 두 번 보이면 재실행 금지) [event] athk8500-upbit-e1 :: [mergewake] BLOCKED mgh3326/
+  auto_trader#3014 head=fd90b5d | check_failed:lint; check_failed:PR gate; blocking_findings:9; triage_unanswered:4;
+  finding_outside_diff:1 | outside-diff findings still open: od-d6970f1e78 app/services/level_plans/readers.py:898
+  (high) **Keep a triggered target from retiring its protective stop.** Rejecting `pre_su… | holding threads (9): 1)
+  https://github.com/mgh3326/auto_trader/pull/3014#discussion_r4811103082 mgh3326 high scripts/
+  execution_intent_upbit_resolve.py:262, no reply; 2) https://github.com/mgh3326/auto_trader/
+  pull/3014#discussion_r4811120878 coderabbitai major app/services/execution_intent_gateway/level_plan_issuer.py:2123,
+  no reply; 3) https://github.com/mgh3326/auto_trader/pull/3014#discussion_r4811120882 coderabbitai major app/
+  services/execution_intent_gateway/level_plan_issuer.py:2947, no reply; 4) https://github.com/mgh3326/auto_trader/
+  pull/3014#discussion_r4811120887 coderabbitai major app/services/execution_intent_gateway/plan_binding.py:319, no
+  reply; 5) https://github.com/mgh3326/auto_trader/pull/3014#discussion_r4811120889 coderabbitai major app/services/
+  execution_intent_gateway/upbit_live_forwarder.py:503, no reply; 6) https://github.com/mgh3326/auto_trader/
+  pull/3014#discussion_r4811120892 coderabbitai major app/services/execution_intent_gateway/
+  upbit_live_forwarder.py:536, no reply; 7) https://github.com/mgh3326/auto_trader/pull/3014#discussion_r4811120894
+  coderabbitai major app/services/execution_intent_gateway/upbit_live_forwarder.py:556, no reply; and 2 more | a
+  block-class thread clears when it is resolved, or with a reply of Fixed in <sha> or Dismiss: <evidence> | latest
+  review pass on fd90b5d posted no holding finding; the threads above hold from earlier passes | lane=athk8500-upbit-
+  e1 via task 8500 job athk8500-upbit-e1-strategy (partial pane scan)
+
+
+■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec
+10th, 2026 4:38 PM.
+
+
+› Ask Codex to do anything
+
+  GPT-6.1 Terra max · ~/work/auto_trader.athk8500-upbit-e1-strategy · Read and follow brief · Main [default]
+  ← for agents · ? for shortcuts                                                             ⚠ 5 warnings · f2 to view
+
+
