@@ -94,9 +94,15 @@ var (
 	// codexDate is codex's calendar reset ("try again at Nov 17th, 2026 12:02 AM",
 	// hk 4982), which the CLI shows in local time.
 	codexDate = regexp.MustCompile(`(?i)try again at\s+([A-Za-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th),?\s+(\d{4})\s+(\d{1,2}:\d{2})\s*(AM|PM)`)
-	atClock   = regexp.MustCompile(`(?i)\bat\s+([0-9]{1,2}:[0-9]{2}\s*(?:AM|PM)?)(?:\s+(UTC|GMT|Z))?`)
-	relative  = regexp.MustCompile(`(?i)reset(?:s)? in\s+(\d+)\s*(seconds?|minutes?|hours?)(?:\s*(?:and\s+|,\s*)?(\d+)\s*(seconds?|minutes?))?`)
-	dateReset = regexp.MustCompile(`(?i)resets?\s+([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm))(?:\s+(UTC|GMT|Z)|\s*\(([A-Za-z_]+/[A-Za-z_]+)\))?`)
+	// codexFooterModel is codex's model row under its prompt, "<model> · <cwd> · …"
+	// (hk 8516). The cwd is a path token, so prose with a middle dot is output.
+	codexFooterModel = regexp.MustCompile(`^[A-Za-z][^·]*? · (?:~/|/)\S+ · \S`)
+	// codexFooterStatus is the status row under the model row, "← for agents ·
+	// ? for shortcuts", with the warning count and "f2 to view" after it (hk 8516).
+	codexFooterStatus = regexp.MustCompile(`^←\s+for agents\s+·\s+\?\s+for shortcuts(?:\s+⚠\S*\s+\d+\s+warnings?\s+·\s+f2 to view)?$`)
+	atClock           = regexp.MustCompile(`(?i)\bat\s+([0-9]{1,2}:[0-9]{2}\s*(?:AM|PM)?)(?:\s+(UTC|GMT|Z))?`)
+	relative          = regexp.MustCompile(`(?i)reset(?:s)? in\s+(\d+)\s*(seconds?|minutes?|hours?)(?:\s*(?:and\s+|,\s*)?(\d+)\s*(seconds?|minutes?))?`)
+	dateReset         = regexp.MustCompile(`(?i)resets?\s+([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm))(?:\s+(UTC|GMT|Z)|\s*\(([A-Za-z_]+/[A-Za-z_]+)\))?`)
 	// The provider's own credit-exhausted rejection: Anthropic's "Your credit
 	// balance is too low to access the Anthropic API" and OpenAI's
 	// insufficient_quota / "You exceeded your current quota" (the errors
@@ -490,6 +496,16 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 				// may wrap onto a continuation row (hk 5138). Both are the
 				// harness's chrome, not output: the rejection stays the last
 				// activity.
+				tail = append(tail, line)
+			} else if found && codexSignal.MatchString(status) && !codexDate.MatchString(status) && codexDate.MatchString(status+" "+line) {
+				// codex wraps its reset date across rows: the limit row ends at
+				// "try again at Dec" and the row below finishes it (hk 8516). Only
+				// a row that completes the date joins; any other row is output.
+				status += " " + line
+				tail = nil
+			} else if found && codexSignal.MatchString(status) && (codexFooterModel.MatchString(line) || codexFooterStatus.MatchString(line)) {
+				// codex's footer under its prompt is chrome, not output after the
+				// limit (hk 8516). Either of its two rows is enough.
 				tail = append(tail, line)
 			} else if found && claudeUsage.MatchString(status) && (claudeContinue.MatchString(line) || claudeTurnSummary.MatchString(line)) {
 				// Claude's footer under its usage-limit row: it says the pane
