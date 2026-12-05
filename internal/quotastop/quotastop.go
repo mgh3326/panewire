@@ -409,7 +409,14 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 			// Flush-left rows under the continue footer are not Claude's status area
 			// (hk 8475 review): a typed turn, a composer, or transcript output shows
 			// the pane has moved on, and the stop ends even with no composer after it.
+			// The area ends here, so no later indented row is read as its chrome. A
+			// typed turn opens its user turn as base does: the rows after it are not a
+			// new status until a blank row.
+			statusArea = false
 			later = true
+			if userTurn(line) && !promptChrome(line) {
+				open, gap = true, false
+			}
 		case statusArea && !isStatus(strings.TrimLeft(line, statusPrefixes)):
 			// Indented rows under the continue footer are the statusline hook's and
 			// the permission row, chrome whatever their wording. They are not kept in

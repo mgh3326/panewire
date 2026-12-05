@@ -207,3 +207,17 @@ func TestClassifyClaudeStatusAreaIndentedGlyphHookRowIsChrome(t *testing.T) {
 		t.Fatalf("ClassifyAgent = (%+v, %v), want the 7:20am AutoContinue stop", got, ok)
 	}
 }
+
+// hk 8475 review (round 4): a flush-left typed turn under the continue footer
+// ends the status area, and the rows after it are a user turn's: a quoted limit
+// row there is not a new stop (base read it as output).
+func TestClassifyClaudeStatusAreaQuotedLimitAfterTypedTurnIsNoStop(t *testing.T) {
+	local := time.FixedZone("Asia/Seoul", 9*3600)
+	now := time.Date(2026, 12, 4, 19, 20, 0, 0, time.UTC)
+	const footer = "  ⚠ Usage limit reached · limit resets 7:20am\n" +
+		"    Continuing automatically at 7:20am · Esc to cancel · /usage-credits to continue now\n"
+	screen := claudeUsagePrompt + footer + "❯ explain this error:\n  Usage limit reached · limit resets 9:00am\n"
+	if got, ok := ClassifyAgent(screen, "claude", now, local); ok {
+		t.Fatalf("quoted limit after a typed turn: ClassifyAgent = %+v, want no stop", got)
+	}
+}
