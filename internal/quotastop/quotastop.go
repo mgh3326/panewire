@@ -59,6 +59,13 @@ var (
 	// Daily quota wording is accepted only with Devin's distinctive banner mark;
 	// without it, an identical transcript row is indistinguishable from a stop.
 	devinDailyPaid = regexp.MustCompile(`(?i)^▲\s*(?:something went wrong\s*[—–-]\s*)?quota exhausted\s*(?:[—–-]\s*)?your daily usage quota has been exhausted(?:\s|[·.…:]|$)`)
+	// This stricter form closes daily continuation only when the sentence ends
+	// the joined row. Devin's captured banner puts usage guidance after it.
+	devinDailyPaidSentenceComplete = regexp.MustCompile(`(?i)^▲\s*(?:something went wrong\s*[—–-]\s*)?quota exhausted\s*(?:[—–-]\s*)?your daily usage quota has been exhausted[.·.…:]*$`)
+	// devinDailyPaidPrefix lets the marked daily banner open its wrapped body at
+	// any word boundary in the sentence. The marker and quota heading keep it
+	// from promoting quoted text to a status.
+	devinDailyPaidPrefix = regexp.MustCompile(`(?i)^▲\s*(?:something went wrong\s*[—–-]\s*)?quota exhausted(?:\s*[—–-](?:\s*your(?:\s+daily(?:\s+usage(?:\s+quota(?:\s+has(?:\s+been(?:\s+exhausted)?)?)?)?)?)?)?)?$`)
 	// devinPaidAnchor is the first row of the two-row paid banner (hk 7922):
 	// the head row reads exactly "Quota exhausted" after its glyph and spaces.
 	// It is never a stop alone; statusBlock joins the wrapped body (the
@@ -400,11 +407,10 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 	var status, retry string
 	var tail []string
 	found, later, open, gap := false, false, false, false
-	// limitOpen marks a Devin rate-limit banner (free-model hk 4680, request
-	// rate hk 4644), whose message wraps onto the next rows indented with the
-	// banner body. Those rows extend the limit line instead of counting as
-	// later agent output; the flag clears at the banner's closing sentence or
-	// at any row that ends the block.
+	// limitOpen marks a Devin banner whose message can wrap onto indented body
+	// rows (free-model hk 4680, request rate hk 4644, daily quota hk 8558). Those
+	// rows extend the limit line instead of counting as later output; the flag
+	// clears at the banner's closing sentence or at any row that ends the block.
 	limitOpen, limitIndent := false, 0
 	// Claude's composer (hk 8475): afterPrompt marks the row after the empty
 	// prompt, afterEdge the rule that closes the composer. A status row drawn
@@ -444,7 +450,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 		case limitOpen && indent > 0 && indent >= limitIndent && !promptChrome(line) && !userTurn(line) && !footerLine(line):
 			status += " " + line
 			tail = nil
-			limitOpen = !requestLimitComplete(status)
+			limitOpen = !requestLimitComplete(status) && !devinDailyPaidSentenceComplete.MatchString(strings.TrimSpace(status))
 		case open && !promptChrome(line) && !userTurn(line) && !freshLimitAfterTurn(raw, line, gap, isStatus):
 			// Under a user turn with no rule yet: agent output or a message
 			// row of unknown ownership. A flush-left status after a blank row
@@ -460,6 +466,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 		case userTurn(line):
 			open, gap = true, false
 		default:
+			dailyRow := devinDailyPaidRow(line)
 			line = strings.TrimLeft(line, statusPrefixes)
 			if found && creditCommandcodeRow(status) && !creditCommandcodeComplete(status) && creditCommandcodeWrapContinues(status, line) {
 				// The Command Code error can wrap at any row boundary, including
@@ -477,12 +484,12 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 				// Keep omp's known wrapped error tail with the status row even if
 				// a fragment such as insufficient_quota resembles OpenAI's error.
 				tail = append(tail, line)
-			} else if isStatus(line) {
+			} else if isStatus(line) && (!devinDailyPaidRow(line) || dailyRow) {
 				status, tail, found, later, open = line, nil, true, false, false
 				statusArea = false
 				boxed = prevEdge
 				retry = ""
-				limitOpen, limitIndent = (devin.MatchString(line) || devinRequest.MatchString(line) || devinPaidAnchor.MatchString(line)) && !requestLimitComplete(line), indent
+				limitOpen, limitIndent = (devin.MatchString(line) || devinRequest.MatchString(line) || devinPaidAnchor.MatchString(line) || devinDailyPaidPrefix.MatchString(line)) && !requestLimitComplete(line) && !devinDailyPaidSentenceComplete.MatchString(strings.TrimSpace(line)), indent
 			} else if found && limitCommandcodeStart.MatchString(status) && !limitMessageDone(status) && limitMessagePrefix(status+" "+line) {
 				// omp's window-limit row wraps, at a word or inside one; its
 				// next rows join it while the whole still reads as the
@@ -548,10 +555,17 @@ func freshLimitAfterTurn(raw, line string, gap bool, isStatus func(string) bool)
 	if !isStatus(stripped) {
 		return false
 	}
+	if devinDailyPaidRow(stripped) && !devinDailyPaidRow(strings.TrimSpace(raw)) {
+		return false
+	}
 	if !strings.HasPrefix(raw, " ") && !strings.HasPrefix(raw, "\t") {
 		return true
 	}
-	return devinPaidAnchor.MatchString(stripped)
+	return devinPaidAnchor.MatchString(stripped) || devinDailyPaidRow(stripped)
+}
+
+func devinDailyPaidRow(line string) bool {
+	return devinDailyPaid.MatchString(line) || devinDailyPaidPrefix.MatchString(line)
 }
 
 // requestLimitComplete reports whether the joined Devin request-rate-limit
@@ -565,7 +579,7 @@ func requestLimitComplete(text string) bool {
 // credit-exhausted rejection: both are a stop on the pool they name.
 func limitRow(line string) bool {
 	line = strings.TrimLeft(line, statusPrefixes)
-	return devin.MatchString(line) || devinPaidText(line) || devinPaidAnchor.MatchString(line) || devinRequest.MatchString(line) || claude.MatchString(line) || claudeUsage.MatchString(line) || codexSignal.MatchString(line) || creditRow(line) || limitCommandcodeRow(line)
+	return devin.MatchString(line) || devinPaidText(line) || devinPaidAnchor.MatchString(line) || devinDailyPaidPrefix.MatchString(line) || devinRequest.MatchString(line) || claude.MatchString(line) || claudeUsage.MatchString(line) || codexSignal.MatchString(line) || creditRow(line) || limitCommandcodeRow(line)
 }
 
 func devinPaidText(text string) bool {
