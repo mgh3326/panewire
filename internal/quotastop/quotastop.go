@@ -59,6 +59,9 @@ var (
 	// Daily quota wording is accepted only with Devin's distinctive banner mark;
 	// without it, an identical transcript row is indistinguishable from a stop.
 	devinDailyPaid = regexp.MustCompile(`(?i)^▲\s*(?:something went wrong\s*[—–-]\s*)?quota exhausted\s*(?:[—–-]\s*)?your daily usage quota has been exhausted(?:\s|[·.…:]|$)`)
+	// This stricter form closes daily continuation only when the sentence ends
+	// the joined row. Devin's captured banner puts usage guidance after it.
+	devinDailyPaidSentenceComplete = regexp.MustCompile(`(?i)^▲\s*(?:something went wrong\s*[—–-]\s*)?quota exhausted\s*(?:[—–-]\s*)?your daily usage quota has been exhausted[.·.…:]*$`)
 	// devinDailyPaidPrefix lets the marked daily banner open its wrapped body at
 	// any word boundary in the sentence. The marker and quota heading keep it
 	// from promoting quoted text to a status.
@@ -404,11 +407,10 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 	var status, retry string
 	var tail []string
 	found, later, open, gap := false, false, false, false
-	// limitOpen marks a Devin rate-limit banner (free-model hk 4680, request
-	// rate hk 4644), whose message wraps onto the next rows indented with the
-	// banner body. Those rows extend the limit line instead of counting as
-	// later agent output; the flag clears at the banner's closing sentence or
-	// at any row that ends the block.
+	// limitOpen marks a Devin banner whose message can wrap onto indented body
+	// rows (free-model hk 4680, request rate hk 4644, daily quota hk 8558). Those
+	// rows extend the limit line instead of counting as later output; the flag
+	// clears at the banner's closing sentence or at any row that ends the block.
 	limitOpen, limitIndent := false, 0
 	// Claude's composer (hk 8475): afterPrompt marks the row after the empty
 	// prompt, afterEdge the rule that closes the composer. A status row drawn
@@ -448,7 +450,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 		case limitOpen && indent > 0 && indent >= limitIndent && !promptChrome(line) && !userTurn(line) && !footerLine(line):
 			status += " " + line
 			tail = nil
-			limitOpen = !requestLimitComplete(status)
+			limitOpen = !requestLimitComplete(status) && !devinDailyPaidSentenceComplete.MatchString(strings.TrimSpace(status))
 		case open && !promptChrome(line) && !userTurn(line) && !freshLimitAfterTurn(raw, line, gap, isStatus):
 			// Under a user turn with no rule yet: agent output or a message
 			// row of unknown ownership. A flush-left status after a blank row
@@ -486,7 +488,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 				statusArea = false
 				boxed = prevEdge
 				retry = ""
-				limitOpen, limitIndent = (devin.MatchString(line) || devinRequest.MatchString(line) || devinPaidAnchor.MatchString(line) || devinDailyPaidPrefix.MatchString(line)) && !requestLimitComplete(line), indent
+				limitOpen, limitIndent = (devin.MatchString(line) || devinRequest.MatchString(line) || devinPaidAnchor.MatchString(line) || devinDailyPaidPrefix.MatchString(line)) && !requestLimitComplete(line) && !devinDailyPaidSentenceComplete.MatchString(strings.TrimSpace(line)), indent
 			} else if found && limitCommandcodeStart.MatchString(status) && !limitMessageDone(status) && limitMessagePrefix(status+" "+line) {
 				// omp's window-limit row wraps, at a word or inside one; its
 				// next rows join it while the whole still reads as the
