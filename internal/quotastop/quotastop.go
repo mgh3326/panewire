@@ -62,6 +62,8 @@ var (
 	// This stricter form closes daily continuation only when the sentence ends
 	// the joined row. Devin's captured banner puts usage guidance after it.
 	devinDailyPaidSentenceComplete = regexp.MustCompile(`(?i)^▲\s*(?:something went wrong\s*[—–-]\s*)?quota exhausted\s*(?:[—–-]\s*)?your daily usage quota has been exhausted[.·.…:]*$`)
+	// devinDailyHead is the marked banner's heading, up to its daily sentence.
+	devinDailyHead = regexp.MustCompile(`(?i)^▲\s*(?:something went wrong\s*[—–-]\s*)?quota exhausted\s*(?:[—–-]\s*)?`)
 	// devinDailyPaidPrefix lets the marked daily banner open its wrapped body at
 	// any word boundary in the sentence. The marker and quota heading keep it
 	// from promoting quoted text to a status.
@@ -450,7 +452,12 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 		case limitOpen && indent > 0 && indent >= limitIndent && !promptChrome(line) && !userTurn(line) && !footerLine(line):
 			status += " " + line
 			tail = nil
-			limitOpen = !requestLimitComplete(status) && !devinDailyPaidSentenceComplete.MatchString(strings.TrimSpace(status))
+			limitOpen = !requestLimitComplete(status) && !devinDailyPaidSentenceComplete.MatchString(strings.TrimSpace(status)) && !devinDailyBannerEnded(status)
+		case !open && len(tail) == 0 && indent > 0 && indent >= limitIndent && devinDailyGuidanceContinues(status, line):
+			// A marked row that already holds the daily sentence wraps its usage
+			// guidance below it (hk 8566). Only the banner's own words join, and
+			// only directly under it; any other row is output.
+			status += " " + line
 		case open && !promptChrome(line) && !userTurn(line) && !freshLimitAfterTurn(raw, line, gap, isStatus):
 			// Under a user turn with no rule yet: agent output or a message
 			// row of unknown ownership. A flush-left status after a blank row
@@ -566,6 +573,35 @@ func freshLimitAfterTurn(raw, line string, gap bool, isStatus func(string) bool)
 
 func devinDailyPaidRow(line string) bool {
 	return devinDailyPaid.MatchString(line) || devinDailyPaidPrefix.MatchString(line)
+}
+
+// devinDailyBannerText is the captured daily banner from its sentence to its
+// last guidance row, and devinDailyBannerLast the words that end it. Both are
+// read with whitespace removed, so a wrap at any width compares equal.
+var (
+	devinDailyBannerText = devinFlat("Your daily usage quota has been exhausted. Your ChatGPT plan pays for GPT models in Devin, not for Devin usage quota. Switch to a GPT model to keep working on your plan, or visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload.")
+	devinDailyBannerLast = devinFlat("turn on auto-reload.")
+)
+
+func devinFlat(text string) string {
+	return strings.ToLower(strings.Join(strings.Fields(text), ""))
+}
+
+// devinDailyBannerEnded reports a joined daily banner that has reached its last
+// guidance row, after which no row continues it.
+func devinDailyBannerEnded(status string) bool {
+	return devinDailyPaid.MatchString(status) && strings.HasSuffix(devinFlat(status), devinDailyBannerLast)
+}
+
+// devinDailyGuidanceContinues reports whether line continues a marked daily
+// banner that already holds its sentence: the joined text from the sentence on
+// is still the start of the captured banner.
+func devinDailyGuidanceContinues(status, line string) bool {
+	if !devinDailyPaid.MatchString(status) {
+		return false
+	}
+	joined := status + " " + line
+	return strings.HasPrefix(devinDailyBannerText, devinFlat(joined[len(devinDailyHead.FindString(joined)):]))
 }
 
 // requestLimitComplete reports whether the joined Devin request-rate-limit
