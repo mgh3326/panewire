@@ -11,11 +11,11 @@ import (
 var devinFooter = regexp.MustCompile(`^SWE-2 [A-Z][a-z]+`)
 
 // devinModelFooter is the model footer of any model Devin runs on a session
-// (hk 7346): "<Model name> · <mode>" followed by the context gauge, for example
-// "DeepSeek V4.1 Flash High · bypass … Context: 76k / 1.0M tokens (7%)". The
-// gauge is required, so a row of prose that happens to contain a middle dot is
-// output, not chrome.
-var devinModelFooter = regexp.MustCompile(`^[A-Z][\w.-]*(?:\s+[\w.-]+)*\s+·\s+[a-z]+\b.*\bContext:\s+\d`)
+// (hk 7346, 8555): "<Model name> · <mode>" followed by either the context gauge,
+// for example "Context: 76k / 1.0M tokens (7%)", or Devin's
+// "ctrl+o to expand edits" hint. The footer marker is required, so a row of
+// prose that happens to contain a middle dot is output, not chrome.
+var devinModelFooter = regexp.MustCompile(`^[A-Z][\w.-]*(?:\s+[\w.-]+)*\s+·\s+[a-z]+\b(?:.*\bContext:\s+\d.*|\s+ctrl\+o to expand edits)$`)
 
 // devinFooterRow reports a trimmed row that is Devin's model footer, of any model.
 func devinFooterRow(trimmed string) bool {
