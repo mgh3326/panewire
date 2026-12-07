@@ -54,3 +54,36 @@ func TestDevinModelFooterHintRemainsAnchoredHK8555(t *testing.T) {
 		t.Fatal("prose row was recognised as Devin model footer")
 	}
 }
+
+func TestDevinDailyQuotaInsideOutputIsNotStopHK8555(t *testing.T) {
+	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
+	screen := "The screenshot says: Quota exhausted — Your daily usage quota has been exhausted.\n" +
+		"──────────\n❭ Ask Devin to build features, fix bugs, or work on your code\n──────────\n" +
+		"SWE-2 Medium\n"
+	if got, ok := Classify(screen, now, time.UTC); ok {
+		t.Fatalf("Classify(daily quota quoted in output) = %+v, want no stop", got)
+	}
+	if got, ok := ClassifyAgent(screen, "devin", now, time.UTC); ok {
+		t.Fatalf("ClassifyAgent(daily quota quoted in output) = %+v, want no stop", got)
+	}
+}
+
+func TestDevinHintFooterRequiresComposerPlacementHK8555(t *testing.T) {
+	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
+	const proseHint = "Keyboard shortcuts · use ctrl+o to expand edits\n"
+	weekly := "Quota exhausted — Your weekly usage quota has been exhausted\n"
+	composer := "──────────\n❭ Ask Devin to build features, fix bugs, or work on your code\n──────────\n"
+	if got, ok := Classify(weekly+proseHint+composer, now, time.UTC); ok {
+		t.Fatalf("Classify(prose hint before composer) = %+v, want no stop", got)
+	}
+
+	validFallback := t7346Banner + t7346Composer + "DeepSeek V4.1 Flash High · bypass                                      ctrl+o to expand edits\n"
+	if got, ok := ClassifyAgent(validFallback, "devin", now, time.UTC); !ok || got.Pool != "devin" {
+		t.Fatalf("ClassifyAgent(hint after composer edge) = (%+v, %v), want devin stop", got, ok)
+	}
+
+	invalidFallback := t7346Banner + "\n" + proseHint
+	if got, ok := ClassifyAgent(invalidFallback, "devin", now, time.UTC); ok {
+		t.Fatalf("ClassifyAgent(prose hint outside composer) = %+v, want no stop", got)
+	}
+}

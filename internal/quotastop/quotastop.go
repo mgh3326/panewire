@@ -50,12 +50,13 @@ var (
 	// prefixes it with "▲ Something went wrong — ".
 	devin = regexp.MustCompile(`(?i)reached free model rate limit(?:\s|[·.…:]|$)`)
 	// devinPaid is the paid Devin weekly or daily window spent (hk 4545, 8555).
-	// It is the devin pool, not devin-free: paid devin-ds41 spends the account's paid window.
+	// It is the devin pool, not devin-free: paid devin-ds41 spends the account's
+	// paid window. It is anchored to the status row so quoted text is not a stop.
 	// The dash between the head and the weekly sentence is optional so the
 	// two-row banner (hk 7922) reads the same once statusBlock joins its body:
 	// the anchor row carries "Quota exhausted" alone and the next body row
-	// starts the weekly sentence.
-	devinPaid = regexp.MustCompile(`(?i)quota exhausted\s*(?:[—–-]\s*)?your (?:weekly|daily) usage quota has been exhausted(?:\s|[·.…:]|$)`)
+	// starts the weekly or daily sentence.
+	devinPaid = regexp.MustCompile(`(?i)^(?:▲\s*(?:something went wrong\s*[—–-]\s*)?)?quota exhausted\s*(?:[—–-]\s*)?your (?:weekly|daily) usage quota has been exhausted(?:\s|[·.…:]|$)`)
 	// devinPaidAnchor is the first row of the two-row paid banner (hk 7922):
 	// the head row reads exactly "Quota exhausted" after its glyph and spaces.
 	// It is never a stop alone; statusBlock joins the wrapped body (the
@@ -450,7 +451,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 			// the second exception: the weekly sentence still has to follow in
 			// the joined text, and every other limit row stays gated (hk 7922).
 			later = true
-		case promptChrome(line) || !open && footerLine(line):
+		case promptChrome(line) || !open && footerLine(line) && (!devinModelFooterHintRow(line) || prevEdge):
 			tail = append(tail, line)
 		case !open && composerLabelRule(line):
 			tail = append(tail, "────")
