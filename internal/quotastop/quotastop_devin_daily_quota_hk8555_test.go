@@ -37,14 +37,13 @@ func TestClassifyDevinDailyQuotaWrappedBannerHK8558(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	chrome := devinDailyQuotaFixtureChrome(t, string(fixture))
 	for name, wrap := range map[string][2]string{
 		"after has been":         {"▲ Quota exhausted — Your daily usage quota has been", "exhausted."},
 		"after Your daily usage": {"▲ Quota exhausted — Your daily usage", "quota has been exhausted."},
 	} {
 		t.Run(name, func(t *testing.T) {
 			// This narrow-terminal wrap is synthesised from review r4821801193; it was not captured.
-			screen := wrap[0] + "\n    " + wrap[1] + "\n" + chrome
+			screen := devinDailyQuotaFixtureWithWrappedLastBanner(t, string(fixture), wrap[0], wrap[1])
 			got, ok := ClassifyAgent(screen, "devin", now, time.UTC)
 			if !ok || got.Pool != "devin" || !got.Reset.IsZero() {
 				t.Fatalf("ClassifyAgent(wrapped daily quota) = (%+v, %v), want devin stop with unknown reset", got, ok)
@@ -92,6 +91,19 @@ func devinDailyQuotaFixtureChrome(t *testing.T, fixture string) string {
 		t.Fatal("daily quota fixture has no Devin cwd row")
 	}
 	return fixture[idx+1:]
+}
+
+func devinDailyQuotaFixtureWithWrappedLastBanner(t *testing.T, fixture, first, continuation string) string {
+	t.Helper()
+	anchor := strings.LastIndex(fixture, "\n ▲ Quota exhausted\n")
+	if anchor < 0 {
+		t.Fatal("daily quota fixture has no final anchor row")
+	}
+	cwd := strings.Index(fixture[anchor:], "\n ⏺ ")
+	if cwd < 0 {
+		t.Fatal("daily quota fixture has no final Devin cwd row")
+	}
+	return fixture[:anchor] + "\n" + first + "\n    " + continuation + fixture[anchor+cwd:]
 }
 
 func TestClassifyDevinWeeklyQuotaWithHintFooterHK8555(t *testing.T) {
