@@ -55,7 +55,7 @@ var (
 	// two-row banner (hk 7922) reads the same once statusBlock joins its body:
 	// the anchor row carries "Quota exhausted" alone and the next body row
 	// starts the weekly sentence.
-	devinPaid = regexp.MustCompile(`(?i)^(?:▲\s*(?:something went wrong\s*[—–-]\s*)?)?quota exhausted\s*(?:[—–-]\s*)?your weekly usage quota has been exhausted(?:\s|[·.…:]|$)`)
+	devinPaid = regexp.MustCompile(`(?i)quota exhausted\s*(?:[—–-]\s*)?your weekly usage quota has been exhausted(?:\s|[·.…:]|$)`)
 	// Daily quota wording is accepted only with Devin's distinctive banner mark;
 	// without it, an identical transcript row is indistinguishable from a stop.
 	devinDailyPaid = regexp.MustCompile(`(?i)^▲\s*(?:something went wrong\s*[—–-]\s*)?quota exhausted\s*(?:[—–-]\s*)?your daily usage quota has been exhausted(?:\s|[·.…:]|$)`)

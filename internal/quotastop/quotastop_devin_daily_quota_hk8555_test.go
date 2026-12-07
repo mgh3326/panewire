@@ -90,3 +90,16 @@ func TestDevinHintFooterRequiresComposerPlacementHK8555(t *testing.T) {
 		t.Fatalf("ClassifyAgent(prose hint outside composer) = %+v, want no stop", got)
 	}
 }
+
+func TestClassifyDevinWeeklyQuotaAfterSeparateErrorHeadHK8555(t *testing.T) {
+	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
+	screen := "❭ run\n\n" +
+		" ▲ Something went wrong\n" +
+		"   Quota exhausted — Your weekly usage quota has been exhausted. Your limit will reset in 8 seconds. Send a message to retry\n\n" +
+		"──────────\n❭ Ask Devin to build features, fix bugs, or work on your code\n──────────\nSWE-2 Medium\n"
+	got, ok := ClassifyAgent(screen, "devin", now, time.UTC)
+	wantReset := now.Add(8 * time.Second)
+	if !ok || got.Pool != "devin" || !got.Reset.Equal(wantReset) {
+		t.Fatalf("ClassifyAgent(separate error head) = (%+v, %v), want devin stop reset at %v", got, ok, wantReset)
+	}
+}
