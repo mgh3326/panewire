@@ -75,14 +75,24 @@ func TestDevinDailyQuotaStopsAcceptingIndentedOutputAfterSentenceHK8558(t *testi
 	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
 	composer := "──────────\n❭ Ask Devin to build features, fix bugs, or work on your code\n──────────\n" + devinHintFooterHK8555
 	for name, banner := range map[string]string{
-		"complete on first row":          "▲ Quota exhausted — Your daily usage quota has been exhausted\n",
-		"wrapped after Your daily usage": "▲ Quota exhausted — Your daily usage\n    quota has been exhausted.\n",
-		"wrapped after has been":         "▲ Quota exhausted — Your daily usage quota has been\n    exhausted.\n",
+		"complete on first row":           "▲ Quota exhausted — Your daily usage quota has been exhausted\n",
+		"wrapped after Your daily usage":  "▲ Quota exhausted — Your daily usage\n    quota has been exhausted.\n",
+		"wrapped after has been":          "▲ Quota exhausted — Your daily usage quota has been\n    exhausted.\n",
+		"trailing text on completion row": "▲ Quota exhausted — Your daily usage\n    quota has been exhausted. unrelated\n    more unrelated output\n",
 	} {
 		screen := banner + "    unrelated assistant output\n" + composer
 		if got, ok := ClassifyAgent(screen, "devin", now, time.UTC); ok {
 			t.Errorf("%s: ClassifyAgent = %+v, want no stop after later output", name, got)
 		}
+	}
+}
+
+func TestDevinDailyPrefixDoesNotJoinWeeklyQuotaSentenceHK8558(t *testing.T) {
+	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
+	screen := "▲ Quota exhausted — Your\n    weekly usage quota has been exhausted.\n" +
+		"──────────\n❭ Ask Devin to build features, fix bugs, or work on your code\n──────────\n" + devinHintFooterHK8555
+	if got, ok := ClassifyAgent(screen, "devin", now, time.UTC); ok {
+		t.Fatalf("ClassifyAgent(daily prefix with weekly continuation) = %+v, want no stop", got)
 	}
 }
 
