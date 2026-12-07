@@ -36,7 +36,7 @@ func devinBannerHead(line string) bool {
 
 // devinLimitText reports text that carries one of Devin's limit messages.
 func devinLimitText(text string) bool {
-	return devin.MatchString(text) || devinPaid.MatchString(text) || devinRequest.MatchString(text)
+	return devin.MatchString(text) || devinPaidText(text) || devinRequest.MatchString(text)
 }
 
 // devinChromeRow reports a trimmed row that is Devin chrome: a rule, the

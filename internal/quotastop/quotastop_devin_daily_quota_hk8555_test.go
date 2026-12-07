@@ -57,14 +57,17 @@ func TestDevinModelFooterHintRemainsAnchoredHK8555(t *testing.T) {
 
 func TestDevinDailyQuotaInsideOutputIsNotStopHK8555(t *testing.T) {
 	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
-	screen := "The screenshot says: Quota exhausted — Your daily usage quota has been exhausted.\n" +
-		"──────────\n❭ Ask Devin to build features, fix bugs, or work on your code\n──────────\n" +
-		"SWE-2 Medium\n"
-	if got, ok := Classify(screen, now, time.UTC); ok {
-		t.Fatalf("Classify(daily quota quoted in output) = %+v, want no stop", got)
-	}
-	if got, ok := ClassifyAgent(screen, "devin", now, time.UTC); ok {
-		t.Fatalf("ClassifyAgent(daily quota quoted in output) = %+v, want no stop", got)
+	composer := "──────────\n❭ Ask Devin to build features, fix bugs, or work on your code\n──────────\nSWE-2 Medium\n"
+	for name, screen := range map[string]string{
+		"phrase within transcript row":           "The screenshot says: Quota exhausted — Your daily usage quota has been exhausted.\n" + composer,
+		"transcript starts like unmarked status": "Quota exhausted — Your daily usage quota has been exhausted.\n" + composer,
+	} {
+		if got, ok := Classify(screen, now, time.UTC); ok {
+			t.Errorf("%s: Classify = %+v, want no stop", name, got)
+		}
+		if got, ok := ClassifyAgent(screen, "devin", now, time.UTC); ok {
+			t.Errorf("%s: ClassifyAgent = %+v, want no stop", name, got)
+		}
 	}
 }
 
