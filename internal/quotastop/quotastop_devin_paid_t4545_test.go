@@ -71,10 +71,10 @@ func TestClassifyPaidWeeklyQuotaRejectsAgentOutputAndQuotes(t *testing.T) {
 	now := time.Date(2026, 11, 13, 8, 52, 0, 0, time.UTC)
 	const prompt = "────────────────────────────────────────\n❭ Ask Devin to build features\n────────────────────────────────────────\n"
 	for name, screen := range map[string]string{
-		"answer after the paid line":    paidWeeklyExact + "\nI completed the task.\n" + prompt,
-		"paid line quoted in a turn":    "❭ [relay] see:\n" + paidWeeklyExact + "\n\n" + prompt,
-		"paid line in a directive":      "I completed the task.\n\n❭ [relay] the pane said: " + paidWeeklyExact + "\n\n" + prompt,
-		"similar but not the paid text": "Quota exhausted — Your daily usage quota has been exhausted\n" + prompt,
+		"answer after the paid line": paidWeeklyExact + "\nI completed the task.\n" + prompt,
+		"paid line quoted in a turn": "❭ [relay] see:\n" + paidWeeklyExact + "\n\n" + prompt,
+		"paid line in a directive":   "I completed the task.\n\n❭ [relay] the pane said: " + paidWeeklyExact + "\n\n" + prompt,
+		"unsupported window wording": "Quota exhausted — Your monthly usage quota has been exhausted\n" + prompt,
 	} {
 		if got, ok := Classify(screen, now, time.UTC); ok {
 			t.Fatalf("%s: Classify = %+v, want no stop", name, got)

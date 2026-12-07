@@ -1,0 +1,41 @@
+  factortrail#54 head=e1ee3d8 | check_failed:verify | lane=fthk8542-board-plan-rows via task 8542 job fthk8542-board-
+  plan-rows
+
+ ▲ Quota exhausted
+   Your daily usage quota has been exhausted. Your ChatGPT plan pays for GPT models in Devin, not for Devin usage
+   quota. Switch to a GPT model to keep working on your plan, or visit https://app.devin.ai/settings/usage to purchase
+   on-demand usage or turn on auto-reload.
+
+❭ [r8719664630] (같은 내용이 두 번 보이면 재실행 금지) [event] fthk8542-board-plan-rows :: [mergewake] FINDINGS
+  mgh3326/factortrail#54 head=e1ee3d8 | 1 finding(s) for lane fthk8542-board-plan-rows: 1) major [blocks merge]
+  internal/board/board.go:456 https://github.com/mgh3326/factortrail/pull/54#discussion_r4821375952 | critical/high/
+  Major: fix commit or dismissal evidence (command+output or disproving code line); accepted replies: "Fixed in <sha>",
+  "Dismiss: <evidence>", "Disposition: fixed <sha>", "Disposition: dismiss <evidence>", or "Disposition: defer <hk
+  task>" (defer only for nonblocking findings); fixes require a commit in the PR after the finding; reply to every
+  other with a disposition. A "Fixed in <sha>" reply names a test that fails on the previous reviewed head and passes
+  on the new one, and claims only what that test shows; when no test can be written (such as for a document line or
+  build file), say so in one clause. | ack: panewire inbox list --lane fthk8542-board-plan-rows --unread; read each
+  item, act on it or record its disposition, then panewire inbox ack <id>; acknowledging does not resolve a finding
+
+ ▲ Quota exhausted
+   Your daily usage quota has been exhausted. Your ChatGPT plan pays for GPT models in Devin, not for Devin usage
+   quota. Switch to a GPT model to keep working on your plan, or visit https://app.devin.ai/settings/usage to purchase
+   on-demand usage or turn on auto-reload.
+
+❭ [r871967n6rw] (같은 내용이 두 번 보이면 재실행 금지) [event] fthk8542-board-plan-rows :: [mergewake] BLOCKED mgh3326/
+  factortrail#54 head=e1ee3d8 | check_failed:verify; blocking_findings:1 | holding threads (1): 1) https://github.com/
+  mgh3326/factortrail/pull/54#discussion_r4821375952 coderabbitai major internal/board/board.go:456, no reply | a
+  block-class thread clears when it is resolved, or with a reply of Fixed in <sha> or Dismiss: <evidence> |
+  lane=fthk8542-board-plan-rows via task 8542 job fthk8542-board-plan-rows
+
+ ▲ Quota exhausted
+   Your daily usage quota has been exhausted. Your ChatGPT plan pays for GPT models in Devin, not for Devin usage
+   quota. Switch to a GPT model to keep working on your plan, or visit https://app.devin.ai/settings/usage to purchase
+   on-demand usage or turn on auto-reload.
+
+ ⏺ ~/work/factortrail.fthk8542-board-plan-rows
+──────────────────────────────────────────────────────────────────────────── Review and follow the delivered project… ─
+❭ Ask Devin to build features, fix bugs, or work on your code
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+DeepSeek V4.1 Flash High · bypass                                                                ctrl+o to expand edits
+

@@ -56,10 +56,13 @@ var (
 	// the anchor row carries "Quota exhausted" alone and the next body row
 	// starts the weekly sentence.
 	devinPaid = regexp.MustCompile(`(?i)quota exhausted\s*(?:[—–-]\s*)?your weekly usage quota has been exhausted(?:\s|[·.…:]|$)`)
+	// Daily quota wording is accepted only with Devin's distinctive banner mark;
+	// without it, an identical transcript row is indistinguishable from a stop.
+	devinDailyPaid = regexp.MustCompile(`(?i)^▲\s*(?:something went wrong\s*[—–-]\s*)?quota exhausted\s*(?:[—–-]\s*)?your daily usage quota has been exhausted(?:\s|[·.…:]|$)`)
 	// devinPaidAnchor is the first row of the two-row paid banner (hk 7922):
 	// the head row reads exactly "Quota exhausted" after its glyph and spaces.
 	// It is never a stop alone; statusBlock joins the wrapped body (the
-	// devinRequest wrap pattern) and devinPaid reads the weekly sentence from
+	// devinRequest wrap pattern) and devinPaidText reads its sentence from
 	// the joined text.
 	devinPaidAnchor = regexp.MustCompile(`(?i)^(?:▲\s*)?quota exhausted$`)
 	// devinRequest is Devin's short request-rate-limit stop (hk 4644). Its
@@ -184,7 +187,7 @@ func classifyStatus(screen string, now time.Time, local *time.Location) (Stop, b
 	switch {
 	case devin.MatchString(screen):
 		out.Pool = "devin-free"
-	case devinPaid.MatchString(screen):
+	case devinPaidText(screen):
 		out.Pool = "devin"
 	case devinRequest.MatchString(screen):
 		out.Pool = "devin"
@@ -450,7 +453,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 			// the second exception: the weekly sentence still has to follow in
 			// the joined text, and every other limit row stays gated (hk 7922).
 			later = true
-		case promptChrome(line) || !open && footerLine(line):
+		case promptChrome(line) || !open && footerLine(line) && (!devinModelFooterHintRow(line) || prevEdge):
 			tail = append(tail, line)
 		case !open && composerLabelRule(line):
 			tail = append(tail, "────")
@@ -562,7 +565,11 @@ func requestLimitComplete(text string) bool {
 // credit-exhausted rejection: both are a stop on the pool they name.
 func limitRow(line string) bool {
 	line = strings.TrimLeft(line, statusPrefixes)
-	return devin.MatchString(line) || devinPaid.MatchString(line) || devinPaidAnchor.MatchString(line) || devinRequest.MatchString(line) || claude.MatchString(line) || claudeUsage.MatchString(line) || codexSignal.MatchString(line) || creditRow(line) || limitCommandcodeRow(line)
+	return devin.MatchString(line) || devinPaidText(line) || devinPaidAnchor.MatchString(line) || devinRequest.MatchString(line) || claude.MatchString(line) || claudeUsage.MatchString(line) || codexSignal.MatchString(line) || creditRow(line) || limitCommandcodeRow(line)
+}
+
+func devinPaidText(text string) bool {
+	return devinPaid.MatchString(text) || devinDailyPaid.MatchString(text)
 }
 
 // limitCommandcodeFull reports a screen block that opens with the whole

@@ -11,15 +11,21 @@ import (
 var devinFooter = regexp.MustCompile(`^SWE-2 [A-Z][a-z]+`)
 
 // devinModelFooter is the model footer of any model Devin runs on a session
-// (hk 7346): "<Model name> · <mode>" followed by the context gauge, for example
-// "DeepSeek V4.1 Flash High · bypass … Context: 76k / 1.0M tokens (7%)". The
-// gauge is required, so a row of prose that happens to contain a middle dot is
-// output, not chrome.
+// (hk 7346, 8555): "<Model name> · <mode>" followed by either the context gauge,
+// for example "Context: 76k / 1.0M tokens (7%)", or Devin's
+// "ctrl+o to expand edits" hint. The footer marker is required, so a row of
+// prose that happens to contain a middle dot is output, not chrome.
 var devinModelFooter = regexp.MustCompile(`^[A-Z][\w.-]*(?:\s+[\w.-]+)*\s+·\s+[a-z]+\b.*\bContext:\s+\d`)
+
+var devinModelFooterHint = regexp.MustCompile(`^[A-Z][\w.-]*(?:\s+[\w.-]+)*\s+·\s+[a-z]+\b\s+ctrl\+o to expand edits$`)
 
 // devinFooterRow reports a trimmed row that is Devin's model footer, of any model.
 func devinFooterRow(trimmed string) bool {
-	return devinFooter.MatchString(trimmed) || devinModelFooter.MatchString(trimmed)
+	return devinFooter.MatchString(trimmed) || devinModelFooter.MatchString(trimmed) || devinModelFooterHintRow(trimmed)
+}
+
+func devinModelFooterHintRow(trimmed string) bool {
+	return devinModelFooterHint.MatchString(trimmed)
 }
 
 // devinBannerHead reports a row that opens a Devin error banner. Devin indents
@@ -30,7 +36,7 @@ func devinBannerHead(line string) bool {
 
 // devinLimitText reports text that carries one of Devin's limit messages.
 func devinLimitText(text string) bool {
-	return devin.MatchString(text) || devinPaid.MatchString(text) || devinRequest.MatchString(text)
+	return devin.MatchString(text) || devinPaidText(text) || devinRequest.MatchString(text)
 }
 
 // devinChromeRow reports a trimmed row that is Devin chrome: a rule, the
@@ -39,9 +45,10 @@ func devinLimitText(text string) bool {
 // row only in a block of chrome after a blank row (docs/quota-stop.md, "last
 // block"); a row after a blank that is not chrome is output, a quoted banner or
 // another block.
-func devinChromeRow(trimmed string) bool {
+func devinChromeRow(trimmed string, hintAtComposerEdge bool) bool {
 	return trimmed == "" || ruleLine(trimmed) || composerLabelRule(trimmed) ||
-		promptChrome(trimmed) || devinCwdRow(trimmed) || devinFooterRow(trimmed)
+		promptChrome(trimmed) || devinCwdRow(trimmed) || devinFooterRow(trimmed) &&
+		(!devinModelFooterHintRow(trimmed) || hintAtComposerEdge)
 }
 
 // indentedDevinBlock finds the last Devin limit banner in screen that is
@@ -90,14 +97,18 @@ func indentedDevinBlock(screen string) (string, bool) {
 	// every row must be chrome, so a later block of output, a quoted banner or
 	// a user turn means the banner is not in the last block.
 	gap := false
+	afterPrompt, afterEdge := false, false
 	for _, raw := range lines[end+1:] {
 		row := strings.TrimSpace(raw)
+		prevEdge := afterEdge
+		afterEdge = ruleLine(row) && afterPrompt
+		afterPrompt = promptChrome(row)
 		switch {
 		case row == "":
 			gap = true
 		case userTurn(row) && !promptChrome(row):
 			return "", false
-		case gap && !devinChromeRow(row):
+		case gap && !devinChromeRow(row, prevEdge):
 			return "", false
 		}
 	}
