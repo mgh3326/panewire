@@ -31,6 +31,54 @@ func TestClassifyDevinDailyQuotaWithGaugeFooterHK8555(t *testing.T) {
 	}
 }
 
+func TestClassifyDevinDailyQuotaWrappedBannerHK8558(t *testing.T) {
+	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
+	fixture, err := os.ReadFile("testdata/devin_daily_quota_hk8555.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chrome := devinDailyQuotaFixtureChrome(t, string(fixture))
+	for name, wrap := range map[string][2]string{
+		"after has been":         {"▲ Quota exhausted — Your daily usage quota has been", "exhausted."},
+		"after Your daily usage": {"▲ Quota exhausted — Your daily usage", "quota has been exhausted."},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// This narrow-terminal wrap is synthesised from review r4821801193; it was not captured.
+			screen := wrap[0] + "\n    " + wrap[1] + "\n" + chrome
+			got, ok := ClassifyAgent(screen, "devin", now, time.UTC)
+			if !ok || got.Pool != "devin" || !got.Reset.IsZero() {
+				t.Fatalf("ClassifyAgent(wrapped daily quota) = (%+v, %v), want devin stop with unknown reset", got, ok)
+			}
+		})
+	}
+}
+
+func TestWrappedDevinDailyQuotaInsideOutputIsNotStopHK8558(t *testing.T) {
+	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
+	fixture, err := os.ReadFile("testdata/devin_daily_quota_hk8555.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chrome := devinDailyQuotaFixtureChrome(t, string(fixture))
+	for name, screen := range map[string]string{
+		"unmarked assistant output": "Quota exhausted — Your daily usage\n    quota has been exhausted.\n" + chrome,
+		"marked earlier output":     "▲ Quota exhausted — Your daily usage\n    quota has been exhausted.\nordinary assistant output\n" + chrome,
+	} {
+		if got, ok := ClassifyAgent(screen, "devin", now, time.UTC); ok {
+			t.Errorf("%s: ClassifyAgent = %+v, want no stop", name, got)
+		}
+	}
+}
+
+func devinDailyQuotaFixtureChrome(t *testing.T, fixture string) string {
+	t.Helper()
+	idx := strings.LastIndex(fixture, "\n ⏺ ")
+	if idx < 0 {
+		t.Fatal("daily quota fixture has no Devin cwd row")
+	}
+	return fixture[idx+1:]
+}
+
 func TestClassifyDevinWeeklyQuotaWithHintFooterHK8555(t *testing.T) {
 	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
 	screen := "Quota exhausted — Your weekly usage quota has been exhausted\n" +

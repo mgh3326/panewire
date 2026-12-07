@@ -59,6 +59,10 @@ var (
 	// Daily quota wording is accepted only with Devin's distinctive banner mark;
 	// without it, an identical transcript row is indistinguishable from a stop.
 	devinDailyPaid = regexp.MustCompile(`(?i)^▲\s*(?:something went wrong\s*[—–-]\s*)?quota exhausted\s*(?:[—–-]\s*)?your daily usage quota has been exhausted(?:\s|[·.…:]|$)`)
+	// devinDailyPaidPrefix lets the marked daily banner open its wrapped body at
+	// any word boundary in the sentence. The marker and quota heading keep it
+	// from promoting quoted text to a status.
+	devinDailyPaidPrefix = regexp.MustCompile(`(?i)^▲\s*(?:something went wrong\s*[—–-]\s*)?quota exhausted(?:\s*[—–-](?:\s*your(?:\s+daily(?:\s+usage(?:\s+quota(?:\s+has(?:\s+been(?:\s+exhausted)?)?)?)?)?)?)?)?$`)
 	// devinPaidAnchor is the first row of the two-row paid banner (hk 7922):
 	// the head row reads exactly "Quota exhausted" after its glyph and spaces.
 	// It is never a stop alone; statusBlock joins the wrapped body (the
@@ -482,7 +486,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 				statusArea = false
 				boxed = prevEdge
 				retry = ""
-				limitOpen, limitIndent = (devin.MatchString(line) || devinRequest.MatchString(line) || devinPaidAnchor.MatchString(line)) && !requestLimitComplete(line), indent
+				limitOpen, limitIndent = (devin.MatchString(line) || devinRequest.MatchString(line) || devinPaidAnchor.MatchString(line) || devinDailyPaidPrefix.MatchString(line)) && !requestLimitComplete(line), indent
 			} else if found && limitCommandcodeStart.MatchString(status) && !limitMessageDone(status) && limitMessagePrefix(status+" "+line) {
 				// omp's window-limit row wraps, at a word or inside one; its
 				// next rows join it while the whole still reads as the
@@ -565,7 +569,7 @@ func requestLimitComplete(text string) bool {
 // credit-exhausted rejection: both are a stop on the pool they name.
 func limitRow(line string) bool {
 	line = strings.TrimLeft(line, statusPrefixes)
-	return devin.MatchString(line) || devinPaidText(line) || devinPaidAnchor.MatchString(line) || devinRequest.MatchString(line) || claude.MatchString(line) || claudeUsage.MatchString(line) || codexSignal.MatchString(line) || creditRow(line) || limitCommandcodeRow(line)
+	return devin.MatchString(line) || devinPaidText(line) || devinPaidAnchor.MatchString(line) || devinDailyPaidPrefix.MatchString(line) || devinRequest.MatchString(line) || claude.MatchString(line) || claudeUsage.MatchString(line) || codexSignal.MatchString(line) || creditRow(line) || limitCommandcodeRow(line)
 }
 
 func devinPaidText(text string) bool {
