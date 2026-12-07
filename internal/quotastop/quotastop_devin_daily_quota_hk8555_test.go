@@ -60,8 +60,10 @@ func TestWrappedDevinDailyQuotaInsideOutputIsNotStopHK8558(t *testing.T) {
 	}
 	chrome := devinDailyQuotaFixtureChrome(t, string(fixture))
 	for name, screen := range map[string]string{
-		"unmarked assistant output": "Quota exhausted — Your daily usage\n    quota has been exhausted.\n" + chrome,
-		"marked earlier output":     "▲ Quota exhausted — Your daily usage\n    quota has been exhausted.\nordinary assistant output\n" + chrome,
+		"unmarked assistant output":  "Quota exhausted — Your daily usage\n    quota has been exhausted.\n" + chrome,
+		"marked earlier output":      "▲ Quota exhausted — Your daily usage\n    quota has been exhausted.\nordinary assistant output\n" + chrome,
+		"bullet before Devin marker": "• ▲ Quota exhausted — Your daily usage\n    quota has been exhausted.\n" + chrome,
+		"bullet after user turn":     "❭ run\n\n• ▲ Quota exhausted — Your daily usage\n    quota has been exhausted.\n" + chrome,
 	} {
 		if got, ok := ClassifyAgent(screen, "devin", now, time.UTC); ok {
 			t.Errorf("%s: ClassifyAgent = %+v, want no stop", name, got)
@@ -103,7 +105,7 @@ func devinDailyQuotaFixtureWithWrappedLastBanner(t *testing.T, fixture, first, c
 	if cwd < 0 {
 		t.Fatal("daily quota fixture has no final Devin cwd row")
 	}
-	return fixture[:anchor] + "\n" + first + "\n    " + continuation + fixture[anchor+cwd:]
+	return fixture[:anchor] + "\n " + first + "\n    " + continuation + fixture[anchor+cwd:]
 }
 
 func TestClassifyDevinWeeklyQuotaWithHintFooterHK8555(t *testing.T) {

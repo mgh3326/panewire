@@ -466,6 +466,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 		case userTurn(line):
 			open, gap = true, false
 		default:
+			dailyRow := devinDailyPaidRow(line)
 			line = strings.TrimLeft(line, statusPrefixes)
 			if found && creditCommandcodeRow(status) && !creditCommandcodeComplete(status) && creditCommandcodeWrapContinues(status, line) {
 				// The Command Code error can wrap at any row boundary, including
@@ -483,7 +484,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 				// Keep omp's known wrapped error tail with the status row even if
 				// a fragment such as insufficient_quota resembles OpenAI's error.
 				tail = append(tail, line)
-			} else if isStatus(line) {
+			} else if isStatus(line) && (!devinDailyPaidRow(line) || dailyRow) {
 				status, tail, found, later, open = line, nil, true, false, false
 				statusArea = false
 				boxed = prevEdge
@@ -554,10 +555,17 @@ func freshLimitAfterTurn(raw, line string, gap bool, isStatus func(string) bool)
 	if !isStatus(stripped) {
 		return false
 	}
+	if devinDailyPaidRow(stripped) && !devinDailyPaidRow(strings.TrimSpace(raw)) {
+		return false
+	}
 	if !strings.HasPrefix(raw, " ") && !strings.HasPrefix(raw, "\t") {
 		return true
 	}
-	return devinPaidAnchor.MatchString(stripped)
+	return devinPaidAnchor.MatchString(stripped) || devinDailyPaidRow(stripped)
+}
+
+func devinDailyPaidRow(line string) bool {
+	return devinDailyPaid.MatchString(line) || devinDailyPaidPrefix.MatchString(line)
 }
 
 // requestLimitComplete reports whether the joined Devin request-rate-limit
