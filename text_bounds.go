@@ -139,6 +139,16 @@ func truncateHubRelayPayloadText(value string, normalizeNewlines bool) (string, 
 // most this many bytes and refuses anything else with 400 invalid_context.
 const hubPlacementReasonLimit = 256
 
+// hubLanesUnavailableTextLimit bounds the error nodeLanes returns when every
+// hub endpoint fails: the prefix plus one short cause class per endpoint.
+const hubLanesUnavailableTextLimit = 512
+
+// boundHubLanesUnavailableText is the only cut applied to that error text
+// (hub_lane_reconcile.go).
+func boundHubLanesUnavailableText(message string) string {
+	return utf8PrefixWithin(message, hubLanesUnavailableTextLimit)
+}
+
 // hubPlacementReasonText is the reason contract for a placement record
 // (hk placement record, hub_placement_record.go). A spawn outcome's reason can
 // be a whole engine message with newlines and control bytes, so control runes
