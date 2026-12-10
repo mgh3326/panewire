@@ -3,14 +3,16 @@ package panewire
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -168,10 +170,17 @@ func (client *HubClient) runLaneReconcile(ctx context.Context) {
 	}
 }
 
+// nodeLanes returns the hub's lane listing from the first endpoint that
+// answers it. When every endpoint fails, the error names each endpoint's cause
+// as a class (timeout, transport, status, decode, no lanes field, bad endpoint
+// URL) in endpoint order. Causes never carry request headers, the token, the
+// URL's query or userinfo, or response bytes.
 func (client *HubClient) nodeLanes(ctx context.Context) (map[string]hubLaneProjection, error) {
+	var causes []string
 	for _, endpoint := range client.endpoints {
 		u, err := url.Parse(endpoint)
 		if err != nil {
+			causes = append(causes, "bad endpoint URL")
 			continue
 		}
 		if u.Scheme == "wss" {
@@ -182,11 +191,13 @@ func (client *HubClient) nodeLanes(ctx context.Context) (map[string]hubLaneProje
 		u.Path = "/v1/lanes"
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
+			causes = append(causes, "bad endpoint URL")
 			continue
 		}
 		request.Header = client.dialHeaders(endpoint)
 		response, err := (&http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(request)
 		if err != nil {
+			causes = append(causes, hubLaneRequestCause(err))
 			continue
 		}
 		var body struct {
@@ -194,7 +205,18 @@ func (client *HubClient) nodeLanes(ctx context.Context) (map[string]hubLaneProje
 		}
 		err = json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&body)
 		response.Body.Close()
-		if response.StatusCode != http.StatusOK || err != nil || body.Lanes == nil {
+		switch {
+		case response.StatusCode != http.StatusOK:
+			causes = append(causes, "status "+strconv.Itoa(response.StatusCode))
+			continue
+		case err != nil && hubLaneTimedOut(err):
+			causes = append(causes, "timeout")
+			continue
+		case err != nil:
+			causes = append(causes, "decode")
+			continue
+		case body.Lanes == nil:
+			causes = append(causes, "no lanes field")
 			continue
 		}
 		lanes := make(map[string]hubLaneProjection, len(body.Lanes))
@@ -203,7 +225,37 @@ func (client *HubClient) nodeLanes(ctx context.Context) (map[string]hubLaneProje
 		}
 		return lanes, nil
 	}
-	return nil, fmt.Errorf("hub lanes unavailable")
+	return nil, errHubLanesUnavailable(causes)
+}
+
+// hubLaneRequestCause classes a transport failure without its message: the
+// net error's text can carry the request URL.
+func hubLaneRequestCause(err error) string {
+	if hubLaneTimedOut(err) {
+		return "timeout"
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op != "" {
+		return "transport " + opErr.Op
+	}
+	return "transport"
+}
+
+// hubLaneTimedOut reports a client or context deadline, the 15 s client
+// timeout included.
+func hubLaneTimedOut(err error) bool {
+	var netErr net.Error
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
+}
+
+// errHubLanesUnavailable joins the per-endpoint causes after the prefix that
+// operators grep for, and bounds the whole message.
+func errHubLanesUnavailable(causes []string) error {
+	message := "hub lanes unavailable"
+	if len(causes) > 0 {
+		message += ": " + strings.Join(causes, "; ")
+	}
+	return errors.New(boundHubLanesUnavailableText(message))
 }
 
 // pendingLaneRegistration finds an unresolved landing failure if the hub's
