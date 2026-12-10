@@ -69,6 +69,10 @@ type Daemon struct {
 	// the defaults; tests shrink them.
 	lifecycleResubMin     time.Duration
 	lifecycleSnapshotWait time.Duration
+	// lifecycleSnapshotFire is a test-only seam, nil in production: a send fires
+	// a pending idle-wake snapshot now instead of waiting for its debounce
+	// timer. A nil channel is never ready, so the timer path is unchanged.
+	lifecycleSnapshotFire chan struct{}
 	mu                    sync.Mutex
 }
 
@@ -479,6 +483,12 @@ func (d *Daemon) eventLoop(ctx context.Context) {
 				snapDue = nil
 				snapTimer.Stop()
 				d.observeIdleWakeSnapshot(ctx, client)
+			case <-d.lifecycleSnapshotFire:
+				if snapDue != nil {
+					snapDue = nil
+					snapTimer.Stop()
+					d.observeIdleWakeSnapshot(ctx, client)
+				}
 			}
 		}
 		if resubTimer != nil {

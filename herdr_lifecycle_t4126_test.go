@@ -294,6 +294,8 @@ type lifecycleDaemonOptions struct {
 	idleWake     bool
 	resubMin     time.Duration
 	snapshotWait time.Duration
+	// snapshotFire is wired to Daemon.lifecycleSnapshotFire; nil leaves the timer path alone.
+	snapshotFire chan struct{}
 }
 
 func startLifecycleDaemon(t *testing.T, fake *lifecycleFakeHerdr, opts lifecycleDaemonOptions) *lifecycleDaemonFixture {
@@ -310,6 +312,7 @@ func startLifecycleDaemon(t *testing.T, fake *lifecycleFakeHerdr, opts lifecycle
 	d.setCapabilities(GuardResult{Protocol: 22, Schema: 1, Events: true})
 	d.lifecycleResubMin = opts.resubMin
 	d.lifecycleSnapshotWait = opts.snapshotWait
+	d.lifecycleSnapshotFire = opts.snapshotFire
 	if opts.stall {
 		// The same surface Start wires when stall detect is enabled: the
 		// resubscribe channel the coverage check pulses, plus the manager.
@@ -655,10 +658,14 @@ func TestHerdrLifecycleEventsAreKnown(t *testing.T) {
 }
 
 // With idle-wake enabled, a burst of lifecycle events triggers one coalesced
-// snapshot observation; the 5s poll is untouched.
+// snapshot observation; the 5s poll is untouched. The debounce timer arms on
+// the first event, and the per-event SQLite INSERT can push a long burst past
+// its 50 ms window on a loaded runner, which is why the window is held open
+// (1h) and fired once through lifecycleSnapshotFire instead of by wall time.
 func TestHerdrLifecycleEventTriggersIdleWakeSnapshot(t *testing.T) {
 	fake := newLifecycleFakeHerdr(t, []map[string]any{lifecycleAgent("p1")})
-	startLifecycleDaemon(t, fake, lifecycleDaemonOptions{idleWake: true, snapshotWait: 50 * time.Millisecond, resubMin: time.Minute})
+	fire := make(chan struct{}, 1)
+	fix := startLifecycleDaemon(t, fake, lifecycleDaemonOptions{idleWake: true, snapshotWait: time.Hour, snapshotFire: fire, resubMin: time.Minute})
 	eventually(t, 3*time.Second, "initial subscribe", func() bool { return fake.subscribeCount() == 1 })
 	// The post-subscribe snapshot is the first tab.list; each later snapshot
 	// is exactly one more.
@@ -669,8 +676,16 @@ func TestHerdrLifecycleEventTriggersIdleWakeSnapshot(t *testing.T) {
 	fake.push(paneDepartureEnvelope("pane.closed", "pX"))
 	fake.push(paneDepartureEnvelope("pane.exited", "pY"))
 	fake.push(agentDetectedEnvelope("p3", "claude", true))
+	// Wait until the daemon has recorded all five, so the held window has seen the whole burst.
+	for kind, want := range map[string]int{"pane_created": 1, "pane_agent_detected": 2, "pane_closed": 1, "pane_exited": 1} {
+		eventually(t, 2*time.Second, kind+" event rows", func() bool { return fix.store.CountEventKind(kind) == want })
+	}
+	if got := fake.methodCount("tab.list"); got != 1 {
+		t.Fatalf("burst took %d snapshots while the window was held open, want 0", got-1)
+	}
+	fire <- struct{}{}
 	eventually(t, 2*time.Second, "coalesced lifecycle snapshot", func() bool { return fake.methodCount("tab.list") == 2 })
-	time.Sleep(300 * time.Millisecond) // well past the coalesce window, far inside the 5s poll
+	time.Sleep(300 * time.Millisecond) // simulated latency: a window that proves nothing more happens after the one fire
 	if got := fake.methodCount("tab.list"); got != 2 {
 		t.Fatalf("lifecycle burst produced %d snapshots, want 1 coalesced", got-1)
 	}
