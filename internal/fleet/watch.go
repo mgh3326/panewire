@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"syscall"
 	"time"
 
@@ -843,6 +844,12 @@ func (a *App) updateDecision(ctx context.Context, j Job) (*decisionWait, error) 
 	}
 	dir := filepath.Join(filepath.Dir(a.Jobs), "events-lane")
 	entries, _ := os.ReadDir(dir)
+	type decisionEvent struct {
+		id            string
+		at            time.Time
+		asks, answers bool
+	}
+	var events []decisionEvent
 	for _, entry := range entries {
 		info, err := entry.Info()
 		if err != nil || !info.Mode().IsRegular() || filepath.Ext(entry.Name()) != ".json" || info.Size() > LaneEventMaxBytes || info.ModTime().Before(since.Truncate(time.Second)) {
@@ -863,22 +870,34 @@ func (a *App) updateDecision(ctx context.Context, j Job) (*decisionWait, error) 
 			!LaneEventSentByPane(r.NotifyType, r.ID) {
 			continue
 		}
-		at := info.ModTime()
-		if waiting != nil && at.After(waiting.at) && laneEventAnswersDecision(r.NotifyType, r.ID) {
+		events = append(events, decisionEvent{
+			id: r.ID, at: info.ModTime(),
+			asks:    LaneEventAsksDecision(r.NotifyType, r.Text),
+			answers: laneEventAnswersDecision(r.NotifyType, r.ID),
+		})
+	}
+	// The producer can write its temporary file before it acquires the lock
+	// that assigns the filename. Replay by mtime, with filename order for ties.
+	slices.SortStableFunc(events, func(a, b decisionEvent) int { return a.at.Compare(b.at) })
+	for _, ev := range events {
+		if waiting != nil && ev.at.Before(waiting.at) {
+			continue
+		}
+		if waiting != nil && ev.at.After(waiting.at) && ev.answers {
 			if err := a.event(ctx, j.ID, "job.decision_resumed", map[string]any{"event_id": waiting.id}); err != nil {
 				return nil, err
 			}
 			waiting = nil
 		}
-		if !LaneEventAsksDecision(r.NotifyType, r.Text) || seen[r.ID] {
+		if !ev.asks || seen[ev.id] {
 			continue
 		}
-		payload := map[string]any{"event_id": r.ID, "time": at.UTC().Format(time.RFC3339Nano)}
+		payload := map[string]any{"event_id": ev.id, "time": ev.at.UTC().Format(time.RFC3339Nano)}
 		if err := a.event(ctx, j.ID, "job.waiting_decision", payload); err != nil {
 			return nil, err
 		}
-		waiting = &decisionWait{id: r.ID, at: at}
-		seen[r.ID] = true
+		waiting = &decisionWait{id: ev.id, at: ev.at}
+		seen[ev.id] = true
 	}
 	if waiting != nil {
 		reply := a.DecisionReply

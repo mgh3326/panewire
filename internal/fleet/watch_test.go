@@ -961,3 +961,31 @@ func putDecisionLaneEvent(t *testing.T, a *App, name string, at time.Time, id, n
 	event["pane_id"] = "w:p1"
 	writeLaneEvent(t, filepath.Dir(a.Jobs), name, at, event)
 }
+
+func TestDecisionLaneEventReplaysTypedQuestionsByTime(t *testing.T) {
+	for _, initial := range []string{"both files on first poll", "newest question already recorded"} {
+		t.Run(initial, func(t *testing.T) {
+			a, _, _ := watchFixture(t)
+			at := a.Now()
+			newest := at.Add(2 * time.Second)
+			putDecisionLaneEvent(t, a, "00001.json", newest, "new", "decision", "Which release?")
+			checkPending := func() {
+				t.Helper()
+				j, err := a.job("j")
+				if err != nil {
+					t.Fatal(err)
+				}
+				waiting, err := a.updateDecision(t.Context(), j)
+				if err != nil || waiting == nil || waiting.id != "new" || !waiting.at.Equal(newest) {
+					t.Errorf("waiting=%v err=%v, want new question at %v", waiting, err, newest)
+				}
+			}
+			if initial == "newest question already recorded" {
+				checkPending()
+			}
+			putDecisionLaneEvent(t, a, "00002.json", at.Add(time.Second), "old", "decision", "Which branch?")
+			checkPending()
+			checkPending()
+		})
+	}
+}
