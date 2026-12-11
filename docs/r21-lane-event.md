@@ -221,7 +221,9 @@ marker also works for old records with no type. An `info` event never asks
 or answers, regardless of its text. The watcher records a question as
 `job.waiting_decision` with its event ID and time. The question window starts
 at the newest `job.spawned` or `job.reclaim`. A `job.reprompted` preserves
-the open question and its original time.
+the open question and its original time. The stall net recognises ESC by the
+text marker on a non-`info` event from the pane. A reprompt preserves that ESC
+window and starts a new READY/DONE window for the stall net.
 
 The decision wait defaults to six hours and can be set in seconds with
 `PANEWIRE_DECISION_TIMEOUT_S`. An unanswered decision becomes `lost` with

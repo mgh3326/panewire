@@ -724,25 +724,26 @@ func (a *App) StallAttemptState(job string) (string, bool, error) {
 
 // StallAttemptSignals separates a completed turn from an escalation so a
 // later order may reopen a READY pane without clearing an unanswered ESC.
-// A reprompt changes the attempt token while preserving the signal window.
+// A reprompt starts a new completion window and preserves the ESC window.
 func (a *App) StallAttemptSignals(job string) (string, bool, bool, error) {
 	j, err := a.job(job)
 	if err != nil {
 		return "", false, false, err
 	}
-	var since time.Time
+	var completionSince, questionSince time.Time
 	var attempt string
 	for _, ev := range j.Events {
 		switch ev.Kind {
 		case "job.spawned", "job.reclaim", "job.decision_resumed":
-			since = ev.when
+			completionSince, questionSince = ev.when, ev.when
 			attempt = ev.name
 		case "job.reprompted":
+			completionSince = ev.when
 			attempt = ev.name
 		}
 	}
-	complete := a.paneEmittedMarker(j.Pane, since)
-	escalated := workerEscalated(j) || a.paneEmittedMatching(j.Pane, since, LaneEventAsksDecision)
+	complete := a.paneEmittedMarker(j.Pane, completionSince)
+	escalated := workerEscalated(j) || a.paneEmittedMatching(j.Pane, questionSince, laneEventSignalsESC)
 	return attempt, complete, escalated, nil
 }
 
@@ -805,6 +806,10 @@ func (a *App) paneEmittedMatching(pane string, since time.Time, matches func(not
 
 var laneDecisionMarker = regexp.MustCompile(`^(\[[^\]]*\]\s*)?ESC\b`)
 
+func laneEventSignalsESC(notifyType, text string) bool {
+	return notifyType != "info" && laneDecisionMarker.MatchString(text)
+}
+
 type decisionWait struct {
 	id string
 	at time.Time
@@ -855,11 +860,11 @@ func (a *App) updateDecision(ctx context.Context, j Job) (*decisionWait, error) 
 			NotifyType string `json:"notify_type"`
 		}
 		if json.Unmarshal(body, &r) != nil || r.Kind != "lane.event" || r.Pane != j.Pane || j.Pane == "" || r.ID == "" ||
-			!laneEventAnswersDecision(r.NotifyType, r.ID) {
+			!LaneEventSentByPane(r.NotifyType, r.ID) {
 			continue
 		}
 		at := info.ModTime()
-		if waiting != nil && at.After(waiting.at) {
+		if waiting != nil && at.After(waiting.at) && laneEventAnswersDecision(r.NotifyType, r.ID) {
 			if err := a.event(ctx, j.ID, "job.decision_resumed", map[string]any{"event_id": waiting.id}); err != nil {
 				return nil, err
 			}

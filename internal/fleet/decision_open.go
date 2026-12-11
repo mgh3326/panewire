@@ -34,7 +34,7 @@ var ErrJobPaneChanged = errors.New("job pane changed")
 // LaneEventAsksDecision reports whether a lane event asks a question a person
 // must answer. An info event never asks. Decision and blocked events ask by
 // type, and the ESC text marker also works for old records with no notify type.
-// The watcher, close guard and stall net share this predicate.
+// The watcher and close guard share this predicate.
 func LaneEventAsksDecision(notifyType, text string) bool {
 	return notifyType != "info" && (notifyType == "decision" || notifyType == "blocked" || laneDecisionMarker.MatchString(text))
 }

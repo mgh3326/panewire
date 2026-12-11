@@ -800,7 +800,7 @@ func TestDecisionLaneEventAnswers(t *testing.T) {
 			assertOpen() // The close guard also runs before the watcher writes anything.
 			if tc.name == "T2_NodeNotices" {
 				since := at.Add(time.Second)
-				if a.paneEmittedMatching("w:p1", since, LaneEventAsksDecision) || a.paneEmittedMarker("w:p1", since) {
+				if a.paneEmittedMatching("w:p1", since, laneEventSignalsESC) || a.paneEmittedMarker("w:p1", since) {
 					t.Error("node notices counted as pane signals")
 				}
 			}
