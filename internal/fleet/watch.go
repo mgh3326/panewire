@@ -784,11 +784,14 @@ func (a *App) paneEmittedMatching(pane string, since time.Time, marker *regexp.R
 			continue
 		}
 		var record struct {
-			Kind string `json:"kind"`
-			Pane string `json:"pane_id"`
-			Text string `json:"text"`
+			Kind       string `json:"kind"`
+			Pane       string `json:"pane_id"`
+			Text       string `json:"text"`
+			ID         string `json:"event_id"`
+			NotifyType string `json:"notify_type"`
 		}
-		if json.Unmarshal(body, &record) == nil && record.Kind == "lane.event" && record.Pane == pane && marker.MatchString(record.Text) {
+		if json.Unmarshal(body, &record) == nil && record.Kind == "lane.event" && record.Pane == pane &&
+			LaneEventSentByPane(record.NotifyType, record.ID) && marker.MatchString(record.Text) {
 			return true
 		}
 	}
@@ -803,7 +806,8 @@ type decisionWait struct {
 }
 
 // updateDecision reconstructs the pending question from durable job and lane
-// records. Only a subsequent pane event or a recorded delivery answers it.
+// records. A later lane event the pane sent that is not info or a recorded
+// delivery answers it. Stall and idle-wake notices are sent by the node.
 func (a *App) updateDecision(ctx context.Context, j Job) (*decisionWait, error) {
 	var since time.Time
 	var waiting *decisionWait
@@ -836,12 +840,14 @@ func (a *App) updateDecision(ctx context.Context, j Job) (*decisionWait, error) 
 			continue
 		}
 		var r struct {
-			Kind string `json:"kind"`
-			Pane string `json:"pane_id"`
-			Text string `json:"text"`
-			ID   string `json:"event_id"`
+			Kind       string `json:"kind"`
+			Pane       string `json:"pane_id"`
+			Text       string `json:"text"`
+			ID         string `json:"event_id"`
+			NotifyType string `json:"notify_type"`
 		}
-		if json.Unmarshal(body, &r) != nil || r.Kind != "lane.event" || r.Pane != j.Pane || j.Pane == "" || r.ID == "" {
+		if json.Unmarshal(body, &r) != nil || r.Kind != "lane.event" || r.Pane != j.Pane || j.Pane == "" || r.ID == "" ||
+			!laneEventAnswersDecision(r.NotifyType, r.ID) {
 			continue
 		}
 		at := info.ModTime()

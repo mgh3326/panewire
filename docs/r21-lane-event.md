@@ -218,8 +218,9 @@ A pane lane event starting with `ESC` asks a question and records
 job. The decision wait defaults to six hours and can be set in seconds with
 `PANEWIRE_DECISION_TIMEOUT_S`. An unanswered decision becomes `lost` with
 reason `decision_unanswered`. A proven `panewire prompt` delivery to the pane,
-a `relay_delivered` record for its lane and pane, or a later lane event from
-the pane resumes the job.
+a `relay_delivered` record for its lane and pane, or a later lane event the
+pane sent that is not `info` resumes the job. Stall and idle-wake notices are
+sent by the node.
 Pane redraws and status changes do not clear the wait. If the daemon cannot
 be queried, the watcher warns and the decision deadline still applies.
 An explicit `panewire escalate JOB --question ...` stops as escalated.

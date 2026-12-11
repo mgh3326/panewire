@@ -3,7 +3,8 @@ package panewire
 import (
 	"context"
 	"encoding/json"
-	"strings"
+
+	"github.com/mgh3326/panewire/internal/fleet"
 )
 
 // A lane.event names the pane that emitted it (hk 3434), so the hub can tell a
@@ -31,7 +32,7 @@ const stallNoticeEventIDPrefix = "stall:"
 // about a pane -- an idle-wake, a stall notice -- records the pane it is
 // about, which did not send it, so it names none.
 func laneEventSenderPane(job hubScannedRelayEvent) string {
-	if job.NotifyType == "idle-wake" || strings.HasPrefix(job.EventID, stallNoticeEventIDPrefix) {
+	if !fleet.LaneEventSentByPane(job.NotifyType, job.EventID) {
 		return ""
 	}
 	return boundLaneEventPaneID(job.PaneID)

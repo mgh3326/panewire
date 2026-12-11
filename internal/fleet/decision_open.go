@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -39,16 +40,26 @@ func LaneEventAsksDecision(notifyType, text string) bool {
 	return notifyType == "decision" || notifyType == "blocked" || laneDecisionMarker.MatchString(text)
 }
 
+// LaneEventSentByPane reports whether the pane named by a lane event sent it.
+// A node's stall and idle-wake notices name the pane they are about.
+func LaneEventSentByPane(notifyType, eventID string) bool {
+	return notifyType != "idle-wake" && !strings.HasPrefix(eventID, "stall:") && !strings.HasPrefix(eventID, "stall-info:")
+}
+
+func laneEventAnswersDecision(notifyType, eventID string) bool {
+	return notifyType != "info" && LaneEventSentByPane(notifyType, eventID)
+}
+
 // OpenLaneQuestion reports the question pane is still waiting on, decided from
 // the node's own records at call time rather than from a copy another process
 // wrote earlier.
 //
 // The job's ledger names the pane and the start of its current attempt, and the
 // lane-event files hold what the pane asked. A question is open when the newest
-// lane event from that pane since the attempt asks one (LaneEventAsksDecision),
-// it is younger than timeout, and no job.decision_resumed follows it. A later
-// lane event from the same pane answers it, exactly as the watcher's
-// updateDecision decides (watch.go).
+// non-info lane event the pane sent since the attempt asks one
+// (LaneEventAsksDecision), it is younger than timeout, and no
+// job.decision_resumed answers it. A later lane event the pane sent that is
+// not info answers it. Stall and idle-wake notices are sent by the node.
 //
 // An unreadable record is an error, never "no question": a caller that closes
 // on this answer must fail closed. A job whose newest spawned pane is not pane
@@ -147,17 +158,15 @@ func readJobDecisionLedger(dir string) (since time.Time, resumed map[string]bool
 	return since, resumed, spawned, nil
 }
 
-// laneQuestion is the newest lane event one pane wrote since an attempt began.
+// laneQuestion holds the newest non-info event the pane sent during an attempt.
 type laneQuestion struct {
 	id, notifyType, text string
 	at                   time.Time
 }
 
-// newestLaneEventFromPane finds the newest lane event pane wrote at or after
-// since. The lane-event directory is shared, so every file is read; the same
-// size, kind, pane and event-id filters the watcher applies keep a foreign
-// file out. A missing directory is no events — a node that never recorded one
-// has nothing to answer — while any other unreadable input is an error.
+// newestLaneEventFromPane finds the newest non-info lane event the pane sent
+// at or after since. A missing directory is an empty event stream. Other
+// unreadable input is an error.
 func newestLaneEventFromPane(dir, pane string, since time.Time) (laneQuestion, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -190,7 +199,7 @@ func newestLaneEventFromPane(dir, pane string, since time.Time) (laneQuestion, e
 		if err := json.Unmarshal(body, &event); err != nil {
 			return laneQuestion{}, errors.New("unreadable lane event")
 		}
-		if event.Kind != "lane.event" || event.PaneID != pane || event.EventID == "" {
+		if event.Kind != "lane.event" || event.PaneID != pane || event.EventID == "" || !laneEventAnswersDecision(event.NotifyType, event.EventID) {
 			continue
 		}
 		if newest.id != "" && info.ModTime().Before(newest.at) {
