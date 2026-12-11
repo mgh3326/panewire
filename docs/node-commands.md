@@ -160,13 +160,17 @@ a fenced stop for any other node.
 
 With `question_job`, the node makes one more decision at that same point, from
 the node's own files rather than from a copy another process wrote earlier: it
-reads the job's ledger for the pane and the start of its current attempt, then
-the non-`info` lane-event records (`<inbox>/events-lane`) that pane sent since.
-A question is open when the newest of those asks one — its `notify_type` is
-`decision` or `blocked`, or its text starts with `ESC` — it is younger than the
-six-hour `decisionTimeout`, and no `job.decision_resumed` follows it. A later lane event
-the pane sent that is not `info` answers it. Stall and idle-wake notices are
-sent by the node. An open question refuses the close with `question-open`.
+reads the job's ledger for the pane and the start of the question window, then
+reads the lane-event records (`<inbox>/events-lane`) that pane sent since. The
+newest `job.spawned` or `job.reclaim` starts the window. A `job.reprompted`
+preserves the window and the question's original time. An `info` event never
+asks or answers. A question is open when the newest non-`info` event asks one
+(by type `decision` or `blocked`, or by an `ESC` text marker), it is younger
+than the six-hour `decisionTimeout`, and no `job.decision_resumed` answers
+it. The text marker also works for old records with no notify type. A later
+non-`info` lane event from the pane answers the question. Stall and idle-wake
+notices are sent by the node. An open question refuses the close with
+`question-open`.
 An unreadable record answers `close_failed`. A ledger whose newest spawned
 pane is another pane answers `pane-changed`.
 

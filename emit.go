@@ -218,6 +218,10 @@ func runEmitCLI(args []string, stdout, stderr io.Writer, cfg CLIConfig) int {
 		if *eventID == "" {
 			*eventID = "emit-" + uuid.NewString()
 		}
+		if strings.HasPrefix(*eventID, "stall:") || strings.HasPrefix(*eventID, "stall-info:") {
+			fmt.Fprintln(stderr, "emit: --event-id prefix stall: and stall-info: is reserved for node notices")
+			return ExitUsage
+		}
 		if !validProducerLaneEventID(*eventID) {
 			fmt.Fprintln(stderr, "emit: invalid --event-id")
 			return ExitUsage

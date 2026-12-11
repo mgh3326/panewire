@@ -800,7 +800,7 @@ func TestDecisionLaneEventAnswers(t *testing.T) {
 			assertOpen() // The close guard also runs before the watcher writes anything.
 			if tc.name == "T2_NodeNotices" {
 				since := at.Add(time.Second)
-				if a.paneEmittedMatching("w:p1", since, laneDecisionMarker) || a.paneEmittedMatching("w:p1", since, laneTerminalMarker) {
+				if a.paneEmittedMatching("w:p1", since, laneEventSignalsESC) || a.paneEmittedMarker("w:p1", since) {
 					t.Error("node notices counted as pane signals")
 				}
 			}
@@ -843,13 +843,100 @@ func TestDecisionLaneEventAnswers(t *testing.T) {
 	}
 }
 
-func TestDecisionLaneEventT4_InfoOnlyTimesOut(t *testing.T) {
+func TestDecisionLaneEventI1_InfoNeverAsks(t *testing.T) {
+	for _, notifyType := range []string{"info", ""} {
+		name, wantOpen := "info", false
+		if notifyType == "" {
+			name, wantOpen = "legacy", true
+		}
+		t.Run(name, func(t *testing.T) {
+			a, _, _ := watchFixture(t)
+			at := a.Now()
+			putDecisionLaneEvent(t, a, "00001.json", at, "question", notifyType, "[job] ESC | question")
+			assertPaneQuestion(t, a, wantOpen)
+			j, err := a.job("j")
+			if err != nil {
+				t.Fatal(err)
+			}
+			waiting, err := a.updateDecision(t.Context(), j)
+			if err != nil || (waiting != nil) != wantOpen {
+				t.Errorf("waiting=%v err=%v, want open=%v", waiting, err, wantOpen)
+			}
+			if got := slices.Contains(eventKindsOf(t, a, "j"), "job.waiting_decision"); got != wantOpen {
+				t.Errorf("job.waiting_decision recorded=%v, want %v", got, wantOpen)
+			}
+			_, complete, escalated, err := a.StallAttemptSignals("j")
+			if err != nil || complete || escalated != wantOpen {
+				t.Errorf("complete=%v escalated=%v err=%v, want escalated=%v", complete, escalated, err, wantOpen)
+			}
+		})
+	}
+}
+
+func assertPaneQuestion(t *testing.T, a *App, wantOpen bool) {
+	t.Helper()
+	id, open, err := OpenLaneQuestion(filepath.Dir(a.Jobs), "j", "w:p1", a.Now(), DefaultDecisionTimeout)
+	wantID := ""
+	if wantOpen {
+		wantID = "question"
+	}
+	if err != nil || open != wantOpen || id != wantID {
+		t.Errorf("OpenLaneQuestion=(%q, %v, %v), want (%q, %v, nil)", id, open, err, wantID, wantOpen)
+	}
+}
+
+func TestDecisionLaneEventAcrossReprompt(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		answered     bool
+	}{
+		{"R1_CompletedPaneBusy", "completed_pane_busy", false},
+		{"R2_QuotaStopResumed", "quota_stop_resumed", false},
+		{"R3_ReadyAnswers", "completed_pane_busy", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, _ := watchFixture(t)
+			at := a.Now()
+			putDecisionLaneEvent(t, a, "00001.json", at, "question", "decision", "[job] ESC | question")
+			a.Now = func() time.Time { return at.Add(2 * time.Second) }
+			putEvent(t, a, "j", "job.reprompted", map[string]any{"reason": tc.reason})
+			a.Now = func() time.Time { return at.Add(4 * time.Second) }
+			if tc.answered {
+				putDecisionLaneEvent(t, a, "00002.json", at.Add(3*time.Second), "ready", "ready", "READY")
+			}
+			assertPaneQuestion(t, a, !tc.answered)
+			j, err := a.job("j")
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempt, complete, escalated, err := a.StallAttemptSignals("j")
+			if err != nil || attempt != j.Events[len(j.Events)-1].name || complete != tc.answered || !escalated {
+				t.Errorf("attempt=%q complete=%v escalated=%v err=%v, want reprompt attempt and ESC signal", attempt, complete, escalated, err)
+			}
+			waiting, err := a.updateDecision(t.Context(), j)
+			if err != nil || (waiting == nil) != tc.answered {
+				t.Errorf("waiting=%v err=%v, want answered=%v", waiting, err, tc.answered)
+			}
+			if got := slices.Contains(eventKindsOf(t, a, "j"), "job.decision_resumed"); got != tc.answered {
+				t.Errorf("job.decision_resumed recorded=%v, want %v", got, tc.answered)
+			}
+			assertPaneQuestion(t, a, !tc.answered)
+		})
+	}
+}
+
+func TestDecisionLaneEventR4_InfoOnlyTimesOutAfterReprompt(t *testing.T) {
 	a, _, report := watchFixture(t)
 	writeReport(t, report, "draft\n")
 	t.Setenv("PANEWIRE_DECISION_TIMEOUT_S", "15")
 	at := a.Now()
 	putDecisionLaneEvent(t, a, "00001.json", at, "question", "decision", "ESC | first question")
-	putDecisionLaneEvent(t, a, "00002.json", at.Add(time.Second), "note", "info", "Still waiting")
+	a.Now = func() time.Time { return at.Add(10 * time.Second) }
+	putEvent(t, a, "j", "job.reprompted", map[string]any{"reason": "completed_pane_busy"})
+	now := at.Add(16 * time.Second)
+	a.Now = func() time.Time { return now }
+	a.Sleep = func(_ context.Context, d time.Duration) error { now = now.Add(d); return nil }
+	putDecisionLaneEvent(t, a, "00002.json", a.Now(), "note", "info", "[job] ESC | still waiting")
 	if err := a.watch(t.Context(), []string{"j"}); err != nil {
 		t.Fatal(err)
 	}
@@ -859,6 +946,9 @@ func TestDecisionLaneEventT4_InfoOnlyTimesOut(t *testing.T) {
 	}
 	for _, ev := range events {
 		if ev.Kind == "job.lost" && str(ev.Payload, "reason") == "decision_unanswered" {
+			if !ev.when.Before(at.Add(25 * time.Second)) {
+				t.Fatalf("decision loss at %v reached the reprompt plus the decision timeout", ev.when)
+			}
 			return
 		}
 	}
@@ -870,4 +960,32 @@ func putDecisionLaneEvent(t *testing.T, a *App, name string, at time.Time, id, n
 	event := laneAsk(at, id, notifyType, text)
 	event["pane_id"] = "w:p1"
 	writeLaneEvent(t, filepath.Dir(a.Jobs), name, at, event)
+}
+
+func TestDecisionLaneEventReplaysTypedQuestionsByTime(t *testing.T) {
+	for _, initial := range []string{"both files on first poll", "newest question already recorded"} {
+		t.Run(initial, func(t *testing.T) {
+			a, _, _ := watchFixture(t)
+			at := a.Now()
+			newest := at.Add(2 * time.Second)
+			putDecisionLaneEvent(t, a, "00001.json", newest, "new", "decision", "Which release?")
+			checkPending := func() {
+				t.Helper()
+				j, err := a.job("j")
+				if err != nil {
+					t.Fatal(err)
+				}
+				waiting, err := a.updateDecision(t.Context(), j)
+				if err != nil || waiting == nil || waiting.id != "new" || !waiting.at.Equal(newest) {
+					t.Errorf("waiting=%v err=%v, want new question at %v", waiting, err, newest)
+				}
+			}
+			if initial == "newest question already recorded" {
+				checkPending()
+			}
+			putDecisionLaneEvent(t, a, "00002.json", at.Add(time.Second), "old", "decision", "Which branch?")
+			checkPending()
+			checkPending()
+		})
+	}
 }

@@ -77,6 +77,9 @@ failure: the pane is alive on M1 but the lane reads `dead` everywhere. See
      --inbox-root <local inbox root>
    ```
 
+   The node reserves the `stall:` and `stall-info:` event ID prefixes for
+   its notices.
+
    The last recorded check of this path delivered the event to `w3:p1G` on
    2026-09-29 13:57 KST.
 

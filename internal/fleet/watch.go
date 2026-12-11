@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"syscall"
 	"time"
 
@@ -710,7 +711,9 @@ func (a *App) workerSignalledEnd(j Job) bool {
 // or after since. Lane events carry no job id, so the pane that `panewire emit`
 // stamps is what ties an event to a job. An unreadable record is not a signal.
 func (a *App) paneEmittedMarker(pane string, since time.Time) bool {
-	return a.paneEmittedMatching(pane, since, laneTerminalMarker)
+	return a.paneEmittedMatching(pane, since, func(_ string, text string) bool {
+		return laneTerminalMarker.MatchString(text)
+	})
 }
 
 // StallAttemptState identifies the current attempt and reports its completion
@@ -722,22 +725,26 @@ func (a *App) StallAttemptState(job string) (string, bool, error) {
 
 // StallAttemptSignals separates a completed turn from an escalation so a
 // later order may reopen a READY pane without clearing an unanswered ESC.
+// A reprompt starts a new completion window and preserves the ESC window.
 func (a *App) StallAttemptSignals(job string) (string, bool, bool, error) {
 	j, err := a.job(job)
 	if err != nil {
 		return "", false, false, err
 	}
-	var since time.Time
+	var completionSince, questionSince time.Time
 	var attempt string
 	for _, ev := range j.Events {
 		switch ev.Kind {
-		case "job.spawned", "job.reclaim", "job.reprompted", "job.decision_resumed":
-			since = ev.when
+		case "job.spawned", "job.reclaim", "job.decision_resumed":
+			completionSince, questionSince = ev.when, ev.when
+			attempt = ev.name
+		case "job.reprompted":
+			completionSince = ev.when
 			attempt = ev.name
 		}
 	}
-	complete := a.paneEmittedMatching(j.Pane, since, laneTerminalMarker)
-	escalated := workerEscalated(j) || a.paneEmittedMatching(j.Pane, since, laneDecisionMarker)
+	complete := a.paneEmittedMarker(j.Pane, completionSince)
+	escalated := workerEscalated(j) || a.paneEmittedMatching(j.Pane, questionSince, laneEventSignalsESC)
 	return attempt, complete, escalated, nil
 }
 
@@ -763,7 +770,7 @@ func (a *App) StallLastDelivery(job string) (time.Time, bool, error) {
 	return last, found, nil
 }
 
-func (a *App) paneEmittedMatching(pane string, since time.Time, marker *regexp.Regexp) bool {
+func (a *App) paneEmittedMatching(pane string, since time.Time, matches func(notifyType, text string) bool) bool {
 	if pane == "" {
 		return false
 	}
@@ -791,7 +798,7 @@ func (a *App) paneEmittedMatching(pane string, since time.Time, marker *regexp.R
 			NotifyType string `json:"notify_type"`
 		}
 		if json.Unmarshal(body, &record) == nil && record.Kind == "lane.event" && record.Pane == pane &&
-			LaneEventSentByPane(record.NotifyType, record.ID) && marker.MatchString(record.Text) {
+			LaneEventSentByPane(record.NotifyType, record.ID) && matches(record.NotifyType, record.Text) {
 			return true
 		}
 	}
@@ -800,21 +807,28 @@ func (a *App) paneEmittedMatching(pane string, since time.Time, marker *regexp.R
 
 var laneDecisionMarker = regexp.MustCompile(`^(\[[^\]]*\]\s*)?ESC\b`)
 
+func laneEventSignalsESC(notifyType, text string) bool {
+	return notifyType != "info" && laneDecisionMarker.MatchString(text)
+}
+
 type decisionWait struct {
 	id string
 	at time.Time
 }
 
 // updateDecision reconstructs the pending question from durable job and lane
-// records. A later lane event the pane sent that is not info or a recorded
-// delivery answers it. Stall and idle-wake notices are sent by the node.
+// records. The newest job.spawned or job.reclaim starts the question window.
+// A job.reprompted preserves the window and the question's original time.
+// Info events neither ask nor answer. A later non-info lane event from the
+// pane or a recorded delivery answers the question. Stall and idle-wake notices
+// are sent by the node.
 func (a *App) updateDecision(ctx context.Context, j Job) (*decisionWait, error) {
 	var since time.Time
 	var waiting *decisionWait
 	seen := map[string]bool{}
 	for _, ev := range j.Events {
 		switch ev.Kind {
-		case "job.spawned", "job.reclaim", "job.reprompted":
+		case "job.spawned", "job.reclaim":
 			since = ev.when
 			waiting = nil
 			seen = map[string]bool{}
@@ -830,6 +844,12 @@ func (a *App) updateDecision(ctx context.Context, j Job) (*decisionWait, error) 
 	}
 	dir := filepath.Join(filepath.Dir(a.Jobs), "events-lane")
 	entries, _ := os.ReadDir(dir)
+	type decisionEvent struct {
+		id            string
+		at            time.Time
+		asks, answers bool
+	}
+	var events []decisionEvent
 	for _, entry := range entries {
 		info, err := entry.Info()
 		if err != nil || !info.Mode().IsRegular() || filepath.Ext(entry.Name()) != ".json" || info.Size() > LaneEventMaxBytes || info.ModTime().Before(since.Truncate(time.Second)) {
@@ -847,25 +867,37 @@ func (a *App) updateDecision(ctx context.Context, j Job) (*decisionWait, error) 
 			NotifyType string `json:"notify_type"`
 		}
 		if json.Unmarshal(body, &r) != nil || r.Kind != "lane.event" || r.Pane != j.Pane || j.Pane == "" || r.ID == "" ||
-			!laneEventAnswersDecision(r.NotifyType, r.ID) {
+			!LaneEventSentByPane(r.NotifyType, r.ID) {
 			continue
 		}
-		at := info.ModTime()
-		if waiting != nil && at.After(waiting.at) {
+		events = append(events, decisionEvent{
+			id: r.ID, at: info.ModTime(),
+			asks:    LaneEventAsksDecision(r.NotifyType, r.Text),
+			answers: laneEventAnswersDecision(r.NotifyType, r.ID),
+		})
+	}
+	// The producer can write its temporary file before it acquires the lock
+	// that assigns the filename. Replay by mtime, with filename order for ties.
+	slices.SortStableFunc(events, func(a, b decisionEvent) int { return a.at.Compare(b.at) })
+	for _, ev := range events {
+		if waiting != nil && ev.at.Before(waiting.at) {
+			continue
+		}
+		if waiting != nil && ev.at.After(waiting.at) && ev.answers {
 			if err := a.event(ctx, j.ID, "job.decision_resumed", map[string]any{"event_id": waiting.id}); err != nil {
 				return nil, err
 			}
 			waiting = nil
 		}
-		if !laneDecisionMarker.MatchString(r.Text) || seen[r.ID] {
+		if !ev.asks || seen[ev.id] {
 			continue
 		}
-		payload := map[string]any{"event_id": r.ID, "time": at.UTC().Format(time.RFC3339Nano)}
+		payload := map[string]any{"event_id": ev.id, "time": ev.at.UTC().Format(time.RFC3339Nano)}
 		if err := a.event(ctx, j.ID, "job.waiting_decision", payload); err != nil {
 			return nil, err
 		}
-		waiting = &decisionWait{id: r.ID, at: at}
-		seen[r.ID] = true
+		waiting = &decisionWait{id: ev.id, at: ev.at}
+		seen[ev.id] = true
 	}
 	if waiting != nil {
 		reply := a.DecisionReply

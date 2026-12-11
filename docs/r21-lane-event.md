@@ -146,9 +146,11 @@ to the producer node when the hub accepts durable responsibility.
 
 `panewire emit --kind lane.event` prints the event id it wrote and the command
 that answers where it is. `--event-id` may be given; without it `emit` generates
-one and prints it. The id is also in the durable `events-lane/` record. A
-`--type ready` emit inside a job (`ARBITER_JOB`, or `--job`) also records the
-id in the job dir as `.ready-event-id`, which `panewire done` passes as the
+one and prints it. The node reserves the `stall:` and `stall-info:` prefixes
+for its notices. Emit rejects producer IDs with either prefix. The id is also
+in the durable `events-lane/` record. A `--type ready` emit inside a job
+(`ARBITER_JOB`, or `--job`) also records the id in the job dir as
+`.ready-event-id`, which `panewire done` passes as the
 completion's `result_id` (docs/quiet-delivery.md, "A READY and its completion").
 
 ```sh
@@ -213,14 +215,23 @@ attempt has a lane event from the job's pane, written at or after the attempt
 started, whose text starts with `READY` or `DONE`, after an optional `[label] `
 prefix.
 
-A pane lane event starting with `ESC` asks a question and records
-`job.waiting_decision` with its event ID and time; it does not complete the
-job. The decision wait defaults to six hours and can be set in seconds with
+A pane lane event asks a question if its type is `decision` or `blocked`,
+or its text starts with `ESC` after an optional `[label] ` prefix. The text
+marker also works for old records with no type. An `info` event never asks
+or answers, regardless of its text. The watcher records a question as
+`job.waiting_decision` with its event ID and time. The question window starts
+at the newest `job.spawned` or `job.reclaim`. A `job.reprompted` preserves
+the open question and its original time. The stall net recognises ESC by the
+text marker on a non-`info` event from the pane. A reprompt preserves that ESC
+window and starts a new READY/DONE window for the stall net.
+
+The decision wait defaults to six hours and can be set in seconds with
 `PANEWIRE_DECISION_TIMEOUT_S`. An unanswered decision becomes `lost` with
 reason `decision_unanswered`. A proven `panewire prompt` delivery to the pane,
-a `relay_delivered` record for its lane and pane, or a later lane event the
-pane sent that is not `info` resumes the job. Stall and idle-wake notices are
-sent by the node.
+a `relay_delivered` record for its lane and pane, or a later non-`info` lane
+event from the pane resumes the job. A `job.decision_resumed` record names
+the answered question. Stall and idle-wake notices are sent by the node.
+
 Pane redraws and status changes do not clear the wait. If the daemon cannot
 be queried, the watcher warns and the decision deadline still applies.
 An explicit `panewire escalate JOB --question ...` stops as escalated.

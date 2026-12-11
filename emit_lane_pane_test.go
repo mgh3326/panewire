@@ -46,3 +46,25 @@ func TestEmitLaneEventRecordsPane(t *testing.T) {
 		})
 	}
 }
+
+func TestEmitE1ReservedNodeEventIDs(t *testing.T) {
+	for _, id := range []string{"stall:x", "stall-info:x", "producer:x"} {
+		t.Run(id, func(t *testing.T) {
+			root := t.TempDir()
+			var stderr bytes.Buffer
+			code := runEmitCLI([]string{"--kind", "lane.event", "--lane", "lane-a", "--type", "info", "--event-id", id, "--text", "note", "--inbox-root", root},
+				&bytes.Buffer{}, &stderr, CLIConfig{SocketPath: filepath.Join(root, "absent.sock")})
+			wantCode, wantFiles := ExitUsage, 0
+			if id == "producer:x" {
+				wantCode, wantFiles = ExitOK, 1
+			}
+			files, err := filepath.Glob(filepath.Join(root, "events-lane", "*.json"))
+			if err != nil || code != wantCode || len(files) != wantFiles {
+				t.Errorf("code=%d, files=%v, err=%v, stderr=%q; want code=%d and %d files", code, files, err, stderr.String(), wantCode, wantFiles)
+			}
+			if wantCode == ExitUsage && stderr.String() != "emit: --event-id prefix stall: and stall-info: is reserved for node notices\n" {
+				t.Errorf("stderr=%q", stderr.String())
+			}
+		})
+	}
+}
