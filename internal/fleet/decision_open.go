@@ -32,12 +32,11 @@ func DecisionTimeout() time.Duration {
 var ErrJobPaneChanged = errors.New("job pane changed")
 
 // LaneEventAsksDecision reports whether a lane event asks a question a person
-// must answer. The declared notify type is the documented form (`--type
-// decision`, and `--type blocked` for a worker stuck on a person); the ESC text
-// marker is the form the watcher already recognises. It lives here so the
-// watcher and the close guard can share one predicate.
+// must answer. An info event never asks. Decision and blocked events ask by
+// type, and the ESC text marker also works for old records with no notify type.
+// The watcher, close guard and stall net share this predicate.
 func LaneEventAsksDecision(notifyType, text string) bool {
-	return notifyType == "decision" || notifyType == "blocked" || laneDecisionMarker.MatchString(text)
+	return notifyType != "info" && (notifyType == "decision" || notifyType == "blocked" || laneDecisionMarker.MatchString(text))
 }
 
 // LaneEventSentByPane reports whether the pane named by a lane event sent it.
@@ -54,12 +53,12 @@ func laneEventAnswersDecision(notifyType, eventID string) bool {
 // the node's own records at call time rather than from a copy another process
 // wrote earlier.
 //
-// The job's ledger names the pane and the start of its current attempt, and the
-// lane-event files hold what the pane asked. A question is open when the newest
-// non-info lane event the pane sent since the attempt asks one
-// (LaneEventAsksDecision), it is younger than timeout, and no
-// job.decision_resumed answers it. A later lane event the pane sent that is
-// not info answers it. Stall and idle-wake notices are sent by the node.
+// The ledger names the pane and starts the question window at the newest
+// job.spawned or job.reclaim. A job.reprompted preserves that window. A question
+// is open when the newest non-info lane event from the pane in that window asks
+// one, it is younger than timeout, and no job.decision_resumed answers it. A
+// later non-info lane event from the pane answers it. Info events neither ask
+// nor answer. Stall and idle-wake notices are sent by the node.
 //
 // An unreadable record is an error, never "no question": a caller that closes
 // on this answer must fail closed. A job whose newest spawned pane is not pane
@@ -101,7 +100,7 @@ func OpenLaneQuestion(inboxRoot, jobID, pane string, now time.Time, timeout time
 }
 
 // readJobDecisionLedger reads the job's events in ledger order (file-name
-// order) and reports the start of the current attempt, the event ids
+// order) and reports the start of the question window, the event ids
 // job.decision_resumed answered, and the pane the newest job.spawned named.
 func readJobDecisionLedger(dir string) (since time.Time, resumed map[string]bool, spawned string, err error) {
 	entries, err := os.ReadDir(dir)
@@ -147,7 +146,7 @@ func readJobDecisionLedger(dir string) (since time.Time, resumed map[string]bool
 		switch event.Kind {
 		case "job.spawned":
 			since, spawned = at, event.Payload.PaneID
-		case "job.reclaim", "job.reprompted":
+		case "job.reclaim":
 			since = at
 		case "job.decision_resumed":
 			if event.Payload.EventID != "" {
@@ -158,7 +157,7 @@ func readJobDecisionLedger(dir string) (since time.Time, resumed map[string]bool
 	return since, resumed, spawned, nil
 }
 
-// laneQuestion holds the newest non-info event the pane sent during an attempt.
+// laneQuestion holds the newest non-info event the pane sent in the question window.
 type laneQuestion struct {
 	id, notifyType, text string
 	at                   time.Time

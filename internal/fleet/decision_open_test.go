@@ -116,10 +116,10 @@ func TestOpenLaneQuestion(t *testing.T) {
 			},
 		},
 		{
-			name: "a question from before a new attempt is closed",
+			name: "a question from before a reclaim is closed",
 			ledger: []map[string]any{
 				spawned("w1:p1", now.Add(-2*time.Hour)),
-				map[string]any{"kind": "job.reprompted", "created_at": now.Add(-time.Hour).Format(time.RFC3339Nano)},
+				map[string]any{"kind": "job.reclaim", "created_at": now.Add(-time.Hour).Format(time.RFC3339Nano)},
 			},
 			lane: []struct {
 				name string

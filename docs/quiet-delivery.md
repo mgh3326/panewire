@@ -16,6 +16,9 @@ panewire emit --kind lane.event --lane desk --event-id need-decision \
   --deliver interrupt --type decision --text 'Decision required: choose the release'
 ```
 
+With `panewire emit --event-id`, choose an ID outside the `stall:` and
+`stall-info:` prefixes. The node reserves those prefixes for its notices.
+
 The optional `delivery_class` and sender-declared `notify_type` travel through
 event files, the immediate local socket request, scanner, node outbox and hub
 ingress. `--deliver` selects the class for **all emit kinds** and `--type`
