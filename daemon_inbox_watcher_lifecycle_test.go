@@ -102,6 +102,8 @@ func inboxWatcherBlockedOnStore() bool {
 
 func inboxWatcherLifecycleDaemon(t *testing.T) (*Daemon, string) {
 	t.Helper()
+	t.Setenv("PANEWIRE_INBOX_WATCH", inboxWatchPoll)
+	t.Setenv("PANEWIRE_INBOX_POLL", "1ms")
 	root, err := os.MkdirTemp("/tmp", "pw-watch-")
 	if err != nil {
 		t.Fatal(err)
