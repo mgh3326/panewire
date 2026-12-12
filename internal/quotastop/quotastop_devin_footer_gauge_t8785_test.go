@@ -67,3 +67,20 @@ func TestClassifyDevinRequestRateLimitRejectsProseNearGaugeT8785(t *testing.T) {
 		})
 	}
 }
+
+func TestClassifyDevinRequestRateLimitRejectsGaugeOutsideComposerT8785(t *testing.T) {
+	now := time.Date(2026, 11, 29, 8, 9, 1, 0, time.UTC)
+	const row = "Results · summary 70k (7%)"
+	if !devinModelFooterGauge.MatchString(row) {
+		t.Fatalf("gauge regexp does not match %q; this regression case must be footer-shaped", row)
+	}
+	screen := t7346Banner + "\n" + row + "\n"
+	for name, classify := range map[string]func() (Stop, bool){
+		"Classify":      func() (Stop, bool) { return Classify(screen, now, time.UTC) },
+		"ClassifyAgent": func() (Stop, bool) { return ClassifyAgent(screen, "devin", now, time.UTC) },
+	} {
+		if stop, ok := classify(); ok {
+			t.Errorf("%s = %+v, want no stop because the gauge-shaped transcript row is outside the composer", name, stop)
+		}
+	}
+}

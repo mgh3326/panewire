@@ -466,7 +466,8 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 			// the second exception: the weekly sentence still has to follow in
 			// the joined text, and every other limit row stays gated (hk 7922).
 			later = true
-		case promptChrome(line) || !open && footerLine(line) && (!devinModelFooterHintRow(line) || prevEdge):
+		case promptChrome(line) || !open && footerLine(line) &&
+			(!devinModelFooterHintRow(line) || prevEdge) && (!devinModelFooterGaugeRow(line) || prevEdge):
 			tail = append(tail, line)
 		case !open && composerLabelRule(line):
 			tail = append(tail, "────")

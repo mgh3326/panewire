@@ -25,7 +25,11 @@ var devinModelFooterGauge = regexp.MustCompile(`^[A-Z][\w.-]*(?:\s+[\w.-]+)*\s+Â
 // devinFooterRow reports a trimmed row that is Devin's model footer, of any model.
 func devinFooterRow(trimmed string) bool {
 	return devinFooter.MatchString(trimmed) || devinModelFooter.MatchString(trimmed) ||
-		devinModelFooterGauge.MatchString(trimmed) || devinModelFooterHintRow(trimmed)
+		devinModelFooterGaugeRow(trimmed) || devinModelFooterHintRow(trimmed)
+}
+
+func devinModelFooterGaugeRow(trimmed string) bool {
+	return devinModelFooterGauge.MatchString(trimmed)
 }
 
 func devinModelFooterHintRow(trimmed string) bool {
@@ -52,7 +56,8 @@ func devinLimitText(text string) bool {
 func devinChromeRow(trimmed string, hintAtComposerEdge bool) bool {
 	return trimmed == "" || ruleLine(trimmed) || composerLabelRule(trimmed) ||
 		promptChrome(trimmed) || devinCwdRow(trimmed) || devinFooterRow(trimmed) &&
-		(!devinModelFooterHintRow(trimmed) || hintAtComposerEdge)
+		(!devinModelFooterHintRow(trimmed) || hintAtComposerEdge) &&
+		(!devinModelFooterGaugeRow(trimmed) || hintAtComposerEdge)
 }
 
 // indentedDevinBlock finds the last Devin limit banner in screen that is
