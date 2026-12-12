@@ -138,6 +138,9 @@ func resolvedSQLitePath(path string) (string, error) {
 			return "", fmt.Errorf("SQLite database URI has unsupported host %q", u.Host)
 		}
 		sqlitePath = u.Path
+		if sqlitePath == "" {
+			sqlitePath = u.Opaque
+		}
 	} else if query := strings.IndexByte(sqlitePath, '?'); query >= 0 {
 		sqlitePath = sqlitePath[:query]
 	}
@@ -148,21 +151,41 @@ func resolvedSQLitePath(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	resolved, err := filepath.EvalSymlinks(absolute)
-	if err == nil {
-		return resolved, nil
+	for {
+		resolved, err := filepath.EvalSymlinks(absolute)
+		if err == nil {
+			return resolved, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent, err := filepath.EvalSymlinks(filepath.Dir(absolute))
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return "", err
+			}
+			return absolute, nil
+		}
+		candidate := filepath.Join(parent, filepath.Base(absolute))
+		info, err := os.Lstat(candidate)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return candidate, nil
+			}
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return candidate, nil
+		}
+		target, err := os.Readlink(candidate)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(parent, target)
+		}
+		absolute = filepath.Clean(target)
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(absolute))
-	if err == nil {
-		return filepath.Join(parent, filepath.Base(absolute)), nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	return absolute, nil
 }
 
 // releaseDaemonLocks closes the single-instance lock fds, releasing the flocks.

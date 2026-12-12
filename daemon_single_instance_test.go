@@ -181,6 +181,49 @@ func TestDaemonSecondStartSameDatabaseAliasRefused(t *testing.T) {
 	}
 }
 
+func TestDaemonSecondStartSameDatabaseDanglingSymlinkRefused(t *testing.T) {
+	root, dbRoot := daemonSingleInstancePaths(t)
+	target := filepath.Join(dbRoot, "target.db")
+	alias := filepath.Join(dbRoot, "alias.db")
+	if err := os.Symlink(target, alias); err != nil {
+		t.Fatal(err)
+	}
+	socket1 := filepath.Join(root, "s1.sock")
+	socket2 := filepath.Join(root, "s2.sock")
+	daemonSingleInstanceStart(t, socket1, alias)
+
+	b := NewDaemon(Config{SocketPath: socket2, DBPath: target})
+	if err := b.Start(context.Background()); !errors.Is(err, errDaemonAlreadyRunning) {
+		t.Fatalf("second Start() with dangling database symlink error = %v, want errDaemonAlreadyRunning", err)
+	}
+	if _, err := os.Lstat(socket2); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused socket was created: %v", err)
+	}
+	path := filepath.Join(dbRoot, "readable")
+	if err := os.WriteFile(path, []byte("alive"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	daemonSingleInstanceRequest(t, socket1, path)
+}
+
+func TestResolvedSQLitePathRelativeURI(t *testing.T) {
+	for _, path := range []string{"file:relative.db", "file:./relative.db?_pragma=busy_timeout(5000)"} {
+		t.Run(path, func(t *testing.T) {
+			got, err := resolvedSQLitePath(path)
+			if err != nil {
+				t.Fatalf("resolvedSQLitePath(%q): %v", path, err)
+			}
+			want, err := filepath.Abs(strings.TrimPrefix(strings.SplitN(path, "?", 2)[0], "file:"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != want {
+				t.Fatalf("resolvedSQLitePath(%q) = %q, want %q", path, got, want)
+			}
+		})
+	}
+}
+
 func TestDaemonRestartAfterStopTakesLock(t *testing.T) {
 	root, dbRoot := daemonSingleInstancePaths(t)
 	socket := filepath.Join(root, "s.sock")
