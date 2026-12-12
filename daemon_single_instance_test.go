@@ -119,6 +119,37 @@ func TestDaemonSecondStartSameDatabaseRefused(t *testing.T) {
 	daemonSingleInstanceRequest(t, socket1, path)
 }
 
+func TestDaemonSecondStartSameDatabaseAliasRefused(t *testing.T) {
+	for _, aliasKind := range []string{"SQLite query options", "symlink"} {
+		t.Run(aliasKind, func(t *testing.T) {
+			root, dbRoot := daemonSingleInstancePaths(t)
+			db := filepath.Join(dbRoot, "d.db")
+			alias := db + "?_pragma=busy_timeout(5000)"
+			if aliasKind == "symlink" {
+				alias = filepath.Join(dbRoot, "alias.db")
+				if err := os.Symlink(db, alias); err != nil {
+					t.Fatal(err)
+				}
+			}
+			socket1 := filepath.Join(root, "s1.sock")
+			socket2 := filepath.Join(root, "s2.sock")
+			daemonSingleInstanceStart(t, socket1, db)
+			b := NewDaemon(Config{SocketPath: socket2, DBPath: alias})
+			if err := b.Start(context.Background()); !errors.Is(err, errDaemonAlreadyRunning) {
+				t.Fatalf("second Start() with %s error = %v, want errDaemonAlreadyRunning", aliasKind, err)
+			}
+			if _, err := os.Lstat(socket2); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("refused socket was created: %v", err)
+			}
+			path := filepath.Join(dbRoot, "readable")
+			if err := os.WriteFile(path, []byte("alive"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			daemonSingleInstanceRequest(t, socket1, path)
+		})
+	}
+}
+
 func TestDaemonRestartAfterStopTakesLock(t *testing.T) {
 	root, dbRoot := daemonSingleInstancePaths(t)
 	socket := filepath.Join(root, "s.sock")
@@ -136,5 +167,33 @@ func TestDaemonRestartAfterStopTakesLock(t *testing.T) {
 	}
 	if err := b.Stop(); err != nil {
 		t.Fatalf("stop daemon B: %v", err)
+	}
+}
+
+func TestDaemonFailedStartReleasesLocks(t *testing.T) {
+	root, dbRoot := daemonSingleInstancePaths(t)
+	socket := filepath.Join(root, "s.sock")
+	if err := os.Mkdir(socket, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(socket, "keep"), []byte("block bind"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(dbRoot, "d.db")
+	a := NewDaemon(Config{SocketPath: socket, DBPath: db})
+	if err := a.Start(context.Background()); err == nil {
+		t.Fatal("Start() succeeded with a nonempty directory at the socket path")
+	}
+	if a.store != nil {
+		t.Fatal("failed Start() retained the store it opened")
+	}
+	if err := os.RemoveAll(socket); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Start(context.Background()); err != nil {
+		t.Fatalf("retry Start() after failed start: %v", err)
+	}
+	if err := a.Stop(); err != nil {
+		t.Fatalf("stop daemon A after retry: %v", err)
 	}
 }

@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -119,6 +121,46 @@ func lockDaemonFile(path string) (*os.File, error) {
 	return f, nil
 }
 
+// resolvedSQLitePath returns the filesystem path SQLite opens, without its
+// driver query options, and resolves existing symlinks so aliases share a lock.
+func resolvedSQLitePath(path string) (string, error) {
+	sqlitePath := path
+	if strings.HasPrefix(sqlitePath, "file:") {
+		u, err := url.Parse(sqlitePath)
+		if err != nil {
+			return "", err
+		}
+		if u.Host != "" && u.Host != "localhost" {
+			return "", fmt.Errorf("SQLite database URI has unsupported host %q", u.Host)
+		}
+		sqlitePath = u.Path
+	} else if query := strings.IndexByte(sqlitePath, '?'); query >= 0 {
+		sqlitePath = sqlitePath[:query]
+	}
+	if sqlitePath == "" {
+		return "", errors.New("empty SQLite database path")
+	}
+	absolute, err := filepath.Abs(sqlitePath)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(absolute)
+	if err == nil {
+		return resolved, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(absolute))
+	if err == nil {
+		return filepath.Join(parent, filepath.Base(absolute)), nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	return absolute, nil
+}
+
 // releaseDaemonLocks closes the single-instance lock fds, releasing the flocks.
 func (d *Daemon) releaseDaemonLocks() {
 	for _, f := range []*os.File{d.socketLock, d.dbLock} {
@@ -129,7 +171,18 @@ func (d *Daemon) releaseDaemonLocks() {
 	d.socketLock, d.dbLock = nil, nil
 }
 
-func (d *Daemon) Start(ctx context.Context) error {
+func (d *Daemon) Start(ctx context.Context) (startErr error) {
+	openedStore := false
+	defer func() {
+		if startErr == nil {
+			return
+		}
+		d.releaseDaemonLocks()
+		if openedStore && d.store != nil {
+			_ = d.store.Close()
+			d.store = nil
+		}
+	}()
 	// A second daemon must not reach the live socket or database: it would
 	// remove the live socket file and open the live database (hk 8769). Take
 	// the socket lock before anything else, and the database lock when this
@@ -152,11 +205,15 @@ func (d *Daemon) Start(ctx context.Context) error {
 		if path == "" {
 			path = defaultDBPath()
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		resolvedPath, err := resolvedSQLitePath(path)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(resolvedPath), 0700); err != nil {
 			d.releaseDaemonLocks()
 			return err
 		}
-		dbLock, err := lockDaemonFile(path + ".lock")
+		dbLock, err := lockDaemonFile(resolvedPath + ".lock")
 		if err != nil {
 			d.releaseDaemonLocks()
 			return err
@@ -168,6 +225,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 			return err
 		}
 		d.store = s
+		openedStore = true
 	}
 	guard := d.runGuard(ctx, "startup")
 	d.setCapabilities(guard)
