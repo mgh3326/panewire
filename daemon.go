@@ -76,6 +76,8 @@ type Daemon struct {
 	// a pending idle-wake snapshot now instead of waiting for its debounce
 	// timer. A nil channel is never ready, so the timer path is unchanged.
 	lifecycleSnapshotFire chan struct{}
+	startMu               sync.Mutex
+	started               bool
 	mu                    sync.Mutex
 	// socketLock and dbLock are the daemon's single-instance flocks. Their fds
 	// hold the locks for the daemon's life; Stop closes them and the kernel
@@ -101,6 +103,8 @@ func (d *Daemon) RecordSchemaGuard(ctx context.Context, g GuardResult, phase str
 // holds the socket or database lock. Start returns it before it opens the
 // store, removes the socket or listens, so the running daemon is untouched.
 var errDaemonAlreadyRunning = errors.New("another panewire daemon holds")
+
+var errDaemonAlreadyStarted = errors.New("panewire daemon already started")
 
 // lockDaemonFile takes the exclusive, non-blocking single-instance flock on
 // path. The lock file holds no content and is never removed: unlinking it
@@ -172,6 +176,11 @@ func (d *Daemon) releaseDaemonLocks() {
 }
 
 func (d *Daemon) Start(ctx context.Context) (startErr error) {
+	d.startMu.Lock()
+	defer d.startMu.Unlock()
+	if d.started {
+		return errDaemonAlreadyStarted
+	}
 	openedStore := false
 	defer func() {
 		if startErr == nil {
@@ -395,6 +404,7 @@ func (d *Daemon) Start(ctx context.Context) (startErr error) {
 			d.zombies.Run(runCtx)
 		}()
 	}
+	d.started = true
 	return nil
 }
 
@@ -960,6 +970,8 @@ func errorString(err error) string {
 	return err.Error()
 }
 func (d *Daemon) Stop() error {
+	d.startMu.Lock()
+	defer d.startMu.Unlock()
 	// The node finishes what is in flight, for a bounded time, before its
 	// loops are cancelled: a launch, an injection and a result upload cut off
 	// here would otherwise wait for the hub's deadline.
