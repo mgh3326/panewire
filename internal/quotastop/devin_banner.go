@@ -11,17 +11,25 @@ import (
 var devinFooter = regexp.MustCompile(`^SWE-2 [A-Z][a-z]+`)
 
 // devinModelFooter is the model footer of any model Devin runs on a session
-// (hk 7346, 8555): "<Model name> · <mode>" followed by either the context gauge,
-// for example "Context: 76k / 1.0M tokens (7%)", or Devin's
-// "ctrl+o to expand edits" hint. The footer marker is required, so a row of
-// prose that happens to contain a middle dot is output, not chrome.
+// (hk 7346, 8555): "<Model name> · <mode>" followed by a context gauge, for
+// example "Context: 76k / 1.0M tokens (7%)". The footer marker is required, so
+// a row of prose that happens to contain a middle dot is output, not chrome.
 var devinModelFooter = regexp.MustCompile(`^[A-Z][\w.-]*(?:\s+[\w.-]+)*\s+·\s+[a-z]+\b.*\bContext:\s+\d`)
 
 var devinModelFooterHint = regexp.MustCompile(`^[A-Z][\w.-]*(?:\s+[\w.-]+)*\s+·\s+[a-z]+\b\s+ctrl\+o to expand edits$`)
 
+// devinModelFooterGauge is Devin's model footer with its compact usage gauge
+// (hk 8785), for example "DeepSeek V4.1 Flash High · bypass 70k (7%)".
+var devinModelFooterGauge = regexp.MustCompile(`^[A-Z][\w.-]*(?:\s+[\w.-]+)*\s+·\s+[a-z]+\b\s+\d+(?:\.\d+)?[kM]\s+\(\d{1,3}%\)$`)
+
 // devinFooterRow reports a trimmed row that is Devin's model footer, of any model.
 func devinFooterRow(trimmed string) bool {
-	return devinFooter.MatchString(trimmed) || devinModelFooter.MatchString(trimmed) || devinModelFooterHintRow(trimmed)
+	return devinFooter.MatchString(trimmed) || devinModelFooter.MatchString(trimmed) ||
+		devinModelFooterGaugeRow(trimmed) || devinModelFooterHintRow(trimmed)
+}
+
+func devinModelFooterGaugeRow(trimmed string) bool {
+	return devinModelFooterGauge.MatchString(trimmed)
 }
 
 func devinModelFooterHintRow(trimmed string) bool {
@@ -48,7 +56,8 @@ func devinLimitText(text string) bool {
 func devinChromeRow(trimmed string, hintAtComposerEdge bool) bool {
 	return trimmed == "" || ruleLine(trimmed) || composerLabelRule(trimmed) ||
 		promptChrome(trimmed) || devinCwdRow(trimmed) || devinFooterRow(trimmed) &&
-		(!devinModelFooterHintRow(trimmed) || hintAtComposerEdge)
+		(!devinModelFooterHintRow(trimmed) || hintAtComposerEdge) &&
+		(!devinModelFooterGaugeRow(trimmed) || hintAtComposerEdge)
 }
 
 // indentedDevinBlock finds the last Devin limit banner in screen that is
