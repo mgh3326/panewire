@@ -2895,6 +2895,10 @@ active jobs as before with `panewire jobs jobs`; add `--include-completed` to
 include retained completed records. The hub does not track a separate reaped
 state, so a retained completed record can still appear after reap.
 
+## Node daemon goroutine dump
+
+`kill -USR1 <daemon pid>` writes a goroutine dump to `<db dir>/goroutine-dumps/` (newest 5 kept) without stopping the daemon; take one before restarting a hung daemon.
+
 ## Task pane sweep
 
 `panewire daemon` closes the pane of a job that ended — a reviewer or
