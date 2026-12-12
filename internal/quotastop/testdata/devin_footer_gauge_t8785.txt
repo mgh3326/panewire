@@ -1,0 +1,42 @@
+
+ ✓ Read lines 1-80 in ./lanes_daemon_test.go · 80 lines
+ ✓ Read lines 120-279 in ./cli.go · 160 lines
+
+ ✓ Read lines 716-845 in ./daemon.go · 130 lines
+
+ ✓ Read lines 130-219 in ./hub_client_drain_test.go · 58 lines
+ ✓ Searched for func runPRWithSocket|func .*WithSocket
+
+ ✓ Searched for localRequest\{
+
+ ✓ Searched for func [a-zA-Z0-9_]+\(t \*testing\.T, socket string.*(localResponse|any)
+ ✓ Searched for ReadString\('\\n'\)|bufio.NewScanner\(conn\)
+
+ ✓ Read lines 1-70 in ./pr_status_local_test.go · 70 lines
+
+ ✓ Searched for func \(d \*Daemon\) emitRelayEvent
+
+ ✓ Searched for daemon|Daemon in ./docs/config.md
+ ✓ Searched for  in ./docs/config.md
+
+ ✓ Searched for  in ./docs/config.md
+
+ ✓ Searched for ^#\|^##  in ./docs/config.md
+
+ ✓ Searched for SIGINT|SIGTERM|SIGUSR1|SIGQUIT
+
+ ✓ grep -n "panewired\|panewire daemon" docs/config.md | head -30; echo ---; sed -n '1,40p' docs/runbooks/node-restart…
+
+ ✓ Read lines 2815-2865 in ./docs/config.md
+
+ ▲ Something went wrong
+   Reached request rate limit. Please switch to a different model or contact support. Your limit will reset in 9
+   seconds (at 01:47 UTC). Send a message to retry
+
+ ● ~/work/panewire.pw-8778-goroutine-dump
+──────────────────────────────────────────────────────────────────────────── Read and follow the delivered coding br… ─
+❭ Ask Devin to build features, fix bugs, or work on your code
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+DeepSeek V4.1 Flash High · bypass                                                                              70k (7%)
+
+
