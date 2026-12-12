@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -381,6 +382,9 @@ func runDaemonCLIWithDeps(args []string, deps daemonCLIDeps) int {
 	if err := d.Start(ctx); err != nil {
 		_ = d.Stop()
 		fmt.Fprintln(os.Stderr, err)
+		if errors.Is(err, errDaemonAlreadyRunning) {
+			return ExitFailure
+		}
 		return ExitInternal
 	}
 	signals := make(chan os.Signal, 1)
@@ -426,6 +430,12 @@ func newDaemonForCLI(args []string, deps daemonCLIDeps) (*Daemon, int, error) {
 	stallPoll := fs.Duration("stall-detect-poll", defaultStallPollInterval, "periodic pane read interval")
 	if fs.Parse(args) != nil {
 		return nil, ExitUsage, fmt.Errorf("invalid daemon flags")
+	}
+	// The daemon takes flags only: `panewire daemon status` once started a
+	// second daemon on the live socket and database because the word "status"
+	// was silently ignored (hk 8769). Refuse before any state is touched.
+	if fs.NArg() > 0 {
+		return nil, ExitUsage, fmt.Errorf("unexpected argument %q: panewire daemon takes flags only and has no subcommands", fs.Arg(0))
 	}
 	if *stallSafetyLimit <= 0 {
 		return nil, ExitConditionInvalid, fmt.Errorf("stall safety limit must be positive")

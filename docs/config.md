@@ -2895,6 +2895,10 @@ active jobs as before with `panewire jobs jobs`; add `--include-completed` to
 include retained completed records. The hub does not track a separate reaped
 state, so a retained completed record can still appear after reap.
 
+## Node daemon
+
+`panewire daemon` takes flags only and has no subcommands, and a second daemon on the same socket or database refuses to start (exit 1) without touching the running one's socket or database.
+
 ## Task pane sweep
 
 `panewire daemon` closes the pane of a job that ended — a reviewer or
