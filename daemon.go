@@ -949,9 +949,9 @@ func (d *Daemon) Stop() error {
 	}
 	if d.listener != nil {
 		_ = d.listener.Close()
-	}
-	if d.cfg.SocketPath != "" {
-		_ = os.Remove(d.cfg.SocketPath)
+		if d.cfg.SocketPath != "" {
+			_ = os.Remove(d.cfg.SocketPath)
+		}
 	}
 	var storeErr error
 	if d.store != nil {
