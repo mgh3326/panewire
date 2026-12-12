@@ -2903,6 +2903,8 @@ state, so a retained completed record can still appear after reap.
 
 `kill -USR1 <daemon pid>` writes a goroutine dump to `<db dir>/goroutine-dumps/` without stopping the daemon; files are named `goroutines-<9-digit sequence>-<UTC timestamp>-<pid>.txt`, and retention keeps the five largest sequence numbers; take one before restarting a hung daemon.
 
+The daemon logs `store lock held` with the holder and `held_for` for any Store lock hold over 5 s, repeats the warning each minute, and logs `store lock released` when the hold ends.
+
 ## Task pane sweep
 
 `panewire daemon` closes the pane of a job that ended — a reviewer or

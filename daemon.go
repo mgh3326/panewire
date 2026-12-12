@@ -379,6 +379,7 @@ func (d *Daemon) Start(ctx context.Context) (startErr error) {
 	d.cancel = cancel
 	go d.serve(runCtx)
 	d.startGoroutineDumpSignal(runCtx)
+	go d.runStoreLockMonitor(runCtx, storeLockMonitorPoll, storeLockMonitorWarnAfter, storeLockMonitorRewarn)
 	if d.cfg.HerdrSocket != "" && (guard.Events || d.idleWake != nil || d.stall != nil) {
 		d.eventDone = make(chan struct{})
 		go func() {
