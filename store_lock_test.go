@@ -3,6 +3,7 @@ package panewire
 import (
 	"context"
 	"log/slog"
+	"math"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -33,30 +34,84 @@ func (capture *storeLockLogCapture) snapshot() []slog.Record {
 	return append([]slog.Record(nil), capture.records...)
 }
 
+// countStoreLockRecords counts captured records with message at level.
+func countStoreLockRecords(capture *storeLockLogCapture, message string, level slog.Level) int {
+	count := 0
+	for _, record := range capture.snapshot() {
+		if record.Message == message && record.Level == level {
+			count++
+		}
+	}
+	return count
+}
+
 func lockStoreForHeldTest(mu *storeMutex)    { mu.Lock() }
 func holdStoreForMonitorTest(mu *storeMutex) { mu.Lock() }
 
 func TestStoreMutexHeldReportsHolder(t *testing.T) {
 	var mu storeMutex
-	if holder, since, ok := mu.Held(); ok || holder != "" || !since.IsZero() {
-		t.Fatalf("free mutex Held() = (%q, %v, %v), want empty", holder, since, ok)
+	if _, ok := mu.Held(); ok {
+		t.Fatal("free mutex Held() reported a holder")
 	}
 
 	before := time.Now()
 	lockStoreForHeldTest(&mu)
-	holder, since, ok := mu.Held()
+	hold, ok := mu.Held()
 	if !ok {
 		t.Fatal("Held() reported a locked mutex as free")
 	}
-	if !strings.Contains(holder, "lockStoreForHeldTest") {
-		t.Errorf("holder = %q, want function containing lockStoreForHeldTest", holder)
+	if !strings.Contains(hold.Holder, "lockStoreForHeldTest") {
+		t.Errorf("holder = %q, want function containing lockStoreForHeldTest", hold.Holder)
 	}
-	if delta := time.Since(since); since.Before(before) || delta > time.Second {
-		t.Errorf("since = %v, outside one second of now (age %v)", since, delta)
+	if hold.Seq == 0 {
+		t.Error("Seq = 0, want the acquisition's nonzero sequence number")
+	}
+	if delta := time.Since(hold.Since); hold.Since.Before(before) || delta > time.Second {
+		t.Errorf("since = %v, outside one second of now (age %v)", hold.Since, delta)
 	}
 	mu.Unlock()
-	if holder, since, ok := mu.Held(); ok || holder != "" || !since.IsZero() {
-		t.Fatalf("unlocked mutex Held() = (%q, %v, %v), want empty", holder, since, ok)
+	if _, ok := mu.Held(); ok {
+		t.Fatal("unlocked mutex Held() reported a holder")
+	}
+}
+
+func TestStoreMutexSeqIncreasesAcrossAcquisitions(t *testing.T) {
+	var mu storeMutex
+	lockStoreForHeldTest(&mu)
+	first, _ := mu.Held()
+	mu.Unlock()
+	lockStoreForHeldTest(&mu)
+	second, _ := mu.Held()
+	mu.Unlock()
+	if second.Seq <= first.Seq {
+		t.Fatalf("second acquisition Seq = %d, want greater than first Seq %d", second.Seq, first.Seq)
+	}
+}
+
+func TestStoreMutexHoldUsesMonotonicClock(t *testing.T) {
+	var mu storeMutex
+	mu.SetLongHold(10 * time.Millisecond)
+	lockStoreForHeldTest(&mu)
+	hold, _ := mu.Held()
+	if hold.Since.Round(0) == hold.Since {
+		t.Fatalf("Since = %v carries no monotonic clock reading", hold.Since)
+	}
+
+	lockedAt := time.Now()
+	// Simulated latency: the hold must outlast the 10 ms long-hold threshold.
+	time.Sleep(30 * time.Millisecond)
+	observed := time.Since(lockedAt)
+	mu.Unlock()
+
+	release, ok := mu.LastLongRelease()
+	if !ok {
+		t.Fatal("hold past the long-hold threshold left no release record")
+	}
+	if release.Seq != hold.Seq {
+		t.Errorf("release Seq = %d, want %d", release.Seq, hold.Seq)
+	}
+	if release.HeldFor < observed || release.HeldFor-observed > 100*time.Millisecond {
+		t.Errorf("HeldFor = %v, want at least observed %v and within 100 ms of it", release.HeldFor, observed)
 	}
 }
 
@@ -73,7 +128,8 @@ func TestStoreLockMonitorWarnsOnceThenRewarnsAndReleases(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		daemon.runStoreLockMonitor(ctx, 10*time.Millisecond, 50*time.Millisecond, 200*time.Millisecond)
+		// The 300 ms rewarn gives the test ample room to unlock before a third warning.
+		daemon.runStoreLockMonitor(ctx, 10*time.Millisecond, 50*time.Millisecond, 300*time.Millisecond)
 	}()
 	defer func() {
 		cancel()
@@ -81,68 +137,112 @@ func TestStoreLockMonitorWarnsOnceThenRewarnsAndReleases(t *testing.T) {
 	}()
 
 	holdStoreForMonitorTest(&store.mu)
-	// This 300 ms wait paces the fixture so both the first warning and the
-	// 200 ms re-warning occur before the lock is released.
-	timer := time.NewTimer(300 * time.Millisecond)
-	<-timer.C
+	lockedAt := time.Now()
+	// Hold until the second warning is captured, so the hold spans a rewarn.
+	eventually(t, 2*time.Second, "second store lock held warning", func() bool {
+		return countStoreLockRecords(capture, "store lock held", slog.LevelWarn) >= 2
+	})
+	observed := time.Since(lockedAt)
 	store.mu.Unlock()
 
-	eventually(t, time.Second, "store lock release log", func() bool {
-		for _, record := range capture.snapshot() {
-			if record.Message == "store lock released" {
-				return true
-			}
-		}
-		return false
+	eventually(t, 2*time.Second, "store lock release log", func() bool {
+		return countStoreLockRecords(capture, "store lock released", slog.LevelInfo) >= 1
 	})
 
-	var warnings, releases int
-	for _, record := range capture.snapshot() {
-		switch record.Message {
-		case "store lock held":
-			warnings++
-			if record.Level != slog.LevelWarn {
-				t.Errorf("warning level = %v, want WARN", record.Level)
-			}
-			var holder string
-			heldFor := false
-			record.Attrs(func(attr slog.Attr) bool {
-				switch attr.Key {
-				case "holder":
-					holder = attr.Value.String()
-				case "held_for":
-					heldFor = true
-				}
-				return true
-			})
-			if !strings.Contains(holder, "holdStoreForMonitorTest") {
-				t.Errorf("warning holder = %q", holder)
-			}
-			if !heldFor {
-				t.Error("warning is missing held_for")
-			}
-		case "store lock released":
-			releases++
-			if record.Level != slog.LevelInfo {
-				t.Errorf("release level = %v, want INFO", record.Level)
-			}
-			heldFor := false
-			record.Attrs(func(attr slog.Attr) bool {
-				if attr.Key == "held_for" {
-					heldFor = true
-				}
-				return true
-			})
-			if !heldFor {
-				t.Error("release is missing held_for")
-			}
-		}
-	}
-	if warnings != 2 {
+	if warnings := countStoreLockRecords(capture, "store lock held", slog.LevelWarn); warnings != 2 {
 		t.Errorf("store lock held warnings = %d, want 2", warnings)
 	}
-	if releases != 1 {
+	if releases := countStoreLockRecords(capture, "store lock released", slog.LevelInfo); releases != 1 {
 		t.Errorf("store lock released records = %d, want 1", releases)
+	}
+	for _, record := range capture.snapshot() {
+		if record.Message != "store lock held" && record.Message != "store lock released" {
+			continue
+		}
+		var holder string
+		heldFor, hasHeldFor := 0.0, false
+		record.Attrs(func(attr slog.Attr) bool {
+			switch attr.Key {
+			case "holder":
+				holder = attr.Value.String()
+			case "held_for":
+				heldFor, hasHeldFor = attr.Value.Float64(), true
+			}
+			return true
+		})
+		if !strings.Contains(holder, "holdStoreForMonitorTest") {
+			t.Errorf("%s holder = %q", record.Message, holder)
+		}
+		if !hasHeldFor {
+			t.Errorf("%s is missing held_for", record.Message)
+		}
+		if record.Message == "store lock released" && heldFor < math.Round(observed.Seconds()) {
+			t.Errorf("release held_for = %v, want at least the observed hold %v", heldFor, observed)
+		}
+	}
+	release, ok := store.mu.LastLongRelease()
+	if !ok || release.HeldFor < observed {
+		t.Errorf("release record HeldFor = %v (recorded %v), want at least observed hold %v", release.HeldFor, ok, observed)
+	}
+}
+
+func TestStoreLockMonitorReportsHoldReleasedBetweenPolls(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "store.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	capture := &storeLockLogCapture{}
+	daemon := NewDaemon(Config{Store: store, Logger: slog.New(capture)})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		daemon.runStoreLockMonitor(ctx, 200*time.Millisecond, 30*time.Millisecond, time.Minute)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	if !waitUntil(time.Second, func() bool { return store.mu.longHold.Load() > 0 }) {
+		t.Fatal("monitor did not set the long-hold threshold")
+	}
+	// Fixture pacing: this 250 ms wait lets the 200 ms poll pass before the hold
+	// begins, so the 80 ms hold below starts and ends between the 200 ms and
+	// 400 ms polls.
+	time.Sleep(250 * time.Millisecond)
+	holdStoreForMonitorTest(&store.mu)
+	// Simulated latency: the hold lasts 80 ms, past the 30 ms warn threshold.
+	time.Sleep(80 * time.Millisecond)
+	store.mu.Unlock()
+
+	eventually(t, 2*time.Second, "store lock release log", func() bool {
+		return countStoreLockRecords(capture, "store lock released", slog.LevelInfo) >= 1
+	})
+
+	if warnings := countStoreLockRecords(capture, "store lock held", slog.LevelWarn); warnings != 1 {
+		t.Errorf("store lock held warnings = %d, want 1", warnings)
+	}
+	if releases := countStoreLockRecords(capture, "store lock released", slog.LevelInfo); releases != 1 {
+		t.Errorf("store lock released records = %d, want 1", releases)
+	}
+	release, ok := store.mu.LastLongRelease()
+	if !ok {
+		t.Fatal("release record missing")
+	}
+	wantHeldFor := math.Round(release.HeldFor.Seconds())
+	for _, record := range capture.snapshot() {
+		if record.Message != "store lock held" && record.Message != "store lock released" {
+			continue
+		}
+		record.Attrs(func(attr slog.Attr) bool {
+			if attr.Key == "held_for" && attr.Value.Float64() != wantHeldFor {
+				t.Errorf("%s held_for = %v, want %v from the release record", record.Message, attr.Value.Float64(), wantHeldFor)
+			}
+			return true
+		})
 	}
 }
 
