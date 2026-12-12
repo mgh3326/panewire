@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -16,7 +15,7 @@ import (
 type Store struct {
 	db               *sql.DB
 	path             string
-	mu               sync.Mutex
+	mu               storeMutex
 	relayHeldChanged func()
 }
 
