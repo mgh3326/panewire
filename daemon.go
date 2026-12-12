@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -27,6 +28,8 @@ const (
 	daemonCapabilityRetryInitial = time.Second
 	daemonCapabilityRetryMax     = 30 * time.Second
 )
+
+var inboxWatchersRunning atomic.Int32
 
 type Config struct {
 	SocketPath, HerdrSocket, DBPath, InboxRoot string
@@ -47,26 +50,28 @@ type LoggingConfig struct {
 	StorePromptBody bool
 }
 type Daemon struct {
-	cfg             Config
-	store           *Store
-	listener        net.Listener
-	cancel          context.CancelFunc
-	herdr           *HerdrClient
-	idleWake        *idleWakeManager
-	stall           *stallDetectManager
-	stallSafety     *stallSafetyManager
-	paneMeta        *paneMetadataPublisher
-	zombies         *zombieGuard
-	zombiesDone     chan struct{}
-	caps            GuardResult
-	eventDone       chan struct{}
-	idleDone        chan struct{}
-	hubDone         chan struct{}
-	stallDone       chan struct{}
-	stallSafetyDone chan struct{}
-	paneMetaDone    chan struct{}
-	resub           chan struct{}
-	subscribed      map[string]bool
+	cfg              Config
+	store            *Store
+	listener         net.Listener
+	inboxWatchCancel context.CancelFunc
+	inboxWatchDone   chan struct{}
+	cancel           context.CancelFunc
+	herdr            *HerdrClient
+	idleWake         *idleWakeManager
+	stall            *stallDetectManager
+	stallSafety      *stallSafetyManager
+	paneMeta         *paneMetadataPublisher
+	zombies          *zombieGuard
+	zombiesDone      chan struct{}
+	caps             GuardResult
+	eventDone        chan struct{}
+	idleDone         chan struct{}
+	hubDone          chan struct{}
+	stallDone        chan struct{}
+	stallSafetyDone  chan struct{}
+	paneMetaDone     chan struct{}
+	resub            chan struct{}
+	subscribed       map[string]bool
 	// lifecycleResubMin and lifecycleSnapshotWait are the debounce floors for
 	// lifecycle-triggered stream cycles and idle-wake snapshots. Zero selects
 	// the defaults; tests shrink them.
@@ -205,15 +210,22 @@ func (d *Daemon) Start(ctx context.Context) (startErr error) {
 		return errDaemonAlreadyStarted
 	}
 	openedStore := false
+	startedInboxWatcher := false
 	defer func() {
 		if startErr == nil {
 			return
 		}
-		d.releaseDaemonLocks()
+		if startedInboxWatcher {
+			d.inboxWatchCancel()
+			<-d.inboxWatchDone
+			d.inboxWatchCancel = nil
+			d.inboxWatchDone = nil
+		}
 		if openedStore && d.store != nil {
 			_ = d.store.Close()
 			d.store = nil
 		}
+		d.releaseDaemonLocks()
 	}()
 	// A second daemon must not reach the live socket or database: it would
 	// remove the live socket file and open the live database (hk 8769). Take
@@ -311,7 +323,22 @@ func (d *Daemon) Start(ctx context.Context) (startErr error) {
 	}
 	if d.cfg.InboxRoot != "" {
 		if w, err := NewInboxWatcher(d.cfg.InboxRoot, d.store); err == nil {
-			go func() { _ = w.Run(ctx) }()
+			watchCtx, watchCancel := context.WithCancel(ctx)
+			done := make(chan struct{})
+			d.inboxWatchCancel = watchCancel
+			d.inboxWatchDone = done
+			startedInboxWatcher = true
+			watchStarted := make(chan struct{})
+			go func() {
+				inboxWatchersRunning.Add(1)
+				close(watchStarted)
+				defer func() {
+					inboxWatchersRunning.Add(-1)
+					close(done)
+				}()
+				_ = w.Run(watchCtx)
+			}()
+			<-watchStarted
 		} else {
 			return err
 		}
@@ -1005,6 +1032,12 @@ func (d *Daemon) Stop() error {
 	}
 	if d.cancel != nil {
 		d.cancel()
+	}
+	if d.inboxWatchCancel != nil {
+		d.inboxWatchCancel()
+		<-d.inboxWatchDone
+		d.inboxWatchCancel = nil
+		d.inboxWatchDone = nil
 	}
 	d.mu.Lock()
 	herdr := d.herdr
