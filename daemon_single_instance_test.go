@@ -80,6 +80,7 @@ func TestDaemonSecondStartSameSocketRefused(t *testing.T) {
 	err := b.Start(context.Background())
 	if err == nil {
 		_ = b.Stop()
+		t.Fatal("another daemon started after repeated Start() released the first daemon's locks")
 	}
 	if !errors.Is(err, errDaemonAlreadyRunning) {
 		t.Fatalf("second Start() error = %v, want errDaemonAlreadyRunning", err)
@@ -92,6 +93,36 @@ func TestDaemonSecondStartSameSocketRefused(t *testing.T) {
 	}
 	if _, err := os.Stat(db2); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("second database was opened: %v", err)
+	}
+	path := filepath.Join(dbRoot, "readable")
+	if err := os.WriteFile(path, []byte("alive"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	daemonSingleInstanceRequest(t, socket, path)
+}
+
+func TestDaemonRepeatedStartKeepsFirstLocks(t *testing.T) {
+	root, dbRoot := daemonSingleInstancePaths(t)
+	socket := filepath.Join(root, "s.sock")
+	db1 := filepath.Join(dbRoot, "d1.db")
+	db2 := filepath.Join(t.TempDir(), "d2.db")
+	a := daemonSingleInstanceStart(t, socket, db1)
+	if err := a.Start(context.Background()); err == nil {
+		t.Fatal("repeated Start() unexpectedly succeeded")
+	}
+	b := NewDaemon(Config{SocketPath: socket, DBPath: db2})
+	err := b.Start(context.Background())
+	if err == nil {
+		_ = b.Stop()
+	}
+	if !errors.Is(err, errDaemonAlreadyRunning) {
+		t.Fatalf("another daemon Start() error after repeated Start() = %v, want errDaemonAlreadyRunning", err)
+	}
+	if err := b.Stop(); err != nil {
+		t.Fatalf("stop refused daemon: %v", err)
+	}
+	if _, err := os.Stat(socket); err != nil {
+		t.Fatalf("running socket was changed: %v", err)
 	}
 	path := filepath.Join(dbRoot, "readable")
 	if err := os.WriteFile(path, []byte("alive"), 0600); err != nil {
