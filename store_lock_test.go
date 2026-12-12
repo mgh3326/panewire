@@ -246,6 +246,54 @@ func TestStoreLockMonitorReportsHoldReleasedBetweenPolls(t *testing.T) {
 	}
 }
 
+// TestStoreLockMonitorReleaseReadWithHoldReportsOnce sets up the interleaving
+// where the monitor first reads a hold as active at the same moment its release
+// record is stored (in-package state set directly, since the race cannot be
+// paused from outside). The release must be reported once, and the hold must
+// not be warned or released again after the mutex is freed.
+func TestStoreLockMonitorReleaseReadWithHoldReportsOnce(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "store.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const holder = "holdStoreForMonitorTest"
+	store.mu.hold.Store(&storeLockHold{Holder: holder, Since: time.Now().Add(-100 * time.Millisecond), Seq: 1})
+	store.mu.lastLong.Store(&storeLockRelease{Holder: holder, Seq: 1, HeldFor: 100 * time.Millisecond})
+
+	capture := &storeLockLogCapture{}
+	daemon := NewDaemon(Config{Store: store, Logger: slog.New(capture)})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		daemon.runStoreLockMonitor(ctx, 5*time.Millisecond, 50*time.Millisecond, time.Minute)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	eventually(t, 2*time.Second, "store lock release log", func() bool {
+		return countStoreLockRecords(capture, "store lock released", slog.LevelInfo) >= 1
+	})
+	// The mutex is now free, as Unlock leaves it.
+	store.mu.hold.Store(nil)
+	// Quiet window: proves nothing more is logged once the hold is gone (several polls).
+	quietSince := time.Now()
+	if !waitUntil(time.Second, func() bool { return time.Since(quietSince) >= 60*time.Millisecond }) {
+		t.Fatal("timed out waiting for quiet window")
+	}
+
+	if warnings := countStoreLockRecords(capture, "store lock held", slog.LevelWarn); warnings != 1 {
+		t.Errorf("store lock held warnings = %d, want 1", warnings)
+	}
+	if releases := countStoreLockRecords(capture, "store lock released", slog.LevelInfo); releases != 1 {
+		t.Errorf("store lock released records = %d, want 1", releases)
+	}
+}
+
 func TestStoreLockMonitorSilentOnShortHolds(t *testing.T) {
 	store, err := OpenStore(filepath.Join(t.TempDir(), "store.sqlite3"))
 	if err != nil {

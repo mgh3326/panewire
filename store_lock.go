@@ -114,7 +114,8 @@ func (d *Daemon) runStoreLockMonitor(ctx context.Context, poll, warnAfter, rewar
 			// before the mutex is freed, so the release that ended the hold seen
 			// here is visible to the read below.
 			hold, held := d.store.mu.Held()
-			if release, ok := d.store.mu.LastLongRelease(); ok && release.Seq > reported {
+			release, haveRelease := d.store.mu.LastLongRelease()
+			if haveRelease && release.Seq > reported {
 				reported = release.Seq
 				if release.Seq == seen.Seq {
 					seenReleased = true
@@ -133,6 +134,12 @@ func (d *Daemon) runStoreLockMonitor(ctx context.Context, poll, warnAfter, rewar
 				}
 				seen = hold
 				seenAge, seenWarned, seenReleased, rewarnAt = 0, false, false, time.Time{}
+				// The release block above matched the previous seen. If the hold just
+				// adopted was already released, its release was reported there: do not
+				// track it as active, or it would warn and release again.
+				if seen.Seq != 0 && haveRelease && release.Seq == seen.Seq {
+					seenReleased = true
+				}
 			}
 			if seen.Seq == 0 || seenReleased {
 				continue
