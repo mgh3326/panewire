@@ -2897,7 +2897,7 @@ state, so a retained completed record can still appear after reap.
 
 ## Node daemon goroutine dump
 
-`kill -USR1 <daemon pid>` writes a goroutine dump to `<db dir>/goroutine-dumps/` (newest 5 kept) without stopping the daemon; take one before restarting a hung daemon.
+`kill -USR1 <daemon pid>` writes a goroutine dump to `<db dir>/goroutine-dumps/` without stopping the daemon; files are named `goroutines-<9-digit sequence>-<UTC timestamp>-<pid>.txt`, and retention keeps the five largest sequence numbers; take one before restarting a hung daemon.
 
 ## Task pane sweep
 
