@@ -36,6 +36,7 @@ type Config struct {
 	StorePromptBody                            bool
 	IdleWakeSettle                             time.Duration
 	StallSafetyLimit                           time.Duration
+	StoreStallExitAfter                        time.Duration
 	StallDesignLane                            string
 	QuotaStopAct                               bool
 	Logging                                    LoggingConfig
@@ -60,6 +61,7 @@ type Daemon struct {
 	idleWake         *idleWakeManager
 	stall            *stallDetectManager
 	stallSafety      *stallSafetyManager
+	stallExit        func(int)
 	paneMeta         *paneMetadataPublisher
 	zombies          *zombieGuard
 	zombiesDone      chan struct{}
@@ -407,6 +409,9 @@ func (d *Daemon) Start(ctx context.Context) (startErr error) {
 	go d.serve(runCtx)
 	d.startGoroutineDumpSignal(runCtx)
 	go d.runStoreLockMonitor(runCtx, storeLockMonitorPoll, storeLockMonitorWarnAfter, storeLockMonitorRewarn)
+	if d.cfg.StoreStallExitAfter > 0 {
+		go d.runStoreStallExit(runCtx, storeLockMonitorPoll, d.cfg.StoreStallExitAfter, d.stallExit)
+	}
 	if d.cfg.HerdrSocket != "" && (guard.Events || d.idleWake != nil || d.stall != nil) {
 		d.eventDone = make(chan struct{})
 		go func() {

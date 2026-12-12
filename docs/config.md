@@ -2899,11 +2899,15 @@ state, so a retained completed record can still appear after reap.
 
 `panewire daemon` takes flags only and has no subcommands, and a second daemon on the same socket or database refuses to start (exit 1) without touching the running one's socket or database.
 
+- `--stall-exit-after DURATION` sets how long a single Store lock acquisition can last before the daemon takes a dump and exits. Default `10m`. Use `0` to disable it.
+
 ## Node daemon goroutine dump
 
 `kill -USR1 <daemon pid>` writes a goroutine dump to `<db dir>/goroutine-dumps/` without stopping the daemon; files are named `goroutines-<9-digit sequence>-<UTC timestamp>-<pid>.txt`, and retention keeps the five largest sequence numbers; take one before restarting a hung daemon.
 
 The daemon logs `store lock held` with the holder and `held_for` for any Store lock hold over 5 s, repeats the warning each minute, and logs `store lock released` when the hold ends.
+
+A Store lock held past `--stall-exit-after` (default `10m`) makes the daemon write a goroutine dump and exit with status 70 so launchd or systemd restarts it.
 
 ## Task pane sweep
 
