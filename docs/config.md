@@ -2899,6 +2899,10 @@ state, so a retained completed record can still appear after reap.
 
 `kill -USR1 <daemon pid>` writes a goroutine dump to `<db dir>/goroutine-dumps/` (newest 5 kept) without stopping the daemon; take one before restarting a hung daemon.
 
+## Node daemon
+
+`panewire daemon` takes flags only and has no subcommands, and a second daemon on the same socket or database refuses to start (exit 1) without touching the running one's socket or database.
+
 ## Task pane sweep
 
 `panewire daemon` closes the pane of a job that ended — a reviewer or

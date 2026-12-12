@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/mgh3326/panewire/internal/daemonop"
@@ -74,6 +75,10 @@ type Daemon struct {
 	// timer. A nil channel is never ready, so the timer path is unchanged.
 	lifecycleSnapshotFire chan struct{}
 	mu                    sync.Mutex
+	// socketLock and dbLock are the daemon's single-instance flocks. Their fds
+	// hold the locks for the daemon's life; Stop closes them and the kernel
+	// also drops them on process exit. The lock files themselves stay on disk.
+	socketLock, dbLock *os.File
 }
 
 func NewDaemon(cfg Config) *Daemon {
@@ -89,14 +94,77 @@ func (d *Daemon) RecordSchemaGuard(ctx context.Context, g GuardResult, phase str
 	payload, _ := json.Marshal(map[string]any{"phase": phase, "protocol": g.Protocol, "schema_version": g.Schema, "events": g.Events, "agent_wait": g.AgentWait, "agent_read": g.AgentRead, "prompt": g.Prompt, "warnings": g.Warnings, "unavailable": g.Unavailable})
 	return d.store.RecordEvent(ctx, Event{Source: "herdr", Kind: "herdr.schema_guard", Payload: payload})
 }
+
+// errDaemonAlreadyRunning is the sentinel Start returns when another daemon
+// holds the socket or database lock. Start returns it before it opens the
+// store, removes the socket or listens, so the running daemon is untouched.
+var errDaemonAlreadyRunning = errors.New("another panewire daemon holds")
+
+// lockDaemonFile takes the exclusive, non-blocking single-instance flock on
+// path. The lock file holds no content and is never removed: unlinking it
+// would let a second daemon lock a fresh inode while the first still holds the
+// old one. The returned file's fd owns the lock until it is closed.
+func lockDaemonFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("%w %s; not starting (socket and database left untouched)", errDaemonAlreadyRunning, path)
+		}
+		return nil, fmt.Errorf("lock %s: %w", path, err)
+	}
+	return f, nil
+}
+
+// releaseDaemonLocks closes the single-instance lock fds, releasing the flocks.
+func (d *Daemon) releaseDaemonLocks() {
+	for _, f := range []*os.File{d.socketLock, d.dbLock} {
+		if f != nil {
+			_ = f.Close()
+		}
+	}
+	d.socketLock, d.dbLock = nil, nil
+}
+
 func (d *Daemon) Start(ctx context.Context) error {
+	// A second daemon must not reach the live socket or database: it would
+	// remove the live socket file and open the live database (hk 8769). Take
+	// the socket lock before anything else, and the database lock when this
+	// daemon opens the store itself. A hung daemon still holds its lock, while
+	// a dial to its socket would succeed from the kernel backlog.
+	socketPath := d.cfg.SocketPath
+	if socketPath == "" {
+		socketPath = defaultSocketPath()
+	}
+	if err := os.MkdirAll(filepath.Dir(socketPath), 0700); err != nil {
+		return err
+	}
+	lock, err := lockDaemonFile(socketPath + ".lock")
+	if err != nil {
+		return err
+	}
+	d.socketLock = lock
 	if d.store == nil {
 		path := d.cfg.DBPath
 		if path == "" {
 			path = defaultDBPath()
 		}
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			d.releaseDaemonLocks()
+			return err
+		}
+		dbLock, err := lockDaemonFile(path + ".lock")
+		if err != nil {
+			d.releaseDaemonLocks()
+			return err
+		}
+		d.dbLock = dbLock
 		s, err := OpenStore(path)
 		if err != nil {
+			d.releaseDaemonLocks()
 			return err
 		}
 		d.store = s
@@ -211,15 +279,8 @@ func (d *Daemon) Start(ctx context.Context) error {
 	default:
 		d.cfg.Logger.Warn("herdr lacks pane.report_metadata; job panes will not carry pw_ tokens")
 	}
-	path := d.cfg.SocketPath
-	if path == "" {
-		path = defaultSocketPath()
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
-	_ = os.Remove(path)
-	l, err := net.Listen("unix", path)
+	_ = os.Remove(socketPath)
+	l, err := net.Listen("unix", socketPath)
 	if err != nil {
 		return err
 	}
@@ -892,12 +953,12 @@ func (d *Daemon) Stop() error {
 	if d.cfg.SocketPath != "" {
 		_ = os.Remove(d.cfg.SocketPath)
 	}
+	var storeErr error
 	if d.store != nil {
-		if err := d.store.Close(); err != nil {
-			return err
-		}
+		storeErr = d.store.Close()
 	}
-	return nil
+	d.releaseDaemonLocks()
+	return storeErr
 }
 
 // stallInboxRoot is the inbox root the stall detector scans: the hub jobs
