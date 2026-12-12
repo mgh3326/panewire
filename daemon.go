@@ -9,10 +9,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/mgh3326/panewire/internal/daemonop"
@@ -73,7 +76,13 @@ type Daemon struct {
 	// a pending idle-wake snapshot now instead of waiting for its debounce
 	// timer. A nil channel is never ready, so the timer path is unchanged.
 	lifecycleSnapshotFire chan struct{}
+	startMu               sync.Mutex
+	started               bool
 	mu                    sync.Mutex
+	// socketLock and dbLock are the daemon's single-instance flocks. Their fds
+	// hold the locks for the daemon's life; Stop closes them and the kernel
+	// also drops them on process exit. The lock files themselves stay on disk.
+	socketLock, dbLock *os.File
 }
 
 func NewDaemon(cfg Config) *Daemon {
@@ -89,17 +98,166 @@ func (d *Daemon) RecordSchemaGuard(ctx context.Context, g GuardResult, phase str
 	payload, _ := json.Marshal(map[string]any{"phase": phase, "protocol": g.Protocol, "schema_version": g.Schema, "events": g.Events, "agent_wait": g.AgentWait, "agent_read": g.AgentRead, "prompt": g.Prompt, "warnings": g.Warnings, "unavailable": g.Unavailable})
 	return d.store.RecordEvent(ctx, Event{Source: "herdr", Kind: "herdr.schema_guard", Payload: payload})
 }
-func (d *Daemon) Start(ctx context.Context) error {
+
+// errDaemonAlreadyRunning is the sentinel Start returns when another daemon
+// holds the socket or database lock. Start returns it before it opens the
+// store, removes the socket or listens, so the running daemon is untouched.
+var errDaemonAlreadyRunning = errors.New("another panewire daemon holds")
+
+var errDaemonAlreadyStarted = errors.New("panewire daemon already started")
+
+// lockDaemonFile takes the exclusive, non-blocking single-instance flock on
+// path. The lock file holds no content and is never removed: unlinking it
+// would let a second daemon lock a fresh inode while the first still holds the
+// old one. The returned file's fd owns the lock until it is closed.
+func lockDaemonFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("%w %s; not starting (socket and database left untouched)", errDaemonAlreadyRunning, path)
+		}
+		return nil, fmt.Errorf("lock %s: %w", path, err)
+	}
+	return f, nil
+}
+
+// resolvedSQLitePath returns the filesystem path SQLite opens, without its
+// driver query options, and resolves existing symlinks so aliases share a lock.
+func resolvedSQLitePath(path string) (string, error) {
+	sqlitePath := path
+	if strings.HasPrefix(sqlitePath, "file:") {
+		u, err := url.Parse(sqlitePath)
+		if err != nil {
+			return "", err
+		}
+		if u.Host != "" && u.Host != "localhost" {
+			return "", fmt.Errorf("SQLite database URI has unsupported host %q", u.Host)
+		}
+		sqlitePath = u.Path
+		if sqlitePath == "" {
+			sqlitePath = u.Opaque
+		}
+	} else if query := strings.IndexByte(sqlitePath, '?'); query >= 0 {
+		sqlitePath = sqlitePath[:query]
+	}
+	if sqlitePath == "" {
+		return "", errors.New("empty SQLite database path")
+	}
+	absolute, err := filepath.Abs(sqlitePath)
+	if err != nil {
+		return "", err
+	}
+	for {
+		resolved, err := filepath.EvalSymlinks(absolute)
+		if err == nil {
+			return resolved, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent, err := filepath.EvalSymlinks(filepath.Dir(absolute))
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return "", err
+			}
+			return absolute, nil
+		}
+		candidate := filepath.Join(parent, filepath.Base(absolute))
+		info, err := os.Lstat(candidate)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return candidate, nil
+			}
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return candidate, nil
+		}
+		target, err := os.Readlink(candidate)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(parent, target)
+		}
+		absolute = filepath.Clean(target)
+	}
+}
+
+// releaseDaemonLocks closes the single-instance lock fds, releasing the flocks.
+func (d *Daemon) releaseDaemonLocks() {
+	for _, f := range []*os.File{d.socketLock, d.dbLock} {
+		if f != nil {
+			_ = f.Close()
+		}
+	}
+	d.socketLock, d.dbLock = nil, nil
+}
+
+func (d *Daemon) Start(ctx context.Context) (startErr error) {
+	d.startMu.Lock()
+	defer d.startMu.Unlock()
+	if d.started {
+		return errDaemonAlreadyStarted
+	}
+	openedStore := false
+	defer func() {
+		if startErr == nil {
+			return
+		}
+		d.releaseDaemonLocks()
+		if openedStore && d.store != nil {
+			_ = d.store.Close()
+			d.store = nil
+		}
+	}()
+	// A second daemon must not reach the live socket or database: it would
+	// remove the live socket file and open the live database (hk 8769). Take
+	// the socket lock before anything else, and the database lock when this
+	// daemon opens the store itself. A hung daemon still holds its lock, while
+	// a dial to its socket would succeed from the kernel backlog.
+	socketPath := d.cfg.SocketPath
+	if socketPath == "" {
+		socketPath = defaultSocketPath()
+	}
+	if err := os.MkdirAll(filepath.Dir(socketPath), 0700); err != nil {
+		return err
+	}
+	lock, err := lockDaemonFile(socketPath + ".lock")
+	if err != nil {
+		return err
+	}
+	d.socketLock = lock
 	if d.store == nil {
 		path := d.cfg.DBPath
 		if path == "" {
 			path = defaultDBPath()
 		}
-		s, err := OpenStore(path)
+		resolvedPath, err := resolvedSQLitePath(path)
 		if err != nil {
 			return err
 		}
+		if err := os.MkdirAll(filepath.Dir(resolvedPath), 0700); err != nil {
+			d.releaseDaemonLocks()
+			return err
+		}
+		dbLock, err := lockDaemonFile(resolvedPath + ".lock")
+		if err != nil {
+			d.releaseDaemonLocks()
+			return err
+		}
+		d.dbLock = dbLock
+		s, err := OpenStore(path)
+		if err != nil {
+			d.releaseDaemonLocks()
+			return err
+		}
 		d.store = s
+		openedStore = true
 	}
 	guard := d.runGuard(ctx, "startup")
 	d.setCapabilities(guard)
@@ -211,15 +369,8 @@ func (d *Daemon) Start(ctx context.Context) error {
 	default:
 		d.cfg.Logger.Warn("herdr lacks pane.report_metadata; job panes will not carry pw_ tokens")
 	}
-	path := d.cfg.SocketPath
-	if path == "" {
-		path = defaultSocketPath()
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
-	_ = os.Remove(path)
-	l, err := net.Listen("unix", path)
+	_ = os.Remove(socketPath)
+	l, err := net.Listen("unix", socketPath)
 	if err != nil {
 		return err
 	}
@@ -277,6 +428,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 			d.zombies.Run(runCtx)
 		}()
 	}
+	d.started = true
 	return nil
 }
 
@@ -842,6 +994,8 @@ func errorString(err error) string {
 	return err.Error()
 }
 func (d *Daemon) Stop() error {
+	d.startMu.Lock()
+	defer d.startMu.Unlock()
 	// The node finishes what is in flight, for a bounded time, before its
 	// loops are cancelled: a launch, an injection and a result upload cut off
 	// here would otherwise wait for the hub's deadline.
@@ -888,16 +1042,16 @@ func (d *Daemon) Stop() error {
 	}
 	if d.listener != nil {
 		_ = d.listener.Close()
-	}
-	if d.cfg.SocketPath != "" {
-		_ = os.Remove(d.cfg.SocketPath)
-	}
-	if d.store != nil {
-		if err := d.store.Close(); err != nil {
-			return err
+		if d.cfg.SocketPath != "" {
+			_ = os.Remove(d.cfg.SocketPath)
 		}
 	}
-	return nil
+	var storeErr error
+	if d.store != nil {
+		storeErr = d.store.Close()
+	}
+	d.releaseDaemonLocks()
+	return storeErr
 }
 
 // stallInboxRoot is the inbox root the stall detector scans: the hub jobs

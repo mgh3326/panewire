@@ -2895,6 +2895,10 @@ active jobs as before with `panewire jobs jobs`; add `--include-completed` to
 include retained completed records. The hub does not track a separate reaped
 state, so a retained completed record can still appear after reap.
 
+## Node daemon
+
+`panewire daemon` takes flags only and has no subcommands, and a second daemon on the same socket or database refuses to start (exit 1) without touching the running one's socket or database.
+
 ## Node daemon goroutine dump
 
 `kill -USR1 <daemon pid>` writes a goroutine dump to `<db dir>/goroutine-dumps/` without stopping the daemon; files are named `goroutines-<9-digit sequence>-<UTC timestamp>-<pid>.txt`, and retention keeps the five largest sequence numbers; take one before restarting a hung daemon.
