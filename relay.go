@@ -104,18 +104,31 @@ func loadReportRelayRoutesResult(path string) (map[string]reportRelayRoute, erro
 	return parseReportRelayRoutes(b)
 }
 
-// loadReportRelayRoutesForBounce distinguishes a valid, confirmed missing
-// lane entry from a best-effort empty result caused by an unavailable file.
-func loadReportRelayRoutesForBounce(path string) (map[string]reportRelayRoute, bool) {
+// loadReportRelayRoutesForBounce returns usable route values, the lane keys
+// present in the readable file before semantic validation, and whether its
+// JSON source was readable and structurally valid.
+func loadReportRelayRoutesForBounce(path string) (map[string]reportRelayRoute, map[string]struct{}, bool) {
 	if path == "" {
-		return nil, false
+		return nil, nil, false
 	}
 	b, err := os.ReadFile(path)
 	if err != nil || len(b) > lanesFileMaxBytes {
-		return nil, false
+		return nil, nil, false
+	}
+	var raw reportRelayRoutes
+	if json.Unmarshal(b, &raw) != nil {
+		return nil, nil, false
+	}
+	configured := raw.Routes
+	if raw.Lanes != nil {
+		configured = raw.Lanes
+	}
+	keys := make(map[string]struct{}, len(configured))
+	for lane := range configured {
+		keys[lane] = struct{}{}
 	}
 	routes, err := parseReportRelayRoutes(b)
-	return routes, err == nil
+	return routes, keys, err == nil
 }
 
 func parseReportRelayRoutes(b []byte) (map[string]reportRelayRoute, error) {

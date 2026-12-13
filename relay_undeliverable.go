@@ -35,7 +35,7 @@ type pendingUndeliverableNotice struct {
 func (s *laneInboxStore) undecidedUndeliverableEvents() ([]pendingUndeliverableNotice, error) {
 	ctx, done := s.op(s.life)
 	defer done()
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT event_key,id,relay_id,lane,sender,payload,class FROM lane_inbox WHERE kind='lane.event' AND delivery_stage IN ('','queued','inbox_only') AND NOT `+laneInboxSettled+` ORDER BY id`))
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT event_key,id,relay_id,lane,sender,payload,class FROM lane_inbox WHERE kind='lane.event' AND delivery_stage IN ('','queued') AND NOT `+laneInboxSettled+` ORDER BY id`))
 	if err != nil {
 		return nil, err
 	}
@@ -282,19 +282,30 @@ func (h *HubServer) declareUndeliverable(key string, event hubJobEventPayload, c
 	if !validProducerLaneEventID(event.EventID) {
 		return false
 	}
-	ended, ok := h.undeliverableLaneJob(event.OwnerLane, configuredRoute)
+	rewrittenJobID := event.RoutedLane != ""
+	terminalRoute := configuredRoute
+	if rewrittenJobID {
+		// RoutedLane keeps the inbox under the worker label, but terminal
+		// evidence for a job-ID destination belongs to that exact job. A
+		// stale label route may name a different, already-ended job.
+		terminalRoute = reportRelayRoute{}
+	}
+	ended, ok := h.undeliverableLaneJob(event.OwnerLane, terminalRoute)
 	if !ok {
+		if rewrittenJobID {
+			return false
+		}
 		if h.inbox == nil || configuredRoute.Machine != "" || configuredRoute.Pane != "" || !h.laneWasNeverRegistered(event.OwnerLane) {
 			return false
 		}
 		if h.inbox.policy.inboxOnlyClass(event.OwnerLane, h.now()) != "" {
 			return false
 		}
-		routes, routesAvailable := loadReportRelayRoutesForBounce(h.reportRelayPath)
+		_, configuredLanes, routesAvailable := loadReportRelayRoutesForBounce(h.reportRelayPath)
 		if !routesAvailable {
 			return false
 		}
-		if _, exists := routes[event.OwnerLane]; exists {
+		if _, exists := configuredLanes[event.OwnerLane]; exists {
 			return false
 		}
 		created, found, err := h.inbox.store.eventCreatedAt(key)
@@ -362,10 +373,19 @@ func (h *HubServer) retryUndeliverableInboxNotices(ctx context.Context) {
 	}
 	routes := loadReportRelayRoutes(h.reportRelayPath)
 	for _, item := range undecided {
-		if item.lane != item.event.OwnerLane {
+		effectiveLane := item.event.OwnerLane
+		if item.event.RoutedLane != "" {
+			effectiveLane = item.event.RoutedLane
+		}
+		if item.lane != effectiveLane {
 			continue
 		}
 		route := routes[item.event.OwnerLane]
+		if item.event.RoutedLane != "" {
+			if routedLaneRoute, ok := routes[item.event.RoutedLane]; ok {
+				route = routedLaneRoute
+			}
+		}
 		_, _, routed := h.resolveRelayRouteWithRoutes("lane.event", item.event, routes)
 		if routed {
 			continue
