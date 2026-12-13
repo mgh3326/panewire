@@ -901,9 +901,10 @@ func classifyPromptSubmission(harness, pre, screen, body string) (string, string
 //     top one followed by the ❯ (claude) or ❭ (devin) prompt; cmd draws
 //     claude's layout with the same ❯ prompt ("❯ Ask your question..."),
 //     captured live on a cmd pane (hk 3330);
-//   - codex draws no divider; its composer is the last line starting
-//     with the › prompt, down to the footer. An echo starts with › too,
-//     but a new composer is always drawn below it.
+//   - codex may draw a divider above and below the composer (0.177.4 under
+//     some terminals, hk 8911); its composer is the last line starting with
+//     the › prompt, ending at the lower divider when present. An echo starts
+//     with › too, but a new composer is always drawn below it.
 //
 // Other harnesses have no locatable composer.
 func promptComposer(harness string, lines []string) (top, end int, ok bool) {
@@ -915,7 +916,14 @@ func promptComposer(harness string, lines []string) (top, end int, ok bool) {
 	case strings.EqualFold(harness, "codex"):
 		for i := len(lines) - 1; i >= 0; i-- {
 			if strings.HasPrefix(lines[i], "›") {
-				return i, len(lines), true
+				end := len(lines)
+				for j := i + 1; j < len(lines); j++ {
+					if isDividerLine(lines[j]) {
+						end = j
+						break
+					}
+				}
+				return i, end, true
 			}
 		}
 		return 0, 0, false

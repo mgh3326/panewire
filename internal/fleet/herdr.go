@@ -837,6 +837,10 @@ func (a *App) codexInitialScreen(ctx context.Context, s Spawn, launch Launch, pa
 
 var codexContextFooter = regexp.MustCompile(`^Context [0-9]{1,3}%$`)
 
+func codexDividerLine(line string) bool {
+	return strings.Contains(line, "─") && strings.Trim(line, " \t─") == ""
+}
+
 func (a *App) codexComposerReady(screen, cwd string, launch Launch) bool {
 	// Codex uses the same marker for old turns and current input. Check the
 	// last marker and reject an assistant response or wrapped input after it.
@@ -857,10 +861,14 @@ func (a *App) codexComposerReady(screen, cwd string, launch Launch) bool {
 		if codexQueueShownAbove(lines, i) {
 			return false
 		}
-		if i+1 == len(lines) {
+		nextIndex := i + 1
+		if nextIndex < len(lines) && codexDividerLine(lines[nextIndex]) {
+			nextIndex++
+		}
+		if nextIndex == len(lines) {
 			return true
 		}
-		next := strings.TrimSpace(lines[i+1])
+		next := strings.TrimSpace(lines[nextIndex])
 		return next == "" || codexContextFooter.MatchString(next) ||
 			strings.Contains(next, " · ") && CodexFooterProof(next, launch.ModelID, launch.Effort, cwd, a.Home)
 	}
@@ -881,6 +889,9 @@ var codexQueueHeadings = []string{
 func codexQueueShownAbove(lines []string, composer int) bool {
 	for i := composer - 1; i >= 0; i-- {
 		line := lines[i]
+		if codexDividerLine(line) {
+			continue
+		}
 		if strings.TrimSpace(line) == "" || line[0] == ' ' || line[0] == '\t' {
 			continue
 		}
@@ -1166,11 +1177,22 @@ func submittedBrief(kind, screen, brief string) bool {
 			continue
 		}
 		for j := i + 1; j < len(lines); j++ {
+			if codexDividerLine(lines[j]) {
+				continue
+			}
 			if strings.HasPrefix(strings.TrimSpace(lines[j]), "› ") {
 				break
 			}
 			if strings.HasPrefix(strings.TrimSpace(lines[j]), "• ") {
-				payload := strings.TrimPrefix(strings.TrimSpace(line), "› ") + strings.Join(lines[i+1:j], "")
+				payload := strings.TrimPrefix(strings.TrimSpace(line), "› ")
+				beforeDivider := true
+				for _, row := range lines[i+1 : j] {
+					if codexDividerLine(row) {
+						beforeDivider = false
+					} else if beforeDivider {
+						payload += row
+					}
+				}
 				if compact(payload) == compact(brief) {
 					return true
 				}
@@ -1196,7 +1218,9 @@ func briefInComposer(kind, screen, brief string) bool {
 	lines := cleanScreen(screen)
 	for i := len(lines) - 1; i >= 0; i-- {
 		if strings.HasPrefix(strings.TrimSpace(lines[i]), "› ") {
-			return strings.Contains(compact(strings.Join(lines[i:], "")), compact(brief)) && !submittedBrief(kind, strings.Join(lines[i:], "\n"), brief)
+			end := codexComposerEnd(lines, i)
+			tail := lines[i:end]
+			return strings.Contains(compact(strings.Join(tail, "")), compact(brief)) && !submittedBrief(kind, strings.Join(tail, "\n"), brief)
 		}
 	}
 	return false
@@ -1231,13 +1255,23 @@ func briefReadyToReturn(kind, screen, brief string) bool {
 		if !strings.HasPrefix(strings.TrimSpace(lines[i]), "› ") {
 			continue
 		}
-		tail := strings.Join(lines[i:], "\n")
+		end := codexComposerEnd(lines, i)
+		tail := strings.Join(lines[i:end], "\n")
 		if strings.Contains(tail, "[Pasted text") {
 			return true
 		}
 		return strings.Contains(compact(tail), needle) && !submittedBrief(kind, tail, brief)
 	}
 	return false
+}
+
+func codexComposerEnd(lines []string, start int) int {
+	for i := start + 1; i < len(lines); i++ {
+		if codexDividerLine(lines[i]) {
+			return i
+		}
+	}
+	return len(lines)
 }
 
 // claudePromptLines lists the rows carrying Claude Code's prompt marker; the
