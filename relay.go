@@ -310,6 +310,7 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 	configuredRoute := routes[event.OwnerLane]
 	staleJob := configuredRoute.Job
 	route, target, routed := h.resolveRelayRouteWithRoutes("lane.event", event, routes)
+	event.NoRoute = !routed
 	if routed && route.jobRecord {
 		h.mu.Lock()
 		if job := h.jobs[route.Job]; job != nil {
@@ -772,7 +773,7 @@ func (h *HubServer) queueLaneRelayPersisted(event hubJobEventPayload, agent *hub
 	if agent == nil || eventID == 0 {
 		return false
 	}
-	return agent.queuePersisted(hubRelayPersistedEvent{Type: "relay.persisted", JobID: event.JobID, Kind: "lane.event", Epoch: event.Epoch, EventID: eventID, Lane: event.OwnerLane, ProducerEventID: event.EventID})
+	return agent.queuePersisted(hubRelayPersistedEvent{Type: "relay.persisted", JobID: event.JobID, Kind: "lane.event", Epoch: event.Epoch, EventID: eventID, Lane: event.OwnerLane, ProducerEventID: event.EventID, NoRoute: event.NoRoute, RoutedLane: event.RoutedLane})
 }
 
 func (h *HubServer) resolveRelayRoute(kind string, event hubJobEventPayload) (reportRelayRoute, *hubAgent, bool) {

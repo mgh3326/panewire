@@ -977,7 +977,7 @@ func (d *Daemon) handle(ctx context.Context, c net.Conn) {
 				}
 			}
 		case "emit":
-			err = d.emitRelayEvent(req)
+			result, err = d.emitRelayEventWithResult(callCtx, req)
 		case daemonop.InboxOp:
 			result, err = d.handleInbox(callCtx, req.Inbox)
 		case "consult.request":
@@ -1157,27 +1157,36 @@ func sameLocalPath(left, right string) bool {
 // immediate queue. A hub that is absent or disconnected is not an error: the
 // event file is durable and the node outbox retries from it.
 func (d *Daemon) emitRelayEvent(req localRequest) error {
+	_, err := d.emitRelayEventCore(context.Background(), req, false)
+	return err
+}
+
+func (d *Daemon) emitRelayEventWithResult(ctx context.Context, req localRequest) (any, error) {
+	return d.emitRelayEventCore(ctx, req, true)
+}
+
+func (d *Daemon) emitRelayEventCore(ctx context.Context, req localRequest, waitForRoute bool) (any, error) {
 	if !emitRelayKinds[req.Kind] || !validDeliveryClass(req.DeliveryClass) || !validNotifyType(req.NotifyType) || !validOrderPriority(req.Priority) || !validInboxCause(req.Cause) {
-		return &codedError{ExitUsage, fmt.Errorf("invalid emit request")}
+		return nil, &codedError{ExitUsage, fmt.Errorf("invalid emit request")}
 	}
 	if req.ResultID != "" && (req.Kind != "job.completed" || !validLaneEventID(req.ResultID)) {
-		return &codedError{ExitUsage, fmt.Errorf("invalid emit request")}
+		return nil, &codedError{ExitUsage, fmt.Errorf("invalid emit request")}
 	}
 	if req.Kind == "lane.event" {
 		if !LaneNamePattern.MatchString(req.OwnerLane) || !validProducerLaneEventID(req.EventID) || !validLaneEventText(req.Text) || (!req.Ceiling && len(req.Text) > laneEventTextLimitSink) {
-			return &codedError{ExitUsage, fmt.Errorf("invalid emit request")}
+			return nil, &codedError{ExitUsage, fmt.Errorf("invalid emit request")}
 		}
 	} else if !hubJobIDPattern.MatchString(req.JobID) || req.ReportPath == "" {
-		return &codedError{ExitUsage, fmt.Errorf("invalid emit request")}
+		return nil, &codedError{ExitUsage, fmt.Errorf("invalid emit request")}
 	} else if relayTerminalSignalKinds[req.Kind] && (req.Reason == "" || !validLaneReference(req.OwnerLane)) {
 		// Same rule as emitJobRecord: a terminal signal that cannot state why
 		// or name its owner lane is refused before it enters the outbox.
-		return &codedError{ExitUsage, fmt.Errorf("invalid emit request")}
+		return nil, &codedError{ExitUsage, fmt.Errorf("invalid emit request")}
 	}
 	if !d.emitNamespaceMatches(req.InboxRoot) {
 		local := d.emitNamespaceRoot()
 		d.cfg.Logger.Warn("emit inbox root mismatch", "daemon", local, "given", req.InboxRoot)
-		return &codedError{ExitUsage, fmt.Errorf("inbox root mismatch (daemon=%s, given=%s)", local, req.InboxRoot)}
+		return nil, &codedError{ExitUsage, fmt.Errorf("inbox root mismatch (daemon=%s, given=%s)", local, req.InboxRoot)}
 	}
 	epoch := req.Epoch
 	if epoch == 0 {
@@ -1196,17 +1205,17 @@ func (d *Daemon) emitRelayEvent(req localRequest) error {
 		// refuse rather than read a relative path under the working directory.
 		root := d.emitNamespaceRoot()
 		if root == "" {
-			return &codedError{ExitUsage, fmt.Errorf("invalid emit request: no inbox namespace configured to check the attempt epoch")}
+			return nil, &codedError{ExitUsage, fmt.Errorf("invalid emit request: no inbox namespace configured to check the attempt epoch")}
 		}
 		if _, err := jobowner.ProducerEpoch(filepath.Join(root, "jobs"), req.JobID, 0, epoch); err != nil {
 			if producerRefusal(err) {
-				return &codedError{ExitUsage, err}
+				return nil, &codedError{ExitUsage, err}
 			}
-			return &codedError{ExitInternal, fmt.Errorf("job assignment unavailable")}
+			return nil, &codedError{ExitInternal, fmt.Errorf("job assignment unavailable")}
 		}
 	}
 	if d.cfg.Hub.Client == nil {
-		return &codedError{ExitDaemonUnavailable, fmt.Errorf("hub client unavailable")}
+		return nil, &codedError{ExitDaemonUnavailable, fmt.Errorf("hub client unavailable")}
 	}
 	event := hubScannedRelayEvent{
 		DeliveryClass: req.DeliveryClass, Late: req.Late, NotifyType: req.NotifyType, Cause: req.Cause, Kind: req.Kind,
@@ -1218,7 +1227,7 @@ func (d *Daemon) emitRelayEvent(req localRequest) error {
 		Reason: req.Reason, Question: req.Question, PR: req.PR, Head: req.Head, PaneID: req.PaneID, EventID: req.EventID, Text: req.Text, Truncated: req.Truncated, Sink: !req.Ceiling,
 		ResultID: req.ResultID,
 	}
-	if req.Kind == "lane.event" {
+	if req.Kind == "lane.event" && waitForRoute {
 		event.JobID = laneEventTransportID(req.OwnerLane, req.EventID)
 		event.ReportPath, event.Reason = "", ""
 		if validOwnerInfoNotice(req.Notice) {
@@ -1239,8 +1248,19 @@ func (d *Daemon) emitRelayEvent(req localRequest) error {
 			event.ReportPath = filepath.Join(d.emitNamespaceRoot(), "jobs", req.JobID, "events", event.EventID)
 		}
 	}
+	if req.Kind == "lane.event" && waitForRoute {
+		waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		answer, received := d.cfg.Hub.Client.EnqueueRelayEventForEmit(waitCtx, event)
+		cancel()
+		if received && answer.NoRoute {
+			return map[string]string{"warning": fmt.Sprintf("emit: hub has no route for lane %s yet; it will bounce after %s unless a route registers", req.OwnerLane, relayUnregisteredLaneGrace)}, nil
+		}
+		if received && answer.RoutedLane != "" && answer.RoutedLane != req.OwnerLane {
+			return map[string]string{"warning": fmt.Sprintf("emit: hub rewrote lane %s to job lane %s", req.OwnerLane, answer.RoutedLane)}, nil
+		}
+	}
 	d.cfg.Hub.Client.EnqueueRelayEvent(event)
-	return nil
+	return nil, nil
 }
 
 // emitNamespaceRoot is only for rejection diagnostics. emitNamespaceMatches

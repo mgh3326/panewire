@@ -1,6 +1,7 @@
 package panewire
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"testing"
@@ -41,6 +42,19 @@ func TestLaneEventJobIDRoutesToRegisteredAgentLane_hk8956(t *testing.T) {
 	}
 	if payload.OwnerLane != "job-target" || payload.RoutedLane != "lane-target" {
 		t.Fatalf("stored original/rewrite lanes=%q/%q", payload.OwnerLane, payload.RoutedLane)
+	}
+}
+
+func TestEmitHubRouteAnswerPrintsWarningAndKeepsSuccess_hk8956(t *testing.T) {
+	payload := []byte(`{"type":"relay.persisted","job_id":"job-target","kind":"lane.event","epoch":1,"report_path":"","reason":"","event_id":17,"lane":"job-target","producer_event_id":"ev-route","routed_lane":"lane-target"}`)
+	answer, ok := parseHubOutbound(payload)
+	if !ok || answer.RoutedLane != "lane-target" {
+		t.Fatalf("parsed route answer=%+v ok=%t", answer, ok)
+	}
+	warning := "emit: hub rewrote lane job-target to job lane lane-target"
+	var stderr bytes.Buffer
+	if code := reportEmitPushResult(&stderr, emitPushResult{reached: true, ok: true, warning: warning}); code != ExitOK || stderr.String() != warning+"\n" {
+		t.Fatalf("code=%d stderr=%q", code, stderr.String())
 	}
 }
 

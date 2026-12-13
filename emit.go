@@ -776,9 +776,13 @@ type emitPushResult struct {
 	ok      bool
 	code    int
 	err     string
+	warning string
 }
 
 func reportEmitPushResult(stderr io.Writer, result emitPushResult) int {
+	if result.warning != "" {
+		fmt.Fprintln(stderr, result.warning)
+	}
 	if !result.reached {
 		fmt.Fprintln(stderr, "emit: panewired unavailable; event recorded to file only")
 		return ExitOK
@@ -815,9 +819,16 @@ func pushEmitRecord(socket string, record emitRecord, inboxRoot string, timeout 
 	if !scanner.Scan() {
 		return emitPushResult{}
 	}
-	var response localResponse
+	var response struct {
+		OK     bool   `json:"ok"`
+		Code   int    `json:"code"`
+		Error  string `json:"error,omitempty"`
+		Result struct {
+			Warning string `json:"warning,omitempty"`
+		} `json:"result,omitempty"`
+	}
 	if json.Unmarshal(scanner.Bytes(), &response) != nil {
 		return emitPushResult{}
 	}
-	return emitPushResult{reached: true, ok: response.OK, code: response.Code, err: response.Error}
+	return emitPushResult{reached: true, ok: response.OK, code: response.Code, err: response.Error, warning: response.Result.Warning}
 }
