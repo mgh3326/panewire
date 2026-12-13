@@ -60,20 +60,28 @@ A failure row is written only once the job's outcome is final:
 
 - the job joined no PR: the sweep checks its task's linked changes. An empty
   list or a list of closed-unmerged changes allows a failure row. An open
-  change or an unreadable list defers the row. A merged change suppresses the
-  failure row and leaves the landed outcome to Mergewake. A task link alone
+  change or an unreadable list defers the row; an uninterrupted unreadable
+  interval falls back after 30 days. A merged change suppresses the failure row and leaves the
+  landed outcome to Mergewake. A task link alone
   cannot identify which job authored a PR;
 - a completed job with no joined PR leaves no failure row;
 - the job's joined PR is closed unmerged: the row is written then;
-- the joined PR is open, or its state cannot be read: nothing is written. The
-  pane sweep asks again on each pass.
+- the joined PR is open, or its state cannot be read: nothing is written
+  initially. The pane sweep asks again on each pass, and falls back to the
+  failure row after 30 uninterrupted days of unreadable state.
 - the joined PR merged: the merged path writes the job's one row, and no
   failure row is written.
 
-The sweep saves a deferred outcome beside the job directory before recording
-`job.reaped`. It retries the saved outcome after a restart or job-directory
+The sweep saves a deferred outcome in the jobs root, outside the per-job
+directory, before recording `job.reaped`. It publishes the snapshot through
+the durable file helper with mode `0600`, fsyncs it before rename, and syncs
+the directory. It retries the saved outcome after a restart or job-directory
 expiry. If the same attempt's ledger is still available, the retry checks for
-a newer joined PR before deciding the outcome.
+a newer joined PR before deciding the outcome. A PR that stays open continues
+to defer; if its state remains unreadable for 30 uninterrupted days, the sweep
+falls back to writing the failure row so the obligation cannot wait forever.
+Readable PR results reset that timer, and older pending snapshots get a fresh
+timer when first loaded. A merged PR still suppresses that row.
 
 Every row shares the job's origin id (`panewire-outcome:<job id>`, the same
 derivation as a merged row), so a job has at most one row. hk never replaces a

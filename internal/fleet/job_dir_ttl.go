@@ -268,6 +268,9 @@ func (p *JobDirTTL) decideWithArchiveCandidate(ctx context.Context, a *App, root
 			}
 			hubSide = true
 		}
+		if !hubSide && pendingFailureNeedsLedger(a, j) {
+			return keep("failure-refresh-pending")
+		}
 		archivedReceipts := validatedArchiveReportReceipts(ctx, path, id, j)
 		if len(archivedReceipts) > 0 {
 			shape, err = jobDirShapeOfIgnoringEvents(path, slices.Sorted(maps.Keys(archivedReceipts)))

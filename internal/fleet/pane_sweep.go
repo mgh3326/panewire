@@ -237,6 +237,66 @@ type paneSweepEnd struct {
 	taskRebound bool
 }
 
+const paneSweepEndIntentKind = "job.pane_sweep_end_intent"
+
+func (a *App) recordPaneSweepEndIntent(ctx context.Context, j Job, end paneSweepEnd) error {
+	attempt := viewLedger(j.Events).Attempt
+	for i := len(j.Events) - 1; i >= 0; i-- {
+		ev := j.Events[i]
+		if ev.Kind != paneSweepEndIntentKind || str(ev.Payload, "attempt") != attempt {
+			continue
+		}
+		if paneSweepEndMatches(ev.Payload, end) {
+			return nil
+		}
+		break
+	}
+	return a.event(ctx, j.ID, paneSweepEndIntentKind, map[string]any{
+		"attempt": attempt, "owner_epoch": j.OwnerEpoch, "state": end.state,
+		"reason": end.reason, "task_state": end.taskState, "merged": end.merged,
+		"discard": end.discard, "by_job": end.byJob, "due": end.due,
+		"pr_checked": end.prChecked, "task_rebound": end.taskRebound,
+	})
+}
+
+func paneSweepEndMatches(payload map[string]any, end paneSweepEnd) bool {
+	return str(payload, "state") == end.state && str(payload, "reason") == end.reason &&
+		str(payload, "task_state") == end.taskState && payloadBool(payload, "merged") == end.merged &&
+		payloadBool(payload, "discard") == end.discard && payloadBool(payload, "by_job") == end.byJob &&
+		payloadBool(payload, "due") == end.due && payloadBool(payload, "pr_checked") == end.prChecked &&
+		payloadBool(payload, "task_rebound") == end.taskRebound
+}
+
+func payloadBool(payload map[string]any, key string) bool {
+	value, _ := payload[key].(bool)
+	return value
+}
+
+func paneSweepEndIntent(j Job) (paneSweepEnd, bool) {
+	attempt := viewLedger(j.Events).Attempt
+	for i := len(j.Events) - 1; i >= 0; i-- {
+		ev := j.Events[i]
+		if ev.Kind != paneSweepEndIntentKind || str(ev.Payload, "attempt") != attempt {
+			continue
+		}
+		epoch, _ := number(ev.Payload, "owner_epoch")
+		if uint64(epoch) != j.OwnerEpoch {
+			continue
+		}
+		state, reason := str(ev.Payload, "state"), str(ev.Payload, "reason")
+		if (state != "completed" && state != "lost") || reason == "" {
+			continue
+		}
+		return paneSweepEnd{
+			state: state, reason: reason, taskState: str(ev.Payload, "task_state"),
+			merged: payloadBool(ev.Payload, "merged"), discard: payloadBool(ev.Payload, "discard"),
+			byJob: payloadBool(ev.Payload, "by_job"), due: payloadBool(ev.Payload, "due"),
+			prChecked: payloadBool(ev.Payload, "pr_checked"), taskRebound: payloadBool(ev.Payload, "task_rebound"),
+		}, true
+	}
+	return paneSweepEnd{}, false
+}
+
 // paneSweepTaskEnd judges a task by its category; the explicit state names
 // decide only when the category is absent.
 func paneSweepTaskEnd(t TaskStatus) (paneSweepEnd, bool) {
@@ -435,6 +495,11 @@ type TaskPaneSweeper struct {
 	// (outcome_failed.go).
 	failures        map[string]deferredFailure
 	settledFailures map[string]bool
+	// failureSaveBlocked keeps job-directory expiry from deleting the only
+	// current ledger after a newer joined PR could not replace its snapshot.
+	failureSaveBlocked map[string]bool
+	// saveDeferredFailure is a test seam for the durable pending snapshot write.
+	saveDeferredFailure func(jobs string, d deferredFailure) error
 	// textfileWarned holds the textfile publication failures already warned
 	// about, by reason, so a daemon logs each one once
 	// (publishPaneMetricTextfile).
@@ -1617,7 +1682,24 @@ func (s *TaskPaneSweeper) paneUnlistedHeld(ctx context.Context, a *App, j Job, t
 	if !a.sameJobOwnerEpoch(j) {
 		return paneSweepKept("job_changed")
 	}
-	s.reapSweptPaneHeld(ctx, a, j, j, task, paneSweepJobEnd(j, ""), jobSession{}, false, a.Now())
+	var end paneSweepEnd
+	if paneSweepReplaced(j) {
+		end = paneSweepJobEnd(j, "")
+	} else {
+		var hasIntent bool
+		end, hasIntent = paneSweepEndIntent(j)
+		if !hasIntent {
+			end = paneSweepJobEnd(j, "")
+			if task != "" {
+				if read := s.readTask(ctx, task); read.err == nil {
+					if taskEnd, eligible := paneSweepTaskEnd(read.status); eligible {
+						end = taskEnd
+					}
+				}
+			}
+		}
+	}
+	s.reapSweptPaneHeld(ctx, a, j, j, task, end, jobSession{}, false, a.Now())
 	swept.Reason = SweepPaneGone
 	return paneSweepClose{swept: swept}
 }
@@ -1629,16 +1711,24 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	delete(s.idleSince, key)
 	delete(s.endedSince, key)
 	ctx = withJobEpoch(ctx, j)
-	successor := paneSweepReplacedBy(latest)
-	if successor == "" && !s.closedFailure(ctx, a, latest, task) {
-		// The pane is gone, but the ledger must stay eligible for retry
-		// until its failure obligation is final or durable.
-		return
-	}
-	err := a.markSweptJob(ctx, latest, end.state)
-	if haveSession && !IsJobReassigned(err) {
+	if haveSession {
+		// The pane is already closed; persist its last live usage and skills
+		// even when the pending failure snapshot cannot be saved yet.
 		_ = a.writeJobSession(ctx, latest, session)
 	}
+	successor := paneSweepReplacedBy(latest)
+	if successor == "" {
+		if err := a.recordPaneSweepEndIntent(ctx, latest, end); err != nil {
+			a.warn("pane sweep end intent not recorded: %v", err)
+		}
+		if !s.closedFailure(ctx, a, latest, task) {
+			// The pane is gone, but the ledger and its nonterminal job record
+			// stay eligible for retry until the failure obligation is final or
+			// durable.
+			return
+		}
+	}
+	_ = a.markSweptJob(ctx, latest, end.state)
 	if err := a.releaseQuota(ctx, j); err != nil {
 		a.warn("quota retained: %v", err)
 	}
