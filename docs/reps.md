@@ -70,6 +70,11 @@ A failure row is written only once the job's outcome is final:
 - the joined PR merged: the merged path writes the job's one row, and no
   failure row is written.
 
+The sweep saves a deferred outcome beside the job directory before recording
+`job.reaped`. It retries the saved outcome after a restart or job-directory
+expiry. If the same attempt's ledger is still available, the retry checks for
+a newer joined PR before deciding the outcome.
+
 Every row shares the job's origin id (`panewire-outcome:<job id>`, the same
 derivation as a merged row), so a job has at most one row. hk never replaces a
 row (`PUT /v1/bench/reps` returns 409 `bench_rep_conflict` for a changed body),
