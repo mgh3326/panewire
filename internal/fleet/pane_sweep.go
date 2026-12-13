@@ -1682,25 +1682,19 @@ func (s *TaskPaneSweeper) paneUnlistedHeld(ctx context.Context, a *App, j Job, t
 	if !a.sameJobOwnerEpoch(j) {
 		return paneSweepKept("job_changed")
 	}
-	end, hasIntent := paneSweepEndIntent(j)
-	if !hasIntent {
+	var end paneSweepEnd
+	if paneSweepReplaced(j) {
 		end = paneSweepJobEnd(j, "")
-	}
-	if task != "" {
-		if read := s.readTask(ctx, task); read.err == nil {
-			if taskEnd, eligible := paneSweepTaskEnd(read.status); eligible {
-				end = taskEnd
-			}
-		}
-	}
-	if end.state == "lost" {
-		if store, err := a.jobStore(); err == nil {
-			if record, err := store.Get(ctx, j.ID); err == nil {
-				switch str(record, "state") {
-				case "completed":
-					end.state, end.reason = "completed", "job_completed"
-				case "lost":
-					end.state, end.reason = "lost", "job_lost"
+	} else {
+		var hasIntent bool
+		end, hasIntent = paneSweepEndIntent(j)
+		if !hasIntent {
+			end = paneSweepJobEnd(j, "")
+			if task != "" {
+				if read := s.readTask(ctx, task); read.err == nil {
+					if taskEnd, eligible := paneSweepTaskEnd(read.status); eligible {
+						end = taskEnd
+					}
 				}
 			}
 		}

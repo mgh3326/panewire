@@ -309,6 +309,32 @@ func TestDeferredFailureSaveFailurePreservesSessionAndTaskEnd(t *testing.T) {
 	}
 }
 
+func TestPaneGoneReplacedJobDoesNotTakeSuccessorTaskEnd(t *testing.T) {
+	f, _ := deferredFailureFixture(t)
+	putEvent(t, f.a, "j", "job.replaced", map[string]any{"replaced_by": "successor"})
+	f.tasks["42"] = "done"
+	latest, err := f.a.job("j")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.shut["p-j"] = true
+	taskReads := 0
+	f.sweeper.TaskState = func(context.Context, string) (TaskStatus, error) {
+		taskReads++
+		return TaskStatus{State: "done"}, nil
+	}
+	f.sweeper.paneUnlistedHeld(t.Context(), f.a, latest, "42", SweptPane{Job: "j", Pane: "p-j"}, "pane_unlisted")
+	if taskReads != 0 {
+		t.Fatalf("replaced predecessor read successor's task state %d times", taskReads)
+	}
+	if reaped := f.reaped("j"); reaped == nil || str(reaped, "reason") != "job_replaced" {
+		t.Fatalf("reaped=%v, want job_replaced", reaped)
+	}
+	if state := str(f.store.record(t, "j"), "state"); state == "completed" {
+		t.Fatalf("replaced predecessor took successor task end: state=%s", state)
+	}
+}
+
 func deferredFailureFixture(t *testing.T) (*paneSweepFixture, *hkBenchFake) {
 	t.Helper()
 	fake := &hkBenchFake{}
