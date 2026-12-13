@@ -2761,17 +2761,6 @@
     ],
     "receipt": true
    },
-   "native": {
-    "ok": false,
-    "exit_code": 3,
-    "reason": "quota exhausted window=7d cutoff=99",
-    "provider_id": "devin",
-    "gate_basis": "",
-    "missing_windows": [],
-    "alternatives": [],
-    "receipt": true
-   },
-   "disagreement": "fresh exhausted paid weekly window also refuses SWE-2 free-rung alternatives (hk 7958)",
    "request": {
     "profile": "devin-ds41",
     "role": "implementer",
@@ -2927,6 +2916,105 @@
     "effort": "high",
     "role": "implementer",
     "account_key": "claude:0123456789abcdef"
+   }
+  },
+  {
+   "config": "[pools.grok]\nclass = \"exclude\"\n",
+   "latest": {
+    "observation": {
+     "id": 7,
+     "kind": "auto",
+     "measured_at": "2026-11-07T02:59:00Z",
+     "buckets": [
+      {
+       "window": "7d",
+       "used_pct": 100,
+       "scope": "account",
+       "resets_at": "2026-11-12T03:00:00Z"
+      }
+     ],
+     "free_bucket": {
+      "state": "available"
+     }
+    }
+   },
+   "name": "devin-swe2-paid-exhausted",
+   "now": "2026-11-07T03:00:00Z",
+   "pacelever": {
+    "ok": true,
+    "exit_code": 0,
+    "reason": "available (free): SWE-2 free bucket; account credits do not constrain this rung",
+    "provider_id": "devin",
+    "gate_basis": "free-bucket:swe-2-high",
+    "missing_windows": [],
+    "alternatives": [],
+    "receipt": true
+   },
+   "request": {
+    "profile": "devin-swe2",
+    "effort": "high",
+    "role": "implementer",
+    "account_key": "devin:0123456789abcdef"
+   }
+  },
+  {
+   "catalog_additions": [
+    {
+     "profile": "devin-swe21",
+     "effort": "high",
+     "model_id": "swe-2-1-high",
+     "pool": "devin",
+     "grade": "A+",
+     "gate": "default"
+    }
+   ],
+   "config": "[pools.grok]\nclass = \"exclude\"\n",
+   "disagreement": "SWE-2.1 is admitted on Devin's free bucket with the paid weekly window exhausted.",
+   "latest": {
+    "observation": {
+     "id": 7,
+     "kind": "auto",
+     "measured_at": "2026-11-07T02:59:00Z",
+     "buckets": [
+      {
+       "window": "7d",
+       "used_pct": 100,
+       "scope": "account",
+       "resets_at": "2026-11-12T03:00:00Z"
+      }
+     ],
+     "free_bucket": {
+      "state": "available"
+     }
+    }
+   },
+   "name": "devin-swe21-paid-exhausted",
+   "native": {
+    "ok": true,
+    "exit_code": 0,
+    "provider_id": "devin",
+    "reason": "available (free): SWE-2 free bucket; account credits do not constrain this rung",
+    "gate_basis": "free-bucket:swe-2-1-high"
+   },
+   "now": "2026-11-07T03:00:00Z",
+   "pacelever": {
+    "ok": false,
+    "exit_code": 3,
+    "reason": "quota exhausted window=7d cutoff=99",
+    "provider_id": "devin",
+    "gate_basis": "",
+    "missing_windows": [],
+    "alternatives": [
+     "devin-swe2",
+     "devin-swe2 --effort high"
+    ],
+    "receipt": true
+   },
+   "request": {
+    "profile": "devin-swe21",
+    "effort": "high",
+    "role": "implementer",
+    "account_key": "devin:0123456789abcdef"
    }
   }
  ]
