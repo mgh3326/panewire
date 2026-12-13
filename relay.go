@@ -306,6 +306,17 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 		// relay record agree. The producer's event file keeps the whole text.
 		event.Text, event.Truncated = truncateLaneEventTextAtLimit(event.Text, laneEventTextLimitSink)
 	}
+	routes := loadReportRelayRoutes(h.reportRelayPath)
+	configuredRoute := routes[event.OwnerLane]
+	staleJob := configuredRoute.Job
+	route, target, routed := h.resolveRelayRouteWithRoutes("lane.event", event, routes)
+	if routed && route.jobRecord {
+		h.mu.Lock()
+		if job := h.jobs[route.Job]; job != nil {
+			event.RoutedLane = job.AgentLabel
+		}
+		h.mu.Unlock()
+	}
 	if result, handled := h.receiveInbox("lane.event", &event, sender, hubAgentMachineID(sender), false, ctx); handled {
 		if !result.PersistFailed {
 			h.noteInboxUndeliverable(ctx, event, sender)
@@ -359,10 +370,6 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 	// retires, after the route may be gone (hk 6924). One read of the file serves
 	// both the route and that binding; the binding is written once the row is
 	// persisted, with the receipt time handoffkeep stamps on it (hk 6976 #3).
-	routes := loadReportRelayRoutes(h.reportRelayPath)
-	configuredRoute := routes[event.OwnerLane]
-	staleJob := configuredRoute.Job
-	route, target, routed := h.resolveRelayRouteWithRoutes("lane.event", event, routes)
 	if event.sinkOnly && !route.Sink {
 		h.forgetRelayEvent(key)
 		return relayLaneEventResult{}
@@ -787,6 +794,16 @@ func (h *HubServer) resolveRelayRouteWithRoutes(kind string, event hubJobEventPa
 // h.mu and passes the routes it read once.
 func (h *HubServer) resolveRelayRouteLocked(kind string, event hubJobEventPayload, routes map[string]reportRelayRoute) (reportRelayRoute, *hubAgent, bool) {
 	route, exists := routes[event.OwnerLane]
+	// A lane.event may name the hub job id while its lane route is keyed by
+	// the agent label. Resolve that exact job binding before treating it as an
+	// unknown lane; keep OwnerLane as the original destination for audit.
+	if kind == "lane.event" && !exists {
+		if job := h.jobs[event.OwnerLane]; job != nil && !job.Completed && !job.Orphaned && !h.jobRecordStaleLocked(job, h.now()) && job.Pane != "" {
+			if node := h.nodes[job.Node]; node != nil && node.agent != nil {
+				return reportRelayRoute{Machine: job.Node, Pane: job.Pane, Job: job.JobID, jobRecord: true}, node.agent, true
+			}
+		}
+	}
 	// Escalation, join and revocation are upward reports: they reach the owner
 	// lane's parent, the way a builder's joined reaches its director. job.lost
 	// is an observation for the owner itself and stays on the owner route.

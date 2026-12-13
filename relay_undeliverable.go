@@ -11,7 +11,9 @@ import (
 )
 
 const (
-	relayUndeliverableReason = "job_pane_closed"
+	relayUndeliverableReason    = "job_pane_closed"
+	relayUnregisteredLaneReason = "lane_never_registered"
+	relayUnregisteredLaneGrace  = 30 * time.Second
 )
 
 type endedLaneJob struct {
@@ -212,15 +214,23 @@ func undeliverableNoticeID(lane, eventID string) string {
 
 func (h *HubServer) notifyUndeliverableLaneEvent(ctx context.Context, event hubJobEventPayload, sourceLane string, route reportRelayRoute, ended endedLaneJob) bool {
 	senderLane := sourceLane
-	ownerLane := ended.job.OwnerLane
+	ownerLane := ""
+	if ended.job != nil {
+		ownerLane = ended.job.OwnerLane
+	}
 	if senderLane == "" && ownerLane == "" {
 		return true
 	}
-	successor := h.undeliverableSuccessor(ctx, ended.job, route)
-	if successor == "" {
-		successor = "none"
+	text := ""
+	if ended.job == nil {
+		text = "[panewire] undeliverable: " + event.EventID + " to " + event.OwnerLane + " — no lane route was registered within " + relayUnregisteredLaneGrace.String() + ""
+	} else {
+		successor := h.undeliverableSuccessor(ctx, ended.job, route)
+		if successor == "" {
+			successor = "none"
+		}
+		text = "[panewire] undeliverable: " + event.EventID + " to " + event.OwnerLane + " — the job's pane was observed gone at " + ended.closed.Format(time.RFC3339) + " (" + ended.reason + "); successor: " + successor
 	}
-	text := "[panewire] undeliverable: " + event.EventID + " to " + event.OwnerLane + " — the job's pane was observed gone at " + ended.closed.Format(time.RFC3339) + " (" + ended.reason + "); successor: " + successor
 	lanes := []string{senderLane}
 	if ownerLane != "" && ownerLane != senderLane {
 		lanes = append(lanes, ownerLane)
@@ -239,7 +249,9 @@ func (h *HubServer) notifyUndeliverableLaneEvent(ctx context.Context, event hubJ
 			Text:       text,
 			Host:       "hub",
 			Epoch:      1,
-			Notice:     ownerNoticeFor(ended.job.JobID, "undeliverable", false),
+		}
+		if ended.job != nil {
+			notice.Notice = ownerNoticeFor(ended.job.JobID, "undeliverable", false)
 		}
 		result := h.relayLaneEventContext(ctx, notice, nil)
 		if result.PersistFailed {
@@ -255,7 +267,19 @@ func (h *HubServer) declareUndeliverable(key string, event hubJobEventPayload, c
 	}
 	ended, ok := h.undeliverableLaneJob(event.OwnerLane, configuredRoute)
 	if !ok {
-		return false
+		if h.inbox == nil || configuredRoute.Machine != "" || configuredRoute.Pane != "" || !h.laneWasNeverRegistered(event.OwnerLane) {
+			return false
+		}
+		created, found, err := h.inbox.store.eventCreatedAt(key)
+		if err != nil || !found || h.now().Sub(created) < relayUnregisteredLaneGrace {
+			return false
+		}
+		ended = endedLaneJob{closed: h.now().UTC(), reason: relayUnregisteredLaneReason}
+		changed, err := h.inbox.store.declareUndeliverable(key, "unregistered:"+event.OwnerLane, ended.closed, ended.reason, event.SourceLane, "", 0, event.DeliveryClass == "inbox", h.now().UTC())
+		if err != nil {
+			h.logger.Warn("undeliverable disposition was not recorded")
+		}
+		return changed
 	}
 	if h.inbox == nil {
 		// Without an inbox row there is nowhere to persist the disposition.
@@ -277,6 +301,20 @@ func (h *HubServer) declareUndeliverable(key string, event hubJobEventPayload, c
 		h.logger.Warn("undeliverable disposition was not recorded")
 	}
 	return changed
+}
+
+func (h *HubServer) laneWasNeverRegistered(lane string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.jobs[lane] != nil {
+		return false
+	}
+	for _, job := range h.jobs {
+		if job.AgentLabel == lane {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *HubServer) retryUndeliverableInboxNotices(ctx context.Context) {
@@ -309,7 +347,10 @@ func (h *HubServer) retryUndeliverableInboxNotices(ctx context.Context) {
 		return
 	}
 	for _, item := range pending {
-		endedJob := &hubJobRecord{HubActiveJob: HubActiveJob{JobID: item.jobID, OwnerLane: item.ownerLane}}
+		var endedJob *hubJobRecord
+		if item.reason != relayUnregisteredLaneReason {
+			endedJob = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: item.jobID, OwnerLane: item.ownerLane}}
+		}
 		ended := endedLaneJob{job: endedJob, closed: item.closed, reason: item.reason}
 		route := routes[item.event.OwnerLane]
 		if !item.noticesFiled {
