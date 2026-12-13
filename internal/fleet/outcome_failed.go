@@ -3,24 +3,15 @@ package fleet
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"os"
 	"strings"
 	"time"
 )
 
-// Failure reps (docs/reps.md §Automatic outcomes). A job's failure row is
-// written only once its outcome is final:
-//   - it joined no PR, or
-//   - its joined PR is closed unmerged.
-//
-// While the joined PR is open, or its state cannot be read, nothing is written
-// and the job is retried later. A merged PR is left to the merged path, which
-// writes the job's one row. Every row shares the job's origin id, so a job has
-// at most one row, and a row that already exists is kept.
-
-// recordFailedOutcome writes the job's failure rep when its outcome is final.
-// final is false while the joined PR is open or unknown: the caller keeps the
-// job and asks again. A merged PR is final too, since the merged path writes
-// that row. prs reads the task's PRs; nil means an unknown state.
+// recordFailedOutcome writes the job's failure rep when its outcome is final
+// (docs/reps.md). While PR state is open or unknown, the sweep retries. A
+// merged change suppresses the failure row.
 func (a *App) recordFailedOutcome(ctx context.Context, j Job, task, ended string, prs PRReader) (bool, error) {
 	if task == "" || outcomeExcluded(j) {
 		return true, nil
@@ -78,13 +69,9 @@ func (a *App) recordFailedOutcome(ctx context.Context, j Job, task, ended string
 	return true, nil
 }
 
-// jobPRState is the state of the PR the job joined: "none" when it joined none,
-// else "merged", "open", "closed" (closed unmerged), or "unknown" when the task's
-// PR list does not show it or cannot be read.
+// jobPRState checks the joined PR when one was recorded. Otherwise a linked
+// task PR is enough to defer failure, but does not identify the author job.
 func jobPRState(ctx context.Context, j Job, task string, prs PRReader) (string, error) {
-	if !jobHasJoinedPR(j) {
-		return "none", nil
-	}
 	if prs == nil {
 		return "unknown", nil
 	}
@@ -93,9 +80,10 @@ func jobPRState(ctx context.Context, j Job, task string, prs PRReader) (string, 
 		return "", err
 	}
 	pr, head := joinedPR(j)
-	state := "unknown"
+	joined := pr != "" || head != ""
+	state := "none"
 	for _, change := range changes {
-		if !jobChangeMatches(change, pr, head) {
+		if joined && !jobChangeMatches(change, pr, head) {
 			continue
 		}
 		switch strings.ToLower(change.State) {
@@ -103,11 +91,18 @@ func jobPRState(ctx context.Context, j Job, task string, prs PRReader) (string, 
 			return "merged", nil
 		case "open":
 			state = "open"
-		default:
-			if state != "open" {
+		case "closed":
+			if state == "none" {
 				state = "closed"
 			}
+		default:
+			if state != "open" {
+				state = "unknown"
+			}
 		}
+	}
+	if joined && state == "none" {
+		return "unknown", nil
 	}
 	return state, nil
 }
@@ -157,80 +152,87 @@ func failedEndOf(j Job) string {
 	return ""
 }
 
-// deferredFailure is a failure rep the sweep still owes: the job, its task, and
-// the ended reason it will be written with.
-type deferredFailure struct {
-	job   Job
-	task  string
-	ended string
-}
-
-// closedFailure is the failure rep for a job the pane sweep just closed. A job
-// its owner superseded gets one. A completed job with no PR of its own is a
-// success and gets none. Any other closed job is reaped.
-func (s *TaskPaneSweeper) closedFailure(ctx context.Context, a *App, j Job, task string) {
+// closedFailure settles or saves the failure obligation before job.reaped can
+// make the job ineligible for a later pass.
+func (s *TaskPaneSweeper) closedFailure(ctx context.Context, a *App, j Job, task string) bool {
 	ended := "reaped"
 	switch {
 	case j.Outcome == "superseded":
 		ended = "superseded"
 	case jobCompleted(j) && !jobHasJoinedPR(j):
-		return
+		return true
 	}
-	s.attemptFailure(ctx, a, deferredFailure{job: j, task: task, ended: ended})
+	return s.attemptFailure(ctx, a, newDeferredFailure(j, task, ended))
 }
 
 // observeFailure takes a live job that already ended as escalated or lost, so
-// the sweep owes its failure rep until it is final. The escalate and lost sites
-// may run in another process, so the sweep is the one place that sees them all.
+// the sweep owes its failure rep until it is final.
 func (s *TaskPaneSweeper) observeFailure(ctx context.Context, a *App, j Job, task string) {
 	ended := failedEndOf(j)
 	if ended == "" || task == "" {
 		return
 	}
-	if _, pending := s.failures[j.ID]; pending {
-		return
+	if _, pending := s.failures[j.ID]; !pending {
+		s.attemptFailure(ctx, a, newDeferredFailure(j, task, ended))
 	}
-	s.attemptFailure(ctx, a, deferredFailure{job: j, task: task, ended: ended})
 }
 
-// retryDeferredFailures asks again for every failure rep still open. It runs
-// first in each pass, so a job whose PR closed is written even when its pane is
-// already gone.
-func (s *TaskPaneSweeper) retryDeferredFailures(ctx context.Context, a *App) {
-	for _, d := range s.failures {
+// retryDeferredFailures runs independently of pane candidacy and falls back
+// to the saved snapshot once the local ledger is gone.
+func (s *TaskPaneSweeper) retryDeferredFailures(ctx context.Context, a *App, entries []os.DirEntry) {
+	s.loadDeferredFailures(a, entries)
+	for id, d := range s.failures {
+		if s.settledFailures[id] {
+			s.finishFailure(a, d)
+			continue
+		}
+		current, err := a.job(id)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.info("failure rep deferred", "job", id, "reason", "job_unreadable")
+			continue
+		}
+		if err == nil && current.OwnerEpoch == d.Job.OwnerEpoch && viewLedger(current.Events).Attempt == d.Attempt {
+			oldPR, oldHead := joinedPR(d.Job)
+			pr, head := joinedPR(current)
+			if pr != oldPR || head != oldHead {
+				d = newDeferredFailure(current, d.Task, d.Ended)
+				if !s.keepFailure(a, d) {
+					continue
+				}
+				d = s.failures[id]
+			}
+		}
 		s.attemptFailure(ctx, a, d)
 	}
 }
 
-// attemptFailure writes the rep when it is final, and otherwise keeps it for
-// the next pass. A settled job is never written again by the sweep.
-func (s *TaskPaneSweeper) attemptFailure(ctx context.Context, a *App, d deferredFailure) {
-	id := d.job.ID
-	if s.settledFailures[id] {
-		delete(s.failures, id)
-		return
+// attemptFailure returns true when the outcome is final or the obligation is
+// durable, so the sweep can record job.reaped.
+func (s *TaskPaneSweeper) attemptFailure(ctx context.Context, a *App, d deferredFailure) bool {
+	id := d.Job.ID
+	if s.settledFailures[id] || d.Task == "" || outcomeExcluded(d.Job) {
+		return true
 	}
-	final, err := a.recordFailedOutcome(ctx, d.job, d.task, d.ended, s.PR)
+	previous, pending := s.failures[id]
+	final, err := a.recordFailedOutcome(ctx, d.Job, d.Task, d.Ended, s.PR)
 	switch {
 	case err != nil:
 		s.info("failure rep not recorded", "job", id, "reason", err.Error())
-		s.keepFailure(d)
 	case final:
 		if s.settledFailures == nil {
 			s.settledFailures = map[string]bool{}
 		}
 		s.settledFailures[id] = true
-		delete(s.failures, id)
+		if pending {
+			s.finishFailure(a, previous)
+		}
+		return true
 	default:
-		s.keepFailure(d)
+		if !pending {
+			s.info("failure rep deferred", "job", id, "task", d.Task, "reason", "pr_open_or_unknown")
+		}
 	}
-}
-
-func (s *TaskPaneSweeper) keepFailure(d deferredFailure) {
-	if s.failures == nil {
-		s.failures = map[string]deferredFailure{}
-	}
-	s.failures[d.job.ID] = d
+	return s.keepFailure(a, d)
 }
 
 // recordLostFailure writes the failure rep for a job the watcher ended as lost

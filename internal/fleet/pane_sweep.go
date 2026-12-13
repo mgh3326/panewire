@@ -430,8 +430,8 @@ type TaskPaneSweeper struct {
 	// endedSince is the first pass each pane's end held: the close deadline of
 	// an end the job record does not date (a task-derived end) starts there.
 	endedSince map[string]time.Time
-	// failures holds the failure reps the sweep still owes (their joined PR is
-	// open or unread); settledFailures holds the jobs whose rep is final
+	// failures caches the pending outcome files. settledFailures holds the jobs
+	// whose outcome is final
 	// (outcome_failed.go).
 	failures        map[string]deferredFailure
 	settledFailures map[string]bool
@@ -555,8 +555,6 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	// Before any early return: a duplicate label refuses spawns whether or not
 	// a pane is due.
 	s.reportWorkspaceDuplicates(ctx, a)
-	s.retryDeferredFailures(ctx, a)
-	s.expireEndedJobDirs(ctx, a)
 	entries, err := os.ReadDir(a.Jobs)
 	if errors.Is(err, os.ErrNotExist) {
 		clear(s.idleSince)
@@ -565,6 +563,8 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	if err != nil {
 		return nil, err
 	}
+	s.retryDeferredFailures(ctx, a, entries)
+	s.expireEndedJobDirs(ctx, a)
 	now := a.Now()
 	var candidates, abandoned, all []Job
 	unreadable := ""
@@ -1503,7 +1503,7 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 		return paneSweepKept("job_changed")
 	}
 	if reason := paneOwnershipProof(current, fresh); reason != "" {
-		return s.paneUnlistedHeld(ctx, a, current, swept, reason)
+		return s.paneUnlistedHeld(ctx, a, current, task, swept, reason)
 	}
 	// The session must be read before the close removes the live reference;
 	// it can take time, so the final pane proof follows it.
@@ -1513,7 +1513,7 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 		return paneSweepKept("herdr_unreadable")
 	}
 	if reason := paneOwnershipProof(current, fresh); reason != "" {
-		return s.paneUnlistedHeld(ctx, a, current, swept, reason)
+		return s.paneUnlistedHeld(ctx, a, current, task, swept, reason)
 	}
 	if !a.sameJobOwnerEpoch(current) {
 		return paneSweepKept("job_changed")
@@ -1598,10 +1598,10 @@ func (s *TaskPaneSweeper) paneUnlisted(ctx context.Context, a *App, j Job, task 
 	if proof := paneOwnershipProof(current, agents); proof != "pane_unlisted" {
 		return paneSweepKept("job_changed")
 	}
-	return s.paneUnlistedHeld(ctx, a, current, swept, reason)
+	return s.paneUnlistedHeld(ctx, a, current, task, swept, reason)
 }
 
-func (s *TaskPaneSweeper) paneUnlistedHeld(ctx context.Context, a *App, j Job, swept SweptPane, reason string) paneSweepClose {
+func (s *TaskPaneSweeper) paneUnlistedHeld(ctx context.Context, a *App, j Job, task string, swept SweptPane, reason string) paneSweepClose {
 	if reason != "pane_unlisted" {
 		return paneSweepUnproven(reason)
 	}
@@ -1617,7 +1617,7 @@ func (s *TaskPaneSweeper) paneUnlistedHeld(ctx context.Context, a *App, j Job, s
 	if !a.sameJobOwnerEpoch(j) {
 		return paneSweepKept("job_changed")
 	}
-	s.reapSweptPaneHeld(ctx, a, j, j, "", paneSweepJobEnd(j, ""), jobSession{}, false, a.Now())
+	s.reapSweptPaneHeld(ctx, a, j, j, task, paneSweepJobEnd(j, ""), jobSession{}, false, a.Now())
 	swept.Reason = SweepPaneGone
 	return paneSweepClose{swept: swept}
 }
@@ -1629,6 +1629,12 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	delete(s.idleSince, key)
 	delete(s.endedSince, key)
 	ctx = withJobEpoch(ctx, j)
+	successor := paneSweepReplacedBy(latest)
+	if successor == "" && !s.closedFailure(ctx, a, latest, task) {
+		// The pane is gone, but the ledger must stay eligible for retry
+		// until its failure obligation is final or durable.
+		return
+	}
 	err := a.markSweptJob(ctx, latest, end.state)
 	if haveSession && !IsJobReassigned(err) {
 		_ = a.writeJobSession(ctx, latest, session)
@@ -1648,7 +1654,7 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 		// expireEndedJobDirs makes the attempt on this pass and later ones.
 		s.queueEndedJobDir(j.ID, a.Now())
 	}
-	if successor := paneSweepReplacedBy(latest); successor != "" {
+	if successor != "" {
 		// The successor owns the worktree, the PR and the task: none of them
 		// is removed or written to here, and the owner hears once.
 		s.info("task worktree kept", "job", latest.ID, "reason", "replaced")
@@ -1659,7 +1665,6 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	// before its worktree goes (sweep_handover_ref.go, hk 5870).
 	s.releaseHandoverRefs(ctx, a, str(latest.Receipt, "cwd"), end)
 	s.sweepWorktree(ctx, a, latest, end)
-	s.closedFailure(ctx, a, j, task)
 }
 
 // announceReplacedClose tells the job's owner lane, with one info line keyed
