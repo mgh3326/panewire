@@ -80,6 +80,16 @@ func (h *HubServer) undeliverableLaneJob(lane string, route reportRelayRoute) (e
 		}
 		return endedLaneJob{job: bound, closed: gone, reason: reason}, true
 	}
+	if bound := h.jobs[lane]; bound != nil {
+		if !bound.Completed || bound.Orphaned {
+			return endedLaneJob{}, false
+		}
+		gone, reason, ok := h.jobPaneGoneLocked(bound)
+		if !ok {
+			return endedLaneJob{}, false
+		}
+		return endedLaneJob{job: bound, closed: gone, reason: reason}, true
+	}
 	var found []*hubJobRecord
 	for _, job := range h.jobs {
 		if job.AgentLabel == lane {
@@ -270,12 +280,26 @@ func (h *HubServer) declareUndeliverable(key string, event hubJobEventPayload, c
 		if h.inbox == nil || configuredRoute.Machine != "" || configuredRoute.Pane != "" || !h.laneWasNeverRegistered(event.OwnerLane) {
 			return false
 		}
+		if h.inbox.policy.inboxOnlyClass(event.OwnerLane, h.now()) != "" {
+			return false
+		}
+		routes, routesAvailable := loadReportRelayRoutesForBounce(h.reportRelayPath)
+		if !routesAvailable {
+			return false
+		}
+		if _, exists := routes[event.OwnerLane]; exists {
+			return false
+		}
 		created, found, err := h.inbox.store.eventCreatedAt(key)
 		if err != nil || !found || h.now().Sub(created) < relayUnregisteredLaneGrace {
 			return false
 		}
 		ended = endedLaneJob{closed: h.now().UTC(), reason: relayUnregisteredLaneReason}
-		changed, err := h.inbox.store.declareUndeliverable(key, "unregistered:"+event.OwnerLane, ended.closed, ended.reason, event.SourceLane, "", 0, event.DeliveryClass == "inbox", h.now().UTC())
+		relayID := int64(0)
+		if len(stored) > 0 {
+			relayID = stored[0].ID
+		}
+		changed, err := h.inbox.store.declareUndeliverable(key, "unregistered:"+event.OwnerLane, ended.closed, ended.reason, event.SourceLane, "", relayID, event.DeliveryClass == "inbox", h.now().UTC())
 		if err != nil {
 			h.logger.Warn("undeliverable disposition was not recorded")
 		}

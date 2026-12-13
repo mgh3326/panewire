@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -117,5 +118,110 @@ func TestLaneRegistersInsideUnroutedGraceAndReceivesEvent_hk8956(t *testing.T) {
 	}
 	if len(undeliverableNoticeRows(t, h, "lane-sender")) != 0 {
 		t.Fatal("event was bounced despite registration inside the window")
+	}
+}
+
+func TestJobIDRewriteUsesEffectiveInboxLane_hk8956(t *testing.T) {
+	h, _, now := deliveryStageHub(t)
+	target := &hubAgent{machineID: "node-b", relays: make(chan hubRelayInjectEvent, 4), persisted: make(chan hubRelayPersistedEvent, 4)}
+	sender := &hubAgent{machineID: "node-a", relays: make(chan hubRelayInjectEvent, 4), persisted: make(chan hubRelayPersistedEvent, 4)}
+	h.mu.Lock()
+	h.nodes = map[string]*hubNodeRecord{
+		"node-a": {machineID: "node-a", agent: sender, state: "connected"},
+		"node-b": {machineID: "node-b", agent: target, state: "connected"},
+	}
+	h.jobs["job-inbox"] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: "job-inbox", AgentLabel: "lane-design", Pane: "design-pane"}, Node: "node-b"}
+	h.mu.Unlock()
+	h.inbox.policy.legacy = false
+	h.inbox.policy.Relay.DesignLanes = []string{"lane-design"}
+	event := hubJobEventPayload{JobID: laneEventTransportID("job-inbox", "ev-inbox"), Epoch: 1, OwnerLane: "job-inbox", EventID: "ev-inbox", NotifyType: "info", Text: "review requested", PaneID: "source-pane"}
+	if result := h.relayLaneEvent(event, sender); result.PersistFailed {
+		t.Fatalf("relay result=%+v", result)
+	}
+	var lane, class string
+	if err := h.inbox.store.db.QueryRow(`SELECT lane,class FROM lane_inbox WHERE event_id=?`, event.EventID).Scan(&lane, &class); err != nil {
+		t.Fatal(err)
+	}
+	if lane != "lane-design" || class != "inbox" || len(target.relays) != 0 {
+		t.Fatalf("inbox lane/class=%q/%q pane directives=%d", lane, class, len(target.relays))
+	}
+	unknownDesignEvent := hubJobEventPayload{JobID: laneEventTransportID("lane-design", "ev-design-inbox"), Epoch: 1, OwnerLane: "lane-design", EventID: "ev-design-inbox", NotifyType: "info", Text: "design inbox item", PaneID: "source-pane"}
+	if result := h.relayLaneEvent(unknownDesignEvent, sender); result.PersistFailed {
+		t.Fatalf("design inbox relay=%+v", result)
+	}
+	*now = now.Add(relayUnregisteredLaneGrace + time.Second)
+	h.retryUndeliverableInboxNotices(t.Context())
+	for _, item := range []hubJobEventPayload{event, unknownDesignEvent} {
+		settled, _, err := h.inbox.store.undeliverable(relayEventDedupeKey("lane.event", item))
+		if err != nil || settled {
+			t.Fatalf("inbox-only %s became undeliverable=%t err=%v", item.EventID, settled, err)
+		}
+	}
+}
+
+func TestEndedJobIdLaneGetsExistingUndeliverableDisposition_hk8956(t *testing.T) {
+	h, server, _ := deliveryStageHub(t)
+	closedAt := h.now().Add(-time.Minute)
+	h.mu.Lock()
+	h.jobs["job-ended-id"] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: "job-ended-id", AgentLabel: "lane-ended", OwnerLane: "lane-owner", Pane: "ended-pane", LastEventKind: "job.completed"}, Node: "node-b", Completed: true, PaneGone: true, PaneGoneAt: closedAt, PaneGoneReason: "job_completed"}
+	h.mu.Unlock()
+	sender := &hubAgent{machineID: "node-a", relays: make(chan hubRelayInjectEvent, 8), persisted: make(chan hubRelayPersistedEvent, 8)}
+	h.mu.Lock()
+	h.jobs["job-sender"] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: "job-sender", AgentLabel: "lane-sender", Pane: "source-pane"}, Node: "node-a"}
+	h.nodes["node-a"] = &hubNodeRecord{machineID: "node-a", agent: sender, state: "connected"}
+	h.mu.Unlock()
+	event := hubJobEventPayload{JobID: laneEventTransportID("job-ended-id", "ev-ended-id"), Epoch: 1, OwnerLane: "job-ended-id", EventID: "ev-ended-id", Text: "review requested", PaneID: "source-pane"}
+	if result := h.relayLaneEvent(event, sender); result.PersistFailed {
+		t.Fatalf("relay result=%+v", result)
+	}
+	state := deliveryState(t, server, pw2Caller{"node-a", "node-a", ackStateNodeAToken}, event.EventID)
+	if state["stage"] != laneInboxStageUndeliverable || state["reason"] != relayUndeliverableReason {
+		t.Fatalf("ended job-ID stage/reason=%v/%v", state["stage"], state["reason"])
+	}
+	if got := len(undeliverableNoticeRows(t, h, "lane-sender")); got != 1 {
+		t.Fatalf("sender bounce count=%d, want one", got)
+	}
+}
+
+func TestUnknownLaneBounceWaitsForAvailableRouteFile_hk8956(t *testing.T) {
+	h, server, now := deliveryStageHub(t)
+	sender := &hubAgent{machineID: "node-a", relays: make(chan hubRelayInjectEvent, 4), persisted: make(chan hubRelayPersistedEvent, 4)}
+	event := hubJobEventPayload{JobID: laneEventTransportID("missing-lane", "ev-file-error"), Epoch: 1, OwnerLane: "missing-lane", EventID: "ev-file-error", Text: "review requested", PaneID: "source-pane"}
+	if result := h.relayLaneEvent(event, sender); result.PersistFailed {
+		t.Fatalf("initial relay=%+v", result)
+	}
+	*now = now.Add(relayUnregisteredLaneGrace + time.Second)
+	h.reportRelayPath = filepath.Join(t.TempDir(), "temporarily-unavailable-lanes.json")
+	h.retryUndeliverableInboxNotices(t.Context())
+	state := deliveryState(t, server, pw2Caller{"node-a", "node-a", ackStateNodeAToken}, event.EventID)
+	if state["stage"] != laneInboxStageQueued {
+		t.Fatalf("missing route file settled event: stage=%v", state["stage"])
+	}
+	h.reportRelayPath = r20LanesFile(t, `{"lanes":{}}`)
+	h.retryUndeliverableInboxNotices(t.Context())
+	state = deliveryState(t, server, pw2Caller{"node-a", "node-a", ackStateNodeAToken}, event.EventID)
+	if state["stage"] != laneInboxStageUndeliverable {
+		t.Fatalf("confirmed missing lane stage=%v, want undeliverable", state["stage"])
+	}
+}
+
+func TestUnknownLaneDispositionKeepsKnownRelayID_hk8956(t *testing.T) {
+	h, _, now := deliveryStageHub(t)
+	event := hubJobEventPayload{JobID: laneEventTransportID("missing-lane", "ev-relay-id"), Epoch: 1, OwnerLane: "missing-lane", EventID: "ev-relay-id", Text: "review requested"}
+	key := relayEventDedupeKey("lane.event", event)
+	if _, err := h.inbox.store.putFrom("node-a", key, event.OwnerLane, "lane.event", "interrupt", event, h.now(), 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(relayUnregisteredLaneGrace + time.Second)
+	stored := handoffkeepRelayEvent{ID: 739, Kind: "lane.event", EventID: event.EventID, OwnerLane: event.OwnerLane}
+	if !h.declareUndeliverable(key, event, reportRelayRoute{}, stored) {
+		t.Fatal("undeliverable disposition was not recorded")
+	}
+	var relayID, noRelay, retired int
+	if err := h.inbox.store.db.QueryRow(`SELECT relay_id,undeliverable_no_relay,undeliverable_relay_retired FROM lane_inbox WHERE event_id=?`, event.EventID).Scan(&relayID, &noRelay, &retired); err != nil {
+		t.Fatal(err)
+	}
+	if relayID != int(stored.ID) || noRelay != 0 || retired != 0 {
+		t.Fatalf("relay_id/no_relay/retired=%d/%d/%d", relayID, noRelay, retired)
 	}
 }

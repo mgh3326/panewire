@@ -181,6 +181,9 @@ func (h *HubServer) prepareInbox() {
 
 func (h *HubServer) receivingLane(kind string, e hubJobEventPayload) string {
 	lane := e.OwnerLane
+	if kind == "lane.event" && e.RoutedLane != "" {
+		lane = e.RoutedLane
+	}
 	if kind == "job.escalate" || kind == "job.joined" || kind == "job.revoked" {
 		if r, ok := loadReportRelayRoutes(h.reportRelayPath)[lane]; ok && r.Parent != "" {
 			lane = r.Parent

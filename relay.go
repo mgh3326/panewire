@@ -104,6 +104,20 @@ func loadReportRelayRoutesResult(path string) (map[string]reportRelayRoute, erro
 	return parseReportRelayRoutes(b)
 }
 
+// loadReportRelayRoutesForBounce distinguishes a valid, confirmed missing
+// lane entry from a best-effort empty result caused by an unavailable file.
+func loadReportRelayRoutesForBounce(path string) (map[string]reportRelayRoute, bool) {
+	if path == "" {
+		return nil, false
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) > lanesFileMaxBytes {
+		return nil, false
+	}
+	routes, err := parseReportRelayRoutes(b)
+	return routes, err == nil
+}
+
 func parseReportRelayRoutes(b []byte) (map[string]reportRelayRoute, error) {
 	var routes reportRelayRoutes
 	if err := json.Unmarshal(b, &routes); err != nil {
@@ -1557,6 +1571,9 @@ func (h *HubServer) replayRelayEventCollecting(record handoffkeepRelayEvent, sou
 		return
 	}
 	event := relayEventFromRecord(record)
+	if record.Kind == "lane.event" {
+		event = h.withLaneInboxID(event)
+	}
 	managed, heldForIdle := h.relayRetryOwner(relayEventDedupeKey(record.Kind, event), record.ID)
 	if managed && h.replayDefersUnconfirmedBatch(record) {
 		return
