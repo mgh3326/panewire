@@ -13,13 +13,14 @@ import (
 )
 
 type pwScenario struct {
-	Name    string                     `json:"name"`
-	Now     time.Time                  `json:"now"`
-	Request map[string]string          `json:"request"`
-	Config  string                     `json:"config"`
-	Catalog []map[string]any           `json:"catalog"`
-	Latest  SharedLatest               `json:"latest"`
-	Rest    map[string]json.RawMessage `json:"-"`
+	Name             string                     `json:"name"`
+	Now              time.Time                  `json:"now"`
+	Request          map[string]string          `json:"request"`
+	Config           string                     `json:"config"`
+	Catalog          []map[string]any           `json:"catalog"`
+	CatalogAdditions []map[string]any           `json:"catalog_additions"`
+	Latest           SharedLatest               `json:"latest"`
+	Rest             map[string]json.RawMessage `json:"-"`
 }
 
 type pwVerdict struct {
@@ -44,7 +45,7 @@ func pwGate(t *testing.T, s pwScenario) pwVerdict {
 	if err != nil {
 		t.Fatalf("%s: config: %v", s.Name, err)
 	}
-	rows, err := decodeCatalog(s.Catalog)
+	rows, err := decodeCatalog(append(s.Catalog, s.CatalogAdditions...))
 	if err != nil {
 		t.Fatalf("%s: catalog: %v", s.Name, err)
 	}

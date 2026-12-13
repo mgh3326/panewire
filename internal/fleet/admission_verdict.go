@@ -599,17 +599,20 @@ func (in admissionInputs) judge(req admissionRequest) admissionVerdict {
 // free-bucket decision unchanged.
 const devinFreeRungPaidWindow = "7d"
 
-// devinFreeRungs maps each SWE-2 profile to the free bucket it draws on.
+// devinFreeRungs maps each SWE-2 and SWE-2.1 profile to the free bucket it draws on.
 var devinFreeRungs = map[string]string{
 	"devin-swe2":              "swe-2-high",
 	"devin-swe2-medium":       "swe-2-medium",
 	"devin-swe2-max":          "swe-2-max",
+	"devin-swe21-medium":      "swe-2-1-medium",
+	"devin-swe21":             "swe-2-1-high",
+	"devin-swe21-max":         "swe-2-1-max",
 	"devin-swe2-flash":        "swe-2-flash-high",
 	"devin-swe2-flash-medium": "swe-2-flash-medium",
 	"devin-swe2-flash-max":    "swe-2-flash-max",
 }
 
-// IsFreeRung reports whether profile is a free-tier rung (a SWE-2 profile of
+// IsFreeRung reports whether profile is a free-tier rung (a SWE-2 or SWE-2.1 profile of
 // devinFreeRungs): it draws on the pool's free bucket, not its paid windows.
 func IsFreeRung(profile string) bool {
 	_, free := devinFreeRungs[profile]

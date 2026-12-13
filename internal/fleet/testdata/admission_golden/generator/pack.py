@@ -2,9 +2,12 @@
 import json, sys
 d = json.load(open(sys.argv[1]))
 catalog = d[0]["catalog"]
-assert all(s["catalog"] == catalog for s in d)
 for s in d:
+    assert s["catalog"][:len(catalog)] == catalog
+    additions = s["catalog"][len(catalog):]
     del s["catalog"]
+    if additions:
+        s["catalog_additions"] = additions
     p = s["pacelever"]
     for k in ("missing_windows", "alternatives"):
         if p[k] is None: del p[k]

@@ -603,11 +603,11 @@ exit 2. The list is initiator-local and is not sent to a delegated host.
 `--exclude-pool P[,P]` removes the named quota pools from automatic selection
 for this one request (`claude`, `codex`, `devin`, ... as the catalog names
 them). `devin-free` is the reserved free-band key, not a catalog pool: it
-excludes the SWE-2 free rungs (`devin-swe2*`, [placement](placement.md#pool-concurrency-cap))
+excludes the SWE-2 and SWE-2.1 free rungs (`devinFreeRungs`, [placement](placement.md#pool-concurrency-cap))
 and leaves the paid devin rungs eligible, so a replacement for a
 `quota_stop pool=devin-free` never takes another free rung of the same account.
 `devin-paid` is the reserved paid-band key: it excludes the devin rungs that
-spend the account's paid window and leaves the SWE-2 free rungs eligible, so a
+spend the account's paid window and leaves the SWE-2 and SWE-2.1 free rungs eligible, so a
 replacement for a `quota_stop pool=devin` stays off the spent window without
 losing the free band. The hub takes the band from the stop's own pool in the
 `job.lost` payload; a job's record `pool` is its launch pool, which reads
@@ -814,8 +814,8 @@ below overrides the URL.
 | `gate` | `"native"` | 폐기 키입니다. 남아 있으면 경고 후 native verdict를 사용합니다. `"native"` 이외의 값은 설정 오류입니다. |
 | `launch` | `"native"` | 폐기 키입니다. 남아 있으면 경고 후 native catalog lookup을 사용합니다. `"native"` 이외의 값은 설정 오류입니다. |
 | `pool_fresh_ttl_s` | unset | Optional pool → seconds table (`[quota.pool_fresh_ttl_s]`, nonnegative integers) that overrides `fresh_ttl_s` for one pool. |
-| `pool_max_concurrent` | unset | Optional pool → positive integer table (`pool_max_concurrent = { "openai-api" = 2 }`; pool name as in the catalog's `pool` column) that caps live spawns on a pool fleet-wide: hub spawns and direct `panewire spawn` jobs on a node both count. A candidate whose pool is at its cap is dropped `pool_at_cap` and selection moves to the next pool; a spawn never waits for a slot. A pool not named has no cap. Read at each placement. A value that is not a positive integer is refused at config load with the key named (`quota.pool_max_concurrent.openai-api must be a positive integer`). When the live count cannot be read from the hub the cap does not apply and the reason is logged. The reserved key `devin-free` caps only the SWE-2 free rungs (`devin-swe2`, `devin-swe2-medium`, `devin-swe2-max`, `devin-swe2-flash`, `devin-swe2-flash-medium`, `devin-swe2-flash-max`) by their live spawns: those rungs draw on Devin's free-model quota while paid `devin-ds41` draws on the account's paid window, so capping them must not cap paid devin. `devin` stays a whole-pool cap; when both keys are set a free rung must pass both. How the count is made and the refusal text: [placement](placement.md#pool-concurrency-cap). |
-| `free_band_per_account` | `1` | Integer from 1 to 8: the concurrent SWE-2 free-band launches one Devin account holds. The next launch on a full account is dropped `pool_at_cap` (`cap` `devin-free`) and selection moves to another pool. The absent default `1` is the hk 4765 behaviour: a second launch on one account is dropped. Set to `2` to admit a second launch and drop a third (decision 427, the routing policy's test of the free band). A value that is not an integer from 1 to 8 is refused at config load with the key named (`quota.free_band_per_account must be an integer from 1 to 8`). Read at each placement: the next hub placement builds its App from the config file, so a change takes effect with no hub restart. The drops the key causes are counted per day in the daily loops row's `selection_drops` group ([loops](loops.md#daily-row)). Band order and the young-window rule are unchanged. [placement](placement.md#pool-concurrency-cap). |
+| `pool_max_concurrent` | unset | Optional pool → positive integer table (`pool_max_concurrent = { "openai-api" = 2 }`; pool name as in the catalog's `pool` column) that caps live spawns on a pool fleet-wide: hub spawns and direct `panewire spawn` jobs on a node both count. A candidate whose pool is at its cap is dropped `pool_at_cap` and selection moves to the next pool; a spawn never waits for a slot. A pool not named has no cap. Read at each placement. A value that is not a positive integer is refused at config load with the key named (`quota.pool_max_concurrent.openai-api must be a positive integer`). When the live count cannot be read from the hub the cap does not apply and the reason is logged. The reserved key `devin-free` caps only the SWE-2 and SWE-2.1 free rungs (`devin-swe2`, `devin-swe2-medium`, `devin-swe2-max`, `devin-swe2-flash`, `devin-swe2-flash-medium`, `devin-swe2-flash-max`, `devin-swe21-medium`, `devin-swe21`, `devin-swe21-max`) by their live spawns: those rungs draw on Devin's free-model quota while paid `devin-ds41` draws on the account's paid window, so capping them must not cap paid devin. `devin` stays a whole-pool cap; when both keys are set a free rung must pass both. How the count is made and the refusal text: [placement](placement.md#pool-concurrency-cap). |
+| `free_band_per_account` | `1` | Integer from 1 to 8: the concurrent SWE-2 and SWE-2.1 free-band launches one Devin account holds. The next launch on a full account is dropped `pool_at_cap` (`cap` `devin-free`) and selection moves to another pool. The absent default `1` is the hk 4765 behaviour: a second launch on one account is dropped. Set to `2` to admit a second launch and drop a third (decision 427, the routing policy's test of the free band). A value that is not an integer from 1 to 8 is refused at config load with the key named (`quota.free_band_per_account must be an integer from 1 to 8`). Read at each placement: the next hub placement builds its App from the config file, so a change takes effect with no hub restart. The drops the key causes are counted per day in the daily loops row's `selection_drops` group ([loops](loops.md#daily-row)). Band order and the young-window rule are unchanged. [placement](placement.md#pool-concurrency-cap). |
 | `credit_total_usd` | unset | Optional pool → dollars table (`[quota.credit_total_usd]`, positive numbers): each prepaid credit pool's grant total. A shared manual entry records only its used percentage, so panewire derives the dollar balance `total × (100 − used_pct) / 100` for credit ranking, dollars at risk and burn; an entry's own `remaining_usd` still wins. Set it on the hub and every node, and **update it whenever a new grant is bought** — a stale total gives wrong dollars. Keeping the dollars in the shared record needs hk 3418; until it lands this table stays the source. |
 | `measure_timeout_s` | `60` | 대상 계정의 native refresh(`panewire quota refresh <pool>`) 제한 시간입니다. 다른 풀은 측정 소스가 없습니다. |
 | `accounts` | unset | Optional pool → 16-hex account-fingerprint table for exact account keys. For `agy` it is the account the node measures: agy has no login to derive a key from ([docs/quota.md](quota.md#native-measurement-agy)). |
@@ -1535,8 +1535,9 @@ refuses them. Their selection record carries `tier=credit`, with absent
 balance values left unset.
 
 An operator pool class of `exclude` on the `devin` pool does not refuse the
-SWE-2 free rungs (`devin-swe2`, `devin-swe2-medium`, `devin-swe2-max`,
-`devin-swe2-flash`, `devin-swe2-flash-medium`, `devin-swe2-flash-max`). They
+SWE-2 and SWE-2.1 free rungs (`devin-swe2`, `devin-swe2-medium`, `devin-swe2-max`,
+`devin-swe2-flash`, `devin-swe2-flash-medium`, `devin-swe2-flash-max`,
+`devin-swe21-medium`, `devin-swe21`, `devin-swe21-max`). They
 draw on Devin's free-model bucket, not the pool, so they are judged on that
 bucket exactly as when the pool is not excluded, both for `-m auto` and for a
 pin. Every other devin rung, such as the paid `devin-ds41`, stays refused as
@@ -1606,7 +1607,7 @@ reading; selection drops it before the gate. A `quota_stop pool=devin-free`
 replacement also carries `--exclude-pool devin-free`, which excludes the free
 rungs (the reserved free-band key, not a catalog pool). A paid Devin weekly stop
 (`quota_stop pool=devin`) is the mirror: it cools and excludes the paid band
-alone (the reserved `devin-paid` key) until its reset, so the SWE-2 free rungs
+alone (the reserved `devin-paid` key) until its reset, so the SWE-2 and SWE-2.1 free rungs
 stay placeable while only the paid window is spent.
 
 A subscription pool on pace to use its longest window ranks behind the free

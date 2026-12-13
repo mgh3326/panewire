@@ -19,6 +19,7 @@ func devinPaidWeeklyInputs(weekly *float64, free *admissionFree) admissionInputs
 		AccountScoped: true,
 		Rows: []admissionRow{
 			{Profile: "devin-swe2-medium", Effort: "medium", Pool: "devin", Grade: "A", Gate: defaultGate, Placed: true},
+			{Profile: "devin-swe21", Effort: "high", Pool: "devin", Grade: "A+", Gate: defaultGate, Placed: true},
 			{Profile: "devin-ds41", Effort: "high", Pool: "devin", Grade: "A+", Gate: defaultGate, Placed: true},
 			{Profile: "sonnet", Effort: "high", Pool: "claude", Grade: "A", Gate: defaultGate, Placed: true},
 		},
@@ -26,6 +27,27 @@ func devinPaidWeeklyInputs(weekly *float64, free *admissionFree) admissionInputs
 			"devin":  {Buckets: devinBuckets, Free: free},
 			"claude": {Buckets: []admissionBucket{{Window: "5h", Used: admissionPct(10), ScopeKind: "account"}, {Window: "7d", Used: admissionPct(10), ScopeKind: "account"}}},
 		},
+	}
+}
+
+func TestDevinSWE21FreeRungUsesFreeBucketAndPaidWeeklyRefusal_hk8950(t *testing.T) {
+	if !IsFreeRung("devin-swe21-medium") || !IsFreeRung("devin-swe21") || !IsFreeRung("devin-swe21-max") {
+		t.Fatal("all SWE-2.1 profiles must be free rungs")
+	}
+	if isPaidDevinRung("devin", "devin-swe21") {
+		t.Fatal("devin-swe21 must not be classified as a paid Devin rung")
+	}
+
+	available := devinPaidWeeklyInputs(admissionPct(50), &admissionFree{State: "available"})
+	d := available.judge(admissionRequest{Profile: "devin-swe21", Effort: "high", Role: "implementer"})
+	if !d.OK || d.Exit != gateAdmitted || d.Basis != freeBasisPrefix+"swe-2-1-high" {
+		t.Fatalf("available SWE-2.1 free bucket must admit on its free basis: %+v", d)
+	}
+
+	exhausted := devinPaidWeeklyInputs(admissionPct(100), &admissionFree{State: "available"})
+	d = exhausted.judge(admissionRequest{Profile: "devin-swe21", Effort: "high", Role: "implementer"})
+	if d.OK || d.Exit != gateBlocked || !strings.Contains(d.Reason, "quota exhausted window=7d cutoff=99") {
+		t.Fatalf("SWE-2.1 free rung at exhausted paid weekly window must be refused like SWE-2: %+v", d)
 	}
 }
 

@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// --exclude-pool devin-paid excludes the paid-band rungs alone. The six SWE-2
+// --exclude-pool devin-paid excludes the paid-band rungs alone. The nine SWE-2
 // free rungs of the same catalog pool stay eligible, so a replacement after a
 // paid stop never spends the free band and never takes a paid rung that stops
 // on the same window (hk 4582). Excluding the catalog pool devin still drops

@@ -56,11 +56,15 @@ def manual(window, used, id=41, expires=None, reset=None):
     return {"id": id, "kind": "manual", "window": window, "measured_at": t(h=-1), "expires_at": expires or t(d=2), "buckets": [bk]}
 CLAUDE_OK = [b("5h", 20, t(h=3)), b("7d", 40, t(d=5))]
 S = []
-def sc(name, req, latest, config=CONFIG, note=None, native=None):
+def sc(name, req, latest, config=CONFIG, note=None, native=None, catalog=None):
     pool = req.pop("pool")
     req.setdefault("role", "implementer")
     req["account_key"] = req.get("account_key", pool + ":" + FP)
     x = {"name": name, "now": NOW, "request": req, "config": config, "catalog": CATALOG, "latest": latest}
+    if catalog:
+        if catalog[:len(CATALOG)] != CATALOG:
+            raise ValueError("scenario catalog must extend the shared catalog")
+        x["catalog_additions"] = catalog[len(CATALOG):]
     if note: x["disagreement"] = note
     if native: x["native"] = native
     S.append(x)
@@ -142,6 +146,15 @@ sc("devin-swe2-free-exhausted", {"pool": "devin", "profile": "devin-swe2", "effo
 sc("devin-swe2-free-reset-passed", {"pool": "devin", "profile": "devin-swe2", "effort": "high"}, {"observation": auto(DEVIN_PAID, free={"state": "exhausted", "resets_at": t(h=-1)})})
 sc("devin-swe2-free-unknown", {"pool": "devin", "profile": "devin-swe2", "effort": "high"}, {"observation": auto(DEVIN_PAID, free={"state": "unknown"})})
 sc("devin-swe2-no-free-bucket", {"pool": "devin", "profile": "devin-swe2", "effort": "high"}, {"observation": auto(DEVIN_PAID)})
+SWE21_CATALOG = CATALOG + [
+    row("devin-swe21", "high", "A+", "devin", model="swe-2-1-high"),
+]
+sc("devin-swe21-free-available", {"pool": "devin", "profile": "devin-swe21", "effort": "high"}, {"observation": auto(DEVIN_PAID, free={"state": "available"})},
+   note="SWE-2.1 is admitted on Devin's free bucket in panewire; pacelever v0.3.28 does not yet recognize the profile as a free rung.",
+   native={"ok": True, "exit_code": 0, "provider_id": "devin", "reason": "available (free): SWE-2 free bucket; account credits do not constrain this rung", "gate_basis": "free-bucket:swe-2-1-high"}, catalog=SWE21_CATALOG)
+sc("devin-swe21-free-exhausted", {"pool": "devin", "profile": "devin-swe21", "effort": "high"}, {"observation": auto(DEVIN_PAID, free={"state": "exhausted", "resets_at": t(h=5)})},
+   note="SWE-2.1 is refused on Devin's exhausted free bucket in panewire; pacelever v0.3.28 does not yet recognize the profile as a free rung.",
+   native={"ok": False, "exit_code": 3, "provider_id": "devin", "reason": "free limit exceeded until 2026-11-07T08:00:00Z", "alternatives": ["devin-ds41"]}, catalog=SWE21_CATALOG)
 sc("devin-ds41-paid-admit", {"pool": "devin", "profile": "devin-ds41"}, {"observation": auto(DEVIN_PAID, free={"state": "available"})})
 sc("devin-ds41-paid-exhausted-alternatives", {"pool": "devin", "profile": "devin-ds41"}, {"observation": auto([b("7d", 99.2, t(d=5))], free={"state": "available"})})
 # agy groups, excluded pools, catalog refusals

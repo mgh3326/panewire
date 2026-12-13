@@ -12,9 +12,9 @@ func TestDevinFreeRungsHaveDevinSeats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, profile := range []string{"devin-swe2-flash", "devin-swe2-flash-medium", "devin-swe2-flash-max"} {
+	for _, profile := range []string{"devin-swe2-flash", "devin-swe2-flash-medium", "devin-swe2-flash-max", "devin-swe21-medium", "devin-swe21", "devin-swe21-max"} {
 		if _, free := devinFreeRungs[profile]; !free {
-			t.Errorf("%s is not a SWE-2 free rung", profile)
+			t.Errorf("%s is not a SWE-2 or SWE-2.1 free rung", profile)
 		}
 	}
 	for profile, bucket := range devinFreeRungs {
