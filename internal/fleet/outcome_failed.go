@@ -26,6 +26,16 @@ func (a *App) recordFailedOutcome(ctx context.Context, j Job, task, ended string
 	case "open", "unknown":
 		return false, nil
 	}
+	return a.writeFailedOutcome(ctx, j, task, ended)
+}
+
+// writeFailedOutcome writes a failure row without consulting the linked PR.
+// It is reserved for the bounded fallback after PR state has remained
+// unreadable.
+func (a *App) writeFailedOutcome(ctx context.Context, j Job, task, ended string) (bool, error) {
+	if task == "" || outcomeExcluded(j) {
+		return true, nil
+	}
 	store, err := a.benchStore()
 	if err != nil {
 		return false, err
@@ -214,7 +224,13 @@ func (s *TaskPaneSweeper) attemptFailure(ctx context.Context, a *App, d deferred
 		return true
 	}
 	previous, pending := s.failures[id]
-	final, err := a.recordFailedOutcome(ctx, d.Job, d.Task, d.Ended, s.PR)
+	var final bool
+	var err error
+	if (d.saved || !d.DeferredAt.IsZero()) && d.expiredUnreadableFailure(a.Now()) {
+		final, err = s.recordDeferredFailureFallback(ctx, a, d)
+	} else {
+		final, err = a.recordFailedOutcome(ctx, d.Job, d.Task, d.Ended, s.PR)
+	}
 	switch {
 	case err != nil:
 		s.info("failure rep not recorded", "job", id, "reason", err.Error())

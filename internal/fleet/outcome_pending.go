@@ -1,11 +1,13 @@
 package fleet
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/mgh3326/panewire/internal/durable"
 )
@@ -14,12 +16,18 @@ import (
 // delete the ledger before the PR closes (docs/reps.md).
 const pendingFailurePrefix = ".pending-failure-"
 
+// pendingFailureUnknownAge bounds how long an outcome waits when the linked
+// PR state cannot be read. A month gives a transient handoffkeep outage time
+// to recover while preventing an unreadable PR from holding a failure forever.
+const pendingFailureUnknownAge = 30 * 24 * time.Hour
+
 type deferredFailure struct {
-	Job     Job    `json:"job"`
-	Task    string `json:"task"`
-	Ended   string `json:"ended"`
-	Attempt string `json:"attempt"`
-	saved   bool
+	Job        Job       `json:"job"`
+	Task       string    `json:"task"`
+	Ended      string    `json:"ended"`
+	Attempt    string    `json:"attempt"`
+	DeferredAt time.Time `json:"deferred_at,omitempty"`
+	saved      bool
 }
 
 func newDeferredFailure(j Job, task, ended string) deferredFailure {
@@ -68,6 +76,9 @@ func (s *TaskPaneSweeper) loadDeferredFailures(a *App, entries []os.DirEntry) {
 
 func (s *TaskPaneSweeper) keepFailure(a *App, d deferredFailure) bool {
 	if !d.saved {
+		if d.DeferredAt.IsZero() {
+			d.DeferredAt = a.Now().UTC()
+		}
 		if err := saveDeferredFailure(a.Jobs, d); err != nil {
 			s.info("failure rep not saved", "job", d.Job.ID, "reason", err.Error())
 		} else {
@@ -76,6 +87,26 @@ func (s *TaskPaneSweeper) keepFailure(a *App, d deferredFailure) bool {
 	}
 	s.rememberFailure(d)
 	return d.saved
+}
+
+// expiredUnreadableFailure reports whether a deferred outcome has waited long
+// enough that an unreadable PR state falls back to the failure path. A legacy
+// snapshot without a timestamp is treated as already expired.
+func (d deferredFailure) expiredUnreadableFailure(now time.Time) bool {
+	return d.DeferredAt.IsZero() || !now.Before(d.DeferredAt.Add(pendingFailureUnknownAge))
+}
+
+// recordDeferredFailureFallback writes the failure when the PR state remains
+// unreadable past the bounded wait. A readable open PR continues to defer.
+func (s *TaskPaneSweeper) recordDeferredFailureFallback(ctx context.Context, a *App, d deferredFailure) (bool, error) {
+	state, err := jobPRState(ctx, d.Job, d.Task, s.PR)
+	if err != nil {
+		return a.writeFailedOutcome(ctx, d.Job, d.Task, d.Ended)
+	}
+	if state == "unknown" && d.expiredUnreadableFailure(a.Now()) {
+		return a.writeFailedOutcome(ctx, d.Job, d.Task, d.Ended)
+	}
+	return a.recordFailedOutcome(ctx, d.Job, d.Task, d.Ended, s.PR)
 }
 
 func (s *TaskPaneSweeper) rememberFailure(d deferredFailure) {

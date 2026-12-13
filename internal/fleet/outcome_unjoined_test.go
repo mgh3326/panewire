@@ -1,6 +1,8 @@
 package fleet
 
 import (
+	"context"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -71,28 +73,63 @@ func TestDeferredFailureUsesLateJoinedPR(t *testing.T) {
 }
 
 func TestDeferredFailureSurvivesRestartWithoutJobDir(t *testing.T) {
+	for _, state := range []string{"closed", "merged"} {
+		t.Run(state, func(t *testing.T) {
+			f, fake := deferredFailureFixture(t)
+			putEvent(t, f.a, "j", "job.revoked", map[string]any{})
+			f.at(0)
+			f.at(11)
+			if f.reaped("j") == nil || len(fake.reps) != 0 {
+				t.Fatalf("job should be reaped with an open PR and no failure row: %v", fake.reps)
+			}
+			if err := os.RemoveAll(filepath.Join(f.a.Jobs, "j")); err != nil {
+				t.Fatal(err)
+			}
+
+			f.sweeper = &TaskPaneSweeper{PR: f.sweeper.PR, TaskState: f.sweeper.TaskState}
+			f.at(12)
+			if len(fake.reps) != 0 {
+				t.Fatalf("restart wrote a failure while the PR was open: %v", fake.reps)
+			}
+			f.prChanges["42"][0].State = state
+			f.at(13)
+			// Replaying from disk twice must neither duplicate the reaped rep nor
+			// turn a merged PR into a failure.
+			f.sweeper = &TaskPaneSweeper{PR: f.sweeper.PR, TaskState: f.sweeper.TaskState}
+			f.at(14)
+			f.sweeper = &TaskPaneSweeper{PR: f.sweeper.PR, TaskState: f.sweeper.TaskState}
+			f.at(15)
+			if state == "merged" {
+				if len(fake.repBodies) != 0 || len(fake.reps) != 0 {
+					t.Fatalf("merged PR should resolve without a failure rep: %v", fake.repBodies)
+				}
+				return
+			}
+			if len(fake.repBodies) != 1 || len(fake.reps) != 1 || !strings.Contains(fake.reps[0]["notes"].(string), `"ended":"reaped"`) {
+				t.Fatalf("closed PR after restart should have one reaped write: %v", fake.repBodies)
+			}
+		})
+	}
+}
+
+func TestDeferredFailureUnreadablePRFallsBackAfterBound(t *testing.T) {
 	f, fake := deferredFailureFixture(t)
+	f.sweeper.PR = func(context.Context, string) ([]PRChange, error) {
+		return nil, errors.New("PR state unavailable")
+	}
 	putEvent(t, f.a, "j", "job.revoked", map[string]any{})
 	f.at(0)
 	f.at(11)
-	if f.reaped("j") == nil || len(fake.reps) != 0 {
-		t.Fatalf("job should be reaped with an open PR and no failure row: %v", fake.reps)
+	if len(fake.reps) != 0 {
+		t.Fatalf("unreadable PR should initially defer the failure: %v", fake.reps)
 	}
-	if err := os.RemoveAll(filepath.Join(f.a.Jobs, "j")); err != nil {
+	f.now = f.now.Add(pendingFailureUnknownAge)
+	f.sweeper = &TaskPaneSweeper{PR: f.sweeper.PR, TaskState: f.sweeper.TaskState}
+	if err := f.sweeper.Pass(t.Context(), f.a); err != nil {
 		t.Fatal(err)
 	}
-
-	f.sweeper = &TaskPaneSweeper{PR: f.sweeper.PR, TaskState: f.sweeper.TaskState}
-	f.at(12)
-	if len(fake.reps) != 0 {
-		t.Fatalf("restart wrote a failure while the PR was open: %v", fake.reps)
-	}
-	f.prChanges["42"][0].State = "closed"
-	f.at(13)
-	f.sweeper = &TaskPaneSweeper{PR: f.sweeper.PR, TaskState: f.sweeper.TaskState}
-	f.at(14)
-	if len(fake.repBodies) != 1 || len(fake.reps) != 1 || !strings.Contains(fake.reps[0]["notes"].(string), `"ended":"reaped"`) {
-		t.Fatalf("closed PR after restart should have one reaped write: %v", fake.repBodies)
+	if len(fake.reps) != 1 || !strings.Contains(fake.reps[0]["notes"].(string), `"ended":"reaped"`) {
+		t.Fatalf("unreadable PR past the bound should write one reaped rep: %v", fake.reps)
 	}
 }
 
