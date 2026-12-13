@@ -71,6 +71,17 @@ the lane. It logs the fallback with `route=job-record` and uses the normal
 relay and receipt path. Orphaned and terminal jobs do not count as live.
 Zero or multiple live matches remain unrouted.
 
+If the destination has no registered route but exactly matches a live known job
+ID, the hub routes to that job's agent lane and records `routed_lane` in the
+stored event. `owner_lane` retains the original job ID for audit. A destination
+with no route and no matching job ID gets a 30 second registration window,
+measured from the durable inbox receipt time. This allows late lane registration
+by the node reconcile loop. If it remains unknown at the end of that window,
+the hub marks the event `undeliverable`, files the existing deterministic
+`[panewire] undeliverable` notice to its sender lane, and stops owing it. A
+route that appears during the window receives the event and suppresses the
+bounce.
+
 If no route is available or the queue cannot accept an injection, the hub
 still stores the undelivered record and sends
 `relay.persisted` to the producer node so its outbox can retire. It also emits
@@ -116,7 +127,9 @@ currently bound to the task, if one exists. It never forwards the original
 event to that successor. A hub without an inbox store has no durable marker
 and retains the best-effort notice-then-retire order. Unknown lanes and jobs
 whose pane may return keep the queued row and rate-limited `relay unrouted`
-warning without a notice.
+warning without a notice. A never-registered lane is kept queued during its
+30 second registration window and bounced once after that window if it remains
+unrouted.
 
 Replay uses the same `delivered_at` and `attempts < 3` gates as R20. A queued
 injection that does not receive its delivery acknowledgement spends a delivery

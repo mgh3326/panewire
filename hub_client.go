@@ -172,9 +172,11 @@ type HubClient struct {
 	// relayInflight holds the keys selected for a send that has not been
 	// stamped yet. It keeps the scan and `panewire emit` from offering the
 	// same record twice while it is in a write queue.
-	relayInflight map[string]struct{}
-	outbox        *Store
-	outboxMu      sync.Mutex
+	relayInflight     map[string]struct{}
+	relayAckWaitersMu sync.Mutex
+	relayAckWaiters   map[string]chan hubOutboundMessage
+	outbox            *Store
+	outboxMu          sync.Mutex
 	// now is the outbox retry clock. Tests pin it; production leaves it nil.
 	now func() time.Time
 	// fleetEvents writes a fleet event. Tests substitute a recorder; production
@@ -861,6 +863,8 @@ type hubOutboundMessage struct {
 	EventID             int64
 	Lane                string
 	ProducerEventID     string
+	NoRoute             bool
+	RoutedLane          string
 	IdleWakeEventID     string
 	Eligible            bool
 	RequestID           string
@@ -3209,12 +3213,53 @@ func (client *HubClient) writeRelayEvents(events []hubClientEvent, write func(hu
 // recordRelayPersisted retires an outbox row once the hub confirms handoffkeep
 // owns the record. From here the scan skips it for good.
 func (client *HubClient) recordRelayPersisted(message hubOutboundMessage) {
+	if message.Kind == "lane.event" && message.Lane != "" && message.ProducerEventID != "" {
+		key := message.Lane + "\x00" + message.ProducerEventID
+		client.relayAckWaitersMu.Lock()
+		waiter := client.relayAckWaiters[key]
+		delete(client.relayAckWaiters, key)
+		client.relayAckWaitersMu.Unlock()
+		if waiter != nil {
+			select {
+			case waiter <- message:
+			default:
+			}
+		}
+	}
 	if client.outbox == nil {
 		return
 	}
 	key := relayOutboxKey{Kind: message.Kind, JobID: message.JobID, Epoch: message.Epoch, ReportPath: message.ReportPath, Reason: message.Reason, Lane: message.Lane, EventID: message.ProducerEventID}
 	if err := client.outbox.RecordRelayPersisted(context.Background(), key, client.nowUTC()); err != nil {
 		client.warnMessage("relay outbox persistence was not recorded")
+	}
+}
+
+// EnqueueRelayEventForEmit waits briefly for the hub's durable acknowledgement
+// so emit can report a route rewrite or an unrouted disposition accurately.
+func (client *HubClient) EnqueueRelayEventForEmit(ctx context.Context, job hubScannedRelayEvent) (hubOutboundMessage, bool) {
+	key := job.OwnerLane + "\x00" + job.EventID
+	waiter := make(chan hubOutboundMessage, 1)
+	client.relayAckWaitersMu.Lock()
+	if client.relayAckWaiters == nil {
+		client.relayAckWaiters = make(map[string]chan hubOutboundMessage)
+	}
+	client.relayAckWaiters[key] = waiter
+	client.relayAckWaitersMu.Unlock()
+	if !client.EnqueueRelayEvent(job) {
+		client.relayAckWaitersMu.Lock()
+		delete(client.relayAckWaiters, key)
+		client.relayAckWaitersMu.Unlock()
+		return hubOutboundMessage{}, false
+	}
+	select {
+	case answer := <-waiter:
+		return answer, true
+	case <-ctx.Done():
+		client.relayAckWaitersMu.Lock()
+		delete(client.relayAckWaiters, key)
+		client.relayAckWaitersMu.Unlock()
+		return hubOutboundMessage{}, false
 	}
 }
 
@@ -3420,7 +3465,22 @@ func parseHubOutboundRejection(payload []byte) (hubOutboundMessage, hubOutboundR
 			// Older hubs acknowledge lane events with the shared relay
 			// envelope only. The transport job_id still identifies the
 			// producer's outbox row, so it is safe to retire that row below.
-			if len(fields) != 7 && (len(fields) != 9 || json.Unmarshal(fields["lane"], &message.Lane) != nil || json.Unmarshal(fields["producer_event_id"], &message.ProducerEventID) != nil || !validLaneReference(message.Lane) || !validLaneEventID(message.ProducerEventID)) {
+			if len(fields) != 7 && len(fields) < 9 {
+				return hubOutboundMessage{}, reject
+			}
+			if raw, exists := fields["lane"]; exists && json.Unmarshal(raw, &message.Lane) != nil {
+				return hubOutboundMessage{}, reject
+			}
+			if raw, exists := fields["producer_event_id"]; exists && json.Unmarshal(raw, &message.ProducerEventID) != nil {
+				return hubOutboundMessage{}, reject
+			}
+			if len(fields) >= 9 && (!validLaneReference(message.Lane) || !validLaneEventID(message.ProducerEventID)) {
+				return hubOutboundMessage{}, reject
+			}
+			if raw, exists := fields["no_route"]; exists && json.Unmarshal(raw, &message.NoRoute) != nil {
+				return hubOutboundMessage{}, reject
+			}
+			if raw, exists := fields["routed_lane"]; exists && (json.Unmarshal(raw, &message.RoutedLane) != nil || !validLaneReference(message.RoutedLane)) {
 				return hubOutboundMessage{}, reject
 			}
 		} else if len(fields) == 8 {

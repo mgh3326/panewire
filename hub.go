@@ -391,6 +391,10 @@ type hubJobEventPayload struct {
 	MergedCompletions []string `json:"merged_completions,omitempty"`
 	// SourceLane is written by the hub at receipt and is never trusted from a producer.
 	SourceLane string `json:"source_lane,omitempty"`
+	// RoutedLane records a hub rewrite from a job id to its registered lane.
+	// OwnerLane remains the producer's original destination.
+	RoutedLane string `json:"routed_lane,omitempty"`
+	NoRoute    bool   `json:"-"`
 	noDigest   bool
 	// inboxID is the lane inbox row that holds this lane.event whole, set by
 	// receiveInbox. The typed head points at it (laneEventRelayText).
@@ -476,6 +480,8 @@ type hubRelayPersistedEvent struct {
 	EventID         int64  `json:"event_id"`
 	Lane            string `json:"lane,omitempty"`
 	ProducerEventID string `json:"producer_event_id,omitempty"`
+	NoRoute         bool   `json:"no_route,omitempty"`
+	RoutedLane      string `json:"routed_lane,omitempty"`
 }
 
 // hubJobAssignedEvent is the hub-issued epoch a redispatched owner must use.

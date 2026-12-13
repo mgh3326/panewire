@@ -198,6 +198,21 @@ func (s *laneInboxStore) declareUndeliverable(key, jobID string, closed time.Tim
 	return true, nil
 }
 
+func (s *laneInboxStore) eventCreatedAt(key string) (time.Time, bool, error) {
+	ctx, done := s.op(s.life)
+	defer done()
+	where, args := s.eventKeyPredicate(key)
+	var created int64
+	err := s.db.QueryRowContext(ctx, s.q(`SELECT created_at FROM lane_inbox WHERE `+where), args...).Scan(&created)
+	if err == sql.ErrNoRows {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return time.UnixMilli(created).UTC(), true, nil
+}
+
 func (s *laneInboxStore) pendingUndeliverableNotices() ([]pendingUndeliverableNotice, error) {
 	ctx, done := s.op(s.life)
 	defer done()

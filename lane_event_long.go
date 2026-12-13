@@ -48,11 +48,18 @@ func laneEventRelayText(event hubJobEventPayload) string {
 // event's relay key (the same key receiveInbox stored it under). Text that fits
 // the typed line needs no pointer and is left alone.
 func (h *HubServer) withLaneInboxID(e hubJobEventPayload) hubJobEventPayload {
-	if e.inboxID != 0 || h.inbox == nil || len(e.Text) <= laneEventTextLimit {
+	if h.inbox == nil {
 		return e
 	}
-	if id, err := h.inbox.store.rowIDForKey(relayEventDedupeKey("lane.event", e)); err == nil {
+	id, routedLane, err := h.inbox.store.laneEventRouteMetadata(relayEventDedupeKey("lane.event", e))
+	if err != nil {
+		return e
+	}
+	if e.inboxID == 0 && len(e.Text) > laneEventTextLimit {
 		e.inboxID = id
+	}
+	if e.RoutedLane == "" {
+		e.RoutedLane = routedLane
 	}
 	return e
 }
@@ -68,6 +75,23 @@ func (s *laneInboxStore) rowIDForKey(key string) (int64, error) {
 		return 0, nil
 	}
 	return id, err
+}
+
+func (s *laneInboxStore) laneEventRouteMetadata(key string) (int64, string, error) {
+	ctx, done := s.op(s.life)
+	defer done()
+	where, args := s.eventKeyPredicate(key)
+	var id int64
+	var raw string
+	err := s.db.QueryRowContext(ctx, s.q(`SELECT id,payload FROM lane_inbox WHERE `+where), args...).Scan(&id, &raw)
+	if err != nil {
+		return 0, "", err
+	}
+	var event hubJobEventPayload
+	if err := json.Unmarshal([]byte(raw), &event); err != nil {
+		return id, "", err
+	}
+	return id, event.RoutedLane, nil
 }
 
 // laneEventPayloadForOldHub is the lane.event payload a node sends to a hub
