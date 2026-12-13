@@ -266,11 +266,11 @@ func TestDeferredFailureSaveFailurePreservesSessionAndTaskEnd(t *testing.T) {
 	}
 	// Exercise the retry path itself; the pane has already disappeared after
 	// this call, while its captured session and task-derived end must survive.
-	f.sweeper.reapSweptPaneHeld(t.Context(), f.a, latest, latest, "42", paneSweepEnd{state: "completed", reason: "task_done"}, session, true, f.now)
+	f.sweeper.reapSweptPaneHeld(t.Context(), f.a, latest, latest, "42", paneSweepEnd{state: "completed", reason: "task_done", taskState: "done", merged: true}, session, true, f.now)
 	record := f.store.record(t, "j")
 	usage, ok := record["usage"].(map[string]any)
-	if !ok || usage["input_tokens"] != int64(71) || str(record, "state") != "completed" {
-		t.Fatalf("save failure lost session or task-derived completed state: record=%v", record)
+	if !ok || usage["input_tokens"] != int64(71) || str(record, "state") != "spawned" {
+		t.Fatalf("save failure lost session or made the job terminal early: record=%v", record)
 	}
 	if skills, ok := record["skills"].([]SkillUse); !ok || len(skills) != 1 || skills[0].Name != "test-skill" {
 		t.Fatalf("save failure lost skills: %v", record["skills"])
@@ -278,11 +278,29 @@ func TestDeferredFailureSaveFailurePreservesSessionAndTaskEnd(t *testing.T) {
 	if f.reaped("j") != nil || len(fake.reps) != 0 {
 		t.Fatalf("failed save should leave job unreaped and failure deferred: reaped=%v reps=%v", f.reaped("j"), fake.reps)
 	}
+	current, err := f.a.job("j")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if intent, ok := paneSweepEndIntent(current); !ok || intent.state != "completed" || !intent.merged || intent.taskState != "done" {
+		t.Fatalf("failed save lost the persisted task end intent: intent=%+v ok=%t", intent, ok)
+	}
+	root, err := filepath.EvalSymlinks(f.a.Jobs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verdict := (&JobDirTTL{}).decide(t.Context(), f.a, root, "j", jobDirPanes{}); verdict.remove {
+		t.Fatalf("TTL may delete the ledger while its outcome snapshot is unsaved: %+v", verdict)
+	}
 
 	failSave = false
 	f.shut["p-j"] = true
 	f.sweeper.TaskState = func(context.Context, string) (TaskStatus, error) {
 		return TaskStatus{}, errors.New("task state unavailable on pane-gone retry")
+	}
+	latest, err = f.a.job("j")
+	if err != nil {
+		t.Fatal(err)
 	}
 	swept := SweptPane{Job: "j", Pane: "p-j", Reason: SweepPaneGone}
 	f.sweeper.paneUnlistedHeld(t.Context(), f.a, latest, "42", swept, "pane_unlisted")
