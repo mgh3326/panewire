@@ -233,3 +233,77 @@ func TestUnknownLaneDispositionKeepsKnownRelayID_hk8956(t *testing.T) {
 		t.Fatalf("relay_id/no_relay/retired=%d/%d/%d", relayID, noRelay, retired)
 	}
 }
+
+func TestEndedJobIDEventStoredUnderRoutedLaneBouncesOnce_hk8960(t *testing.T) {
+	h, server, _ := deliveryStageHub(t)
+	target := &hubAgent{machineID: "node-b", relays: make(chan hubRelayInjectEvent, 4), persisted: make(chan hubRelayPersistedEvent, 4)}
+	sender := &hubAgent{machineID: "node-a", relays: make(chan hubRelayInjectEvent, 4), persisted: make(chan hubRelayPersistedEvent, 4)}
+	h.mu.Lock()
+	h.jobs["job-routed"] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: "job-routed", AgentLabel: "lane-routed", Pane: "worker-pane"}, Node: "node-b"}
+	h.nodes["node-a"] = &hubNodeRecord{machineID: "node-a", agent: sender, state: "connected"}
+	h.nodes["node-b"] = &hubNodeRecord{machineID: "node-b", agent: target, state: "connected"}
+	h.mu.Unlock()
+	event := hubJobEventPayload{JobID: laneEventTransportID("job-routed", "ev-job-ended"), Epoch: 1, OwnerLane: "job-routed", EventID: "ev-job-ended", Text: "review requested", PaneID: "w1:p1"}
+	if result := h.relayLaneEvent(event, sender); result.PersistFailed {
+		t.Fatalf("initial relay=%+v", result)
+	}
+	var storedLane string
+	if err := h.inbox.store.db.QueryRow(`SELECT lane FROM lane_inbox WHERE event_id=?`, event.EventID).Scan(&storedLane); err != nil {
+		t.Fatal(err)
+	}
+	if storedLane != "lane-routed" {
+		t.Fatalf("stored lane=%q, want effective lane lane-routed", storedLane)
+	}
+	h.mu.Lock()
+	job := h.jobs["job-routed"]
+	job.Completed, job.PaneGone, job.PaneGoneAt, job.PaneGoneReason = true, true, h.now(), "job_completed"
+	h.mu.Unlock()
+	h.retryUndeliverableInboxNotices(t.Context())
+	state := deliveryState(t, server, pw2Caller{"node-a", "node-a", ackStateNodeAToken}, event.EventID)
+	if state["stage"] != laneInboxStageUndeliverable {
+		t.Fatalf("stage=%v, want undeliverable", state["stage"])
+	}
+	if notices := undeliverableNoticeRows(t, h, "lane-a"); len(notices) != 1 {
+		t.Fatalf("sender notices=%d, want one", len(notices))
+	}
+	h.retryUndeliverableInboxNotices(t.Context())
+	if notices := undeliverableNoticeRows(t, h, "lane-a"); len(notices) != 1 {
+		t.Fatalf("repeat scan created %d sender notices, want one", len(notices))
+	}
+}
+
+func TestInvalidConfiguredRouteEntryDoesNotBounceLane_hk8960(t *testing.T) {
+	h, server, now := deliveryStageHub(t)
+	event := hubJobEventPayload{JobID: laneEventTransportID("missing-route", "ev-invalid-route"), Epoch: 1, OwnerLane: "missing-route", EventID: "ev-invalid-route", Text: "review requested", PaneID: "w1:p1"}
+	if result := h.relayLaneEvent(event, &hubAgent{machineID: "node-a", relays: make(chan hubRelayInjectEvent, 4), persisted: make(chan hubRelayPersistedEvent, 4)}); result.PersistFailed {
+		t.Fatalf("initial relay=%+v", result)
+	}
+	h.reportRelayPath = r20LanesFile(t, `{"lanes":{"missing-route":{"machine":"invalid machine","pane":"worker-pane"}}}`)
+	*now = now.Add(relayUnregisteredLaneGrace + time.Second)
+	h.retryUndeliverableInboxNotices(t.Context())
+	state := deliveryState(t, server, pw2Caller{"node-a", "node-a", ackStateNodeAToken}, event.EventID)
+	if state["stage"] != laneInboxStageQueued || len(undeliverableNoticeRows(t, h, "lane-a")) != 0 {
+		t.Fatalf("invalid configured route settled event: stage=%v notices=%v", state["stage"], undeliverableNoticeRows(t, h, "lane-a"))
+	}
+}
+
+func TestAcceptedWorkerTrialInboxItemDoesNotBounceAfterExpiry_hk8960(t *testing.T) {
+	h, server, now := deliveryStageHub(t)
+	h.inbox.policy.legacy = false
+	h.inbox.policy.Relay.WorkerInboxTrial = []string{"worker-trial"}
+	h.inbox.policy.Relay.trialUntil = now.Add(time.Second)
+	event := hubJobEventPayload{JobID: laneEventTransportID("worker-trial", "ev-trial-inbox"), Epoch: 1, OwnerLane: "worker-trial", EventID: "ev-trial-inbox", Text: "review requested", PaneID: "w1:p1"}
+	if result := h.relayLaneEvent(event, &hubAgent{machineID: "node-a", relays: make(chan hubRelayInjectEvent, 4), persisted: make(chan hubRelayPersistedEvent, 4)}); result.PersistFailed {
+		t.Fatalf("trial relay=%+v", result)
+	}
+	state := deliveryState(t, server, pw2Caller{"node-a", "node-a", ackStateNodeAToken}, event.EventID)
+	if state["stage"] != laneInboxStageInboxOnly {
+		t.Fatalf("trial event stage=%v, want accepted inbox_only", state["stage"])
+	}
+	*now = now.Add(relayUnregisteredLaneGrace + time.Second)
+	h.retryUndeliverableInboxNotices(t.Context())
+	state = deliveryState(t, server, pw2Caller{"node-a", "node-a", ackStateNodeAToken}, event.EventID)
+	if state["stage"] != laneInboxStageInboxOnly || len(undeliverableNoticeRows(t, h, "lane-a")) != 0 {
+		t.Fatalf("expired trial bounced accepted item: stage=%v notices=%v", state["stage"], undeliverableNoticeRows(t, h, "lane-a"))
+	}
+}

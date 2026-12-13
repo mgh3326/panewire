@@ -114,8 +114,16 @@ func loadReportRelayRoutesForBounce(path string) (map[string]reportRelayRoute, b
 	if err != nil || len(b) > lanesFileMaxBytes {
 		return nil, false
 	}
+	var raw reportRelayRoutes
+	if json.Unmarshal(b, &raw) != nil {
+		return nil, false
+	}
+	configured := raw.Routes
+	if raw.Lanes != nil {
+		configured = raw.Lanes
+	}
 	routes, err := parseReportRelayRoutes(b)
-	return routes, err == nil
+	return routes, err == nil && len(routes) == len(configured)
 }
 
 func parseReportRelayRoutes(b []byte) (map[string]reportRelayRoute, error) {
