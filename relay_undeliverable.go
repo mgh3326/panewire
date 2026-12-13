@@ -222,6 +222,11 @@ func undeliverableNoticeID(lane, eventID string) string {
 	return "undeliverable:" + hex.EncodeToString(digest[:])
 }
 
+func undeliverableNoticeJobID(lane, eventID string) string {
+	digest := strings.TrimPrefix(undeliverableNoticeID(lane, eventID), "undeliverable:")
+	return "undeliverable-" + digest
+}
+
 func (h *HubServer) notifyUndeliverableLaneEvent(ctx context.Context, event hubJobEventPayload, sourceLane string, route reportRelayRoute, ended endedLaneJob) bool {
 	senderLane := sourceLane
 	ownerLane := ""
@@ -251,6 +256,10 @@ func (h *HubServer) notifyUndeliverableLaneEvent(ctx context.Context, event hubJ
 			continue
 		}
 		noticeID := undeliverableNoticeID(event.OwnerLane, event.EventID)
+		noticeJobID := undeliverableNoticeJobID(event.OwnerLane, event.EventID)
+		if ended.job != nil {
+			noticeJobID = ended.job.JobID
+		}
 		notice := hubJobEventPayload{
 			JobID:      laneEventTransportID(lane, noticeID),
 			OwnerLane:  lane,
@@ -259,9 +268,7 @@ func (h *HubServer) notifyUndeliverableLaneEvent(ctx context.Context, event hubJ
 			Text:       text,
 			Host:       "hub",
 			Epoch:      1,
-		}
-		if ended.job != nil {
-			notice.Notice = ownerNoticeFor(ended.job.JobID, "undeliverable", false)
+			Notice:     ownerNoticeFor(noticeJobID, "undeliverable", false),
 		}
 		result := h.relayLaneEventContext(ctx, notice, nil)
 		if result.PersistFailed {

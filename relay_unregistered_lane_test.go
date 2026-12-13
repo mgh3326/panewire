@@ -83,6 +83,14 @@ func TestUnknownLaneEventBouncesAfterRegistrationWindow_hk8956(t *testing.T) {
 	}
 	if notices := undeliverableNoticeRows(t, h, "lane-sender"); len(notices) != 1 {
 		t.Fatalf("sender notices=%d, want 1", len(notices))
+	} else {
+		var notice hubJobEventPayload
+		if err := json.Unmarshal([]byte(notices[0]), &notice); err != nil {
+			t.Fatal(err)
+		}
+		if !validOwnerInfoNotice(notice.Notice) {
+			t.Fatalf("undeliverable info notice lacks owner-notify metadata: %+v", notice)
+		}
 	}
 	h.retryUndeliverableInboxNotices(context.Background())
 	if notices := undeliverableNoticeRows(t, h, "lane-sender"); len(notices) != 1 {
