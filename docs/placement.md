@@ -153,9 +153,10 @@ other drop. A spawn never waits for a slot. If every candidate is dropped and
 at least one only for `pool_at_cap`, the refusal names the caps and their
 limits (`pool_at_cap: openai-api=2 at [quota].pool_max_concurrent`).
 
-The reserved key `devin-free` caps only the SWE-2 free rungs
+The reserved key `devin-free` caps only the SWE-2 and SWE-2.1 free rungs
 (`devinFreeRungs`): `devin-swe2`, `devin-swe2-medium`, `devin-swe2-max`,
-`devin-swe2-flash`, `devin-swe2-flash-medium`, and `devin-swe2-flash-max`;
+`devin-swe2-flash`, `devin-swe2-flash-medium`, `devin-swe2-flash-max`,
+`devin-swe21-medium`, `devin-swe21`, and `devin-swe21-max`;
 their live spawns are counted by catalog profile, seat
 aliases included. It exists because those rungs spend Devin's free-model quota
 while paid `devin-ds41` spends the account's paid window. `devin` remains a
@@ -1333,7 +1334,7 @@ check, a subscription, a request shape (`requested_by_requires_operator_request`
 `operator_request_not_applicable`, `consult_only`), the catalog resolution
 (`resolveRow`: unknown effort, credit effort, retired model identity, unknown
 or retired profile, `e6_arm_required`, retired or missing rung) and a pool
-excluded by policy. The SWE-2 free rungs of an excluded `devin` pool are not
+excluded by policy. The SWE-2 and SWE-2.1 free rungs of an excluded `devin` pool are not
 refused by that class: they pass this judgment and are decided on their free
 bucket ([config](config.md)).
 

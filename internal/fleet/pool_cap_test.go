@@ -388,6 +388,16 @@ func TestPoolCapDevinFreeCountsOnlyFreeRungs(t *testing.T) {
 	}
 }
 
+func TestPoolCapDevinFreeCountsSWE21Spawn(t *testing.T) {
+	rows := append(devinCapRows(), CatalogRow{Profile: "devin-swe21", Effort: "high", Grade: "A+", Pool: "devin", Gate: "default", ModelID: "swe-2-1-high"})
+	a, s := devinCapFixture(t, rows, map[string]any{devinFreeCapKey: int64(2)}, map[string]int{"devin-swe21": 2})
+	sel, seat := chosenSeat(t, a, s)
+	if seat != "devin-ds41" {
+		t.Fatalf("chosen = %s, want paid devin after live SWE-2.1 spawns fill devin-free=2", seat)
+	}
+	wantDroppedAtCap(t, sel.record(), "devin-swe21", "high", devinFreeCapKey)
+}
+
 // A seat alias counts toward the free rungs it runs.
 func TestPoolCapDevinFreeCountsSeatAliases(t *testing.T) {
 	a, s := devinCapFixture(t, devinCapRows(), map[string]any{devinFreeCapKey: int64(2)}, map[string]int{"devin-swe2": 1, "builder-devin": 1})

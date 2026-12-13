@@ -28,7 +28,7 @@ func devinBandFixture(t *testing.T) (*App, Spawn) {
 }
 
 // A paid Devin weekly stop holds the paid rungs, not the whole devin pool: the
-// six SWE-2 free rungs of that catalog pool draw on the free band and stay
+// nine SWE-2 and SWE-2.1 free rungs of that catalog pool draw on the free band and stay
 // placeable while only the paid window is spent (hk 4582).
 func TestSelectPaidCoolingLeavesFreeRungsEligible_T4582(t *testing.T) {
 	a, s := devinBandFixture(t)

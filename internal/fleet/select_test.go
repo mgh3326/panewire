@@ -136,6 +136,26 @@ func TestSelectDevinFlashRungsUseFreeTier(t *testing.T) {
 	}
 }
 
+func TestSelectDevinSWE21HighUsesFreeBand(t *testing.T) {
+	t.Setenv("PANEWIRE_POOL_POLICY", "")
+	serveRouting(t, strings.Replace(routingBlockV1,
+		`"devin-swe2-max", "cmd-dsflash41"`,
+		`"devin-swe2-max", "devin-swe21", "cmd-dsflash41"`, 1))
+	row := CatalogRow{Profile: "devin-swe21", Effort: "high", Grade: "A+", Pool: "devin", Gate: "default", ModelID: "swe-2-1-high"}
+	a, s, q := selFixture(t, "B", []CatalogRow{row}, nil, []string{"devin"})
+	q.GateDo = gatePools(map[string]string{"devin-swe21": "devin"})
+	sel, err := a.selectProfile(context.Background(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sel.chosen.row.Profile != "devin-swe21" || sel.chosen.row.ModelID != "swe-2-1-high" {
+		t.Fatalf("chosen row = %+v, want SWE-2.1 high", sel.chosen.row)
+	}
+	if got := candOutcome(sel.record(), "devin-swe21", "high")["tier"]; got != "free" {
+		t.Fatalf("SWE-2.1 high tier = %v, want free", got)
+	}
+}
+
 func TestSelectNonDevinGradeBPreservesCandidate(t *testing.T) {
 	t.Setenv("PANEWIRE_POOL_POLICY", "")
 	rows := []CatalogRow{

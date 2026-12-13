@@ -27,14 +27,15 @@ type goldenVerdict struct {
 }
 
 type goldenScenario struct {
-	Name         string            `json:"name"`
-	Now          time.Time         `json:"now"`
-	Request      map[string]string `json:"request"`
-	Config       string            `json:"config"`
-	Latest       shared.Latest     `json:"latest"`
-	Pacelever    goldenVerdict     `json:"pacelever"`
-	Native       *goldenVerdict    `json:"native"`
-	Disagreement string            `json:"disagreement"`
+	Name             string            `json:"name"`
+	Now              time.Time         `json:"now"`
+	Request          map[string]string `json:"request"`
+	Config           string            `json:"config"`
+	CatalogAdditions []CatalogRow      `json:"catalog_additions,omitempty"`
+	Latest           shared.Latest     `json:"latest"`
+	Pacelever        goldenVerdict     `json:"pacelever"`
+	Native           *goldenVerdict    `json:"native"`
+	Disagreement     string            `json:"disagreement"`
 }
 
 func loadGoldenScenarios(t *testing.T) ([]CatalogRow, []goldenScenario) {
@@ -59,6 +60,7 @@ func loadGoldenScenarios(t *testing.T) ([]CatalogRow, []goldenScenario) {
 // goldenGate runs panewire's own gate over one recorded scenario.
 func goldenGate(t *testing.T, catalog []CatalogRow, s goldenScenario) (Result, goldenVerdict) {
 	t.Helper()
+	catalog = append(append([]CatalogRow(nil), catalog...), s.CatalogAdditions...)
 	config := filepath.Join(t.TempDir(), "config.toml")
 	if err := os.WriteFile(config, []byte(s.Config), 0o600); err != nil {
 		t.Fatal(err)
@@ -141,7 +143,7 @@ func TestAdmissionGoldenCoversEveryPoolAndRule(t *testing.T) {
 		"claude-5h-exhausted", "claude-preserve-cutoff-90", "claude-stale-reading", "claude-malformed-scope",
 		"codex-plus-missing-5h", "codex-free-missing-30d", "codex-prolite-7d-only-admits",
 		"commandcode-30d-missing", "commandcode-30d-exhausted", "cmd-dsflash41-reviewer-denied", "cmd-dsflash41-builder-denied",
-		"pi-reviewer-denied", "pi-implementer-manual-credit-admit", "devin-swe2-free-exhausted",
+		"pi-reviewer-denied", "pi-implementer-manual-credit-admit", "devin-swe2-free-exhausted", "devin-swe21-free-available", "devin-swe21-free-exhausted",
 		"agy-group-window-gates-its-group", "grok-excluded-pool", "fusion-billing-fp-differs",
 		"devin-ds41-paid-exhausted-alternatives", "claude-escalation-operator-override",
 	} {

@@ -2572,6 +2572,123 @@
    }
   },
   {
+   "catalog_additions": [
+    {
+     "profile": "devin-swe21",
+     "effort": "high",
+     "model_id": "swe-2-1-high",
+     "pool": "devin",
+     "grade": "A+",
+     "gate": "default"
+    }
+   ],
+   "config": "[pools.grok]\nclass = \"exclude\"\n",
+   "disagreement": "SWE-2.1 is admitted on Devin's free bucket in panewire; pacelever v0.3.28 does not yet recognize the profile as a free rung.",
+   "latest": {
+    "observation": {
+     "id": 7,
+     "kind": "auto",
+     "measured_at": "2026-11-07T02:59:00Z",
+     "buckets": [
+      {
+       "window": "7d",
+       "used_pct": 50,
+       "scope": "account",
+       "resets_at": "2026-11-12T03:00:00Z"
+      }
+     ],
+     "free_bucket": {
+      "state": "available"
+     }
+    }
+   },
+   "name": "devin-swe21-free-available",
+   "native": {
+    "ok": true,
+    "exit_code": 0,
+    "provider_id": "devin",
+    "reason": "available (free): SWE-2 free bucket; account credits do not constrain this rung",
+    "gate_basis": "free-bucket:swe-2-1-high"
+   },
+   "now": "2026-11-07T03:00:00Z",
+   "pacelever": {
+    "ok": true,
+    "exit_code": 0,
+    "reason": "devin-swe21 pool=devin used=50% class=spend [rung devin-swe21@high]\npace-warning pool=devin window=7d multiple=1.75",
+    "provider_id": "devin",
+    "gate_basis": "",
+    "missing_windows": [],
+    "alternatives": [],
+    "receipt": true
+   },
+   "request": {
+    "profile": "devin-swe21",
+    "effort": "high",
+    "role": "implementer",
+    "account_key": "devin:0123456789abcdef"
+   }
+  },
+  {
+   "catalog_additions": [
+    {
+     "profile": "devin-swe21",
+     "effort": "high",
+     "model_id": "swe-2-1-high",
+     "pool": "devin",
+     "grade": "A+",
+     "gate": "default"
+    }
+   ],
+   "config": "[pools.grok]\nclass = \"exclude\"\n",
+   "disagreement": "SWE-2.1 is refused on Devin's exhausted free bucket in panewire; pacelever v0.3.28 does not yet recognize the profile as a free rung.",
+   "latest": {
+    "observation": {
+     "id": 7,
+     "kind": "auto",
+     "measured_at": "2026-11-07T02:59:00Z",
+     "buckets": [
+      {
+       "window": "7d",
+       "used_pct": 50,
+       "scope": "account",
+       "resets_at": "2026-11-12T03:00:00Z"
+      }
+     ],
+     "free_bucket": {
+      "state": "exhausted",
+      "resets_at": "2026-11-07T08:00:00Z"
+     }
+    }
+   },
+   "name": "devin-swe21-free-exhausted",
+   "native": {
+    "ok": false,
+    "exit_code": 3,
+    "provider_id": "devin",
+    "reason": "free limit exceeded until 2026-11-07T08:00:00Z",
+    "alternatives": [
+     "devin-ds41"
+    ]
+   },
+   "now": "2026-11-07T03:00:00Z",
+   "pacelever": {
+    "ok": true,
+    "exit_code": 0,
+    "reason": "devin-swe21 pool=devin used=50% class=spend [rung devin-swe21@high]\npace-warning pool=devin window=7d multiple=1.75",
+    "provider_id": "devin",
+    "gate_basis": "",
+    "missing_windows": [],
+    "alternatives": [],
+    "receipt": true
+   },
+   "request": {
+    "profile": "devin-swe21",
+    "effort": "high",
+    "role": "implementer",
+    "account_key": "devin:0123456789abcdef"
+   }
+  },
+  {
    "config": "[pools.grok]\nclass = \"exclude\"\n",
    "latest": {
     "observation": {

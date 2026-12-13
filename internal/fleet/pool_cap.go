@@ -17,7 +17,7 @@ import (
 // on it fleet-wide. A candidate over the cap is dropped `pool_at_cap` and
 // selection moves on; it never waits for a slot.
 //
-// The reserved key `devin-free` caps only the SWE-2 free rungs
+// The reserved key `devin-free` caps only the SWE-2 and SWE-2.1 free rungs
 // (devinFreeRungs). They draw on Devin's free-model quota while the paid devin
 // rungs draw on the account's paid window, so the two quotas are capped apart
 // even though every rung shares the catalog pool `devin`.
@@ -138,7 +138,7 @@ type poolCapGate struct {
 	rows        []CatalogRow
 	loaded      bool
 	live        map[string]int // by pool
-	freeLive    int            // SWE-2 free rungs (devinFreeCapKey)
+	freeLive    int            // SWE-2 and SWE-2.1 free rungs (devinFreeCapKey)
 	unavailable bool
 	// freeByAccount counts live free-band launches by account key; loaded
 	// lazily, only when a free rung reaches the per-account check.
@@ -271,7 +271,7 @@ func (g *poolCapGate) byPool(profiles map[string]int) map[string]int {
 	return live
 }
 
-// freeRungSpawns counts live spawns of the SWE-2 free rungs. A placed seat
+// freeRungSpawns counts live spawns of the SWE-2 and SWE-2.1 free rungs. A placed seat
 // counts under the catalog profile it runs, so an alias is counted once.
 func (g *poolCapGate) freeRungSpawns(profiles map[string]int) int {
 	live := 0

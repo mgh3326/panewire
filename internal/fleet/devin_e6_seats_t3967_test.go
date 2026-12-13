@@ -136,8 +136,8 @@ func TestDevinE6SeatsAreNotFreeRungs(t *testing.T) {
 			t.Errorf("%s has no policy seat", profile)
 		}
 	}
-	if len(devinFreeRungs) != 6 {
-		t.Errorf("devinFreeRungs has %d entries, want the six SWE-2 rungs", len(devinFreeRungs))
+	if len(devinFreeRungs) != 9 {
+		t.Errorf("devinFreeRungs has %d entries, want six SWE-2 and three SWE-2.1 rungs", len(devinFreeRungs))
 	}
 	var devinFree []string
 	for _, f := range pools.Free {
@@ -145,7 +145,7 @@ func TestDevinE6SeatsAreNotFreeRungs(t *testing.T) {
 			devinFree = f.Models
 		}
 	}
-	want := []string{"swe-2", "swe-2-medium", "swe-2-max", "swe-2-flash-high", "swe-2-flash-medium", "swe-2-flash-max"}
+	want := []string{"swe-2", "swe-2-medium", "swe-2-max", "swe-2-flash-high", "swe-2-flash-medium", "swe-2-flash-max", "swe-2-1-medium", "swe-2-1-high", "swe-2-1-max"}
 	if !reflect.DeepEqual(devinFree, want) {
 		t.Fatalf("devin free list %v, want %v", devinFree, want)
 	}

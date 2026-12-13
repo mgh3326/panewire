@@ -624,6 +624,40 @@
         "consult"
       ]
     },
+    "devin-swe21-medium": {
+      "canon": "devin-swe21-medium",
+      "kind": "devin",
+      "family": "cognition",
+      "capability": "standard",
+      "roles": [
+        "implementer",
+        "reviewer",
+        "consult"
+      ]
+    },
+    "devin-swe21": {
+      "canon": "devin-swe21",
+      "kind": "devin",
+      "family": "cognition",
+      "capability": "standard",
+      "effort": "high",
+      "roles": [
+        "implementer",
+        "reviewer",
+        "consult"
+      ]
+    },
+    "devin-swe21-max": {
+      "canon": "devin-swe21-max",
+      "kind": "devin",
+      "family": "cognition",
+      "capability": "standard",
+      "roles": [
+        "implementer",
+        "reviewer",
+        "consult"
+      ]
+    },
     "devin-swe17": {
       "canon": "devin-swe17",
       "kind": "devin",
