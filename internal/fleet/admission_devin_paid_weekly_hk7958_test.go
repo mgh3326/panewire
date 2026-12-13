@@ -30,7 +30,7 @@ func devinPaidWeeklyInputs(weekly *float64, free *admissionFree) admissionInputs
 	}
 }
 
-func TestDevinSWE21FreeRungUsesFreeBucketAndPaidWeeklyRefusal_hk8950(t *testing.T) {
+func TestDevinFreeRungsUseOnlyFreeBucketWhenPaidWeeklyIsExhausted_hk8957(t *testing.T) {
 	if !IsFreeRung("devin-swe21-medium") || !IsFreeRung("devin-swe21") || !IsFreeRung("devin-swe21-max") {
 		t.Fatal("all SWE-2.1 profiles must be free rungs")
 	}
@@ -38,26 +38,25 @@ func TestDevinSWE21FreeRungUsesFreeBucketAndPaidWeeklyRefusal_hk8950(t *testing.
 		t.Fatal("devin-swe21 must not be classified as a paid Devin rung")
 	}
 
-	available := devinPaidWeeklyInputs(admissionPct(50), &admissionFree{State: "available"})
-	d := available.judge(admissionRequest{Profile: "devin-swe21", Effort: "high", Role: "implementer"})
-	if !d.OK || d.Exit != gateAdmitted || d.Basis != freeBasisPrefix+"swe-2-1-high" {
-		t.Fatalf("available SWE-2.1 free bucket must admit on its free basis: %+v", d)
-	}
-
-	exhausted := devinPaidWeeklyInputs(admissionPct(100), &admissionFree{State: "available"})
-	d = exhausted.judge(admissionRequest{Profile: "devin-swe21", Effort: "high", Role: "implementer"})
-	if d.OK || d.Exit != gateBlocked || !strings.Contains(d.Reason, "quota exhausted window=7d cutoff=99") {
-		t.Fatalf("SWE-2.1 free rung at exhausted paid weekly window must be refused like SWE-2: %+v", d)
+	in := devinPaidWeeklyInputs(admissionPct(100), &admissionFree{State: "available"})
+	for _, tc := range []struct{ profile, effort, basis string }{
+		{"devin-swe2-medium", "medium", "swe-2-medium"},
+		{"devin-swe21", "high", "swe-2-1-high"},
+	} {
+		t.Run(tc.profile, func(t *testing.T) {
+			d := in.judge(admissionRequest{Profile: tc.profile, Effort: tc.effort, Role: "implementer"})
+			if !d.OK || d.Exit != gateAdmitted || d.Basis != freeBasisPrefix+tc.basis {
+				t.Fatalf("free rung with paid 7d at 100%% and free bucket available must admit on basis %q: %+v", tc.basis, d)
+			}
+		})
 	}
 }
 
-func TestDevinPaidWeeklyExhaustionRefusesEveryRungAndMovesOn_hk7958(t *testing.T) {
+func TestDevinPaidWeeklyExhaustionStillRefusesPaidRung_hk8957(t *testing.T) {
 	in := devinPaidWeeklyInputs(admissionPct(100), &admissionFree{State: "available"})
-	for _, profile := range []string{"devin-swe2-medium", "devin-ds41"} {
-		d := in.judge(admissionRequest{Profile: profile, Effort: map[string]string{"devin-swe2-medium": "medium", "devin-ds41": "high"}[profile], Role: "implementer"})
-		if d.OK || d.Exit != gateBlocked || !strings.Contains(d.Reason, "quota exhausted window=7d cutoff=99") {
-			t.Errorf("%s at exhausted paid weekly window: want quota-exhausted refusal, got %+v", profile, d)
-		}
+	d := in.judge(admissionRequest{Profile: "devin-ds41", Effort: "high", Role: "implementer"})
+	if d.OK || d.Exit != gateBlocked || !strings.Contains(d.Reason, "quota exhausted window=7d cutoff=99") {
+		t.Fatalf("paid Devin rung at exhausted weekly window: want quota-exhausted refusal, got %+v", d)
 	}
 
 	next := in.judge(admissionRequest{Profile: "sonnet", Effort: "high", Role: "implementer"})
@@ -74,7 +73,7 @@ func TestDevinFreeRungAdmitsBelowPaidWeeklyCutoff_hk7958(t *testing.T) {
 	}
 }
 
-func TestDevinFreeRungIgnoresMissingPaidWeeklyBucket_hk7958(t *testing.T) {
+func TestDevinFreeRungIgnoresPaidWeeklyBucketAndKeepsFreeLimitHold_hk8957(t *testing.T) {
 	in := devinPaidWeeklyInputs(nil, &admissionFree{State: "available"})
 	d := in.judge(admissionRequest{Profile: "devin-swe2-medium", Effort: "medium", Role: "implementer"})
 	if !d.OK || d.Exit != gateAdmitted {
@@ -82,7 +81,7 @@ func TestDevinFreeRungIgnoresMissingPaidWeeklyBucket_hk7958(t *testing.T) {
 	}
 
 	reset := switchNow.Add(2 * time.Hour)
-	in = devinPaidWeeklyInputs(nil, &admissionFree{State: "exhausted", Reset: &reset})
+	in = devinPaidWeeklyInputs(admissionPct(100), &admissionFree{State: "exhausted", Reset: &reset})
 	d = in.judge(admissionRequest{Profile: "devin-swe2-medium", Effort: "medium", Role: "implementer"})
 	if d.OK || d.Exit != gateBlocked || !strings.HasPrefix(d.Reason, "free limit exceeded until ") {
 		t.Fatalf("free bucket exhaustion must still refuse the free rung: %+v", d)
@@ -117,7 +116,7 @@ func TestDevinAccountGateUsesPerWindowFreshness_hk7958(t *testing.T) {
 		}
 	})
 
-	t.Run("expired short window does not mask exhausted weekly bucket", func(t *testing.T) {
+	t.Run("exhausted weekly bucket does not mask available free bucket", func(t *testing.T) {
 		staleReset, weeklyReset := switchNow.Add(-time.Minute), switchNow.Add(5*24*time.Hour)
 		observation := &shared.Observation{
 			Kind: shared.KindAuto, MeasuredAt: switchNow.Add(-time.Minute), FreeBucket: free,
@@ -127,9 +126,8 @@ func TestDevinAccountGateUsesPerWindowFreshness_hk7958(t *testing.T) {
 			},
 		}
 		a := devinAccountGate(t, observation)
-		_, err := a.Quota.Gate(context.Background(), request)
-		if err == nil || !strings.Contains(err.Error(), "quota exhausted window=7d cutoff=99") {
-			t.Fatalf("fresh exhausted paid weekly bucket must refuse despite an expired short window: %v", err)
+		if _, err := a.Quota.Gate(context.Background(), request); err != nil {
+			t.Fatalf("fresh exhausted paid weekly bucket must not refuse an available free bucket: %v", err)
 		}
 	})
 }

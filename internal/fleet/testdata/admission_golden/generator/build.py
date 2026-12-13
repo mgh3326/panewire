@@ -142,6 +142,7 @@ sc("pi-builder-placed-default", {"pool": "anthropic-api", "profile": "pi-sonnet5
 # devin free bucket
 DEVIN_PAID = [b("7d", 50, t(d=5))]
 sc("devin-swe2-free-available", {"pool": "devin", "profile": "devin-swe2", "effort": "high"}, {"observation": auto(DEVIN_PAID, free={"state": "available"})})
+sc("devin-swe2-paid-exhausted", {"pool": "devin", "profile": "devin-swe2", "effort": "high"}, {"observation": auto([b("7d", 100, t(d=5))], free={"state": "available"})})
 sc("devin-swe2-free-exhausted", {"pool": "devin", "profile": "devin-swe2", "effort": "high"}, {"observation": auto(DEVIN_PAID, free={"state": "exhausted", "resets_at": t(h=5)})})
 sc("devin-swe2-free-reset-passed", {"pool": "devin", "profile": "devin-swe2", "effort": "high"}, {"observation": auto(DEVIN_PAID, free={"state": "exhausted", "resets_at": t(h=-1)})})
 sc("devin-swe2-free-unknown", {"pool": "devin", "profile": "devin-swe2", "effort": "high"}, {"observation": auto(DEVIN_PAID, free={"state": "unknown"})})
@@ -151,6 +152,9 @@ SWE21_CATALOG = CATALOG + [
 ]
 sc("devin-swe21-free-available", {"pool": "devin", "profile": "devin-swe21", "effort": "high"}, {"observation": auto(DEVIN_PAID, free={"state": "available"})},
    note="SWE-2.1 is admitted on Devin's free bucket in panewire; pacelever v0.3.28 does not yet recognize the profile as a free rung.",
+   native={"ok": True, "exit_code": 0, "provider_id": "devin", "reason": "available (free): SWE-2 free bucket; account credits do not constrain this rung", "gate_basis": "free-bucket:swe-2-1-high"}, catalog=SWE21_CATALOG)
+sc("devin-swe21-paid-exhausted", {"pool": "devin", "profile": "devin-swe21", "effort": "high"}, {"observation": auto([b("7d", 100, t(d=5))], free={"state": "available"})},
+   note="SWE-2.1 is admitted on Devin's free bucket with the paid weekly window exhausted.",
    native={"ok": True, "exit_code": 0, "provider_id": "devin", "reason": "available (free): SWE-2 free bucket; account credits do not constrain this rung", "gate_basis": "free-bucket:swe-2-1-high"}, catalog=SWE21_CATALOG)
 sc("devin-swe21-free-exhausted", {"pool": "devin", "profile": "devin-swe21", "effort": "high"}, {"observation": auto(DEVIN_PAID, free={"state": "exhausted", "resets_at": t(h=5)})},
    note="SWE-2.1 is refused on Devin's exhausted free bucket in panewire; pacelever v0.3.28 does not yet recognize the profile as a free rung.",
