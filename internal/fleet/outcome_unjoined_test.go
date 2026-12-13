@@ -245,6 +245,51 @@ func TestDeferredFailureRefreshSaveFailureKeepsLedgerFromTTL(t *testing.T) {
 	}
 }
 
+func TestDeferredFailureVisibleRefreshStillKeepsLedgerUntilDurable(t *testing.T) {
+	f, _ := deferredFailureFixture(t)
+	putEvent(t, f.a, "j", "job.escalate", map[string]any{})
+	f.at(0)
+	putEvent(t, f.a, "j", "job.joined", map[string]any{"pr": "https://github.com/mgh3326/panewire/pull/10"})
+	f.sweeper.saveDeferredFailure = func(jobs string, d deferredFailure) error {
+		if err := saveDeferredFailure(jobs, d); err != nil {
+			return err
+		}
+		return errors.New("injected directory sync failure after visible rename")
+	}
+	f.at(1)
+	path := filepath.Join(f.a.Jobs, pendingFailurePrefix+"j")
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var visible deferredFailure
+	if err := json.Unmarshal(body, &visible); err != nil {
+		t.Fatal(err)
+	}
+	if pr, _ := joinedPR(visible.Job); pr != "https://github.com/mgh3326/panewire/pull/10" {
+		t.Fatalf("injected post-rename failure did not expose refreshed snapshot: PR=%q", pr)
+	}
+	if !pendingFailureRefreshHeld(f.a.Jobs, "j") || !pendingFailureNeedsLedger(f.a, mustLoadJob(t, f.a, "j")) {
+		t.Fatal("visible but unsynced refresh must retain its hold and ledger")
+	}
+
+	// A fresh sweeper rewrites the snapshot durably before releasing the hold.
+	f.sweeper = &TaskPaneSweeper{PR: f.sweeper.PR, TaskState: f.sweeper.TaskState}
+	f.at(2)
+	if pendingFailureRefreshHeld(f.a.Jobs, "j") {
+		t.Fatal("durable retry left the refresh hold behind")
+	}
+}
+
+func mustLoadJob(t *testing.T, a *App, id string) Job {
+	t.Helper()
+	j, err := a.job(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return j
+}
+
 func TestDeferredFailureSaveFailurePreservesSessionAndTaskEnd(t *testing.T) {
 	f, fake := deferredFailureFixture(t)
 	f.tasks["42"] = "done"

@@ -14,6 +14,7 @@ import (
 // A pending file lives alongside the job directories, whose normal reap can
 // delete the ledger before the PR closes (docs/reps.md).
 const pendingFailurePrefix = ".pending-failure-"
+const pendingFailureRefreshPrefix = ".pending-failure-refresh-"
 
 // pendingFailureUnknownAge bounds how long an outcome waits when the linked
 // PR state cannot be read. A month gives a transient handoffkeep outage time
@@ -56,6 +57,9 @@ func newDeferredFailure(j Job, task, ended string) deferredFailure {
 
 func (s *TaskPaneSweeper) loadDeferredFailures(a *App, entries []os.DirEntry) {
 	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), pendingFailureRefreshPrefix) {
+			continue
+		}
 		id, ok := strings.CutPrefix(entry.Name(), pendingFailurePrefix)
 		if !ok || !validID(id) || !entry.Type().IsRegular() {
 			continue
@@ -143,10 +147,36 @@ func saveDeferredFailure(jobs string, d deferredFailure) error {
 	return durable.ReplaceFileAtomicallyInRootSynced(root, pendingFailurePrefix+d.Job.ID, body, 0600)
 }
 
+func savePendingFailureRefreshHold(jobs, id string) error {
+	root, err := os.OpenRoot(jobs)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return durable.ReplaceFileAtomicallyInRootSynced(root, pendingFailureRefreshPrefix+id, []byte(id+"\n"), 0600)
+}
+
+func pendingFailureRefreshHeld(jobs, id string) bool {
+	_, err := os.Lstat(filepath.Join(jobs, pendingFailureRefreshPrefix+id))
+	return err == nil || !errors.Is(err, os.ErrNotExist)
+}
+
+func clearPendingFailureRefreshHold(jobs, id string) bool {
+	path := filepath.Join(jobs, pendingFailureRefreshPrefix+id)
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	durable.SyncDirectoryBestEffort(jobs)
+	return true
+}
+
 // pendingFailureNeedsLedger reports whether the saved attempt predates a
 // joined PR in the current ledger. TTL must keep that ledger until its newer
 // PR identity is durable in the pending snapshot.
 func pendingFailureNeedsLedger(a *App, current Job) bool {
+	if pendingFailureRefreshHeld(a.Jobs, current.ID) {
+		return true
+	}
 	path := filepath.Join(a.Jobs, pendingFailurePrefix+current.ID)
 	body, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -167,8 +197,7 @@ func pendingFailureNeedsLedger(a *App, current Job) bool {
 func removeDeferredFailure(a *App, id string) bool {
 	path := filepath.Join(a.Jobs, pendingFailurePrefix+id)
 	if err := os.Remove(path); err == nil || errors.Is(err, os.ErrNotExist) {
-		durable.SyncDirectoryBestEffort(a.Jobs)
-		return true
+		return clearPendingFailureRefreshHold(a.Jobs, id)
 	}
 	return false
 }
@@ -176,6 +205,10 @@ func removeDeferredFailure(a *App, id string) bool {
 func (s *TaskPaneSweeper) finishFailure(a *App, d deferredFailure) {
 	// A crash during cleanup can replay this write. Handoffkeep deduplicates it
 	// using the same stable job origin.
+	if !clearPendingFailureRefreshHold(a.Jobs, d.Job.ID) {
+		s.info("pending failure refresh hold not removed", "job", d.Job.ID)
+		return
+	}
 	path := filepath.Join(a.Jobs, pendingFailurePrefix+d.Job.ID)
 	err := os.Remove(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {

@@ -209,21 +209,56 @@ func (s *TaskPaneSweeper) retryDeferredFailures(ctx context.Context, a *App, ent
 			}
 			oldPR, oldHead := joinedPR(d.Job)
 			pr, head := joinedPR(current)
-			if pr != oldPR || head != oldHead {
+			held := pendingFailureRefreshHeld(a.Jobs, id)
+			if held || pr != oldPR || head != oldHead {
 				updated := newDeferredFailure(current, d.Task, d.Ended)
 				updated.DeferredAt = d.DeferredAt
-				if !s.persistFailure(a, updated) {
-					if s.failureSaveBlocked == nil {
-						s.failureSaveBlocked = map[string]bool{}
+				if held && pr == oldPR && head == oldHead {
+					// A prior rename may have made this snapshot visible even though
+					// syncing its directory failed. Rewrite it durably before dropping
+					// the hold that protects the ledger.
+					updated = d
+				}
+				if !held {
+					if err := savePendingFailureRefreshHold(a.Jobs, id); err != nil {
+						s.info("pending failure refresh hold not saved", "job", id, "reason", err.Error())
+						s.blockFailureSave(id)
+						continue
 					}
-					s.failureSaveBlocked[id] = true
+				}
+				if !s.persistFailure(a, updated) {
+					continue
+				}
+				if !clearPendingFailureRefreshHold(a.Jobs, id) {
+					s.info("pending failure refresh hold not removed", "job", id)
+					s.blockFailureSave(id)
 					continue
 				}
 				d = s.failures[id]
 			}
+		} else if pendingFailureRefreshHeld(a.Jobs, id) {
+			// The ledger should normally survive while the marker exists. If it
+			// has already disappeared, make the visible snapshot durable before
+			// releasing the hold and replaying it.
+			if !s.persistFailure(a, d) {
+				continue
+			}
+			if !clearPendingFailureRefreshHold(a.Jobs, id) {
+				s.info("pending failure refresh hold not removed", "job", id)
+				s.blockFailureSave(id)
+				continue
+			}
+			d = s.failures[id]
 		}
 		s.attemptFailure(ctx, a, d)
 	}
+}
+
+func (s *TaskPaneSweeper) blockFailureSave(id string) {
+	if s.failureSaveBlocked == nil {
+		s.failureSaveBlocked = map[string]bool{}
+	}
+	s.failureSaveBlocked[id] = true
 }
 
 // attemptFailure returns true when the outcome is final or the obligation is
