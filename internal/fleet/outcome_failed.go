@@ -7,20 +7,9 @@ import (
 	"time"
 )
 
-// Failure reps (docs/reps.md §Automatic outcomes). A job's failure row is
-// written only once its outcome is final:
-//   - it joined no PR, or
-//   - its joined PR is closed unmerged.
-//
-// While the joined PR is open, or its state cannot be read, nothing is written
-// and the job is retried later. A merged PR is left to the merged path, which
-// writes the job's one row. Every row shares the job's origin id, so a job has
-// at most one row, and a row that already exists is kept.
-
-// recordFailedOutcome writes the job's failure rep when its outcome is final.
-// final is false while the joined PR is open or unknown: the caller keeps the
-// job and asks again. A merged PR is final too, since the merged path writes
-// that row. prs reads the task's PRs; nil means an unknown state.
+// recordFailedOutcome writes the job's failure rep when its outcome is final
+// (docs/reps.md). While PR state is open or unknown, the sweep retries. A
+// merged change suppresses the failure row.
 func (a *App) recordFailedOutcome(ctx context.Context, j Job, task, ended string, prs PRReader) (bool, error) {
 	if task == "" || outcomeExcluded(j) {
 		return true, nil
@@ -78,13 +67,9 @@ func (a *App) recordFailedOutcome(ctx context.Context, j Job, task, ended string
 	return true, nil
 }
 
-// jobPRState is the state of the PR the job joined: "none" when it joined none,
-// else "merged", "open", "closed" (closed unmerged), or "unknown" when the task's
-// PR list does not show it or cannot be read.
+// jobPRState checks the joined PR when one was recorded. Otherwise a linked
+// task PR is enough to defer failure, but does not identify the author job.
 func jobPRState(ctx context.Context, j Job, task string, prs PRReader) (string, error) {
-	if !jobHasJoinedPR(j) {
-		return "none", nil
-	}
 	if prs == nil {
 		return "unknown", nil
 	}
@@ -93,9 +78,10 @@ func jobPRState(ctx context.Context, j Job, task string, prs PRReader) (string, 
 		return "", err
 	}
 	pr, head := joinedPR(j)
-	state := "unknown"
+	joined := pr != "" || head != ""
+	state := "none"
 	for _, change := range changes {
-		if !jobChangeMatches(change, pr, head) {
+		if joined && !jobChangeMatches(change, pr, head) {
 			continue
 		}
 		switch strings.ToLower(change.State) {
@@ -103,11 +89,18 @@ func jobPRState(ctx context.Context, j Job, task string, prs PRReader) (string, 
 			return "merged", nil
 		case "open":
 			state = "open"
-		default:
-			if state != "open" {
+		case "closed":
+			if state == "none" {
 				state = "closed"
 			}
+		default:
+			if state != "open" {
+				state = "unknown"
+			}
 		}
+	}
+	if joined && state == "none" {
+		return "unknown", nil
 	}
 	return state, nil
 }
@@ -222,6 +215,9 @@ func (s *TaskPaneSweeper) attemptFailure(ctx context.Context, a *App, d deferred
 		s.settledFailures[id] = true
 		delete(s.failures, id)
 	default:
+		if _, pending := s.failures[id]; !pending {
+			s.info("failure rep deferred", "job", id, "task", d.task, "reason", "pr_open_or_unknown")
+		}
 		s.keepFailure(d)
 	}
 }

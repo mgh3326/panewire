@@ -49,6 +49,8 @@ func seedFailureJob(t *testing.T, a *App, id string, extra map[string]any) {
 	putEvent(t, a, id, "job.joined", map[string]any{"pr": "https://github.com/mgh3326/panewire/pull/77", "head": "abc123"})
 }
 
+func noOutcomePRs(context.Context, string) ([]PRChange, error) { return nil, nil }
+
 // prFake reports the task's one PR 77 in the given state; "merged" carries a
 // merge time.
 func prFake(state string) PRReader {
@@ -82,7 +84,7 @@ func TestFailureRepWritesOneRowPerTerminalEnd(t *testing.T) {
 			defer srv.Close()
 			a := failureApp(t, srv)
 			seedBareJob(t, a, "pw-job", nil)
-			final, err := a.recordFailedOutcome(context.Background(), mustFailureJob(t, a, "pw-job"), "3250", ended, nil)
+			final, err := a.recordFailedOutcome(context.Background(), mustFailureJob(t, a, "pw-job"), "3250", ended, noOutcomePRs)
 			if err != nil || !final {
 				t.Fatalf("final=%v err=%v, want final and no error", final, err)
 			}
@@ -118,14 +120,14 @@ func TestFailureRepSecondWriteForJobDoesNotDuplicate(t *testing.T) {
 	seedBareJob(t, a, "pw-job", nil)
 	j := mustFailureJob(t, a, "pw-job")
 	ctx := context.Background()
-	if _, err := a.recordFailedOutcome(ctx, j, "3250", "reaped", nil); err != nil {
+	if _, err := a.recordFailedOutcome(ctx, j, "3250", "reaped", noOutcomePRs); err != nil {
 		t.Fatal(err)
 	}
 	a.Now = func() time.Time { return time.Date(2026, 11, 7, 9, 0, 0, 0, time.UTC) }
-	if _, err := a.recordFailedOutcome(ctx, j, "3250", "reaped", nil); err != nil {
+	if _, err := a.recordFailedOutcome(ctx, j, "3250", "reaped", noOutcomePRs); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.recordFailedOutcome(ctx, j, "3250", "superseded", nil); err != nil {
+	if _, err := a.recordFailedOutcome(ctx, j, "3250", "superseded", noOutcomePRs); err != nil {
 		t.Fatal(err)
 	}
 	if len(fake.reps) != 1 {
@@ -240,7 +242,7 @@ func TestCatalogExperimentJobWritesNoAutomaticRep(t *testing.T) {
 	}
 
 	seedBareJob(t, a, "pin-job", map[string]any{"override_reason": "operator pin"})
-	if _, err := a.recordFailedOutcome(ctx, mustFailureJob(t, a, "pin-job"), "3250", "escalated", nil); err != nil {
+	if _, err := a.recordFailedOutcome(ctx, mustFailureJob(t, a, "pin-job"), "3250", "escalated", noOutcomePRs); err != nil {
 		t.Fatal(err)
 	}
 	if len(fake.reps) != 1 {
