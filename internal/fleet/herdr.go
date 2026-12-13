@@ -837,8 +837,11 @@ func (a *App) codexInitialScreen(ctx context.Context, s Spawn, launch Launch, pa
 
 var codexContextFooter = regexp.MustCompile(`^Context [0-9]{1,3}%$`)
 
+// codexDividerLine accepts only a rule row at column 0. Codex indents every
+// continuation row of typed or pasted input by two spaces, so a brief's own
+// all-rule line is drawn indented and must stay payload (hk 8913).
 func codexDividerLine(line string) bool {
-	return strings.Contains(line, "─") && strings.Trim(line, " \t─") == ""
+	return strings.HasPrefix(line, "─") && strings.Trim(line, " \t─") == ""
 }
 
 func (a *App) codexComposerReady(screen, cwd string, launch Launch) bool {

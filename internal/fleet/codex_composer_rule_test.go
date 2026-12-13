@@ -43,6 +43,60 @@ func TestCodexComposerRuleLayouts(t *testing.T) {
 	}
 }
 
+// codexIndentedRuleBrief is a brief whose own rule row is drawn as an indented
+// continuation row inside the composer. Only a column-0 rule ends the composer.
+const codexIndentedRuleBrief = "first line\n────────────────\nremaining instructions"
+
+const codexIndentedRuleComposer = "› first line\n  ────────────────\n  remaining instructions\n"
+
+func codexBriefComposerScreen(divider bool) string {
+	if divider {
+		return codexRuleFixtureHeader + codexRuleFixtureDivider + "\n" + codexIndentedRuleComposer + codexRuleFixtureDivider + "\n" + codexRuleFixtureFooter
+	}
+	return codexRuleFixtureHeader + codexIndentedRuleComposer + codexRuleFixtureFooter
+}
+
+func codexSubmittedBriefScreen(divider bool) string {
+	composer := "› Ask Codex to do anything\n"
+	if divider {
+		return codexIndentedRuleComposer + "• Done\n\n" + codexRuleFixtureDivider + "\n" + composer + codexRuleFixtureDivider + "\n" + codexRuleFixtureFooter
+	}
+	return codexIndentedRuleComposer + "• Done\n\n" + composer + codexRuleFixtureFooter
+}
+
+func TestCodexBriefIndentedRuleIsPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name, screen string
+	}{
+		{"dividers", codexBriefComposerScreen(true)},
+		{"no dividers", codexBriefComposerScreen(false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !briefInComposer("codex", tc.screen, codexIndentedRuleBrief) {
+				t.Fatal("briefInComposer cut the composer at the brief's indented rule row")
+			}
+			if !briefReadyToReturn("codex", tc.screen, codexIndentedRuleBrief) {
+				t.Fatal("briefReadyToReturn rejected a complete brief with an indented rule row")
+			}
+		})
+	}
+}
+
+func TestCodexSubmittedBriefIndentedRule(t *testing.T) {
+	for _, tc := range []struct {
+		name, screen string
+	}{
+		{"dividers", codexSubmittedBriefScreen(true)},
+		{"no dividers", codexSubmittedBriefScreen(false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !submittedBrief("codex", tc.screen, codexIndentedRuleBrief) {
+				t.Fatal("submittedBrief dropped the payload after the brief's indented rule row")
+			}
+		})
+	}
+}
+
 func TestCodexBriefParsersStopAtDivider(t *testing.T) {
 	brief := "Please inspect the parser"
 	composerScreen := "› " + brief + "\n" + codexRuleFixtureDivider + "\n" + codexRuleFixtureFooter
