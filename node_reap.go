@@ -211,10 +211,11 @@ func nodeDevinComposerIdle(screen string) bool {
 	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(region), "❭")) == nodeDevinIdlePlaceholder
 }
 
-// nodeCodexComposerState follows mergewake's rule for codex, which draws no
-// dividers: the input starts on the last › line and runs, wrapped or
-// multi-line, until the first blank line above the footer. That input may also
-// be exactly codex's idle placeholder, unless messages are queued above it.
+// nodeCodexComposerState follows mergewake's rule for codex: the input starts
+// on the last › line and runs, wrapped or multi-line, until the first blank or
+// divider line above the footer. Codex 0.177.4 may draw dividers above and
+// below the composer under some terminals (hk 8911). That input may also be
+// exactly codex's idle placeholder, unless messages are queued above it.
 func nodeCodexComposerState(screen string) string {
 	lines := strings.Split(screen, "\n")
 	for index := len(lines) - 1; index >= 0; index-- {
@@ -226,7 +227,7 @@ func nodeCodexComposerState(screen string) string {
 			return nodeComposerHasText
 		}
 		for _, next := range lines[index+1:] {
-			if strings.TrimSpace(next) == "" {
+			if strings.TrimSpace(next) == "" || nodeCodexDividerLine(next) {
 				break
 			}
 			return nodeComposerHasText
@@ -234,6 +235,10 @@ func nodeCodexComposerState(screen string) string {
 		return nodeComposerEmpty
 	}
 	return nodeComposerUnknown
+}
+
+func nodeCodexDividerLine(line string) bool {
+	return strings.Contains(line, "─") && strings.Trim(line, " \t─") == ""
 }
 
 // nodeCodexQueued reports whether the rows above the composer open a queue
