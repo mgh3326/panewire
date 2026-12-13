@@ -272,6 +272,31 @@ func TestEndedJobIDEventStoredUnderRoutedLaneBouncesOnce_hk8960(t *testing.T) {
 	}
 }
 
+func TestDisconnectedJobIDEventIgnoresStaleLabelJobBinding_hk8960(t *testing.T) {
+	h, server, _ := deliveryStageHub(t)
+	target := &hubAgent{machineID: "node-b", relays: make(chan hubRelayInjectEvent, 4), persisted: make(chan hubRelayPersistedEvent, 4)}
+	sender := &hubAgent{machineID: "node-a", relays: make(chan hubRelayInjectEvent, 4), persisted: make(chan hubRelayPersistedEvent, 4)}
+	h.reportRelayPath = r20LanesFile(t, `{"lanes":{"lane-a":{"machine":"node-a","pane":"w1:p1"},"lane-routed":{"machine":"node-c","pane":"old-pane","job":"job-old"}}}`)
+	h.mu.Lock()
+	h.jobs["job-routed"] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: "job-routed", AgentLabel: "lane-routed", Pane: "worker-pane"}, Node: "node-b"}
+	h.jobs["job-old"] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: "job-old", AgentLabel: "lane-routed", Pane: "old-pane"}, Node: "node-c", Completed: true, PaneGone: true, PaneGoneAt: h.now().Add(-time.Minute), PaneGoneReason: "job_completed"}
+	h.nodes["node-a"] = &hubNodeRecord{machineID: "node-a", agent: sender, state: "connected"}
+	h.nodes["node-b"] = &hubNodeRecord{machineID: "node-b", agent: target, state: "connected"}
+	h.mu.Unlock()
+	event := hubJobEventPayload{JobID: laneEventTransportID("job-routed", "ev-disconnected-job"), Epoch: 1, OwnerLane: "job-routed", EventID: "ev-disconnected-job", Text: "review requested", PaneID: "w1:p1"}
+	if result := h.relayLaneEvent(event, sender); result.PersistFailed {
+		t.Fatalf("initial relay=%+v", result)
+	}
+	h.mu.Lock()
+	h.nodes["node-b"].agent = nil
+	h.mu.Unlock()
+	h.retryUndeliverableInboxNotices(t.Context())
+	state := deliveryState(t, server, pw2Caller{"node-a", "node-a", ackStateNodeAToken}, event.EventID)
+	if state["stage"] != laneInboxStageQueued || len(undeliverableNoticeRows(t, h, "lane-a")) != 0 {
+		t.Fatalf("live disconnected job was bounced via stale label route: stage=%v notices=%v", state["stage"], undeliverableNoticeRows(t, h, "lane-a"))
+	}
+}
+
 func TestInvalidConfiguredRouteEntryDoesNotBounceLane_hk8960(t *testing.T) {
 	h, server, now := deliveryStageHub(t)
 	event := hubJobEventPayload{JobID: laneEventTransportID("missing-route", "ev-invalid-route"), Epoch: 1, OwnerLane: "missing-route", EventID: "ev-invalid-route", Text: "review requested", PaneID: "w1:p1"}
@@ -284,6 +309,12 @@ func TestInvalidConfiguredRouteEntryDoesNotBounceLane_hk8960(t *testing.T) {
 	state := deliveryState(t, server, pw2Caller{"node-a", "node-a", ackStateNodeAToken}, event.EventID)
 	if state["stage"] != laneInboxStageQueued || len(undeliverableNoticeRows(t, h, "lane-a")) != 0 {
 		t.Fatalf("invalid configured route settled event: stage=%v notices=%v", state["stage"], undeliverableNoticeRows(t, h, "lane-a"))
+	}
+	h.reportRelayPath = r20LanesFile(t, `{"lanes":{"unrelated-lane":{"machine":"invalid machine","pane":"worker-pane"}}}`)
+	h.retryUndeliverableInboxNotices(t.Context())
+	state = deliveryState(t, server, pw2Caller{"node-a", "node-a", ackStateNodeAToken}, event.EventID)
+	if state["stage"] != laneInboxStageUndeliverable {
+		t.Fatalf("unrelated invalid entry blocked confirmed absence: stage=%v", state["stage"])
 	}
 }
 

@@ -282,19 +282,30 @@ func (h *HubServer) declareUndeliverable(key string, event hubJobEventPayload, c
 	if !validProducerLaneEventID(event.EventID) {
 		return false
 	}
-	ended, ok := h.undeliverableLaneJob(event.OwnerLane, configuredRoute)
+	rewrittenJobID := event.RoutedLane != ""
+	terminalRoute := configuredRoute
+	if rewrittenJobID {
+		// RoutedLane keeps the inbox under the worker label, but terminal
+		// evidence for a job-ID destination belongs to that exact job. A
+		// stale label route may name a different, already-ended job.
+		terminalRoute = reportRelayRoute{}
+	}
+	ended, ok := h.undeliverableLaneJob(event.OwnerLane, terminalRoute)
 	if !ok {
+		if rewrittenJobID {
+			return false
+		}
 		if h.inbox == nil || configuredRoute.Machine != "" || configuredRoute.Pane != "" || !h.laneWasNeverRegistered(event.OwnerLane) {
 			return false
 		}
 		if h.inbox.policy.inboxOnlyClass(event.OwnerLane, h.now()) != "" {
 			return false
 		}
-		routes, routesAvailable := loadReportRelayRoutesForBounce(h.reportRelayPath)
+		_, configuredLanes, routesAvailable := loadReportRelayRoutesForBounce(h.reportRelayPath)
 		if !routesAvailable {
 			return false
 		}
-		if _, exists := routes[event.OwnerLane]; exists {
+		if _, exists := configuredLanes[event.OwnerLane]; exists {
 			return false
 		}
 		created, found, err := h.inbox.store.eventCreatedAt(key)
