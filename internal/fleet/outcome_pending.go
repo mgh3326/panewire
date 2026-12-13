@@ -1,7 +1,6 @@
 package fleet
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -22,12 +21,13 @@ const pendingFailurePrefix = ".pending-failure-"
 const pendingFailureUnknownAge = 30 * 24 * time.Hour
 
 type deferredFailure struct {
-	Job        Job       `json:"job"`
-	Task       string    `json:"task"`
-	Ended      string    `json:"ended"`
-	Attempt    string    `json:"attempt"`
-	DeferredAt time.Time `json:"deferred_at,omitempty"`
-	saved      bool
+	Job             Job       `json:"job"`
+	Task            string    `json:"task"`
+	Ended           string    `json:"ended"`
+	Attempt         string    `json:"attempt"`
+	DeferredAt      time.Time `json:"deferred_at,omitempty"`
+	UnreadableSince time.Time `json:"unreadable_since,omitempty"`
+	saved           bool
 }
 
 func newDeferredFailure(j Job, task, ended string) deferredFailure {
@@ -70,6 +70,15 @@ func (s *TaskPaneSweeper) loadDeferredFailures(a *App, entries []os.DirEntry) {
 			continue
 		}
 		d.saved = true
+		if d.DeferredAt.IsZero() {
+			// Snapshots from before hk 8958 have no age anchor. Start the
+			// bounded wait on this first retry and persist it before use.
+			d.DeferredAt = a.Now().UTC()
+			d.saved = false
+			if s.persistFailure(a, d) {
+				d = s.failures[id]
+			}
+		}
 		s.rememberFailure(d)
 	}
 }
@@ -79,34 +88,39 @@ func (s *TaskPaneSweeper) keepFailure(a *App, d deferredFailure) bool {
 		if d.DeferredAt.IsZero() {
 			d.DeferredAt = a.Now().UTC()
 		}
-		if err := saveDeferredFailure(a.Jobs, d); err != nil {
-			s.info("failure rep not saved", "job", d.Job.ID, "reason", err.Error())
-		} else {
-			d.saved = true
+		if !s.persistFailure(a, d) {
+			s.rememberFailure(d)
+			return false
 		}
+		d = s.failures[d.Job.ID]
 	}
 	s.rememberFailure(d)
-	return d.saved
+	return true
 }
 
-// expiredUnreadableFailure reports whether a deferred outcome has waited long
-// enough that an unreadable PR state falls back to the failure path. A legacy
-// snapshot without a timestamp is treated as already expired.
+func (s *TaskPaneSweeper) persistFailure(a *App, d deferredFailure) bool {
+	writer := s.saveDeferredFailure
+	if writer == nil {
+		writer = saveDeferredFailure
+	}
+	if err := writer(a.Jobs, d); err != nil {
+		s.info("failure rep not saved", "job", d.Job.ID, "reason", err.Error())
+		if s.failureSaveBlocked == nil {
+			s.failureSaveBlocked = map[string]bool{}
+		}
+		s.failureSaveBlocked[d.Job.ID] = true
+		return false
+	}
+	d.saved = true
+	s.rememberFailure(d)
+	delete(s.failureSaveBlocked, d.Job.ID)
+	return true
+}
+
+// expiredUnreadableFailure reports whether PR state has been continuously
+// unreadable for the bounded wait.
 func (d deferredFailure) expiredUnreadableFailure(now time.Time) bool {
-	return d.DeferredAt.IsZero() || !now.Before(d.DeferredAt.Add(pendingFailureUnknownAge))
-}
-
-// recordDeferredFailureFallback writes the failure when the PR state remains
-// unreadable past the bounded wait. A readable open PR continues to defer.
-func (s *TaskPaneSweeper) recordDeferredFailureFallback(ctx context.Context, a *App, d deferredFailure) (bool, error) {
-	state, err := jobPRState(ctx, d.Job, d.Task, s.PR)
-	if err != nil {
-		return a.writeFailedOutcome(ctx, d.Job, d.Task, d.Ended)
-	}
-	if state == "unknown" && d.expiredUnreadableFailure(a.Now()) {
-		return a.writeFailedOutcome(ctx, d.Job, d.Task, d.Ended)
-	}
-	return a.recordFailedOutcome(ctx, d.Job, d.Task, d.Ended, s.PR)
+	return !d.UnreadableSince.IsZero() && !now.Before(d.UnreadableSince.Add(pendingFailureUnknownAge))
 }
 
 func (s *TaskPaneSweeper) rememberFailure(d deferredFailure) {
@@ -129,13 +143,46 @@ func saveDeferredFailure(jobs string, d deferredFailure) error {
 	return durable.ReplaceFileAtomicallyInRootSynced(root, pendingFailurePrefix+d.Job.ID, body, 0600)
 }
 
+// pendingFailureNeedsLedger reports whether the saved attempt predates a
+// joined PR in the current ledger. TTL must keep that ledger until its newer
+// PR identity is durable in the pending snapshot.
+func pendingFailureNeedsLedger(a *App, current Job) bool {
+	path := filepath.Join(a.Jobs, pendingFailurePrefix+current.ID)
+	body, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	var d deferredFailure
+	if err != nil || json.Unmarshal(body, &d) != nil || d.Job.ID != current.ID || d.Task == "" {
+		return true
+	}
+	if jobCompleted(current) || current.OwnerEpoch != d.Job.OwnerEpoch || viewLedger(current.Events).Attempt != d.Attempt {
+		return !removeDeferredFailure(a, current.ID)
+	}
+	oldPR, oldHead := joinedPR(d.Job)
+	pr, head := joinedPR(current)
+	return oldPR != pr || oldHead != head
+}
+
+func removeDeferredFailure(a *App, id string) bool {
+	path := filepath.Join(a.Jobs, pendingFailurePrefix+id)
+	if err := os.Remove(path); err == nil || errors.Is(err, os.ErrNotExist) {
+		durable.SyncDirectoryBestEffort(a.Jobs)
+		return true
+	}
+	return false
+}
+
 func (s *TaskPaneSweeper) finishFailure(a *App, d deferredFailure) {
 	// A crash during cleanup can replay this write. Handoffkeep deduplicates it
 	// using the same stable job origin.
-	err := os.Remove(filepath.Join(a.Jobs, pendingFailurePrefix+d.Job.ID))
+	path := filepath.Join(a.Jobs, pendingFailurePrefix+d.Job.ID)
+	err := os.Remove(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		s.info("pending failure rep not removed", "job", d.Job.ID, "reason", err.Error())
 		return
 	}
+	durable.SyncDirectoryBestEffort(a.Jobs)
 	delete(s.failures, d.Job.ID)
+	delete(s.failureSaveBlocked, d.Job.ID)
 }

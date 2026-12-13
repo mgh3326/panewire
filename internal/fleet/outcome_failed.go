@@ -190,6 +190,7 @@ func (s *TaskPaneSweeper) observeFailure(ctx context.Context, a *App, j Job, tas
 // retryDeferredFailures runs independently of pane candidacy and falls back
 // to the saved snapshot once the local ledger is gone.
 func (s *TaskPaneSweeper) retryDeferredFailures(ctx context.Context, a *App, entries []os.DirEntry) {
+	clear(s.failureSaveBlocked)
 	s.loadDeferredFailures(a, entries)
 	for id, d := range s.failures {
 		if s.settledFailures[id] {
@@ -201,12 +202,21 @@ func (s *TaskPaneSweeper) retryDeferredFailures(ctx context.Context, a *App, ent
 			s.info("failure rep deferred", "job", id, "reason", "job_unreadable")
 			continue
 		}
-		if err == nil && current.OwnerEpoch == d.Job.OwnerEpoch && viewLedger(current.Events).Attempt == d.Attempt {
+		if err == nil {
+			if current.OwnerEpoch != d.Job.OwnerEpoch || viewLedger(current.Events).Attempt != d.Attempt || jobCompleted(current) {
+				s.finishFailure(a, d)
+				continue
+			}
 			oldPR, oldHead := joinedPR(d.Job)
 			pr, head := joinedPR(current)
 			if pr != oldPR || head != oldHead {
-				d = newDeferredFailure(current, d.Task, d.Ended)
-				if !s.keepFailure(a, d) {
+				updated := newDeferredFailure(current, d.Task, d.Ended)
+				updated.DeferredAt = d.DeferredAt
+				if !s.persistFailure(a, updated) {
+					if s.failureSaveBlocked == nil {
+						s.failureSaveBlocked = map[string]bool{}
+					}
+					s.failureSaveBlocked[id] = true
 					continue
 				}
 				d = s.failures[id]
@@ -224,12 +234,39 @@ func (s *TaskPaneSweeper) attemptFailure(ctx context.Context, a *App, d deferred
 		return true
 	}
 	previous, pending := s.failures[id]
+	state, readErr := jobPRState(ctx, d.Job, d.Task, s.PR)
+	now := a.Now().UTC()
 	var final bool
 	var err error
-	if (d.saved || !d.DeferredAt.IsZero()) && d.expiredUnreadableFailure(a.Now()) {
-		final, err = s.recordDeferredFailureFallback(ctx, a, d)
-	} else {
-		final, err = a.recordFailedOutcome(ctx, d.Job, d.Task, d.Ended, s.PR)
+	switch {
+	case readErr != nil || state == "unknown":
+		if d.UnreadableSince.IsZero() {
+			d.UnreadableSince = now
+			d.saved = false
+			if !s.keepFailure(a, d) {
+				return false
+			}
+			d = s.failures[id]
+		}
+		if d.saved && d.expiredUnreadableFailure(now) {
+			final, err = a.writeFailedOutcome(ctx, d.Job, d.Task, d.Ended)
+		} else {
+			s.info("failure rep deferred", "job", id, "task", d.Task, "reason", "pr_state_unreadable")
+			return s.keepFailure(a, d)
+		}
+	case state == "open":
+		if !d.UnreadableSince.IsZero() {
+			d.UnreadableSince = time.Time{}
+			d.saved = false
+		}
+		if !pending {
+			s.info("failure rep deferred", "job", id, "task", d.Task, "reason", "pr_open")
+		}
+		return s.keepFailure(a, d)
+	case state == "merged":
+		final = true
+	default:
+		final, err = a.writeFailedOutcome(ctx, d.Job, d.Task, d.Ended)
 	}
 	switch {
 	case err != nil:
@@ -244,7 +281,7 @@ func (s *TaskPaneSweeper) attemptFailure(ctx context.Context, a *App, d deferred
 		}
 		return true
 	default:
-		if !pending {
+		if !pending && state == "open" {
 			s.info("failure rep deferred", "job", id, "task", d.Task, "reason", "pr_open_or_unknown")
 		}
 	}

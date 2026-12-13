@@ -435,6 +435,11 @@ type TaskPaneSweeper struct {
 	// (outcome_failed.go).
 	failures        map[string]deferredFailure
 	settledFailures map[string]bool
+	// failureSaveBlocked keeps job-directory expiry from deleting the only
+	// current ledger after a newer joined PR could not replace its snapshot.
+	failureSaveBlocked map[string]bool
+	// saveDeferredFailure is a test seam for the durable pending snapshot write.
+	saveDeferredFailure func(jobs string, d deferredFailure) error
 	// textfileWarned holds the textfile publication failures already warned
 	// about, by reason, so a daemon logs each one once
 	// (publishPaneMetricTextfile).
@@ -1617,7 +1622,27 @@ func (s *TaskPaneSweeper) paneUnlistedHeld(ctx context.Context, a *App, j Job, t
 	if !a.sameJobOwnerEpoch(j) {
 		return paneSweepKept("job_changed")
 	}
-	s.reapSweptPaneHeld(ctx, a, j, j, task, paneSweepJobEnd(j, ""), jobSession{}, false, a.Now())
+	end := paneSweepJobEnd(j, "")
+	if task != "" {
+		if read := s.readTask(ctx, task); read.err == nil {
+			if taskEnd, eligible := paneSweepTaskEnd(read.status); eligible {
+				end = taskEnd
+			}
+		}
+	}
+	if end.state == "lost" {
+		if store, err := a.jobStore(); err == nil {
+			if record, err := store.Get(ctx, j.ID); err == nil {
+				switch str(record, "state") {
+				case "completed":
+					end.state, end.reason = "completed", "job_completed"
+				case "lost":
+					end.state, end.reason = "lost", "job_lost"
+				}
+			}
+		}
+	}
+	s.reapSweptPaneHeld(ctx, a, j, j, task, end, jobSession{}, false, a.Now())
 	swept.Reason = SweepPaneGone
 	return paneSweepClose{swept: swept}
 }
@@ -1629,15 +1654,20 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	delete(s.idleSince, key)
 	delete(s.endedSince, key)
 	ctx = withJobEpoch(ctx, j)
+	if haveSession {
+		// The pane is already closed; persist its last live usage and skills
+		// even when the pending failure snapshot cannot be saved yet.
+		_ = a.writeJobSession(ctx, latest, session)
+	}
 	successor := paneSweepReplacedBy(latest)
+	// Record the task-derived end before attempting the pending file. If that
+	// file cannot be saved, a pane-gone retry can still recover this state from
+	// the job record instead of inferring lost from the now-missing pane.
+	_ = a.markSweptJob(ctx, latest, end.state)
 	if successor == "" && !s.closedFailure(ctx, a, latest, task) {
 		// The pane is gone, but the ledger must stay eligible for retry
 		// until its failure obligation is final or durable.
 		return
-	}
-	err := a.markSweptJob(ctx, latest, end.state)
-	if haveSession && !IsJobReassigned(err) {
-		_ = a.writeJobSession(ctx, latest, session)
 	}
 	if err := a.releaseQuota(ctx, j); err != nil {
 		a.warn("quota retained: %v", err)

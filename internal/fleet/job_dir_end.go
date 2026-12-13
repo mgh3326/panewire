@@ -60,6 +60,9 @@ func (s *TaskPaneSweeper) queueEndedJobDir(id string, at time.Time) {
 // as an expiry does; a pass holds no node command lock here.
 func (s *TaskPaneSweeper) expireEndedJobDirs(ctx context.Context, a *App) {
 	for id, at := range s.endedDirs {
+		if s.failureSaveBlocked[id] {
+			continue
+		}
 		if a.Now().Sub(at) >= MinJobDirTTL {
 			delete(s.endedDirs, id)
 			continue
