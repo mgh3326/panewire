@@ -182,11 +182,20 @@ func (c Config) drive(ctx context.Context, terminal Terminal) (string, error) {
 	panelDrawn := func() bool {
 		return hasWindowedLine(cleanScreen(string(out.b[submitAt:])))
 	}
+	// fetchStarted reports whether devin said it was fetching the usage panel
+	// after Enter. A devin that has started the fetch and draws no panel is
+	// not one without a panel: its status line must not stand in for it.
+	fetchStarted := func() bool {
+		return submitted && strings.Contains(strings.ToLower(cleanScreen(string(out.b[submitAt:]))), "fetching account usage")
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return "", errors.New("probe cancelled stage=" + stage)
 		case <-expired:
+			if !panelDrawn() && fetchStarted() {
+				return "", errors.New("probe timeout stage=panel-fetch")
+			}
 			// A devin with no usage panel draws only its status line after
 			// /usage. That screen is the reading, not an error.
 			if submitted && !panelDrawn() && parsed() {
@@ -195,6 +204,9 @@ func (c Config) drive(ctx context.Context, terminal Terminal) (string, error) {
 			return "", errors.New("probe timeout stage=" + stage)
 		case chunk, ok := <-chunks:
 			if !ok {
+				if !panelDrawn() && fetchStarted() {
+					return "", errors.New("probe exited before complete usage panel stage=panel-fetch")
+				}
 				if parsed() {
 					return string(out.b), nil
 				}
