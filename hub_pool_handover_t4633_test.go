@@ -28,9 +28,9 @@ func handoverPolicy() quotaPolicy {
 	return quotaPolicy{Expected: time.Hour, Urgent: map[int]bool{1: true, 2: true}, MaxWaits: 1, ResumeText: "continue"}
 }
 
-func handoverFixture(t *testing.T, job string, priority int, expected time.Duration) *quotaReplaceFixture {
+func handoverFixture(t *testing.T, job string, priority int, expected time.Duration, heldProfile ...string) *quotaReplaceFixture {
 	t.Helper()
-	f := newQuotaReplaceFixture(t, "implementer", job)
+	f := newQuotaReplaceFixtureLogged(t, "implementer", job, nil, io.Discard, heldProfile...)
 	f.hub.mu.Lock()
 	f.hub.nodes["machine-a"].capabilities[hubCapabilityCloseOps] = true
 	f.hub.nodes["machine-a"].capabilities[hubCapabilityHandoverCheck] = true

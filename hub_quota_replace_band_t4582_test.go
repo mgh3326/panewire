@@ -6,18 +6,27 @@ import (
 )
 
 func TestQuotaStopWeeklyDevinReplacementExcludesCatalogPool(t *testing.T) {
-	f := newQuotaReplaceFixtureLogged(t, "reviewer", "mwr-44-p1", nil, io.Discard, "devin-swe21")
-	f.jobs.records[f.job]["pool"] = "devin"
-	f.stopPool = "devin"
-	f.stopWindow = "7d"
-	placed := hubSpawnOutcome{RC: 0, Stage: "done", Host: quotaPlaced, Pane: "w9:p1", Profile: "sonnet"}
-	result, _ := f.run(t, placed, 4)
-	if !result.ok || result.job != "mwr-44-p1-q1" {
-		t.Fatalf("replacement=%+v, want mwr-44-p1-q1", result)
-	}
-	args := f.successor(t, result.job).Args
-	if got := hubSpawnArg(args, "--exclude-pool"); got != "devin" {
-		t.Fatalf("--exclude-pool=%q, want devin", got)
+	for _, tc := range []struct {
+		name, profile, want string
+	}{
+		{"free rung", "devin-swe21", "devin"},
+		{"paid rung", "devin-ds41", "devin-paid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newQuotaReplaceFixtureLogged(t, "reviewer", "mwr-44-p1", nil, io.Discard, tc.profile)
+			f.jobs.records[f.job]["pool"] = "devin"
+			f.stopPool = "devin"
+			f.stopWindow = "7d"
+			placed := hubSpawnOutcome{RC: 0, Stage: "done", Host: quotaPlaced, Pane: "w9:p1", Profile: "sonnet"}
+			result, _ := f.run(t, placed, 4)
+			if !result.ok || result.job != "mwr-44-p1-q1" {
+				t.Fatalf("replacement=%+v, want mwr-44-p1-q1", result)
+			}
+			args := f.successor(t, result.job).Args
+			if got := hubSpawnArg(args, "--exclude-pool"); got != tc.want {
+				t.Fatalf("--exclude-pool=%q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -68,22 +77,29 @@ func TestQuotaStopFreeBandDevinReplacementExcludesOnlyFreeRungs_T4582(t *testing
 
 func TestQuotaStopReplacementExcludeByWindow(t *testing.T) {
 	for _, tc := range []struct {
-		name, pool, reason, want string
-		accountScoped            bool
+		name, pool, reason, profile, want string
+		accountScoped                     bool
 	}{
-		{"weekly with account", "devin", "quota_stop pool=devin window=7d", "devin", true},
-		{"daily", "devin", "quota_stop pool=devin window=1d", "devin-paid", false},
-		{"daily with account", "devin", "quota_stop pool=devin window=1d", "", true},
-		{"older node", "devin", "quota_stop pool=devin", "devin-paid", false},
-		{"older node with account", "devin", "quota_stop pool=devin", "", true},
-		{"free model", "devin", "quota_stop pool=devin-free", "devin-free", false},
-		{"another pool", "claude", "quota_stop pool=claude window=7d", "claude", false},
-		{"another account", "commandcode", "quota_stop pool=commandcode window=7d", "", true},
-		{"no stop pool", "devin", "quota_stop", "devin", false},
+		{"weekly free rung", "devin", "quota_stop pool=devin window=7d", "devin-swe2", "devin", false},
+		{"weekly free rung with account", "devin", "quota_stop pool=devin window=7d", "devin-swe2", "devin", true},
+		{"weekly paid rung", "devin", "quota_stop pool=devin window=7d", "devin-ds41", "devin-paid", false},
+		{"weekly empty profile", "devin", "quota_stop pool=devin window=7d", "", "devin-paid", false},
+		{"weekly unknown profile", "devin", "quota_stop pool=devin window=7d", "devin-not-a-rung", "devin-paid", false},
+		{"weekly paid rung with account", "devin", "quota_stop pool=devin window=7d", "devin-ds41", "", true},
+		{"weekly empty profile with account", "devin", "quota_stop pool=devin window=7d", "", "", true},
+		{"weekly unknown profile with account", "devin", "quota_stop pool=devin window=7d", "devin-not-a-rung", "", true},
+		{"daily free rung", "devin", "quota_stop pool=devin window=1d", "devin-swe2", "devin-paid", false},
+		{"daily paid rung with account", "devin", "quota_stop pool=devin window=1d", "devin-ds41", "", true},
+		{"older node free rung", "devin", "quota_stop pool=devin", "devin-swe21", "devin-paid", false},
+		{"older node paid rung with account", "devin", "quota_stop pool=devin", "devin-ds41", "", true},
+		{"free model", "devin", "quota_stop pool=devin-free", "devin-swe2", "devin-free", false},
+		{"another pool", "claude", "quota_stop pool=claude window=7d", "sonnet", "claude", false},
+		{"another account", "commandcode", "quota_stop pool=commandcode window=7d", "sonnet", "", true},
+		{"no stop pool", "devin", "quota_stop", "devin-swe2", "devin", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stopPool, _ := quotaStopReasonFields(tc.reason)
-			if got := quotaReplacementExcludePool(tc.pool, stopPool, tc.reason, tc.accountScoped); got != tc.want {
+			if got := quotaReplacementExcludePool(tc.pool, stopPool, tc.reason, tc.profile, tc.accountScoped); got != tc.want {
 				t.Fatalf("exclude=%q, want %q", got, tc.want)
 			}
 		})
