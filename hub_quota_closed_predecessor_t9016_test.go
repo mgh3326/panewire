@@ -176,7 +176,7 @@ func TestQuotaStopClosedPredecessorRow3RevokedWhileSuccessorUnboundIsCancelled(t
 // serveWithdrawal answers the node commands of a landed successor's withdrawal
 // until want ops were seen, rejecting any command the real node would refuse to
 // decode (decodeNodeCommandArgs is the node's own validation).
-func (f *quotaReplaceFixture) serveWithdrawal(t *testing.T, task hubSpawnTask, paneStatus string, want int) []string {
+func (f *quotaReplaceFixture) serveWithdrawal(t *testing.T, task hubSpawnTask, paneStatus string, want int, closeResult hubJobCloseResult) []string {
 	t.Helper()
 	var ops []string
 	for range want {
@@ -207,12 +207,16 @@ func (f *quotaReplaceFixture) serveWithdrawal(t *testing.T, task hubSpawnTask, p
 			if err := json.Unmarshal(command["args"], &req); err != nil || req.Job != task.Job || req.Lane != "parent" || req.Outcome != "superseded" || req.Reason != quotaPredecessorRevoked {
 				t.Fatalf("job.close %+v err=%v", req, err)
 			}
-			nodeCommandReplyTo(t, f.node, command, map[string]any{"result": hubJobCloseResult{Name: "00009-job.revoked.json", Record: jobCloseRecord{Kind: jobCloseKind, JobID: task.Job}}})
+			nodeCommandReplyTo(t, f.node, command, map[string]any{"result": closeResult})
 		default:
 			t.Fatalf("unexpected node command %s", op)
 		}
 	}
 	return ops
+}
+
+func closeReceipt(job string) hubJobCloseResult {
+	return hubJobCloseResult{Name: "00009-job.revoked.json", Record: jobCloseRecord{Kind: jobCloseKind, JobID: job}}
 }
 
 func requireWithdrawnLine(t *testing.T, logs *syncBuffer, job, successor string) string {
@@ -237,7 +241,7 @@ func TestQuotaStopClosedPredecessorRow3RevokedAfterLandingClosesTheSuccessor(t *
 	task := f.claimQuotaSuccessor(t, false)
 	f.landQuotaSuccessor(t, task)
 	f.revoke(t)
-	if ops := strings.Join(f.serveWithdrawal(t, task, "idle", 4), ","); ops != "agents.list,pane.capture,pane.close,job.mark_lost" {
+	if ops := strings.Join(f.serveWithdrawal(t, task, "idle", 4, hubJobCloseResult{}), ","); ops != "agents.list,pane.capture,pane.close,job.mark_lost" {
 		t.Fatalf("node commands %v", ops)
 	}
 	requireWithdrawnLine(t, logs, "mwr-94-p1", "mwr-94-p1-q1")
@@ -283,7 +287,7 @@ func TestQuotaStopClosedPredecessorRow3RevokedWhileSuccessorWorkingClosesItsJob(
 	task := f.claimQuotaSuccessor(t, false)
 	f.landQuotaSuccessor(t, task)
 	f.revoke(t)
-	if ops := strings.Join(f.serveWithdrawal(t, task, "working", 2), ","); ops != "agents.list,job.close" {
+	if ops := strings.Join(f.serveWithdrawal(t, task, "working", 2, closeReceipt(task.Job)), ","); ops != "agents.list,job.close" {
 		t.Fatalf("node commands %v", ops)
 	}
 	if line := requireWithdrawnLine(t, logs, "mwr-97-p1", "mwr-97-p1-q1"); !strings.Contains(line, "via=job_close") {
@@ -309,21 +313,122 @@ func TestQuotaStopClosedPredecessorRow3StaleEpochRevocationWithdrawsNothing(t *t
 	}
 }
 
-// A withdrawal that did not finish is resumed by the reconcile pass while the
-// owner's end of the predecessor is on record: here the hub never ran the hook.
+// A withdrawal that did not finish is resumed by the reconcile pass from the
+// recorded owner revocation, whatever the loss flags say: here the predecessor
+// already had its final job.lost (a replaced job gets one) before the owner closed it.
 func TestQuotaStopClosedPredecessorRow3ReconcileResumesAWithdrawal(t *testing.T) {
 	f, logs := closedPredecessorFixture(t, "mwr-99-p1")
 	f.registerPredecessor(t)
 	task := f.claimQuotaSuccessor(t, false)
 	f.hub.mu.Lock()
-	f.hub.jobs[f.job].Completed = true // observeJobRevocation's record
+	f.hub.jobs[f.job].Completed, f.hub.jobs[f.job].LostSettled = true, true
 	f.hub.mu.Unlock()
+	f.hub.recordQuotaOwnerRevocation("machine-a", hubJobEventPayload{JobID: f.job, Epoch: 1})
 	f.hub.reconcileQuotaReplacements(t.Context())
 	got, err := f.hub.inbox.store.spawnTask(t.Context(), task.Request.RequestID)
 	if err != nil || got.Status != "cancelled" {
 		t.Fatalf("successor %+v err=%v", got.Status, err)
 	}
 	requireWithdrawnLine(t, logs, "mwr-99-p1", "mwr-99-p1-q1")
+}
+
+// A node that reconnects without the predecessor in its active list sets
+// Completed on it; that inference is no owner revocation and withdraws nothing.
+func TestQuotaStopClosedPredecessorRow3ReconnectWithoutRevocationWithdrawsNothing(t *testing.T) {
+	f, logs := closedPredecessorFixture(t, "mwr-101-p1")
+	f.registerPredecessor(t)
+	task := f.claimQuotaSuccessor(t, false)
+	f.hub.mu.Lock()
+	f.hub.jobs[f.job].Completed = true
+	f.hub.mu.Unlock()
+	f.hub.reconcileQuotaReplacements(t.Context())
+	got, err := f.hub.inbox.store.spawnTask(t.Context(), task.Request.RequestID)
+	if err != nil || got.Status != "accepted" {
+		t.Fatalf("successor %+v err=%v", got.Status, err)
+	}
+	if lines := logs.lines("quota-stop successor"); len(lines) != 0 {
+		t.Fatalf("log lines %q", lines)
+	}
+}
+
+// A job.revoked that arrives while a replacement holds the predecessor's job lock
+// is recorded without that lock, and the withdrawal runs once the lock frees.
+func TestQuotaStopClosedPredecessorRow3RevokedWhileTheJobLockIsHeldIsRecorded(t *testing.T) {
+	f, logs := closedPredecessorFixture(t, "mwr-102-p1")
+	f.registerPredecessor(t)
+	task := f.claimQuotaSuccessor(t, false)
+	unlock, err := f.hub.poolActionLocks.lock(t.Context(), f.job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.revoke(t)
+	eventually(t, 3*time.Second, "the revocation to be recorded under a held lock", func() bool { return f.hub.quotaOwnerRevoked(f.job) })
+	if ended, _ := f.hub.quotaPredecessorEnded(f.job); !ended {
+		t.Fatal("the replacement paths do not see the recorded revocation")
+	}
+	unlock()
+	eventually(t, 3*time.Second, "the withdrawal after the lock freed", func() bool {
+		got, err := f.hub.inbox.store.spawnTask(t.Context(), task.Request.RequestID)
+		return err == nil && got.Status == "cancelled"
+	})
+	requireWithdrawnLine(t, logs, "mwr-102-p1", "mwr-102-p1-q1")
+}
+
+// The owner closes the root of a chain old -> old-q1 -> old-q2: q1's record is
+// already lost (replaced_by), and the withdrawal goes on to the live q2.
+func TestQuotaStopClosedPredecessorRow3FollowsTheReplacementChain(t *testing.T) {
+	f, logs := closedPredecessorFixture(t, "mwr-103-p1")
+	f.registerPredecessor(t)
+	q1 := f.claimQuotaSuccessor(t, false)
+	f.landQuotaSuccessor(t, q1)
+	f.jobs.mu.Lock()
+	f.jobs.records[q1.Job] = map[string]any{"state": "lost", "pool": "claude", "end_reason": "quota_stop pool=claude replaced_by=" + q1.Job + "-q1"}
+	f.jobs.mu.Unlock()
+	q1, err := f.hub.inbox.store.spawnTask(t.Context(), q1.Request.RequestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q2Job, _, _ := quotaReplacementJob(q1.Job)
+	request, err := quotaReplacementRequest(q1.Request, q1.Job, q2Job, "claude", "claude", "reviewer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior, err := fleet.ValidateSubmission(q1.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.hub.inbox.store.releaseCompletedSpawnRole(t.Context(), q1.Request.RequestID, prior.RoleKey()); err != nil {
+		t.Fatal(err)
+	}
+	q2, _, err := f.hub.inbox.store.claimSpawnFrom(t.Context(), request, q2Job, "parent", time.Now(), q1.Job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.revoke(t)
+	eventually(t, 3*time.Second, "the live end of the chain to be cancelled", func() bool {
+		got, err := f.hub.inbox.store.spawnTask(t.Context(), q2.Request.RequestID)
+		return err == nil && got.Status == "cancelled"
+	})
+	requireWithdrawnLine(t, logs, q1.Job, q2Job)
+	// The replacement path sees the root's revocation for a stop of q2.
+	if ended, _ := f.hub.quotaPredecessorEnded(q2Job); !ended {
+		t.Fatal("a stop of the chain's last link is not fenced by the root's revocation")
+	}
+}
+
+// A working successor whose node answers job_unknown (no events directory, a
+// permission error) is not logged as withdrawn: nothing was recorded there.
+func TestQuotaStopClosedPredecessorRow3JobUnknownIsNotAWithdrawal(t *testing.T) {
+	f, logs := closedPredecessorFixture(t, "mwr-104-p1")
+	f.registerPredecessor(t)
+	task := f.claimQuotaSuccessor(t, false)
+	f.landQuotaSuccessor(t, task)
+	f.revoke(t)
+	f.serveWithdrawal(t, task, "working", 2, hubJobCloseResult{Refusal: "job_unknown"})
+	eventually(t, 3*time.Second, "the unconfirmed close to be logged", func() bool { return len(logs.lines("job_close_unconfirmed")) == 1 })
+	if lines := logs.lines("quota-stop successor withdrawn"); len(lines) != 0 {
+		t.Fatalf("withdrawn without a close receipt: %q", lines)
+	}
 }
 
 // Row 3 never touches a job the owner spawned under the next name in the chain:

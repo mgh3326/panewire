@@ -896,6 +896,14 @@ func (h *HubServer) reconcileQuotaReplacements(ctx context.Context) int {
 		return 0
 	}
 	h.loopTick(loopQuotaLadder)
+	// A withdrawal an owner's revocation started that did not finish (a node offline,
+	// a sent successor still settling, a restart) is resumed from the recorded
+	// revocation, not from the newest lineage rows (hk 9016).
+	for _, job := range h.quotaRevokedJobs() {
+		if h.withdrawQuotaSuccessor(ctx, job, nil, true) {
+			h.settleQuotaOwnerRevocation(job)
+		}
+	}
 	successors, err := h.inbox.store.quotaSuccessorSpawns(ctx)
 	if err != nil {
 		h.loopNoteSilentError(loopQuotaLadder, "hub_quota_replace.go:quotaSuccessorSpawns", err)
@@ -930,17 +938,6 @@ func (h *HubServer) reconcileQuotaReplacements(ctx context.Context) int {
 			// Keep made/done unchanged for this successor, but still let a sent
 			// successor reach pointer recovery below. finishQuotaReplacement
 			// rereads its prerequisites and fails closed if they remain unknown.
-		}
-		// A withdrawal a revocation started that did not finish (a node offline, a
-		// sent successor still settling, a restart) is resumed here while the owner's
-		// end of the predecessor is on record (hk 9016).
-		switch successor.Status {
-		case "failed", "refused", "given_up", "cancelled":
-		default:
-			if h.quotaPredecessorRevokedByOwner(successor.ReplacedFrom) {
-				h.withdrawQuotaSuccessor(ctx, successor.ReplacedFrom, nil, true)
-				continue
-			}
 		}
 		// A successor that is placed or was sent to a node, at any age: a restart
 		// between the claim and the pointer is repaired well inside the watcher's

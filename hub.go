@@ -628,6 +628,11 @@ type HubServer struct {
 	ownerWork              hubOwnerWork
 	poolActionLocks        hubKeyedLocks
 	poolActionMu           sync.Mutex
+
+	// quotaRevoked holds the owner revocations a quota-stop withdrawal resumes from.
+	quotaRevokedMu sync.Mutex
+	quotaRevoked   map[string]quotaOwnerRevocation
+
 	// poolActionObserved avoids repeating inventory logs while an action is active.
 	poolActionObserved sync.Map
 	placementTraces    hubKeyedLocks
@@ -1842,6 +1847,7 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 				// console would keep a closed job "active" forever. The relay
 				// itself runs either way; job.lost is not terminal and never
 				// takes this branch.
+				h.noteQuotaOwnerRevocation(machineID, event)
 				if !h.observeJobRevocation(machineID, event, received) {
 					h.lateRegisterJobCompletion(machineID, event, received)
 				}
