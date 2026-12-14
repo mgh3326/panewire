@@ -214,3 +214,15 @@ func TestQuotaStopImplementerFindsItsInheritedTask(t *testing.T) {
 		t.Fatalf("sends=%d announced=%d", rig.sends, len(rig.announce))
 	}
 }
+
+func TestQuotaStopManagerAnnouncesWeeklyDevinWindow(t *testing.T) {
+	screen := filepath.Join(t.TempDir(), "devin-weekly.txt")
+	if err := os.WriteFile(screen, []byte("Quota exhausted — Your weekly usage quota has been exhausted\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rig := newRoleStopRigScreen(t, "reviewer", time.Minute, roleStopTask, screen, "devin-swe21")
+	rig.run()
+	if len(rig.announce) != 1 || rig.announce[0].Pool != "devin" || rig.announce[0].Window != "7d" {
+		t.Fatalf("announcements = %+v, want one devin weekly stop", rig.announce)
+	}
+}
