@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"io"
+	"strings"
 	"time"
 )
 
@@ -31,11 +32,40 @@ func (h *HubServer) quotaPredecessorEnded(job string) (ended bool, how string) {
 	return false, ""
 }
 
-// startQuotaSuccessorWithdrawal withdraws the quota-stop successor of old, off the
-// node's websocket reader, after the hub saw old's owner revoke it. Most revoked
-// jobs have no successor and the call returns after one store read.
-func (h *HubServer) startQuotaSuccessorWithdrawal(old string) {
-	if h.inbox == nil || old == "" {
+// quotaPredecessorRevokedByOwner is quotaPredecessorEnded without a final loss:
+// the owner's close or revocation (or a completion), recorded in memory or in the
+// owner assignment on disk. A final job.lost is the watcher's, and a replaced
+// predecessor gets one: it never withdraws the successor that replaced it.
+func (h *HubServer) quotaPredecessorRevokedByOwner(job string) bool {
+	h.mu.Lock()
+	record := h.jobs[job]
+	closed := record != nil && record.Completed && !record.LostSettled
+	h.mu.Unlock()
+	if closed {
+		return true
+	}
+	assignment, found, err := h.ownerAssignment(job)
+	return err == nil && found && assignment.Ended && !assignment.Lost
+}
+
+// revocationFenced reports whether event is a revocation of the current
+// assignment: the registered record names the reporting node and the event's
+// epoch (the fence observeJobRevocation applies, read without its lock wait).
+func (h *HubServer) revocationFenced(machineID string, event hubJobEventPayload) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	job := h.jobs[event.JobID]
+	return job != nil && !job.Reassigning && job.Epoch == event.Epoch && job.Node == machineID
+}
+
+// startQuotaSuccessorWithdrawal withdraws the quota-stop successor of the job
+// event revokes, off the node's websocket reader. Most revoked jobs have no
+// successor and the call returns after one store read. A revocation that the
+// registered record does not fence (a former owner's, a stale epoch) does
+// nothing. A withdrawal that cannot finish now is resumed by the reconcile pass.
+func (h *HubServer) startQuotaSuccessorWithdrawal(machineID string, event hubJobEventPayload) {
+	old := event.JobID
+	if h.inbox == nil || old == "" || !h.revocationFenced(machineID, event) {
 		return
 	}
 	h.closeMu.Lock()
@@ -47,7 +77,7 @@ func (h *HubServer) startQuotaSuccessorWithdrawal(old string) {
 	h.closeMu.Unlock()
 	go func() {
 		defer h.spawnWorkers.Done()
-		h.withdrawQuotaSuccessor(h.closeCtx, old)
+		h.withdrawQuotaSuccessor(h.closeCtx, old, func() bool { return h.revocationFenced(machineID, event) }, false)
 	}()
 }
 
@@ -59,19 +89,30 @@ func (h *HubServer) startQuotaSuccessorWithdrawal(old string) {
 // successor the claim itself recorded as old's replacement is touched
 // (quotaLineageHolds): a job the owner spawned under the next name in the chain is
 // not.
-func (h *HubServer) withdrawQuotaSuccessor(ctx context.Context, old string) {
+func (h *HubServer) withdrawQuotaSuccessor(ctx context.Context, old string, fenced func() bool, resume bool) {
 	successorJob, _, ok := quotaReplacementJob(old)
 	if !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, quotaReplaceBudget+quotaReplaceSlack)
 	defer cancel()
-	unlock, free := h.lockWithoutPoolAction(ctx, old)
+	lockJob := h.lockWithoutPoolAction
+	if resume {
+		// The periodic pass never waits for a job's lock, nor for a sent successor.
+		lockJob = h.tryLockWithoutPoolAction
+	}
+	unlock, free := lockJob(ctx, old)
 	if !free {
+		if resume {
+			return
+		}
 		h.logger.Warn("quota-stop successor withdrawal not run", "job", old, "successor", successorJob, "reason", "pool_action_pending")
 		return
 	}
 	defer unlock()
+	if fenced != nil && !fenced() {
+		return // the assignment moved on while this waited for the job's lock.
+	}
 	store := h.inbox.store
 	holder, err := store.latestSpawnForJob(ctx, old)
 	if err != nil {
@@ -107,6 +148,8 @@ func (h *HubServer) withdrawQuotaSuccessor(ctx context.Context, old string) {
 				return
 			}
 			// The request moved on since the read: look at it again.
+		case spawnStatusActive(successor.Status) && resume:
+			return // the next pass looks again.
 		case spawnStatusActive(successor.Status):
 			// Bound or sent: it can still land, and a landed job is closed below.
 			// Waiting is only an observation of the outcome, never a cancel.
@@ -149,6 +192,14 @@ func (h *HubServer) closeLandedQuotaSuccessor(ctx context.Context, old string, s
 	probe := h.probeHeldPane(ctx, spawnHolderHost(successor), successor.Outcome.Pane, name)
 	switch probe.state {
 	case heldPanePresent:
+		if !nodePaneClosableStatus[probe.row.AgentStatus] {
+			// pane.close never closes a working pane. The owner's job close ends the
+			// job on its node (a later `panewire done` is job_lost) and its reaper
+			// closes the pane; this pass or the next closes the pane and writes the
+			// record once the pane stops.
+			h.closeWorkingQuotaSuccessor(ctx, old, successor, warn)
+			return
+		}
 		// No open-question guard: the owner ended the job, nobody waits on it.
 		if closed, reason := h.closeHeldPane(ctx, successor, name, probe.row, ""); !closed {
 			warn("pane_not_closed", "pane", successor.Outcome.Pane, "close", reason)
@@ -172,4 +223,23 @@ func quotaRecordWithdrawn(record map[string]any) bool {
 	state, _ := record["state"].(string)
 	reason, _ := record["end_reason"].(string)
 	return state == "lost" && reason == quotaPredecessorRevoked
+}
+
+// closeWorkingQuotaSuccessor ends a working successor through the owner's job
+// close on its node (job.close, outcome superseded): the ledger gets the
+// terminal record, so the worker's `panewire done` is refused and the reaper
+// closes the pane. A refusal (the job already carries a terminal record) is not
+// a failure.
+func (h *HubServer) closeWorkingQuotaSuccessor(ctx context.Context, old string, successor hubSpawnTask, warn func(string, ...any)) {
+	req := hubJobCloseRequest{Job: successor.Job, Lane: successor.Owner, Outcome: "superseded", Reason: quotaPredecessorRevoked}
+	var result hubJobCloseResult
+	if !h.nodeCall(ctx, spawnHolderHost(successor), nodeCommandJobClose, req, hubNodeCommandWait, &result) {
+		warn("job_close_unconfirmed")
+		return
+	}
+	if result.Failure != "" || result.Refusal != "" && result.Refusal != "job_unknown" && !strings.Contains(result.Refusal, "terminal") {
+		warn("job_close_refused", "failure", result.Failure, "refusal", result.Refusal)
+		return
+	}
+	h.logger.Info("quota-stop successor withdrawn", "job", old, "successor", successor.Job, "reason", quotaPredecessorRevoked, "via", "job_close")
 }
