@@ -26,8 +26,8 @@ func TestClassifyDevinRequestRateLimit(t *testing.T) {
 		"banner after earlier output": "I will fix the failing test now.\n\n" + banner + composer,
 	} {
 		got, ok := Classify(screen, now, time.UTC)
-		if !ok || got.Pool != "devin" || !got.PoolFromProfile {
-			t.Fatalf("%s: Classify = (%+v, %v), want a devin stop whose pool the running profile decides", name, got, ok)
+		if !ok || got.Pool != "devin" || !got.PoolFromProfile || got.Window != "" {
+			t.Fatalf("%s: Classify = (%+v, %v), want a devin stop with an empty window whose pool the running profile decides", name, got, ok)
 		}
 		if !got.Reset.Equal(reset) {
 			t.Fatalf("%s: reset = %v, want %v", name, got.Reset, reset)

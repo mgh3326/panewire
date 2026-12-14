@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,14 +17,19 @@ import (
 // the reset the node saw, or "" when it saw none.
 func relayedStop(t *testing.T, job string, announced time.Time, observed string) hubJobEventPayload {
 	t.Helper()
+	payload := map[string]any{"reason": "quota_stop", "pool": "devin-free", "state_change_seq": 7}
+	if observed != "" {
+		payload["reset_at"] = observed
+	}
+	return relayQuotaStopPayload(t, job, announced, payload)
+}
+
+func relayQuotaStopPayload(t *testing.T, job string, announced time.Time, payload map[string]any) hubJobEventPayload {
+	t.Helper()
 	root := t.TempDir()
 	dir := filepath.Join(root, "jobs", job, "events")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
-	}
-	payload := map[string]any{"reason": "quota_stop", "pool": "devin-free", "state_change_seq": 7}
-	if observed != "" {
-		payload["reset_at"] = observed
 	}
 	event := map[string]any{"kind": "job.lost", "created_at": announced.Format(time.RFC3339Nano), "payload": payload}
 	b, _ := json.Marshal(event)
@@ -129,5 +135,29 @@ func TestObservedResetIsRelayedWithItsMarker_t5777(t *testing.T) {
 	reason := relayedStop(t, "mwr-t5777-p5", time.Now().UTC().Truncate(time.Second), "2026-11-20T10:00:00Z").Reason
 	if !strings.Contains(reason, "reset_at=2026-11-20T10:00:00Z") || !strings.Contains(reason, "reset_observed=1") {
 		t.Fatalf("reason %q lost the observed reset or its marker", reason)
+	}
+}
+
+func TestQuotaStopRelayPreservesOptionalWindow(t *testing.T) {
+	announced := time.Now().UTC().Truncate(time.Second)
+	base := "quota_stop pool=devin reset_at=2026-11-20T10:00:00Z reset_observed=1 at=" + strconv.FormatInt(announced.Unix(), 10) + " seq=7"
+	for _, tc := range []struct {
+		name, window, want string
+	}{
+		{"older node", "", base},
+		{"weekly", "7d", base + " window=7d"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := map[string]any{
+				"reason": "quota_stop", "pool": "devin", "state_change_seq": 7, "reset_at": "2026-11-20T10:00:00Z",
+			}
+			if tc.window != "" {
+				payload["window"] = tc.window
+			}
+			got := relayQuotaStopPayload(t, "mwr-44-p1", announced, payload)
+			if got.Reason != tc.want {
+				t.Fatalf("reason=%q, want %q", got.Reason, tc.want)
+			}
+		})
 	}
 }

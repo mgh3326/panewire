@@ -25,6 +25,16 @@ func quotaStopReasonFields(reason string) (pool, reset string) {
 	return strings.TrimPrefix(fields[1], "pool="), reset
 }
 
+// quotaStopReasonWindow returns the Devin paid banner window, if relayed.
+func quotaStopReasonWindow(reason string) string {
+	for _, field := range strings.Fields(reason) {
+		if value, found := strings.CutPrefix(field, "window="); found {
+			return value
+		}
+	}
+	return ""
+}
+
 // quotaStopReasonSeq returns the pane state the stop was observed in
 // ("quota_stop pool=<p> reset_at=<t> seq=<n>"), ok false when the reason names
 // none (a node that predates the field, or a stop with no known state).

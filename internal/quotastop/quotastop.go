@@ -16,8 +16,10 @@ import (
 type Stop struct {
 	CreditExhaustedAt time.Time
 	Pool              string
-	Reset             time.Time
-	Choice            bool
+	// Window names the window on a Devin paid quota banner.
+	Window string
+	Reset  time.Time
+	Choice bool
 	// PoolFromProfile marks a stop whose text names the Devin account limit
 	// but not the rung that drew it (Devin's request rate limit, hk 4644):
 	// the caller names the pool from the running profile instead.
@@ -196,8 +198,12 @@ func classifyStatus(screen string, now time.Time, local *time.Location) (Stop, b
 	switch {
 	case devin.MatchString(screen):
 		out.Pool = "devin-free"
-	case devinPaidText(screen):
+	case devinPaid.MatchString(screen):
 		out.Pool = "devin"
+		out.Window = "7d"
+	case devinDailyPaid.MatchString(screen):
+		out.Pool = "devin"
+		out.Window = "1d"
 	case devinRequest.MatchString(screen):
 		out.Pool = "devin"
 		out.PoolFromProfile = true

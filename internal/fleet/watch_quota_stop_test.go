@@ -719,3 +719,12 @@ func TestBlockedPaneAtTheAnnouncedSequenceIsNotMovement(t *testing.T) {
 		}
 	}
 }
+
+func TestQuotaStopPayloadIncludesOnlyReportedWindow(t *testing.T) {
+	for _, window := range []string{"", "1d", "7d"} {
+		payload := quotaStopPayload(Job{}, quotastop.Stop{Pool: "devin", Window: window})
+		if got, present := payload["window"]; present != (window != "") || present && got != window {
+			t.Errorf("window %q: payload = %+v", window, payload)
+		}
+	}
+}
