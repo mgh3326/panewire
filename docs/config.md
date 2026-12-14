@@ -95,7 +95,7 @@ local_delete_at = "drive_confirmed"
 | `presence_id` | `machine_id` | Identity this host uses in pacelever host-presence records. |
 | `brief_policy` | embedded policy | Path to the versioned brief-policy JSON; leading `~/` expands. |
 | `brief_preamble` | selected policy block | Explicit named preamble block for this host. |
-| `pool_policy` | embedded pool-order policy | Path to the versioned pool-order JSON used by automatic model selection. |
+| `pool_policy` | embedded pool-order policy | Path to the versioned pool-order JSON used by automatic model selection. A file that differs from the built-in order is reported in `selection.pool_policy` and warned once. |
 | `fleet_usage_alert_gb` | legacy/read-only | Retained config key; standalone disk alerts are not emitted in v0.1. |
 
 ### Go build cache across worktrees

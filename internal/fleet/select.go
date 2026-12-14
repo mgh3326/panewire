@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -62,6 +63,13 @@ type PoolPolicy struct {
 	Burn *BurnPolicy `json:"burn"`
 	// CreditFinalDays is deprecated and has no effect.
 	CreditFinalDays *float64 `json:"credit_final_days"`
+	// Source is the file the policy was read from, or "built-in pool order".
+	// It is not a file key.
+	Source string `json:"-"`
+	// DiffersFromBuiltin lists, sorted, the top-level keys whose validated
+	// values differ from the built-in order when a file was named (empty when
+	// equal or when no file is named). It is not a file key.
+	DiffersFromBuiltin []string `json:"-"`
 }
 
 // WasteRiskPolicy holds the waste-risk override thresholds; absent fields
@@ -127,7 +135,55 @@ func loadPoolPolicyNamedBy(path, setBy string) (PoolPolicy, error) {
 	configkeys.Warn(nil, source, ignored)
 	// validate fills defaults in place; call it before p is copied out.
 	e := p.validate()
+	p.Source = source
+	if e != nil || path == "" {
+		return p, e
+	}
+	p.DiffersFromBuiltin, e = differsFromBuiltin(p)
 	return p, e
+}
+
+// differsFromBuiltin returns the sorted top-level keys on which the validated
+// policy p differs from the validated built-in order. Both sides are compared
+// as decoded values, so key order and formatting do not count.
+func differsFromBuiltin(p PoolPolicy) ([]string, error) {
+	var base PoolPolicy
+	if _, e := decodeConfig(defaultPoolOrder, &base); e != nil {
+		return nil, e
+	}
+	if e := base.validate(); e != nil {
+		return nil, e
+	}
+	mine, e := policyObject(p)
+	if e != nil {
+		return nil, e
+	}
+	theirs, e := policyObject(base)
+	if e != nil {
+		return nil, e
+	}
+	diffs := []string{}
+	for key, v := range mine {
+		if !reflect.DeepEqual(v, theirs[key]) {
+			diffs = append(diffs, key)
+		}
+	}
+	slices.Sort(diffs)
+	return diffs, nil
+}
+
+// policyObject is a policy's file form as a generic object: every top-level
+// key with the value it holds, defaults included.
+func policyObject(p PoolPolicy) (map[string]any, error) {
+	b, e := json.Marshal(p)
+	if e != nil {
+		return nil, e
+	}
+	var m map[string]any
+	if e := json.Unmarshal(b, &m); e != nil {
+		return nil, e
+	}
+	return m, nil
 }
 
 // validate checks a decoded pool policy and fills absent thresholds with
@@ -214,6 +270,16 @@ func (a *App) poolPolicy() (PoolPolicy, error) {
 	p, err := LoadPoolPolicy(str(a.Config.Local, "pool_policy"))
 	if err == nil && p.CreditFinalDays != nil {
 		a.warn("credit_final_days is deprecated and has no effect")
+	}
+	// Selection calls poolPolicy several times; the drift warning is once per App.
+	if err == nil && len(p.DiffersFromBuiltin) > 0 {
+		if a.warned == nil {
+			a.warned = map[string]bool{}
+		}
+		if !a.warned["pool_policy_differs"] {
+			a.warned["pool_policy_differs"] = true
+			a.warn("pool policy file %s differs from the built-in pool order in: %s; unset [local].pool_policy (or PANEWIRE_POOL_POLICY) to use the built-in order", p.Source, strings.Join(p.DiffersFromBuiltin, ", "))
+		}
 	}
 	return p, err
 }
@@ -1736,6 +1802,7 @@ func (p *selPlan) record() map[string]any {
 		"waste_risk":     map[string]any{"horizon_hours": *p.policy.WasteRisk.HorizonHours, "min_unused_pct": *p.policy.WasteRisk.MinUnusedPct},
 		"policy_version": p.policy.Version,
 		"policy_source":  p.policy.SourceDoc,
+		"pool_policy":    map[string]any{"source": p.policy.Source, "differs_from_builtin": append([]string{}, p.policy.DiffersFromBuiltin...)},
 		"requested":      map[string]any{"grade": p.req.grade, "t": p.req.t, "role": p.req.role, "tags": tags, "effort": p.req.effort, "allow_escalation": p.req.allowEscalation},
 		"urgency":        p.req.urgency,
 		"urgency_source": p.req.urgencySource,
