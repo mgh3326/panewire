@@ -99,7 +99,7 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 		}
 	}
 	if stopPool, _ := quotaStopReasonFields(event.Reason); stopPool != "" && spawnargs.ValuePattern.MatchString(stopPool) {
-		exhaustion.Band = quotaReplacementExcludePool(pool, stopPool, event.Reason, false)
+		exhaustion.Band = quotaReplacementExcludePool(pool, stopPool, event.Reason, holder.Outcome.Profile, false)
 	}
 	in := h.readHandoverInputs(ctx, taskID)
 	if in.unreadable {

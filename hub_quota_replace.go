@@ -172,7 +172,7 @@ func (a *quotaAnnouncement) fileLoss(ctx context.Context) {
 	}
 }
 
-func quotaReplacementExcludePool(pool, stopPool, reason string, accountScoped bool) string {
+func quotaReplacementExcludePool(pool, stopPool, reason, profile string, accountScoped bool) string {
 	// The band that stopped comes from the stop's own pool, not the record:
 	// the record pool is the launch pool, which is the catalog pool devin for
 	// both Devin bands, so it cannot tell them apart (hk 4582).
@@ -188,8 +188,8 @@ func quotaReplacementExcludePool(pool, stopPool, reason string, accountScoped bo
 		// durable account mark keeps it off the spent one (hk 5138).
 		exclude = ""
 	}
-	// Devin's weekly quota also refuses free rungs (hk 9028).
-	if stopPool == "devin" && quotaStopReasonWindow(reason) == "7d" {
+	// The whole-pool exclusion needs an observed weekly refusal of a free rung (routing-policy a518, hk 9037).
+	if stopPool == "devin" && quotaStopReasonWindow(reason) == "7d" && fleet.IsFreeRung(profile) {
 		exclude = "devin"
 	}
 	return exclude
@@ -520,7 +520,7 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	if !exists || (state != "claimed" && state != "spawned") || !spawnargs.ValuePattern.MatchString(pool) {
 		return skip("job_record", "state", state)
 	}
-	exclude := quotaReplacementExcludePool(pool, stopPool, event.Reason, account != "")
+	exclude := quotaReplacementExcludePool(pool, stopPool, event.Reason, holder.Outcome.Profile, account != "")
 	// The pointer to the successor is written once, with state=lost, so its
 	// whole value must fit hk's limit before anything is closed or placed.
 	key, verb := "replaced_by", "replaced"

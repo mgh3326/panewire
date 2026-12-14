@@ -26,9 +26,9 @@ var announcedCloseStatus = map[string]any{"state": nodeCloseOpNone, "released": 
 
 // announcedFixture is a hand-over fixture whose node can close a pane at a stop's
 // own sequence (pane_close_op_stop_seq_v1).
-func announcedFixture(t *testing.T, job string) *quotaReplaceFixture {
+func announcedFixture(t *testing.T, job string, heldProfile ...string) *quotaReplaceFixture {
 	t.Helper()
-	f := handoverFixture(t, job, 3, time.Hour)
+	f := handoverFixture(t, job, 3, time.Hour, heldProfile...)
 	f.hub.mu.Lock()
 	f.hub.nodes["machine-a"].capabilities[hubCapabilityCloseOpStopSeq] = true
 	f.hub.mu.Unlock()
@@ -925,22 +925,31 @@ func TestAlreadyReplacedNeedsClaimWrittenLineage_t5780(t *testing.T) {
 }
 
 func TestQuotaStopGuardedWeeklyDevinHandOverExcludesCatalogPool(t *testing.T) {
-	const job = "pw-devin-weekly"
-	f := announcedFixture(t, job)
-	f.jobs.records[job]["pool"] = "devin"
-	event := stopEvent(job, "ev-weekly")
-	event.Reason = "quota_stop pool=devin seq=7 window=7d"
-	settled, filed := deliver(t, f, event, func() {
-		answerHandoverCheck(t, f, handoverReadReply(job))
-	})
-	if settled != 1 || filed != 0 {
-		t.Fatalf("settled=%d filed=%d, want one settled hand-over", settled, filed)
-	}
-	action := readOnlyPoolAction(t, f.hub)
-	if action.Data.Handover == nil {
-		t.Fatalf("missing hand-over: %+v", action)
-	}
-	if got := hubSpawnArg(action.Data.Handover.Successor.Args, "--exclude-pool"); got != "devin" {
-		t.Fatalf("--exclude-pool=%q, want devin", got)
+	for _, tc := range []struct {
+		name, profile, want string
+	}{
+		{"free rung", "devin-swe21", "devin"},
+		{"paid rung", "devin-ds41", "devin-paid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const job = "pw-devin-weekly"
+			f := announcedFixture(t, job, tc.profile)
+			f.jobs.records[job]["pool"] = "devin"
+			event := stopEvent(job, "ev-weekly")
+			event.Reason = "quota_stop pool=devin seq=7 window=7d"
+			settled, filed := deliver(t, f, event, func() {
+				answerHandoverCheck(t, f, handoverReadReply(job))
+			})
+			if settled != 1 || filed != 0 {
+				t.Fatalf("settled=%d filed=%d, want one settled hand-over", settled, filed)
+			}
+			action := readOnlyPoolAction(t, f.hub)
+			if action.Data.Handover == nil {
+				t.Fatalf("missing hand-over: %+v", action)
+			}
+			if got := hubSpawnArg(action.Data.Handover.Successor.Args, "--exclude-pool"); got != tc.want {
+				t.Fatalf("--exclude-pool=%q, want %q", got, tc.want)
+			}
+		})
 	}
 }
