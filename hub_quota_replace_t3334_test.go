@@ -100,7 +100,8 @@ type quotaReplaceFixture struct {
 	// stopPool is the pool the relayed job.lost reason names, which carries
 	// the band that stopped. It is the record pool unless a test says
 	// otherwise.
-	stopPool string
+	stopPool   string
+	stopWindow string
 	// paneClosed is set once a served node command closed the held pane, so a
 	// later look finds it gone (serveCommands).
 	paneClosed bool
@@ -134,7 +135,7 @@ func newQuotaReplaceFixtureWith(t *testing.T, role, job string, mutate func(*fle
 // sink set at construction. The hub's node session reads the logger on its own
 // goroutine, so a test must not assign hub.logger once the fixture has started
 // the server (hk 5282: a DATA RACE under -race). logs must accept concurrent writes.
-func newQuotaReplaceFixtureLogged(t *testing.T, role, job string, mutate func(*fleet.Submission), logs io.Writer) *quotaReplaceFixture {
+func newQuotaReplaceFixtureLogged(t *testing.T, role, job string, mutate func(*fleet.Submission), logs io.Writer, placedProfile ...string) *quotaReplaceFixture {
 	t.Helper()
 	t.Setenv(crashReportDSNEnv, "")
 	fake, client, stop := newFakeHandoffkeep(t)
@@ -175,7 +176,11 @@ func newQuotaReplaceFixtureLogged(t *testing.T, role, job string, mutate func(*f
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = hub.inbox.store.completeSpawn(t.Context(), held, hubSpawnOutcome{RC: 0, Stage: "done", Host: "machine-a", Pane: roleHeldPane}, time.Now()); err != nil {
+	outcome := hubSpawnOutcome{RC: 0, Stage: "done", Host: "machine-a", Pane: roleHeldPane}
+	if len(placedProfile) > 0 {
+		outcome.Profile = placedProfile[0]
+	}
+	if _, err = hub.inbox.store.completeSpawn(t.Context(), held, outcome, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	held, err = hub.inbox.store.spawnTask(t.Context(), held.Request.RequestID)
@@ -203,8 +208,12 @@ type quotaReplaceResult struct {
 func (f *quotaReplaceFixture) run(t *testing.T, placed hubSpawnOutcome, nodeCommands int) (quotaReplaceResult, []map[string]json.RawMessage) {
 	t.Helper()
 	done := make(chan quotaReplaceResult, 1)
+	event := quotaStopEvent(f.job, f.stopPool)
+	if f.stopWindow != "" {
+		event.Reason = "quota_stop pool=" + f.stopPool + " window=" + f.stopWindow + " seq=7"
+	}
 	go func() {
-		job, ok := f.hub.replaceQuotaStopped(t.Context(), "machine-a", quotaStopEvent(f.job, f.stopPool))
+		job, ok := f.hub.replaceQuotaStopped(t.Context(), "machine-a", event)
 		done <- quotaReplaceResult{job, ok}
 	}()
 	var commands []map[string]json.RawMessage

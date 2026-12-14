@@ -33,8 +33,8 @@ func TestClassifyPaidWeeklyQuotaIsDevinPoolStop(t *testing.T) {
 		{"status prefix from the live UI", "▲ Something went wrong — " + paidWeeklyExact + " · reset in 13 hours 9 minutes\n" + prompt, reset},
 	} {
 		got, ok := Classify(tc.screen, now, time.UTC)
-		if !ok || got.Pool != "devin" {
-			t.Fatalf("%s: Classify = (%+v, %v), want a devin stop (paid pool, not devin-free)", tc.name, got, ok)
+		if !ok || got.Pool != "devin" || got.Window != "7d" {
+			t.Fatalf("%s: Classify = (%+v, %v), want a devin stop with window 7d", tc.name, got, ok)
 		}
 		if got.Choice {
 			t.Fatalf("%s: the paid stop was read as a choice screen: %+v", tc.name, got)

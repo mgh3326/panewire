@@ -172,6 +172,29 @@ func (a *quotaAnnouncement) fileLoss(ctx context.Context) {
 	}
 }
 
+func quotaReplacementExcludePool(pool, stopPool, reason string, accountScoped bool) string {
+	// The band that stopped comes from the stop's own pool, not the record:
+	// the record pool is the launch pool, which is the catalog pool devin for
+	// both Devin bands, so it cannot tell them apart (hk 4582).
+	// A reason that names no readable pool keeps the record pool, which
+	// excludes every rung of it.
+	exclude := pool
+	if stopPool != "" && spawnargs.ValuePattern.MatchString(stopPool) {
+		exclude = fleet.BandKey(stopPool)
+	}
+	if accountScoped {
+		// An account-scoped stop says one account ran out, not the pool: the
+		// successor must be able to take the pool's other accounts, and the
+		// durable account mark keeps it off the spent one (hk 5138).
+		exclude = ""
+	}
+	// Devin's weekly quota also refuses free rungs (hk 9028).
+	if stopPool == "devin" && quotaStopReasonWindow(reason) == "7d" {
+		exclude = "devin"
+	}
+	return exclude
+}
+
 // quotaReplacementRequest is the holder's submission for the successor: same
 // task, role, review pass, owner and brief; a new job id, agent label and (for
 // a reviewer) checkout directory; and --exclude-pool for exclude, the band the
@@ -497,22 +520,7 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	if !exists || (state != "claimed" && state != "spawned") || !spawnargs.ValuePattern.MatchString(pool) {
 		return skip("job_record", "state", state)
 	}
-	// The band that stopped comes from the stop's own pool, not the record:
-	// the record pool is the launch pool, which is the catalog pool devin for
-	// both Devin bands, so it cannot tell them apart. Until this change the
-	// successor excluded the whole catalog pool, free rungs included (hk 4582).
-	// A reason that names no readable pool keeps the record pool, which
-	// excludes every rung of it.
-	exclude := pool
-	if stopPool, _ := quotaStopReasonFields(event.Reason); stopPool != "" && spawnargs.ValuePattern.MatchString(stopPool) {
-		exclude = fleet.BandKey(stopPool)
-	}
-	if account != "" {
-		// An account-scoped stop says one account ran out, not the pool: the
-		// successor must be able to take the pool's other accounts, and the
-		// durable account mark keeps it off the spent one (hk 5138).
-		exclude = ""
-	}
+	exclude := quotaReplacementExcludePool(pool, stopPool, event.Reason, account != "")
 	// The pointer to the successor is written once, with state=lost, so its
 	// whole value must fit hk's limit before anything is closed or placed.
 	key, verb := "replaced_by", "replaced"

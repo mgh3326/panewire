@@ -15,8 +15,8 @@ func TestClassifyDevinDailyQuotaCapturedScreenHK8555(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, ok := ClassifyAgent(string(screen), "devin", time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC), time.UTC)
-	if !ok || got.Pool != "devin" || !got.Reset.IsZero() {
-		t.Fatalf("ClassifyAgent(captured screen) = (%+v, %v), want devin stop with unknown reset", got, ok)
+	if !ok || got.Pool != "devin" || got.Window != "1d" || !got.Reset.IsZero() {
+		t.Fatalf("ClassifyAgent(captured screen) = (%+v, %v), want devin stop with window 1d and unknown reset", got, ok)
 	}
 }
 
@@ -26,8 +26,8 @@ func TestClassifyDevinDailyQuotaWithGaugeFooterHK8555(t *testing.T) {
 		"──────────\n❭ Ask Devin to build features, fix bugs, or work on your code\n──────────\n" +
 		"DeepSeek V4.1 Flash High · bypass Context: 76k / 1.0M tokens (7%)\n"
 	got, ok := Classify(screen, now, time.UTC)
-	if !ok || got.Pool != "devin" || !got.Reset.IsZero() {
-		t.Fatalf("Classify(daily quota with gauge footer) = (%+v, %v), want devin stop with unknown reset", got, ok)
+	if !ok || got.Pool != "devin" || got.Window != "1d" || !got.Reset.IsZero() {
+		t.Fatalf("Classify(daily quota with gauge footer) = (%+v, %v), want devin stop with window 1d and unknown reset", got, ok)
 	}
 }
 
@@ -45,8 +45,8 @@ func TestClassifyDevinDailyQuotaWrappedBannerHK8558(t *testing.T) {
 			// This narrow-terminal wrap is synthesised from review r4821801193; it was not captured.
 			screen := devinDailyQuotaFixtureWithWrappedLastBanner(t, string(fixture), wrap[0], wrap[1])
 			got, ok := ClassifyAgent(screen, "devin", now, time.UTC)
-			if !ok || got.Pool != "devin" || !got.Reset.IsZero() {
-				t.Fatalf("ClassifyAgent(wrapped daily quota) = (%+v, %v), want devin stop with unknown reset", got, ok)
+			if !ok || got.Pool != "devin" || got.Window != "1d" || !got.Reset.IsZero() {
+				t.Fatalf("ClassifyAgent(wrapped daily quota) = (%+v, %v), want devin stop with window 1d and unknown reset", got, ok)
 			}
 		})
 	}

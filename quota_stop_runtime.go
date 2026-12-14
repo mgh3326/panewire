@@ -125,7 +125,7 @@ func newQuotaStopManager(s *Store, root string, act bool, logger *slog.Logger) (
 			return nil, err
 		}
 	}
-	for _, column := range []string{"role", "owner", "attempt"} {
+	for _, column := range []string{"role", "owner", "attempt", "quota_window"} {
 		if !storeHasColumn(s.db, "quota_stop_decisions", column) {
 			if _, err := s.db.Exec(`ALTER TABLE quota_stop_decisions ADD COLUMN ` + column + ` TEXT NOT NULL DEFAULT ''`); err != nil {
 				return nil, err
@@ -558,7 +558,7 @@ func (q *quotaStopManager) observe(ctx context.Context, c idleWakeCandidate, now
 		q.logger.Info("quota-stop observation", append([]any{"pane", c.PaneID, "outcome", reason}, timing...)...)
 		dbCtx, done := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer done()
-		q.recordDecisionFor(dbCtx, c, job.Role, now, "unknown", "unknown", "handover", reason, "", 0, "")
+		q.recordDecisionFor(dbCtx, c, job.Role, now, "unknown", "unknown", "handover", reason, "", 0, "", "")
 		return
 	}
 	rule, agent := herdrQuotaSignal(readCtx, c.PaneID)
@@ -862,7 +862,7 @@ func (q *quotaStopManager) actOnQuotaStop(ctx context.Context, c idleWakeCandida
 			return err
 		}
 	}
-	recorded, err := q.recordDecisionFor(dbCtx, c, job.Role, now, stop.Pool, reset, decision, reason, policy.ResumeText, due, creditAt)
+	recorded, err := q.recordDecisionFor(dbCtx, c, job.Role, now, stop.Pool, reset, decision, reason, policy.ResumeText, due, creditAt, stop.Window)
 	if err != nil || !recorded || decision != "wait" {
 		return err
 	}
@@ -893,7 +893,7 @@ func (q *quotaStopManager) actOnQuotaStop(ctx context.Context, c idleWakeCandida
 // recordDecision deduplicates known resets exactly; unknown resets are scoped
 // to an hour so a later independent stop on a reused pane is still reported.
 func (q *quotaStopManager) recordDecision(ctx context.Context, c idleWakeCandidate, now time.Time, pool, reset, decision, reason, resume string, due int64) error {
-	_, err := q.recordDecisionFor(ctx, c, "", now, pool, reset, decision, reason, resume, due, "")
+	_, err := q.recordDecisionFor(ctx, c, "", now, pool, reset, decision, reason, resume, due, "", "")
 	return err
 }
 
@@ -901,10 +901,10 @@ func (q *quotaStopManager) recordDecision(ctx context.Context, c idleWakeCandida
 // decision is left for the manager to act on even in shadow mode. recorded is
 // false when a duplicate decision or an existing pane+reset left the row as it
 // was, so a caller can tell that this call decided nothing.
-func (q *quotaStopManager) recordDecisionFor(ctx context.Context, c idleWakeCandidate, role string, now time.Time, pool, reset, decision, reason, resume string, due int64, creditAt string) (recorded bool, err error) {
+func (q *quotaStopManager) recordDecisionFor(ctx context.Context, c idleWakeCandidate, role string, now time.Time, pool, reset, decision, reason, resume string, due int64, creditAt, window string) (recorded bool, err error) {
 	shadow := !q.act && !quotaActsOn(role, pool)
 	q.store.mu.Lock()
-	result, err := q.store.db.ExecContext(ctx, `UPDATE quota_stop_decisions SET pool=?,reset=?,decision=?,reason=?,resume_text=?,due=?,action_recorded=?,credit_exhausted_at=? WHERE event_id=? AND decision='' AND NOT EXISTS (SELECT 1 FROM quota_stop_decisions d WHERE d.pane=? AND d.reset=? AND d.decision<>'' AND d.event_id<>? AND (? <> 'unknown' OR d.created / 3600000 = ?))`, pool, reset, decision, reason, resume, due, boolInt(shadow), creditAt, c.EventID, c.PaneID, reset, c.EventID, reset, now.UnixMilli()/3600000)
+	result, err := q.store.db.ExecContext(ctx, `UPDATE quota_stop_decisions SET pool=?,reset=?,decision=?,reason=?,resume_text=?,due=?,action_recorded=?,credit_exhausted_at=?,quota_window=? WHERE event_id=? AND decision='' AND NOT EXISTS (SELECT 1 FROM quota_stop_decisions d WHERE d.pane=? AND d.reset=? AND d.decision<>'' AND d.event_id<>? AND (? <> 'unknown' OR d.created / 3600000 = ?))`, pool, reset, decision, reason, resume, due, boolInt(shadow), creditAt, window, c.EventID, c.PaneID, reset, c.EventID, reset, now.UnixMilli()/3600000)
 	q.store.mu.Unlock()
 	if err != nil {
 		q.logger.Warn("quota-stop decision was not recorded", "error", err)
@@ -928,7 +928,7 @@ func (q *quotaStopManager) tick(ctx context.Context, now time.Time, advanceSettl
 	q.retryQuotaClears(ctx, now)
 	// The outbox is drained separately from the one-per-wake screen read.
 	q.store.mu.Lock()
-	rows, err := q.store.db.QueryContext(ctx, `SELECT event_id,job,pane,label,pool,reset,decision,reason,resume_text,due,attempted,hk_recorded,action_recorded,created,action_retry,role,owner,attempt,wait_until,wait_requested,wait_adopted,credit_exhausted_at,auto_continue FROM quota_stop_decisions WHERE decision<>'' AND ((hk_recorded=0 AND hk_retry<=?) OR (action_recorded=0 AND action_retry<=? AND (decision='handover' OR due<=? OR (decision='wait' AND role='reviewer' AND wait_adopted=0)))) ORDER BY action_recorded, event_id LIMIT 1`, now.UnixMilli(), now.UnixMilli(), now.UnixMilli())
+	rows, err := q.store.db.QueryContext(ctx, `SELECT event_id,job,pane,label,pool,reset,decision,reason,resume_text,due,attempted,hk_recorded,action_recorded,created,action_retry,role,owner,attempt,wait_until,wait_requested,wait_adopted,credit_exhausted_at,auto_continue,quota_window FROM quota_stop_decisions WHERE decision<>'' AND ((hk_recorded=0 AND hk_retry<=?) OR (action_recorded=0 AND action_retry<=? AND (decision='handover' OR due<=? OR (decision='wait' AND role='reviewer' AND wait_adopted=0)))) ORDER BY action_recorded, event_id LIMIT 1`, now.UnixMilli(), now.UnixMilli(), now.UnixMilli())
 	if err != nil {
 		q.store.mu.Unlock()
 		return
@@ -938,13 +938,13 @@ func (q *quotaStopManager) tick(ctx context.Context, now time.Time, advanceSettl
 		due, created, actionRetry                                                       int64
 		waitUntil, waitRequested, waitAdopted                                           int64
 		attempted, hk, action                                                           int
-		creditAt                                                                        string
+		creditAt, window                                                                string
 		autoContinue                                                                    int
 	}
 	var pending []row
 	for rows.Next() {
 		var r row
-		if rows.Scan(&r.id, &r.job, &r.pane, &r.label, &r.pool, &r.reset, &r.decision, &r.reason, &r.text, &r.due, &r.attempted, &r.hk, &r.action, &r.created, &r.actionRetry, &r.role, &r.owner, &r.attempt, &r.waitUntil, &r.waitRequested, &r.waitAdopted, &r.creditAt, &r.autoContinue) == nil {
+		if rows.Scan(&r.id, &r.job, &r.pane, &r.label, &r.pool, &r.reset, &r.decision, &r.reason, &r.text, &r.due, &r.attempted, &r.hk, &r.action, &r.created, &r.actionRetry, &r.role, &r.owner, &r.attempt, &r.waitUntil, &r.waitRequested, &r.waitAdopted, &r.creditAt, &r.autoContinue, &r.window) == nil {
 			pending = append(pending, r)
 		}
 	}
@@ -978,7 +978,7 @@ func (q *quotaStopManager) tick(ctx context.Context, now time.Time, advanceSettl
 			continue
 		}
 		if r.decision == "handover" && quotaActsOn(r.role, r.pool) {
-			q.handOver(ctx, r.id, r.job, r.pane, r.pool, r.reset, r.attempt, r.creditAt, now)
+			q.handOver(ctx, r.id, r.job, r.pane, r.pool, r.reset, r.attempt, r.creditAt, r.window, now)
 			continue
 		}
 		if r.decision == "handover" {
@@ -1202,8 +1202,8 @@ func (q *quotaStopManager) reviewerWaitStands(job, attempt string, until int64) 
 // handed_over_to=<new job>; it sends the owner the info lane event. When it
 // cannot, the job's watcher ends the job after its grace, without a
 // replacement. A write that fails is retried after a backoff.
-func (q *quotaStopManager) handOver(ctx context.Context, id, job, pane, pool, reset, attempt, creditAt string, now time.Time) {
-	stop := quotastop.Stop{Pool: pool, PaneSeq: q.observedSeq(ctx, id)}
+func (q *quotaStopManager) handOver(ctx context.Context, id, job, pane, pool, reset, attempt, creditAt, window string, now time.Time) {
+	stop := quotastop.Stop{Pool: pool, Window: window, PaneSeq: q.observedSeq(ctx, id)}
 	if at, err := time.Parse(time.RFC3339, reset); err == nil {
 		stop.Reset = at
 	}

@@ -923,3 +923,24 @@ func TestAlreadyReplacedNeedsClaimWrittenLineage_t5780(t *testing.T) {
 		}
 	})
 }
+
+func TestQuotaStopGuardedWeeklyDevinHandOverExcludesCatalogPool(t *testing.T) {
+	const job = "pw-devin-weekly"
+	f := announcedFixture(t, job)
+	f.jobs.records[job]["pool"] = "devin"
+	event := stopEvent(job, "ev-weekly")
+	event.Reason = "quota_stop pool=devin seq=7 window=7d"
+	settled, filed := deliver(t, f, event, func() {
+		answerHandoverCheck(t, f, handoverReadReply(job))
+	})
+	if settled != 1 || filed != 0 {
+		t.Fatalf("settled=%d filed=%d, want one settled hand-over", settled, filed)
+	}
+	action := readOnlyPoolAction(t, f.hub)
+	if action.Data.Handover == nil {
+		t.Fatalf("missing hand-over: %+v", action)
+	}
+	if got := hubSpawnArg(action.Data.Handover.Successor.Args, "--exclude-pool"); got != "devin" {
+		t.Fatalf("--exclude-pool=%q, want devin", got)
+	}
+}

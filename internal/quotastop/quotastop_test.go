@@ -83,8 +83,8 @@ func TestClassifyFindsFreeLimitAboveInjectedDirective(t *testing.T) {
 		"limit alone":                    limit + "\n" + prompt,
 	} {
 		got, ok := Classify(screen, now, time.UTC)
-		if !ok || got.Pool != "devin-free" {
-			t.Fatalf("%s: Classify = (%+v, %v), want a devin-free stop", name, got, ok)
+		if !ok || got.Pool != "devin-free" || got.Window != "" {
+			t.Fatalf("%s: Classify = (%+v, %v), want a devin-free stop with an empty window", name, got, ok)
 		}
 		if !got.Reset.Equal(reset) {
 			t.Fatalf("%s: reset = %v, want %v (the limit line's 13 hours 9 minutes, not the directive's text)", name, got.Reset, reset)

@@ -313,6 +313,9 @@ func (h quotaHandOff) expired(now time.Time, ag Agent, present bool) bool {
 
 func quotaStopPayload(j Job, stop quotastop.Stop) map[string]any {
 	payload := map[string]any{"pane_id": j.Pane, "reason": "quota_stop", "pool": stop.Pool}
+	if stop.Window != "" {
+		payload["window"] = stop.Window
+	}
 	if !stop.Reset.IsZero() {
 		payload["reset_at"] = stop.Reset.UTC().Format(time.RFC3339)
 	}

@@ -354,6 +354,9 @@ func appendHubJobRelayEvents(events []hubScannedRelayEvent, jobsDir string, job 
 			if event.Payload.CreditExhaustedAt != "" {
 				reason += " credit_exhausted_at=" + event.Payload.CreditExhaustedAt
 			}
+			if event.Payload.Window != "" {
+				reason += " window=" + event.Payload.Window
+			}
 		}
 		// The event file name is the job event's durable identity: it is
 		// unique per emission, stable across node restarts, and shared by
@@ -489,6 +492,7 @@ type hubInboxEvent struct {
 		Reason            string `json:"reason"`
 		Final             bool   `json:"final,omitempty"`
 		Pool              string `json:"pool"`
+		Window            string `json:"window,omitempty"`
 		ResetAt           string `json:"reset_at"`
 		StateChangeSeq    int64  `json:"state_change_seq"`
 		CreditExhaustedAt string `json:"credit_exhausted_at,omitempty"`
