@@ -171,16 +171,27 @@ func (c Config) drive(ctx context.Context, terminal Terminal) (string, error) {
 	var typedAt time.Time
 	var out bounded
 	typed, submitted := false, false
+	// submitAt is where the screen stood when Enter was sent. Devin's status
+	// line is drawn before that, so only what follows can hold the panel.
+	submitAt := 0
 	stage := "no-output"
 	parsed := func() bool {
 		_, err := ParseScreen(string(out.b), c.now())
 		return err == nil
+	}
+	panelDrawn := func() bool {
+		return hasWindowedLine(cleanScreen(string(out.b[submitAt:])))
 	}
 	for {
 		select {
 		case <-ctx.Done():
 			return "", errors.New("probe cancelled stage=" + stage)
 		case <-expired:
+			// A devin with no usage panel draws only its status line after
+			// /usage. That screen is the reading, not an error.
+			if submitted && !panelDrawn() && parsed() {
+				return string(out.b), nil
+			}
 			return "", errors.New("probe timeout stage=" + stage)
 		case chunk, ok := <-chunks:
 			if !ok {
@@ -217,11 +228,25 @@ func (c Config) drive(ctx context.Context, terminal Terminal) (string, error) {
 				if _, err := terminal.Write([]byte("\r")); err != nil {
 					return "", errors.New("probe submit failed")
 				}
-				submitted = true
+				submitted, submitAt = true, len(out.b)
 			}
-			if submitted && now.Sub(lastChange) > probeQuiet && parsed() {
+			// The panel is accepted only when the text after Enter has a windowed
+			// line and the screen has been quiet. The status line alone never
+			// satisfies this: it parses, but as the weekly window.
+			if submitted && now.Sub(lastChange) > probeQuiet && panelDrawn() && parsed() {
 				return string(out.b), nil
 			}
 		}
 	}
+}
+
+// hasWindowedLine reports whether a line of the cleaned screen is a usage
+// bucket as ParseScreen reads one: a window name with a percentage.
+func hasWindowedLine(clean string) bool {
+	for _, line := range strings.Split(clean, "\n") {
+		if screenWindow(line) != "" && percentPattern.MatchString(line) {
+			return true
+		}
+	}
+	return false
 }
