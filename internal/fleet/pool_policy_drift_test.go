@@ -116,6 +116,30 @@ func TestPoolPolicyDriftRecordedInPlanSelection(t *testing.T) {
 	}
 }
 
+func TestPoolPolicyBuiltinRecordedAsEmptyArrayInPlanSelection(t *testing.T) {
+	t.Setenv("PANEWIRE_POOL_POLICY", "")
+	a, _, _, _, out := planFixture(t)
+	delete(a.Config.Local, "pool_policy")
+	if e := a.planCmd(context.Background(), []string{"--grade", "A", "--t", "T1", "--json"}); e != nil {
+		t.Fatalf("plan: %v\n%s", e, out.String())
+	}
+	var doc map[string]any
+	if e := json.Unmarshal(out.Bytes(), &doc); e != nil {
+		t.Fatalf("--json output: %v\n%s", e, out.String())
+	}
+	sel, _ := doc["selection"].(map[string]any)
+	pp, _ := sel["pool_policy"].(map[string]any)
+	if pp["source"] != "built-in pool order" {
+		t.Fatalf("selection.pool_policy.source = %v, want built-in pool order", pp["source"])
+	}
+	if !reflect.DeepEqual(pp["differs_from_builtin"], []any{}) {
+		t.Fatalf("selection.pool_policy.differs_from_builtin = %#v, want empty array", pp["differs_from_builtin"])
+	}
+	if !strings.Contains(out.String(), `"differs_from_builtin": []`) {
+		t.Fatalf("--json output does not contain an empty array:\n%s", out.String())
+	}
+}
+
 // Selection calls poolPolicy several times; the drift warning appears once.
 func TestPoolPolicyDriftWarnsOncePerApp(t *testing.T) {
 	m := builtinPoolOrderObject(t)
