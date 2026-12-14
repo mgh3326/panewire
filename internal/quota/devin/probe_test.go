@@ -436,3 +436,138 @@ loop:
 	}
 	checkBuckets(t, o.Buckets, []wantBucket{{"1d", 60, "2026-11-06T15:05:00Z"}, {"7d", 30, "2026-11-08T16:00:00Z"}})
 }
+
+// devin draws its status line on the boot screen, before /usage is sent. It
+// names no window; ParseScreen reads it as the plan line.
+const statusLineBoot = "Devin CLI\r\nv3000.17.16\r\n\r\n❭ \r\n\r\n Pro · 50% remaining (resets in 5d 23h)\r\n"
+
+// The /usage panel as devin drew it after Enter: Daily is 0% used, Weekly 50%.
+const usagePanel = "Usage\r\n" +
+	" Daily   ■■■■■■■■■■■■■■■■■■■■  0% used · resets in 23h 45m\r\n" +
+	" Weekly  ■■■■■■■■■■■■■■■■■■■■  50% used · resets in 5d 23h\r\n" +
+	" No usage yet in this session.\r\n"
+
+type probeOutcome struct {
+	text string
+	err  error
+}
+
+// hk 9024: the capture's order (devin CLI v3000.17.16, 2026-12-14). The status
+// line is on screen before /usage is sent, then "Fetching account usage…", a
+// quiet gap, then the Daily/Weekly panel. The probe must not return during that
+// gap on the status line: that reading is one 7d bucket, the wrong window. The
+// test is the only sender of ticks and of output, so the order is exact.
+func TestProbeWaitsForThePanelNotTheStatusLine(t *testing.T) {
+	clock := newFakeClock()
+	submitted := make(chan struct{})
+	var sawUsage bool
+	term := newFakeTerminal(func(typed string, _ *fakeTerminal) {
+		switch typed {
+		case "/usage":
+			sawUsage = true
+		case "\r":
+			if sawUsage {
+				close(submitted)
+			}
+		}
+	})
+	cfg := config(nil, nil)
+	cfg.Clock = clock
+	done := make(chan probeOutcome, 1)
+	go func() {
+		text, err := cfg.drive(t.Context(), term)
+		done <- probeOutcome{text, err}
+	}()
+	var outcome *probeOutcome // set once the probe has returned
+	tick := func() {
+		if outcome != nil {
+			return
+		}
+		select {
+		case clock.ticks <- clock.Now():
+			clock.advance(probeTick)
+		case r := <-done:
+			outcome = &r
+		}
+	}
+	read := func(chunk string) { // draw chunk and wait until the probe has read it
+		if outcome != nil {
+			return // the probe has returned, and nothing reads the terminal now
+		}
+		for len(clock.nowCalls) > 0 {
+			<-clock.nowCalls
+		}
+		term.emit(chunk)
+		<-clock.nowCalls
+	}
+	untilSubmitted := func() { // type /usage, settle, press Enter
+		for range 2000 {
+			select {
+			case <-submitted:
+				return
+			default:
+			}
+			tick()
+		}
+		t.Fatal("/usage was not submitted in 100 s of virtual time")
+	}
+	<-clock.nowCalls // the probe started its clock
+	read(statusLineBoot)
+	untilSubmitted()
+	read("Fetching account usage…\r\n")
+	for range 10 { // 500 ms of quiet, longer than probeQuiet
+		tick()
+	}
+	read(usagePanel)
+	for range 100 { // until the probe returns
+		tick()
+	}
+	if outcome == nil {
+		t.Fatal("probe did not return within 100 ticks of the panel")
+	}
+	if outcome.err != nil {
+		t.Fatalf("probe failed: %v", outcome.err)
+	}
+	o, err := ParseScreen(outcome.text, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkBuckets(t, o.Buckets, []wantBucket{
+		{"1d", 0, resetAt(23*time.Hour + 45*time.Minute)},
+		{"7d", 50, resetAt(5*24*time.Hour + 23*time.Hour)},
+	})
+}
+
+// hk 9024: an older devin draws no usage panel after /usage, only the status
+// line. The probe returns that screen when its timer expires, as one 7d bucket
+// from the plan line, not as an error.
+func TestProbeReturnsTheStatusLineWhenNoPanelComes(t *testing.T) {
+	run := runProbe(t, statusLineBoot, nil)
+	if run.err != nil {
+		t.Fatalf("probe failed after %s: %v", run.elapsed, run.err)
+	}
+	if got := run.term.typed(); len(got) != 2 || got[0] != "/usage" || got[1] != "\r" {
+		t.Fatalf("typed %q, want /usage then Enter", got)
+	}
+	o, err := ParseScreen(run.text, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkBuckets(t, o.Buckets, []wantBucket{{"7d", 50, resetAt(5*24*time.Hour + 23*time.Hour)}})
+	if run.elapsed < ProbeTimeout || run.elapsed > ProbeTimeout+time.Second {
+		t.Fatalf("returned after %s of virtual time, want the %s timeout", run.elapsed, ProbeTimeout)
+	}
+}
+
+// hk 9024: the capture's full screen, status line first, parses to the panel's
+// two windows. The plan line adds no bucket of its own.
+func TestParseScreenReadsTheCapturePanelWindows(t *testing.T) {
+	o, err := ParseScreen(statusLineBoot+"Fetching account usage…\r\n"+usagePanel, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkBuckets(t, o.Buckets, []wantBucket{
+		{"1d", 0, resetAt(23*time.Hour + 45*time.Minute)},
+		{"7d", 50, resetAt(5*24*time.Hour + 23*time.Hour)},
+	})
+}

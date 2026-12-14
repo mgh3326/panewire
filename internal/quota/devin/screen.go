@@ -199,12 +199,13 @@ func sameShare(a, b float64) bool { return math.Abs(a-b) <= 0.000001 }
 
 // ParseScreen reads devin's `/usage` panel: each line naming a window (weekly
 // or 7-day, 5h or 5-hour, daily, monthly) with a percentage is a bucket; a
-// percentage is "% used", "% left" or "% remaining", and a bare one is used. A
-// panel with no such line falls back to the plan line's "NN% remaining", which
-// is the weekly account window. A Weekly line with no reset of its own takes
-// the first plan line's reset when both report the same used share; identical
-// buckets from redraws are published once. Any bucket outside 0..100 fails the
-// whole panel.
+// percentage is "% used", "% left" or "% remaining", and a bare one is used. The
+// plan line is devin's status line, the one drawn before /usage is sent. It
+// shows the window that binds, so it is read only as a fallback: a panel with
+// no windowed line falls back to the plan line's "NN% remaining", filed as the
+// weekly window. A Weekly line with no reset of its own takes the first plan
+// line's reset when both report the same used share; identical buckets from
+// redraws are published once. Any bucket outside 0..100 fails the whole panel.
 func ParseScreen(text string, now time.Time) (quota.Observation, error) {
 	clean := cleanScreen(text)
 	if strings.Contains(strings.ToLower(clean), "trust this folder") {
