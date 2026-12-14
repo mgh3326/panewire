@@ -1,0 +1,272 @@
+package panewire
+
+import (
+	"context"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket/wsjson"
+
+	"github.com/mgh3326/panewire/internal/fleet"
+)
+
+// hk 9016: a quota-stop successor must not replace a job its owner closed or
+// revoked. The decision table is in the brief's rows 1-4 (hub_quota_withdraw.go).
+
+// closedPredecessorFixture is a reviewer fixture whose logs the test reads.
+func closedPredecessorFixture(t *testing.T, job string) (*quotaReplaceFixture, *syncBuffer) {
+	t.Helper()
+	logs := &syncBuffer{}
+	return newQuotaReplaceFixtureLogged(t, "reviewer", job, nil, logs), logs
+}
+
+// claimQuotaSuccessor places the successor row the way replaceQuotaStoppedAck
+// does (the holder's task role released, then claimSpawnFrom), or as the owner
+// would (claimSpawn, no lineage) when byOwner is set. The row stays accepted.
+func (f *quotaReplaceFixture) claimQuotaSuccessor(t *testing.T, byOwner bool) hubSpawnTask {
+	t.Helper()
+	next, _, ok := quotaReplacementJob(f.job)
+	if !ok {
+		t.Fatal("no successor name")
+	}
+	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "claude", "reviewer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior, err := fleet.ValidateSubmission(f.holder.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := f.hub.inbox.store
+	if err := store.releaseCompletedSpawnRole(t.Context(), f.holder.Request.RequestID, prior.RoleKey()); err != nil {
+		t.Fatal(err)
+	}
+	var task hubSpawnTask
+	if byOwner {
+		task, _, err = store.claimSpawn(t.Context(), request, next, "parent", time.Now())
+	} else {
+		task, _, err = store.claimSpawnFrom(t.Context(), request, next, "parent", time.Now(), f.job)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return task
+}
+
+// land marks the successor placed on machine-a with its hk record live.
+func (f *quotaReplaceFixture) landQuotaSuccessor(t *testing.T, task hubSpawnTask) {
+	t.Helper()
+	outcome := hubSpawnOutcome{RC: 0, Stage: "done", Host: "machine-a", Pane: roleHeldPane}
+	if _, err := f.hub.inbox.store.completeSpawn(t.Context(), task, outcome, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.jobs.mu.Lock()
+	f.jobs.records[task.Job] = map[string]any{"state": "spawned", "pool": "claude"}
+	f.jobs.mu.Unlock()
+}
+
+// revoke sends the node's relayed job.revoked of the predecessor: what
+// `panewire job close` produces once the owning node wrote its record.
+func (f *quotaReplaceFixture) revoke(t *testing.T) {
+	t.Helper()
+	raw := []byte(`{"job_id":"` + f.job + `","epoch":1,"owner_lane":"parent","reason":"reviewer-replaced-close"}`)
+	if err := wsjson.Write(t.Context(), f.node, hubClientWireEvent(hubClientEvent{Kind: "job.revoked", Payload: raw})); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Row 1: a predecessor whose hk record is already closed is skipped at the first
+// read, as before.
+func TestQuotaStopClosedPredecessorRow1RecordClosedAtFirstReadIsSkipped(t *testing.T) {
+	f, logs := closedPredecessorFixture(t, "mwr-91-p1")
+	f.jobs.records[f.job]["state"] = "lost"
+	if got, ok := f.hub.replaceQuotaStopped(t.Context(), "machine-a", quotaStopEvent(f.job, "claude")); ok || got != "" {
+		t.Fatalf("replaced a closed job: %q %v", got, ok)
+	}
+	if lines := logs.lines("quota-stop replacement skipped"); len(lines) != 1 || !strings.Contains(lines[0], "reason=job_record") || !strings.Contains(lines[0], "state=lost") {
+		t.Fatalf("skip lines %q", lines)
+	}
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), "mwr-91-p1-q1"); err == nil {
+		t.Fatal("a successor was claimed")
+	}
+}
+
+// Row 2: the owner closes the job after the first read, while the held pane is
+// probed and closed. The re-read before the claim sees it: no successor, no
+// pointer.
+func TestQuotaStopClosedPredecessorRow2ClosedBeforeTheClaimGetsNoSuccessor(t *testing.T) {
+	f, logs := closedPredecessorFixture(t, "mwr-92-p1")
+	reads := 0
+	f.jobs.afterGet = func(id string) {
+		// Under f.jobs.mu, after the first read copied the live record.
+		if reads++; reads == 1 {
+			f.jobs.records[id]["state"] = "lost"
+		}
+	}
+	done := make(chan quotaReplaceResult, 1)
+	go func() {
+		job, ok := f.hub.replaceQuotaStopped(t.Context(), "machine-a", quotaStopEvent(f.job, "claude"))
+		done <- quotaReplaceResult{job, ok}
+	}()
+	commands := f.serveCommands(t, 3) // probe, capture, close
+	select {
+	case result := <-done:
+		if result.ok {
+			t.Fatalf("replaced a job closed before the claim: %+v", result)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the replacement did not finish")
+	}
+	if len(commands) != 3 {
+		t.Fatalf("commands %d", len(commands))
+	}
+	if lines := logs.lines("reason=predecessor_closed"); len(lines) != 1 || !strings.Contains(lines[0], "quota-stop replacement skipped") || !strings.Contains(lines[0], "state=lost") {
+		t.Fatalf("skip lines %q", lines)
+	}
+	t.Log(logs.lines("reason=predecessor_closed")[0])
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), "mwr-92-p1-q1"); err == nil {
+		t.Fatal("a successor was claimed for a closed job")
+	}
+	// No pointer: the old record was not written (no job.mark_lost was sent).
+	if f.jobs.records[f.job]["state"] != "lost" || f.jobs.records[f.job]["end_reason"] != nil {
+		t.Fatalf("old record %v", f.jobs.records[f.job])
+	}
+}
+
+// Row 3, successor not yet bound: the owner's job.revoked cancels the queued
+// request.
+func TestQuotaStopClosedPredecessorRow3RevokedWhileSuccessorUnboundIsCancelled(t *testing.T) {
+	f, logs := closedPredecessorFixture(t, "mwr-93-p1")
+	task := f.claimQuotaSuccessor(t, false)
+	f.revoke(t)
+	eventually(t, 3*time.Second, "the unbound successor to be cancelled", func() bool {
+		got, err := f.hub.inbox.store.spawnTask(t.Context(), task.Request.RequestID)
+		return err == nil && got.Status == "cancelled"
+	})
+	eventually(t, 3*time.Second, "the withdrawal to be logged", func() bool { return len(logs.lines("quota-stop successor withdrawn")) == 1 })
+	line := logs.lines("quota-stop successor withdrawn")[0]
+	t.Log(line)
+	for _, want := range []string{"job=mwr-93-p1", "successor=mwr-93-p1-q1", "reason=predecessor_revoked"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("%q lacks %q", line, want)
+		}
+	}
+	// A reconcile pass must not point the old job at the withdrawn successor.
+	if written := f.hub.reconcileQuotaReplacements(t.Context()); written != 0 {
+		t.Fatalf("reconcile wrote %d pointers", written)
+	}
+}
+
+// Row 3, successor landed: its pane is closed through the held-pane close and its
+// record ends lost with predecessor_revoked; reconcile does not point at it.
+func TestQuotaStopClosedPredecessorRow3RevokedAfterLandingClosesTheSuccessor(t *testing.T) {
+	f, logs := closedPredecessorFixture(t, "mwr-94-p1")
+	task := f.claimQuotaSuccessor(t, false)
+	f.landQuotaSuccessor(t, task)
+	f.revoke(t)
+	var ops []string
+	for range 4 {
+		command := nodeCommandRead(t, f.node)
+		op := strings.Trim(string(command["op"]), `"`)
+		ops = append(ops, op)
+		switch op {
+		case "agents.list":
+			roleReplyPanes(t, f.node, command, []nodeAgentRow{{PaneID: roleHeldPane, Name: hubSpawnArg(task.Request.Args, "-l"), AgentStatus: "working", Cwd: "/work/project.checkout"}}, true)
+		case "pane.capture":
+			nodeCommandReplyTo(t, f.node, command, map[string]any{"result": map[string]any{"outcome": nodeCaptureScreen, "saved": "/jobs/x/pane-screen.txt"}})
+		case "pane.close":
+			nodeCommandReplyTo(t, f.node, command, map[string]any{"result": map[string]any{"outcome": nodePaneClosed}})
+		case "job.mark_lost":
+			if reason := endReasonOf(t, command); reason != "predecessor_revoked" {
+				t.Fatalf("end_reason=%q", reason)
+			}
+			nodeCommandReplyTo(t, f.node, command, map[string]any{"result": map[string]any{"outcome": nodeJobMarkLostLost}})
+			// The node writes the record; the fake hk stands in for that write.
+			f.jobs.mu.Lock()
+			f.jobs.records[task.Job] = map[string]any{"state": "lost", "pool": "claude", "end_reason": quotaPredecessorRevoked}
+			f.jobs.mu.Unlock()
+		default:
+			t.Fatalf("unexpected node command %s", op)
+		}
+	}
+	if strings.Join(ops, ",") != "agents.list,pane.capture,pane.close,job.mark_lost" {
+		t.Fatalf("node commands %v", ops)
+	}
+	eventually(t, 3*time.Second, "the withdrawal to be logged", func() bool { return len(logs.lines("quota-stop successor withdrawn")) == 1 })
+	line := logs.lines("quota-stop successor withdrawn")[0]
+	t.Log(line)
+	for _, want := range []string{"job=mwr-94-p1", "successor=mwr-94-p1-q1", "reason=predecessor_revoked"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("%q lacks %q", line, want)
+		}
+	}
+	// The ledger no longer counts the withdrawn successor as pending, and a
+	// reconcile pass never probes the old pane to point at it: the served node
+	// would answer an agents.list, so any command here is the pass trying.
+	app, err := f.hub.newSpawnApp(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	landed, err := f.hub.inbox.store.spawnTask(t.Context(), task.Request.RequestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state, _, _, _ := f.hub.quotaSuccessorPending(t.Context(), app, landed); state != quotaSuccessorImpossibleState {
+		t.Fatalf("withdrawn successor still pending: %v", state)
+	}
+	written := make(chan int, 1)
+	go func() { written <- f.hub.reconcileQuotaReplacements(t.Context()) }()
+	// The window proves nothing more is sent.
+	readCtx, cancel := context.WithTimeout(t.Context(), 700*time.Millisecond)
+	defer cancel()
+	for {
+		_, payload, err := f.node.Read(readCtx)
+		if err != nil {
+			break
+		}
+		if strings.Contains(string(payload), `"agents.list"`) {
+			t.Fatalf("reconcile probed the old pane to point at a withdrawn successor: %s", payload)
+		}
+	}
+	if n := <-written; n != 0 {
+		t.Fatalf("reconcile pointed the old job at a withdrawn successor: %d", n)
+	}
+}
+
+// Row 3 never touches a job the owner spawned under the next name in the chain:
+// only the claim's own lineage (quotaLineageHolds) is a quota-stop successor.
+func TestQuotaStopClosedPredecessorRow3LeavesAnOwnerSpawnedSuccessorAlone(t *testing.T) {
+	f, logs := closedPredecessorFixture(t, "mwr-95-p1")
+	task := f.claimQuotaSuccessor(t, true)
+	f.landQuotaSuccessor(t, task)
+	// Synchronous: nothing is sent to the node and nothing is written.
+	f.hub.withdrawQuotaSuccessor(t.Context(), f.job)
+	got, err := f.hub.inbox.store.spawnTask(t.Context(), task.Request.RequestID)
+	if err != nil || got.Status != "succeeded" {
+		t.Fatalf("owner-spawned job %+v err=%v", got.Status, err)
+	}
+	if state := f.jobs.records[task.Job]["state"]; state != "spawned" {
+		t.Fatalf("owner-spawned record %v", state)
+	}
+	if lines := logs.lines("quota-stop successor"); len(lines) != 0 {
+		t.Fatalf("log lines %q", lines)
+	}
+}
+
+// Row 4: a predecessor that stays claimed/spawned is replaced as before.
+func TestQuotaStopClosedPredecessorRow4OpenPredecessorIsReplaced(t *testing.T) {
+	f, logs := closedPredecessorFixture(t, "mwr-96-p1")
+	placed := hubSpawnOutcome{RC: 0, Stage: "done", Host: quotaPlaced, Pane: "w9:p1", Profile: "sonnet"}
+	result, commands := f.run(t, placed, 4)
+	if !result.ok || result.job != "mwr-96-p1-q1" || len(commands) != 4 {
+		t.Fatalf("replacement=%+v commands=%d", result, len(commands))
+	}
+	if reason := endReasonOf(t, commands[3]); reason != "quota_stop pool=claude replaced_by=mwr-96-p1-q1" {
+		t.Fatalf("end_reason=%q", reason)
+	}
+	if lines := logs.lines("predecessor_closed"); len(lines) != 0 {
+		t.Fatalf("skip lines %q", lines)
+	}
+}

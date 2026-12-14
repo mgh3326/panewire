@@ -1845,6 +1845,8 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 				if !h.observeJobRevocation(machineID, event, received) {
 					h.lateRegisterJobCompletion(machineID, event, received)
 				}
+				// A quota-stop successor of the revoked job is withdrawn (hk 9016).
+				h.startQuotaSuccessorWithdrawal(event.JobID)
 			}
 			if message.Kind == "job.lost" && event.Final {
 				// A final job.lost ends the job and frees its task role (hk 5351).

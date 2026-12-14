@@ -560,6 +560,23 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 			return retryLater("pane_not_closed", "pane", holder.Outcome.Pane)
 		}
 	}
+	// The record read above is older than the probe and the close: the owner may
+	// have closed or revoked the job since (a reviewer replaced by a newer head,
+	// say). Nothing is claimed or written for a job its owner ended; a read that
+	// fails is unknown, not closed (hk 9016).
+	recheckCtx, recheckCancel := context.WithTimeout(ctx, 5*time.Second)
+	fresh, freshExists, freshErr := app.ExistingJob(recheckCtx, event.JobID)
+	recheckCancel()
+	if freshErr != nil {
+		return retryLater("job_record_unavailable", "error", freshErr.Error())
+	}
+	freshState, _ := fresh["state"].(string)
+	if !freshExists || (freshState != "claimed" && freshState != "spawned") {
+		return skip("predecessor_closed", "state", freshState)
+	}
+	if ended, how := h.quotaPredecessorEnded(event.JobID); ended {
+		return skip("predecessor_closed", "state", how)
+	}
 	// mark writes the old record's pointer. A reviewer's pointer passes a start
 	// proof read afresh before every write attempt (hk 5776): a refusal, a fence or
 	// an unbind that landed since the wait read the successor leaves it unwritten.
@@ -981,6 +998,9 @@ func (h *HubServer) quotaSuccessorPending(ctx context.Context, app *fleet.App, s
 	case "failed", "refused", "given_up", "cancelled":
 		return quotaSuccessorImpossibleState, nil, "", nil
 	}
+	if ended, _ := h.quotaPredecessorEnded(successor.ReplacedFrom); ended {
+		return quotaSuccessorImpossibleState, nil, "", nil
+	}
 	holder, err := h.inbox.store.latestSpawnForJob(ctx, successor.ReplacedFrom)
 	if errors.Is(err, sql.ErrNoRows) {
 		return quotaSuccessorImpossibleState, []string{"hub_quota_replace.go:latestSpawnForJob"}, "", nil
@@ -1008,6 +1028,19 @@ func (h *HubServer) quotaSuccessorPending(ctx context.Context, app *fleet.App, s
 	state, _ := record["state"].(string)
 	pool, _ := record["pool"].(string)
 	if (state == "claimed" || state == "spawned") && spawnargs.ValuePattern.MatchString(pool) {
+		// A landed successor the hub withdrew (its owner revoked the predecessor) is
+		// over: its pointer is never written (hk 9016).
+		if quotaSuccessorSent(successor) {
+			readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			own, ownExists, ownErr := app.ExistingJob(readCtx, successor.Job)
+			cancel()
+			if ownErr != nil {
+				return quotaSuccessorUnknownState, sites, "hub_quota_replace.go:ExistingJob", ownErr
+			}
+			if ownExists && quotaRecordWithdrawn(own) {
+				return quotaSuccessorImpossibleState, sites, "", nil
+			}
+		}
 		return quotaSuccessorPending, sites, "", nil
 	}
 	return quotaSuccessorImpossibleState, sites, "", nil
@@ -1112,6 +1145,17 @@ func (h *HubServer) finishQuotaReplacement(ctx context.Context, app *fleet.App, 
 	state, _ := record["state"].(string)
 	pool, _ := record["pool"].(string)
 	if err != nil || !exists || (state != "claimed" && state != "spawned") || !spawnargs.ValuePattern.MatchString(pool) {
+		return false
+	}
+	// A successor the hub withdrew because its owner revoked the predecessor is
+	// never pointed to; an unreadable record is unknown, not withdrawn (hk 9016).
+	readCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
+	own, ownExists, ownErr := app.ExistingJob(readCtx, successor.Job)
+	cancel()
+	if ownErr != nil || ownExists && quotaRecordWithdrawn(own) {
+		return false
+	}
+	if ended, _ := h.quotaPredecessorEnded(old); ended {
 		return false
 	}
 	endReason := fleet.QuotaStopEndReason(pool, time.Time{}, "replaced_by", successor.Job)
