@@ -229,7 +229,8 @@ func TestPlacementShadowLiveMatchesBase_T3650(t *testing.T) {
 // fields (seat_source, pool_waste_urgency; hk 4529, pinned by
 // select_ranked_seat_t4529_test.go) and without the quota-drop attribution
 // fields (evidence host on non-chosen rows, reading_age_s, stale; hk 4626,
-// pinned by select_account_attribution_t4626_test.go). The decisions, candidate rows, host
+// pinned by select_account_attribution_t4626_test.go) and without the pool_policy
+// source object (hk 9006, pinned by pool_policy_drift_test.go). The decisions, candidate rows, host
 // traces and events are what the base pins; the version, bands, rule sentence
 // and host rule are the policy's own words and change with the policy.
 func liveBaseKey(t *testing.T, raw string) string {
@@ -239,7 +240,7 @@ func liveBaseKey(t *testing.T, raw string) string {
 		t.Fatal(err)
 	}
 	if rec, ok := out["record"].(map[string]any); ok {
-		for _, k := range []string{"policy_version", "tiers", "rule", "decision", "host_rule", "consult"} {
+		for _, k := range []string{"policy_version", "tiers", "rule", "decision", "host_rule", "consult", "pool_policy"} {
 			delete(rec, k)
 		}
 		cands, _ := rec["candidates"].([]any)
