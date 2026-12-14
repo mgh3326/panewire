@@ -96,7 +96,9 @@ func (a *App) PlanConsult(ctx context.Context, in ConsultPlanInput) (ConsultPlan
 	if !ok || !spawnargs.ValidDocKey(questionKey) {
 		return ConsultPlan{}, fail(exitUsage, "question must be hk:doc/KEY")
 	}
-	if in.Repository == nil || in.Repository.Origin == "" || in.Repository.Name == "" || !path.IsAbs(in.Repository.LocalRoot) {
+	// An empty local root is a quota-stop successor's evidence: its submission
+	// names the pinned checkout alone (hk 8789). A root that is set must be absolute.
+	if in.Repository == nil || in.Repository.Origin == "" || in.Repository.Name == "" || in.Repository.LocalRoot != "" && !path.IsAbs(in.Repository.LocalRoot) {
 		return ConsultPlan{}, fail(exitConfig, "consult repository evidence is unavailable")
 	}
 
@@ -158,7 +160,12 @@ func (a *App) PlanConsult(ctx context.Context, in ConsultPlanInput) (ConsultPlan
 	}
 	job := "consult-" + in.Task + "-" + suffix
 	dir := job + "-checkout"
-	cwd := path.Join(in.Repository.LocalRoot, dir)
+	// With no local root the node runs the consult in the pinned checkout
+	// alone, so the spawn has no local cwd (hk 8789).
+	cwd := ""
+	if in.Repository.LocalRoot != "" {
+		cwd = path.Join(in.Repository.LocalRoot, dir)
+	}
 
 	brief, err := a.consultBrief(ctx, in, questionKey)
 	if err != nil {
