@@ -1702,11 +1702,7 @@ func (p *selPlan) setRanked(ranked []*selCand) {
 	p.ranked = ranked
 	p.policyBandSeats = nil
 	for i, c := range ranked {
-		if !c.policySeat || c.ignoreGrade || (c.tierName == "ranked" && !c.risk) {
-			continue
-		}
-		band := c.seatBand()
-		if slices.ContainsFunc(ranked[:i], func(other *selCand) bool { return other.seatBand() == band }) {
+		if !isPolicyBandSeat(ranked, i) {
 			continue
 		}
 		if p.policyBandSeats == nil {
@@ -1714,6 +1710,15 @@ func (p *selPlan) setRanked(ranked []*selCand) {
 		}
 		p.policyBandSeats[c] = true
 	}
+}
+
+func isPolicyBandSeat(ordered []*selCand, i int) bool {
+	c := ordered[i]
+	if !c.policySeat || c.ignoreGrade || (c.tierName == "ranked" && !c.risk) {
+		return false
+	}
+	band := c.seatBand()
+	return !slices.ContainsFunc(ordered[:i], func(other *selCand) bool { return other.seatBand() == band })
 }
 
 // record renders the selection decision embedded in the job.placement event:

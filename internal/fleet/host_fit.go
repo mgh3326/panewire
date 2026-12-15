@@ -457,6 +457,7 @@ func (sp *selPresence) admitHostFirst(ctx context.Context, s Spawn, p *selPlan, 
 	// Order each host's present candidates once, on the whole host, so the
 	// credit-pacing rule sees every candidate the host holds. The passes then
 	// take their share in that order.
+	p.policyBandSeats = nil
 	bands := make([][2][]*selCand, len(ranked))
 	pacedBand := false
 	for i, h := range ranked {
@@ -467,6 +468,14 @@ func (sp *selPresence) admitHostFirst(ctx context.Context, s Spawn, p *selPlan, 
 			}
 		}
 		orderSelCands(present)
+		for i, c := range present {
+			if isPolicyBandSeat(present, i) {
+				if p.policyBandSeats == nil {
+					p.policyBandSeats = make(map[*selCand]bool)
+				}
+				p.policyBandSeats[c] = true
+			}
+		}
 		for _, c := range present {
 			// Credit is a free-band candidate and walks in pass 1. Only a
 			// subscription pool paced behind credit waits for pass 2.
