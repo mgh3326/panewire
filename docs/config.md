@@ -1477,10 +1477,11 @@ lower-grade task. The pool's other rows follow its seat.
 
 `seats` is `{pool: {grade: "profile@effort"}}` (`"profile"` for a rung-less
 row); `profile@effort` is the catalog row's profile and effort, the grade is
-the task's. It is read only in the ranked band. A named row that is not a
-candidate (dropped, wrong pool, grade below the task's) leaves the pool on its
-lowest-fit seat. The embedded default sends Command Code's B and C tasks to
-`omp-dsflash41@high`:
+the task's. In every band, an eligible named row takes its pool's first place
+among rows with the same ordering key, including headroom fit and admission
+cutoff status. The other rows keep their relative order.
+A pool without an eligible named row keeps its ordinary order. The embedded
+default selects `omp-dsflash41@high` for Command Code's B and C tasks:
 
 ```json
 "seats": {"commandcode": {"B": "omp-dsflash41@high", "C": "omp-dsflash41@high"}}

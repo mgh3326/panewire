@@ -501,7 +501,7 @@ func (a *App) simulate(ctx context.Context, args []string) error {
 		pending = append(pending, c)
 	}
 	orderSelCands(pending)
-	p.ranked = pending
+	p.setRanked(pending)
 	for i, c := range pending {
 		if i == 0 {
 			c.outcome = "chosen"
