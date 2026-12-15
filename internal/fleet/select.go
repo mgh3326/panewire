@@ -43,10 +43,9 @@ var defaultPoolOrder []byte
 // waste urgency, and its sub-daily windows refuse only when exhausted.
 //
 // "seats" names, per pool and task grade, the catalog row ("profile@effort",
-// or "profile" for a rung-less row) that offers the pool's seat in the ranked
-// band. Without an entry (or when the named row is not a candidate) the
-// pool's seat is its lowest-grade eligible row that fits. The ranked band
-// orders pools by their seat's waste urgency (selCandComparator).
+// or "profile" for a rung-less row) that takes the pool's first place in its
+// band. Without an eligible named row, the pool keeps its ordinary order.
+// The ranked band orders pools by their seat's waste urgency.
 type PoolPolicy struct {
 	Version     int                          `json:"version"`
 	SourceDoc   string                       `json:"source_doc"`
@@ -314,7 +313,7 @@ type selCand struct {
 	urgency   *float64
 	resetHrs  *float64
 	reason    string
-	// policySeat marks the row the pool policy names as its ranked-band seat
+	// policySeat marks the row the pool policy names as its seat
 	// for the task's grade (PoolPolicy.isSeat).
 	policySeat bool
 	// cap names the [quota].pool_max_concurrent key that dropped the
@@ -404,6 +403,8 @@ type selPlan struct {
 	ranked   []*selCand // tiered candidates in rank order
 	chosen   *selCand
 	degraded []string
+	// policyBandSeats preserves the non-ranked seats before admission can refresh quota.
+	policyBandSeats map[*selCand]bool
 	// poolCaps is [quota].pool_max_concurrent as this selection read it; the
 	// refusal names the caps that dropped candidates.
 	poolCaps map[string]int
@@ -666,8 +667,8 @@ func (p PoolPolicy) isFree(row CatalogRow) bool {
 	return false
 }
 
-// isSeat reports that the policy names row as its pool's ranked-band seat for
-// a task of the given grade.
+// isSeat reports that the policy names row as its pool's seat for a task of the
+// given grade. The seat takes the pool's first place in its band.
 func (p PoolPolicy) isSeat(row CatalogRow, grade string) bool {
 	want := p.Seats[row.Pool][grade]
 	if want == "" {
@@ -1287,7 +1288,7 @@ func (a *App) selectFor(ctx context.Context, s Spawn, req selReq) (*selPlan, err
 	for _, pool := range p.creditMissing {
 		a.warn("credit_usd_missing pool=%s", pool)
 	}
-	p.ranked = pending
+	p.setRanked(pending)
 	pres.admitHostFirst(ctx, s, p, pending)
 	p.markRoleEffort()
 	if p.chosen == nil {
@@ -1420,20 +1421,45 @@ func candGroup(c *selCand) int {
 	}
 }
 
-// sortSelCands is the comparator of orderSelCands without its credit-pacing
-// step: it reads each candidate's behindCredit as already set and writes
-// nothing. The waste_first shadow (placement_shadow_waste.go) sorts copies with
-// it, so the live order and the shadow order come from one comparison.
+// sortSelCands orders candidates using their existing behindCredit values.
+// Live selection and the waste_first shadow share the policy seat post-pass.
 func sortSelCands(pending []*selCand) {
 	slices.SortStableFunc(pending, selCandComparator(pending))
+	promotePolicySeats(pending)
 }
 
-// selCandComparator orders candidates. Waste-risk, free, credit and ranked
-// candidates are grouped by pool: the pool's seat supplies its cross-pool key
-// and the pool's other rows follow it. Free and credit seats are their pool's
-// lowest fitting row. A ranked seat is the pool policy's named row for the
-// task's grade when it is a candidate, else the lowest fitting row, and ranked
-// pools are ordered by their seat's room (roomOrder) before grade.
+// seatBand matches selCandComparator's poolKey.
+type seatBand struct {
+	pool, name         string
+	tier               int
+	risk, behind, fits bool
+	atCutoff           bool
+}
+
+func (c *selCand) seatBand() seatBand {
+	return seatBand{c.row.Pool, c.tierName, c.tier, c.risk, c.behindCredit, c.fits(), c.atCutoff}
+}
+
+func promotePolicySeats(pending []*selCand) {
+	for i, seat := range pending {
+		if !seat.policySeat || seat.ignoreGrade {
+			continue
+		}
+		band := seat.seatBand()
+		first := slices.IndexFunc(pending[:i], func(c *selCand) bool { return c.seatBand() == band })
+		if first < 0 || (pending[first].policySeat && !pending[first].ignoreGrade) {
+			continue
+		}
+		copy(pending[first+1:i+1], pending[first:i])
+		pending[first] = seat
+	}
+}
+
+// selCandComparator sets the cross-pool order before the policy seat takes
+// its pool's first place in each band. Waste-risk, free, credit and ranked
+// candidates are grouped by pool. Ranked pools compare by the named seat's
+// room (roomOrder) before grade, falling back to the lowest fitting row
+// when the group has no named seat.
 func selCandComparator(pending []*selCand) func(*selCand, *selCand) int {
 	// A pool's seat supplies its cross-pool key. Grouping all its rows behind
 	// that key makes the comparison transitive.
@@ -1672,6 +1698,24 @@ func gatePool(gate string) string {
 	return ""
 }
 
+func (p *selPlan) setRanked(ranked []*selCand) {
+	p.ranked = ranked
+	p.policyBandSeats = nil
+	for i, c := range ranked {
+		if !c.policySeat || c.ignoreGrade || (c.tierName == "ranked" && !c.risk) {
+			continue
+		}
+		band := c.seatBand()
+		if slices.ContainsFunc(ranked[:i], func(other *selCand) bool { return other.seatBand() == band }) {
+			continue
+		}
+		if p.policyBandSeats == nil {
+			p.policyBandSeats = make(map[*selCand]bool)
+		}
+		p.policyBandSeats[c] = true
+	}
+}
+
 // record renders the selection decision embedded in the job.placement event:
 // the request, the policy version, every catalog rung's outcome and the
 // chosen seat.
@@ -1773,6 +1817,8 @@ func (p *selPlan) record() map[string]any {
 					row["seat_source"] = "policy"
 				}
 			}
+		} else if p.policyBandSeats[c] {
+			row["seat_source"] = "policy"
 		}
 		if h := c.headroom; h != nil {
 			headroom := map[string]any{"fits": h.fits, "remaining_pct": h.remainingPct, "burn_pct_per_h": h.burnPctPerH, "burn_source": h.burnSource, "expected_hours": h.expectedHours, "reset_hours": h.resetHours}
