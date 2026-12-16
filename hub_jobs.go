@@ -529,12 +529,13 @@ type finalLossOutcome int
 
 const (
 	// finalLossStale: there is nothing to end for this node and epoch (no job,
-	// another node or epoch, already ended, reassigning).
+	// another node or epoch, already ended).
 	finalLossStale finalLossOutcome = iota
 	// finalLossSettled: the job is ended.
 	finalLossSettled
-	// finalLossRetry: the job could not be ended now, or with no job record
-	// the hub could not tell whether there is one to end. The hub neither
+	// finalLossRetry: the job could not be ended now (a reassignment still open
+	// included), or with no job record the hub could not tell whether there is
+	// one to end. The hub neither
 	// relays nor acknowledges the loss, so the node's outbox sends it again
 	// (hk 9243).
 	finalLossRetry
@@ -550,7 +551,9 @@ func (h *HubServer) unsettledFinalLoss(machineID string, event hubJobEventPayloa
 		return noRecord
 	}
 	ended := job.LostSettled || job.Completed && !job.EndInferred
-	if ended || job.Reassigning || job.Epoch != event.Epoch || job.Node != machineID {
+	// An open reassignment has not moved the job yet and may fail: once it has,
+	// the node or epoch differs.
+	if ended || job.Epoch != event.Epoch || job.Node != machineID {
 		return finalLossStale
 	}
 	return finalLossRetry
@@ -641,6 +644,10 @@ func (h *HubServer) lateRegisterJobEnd(machineID string, completion hubJobEventP
 	}
 	defer unlock()
 	owned, err := h.firstSeenJobOwnership(ctx, completion.JobID, machineID, completion.Epoch, true)
+	if lost && errors.Is(err, errOwnerTransferVoid) {
+		// The transfer cannot commit, so the saved grant the loss matches stands.
+		owned, err = true, nil
+	}
 	if err != nil {
 		return h.unsettledFinalLoss(machineID, completion, finalLossRetry)
 	}

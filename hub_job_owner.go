@@ -180,8 +180,12 @@ func (h *HubServer) readJobOwner(ctx context.Context, id string) (fleet.JobOwner
 }
 
 // errOwnerTransferPending is an ownership answer that waits for the transfer
-// journal to be reconciled.
-var errOwnerTransferPending = errors.New("job owner transfer pending")
+// journal to be reconciled. errOwnerTransferVoid is that wait for a job hk has
+// no record of: the transfer can no longer commit, so nothing reconciles it.
+var (
+	errOwnerTransferPending = errors.New("job owner transfer pending")
+	errOwnerTransferVoid    = errors.New("job owner transfer pending for a job hk has no record of")
+)
 
 // firstSeenJobOwned uses hk's owner, or a persisted hub assignment for a
 // legacy record. The caller holds the per-job lock through admission.
@@ -191,11 +195,11 @@ func (h *HubServer) firstSeenJobOwned(ctx context.Context, id, node string, epoc
 }
 
 // firstSeenJobOwnership is firstSeenJobOwned that says when it could not
-// answer: an error means an hk or assignment store read failed, or a transfer
-// is still open, so the false beside it is not a refusal (hk 9243).
+// answer: an error means an hk or assignment store read failed, hk's owner
+// could not be decoded, or a transfer is still open, so the false beside it is
+// not a refusal (hk 9243).
 func (h *HubServer) firstSeenJobOwnership(ctx context.Context, id, node string, epoch uint64, terminalAllowed bool) (bool, error) {
 	record, exists, err := h.readJobRecord(ctx, id)
-	readErr := err
 	var owner fleet.JobOwner
 	var supported bool
 	if err == nil && exists {
@@ -212,7 +216,7 @@ func (h *HubServer) firstSeenJobOwnership(ctx context.Context, id, node string, 
 	if assignmentErr != nil {
 		if h.ownerTransferDir == "" {
 			// A hub with no assignment store has hk's answer alone.
-			return false, readErr
+			return false, err
 		}
 		return false, assignmentErr
 	}
@@ -227,6 +231,9 @@ func (h *HubServer) firstSeenJobOwnership(ctx context.Context, id, node string, 
 			return false, pendingErr
 		}
 		if pending {
+			if err == nil && !exists {
+				return false, errOwnerTransferVoid
+			}
 			return false, errOwnerTransferPending
 		}
 		if err == nil {
@@ -235,8 +242,7 @@ func (h *HubServer) firstSeenJobOwnership(ctx context.Context, id, node string, 
 		return true, nil
 	}
 	if err != nil {
-		// readErr is nil for a record hk returned but the hub cannot use.
-		return false, readErr
+		return false, err
 	}
 	return (!exists || !supported || owner.Node == "") && epoch == 1, nil
 }

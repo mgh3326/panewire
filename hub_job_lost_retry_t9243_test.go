@@ -201,7 +201,7 @@ func TestJobLostResentAfterRefusedSettleSettlesAndFilesOneNotice(t *testing.T) {
 
 // A hub with no record of the job (just restarted) settles the loss through late
 // registration. A failure there keeps the loss too, as does a failed write of
-// the end for a registered job.
+// the end or an open reassignment for a registered job.
 func TestJobLostUnsettledByAFailureIsResent(t *testing.T) {
 	// failWrite makes the assignment read as absent and its write fail, for
 	// any user: the directory is a dangling symlink.
@@ -227,6 +227,35 @@ func TestJobLostUnsettledByAFailureIsResent(t *testing.T) {
 		set(map[string]error{"test-job": errors.New("hk unavailable")})
 		return func() { set(nil) }
 	}
+	// openTransfer saves the grant and a transfer journal that is not reconciled.
+	openTransfer := func(t *testing.T, f *t9243Fixture) func() {
+		t.Helper()
+		intent := t9243Transfer(t, f)
+		return func() {
+			if err := f.hub.removeOwnerTransfer(intent); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// partialOwner is an hk record whose owner cannot be decoded.
+	partialOwner := func(t *testing.T, f *t9243Fixture) func() {
+		set := func(update func(map[string]any)) {
+			f.jobs.mu.Lock()
+			defer f.jobs.mu.Unlock()
+			update(f.jobs.records["test-job"])
+		}
+		set(func(record map[string]any) { record["owner_node"] = "machine-a" })
+		return func() { set(func(record map[string]any) { delete(record, "owner_node") }) }
+	}
+	reassigning := func(t *testing.T, f *t9243Fixture) func() {
+		set := func(value bool) {
+			f.hub.mu.Lock()
+			defer f.hub.mu.Unlock()
+			f.hub.jobs["test-job"].Reassigning = value
+		}
+		set(true)
+		return func() { set(false) }
+	}
 	for _, test := range []struct {
 		name         string
 		unregistered bool
@@ -237,6 +266,9 @@ func TestJobLostUnsettledByAFailureIsResent(t *testing.T) {
 		{name: "unregistered, hk unreadable", unregistered: true, fail: failHK},
 		{name: "unregistered, end not written", unregistered: true, fail: failWrite},
 		{name: "registered, end not written", fail: failWrite},
+		{name: "unregistered, transfer pending", unregistered: true, fail: openTransfer},
+		{name: "unregistered, owner fields partial", unregistered: true, fail: partialOwner},
+		{name: "registered, reassigning", fail: reassigning},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newT9243Fixture(t)
@@ -257,6 +289,40 @@ func TestJobLostUnsettledByAFailureIsResent(t *testing.T) {
 			f.keptForResend(t, key)
 			f.resendSettles(t, key)
 		})
+	}
+}
+
+// t9243Transfer saves machine-a's grant of test-job and an open transfer of it.
+func t9243Transfer(t *testing.T, f *t9243Fixture) hubOwnerTransfer {
+	t.Helper()
+	if err := f.hub.saveOwnerAssignment(hubOwnerAssignment{Job: "test-job", Node: "machine-a", Epoch: 1}, false); err != nil {
+		t.Fatal(err)
+	}
+	intent := hubOwnerTransfer{Job: "test-job", From: "machine-a", To: "machine-b", Epoch: 1}
+	if err := f.hub.saveOwnerTransfer(intent); err != nil {
+		t.Fatal(err)
+	}
+	return intent
+}
+
+// A transfer left open for a job hk no longer has can never commit, so it does
+// not hold the loss: the saved grant settles.
+func TestJobLostWithATransferOfAMissingRecordSettles(t *testing.T) {
+	f := newT9243Fixture(t)
+	f.hub.mu.Lock()
+	delete(f.hub.jobs, "test-job")
+	f.hub.mu.Unlock()
+	t9243Transfer(t, f)
+	f.jobs.mu.Lock()
+	delete(f.jobs.records, "test-job")
+	f.jobs.mu.Unlock()
+	key := f.send(t).relayKey
+	f.drain(t, "sentinel-missing")
+	if !t5351JobSettled(f.hub) || t5351Reserved(t, f.hub) {
+		t.Fatal("the loss did not settle the job and release its role")
+	}
+	if !f.acknowledged(t, key) || f.notices(t) != 1 {
+		t.Fatalf("acknowledged=%v notices=%d, want the loss filed once", f.acknowledged(t, key), f.notices(t))
 	}
 }
 
