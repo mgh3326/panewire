@@ -180,6 +180,16 @@ func runProbeWithClock(t *testing.T, clock *fakeClock, boot string, script func(
 		<-clock.nowCalls // and read the boot screen
 	}
 	for range 2000 { // 100 s of virtual time
+		// Once the terminal exits, stop pacing: the probe ends on the
+		// reader's EOF, and a tick here could fire the probe timeout before
+		// the reader goroutine is scheduled.
+		select {
+		case <-term.closed:
+			r := <-result
+			r.elapsed, r.term = clock.elapsed(), term
+			return r
+		default:
+		}
 		select {
 		case r := <-result:
 			r.elapsed, r.term = clock.elapsed(), term
