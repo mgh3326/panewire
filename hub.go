@@ -1860,13 +1860,17 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 				// still fences by the registered record.
 				h.startQuotaSuccessorWithdrawal(machineID, event)
 			}
+			unsettledLoss := false
 			if message.Kind == "job.lost" && event.Final {
 				// A final job.lost ends the job and frees its task role (hk 5351).
 				// It does not delete routes on the pane: pane-close and the
 				// fresh-snapshot lane sweep retire those, so a successor's route
 				// survives a delayed or replayed loss.
-				if !h.observeJobLost(machineID, event, received) {
+				switch h.observeJobLost(machineID, event, received) {
+				case finalLossStale:
 					h.lateRegisterJobEnd(machineID, event, received, true)
+				case finalLossRetry:
+					unsettledLoss = true
 				}
 			}
 			cooled := message.Kind == "job.lost" && h.observePoolCooling(event.Reason, received)
@@ -1893,7 +1897,9 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 				// do): a hub that exits before that leaves the row unacknowledged,
 				// and the node's resend after the restart starts it again.
 				h.startQuotaStop(machineID, event, func() { agent.queuePersisted(persisted) }, relayLoss)
-			} else {
+			} else if !unsettledLoss {
+				// An unsettled final loss is not filed, because filing it is what
+				// acknowledges it and the node would drop the event (hk 9243).
 				relayLoss(ctx)
 			}
 		}

@@ -524,6 +524,21 @@ func (h *HubServer) observeJobRevocation(machineID string, event hubJobEventPayl
 	return true
 }
 
+// finalLossOutcome is what observeJobLost did with a node's final job.lost.
+type finalLossOutcome int
+
+const (
+	// finalLossStale: there is nothing to end for this node and epoch (no job,
+	// another node or epoch, already completed, reassigning).
+	finalLossStale finalLossOutcome = iota
+	// finalLossSettled: the job is ended.
+	finalLossSettled
+	// finalLossRetry: the job is current for this node and epoch but could not
+	// be ended now. The hub neither relays nor acknowledges the loss, so the
+	// node's outbox sends it again (hk 9243).
+	finalLossRetry
+)
+
 // observeJobLost settles a job from its node's final job.lost (hk 5351): the
 // node confirmed the shared record is lost. It runs
 // under the same owner and epoch fence as a revocation (lockEndingAssignment:
@@ -531,17 +546,23 @@ func (h *HubServer) observeJobRevocation(machineID string, event hubJobEventPayl
 // then releases the holder's task role unless a pool action still owns the
 // job (I1/I2, #669). A pool action that owns the job keeps the role until
 // admission finds the settle (releaseSettledSpawnRole).
-func (h *HubServer) observeJobLost(machineID string, event hubJobEventPayload, received time.Time) bool {
+func (h *HubServer) observeJobLost(machineID string, event hubJobEventPayload, received time.Time) finalLossOutcome {
 	unlock, ok := h.lockEndingAssignmentAs(machineID, event, true)
 	if !ok {
-		return false
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		job := h.jobs[event.JobID]
+		if job == nil || job.Completed || job.Reassigning || job.Epoch != event.Epoch || job.Node != machineID {
+			return finalLossStale
+		}
+		return finalLossRetry
 	}
 	defer unlock()
 	h.mu.Lock()
 	job := h.jobs[event.JobID]
 	if job == nil || job.Reassigning || job.Epoch != event.Epoch || job.Node != machineID {
 		h.mu.Unlock()
-		return false
+		return finalLossStale
 	}
 	alreadyClosed := job.Completed
 	job.Completed, job.LostSettled, job.Orphaned, job.LastSeen = true, true, false, received
@@ -551,7 +572,7 @@ func (h *HubServer) observeJobLost(machineID string, event hubJobEventPayload, r
 	}
 	h.mu.Unlock()
 	h.releaseEndedJobRole(h.closeCtx, event.JobID)
-	return true
+	return finalLossSettled
 }
 
 // releaseEndedJobRole frees the task role of a job the node settled lost. It

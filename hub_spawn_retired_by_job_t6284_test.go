@@ -137,7 +137,7 @@ func TestRetiredOpFinalLossReleasesNoOtherRole_t6284(t *testing.T) {
 	f.hub.mu.Unlock()
 	reservations := reservationRows(t, store)
 
-	if !f.hub.observeJobLost("machine-a", hubJobEventPayload{JobID: f.job, Epoch: 1}, time.Now()) {
+	if f.hub.observeJobLost("machine-a", hubJobEventPayload{JobID: f.job, Epoch: 1}, time.Now()) != finalLossSettled {
 		t.Fatal("the loss was not accepted")
 	}
 	if got := reservationRows(t, store); !slices.Equal(got, reservations) {
