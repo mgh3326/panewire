@@ -61,6 +61,11 @@ func (r *roleJobs) Get(_ context.Context, id string) (map[string]any, error) {
 		if reason, ok := record["end_reason"]; ok {
 			out["end_reason"] = reason
 		}
+		for _, key := range []string{"owner_node", "owner_epoch"} {
+			if value, ok := record[key]; ok {
+				out[key] = value
+			}
+		}
 		if r.completeAfterGet && id == "test-job" {
 			record["state"] = "completed"
 		}

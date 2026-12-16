@@ -174,7 +174,7 @@ func (h *HubServer) recoverOwnerTransfer(ctx context.Context, intent hubOwnerTra
 		}
 		h.mu.Lock()
 		if job := h.jobs[intent.Job]; job != nil {
-			job.Completed, job.Orphaned = true, false
+			job.Completed, job.EndInferred, job.Orphaned = true, false, false
 		}
 		h.mu.Unlock()
 		_ = h.removeOwnerTransfer(intent)

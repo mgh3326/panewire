@@ -351,6 +351,10 @@ type hubJobRecord struct {
 	// LostSettled is set with Completed when the node's final job.lost ended
 	// the job (its hk record is lost). Role admission reads it (hk 5351).
 	LostSettled bool
+	// EndInferred marks a Completed the hub inferred from a heartbeat that no
+	// longer lists an orphaned job: nothing ended the owner assignment, so a
+	// final job.lost still has the job to end (hk 9243).
+	EndInferred bool
 	// PaneGone is set once a reap, close, pane.close the hub issued or lost pane
 	// recorded the job's pane gone. Completion alone never sets it. In memory
 	// only (relay_route_pane.go).
@@ -1860,14 +1864,17 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 				// still fences by the registered record.
 				h.startQuotaSuccessorWithdrawal(machineID, event)
 			}
+			unsettledLoss := false
 			if message.Kind == "job.lost" && event.Final {
 				// A final job.lost ends the job and frees its task role (hk 5351).
 				// It does not delete routes on the pane: pane-close and the
 				// fresh-snapshot lane sweep retire those, so a successor's route
 				// survives a delayed or replayed loss.
-				if !h.observeJobLost(machineID, event, received) {
-					h.lateRegisterJobEnd(machineID, event, received, true)
+				outcome := h.observeJobLost(machineID, event, received)
+				if outcome == finalLossStale {
+					outcome = h.lateRegisterJobEnd(machineID, event, received, true)
 				}
+				unsettledLoss = outcome == finalLossRetry
 			}
 			cooled := message.Kind == "job.lost" && h.observePoolCooling(event.Reason, received)
 			persisted := hubRelayPersistedEvent{Type: "pool.cooling.ack", JobID: event.JobID, Kind: message.Kind, Epoch: event.Epoch, ReportPath: event.ReportPath, Reason: event.Reason, EventID: 1, ProducerEventID: event.EventID}
@@ -1893,7 +1900,9 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 				// do): a hub that exits before that leaves the row unacknowledged,
 				// and the node's resend after the restart starts it again.
 				h.startQuotaStop(machineID, event, func() { agent.queuePersisted(persisted) }, relayLoss)
-			} else {
+			} else if !unsettledLoss {
+				// An unsettled final loss is not filed, because filing it is what
+				// acknowledges it and the node would drop the event (hk 9243).
 				relayLoss(ctx)
 			}
 		}

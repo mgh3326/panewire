@@ -376,7 +376,7 @@ func (h *HubServer) observeActiveJobsContext(parent context.Context, machineID s
 			continue
 		}
 		if current.Node == machineID && current.Orphaned && !current.Reassigning {
-			current.Orphaned, current.Completed = false, true
+			current.Orphaned, current.Completed, current.EndInferred = false, true, true
 			h.queueJobEventLocked("job.recovered", hubJobEventPayload{JobID: id, Node: machineID, Epoch: current.Epoch, LastSeen: received})
 		}
 	}
@@ -490,7 +490,7 @@ func (h *HubServer) observeJobCompletion(machineID string, completion hubJobEven
 		return false // epoch fencing: stale completion is deliberately invisible.
 	}
 	wasOrphaned := job.Orphaned
-	job.Completed, job.Orphaned, job.LastSeen = true, false, received
+	job.Completed, job.EndInferred, job.Orphaned, job.LastSeen = true, false, false, received
 	if wasOrphaned {
 		h.queueJobEventLocked("job.recovered", hubJobEventPayload{JobID: job.JobID, Node: machineID, Epoch: job.Epoch, LastSeen: received})
 	}
@@ -514,7 +514,7 @@ func (h *HubServer) observeJobRevocation(machineID string, event hubJobEventPayl
 		return false
 	}
 	alreadyClosed := job.Completed
-	job.Completed, job.Orphaned, job.LastSeen = true, false, received
+	job.Completed, job.EndInferred, job.Orphaned, job.LastSeen = true, false, false, received
 	if !alreadyClosed {
 		// handleAgentMessage already broadcasts the raw node event, so only
 		// the console feed entry is recorded here — and only on the first
@@ -524,6 +524,41 @@ func (h *HubServer) observeJobRevocation(machineID string, event hubJobEventPayl
 	return true
 }
 
+// finalLossOutcome is what observeJobLost did with a node's final job.lost.
+type finalLossOutcome int
+
+const (
+	// finalLossStale: there is nothing to end for this node and epoch (no job,
+	// another node or epoch, already ended).
+	finalLossStale finalLossOutcome = iota
+	// finalLossSettled: the job is ended.
+	finalLossSettled
+	// finalLossRetry: the job could not be ended now (a reassignment still open
+	// included), or with no job record the hub could not tell whether there is
+	// one to end. The hub neither
+	// relays nor acknowledges the loss, so the node's outbox sends it again
+	// (hk 9243).
+	finalLossRetry
+)
+
+// unsettledFinalLoss classifies a final job.lost the hub did not settle just
+// now against the job record it holds; noRecord answers when it holds none.
+func (h *HubServer) unsettledFinalLoss(machineID string, event hubJobEventPayload, noRecord finalLossOutcome) finalLossOutcome {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	job := h.jobs[event.JobID]
+	if job == nil {
+		return noRecord
+	}
+	ended := job.LostSettled || job.Completed && !job.EndInferred
+	// An open reassignment has not moved the job yet and may fail: once it has,
+	// the node or epoch differs.
+	if ended || job.Epoch != event.Epoch || job.Node != machineID {
+		return finalLossStale
+	}
+	return finalLossRetry
+}
+
 // observeJobLost settles a job from its node's final job.lost (hk 5351): the
 // node confirmed the shared record is lost. It runs
 // under the same owner and epoch fence as a revocation (lockEndingAssignment:
@@ -531,17 +566,18 @@ func (h *HubServer) observeJobRevocation(machineID string, event hubJobEventPayl
 // then releases the holder's task role unless a pool action still owns the
 // job (I1/I2, #669). A pool action that owns the job keeps the role until
 // admission finds the settle (releaseSettledSpawnRole).
-func (h *HubServer) observeJobLost(machineID string, event hubJobEventPayload, received time.Time) bool {
+func (h *HubServer) observeJobLost(machineID string, event hubJobEventPayload, received time.Time) finalLossOutcome {
 	unlock, ok := h.lockEndingAssignmentAs(machineID, event, true)
 	if !ok {
-		return false
+		// With no record the late registration decides.
+		return h.unsettledFinalLoss(machineID, event, finalLossStale)
 	}
 	defer unlock()
 	h.mu.Lock()
 	job := h.jobs[event.JobID]
 	if job == nil || job.Reassigning || job.Epoch != event.Epoch || job.Node != machineID {
 		h.mu.Unlock()
-		return false
+		return finalLossStale
 	}
 	alreadyClosed := job.Completed
 	job.Completed, job.LostSettled, job.Orphaned, job.LastSeen = true, true, false, received
@@ -551,7 +587,7 @@ func (h *HubServer) observeJobLost(machineID string, event hubJobEventPayload, r
 	}
 	h.mu.Unlock()
 	h.releaseEndedJobRole(h.closeCtx, event.JobID)
-	return true
+	return finalLossSettled
 }
 
 // releaseEndedJobRole frees the task role of a job the node settled lost. It
@@ -587,41 +623,50 @@ func (h *HubServer) releaseEndedJobRole(ctx context.Context, job string) {
 // A later epoch is accepted only when hk confirms the node's grant; an old hk
 // or a missing record retains the original epoch-1 rule.
 func (h *HubServer) lateRegisterJobCompletion(machineID string, completion hubJobEventPayload, received time.Time) bool {
-	return h.lateRegisterJobEnd(machineID, completion, received, false)
+	return h.lateRegisterJobEnd(machineID, completion, received, false) == finalLossSettled
 }
 
 // lateRegisterJobEnd is lateRegisterJobCompletion for a final job.lost (lost):
 // the registered record is settled lost, and its role is released unless a
 // pool action owns the job (observeJobLost, hk 5351). A hub that restarted
 // before the first heartbeat takes the final loss through here, so the loss is
-// not discarded.
-func (h *HubServer) lateRegisterJobEnd(machineID string, completion hubJobEventPayload, received time.Time, lost bool) bool {
+// not discarded. A final loss it could not settle now is finalLossRetry
+// (hk 9243).
+func (h *HubServer) lateRegisterJobEnd(machineID string, completion hubJobEventPayload, received time.Time, lost bool) finalLossOutcome {
 	if !hubAgentLabelPattern.MatchString(completion.AgentLabel) {
-		return false
+		return finalLossStale
 	}
 	ctx, cancel := context.WithTimeout(h.closeCtx, nodeLoopHKTimeout)
 	defer cancel()
 	unlock, err := h.poolActionLocks.lock(ctx, completion.JobID)
 	if err != nil {
-		return false
+		return h.unsettledFinalLoss(machineID, completion, finalLossRetry)
 	}
 	defer unlock()
-	if !h.firstSeenJobOwned(ctx, completion.JobID, machineID, completion.Epoch, true) {
-		return false
+	owned, err := h.firstSeenJobOwnership(ctx, completion.JobID, machineID, completion.Epoch, true)
+	if lost && errors.Is(err, errOwnerTransferVoid) {
+		// The transfer cannot commit, so the saved grant the loss matches stands.
+		owned, err = true, nil
+	}
+	if err != nil {
+		return h.unsettledFinalLoss(machineID, completion, finalLossRetry)
+	}
+	if !owned {
+		return finalLossStale
 	}
 	h.mu.Lock()
 	if h.jobs[completion.JobID] != nil {
 		h.mu.Unlock()
-		return false
+		return h.unsettledFinalLoss(machineID, completion, finalLossRetry)
 	}
 	h.mu.Unlock()
 	if err := h.endOwnerAssignmentAs(completion.JobID, machineID, completion.Epoch, lost); err != nil {
-		return false
+		return h.unsettledFinalLoss(machineID, completion, finalLossRetry)
 	}
 	h.mu.Lock()
 	if h.jobs[completion.JobID] != nil {
 		h.mu.Unlock()
-		return false
+		return h.unsettledFinalLoss(machineID, completion, finalLossRetry)
 	}
 	ownerLane := completion.OwnerLane
 	if !validLaneReference(ownerLane) {
@@ -643,7 +688,7 @@ func (h *HubServer) lateRegisterJobEnd(machineID string, completion hubJobEventP
 	if lost {
 		h.releaseEndedJobRole(ctx, completion.JobID)
 	}
-	return true
+	return finalLossSettled
 }
 
 func (h *HubServer) sweepOrphanedJobs(now time.Time) {

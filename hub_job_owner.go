@@ -179,43 +179,70 @@ func (h *HubServer) readJobOwner(ctx context.Context, id string) (fleet.JobOwner
 	return owner, supported, true, err
 }
 
+// errOwnerTransferPending is an ownership answer that waits for the transfer
+// journal to be reconciled. errOwnerTransferVoid is that wait for a job hk has
+// no record of: the transfer can no longer commit, so nothing reconciles it.
+var (
+	errOwnerTransferPending = errors.New("job owner transfer pending")
+	errOwnerTransferVoid    = errors.New("job owner transfer pending for a job hk has no record of")
+)
+
 // firstSeenJobOwned uses hk's owner, or a persisted hub assignment for a
 // legacy record. The caller holds the per-job lock through admission.
 func (h *HubServer) firstSeenJobOwned(ctx context.Context, id, node string, epoch uint64, terminalAllowed bool) bool {
+	owned, _ := h.firstSeenJobOwnership(ctx, id, node, epoch, terminalAllowed)
+	return owned
+}
+
+// firstSeenJobOwnership is firstSeenJobOwned that says when it could not
+// answer: an error means an hk or assignment store read failed, hk's owner
+// could not be decoded, or a transfer is still open, so the false beside it is
+// not a refusal (hk 9243).
+func (h *HubServer) firstSeenJobOwnership(ctx context.Context, id, node string, epoch uint64, terminalAllowed bool) (bool, error) {
 	record, exists, err := h.readJobRecord(ctx, id)
 	var owner fleet.JobOwner
 	var supported bool
 	if err == nil && exists {
 		state, _ := record["state"].(string)
 		if !terminalAllowed && hkTerminalState(state) {
-			return false
+			return false, nil
 		}
 		owner, supported, err = fleet.JobOwnerFromRecord(record)
 	}
 	if err == nil && exists && supported && owner.Node != "" {
-		return owner.Node == node && owner.Epoch == epoch
+		return owner.Node == node && owner.Epoch == epoch, nil
 	}
 	assignment, held, assignmentErr := h.ownerAssignment(id)
 	if assignmentErr != nil {
-		return false
+		if h.ownerTransferDir == "" {
+			// A hub with no assignment store has hk's answer alone.
+			return false, err
+		}
+		return false, assignmentErr
 	}
 	if held {
 		if assignment.Ended || assignment.Node != node || assignment.Epoch != epoch {
-			return false
+			return false, nil
 		}
 		// The saved predecessor can lag an HK CAS until the journal is
 		// reconciled. Never use it as an outage or empty-owner fallback.
 		pending, pendingErr := h.hasPendingOwnerTransfer(id)
-		if pendingErr != nil || pending {
-			return false
+		if pendingErr != nil {
+			return false, pendingErr
+		}
+		if pending {
+			if err == nil && !exists {
+				return false, errOwnerTransferVoid
+			}
+			return false, errOwnerTransferPending
 		}
 		if err == nil {
 			h.scheduleOwnerSeed(assignment)
 		}
-		return true
+		return true, nil
 	}
 	if err != nil {
-		return false
+		return false, err
 	}
-	return (!exists || !supported || owner.Node == "") && epoch == 1
+	return (!exists || !supported || owner.Node == "") && epoch == 1, nil
 }

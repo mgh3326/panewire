@@ -46,7 +46,7 @@ func TestRelayJobCloseAndLostPaneRecordPaneGone_t6900(t *testing.T) {
 			return h.observeJobRevocation("node-a", event, time.Now())
 		}},
 		{name: "a final lost pane", gone: true, apply: func(h *HubServer, event hubJobEventPayload) bool {
-			return h.observeJobLost("node-a", event, time.Now())
+			return h.observeJobLost("node-a", event, time.Now()) == finalLossSettled
 		}},
 	}
 	for _, test := range cases {
