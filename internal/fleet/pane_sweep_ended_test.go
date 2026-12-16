@@ -1,9 +1,14 @@
 package fleet
 
 import (
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/jobowner"
 )
 
 // The hub-ordered sweep (hk 4693): the hub asks each node to close the pane
@@ -303,5 +308,86 @@ func TestEndedSweepRestartsTheDeadlineWhenATaskReopensAndEndsAgain(t *testing.T)
 	}
 	if closes := f.endedSweep(121, time.Hour); len(closes) != 1 || len(f.closed()) != 1 {
 		t.Fatalf("a re-ended task did not close an hour after its own end: %+v closed=%v info=%v", closes, f.closed(), f.info)
+	}
+}
+
+func TestEndedSweepRecordsFinalLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name, end, reason string
+		replaced          bool
+		wantFinal         int
+	}{
+		{name: "lost", end: "job.lost", reason: "job_lost", wantFinal: 1},
+		{name: "replaced", end: "job.lost", reason: "job_replaced", replaced: true},
+		{name: "completed", end: "job.completed", reason: "job_completed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPaneSweepFixture(t)
+			role, task := "implementer", "42"
+			if tc.name == "completed" {
+				role, task = "reviewer", ""
+			}
+			pane := f.job("j", role, task)
+			if err := jobowner.Assign(f.a.Jobs, "j", 7); err != nil {
+				t.Fatal(err)
+			}
+			putEvent(t, f.a, "j", tc.end, map[string]any{"pane_id": pane, "reason": "quota_stop", "pool": "pool-a"})
+			if tc.replaced {
+				putEvent(t, f.a, "j", "job.replaced", map[string]any{"replaced_by": "successor"})
+			} else {
+				f.shut[pane] = true
+			}
+			check := func() {
+				t.Helper()
+				evs, err := f.a.events("j")
+				if err != nil {
+					t.Fatal(err)
+				}
+				finals, reaps := 0, 0
+				for _, ev := range sequenceGroups(evs) {
+					switch {
+					case ev.Kind == "job.lost" && payloadBool(ev.Payload, "final"):
+						finals++
+						epoch, _ := number(ev.Payload, "owner_epoch")
+						if reaps != 0 || str(ev.Payload, "reason") != "pane_gone_after_loss" ||
+							str(ev.Payload, "owner_lane") != "owner" || str(ev.Payload, "pane_id") != pane || epoch != 7 {
+							t.Fatalf("unexpected final loss: %+v", ev.Payload)
+						}
+					case ev.Kind == "job.reaped":
+						reaps++
+						if str(ev.Payload, "reason") != tc.reason {
+							t.Fatalf("unexpected reap: %+v", ev.Payload)
+						}
+					}
+				}
+				if finals != tc.wantFinal || reaps != 1 {
+					t.Fatalf("final losses=%d, want %d; reaps=%d, want 1", finals, tc.wantFinal, reaps)
+				}
+			}
+			f.endedSweep(61, time.Hour)
+			check()
+			f.endedSweep(62, time.Hour)
+			check()
+
+			// Restart after the final loss reached disk but before the reap.
+			if tc.wantFinal != 0 {
+				evs, err := f.a.events("j")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, ev := range evs {
+					if ev.Kind == "job.reaped" {
+						if err := os.Remove(filepath.Join(f.a.Jobs, "j", "events", ev.name)); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			}
+			f.a = &App{Home: f.a.Home, Jobs: f.a.Jobs, Runner: f.runner, JobStore: f.store,
+				Now: f.a.Now, Out: io.Discard, Err: io.Discard, Arbiter: f.a.Arbiter}
+			f.sweeper = &TaskPaneSweeper{Grace: 10 * time.Minute, TaskState: f.sweeper.TaskState, PR: f.sweeper.PR}
+			f.endedSweep(123, time.Hour)
+			check()
+		})
 	}
 }

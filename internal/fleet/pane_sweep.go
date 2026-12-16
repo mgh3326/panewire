@@ -350,18 +350,37 @@ func paneSweepTaskRole(j Job) bool {
 // completed, revoked, handed off, or lost, including a quota stop the hub
 // hands to a replacement pane — while an implementer ends on a terminal
 // record other than a plain loss: its job.lost ends the pane only when it
-// announces a quota hand-over (announcedQuotaStop), because the replacement
-// works in a new pane. A job.joined is not an end: the hub or another lane
-// owns it.
+// announces a quota hand-over or the sweep already recorded its final loss.
+// A job.joined is not an end: the hub or another lane owns it.
 func paneSweepClosed(j Job) bool {
 	if !j.Terminal || j.Ended == "job.joined" {
 		return false
 	}
 	if paneSweepTaskRole(j) && j.Ended == "job.lost" {
 		_, quota := announcedQuotaStop(j)
-		return quota
+		return quota || slices.ContainsFunc(j.Events, func(ev Event) bool {
+			return str(ev.Payload, "reason") == paneSweepFinalLossReason && finalLossAtEpoch(ev, j.OwnerEpoch)
+		})
 	}
 	return true
+}
+
+const paneSweepFinalLossReason = "pane_gone_after_loss"
+
+func finalLossAtEpoch(ev Event, epoch uint64) bool {
+	if ev.Kind != "job.lost" || !payloadBool(ev.Payload, "final") {
+		return false
+	}
+	eventEpoch := ev.Epoch
+	if eventEpoch == 0 {
+		payloadEpoch, _ := number(ev.Payload, "owner_epoch")
+		eventEpoch = uint64(payloadEpoch)
+	}
+	if eventEpoch == 0 {
+		// The relay treats a loss without an epoch as an initial grant.
+		eventEpoch = 1
+	}
+	return eventEpoch == epoch
 }
 
 // paneSweepAwaitsPR reports that the job's own record completed it: the
@@ -1737,6 +1756,12 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	} else if err := a.removeLane(ctx, j); err != nil {
 		a.warn("lane retained: %v", err)
 	}
+	if successor == "" && end.reason == "job_lost" {
+		if err := a.recordPaneSweepFinalLoss(ctx, latest); err != nil {
+			a.warn("pane sweep final loss not recorded: %v", err)
+			return
+		}
+	}
 	if err := a.event(ctx, j.ID, "job.reaped", map[string]any{"pane_id": j.Pane, "reason": end.reason}); err != nil {
 		a.warn("job.reaped not recorded: %v", err)
 	} else {
@@ -1755,6 +1780,34 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	// before its worktree goes (sweep_handover_ref.go, hk 5870).
 	s.releaseHandoverRefs(ctx, a, str(latest.Receipt, "cwd"), end)
 	s.sweepWorktree(ctx, a, latest, end)
+}
+
+// recordPaneSweepFinalLoss publishes the loss through the node's ledger
+// relay. The events lock orders it against a successor note or owner grant.
+// The event itself is the retry marker if the node stops before job.reaped.
+func (a *App) recordPaneSweepFinalLoss(ctx context.Context, j Job) error {
+	recorded := errors.New("pane sweep final loss already recorded")
+	payload := map[string]any{
+		"reason": paneSweepFinalLossReason, "final": true, "pane_id": j.Pane,
+		"owner_lane": j.Owner, "owner_epoch": j.OwnerEpoch,
+	}
+	_, err := a.ledger().AppendEventIf(ctx, j.ID, "job.lost", payload, nil, func() error {
+		events, err := a.events(j.ID)
+		if err != nil {
+			return err
+		}
+		if !a.sameJobOwnerEpoch(j) || paneSweepReplacedBy(Job{Events: events}) != "" {
+			return errors.New("job ownership or successor changed during pane sweep")
+		}
+		if slices.ContainsFunc(events, func(ev Event) bool { return finalLossAtEpoch(ev, j.OwnerEpoch) }) {
+			return recorded
+		}
+		return nil
+	})
+	if errors.Is(err, recorded) {
+		return nil
+	}
+	return err
 }
 
 // announceReplacedClose tells the job's owner lane, with one info line keyed
