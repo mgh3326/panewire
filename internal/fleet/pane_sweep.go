@@ -358,29 +358,33 @@ func paneSweepClosed(j Job) bool {
 	}
 	if paneSweepTaskRole(j) && j.Ended == "job.lost" {
 		_, quota := announcedQuotaStop(j)
-		return quota || slices.ContainsFunc(j.Events, func(ev Event) bool {
-			return str(ev.Payload, "reason") == paneSweepFinalLossReason && finalLossAtEpoch(ev, j.OwnerEpoch)
-		})
+		return quota || paneSweepFinalLossRecorded(j, paneSweepFinalLossReason)
 	}
 	return true
 }
 
 const paneSweepFinalLossReason = "pane_gone_after_loss"
 
-func finalLossAtEpoch(ev Event, epoch uint64) bool {
-	if ev.Kind != "job.lost" || !payloadBool(ev.Payload, "final") {
-		return false
-	}
-	eventEpoch := ev.Epoch
-	if eventEpoch == 0 {
-		payloadEpoch, _ := number(ev.Payload, "owner_epoch")
-		eventEpoch = uint64(payloadEpoch)
-	}
-	if eventEpoch == 0 {
-		// The relay treats a loss without an epoch as an initial grant.
-		eventEpoch = 1
-	}
-	return eventEpoch == epoch
+// paneSweepFinalLossRecorded also recognizes legacy final losses recorded
+// during this attempt without an ownership epoch. That is local evidence
+// against writing a duplicate, independent of the relay's wire epoch.
+func paneSweepFinalLossRecorded(j Job, reason string) bool {
+	attemptSeq := ledgerSeq(viewLedger(j.Events).Attempt)
+	return slices.ContainsFunc(j.Events, func(ev Event) bool {
+		if ev.Kind != "job.lost" || !payloadBool(ev.Payload, "final") ||
+			(reason != "" && str(ev.Payload, "reason") != reason) {
+			return false
+		}
+		epoch := ev.Epoch
+		if epoch == 0 {
+			payloadEpoch, _ := number(ev.Payload, "owner_epoch")
+			epoch = uint64(payloadEpoch)
+		}
+		if epoch == 0 {
+			return j.OwnerEpoch == 1 || (attemptSeq >= 0 && ledgerSeq(ev.name) > attemptSeq)
+		}
+		return epoch == j.OwnerEpoch
+	})
 }
 
 // paneSweepAwaitsPR reports that the job's own record completed it: the
@@ -1761,7 +1765,7 @@ func (a *App) paneSweepMovedLoss(ctx context.Context, j Job, panes []Pane) strin
 // satisfies the sweep, including a retry before job.reaped.
 func paneSweepLossNeedsFinal(j Job) bool {
 	return j.Ended == "job.lost" && !j.Reassigned && paneSweepJobEnd(j, "").reason == "job_lost" &&
-		!slices.ContainsFunc(j.Events, func(ev Event) bool { return finalLossAtEpoch(ev, j.OwnerEpoch) })
+		!paneSweepFinalLossRecorded(j, "")
 }
 
 // reapSweptPaneHeld is reapSweptPane run by a caller that already holds the
@@ -1886,7 +1890,7 @@ func (a *App) recordPaneSweepFinalLoss(ctx context.Context, j Job) error {
 		if !a.sameJobOwnerEpoch(j) || paneSweepReplacedBy(Job{Events: events}) != "" {
 			return errors.New("job ownership or successor changed during pane sweep")
 		}
-		if slices.ContainsFunc(events, func(ev Event) bool { return finalLossAtEpoch(ev, j.OwnerEpoch) }) {
+		if paneSweepFinalLossRecorded(Job{Events: events, OwnerEpoch: j.OwnerEpoch}, "") {
 			return recorded
 		}
 		current, err := foldJob(j.ID, events)

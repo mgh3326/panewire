@@ -592,3 +592,20 @@ func TestPaneSweepRetriesUnreadableLedgerBeforeFinalLoss(t *testing.T) {
 		t.Fatalf("retry final losses=%d, reap=%v", finals, f.reaped("j"))
 	}
 }
+
+func TestPaneSweepDoesNotReuseLegacyFinalLossFromAnEarlierAttempt(t *testing.T) {
+	f := newPaneSweepFixture(t)
+	pane := f.job("j", "implementer", "42")
+	putEvent(t, f.a, "j", "job.lost", map[string]any{"reason": "hub_close", "final": true})
+	if err := jobowner.Assign(f.a.Jobs, "j", 2); err != nil {
+		t.Fatal(err)
+	}
+	putEvent(t, f.a, "j", "job.reprompted", nil)
+	putEvent(t, f.a, "j", "job.lost", map[string]any{"pane_id": pane, "reason": "quota_stop", "pool": "pool-a"})
+	f.shut[pane] = true
+	f.endedSweep(61, time.Hour)
+	got := endReasons(t, f.a, "j")
+	if len(got) != 3 || got[2] != paneSweepFinalLossReason || f.reaped("j") == nil {
+		t.Fatalf("job.lost reasons=%v, reap=%v", got, f.reaped("j"))
+	}
+}
