@@ -404,8 +404,10 @@ here, so the count would be partial.
 covered when all of these hold: the role is `implementer` (the default counts),
 `--task` is given, the task's kind is not `research`, and the task's expected
 duration is 24h or more. A covered spawn goes ahead when it gives
-`--split-reason` or when the task's document already holds a reason; in the
-second case the spawn is added to the document and no new reason is. With
+`--split-reason` or when the task's document already holds a reason (an entry
+whose text is not blank after trimming spaces; a document with only blank
+entries holds none); in the second case the spawn is added to the document and
+no new reason is. With
 neither (no document, or a document without a reason), `panewire spawn` and
 `panewire work` exit 2 before the request is saved or sent to the hub, with
 this one line:
