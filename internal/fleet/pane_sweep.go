@@ -1718,7 +1718,7 @@ func (s *TaskPaneSweeper) paneUnlistedHeld(ctx context.Context, a *App, j Job, t
 			}
 		}
 	}
-	if end.state == "lost" && paneSweepLossNeedsFinal(j) {
+	if paneSweepLossNeedsFinal(j) {
 		if reason := a.paneSweepMovedLoss(ctx, j, panes); reason != "" {
 			return paneSweepUnproven(reason)
 		}
@@ -1731,19 +1731,25 @@ func (s *TaskPaneSweeper) paneUnlistedHeld(ctx context.Context, a *App, j Job, t
 // paneSweepMovedLoss checks whether another pane still carries the agent
 // before treating the disappearance of its recorded pane ID as a loss.
 func (a *App) paneSweepMovedLoss(ctx context.Context, j Job, panes []Pane) string {
-	for _, pane := range panes {
-		if j.Label != "" && (pane.Label == j.Label || pane.Name == j.Label) {
-			return "pane_moved"
-		}
-	}
 	agents, err := a.agents(ctx)
 	if err != nil {
 		return "herdr_unreadable"
 	}
 	session := paneRecordedSession(j)
+	otherSessions := make(map[string]bool)
 	for _, agent := range agents {
-		if agent.Pane == j.Pane || (j.Label != "" && agent.Name == j.Label) ||
-			(session != "" && agent.SessionID() == session) {
+		reported := agent.SessionID()
+		if agent.Pane == j.Pane || (session != "" && reported == session) {
+			return "pane_moved"
+		}
+		if session != "" && reported != "" {
+			otherSessions[agent.Pane] = true
+		} else if j.Label != "" && agent.Name == j.Label {
+			return "pane_moved"
+		}
+	}
+	for _, pane := range panes {
+		if j.Label != "" && (pane.Label == j.Label || pane.Name == j.Label) && !otherSessions[pane.Pane] {
 			return "pane_moved"
 		}
 	}
@@ -1782,8 +1788,13 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 			return
 		}
 	}
-	markErr := a.markSweptJob(ctx, latest, end.state)
-	if successor == "" && end.state == "lost" && paneSweepLossNeedsFinal(latest) {
+	needsFinal := successor == "" && paneSweepLossNeedsFinal(latest)
+	jobState := end.state
+	if needsFinal {
+		jobState = "lost"
+	}
+	markErr := a.markSweptJob(ctx, latest, jobState)
+	if needsFinal {
 		if err := a.settlePaneSweepFinalLoss(ctx, latest, markErr); err != nil {
 			a.warn("pane sweep final loss not recorded: %v", err)
 			return
@@ -1825,6 +1836,9 @@ func (a *App) settlePaneSweepFinalLoss(ctx context.Context, j Job, markErr error
 		return err
 	}
 	rec, err := store.Get(ctx, j.ID)
+	if errors.Is(err, errJobNotFound) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

@@ -400,6 +400,15 @@ func TestPaneSweepFinalLossReviewEdges(t *testing.T) {
 		reap   string
 		final  bool
 	}{
+		{"merged task", func(f *paneSweepFixture, _ string) { f.tasks["42"] = "merged" }, "task_merged", true},
+		{"merged task already lost", func(f *paneSweepFixture, _ string) {
+			f.tasks["42"] = "merged"
+			f.store.records["j"]["state"] = "lost"
+		}, "task_merged", true},
+		{"shared record absent", func(f *paneSweepFixture, _ string) { delete(f.store.records, "j") }, "job_lost", false},
+		{"reused label", func(f *paneSweepFixture, pane string) {
+			f.status["p-other"], f.names["p-other"], f.sessions["p-other"] = "working", f.names[pane], `{"value":"other"}`
+		}, "job_lost", true},
 		{"canceled task", func(f *paneSweepFixture, _ string) { f.tasks["42"] = "dropped" }, "task_dropped", true},
 		{"unconfirmed hk write", func(f *paneSweepFixture, _ string) { f.store.putErr = errors.New("hk unavailable") }, "", false},
 		{"hk successor", func(f *paneSweepFixture, _ string) {
@@ -449,6 +458,9 @@ func TestPaneSweepFinalLossReviewEdges(t *testing.T) {
 			}
 			f.endedSweep(61, time.Hour)
 			check(tc.reap, tc.final)
+			if tc.final && str(f.store.record(t, "j"), "state") != "lost" {
+				t.Fatal("the shared job record was not marked lost")
+			}
 			if tc.name == "unconfirmed hk write" {
 				f.store.putErr = nil
 				f.endedSweep(62, time.Hour)
