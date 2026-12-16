@@ -66,18 +66,32 @@ func (a *App) checkSplitReason(ctx context.Context, s Spawn) (splitReasonCheck, 
 		a.splitReasonCheckSkipped(s.Task, err)
 		return check, nil
 	}
-	if len(rec.Reasons) == 0 {
+	receipt := a.hasSubmissionReceipt(s.Job)
+	if !splitReasonStored(rec) {
 		// A replay of an accepted request must reach the hub's idempotent
 		// lookup even if the task has changed since, as in submitPreflight.
 		// saveSubmission still refuses a command that differs from the saved
 		// one before anything is sent.
-		if a.hasSubmissionReceipt(s.Job) {
+		if receipt {
 			return check, nil
 		}
 		return check, fail(exitUsage, splitReasonRequiredText, task, *t.Expected)
 	}
-	check.stored = true
+	// A replay adds no spawn from the stored reason: it records only when
+	// --split-reason is given, and that path dedupes by request id.
+	check.stored = !receipt
 	return check, nil
+}
+
+// splitReasonStored reports whether rec holds a reason: an entry whose text is
+// not blank. A document whose entries are all blank holds no reason.
+func splitReasonStored(rec splitReasonDoc) bool {
+	for _, r := range rec.Reasons {
+		if strings.TrimSpace(r.Text) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // splitReasonReadTask reads the task --task names. The id is normalized first
