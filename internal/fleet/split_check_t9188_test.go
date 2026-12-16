@@ -75,16 +75,17 @@ func requireSplitRefusal(t *testing.T, err error) {
 // request is saved or reaches the hub, and the refusal has its own code.
 func TestSplitCheckRefusesACoveredSpawnWithoutReason(t *testing.T) {
 	for _, tc := range []struct {
-		name, role, task string
+		name, role, task, flag string
 	}{
-		{"implementer", "implementer", splitCheckCovered},
-		{"default role", "", splitCheckCovered},
-		{"kind absent", "implementer", `,"expected":"24h0m0s"`},
+		{"implementer", "implementer", splitCheckCovered, "42"},
+		{"default role", "", splitCheckCovered, "42"},
+		{"kind absent", "implementer", `,"expected":"24h0m0s"`, "42"},
+		{"leading zeros", "implementer", splitCheckCovered, "0042"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, s, hub, hk, errOut := splitCheckFixture(t)
 			hk.SetTask("42", splitCheckTask(tc.task))
-			s.Role = tc.role
+			s.Role, s.Task = tc.role, tc.flag
 			err := a.SubmitSpawn(t.Context(), s)
 			requireSplitRefusal(t, err)
 			if len(hub.got) != 0 {
@@ -271,4 +272,49 @@ func TestSplitCheckDryRun(t *testing.T) {
 		}
 		splitCheckNoWrite(t, hk)
 	})
+}
+
+// A replay of an accepted request is not refused when the task has become
+// covered since, and a command that differs from the saved one is still not
+// sent.
+func TestSplitCheckLetsASavedSubmissionReplay(t *testing.T) {
+	a, s, hub, hk, errOut := splitCheckFixture(t)
+	hk.SetTask("42", splitCheckTask(`,"kind":"implement","expected":"23h59m0s"`))
+	if err := a.SubmitSpawn(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	hk.SetTask("42", splitCheckTask(splitCheckCovered))
+	if err := a.SubmitSpawn(t.Context(), s); err != nil {
+		t.Fatalf("replay of a saved submission: %v", err)
+	}
+	if len(hub.got) != 2 || hub.got[1].RequestID != hub.got[0].RequestID {
+		t.Fatalf("hub submissions %+v, want the saved request twice", hub.got)
+	}
+	splitCheckNoWrite(t, hk)
+	if errOut.Len() != 0 {
+		t.Fatalf("stderr %q, want none", errOut.String())
+	}
+
+	s.Containment = "hk:13"
+	err := a.SubmitSpawn(t.Context(), s)
+	if ErrorCode(err) != exitDuplicate || len(hub.got) != 2 {
+		t.Fatalf("changed command: exit %d err %v, hub submissions %d; want exit %d and 2", ErrorCode(err), err, len(hub.got), exitDuplicate)
+	}
+}
+
+// An answer that names another task decides nothing: the check is skipped, not
+// judged by that task's kind and expected duration.
+func TestSplitCheckSkipsAnAnswerForAnotherTask(t *testing.T) {
+	a, s, hub, hk, errOut := splitCheckFixture(t)
+	hk.SetTask("42", `{"id":43,"title":"another (grade B, T1)","state":"ready","project":"panewire","kind":"implement","expected":"24h0m0s","refs":{}}`)
+	if err := a.SubmitSpawn(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	if len(hub.got) != 1 {
+		t.Fatalf("hub submissions: %d, want 1", len(hub.got))
+	}
+	if got, want := errOut.String(), "split-reason check skipped for task 42: task response ID mismatch\n"; got != want {
+		t.Fatalf("stderr %q, want %q", got, want)
+	}
+	splitCheckNoWrite(t, hk)
 }

@@ -22,6 +22,9 @@ const splitReasonRequiredFrom = 24 * time.Hour
 // task's expected duration. refusal.go matches its --split-reason.
 const splitReasonRequiredText = "refused: hk task %s expects %s, one day or more (decision 594): add --split-reason '<why this ticket cannot be split>' once; later spawns of this task reuse it"
 
+// errSplitReasonOtherTask is a task read that answered for another task.
+var errSplitReasonOtherTask = splitReasonRefusal("task response ID mismatch")
+
 // splitReasonCheck is what the rule tells the record step. The zero value
 // leaves the record step to --split-reason alone.
 type splitReasonCheck struct {
@@ -31,22 +34,22 @@ type splitReasonCheck struct {
 	// stored records a spawn without --split-reason under the task's stored
 	// reason.
 	stored bool
-	// skipped is a task read that failed: the spawn's one line is printed and
-	// nothing is recorded.
+	// skipped is a task read that failed or answered for another task: the
+	// spawn's one line is printed and nothing is recorded.
 	skipped bool
 }
 
 // checkSplitReason applies the rule. It covers an implementer spawn with
 // --task whose task is not research and expects a day or more; any other spawn
 // passes, and one by another role or without --task makes no hk call. The
-// error is the refusal. An hk failure never refuses: one stderr line says the
-// check was skipped.
+// error is the refusal. A saved submission is never refused. An hk failure
+// never refuses either: one stderr line says the check was skipped.
 func (a *App) checkSplitReason(ctx context.Context, s Spawn) (splitReasonCheck, error) {
 	var check splitReasonCheck
 	if s.Task == "" || firstNonempty(s.Role, "implementer") != "implementer" {
 		return check, nil
 	}
-	t, err := hkGetTask(ctx, s.Task)
+	id, t, err := splitReasonReadTask(ctx, s.Task)
 	if err != nil {
 		a.splitReasonCheckSkipped(s.Task, err)
 		check.skipped = true
@@ -57,10 +60,6 @@ func (a *App) checkSplitReason(ctx context.Context, s Spawn) (splitReasonCheck, 
 	if t.Kind == "research" || expected < splitReasonRequiredFrom || strings.TrimSpace(s.SplitReason) != "" {
 		return check, nil
 	}
-	id, err := hkTaskID(s.Task)
-	if err != nil {
-		return check, err
-	}
 	task := strconv.FormatInt(id, 10)
 	rec, err := readSplitReasonDocument(ctx, splitReasonKeyPrefix+task, id)
 	if err != nil {
@@ -68,10 +67,33 @@ func (a *App) checkSplitReason(ctx context.Context, s Spawn) (splitReasonCheck, 
 		return check, nil
 	}
 	if len(rec.Reasons) == 0 {
+		// A replay of an accepted request must reach the hub's idempotent
+		// lookup even if the task has changed since, as in submitPreflight.
+		// saveSubmission still refuses a command that differs from the saved
+		// one before anything is sent.
+		if a.hasSubmissionReceipt(s.Job) {
+			return check, nil
+		}
 		return check, fail(exitUsage, splitReasonRequiredText, task, *t.Expected)
 	}
 	check.stored = true
 	return check, nil
+}
+
+// splitReasonReadTask reads the task --task names. The id is normalized first
+// ("0042" is task 42), so the answer's identity can be held against it: another
+// task's kind and expected duration must not decide this spawn.
+func splitReasonReadTask(ctx context.Context, task string) (int64, client.Task, error) {
+	id, err := hkTaskID(task)
+	if err != nil {
+		return 0, client.Task{}, err
+	}
+	want := strconv.FormatInt(id, 10)
+	t, err := hkGetTask(ctx, want)
+	if err == nil && !hkTaskIDIs(t, want) {
+		err = errSplitReasonOtherTask
+	}
+	return id, t, err
 }
 
 func (a *App) splitReasonCheckSkipped(task string, err error) {

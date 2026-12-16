@@ -412,15 +412,19 @@ this one line:
 
 `refused: hk task <id> expects <expected>, one day or more (decision 594): add --split-reason '<why this ticket cannot be split>' once; later spawns of this task reuse it`
 
-The refusal code is `split_reason_required`. Any other spawn is not checked.
+The refusal code is `split_reason_required`. Any other spawn is not checked. A
+job that already has a saved submission (`jobs/<job>/submission.json`) is not
+refused: it is a replay of an accepted request, which must reach the hub even if
+the task changed since. A command that differs from the saved one is still
+refused as a duplicate.
 
 The check never refuses on an hk it cannot read:
 
 - the task's document cannot be read (an hk error other than not found) or is
   not a `spawn-split-reason/v1` record: a spawn without `--split-reason` goes
   ahead;
-- the task itself cannot be read: the spawn goes ahead, with or without
-  `--split-reason`, and is not recorded.
+- the task itself cannot be read, or hk answers for another task id: the spawn
+  goes ahead, with or without `--split-reason`, and is not recorded.
 
 Both print one stderr line, `split-reason check skipped for task <id>: <error>`.
 An hk that does not answer does not change the other task checks of a spawn.
