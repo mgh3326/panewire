@@ -475,11 +475,12 @@ func TestPaneSweepFinalLossReviewEdges(t *testing.T) {
 func TestPaneSweepCleansUpWithoutConfirmedSharedLoss(t *testing.T) {
 	for _, tc := range []struct {
 		name, state, taskState, reason string
+		wantFinal                      bool
 	}{
-		{"absent", "", "", "job_lost"},
-		{"completed", "completed", "", "job_lost"},
-		{"merged and completed", "completed", "merged", "task_merged"},
-		{"escalated", "escalated", "", "job_lost"},
+		{"absent", "", "", "job_lost", true},
+		{"completed", "completed", "", "job_lost", false},
+		{"merged and completed", "completed", "merged", "task_merged", false},
+		{"escalated", "escalated", "", "job_lost", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newPaneSweepFixture(t)
@@ -518,10 +519,10 @@ func TestPaneSweepCleansUpWithoutConfirmedSharedLoss(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				reaps := 0
+				finals, reaps := 0, 0
 				for _, ev := range events {
 					if ev.Kind == "job.lost" && payloadBool(ev.Payload, "final") {
-						t.Fatal("the sweep published a final loss without a shared lost record")
+						finals++
 					}
 					if ev.Kind == "job.reaped" {
 						reaps++
@@ -530,8 +531,12 @@ func TestPaneSweepCleansUpWithoutConfirmedSharedLoss(t *testing.T) {
 						}
 					}
 				}
-				if reaps != 1 {
-					t.Fatalf("reaps=%d, want 1", reaps)
+				wantFinals := 0
+				if tc.wantFinal {
+					wantFinals = 1
+				}
+				if finals != wantFinals || reaps != 1 {
+					t.Fatalf("final losses=%d, want %d; reaps=%d, want 1", finals, wantFinals, reaps)
 				}
 				record, err := f.store.Get(t.Context(), "j")
 				if tc.state == "" {
@@ -607,5 +612,253 @@ func TestPaneSweepDoesNotReuseLegacyFinalLossFromAnEarlierAttempt(t *testing.T) 
 	got := endReasons(t, f.a, "j")
 	if len(got) != 3 || got[2] != paneSweepFinalLossReason || f.reaped("j") == nil {
 		t.Fatalf("job.lost reasons=%v, reap=%v", got, f.reaped("j"))
+	}
+}
+
+func TestPaneSweepRecordsFinalLossWhenSharedRecordAbsent(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		epoch uint64
+	}{
+		{"epoch 1", 1},
+		{"epoch 2", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPaneSweepFixture(t)
+			seedLedgerQuota(t, f.a, "j", tc.epoch)
+			pane := f.job("j", "implementer", "42")
+			if tc.epoch > 1 {
+				if err := jobowner.Assign(f.a.Jobs, "j", tc.epoch); err != nil {
+					t.Fatal(err)
+				}
+			}
+			putEvent(t, f.a, "j", "job.lost", map[string]any{"pane_id": pane, "reason": "quota_stop", "pool": "pool-a"})
+			f.shut[pane] = true
+			delete(f.store.records, "j")
+
+			check := func() {
+				t.Helper()
+				events, err := f.a.events("j")
+				if err != nil {
+					t.Fatal(err)
+				}
+				finals, reaps := 0, 0
+				for _, ev := range sequenceGroups(events) {
+					switch {
+					case ev.Kind == "job.lost" && payloadBool(ev.Payload, "final"):
+						finals++
+						epoch, _ := number(ev.Payload, "owner_epoch")
+						if reaps != 0 || str(ev.Payload, "reason") != paneSweepFinalLossReason || uint64(epoch) != tc.epoch {
+							t.Fatalf("unexpected final loss: %+v", ev.Payload)
+						}
+					case ev.Kind == "job.reaped":
+						reaps++
+					}
+				}
+				if finals != 1 || reaps != 1 {
+					t.Fatalf("final losses=%d, reaps=%d; want one of each", finals, reaps)
+				}
+			}
+			f.endedSweep(61, time.Hour)
+			check()
+			f.endedSweep(62, time.Hour)
+			check()
+
+			// Restart after the final loss reached disk but before the reap.
+			events, err := f.a.events("j")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, ev := range events {
+				if ev.Kind == "job.reaped" {
+					if err := os.Remove(filepath.Join(f.a.Jobs, "j", "events", ev.name)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			f.a = &App{Home: f.a.Home, Jobs: f.a.Jobs, Runner: f.runner, JobStore: f.store,
+				Now: f.a.Now, Out: io.Discard, Err: io.Discard, Arbiter: f.a.Arbiter}
+			f.sweeper = &TaskPaneSweeper{Grace: 10 * time.Minute, TaskState: f.sweeper.TaskState, PR: f.sweeper.PR}
+			f.endedSweep(123, time.Hour)
+			check()
+		})
+	}
+}
+
+func TestPaneSweepRecordsFinalLossForEscalatedRecord(t *testing.T) {
+	f := newPaneSweepFixture(t)
+	seedLedger(t, f.a, "j")
+	pane := f.job("j", "implementer", "42")
+	putEvent(t, f.a, "j", "job.lost", map[string]any{"pane_id": pane, "reason": "quota_stop", "pool": "pool-a"})
+	putEvent(t, f.a, "j", "job.lane_registered", map[string]any{"hub_lane": "lane-j", "hub_lane_machine": f.a.machine(), "pane_id": pane})
+	f.shut[pane] = true
+	f.store.records["j"]["state"] = "escalated"
+
+	assertCleanup := func() {
+		t.Helper()
+		pools, err := f.a.ledger().QuotaPools(t.Context(), "j")
+		if err != nil || len(pools) != 0 {
+			t.Fatalf("quota not released: pools=%v err=%v", pools, err)
+		}
+		removals := 0
+		for _, cmd := range f.runner.Calls {
+			if cmd.Name == "panewire" && strings.HasPrefix(strings.Join(cmd.Args, " "), "lanes rm lane-j ") {
+				removals++
+			}
+		}
+		if removals != 1 {
+			t.Fatalf("lane removals=%d, want 1", removals)
+		}
+		events, err := f.a.events("j")
+		if err != nil {
+			t.Fatal(err)
+		}
+		finals, reaps := 0, 0
+		for _, ev := range sequenceGroups(events) {
+			switch {
+			case ev.Kind == "job.lost" && payloadBool(ev.Payload, "final"):
+				finals++
+				if reaps != 0 || str(ev.Payload, "reason") != paneSweepFinalLossReason {
+					t.Fatalf("unexpected final loss: %+v", ev.Payload)
+				}
+			case ev.Kind == "job.reaped":
+				reaps++
+			}
+		}
+		if finals != 1 || reaps != 1 {
+			t.Fatalf("final losses=%d, reaps=%d; want one of each", finals, reaps)
+		}
+	}
+	f.endedSweep(61, time.Hour)
+	assertCleanup()
+	f.endedSweep(62, time.Hour)
+	assertCleanup()
+}
+
+func TestPaneSweepDoesNotFinalLossACommittedDone(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		record        map[string]any
+		ledgerSettled bool
+	}{
+		{"shared result and report pins", map[string]any{"result": "committed result", "report_doc": "reports/j/result.md", "report_sha256": "abc123"}, false},
+		{"ledger settled before job completed", map[string]any{"report_doc": "reports/j/result.md", "report_sha256": "abc123"}, true},
+		{"completed without done evidence", map[string]any{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPaneSweepFixture(t)
+			pane := f.job("j", "implementer", "42")
+			putEvent(t, f.a, "j", "job.lost", map[string]any{"pane_id": pane, "reason": "quota_stop", "pool": "pool-a"})
+			if tc.ledgerSettled {
+				putEvent(t, f.a, "j", eventRecordSettled, map[string]any{"report_sha256": "abc123", "pinned": true})
+			}
+			f.shut[pane] = true
+			f.store.records["j"]["state"] = "completed"
+			for key, value := range tc.record {
+				f.store.records["j"][key] = value
+			}
+
+			assertNoFinal := func() {
+				t.Helper()
+				events, err := f.a.events("j")
+				if err != nil {
+					t.Fatal(err)
+				}
+				reaps := 0
+				for _, ev := range events {
+					if ev.Kind == "job.lost" && payloadBool(ev.Payload, "final") {
+						t.Fatalf("the sweep published a final loss for a completed record: %+v", ev.Payload)
+					}
+					if ev.Kind == "job.reaped" {
+						reaps++
+					}
+				}
+				if reaps != 1 {
+					t.Fatalf("reaps=%d, want 1", reaps)
+				}
+				record, err := f.store.Get(t.Context(), "j")
+				if err != nil || str(record, "state") != "completed" {
+					t.Fatalf("shared record changed: record=%v err=%v", record, err)
+				}
+				for key, value := range tc.record {
+					if got, ok := record[key]; !ok || got != value {
+						t.Fatalf("shared record field %s=%v, want pinned %v (record=%v)", key, got, value, record)
+					}
+				}
+			}
+			f.endedSweep(61, time.Hour)
+			assertNoFinal()
+			f.endedSweep(62, time.Hour)
+			assertNoFinal()
+		})
+	}
+}
+
+func TestPaneSweepDoesNotReuseEarlierAttemptFinalLossAtInitialEpoch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload map[string]any
+	}{
+		{"epochless", map[string]any{}},
+		{"explicit owner epoch 1", map[string]any{"owner_epoch": 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPaneSweepFixture(t)
+			pane := f.job("j", "implementer", "42")
+			earlier := map[string]any{"reason": "hub_close", "final": true}
+			for key, value := range tc.payload {
+				earlier[key] = value
+			}
+			putEvent(t, f.a, "j", "job.lost", earlier)
+			putEvent(t, f.a, "j", "job.reprompted", nil)
+			putEvent(t, f.a, "j", "job.lost", map[string]any{"pane_id": pane, "reason": "quota_stop", "pool": "pool-a"})
+			f.shut[pane] = true
+
+			check := func() {
+				t.Helper()
+				events, err := f.a.events("j")
+				if err != nil {
+					t.Fatal(err)
+				}
+				finals, reaps := 0, 0
+				for _, ev := range sequenceGroups(events) {
+					switch {
+					case ev.Kind == "job.lost" && payloadBool(ev.Payload, "final") && str(ev.Payload, "reason") == paneSweepFinalLossReason:
+						finals++
+						epoch, _ := number(ev.Payload, "owner_epoch")
+						if reaps != 0 || epoch != 1 {
+							t.Fatalf("unexpected current-attempt final loss: %+v", ev.Payload)
+						}
+					case ev.Kind == "job.reaped":
+						reaps++
+					}
+				}
+				if finals != 1 || reaps != 1 {
+					t.Fatalf("current-attempt final losses=%d, reaps=%d; want one of each", finals, reaps)
+				}
+			}
+			f.endedSweep(61, time.Hour)
+			check()
+			f.endedSweep(62, time.Hour)
+			check()
+
+			// Restart after the current attempt's final loss reached disk but before the reap.
+			events, err := f.a.events("j")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, ev := range events {
+				if ev.Kind == "job.reaped" {
+					if err := os.Remove(filepath.Join(f.a.Jobs, "j", "events", ev.name)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			f.a = &App{Home: f.a.Home, Jobs: f.a.Jobs, Runner: f.runner, JobStore: f.store,
+				Now: f.a.Now, Out: io.Discard, Err: io.Discard, Arbiter: f.a.Arbiter}
+			f.sweeper = &TaskPaneSweeper{Grace: 10 * time.Minute, TaskState: f.sweeper.TaskState, PR: f.sweeper.PR}
+			f.endedSweep(123, time.Hour)
+			check()
+		})
 	}
 }

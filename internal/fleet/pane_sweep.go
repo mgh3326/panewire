@@ -349,16 +349,17 @@ func paneSweepTaskRole(j Job) bool {
 // close (decision 266): a reviewer or consult ends on any terminal record —
 // completed, revoked, handed off, or lost, including a quota stop the hub
 // hands to a replacement pane — while an implementer ends on a terminal
-// record other than a plain loss: its job.lost ends the pane only when it
-// announces a quota hand-over or the sweep already recorded its final loss.
-// A job.joined is not an end: the hub or another lane owns it.
+// record other than a plain loss: its job.lost ends the pane when it
+// announces a quota hand-over, the current attempt's shared record settled,
+// or the sweep already recorded its final loss. A job.joined is not an end:
+// the hub or another lane owns it.
 func paneSweepClosed(j Job) bool {
 	if !j.Terminal || j.Ended == "job.joined" {
 		return false
 	}
 	if paneSweepTaskRole(j) && j.Ended == "job.lost" {
 		_, quota := announcedQuotaStop(j)
-		return quota || paneSweepFinalLossRecorded(j, paneSweepFinalLossReason)
+		return quota || viewLedger(j.Events).recordSettled || paneSweepFinalLossRecorded(j, paneSweepFinalLossReason)
 	}
 	return true
 }
@@ -380,10 +381,13 @@ func paneSweepFinalLossRecorded(j Job, reason string) bool {
 			payloadEpoch, _ := number(ev.Payload, "owner_epoch")
 			epoch = uint64(payloadEpoch)
 		}
-		if epoch == 0 {
-			return j.OwnerEpoch == 1 || (attemptSeq >= 0 && ledgerSeq(ev.name) > attemptSeq)
+		if epoch != 0 && epoch != j.OwnerEpoch {
+			return false
 		}
-		return epoch == j.OwnerEpoch
+		if attemptSeq >= 0 {
+			return ledgerSeq(ev.name) > attemptSeq
+		}
+		return epoch != 0 || j.OwnerEpoch == 1
 	})
 }
 
@@ -1849,7 +1853,7 @@ func (a *App) settlePaneSweepFinalLoss(ctx context.Context, j Job, markErr error
 	}
 	rec, err := store.Get(ctx, j.ID)
 	if errors.Is(err, errJobNotFound) {
-		return nil
+		return a.recordPaneSweepFinalLoss(ctx, j)
 	}
 	if err != nil {
 		return err
@@ -1861,14 +1865,18 @@ func (a *App) settlePaneSweepFinalLoss(ctx context.Context, j Job, markErr error
 		}
 		return errors.New("handoffkeep job loss is not confirmed")
 	}
-	if state != "lost" {
-		return nil
-	}
 	for _, field := range strings.Fields(str(rec, "end_reason")) {
 		key, successor, _ := strings.Cut(field, "=")
 		if successor != "" && (key == "replaced_by" || key == "handed_over_to") {
 			return nil
 		}
+	}
+	if state == "completed" {
+		// Row 2b (design-lane decision): completed without done evidence keeps main's no-final behaviour because a final can contradict a completion.
+		return nil
+	}
+	if state != "lost" && state != "escalated" {
+		return nil
 	}
 	return a.recordPaneSweepFinalLoss(ctx, j)
 }
