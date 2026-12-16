@@ -142,7 +142,12 @@ func (c Config) drive(ctx context.Context, terminal Terminal) (string, error) {
 	if timeout <= 0 {
 		timeout = ProbeTimeout
 	}
-	chunks := make(chan []byte, 8)
+	const queuedReads = 8
+	// Reserve one slot for the reader's current chunk. Publish it before
+	// waiting for queue space so the timer can see it without joining a Read.
+	chunks := make(chan []byte, queuedReads+1)
+	// Each normal receive releases a slot before the reader can refill it.
+	queued := make(chan struct{}, queuedReads)
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
@@ -151,14 +156,20 @@ func (c Config) drive(ctx context.Context, terminal Terminal) (string, error) {
 		for {
 			n, err := terminal.Read(buf)
 			if n > 0 {
+				chunks <- append([]byte(nil), buf[:n]...)
 				select {
-				case chunks <- append([]byte(nil), buf[:n]...):
+				case queued <- struct{}{}:
 				case <-done:
 					return
 				}
 			}
 			if err != nil {
 				return
+			}
+			select {
+			case <-done:
+				return
+			default:
 			}
 		}
 	}()
@@ -194,9 +205,9 @@ func (c Config) drive(ctx context.Context, terminal Terminal) (string, error) {
 			return "", errors.New("probe cancelled stage=" + stage)
 		case <-expired:
 			if submitted {
-				// The timer can win the select while terminal output is queued.
-				// Read that snapshot before classifying the screen, without
-				// extending the deadline for a terminal that keeps writing.
+				// Include the reader's published chunk even when the queue
+				// is full. Take one snapshot so fresh output cannot extend
+				// the deadline.
 				for range len(chunks) {
 					out.write(<-chunks)
 					stage = "unparsed"
@@ -221,6 +232,7 @@ func (c Config) drive(ctx context.Context, terminal Terminal) (string, error) {
 				}
 				return "", errors.New("probe exited before complete usage panel stage=" + stage)
 			}
+			<-queued
 			out.write(chunk)
 			lastChange = clock.Now()
 			stage = "no-prompt"
