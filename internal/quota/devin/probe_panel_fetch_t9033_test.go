@@ -56,3 +56,22 @@ func TestProbeReadsThePanelAfterAFetchStarts(t *testing.T) {
 		{"7d", 50, resetAt(5*24*time.Hour + 23*time.Hour)},
 	})
 }
+
+// The fetch line and the timeout are both ready when drive returns from
+// sending Enter. Either select ordering must reject the status line.
+func TestProbeRejectsAQueuedFetchAtTimeout(t *testing.T) {
+	// Repeat because select can receive the queued line before the timer.
+	for range 32 {
+		clock := newFakeClock()
+		draw := panelOnEnter("Fetching account usage…\r\n")
+		run := runProbeWithClock(t, clock, statusLineBoot, func(typed string, f *fakeTerminal) {
+			draw(typed, f)
+			if typed == "\r" {
+				clock.advance(ProbeTimeout - clock.elapsed())
+			}
+		})
+		if run.text != "" || run.err == nil || run.err.Error() != "probe timeout stage=panel-fetch" {
+			t.Fatalf("text = %q, err = %v, want the panel-fetch timeout and no screen text", run.text, run.err)
+		}
+	}
+}

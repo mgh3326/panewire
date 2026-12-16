@@ -193,6 +193,15 @@ func (c Config) drive(ctx context.Context, terminal Terminal) (string, error) {
 		case <-ctx.Done():
 			return "", errors.New("probe cancelled stage=" + stage)
 		case <-expired:
+			if submitted {
+				// The timer can win the select while terminal output is queued.
+				// Read that snapshot before classifying the screen, without
+				// extending the deadline for a terminal that keeps writing.
+				for range len(chunks) {
+					out.write(<-chunks)
+					stage = "unparsed"
+				}
+			}
 			if !panelDrawn() && fetchStarted() {
 				return "", errors.New("probe timeout stage=panel-fetch")
 			}
