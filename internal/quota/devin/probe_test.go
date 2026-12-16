@@ -3,7 +3,6 @@ package devin
 import (
 	"context"
 	"io"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -78,10 +77,9 @@ func (c *fakeClock) elapsed() time.Duration {
 // fakeTerminal is the devin TUI as the probe sees it: the test emits what the
 // terminal draws, and script answers what the probe types.
 type fakeTerminal struct {
-	out     chan []byte
-	closed  chan struct{}
-	drained chan struct{}
-	once    sync.Once
+	out    chan []byte
+	closed chan struct{}
+	once   sync.Once
 
 	mu     sync.Mutex
 	writes []string
@@ -89,7 +87,7 @@ type fakeTerminal struct {
 }
 
 func newFakeTerminal(script func(string, *fakeTerminal)) *fakeTerminal {
-	return &fakeTerminal{out: make(chan []byte), closed: make(chan struct{}), drained: make(chan struct{}), script: script}
+	return &fakeTerminal{out: make(chan []byte), closed: make(chan struct{}), script: script}
 }
 
 // emit draws chunk and returns once the probe's reader holds it.
@@ -105,7 +103,6 @@ func (f *fakeTerminal) Read(p []byte) (int, error) {
 	case chunk := <-f.out:
 		return copy(p, chunk), nil
 	case <-f.closed:
-		close(f.drained)
 		return 0, io.EOF
 	}
 }
@@ -124,18 +121,6 @@ func (f *fakeTerminal) Write(p []byte) (int, error) {
 func (f *fakeTerminal) Close() error {
 	f.once.Do(func() { close(f.closed) })
 	return nil
-}
-
-// closeAndDrain ends the terminal and returns once the probe's reader has
-// seen the exit. emit returns when the channel pairs, which can be before the
-// reader goroutine runs; under a frozen test clock the probe's 35 s timeout
-// can expire while that reader is still unscheduled, so a script that closes
-// the terminal waits here for the exit to be read. The yield lets the reader
-// finish closing the probe's chunk queue.
-func (f *fakeTerminal) closeAndDrain() {
-	_ = f.Close()
-	<-f.drained
-	runtime.Gosched()
 }
 
 func (f *fakeTerminal) typed() []string {
@@ -195,6 +180,16 @@ func runProbeWithClock(t *testing.T, clock *fakeClock, boot string, script func(
 		<-clock.nowCalls // and read the boot screen
 	}
 	for range 2000 { // 100 s of virtual time
+		// Once the terminal exits, stop pacing: the probe ends on the
+		// reader's EOF, and a tick here could fire the probe timeout before
+		// the reader goroutine is scheduled.
+		select {
+		case <-term.closed:
+			r := <-result
+			r.elapsed, r.term = clock.elapsed(), term
+			return r
+		default:
+		}
 		select {
 		case r := <-result:
 			r.elapsed, r.term = clock.elapsed(), term

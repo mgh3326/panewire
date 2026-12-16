@@ -30,7 +30,7 @@ func TestProbeFailsWhenDevinExitsAfterAFetchStarts(t *testing.T) {
 	run := runProbe(t, statusLineBoot, func(typed string, f *fakeTerminal) {
 		if typed == "\r" {
 			f.emit("Fetching account usage…\r\n")
-			f.closeAndDrain() // devin exits before the panel
+			_ = f.Close() // devin exits before the panel
 		}
 	})
 	if run.err == nil || run.err.Error() != "probe exited before complete usage panel stage=panel-fetch" {
