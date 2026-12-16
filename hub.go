@@ -351,6 +351,10 @@ type hubJobRecord struct {
 	// LostSettled is set with Completed when the node's final job.lost ended
 	// the job (its hk record is lost). Role admission reads it (hk 5351).
 	LostSettled bool
+	// EndInferred marks a Completed the hub inferred from a heartbeat that no
+	// longer lists an orphaned job: nothing ended the owner assignment, so a
+	// final job.lost still has the job to end (hk 9243).
+	EndInferred bool
 	// PaneGone is set once a reap, close, pane.close the hub issued or lost pane
 	// recorded the job's pane gone. Completion alone never sets it. In memory
 	// only (relay_route_pane.go).
@@ -1866,12 +1870,11 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 				// It does not delete routes on the pane: pane-close and the
 				// fresh-snapshot lane sweep retire those, so a successor's route
 				// survives a delayed or replayed loss.
-				switch h.observeJobLost(machineID, event, received) {
-				case finalLossStale:
-					h.lateRegisterJobEnd(machineID, event, received, true)
-				case finalLossRetry:
-					unsettledLoss = true
+				outcome := h.observeJobLost(machineID, event, received)
+				if outcome == finalLossStale {
+					outcome = h.lateRegisterJobEnd(machineID, event, received, true)
 				}
+				unsettledLoss = outcome == finalLossRetry
 			}
 			cooled := message.Kind == "job.lost" && h.observePoolCooling(event.Reason, received)
 			persisted := hubRelayPersistedEvent{Type: "pool.cooling.ack", JobID: event.JobID, Kind: message.Kind, Epoch: event.Epoch, ReportPath: event.ReportPath, Reason: event.Reason, EventID: 1, ProducerEventID: event.EventID}
