@@ -205,6 +205,7 @@ var spawnRefusals = []spawnRefusal{
 	{match: "task unavailable", code: "task_unavailable", hint: "Run handoffkeep tasks show TASK_ID and restore the task to an available state before retrying."},
 	{match: "--owner", code: "owner_flag", hint: "Pass --owner LANE explicitly."},
 	{match: "containment_required", code: "containment_required", hint: "Use --containment hk:<task id> for a pin that works around a problem, or --operator-request REF for an approved pin."},
+	{match: "--split-reason", code: "split_reason_required", hint: "Add --split-reason TEXT once for this task (why it cannot be split), then retry; later spawns reuse it."},
 	{match: "--override-reason", code: "override_reason_required", hint: "Use -m auto --host auto, or provide --override-reason TEXT for an intentional pin."},
 	{match: "role_restricted:", code: "role_restricted", hint: "Pick a seat the refusal's rule admits: the role or profile it names, or a rung whose role list covers the request, then retry."},
 	{match: "alias", code: "host_alias", hint: "Run panewire hosts and use the canonical host key, or fix the aliases list in the hosts config."},

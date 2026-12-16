@@ -37,7 +37,8 @@ func (h *splitReasonHub) Submit(_ context.Context, r Submission) (Accepted, erro
 // through a recording hub, with task 42 served by the fake hk.
 func splitReasonFixture(t *testing.T) (*App, Spawn, *splitReasonHub, *spawnHK) {
 	t.Helper()
-	a, s, _, hub, events := hubFixture(t, gitState{pushed: true}, "wk/feat", hubHosts())
+	// pointsAt lets a reviewer or consult, which checks out detached, submit.
+	a, s, _, hub, events := hubFixture(t, gitState{pushed: true, pointsAt: []string{"refs/remotes/origin/wk/feat"}}, "wk/feat", hubHosts())
 	a.Config.Local["machine_id"] = "source-a"
 	if err := os.MkdirAll(s.CWD, 0700); err != nil {
 		t.Fatal(err)
@@ -138,16 +139,16 @@ func TestSplitReasonRepeatAddsSpawnNotReason(t *testing.T) {
 	a, s, _, hk := splitReasonFixture(t)
 	ctx := t.Context()
 	s.SplitReason = "same reason"
-	a.recordSplitReason(ctx, s, "req-1")
+	a.recordSplitReason(ctx, s, "req-1", splitReasonCheck{})
 	s.Job = "job-b"
-	a.recordSplitReason(ctx, s, "req-2")
+	a.recordSplitReason(ctx, s, "req-2", splitReasonCheck{})
 	rec := storedSplitReason(t, hk, "spawn-split-reason/42")
 	if len(rec.Reasons) != 1 || len(rec.Spawns) != 2 {
 		t.Fatalf("after a repeat: reasons %d spawns %d, want 1 and 2", len(rec.Reasons), len(rec.Spawns))
 	}
 	s.Job = "job-c"
 	s.SplitReason = "a new reason"
-	a.recordSplitReason(ctx, s, "req-3")
+	a.recordSplitReason(ctx, s, "req-3", splitReasonCheck{})
 	rec = storedSplitReason(t, hk, "spawn-split-reason/42")
 	if len(rec.Reasons) != 2 || len(rec.Spawns) != 3 {
 		t.Fatalf("after a new reason: reasons %d spawns %d, want 2 and 3", len(rec.Reasons), len(rec.Spawns))
@@ -186,12 +187,14 @@ func TestSplitReasonDryRunAndAbsentFlagWriteNothing(t *testing.T) {
 	out := &bytes.Buffer{}
 	a.Out = out
 	s.SplitReason = "x"
-	a.previewSplitReason(s)
+	if err := a.previewSplitReason(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
 	if got := strings.TrimSpace(out.String()); got != "split-reason: would record for task 42" {
 		t.Fatalf("dry-run line %q", got)
 	}
 	s.SplitReason = ""
-	a.recordSplitReason(t.Context(), s, "req-1")
+	a.recordSplitReason(t.Context(), s, "req-1", splitReasonCheck{})
 	for _, r := range hk.Requests() {
 		if strings.HasPrefix(r.Path, "/v1/documents/") {
 			t.Fatalf("document request without a reason: %s", r.Route())
@@ -347,7 +350,7 @@ func TestSplitReasonRefusesToOverwriteAnotherRecord(t *testing.T) {
 	errOut := &bytes.Buffer{}
 	a.Err = errOut
 	s.SplitReason = "x"
-	a.recordSplitReason(t.Context(), s, "req-1")
+	a.recordSplitReason(t.Context(), s, "req-1", splitReasonCheck{})
 	if n := len(splitReasonPuts(hk, "spawn-split-reason/42")); n != 0 {
 		t.Fatalf("document written over another record: %d puts", n)
 	}
@@ -361,7 +364,7 @@ func TestSplitReasonRefusesToOverwriteAnotherRecord(t *testing.T) {
 func TestSplitReasonStoredTextIsBounded(t *testing.T) {
 	a, s, _, hk := splitReasonFixture(t)
 	s.SplitReason = strings.Repeat("é", 600)
-	a.recordSplitReason(t.Context(), s, "req-1")
+	a.recordSplitReason(t.Context(), s, "req-1", splitReasonCheck{})
 	rec := storedSplitReason(t, hk, "spawn-split-reason/42")
 	if len(rec.Reasons) != 1 {
 		t.Fatalf("reasons %d, want 1", len(rec.Reasons))
@@ -398,8 +401,8 @@ func TestSplitReasonTextCutsAtRuneBoundary(t *testing.T) {
 func TestSplitReasonReplayRecordsOnce(t *testing.T) {
 	a, s, _, hk := splitReasonFixture(t)
 	s.SplitReason = "replayed"
-	a.recordSplitReason(t.Context(), s, "req-replay")
-	a.recordSplitReason(t.Context(), s, "req-replay")
+	a.recordSplitReason(t.Context(), s, "req-replay", splitReasonCheck{})
+	a.recordSplitReason(t.Context(), s, "req-replay", splitReasonCheck{})
 	rec := storedSplitReason(t, hk, "spawn-split-reason/42")
 	if len(rec.Spawns) != 1 || len(rec.Reasons) != 1 {
 		t.Fatalf("after a replay: spawns %d reasons %d, want 1 and 1", len(rec.Spawns), len(rec.Reasons))
@@ -430,7 +433,7 @@ func TestSplitReasonReadBackRepairsLostWrite(t *testing.T) {
 	errOut := &bytes.Buffer{}
 	a.Err = errOut
 	s.SplitReason = "x"
-	a.recordSplitReason(t.Context(), s, "req-mine")
+	a.recordSplitReason(t.Context(), s, "req-mine", splitReasonCheck{})
 	rec := storedSplitReason(t, hk, key)
 	seen := map[string]bool{}
 	for _, sp := range rec.Spawns {
@@ -475,7 +478,7 @@ func TestSplitReasonsKeepsFractionalSeconds(t *testing.T) {
 	at := time.Date(2026, 1, 1, 0, 0, 0, 900_000_000, time.UTC)
 	a.Now = func() time.Time { return at }
 	s.SplitReason = "fractional"
-	a.recordSplitReason(t.Context(), s, "req-frac")
+	a.recordSplitReason(t.Context(), s, "req-frac", splitReasonCheck{})
 	splitReasonListing(hk, "spawn-split-reason/42")
 	out := &bytes.Buffer{}
 	a.Out = out

@@ -18,8 +18,7 @@ import (
 // A split reason (hk 9190) is the operator's answer to "why can this task not
 // be split?" for a spawn bound to an hk task. The submitting host keeps it in
 // hk, one document per task, and `panewire split-reasons` counts the spawns in
-// a window. Nothing here refuses a spawn; the rule that asks for a reason is a
-// later change (hk 9188).
+// a window. The rule that asks for a reason is split_check.go (hk 9188).
 
 // splitReasonSchema is the body schema of a spawn-split-reason/<task> document.
 const splitReasonSchema = "spawn-split-reason/v1"
@@ -89,17 +88,18 @@ var errSplitReasonNotConfirmed = splitReasonRefusal(fmt.Sprintf("write not confi
 // splitReasonListLimit documents in key order and has no cursor here.
 var errSplitReasonFullPage = splitReasonRefusal(fmt.Sprintf("hk returned a full page of %d documents; the count cannot be complete", splitReasonListLimit))
 
-// recordSplitReason writes the spawn's split reason into its task's hk document
+// recordSplitReason writes the spawn into its task's split-reason document
 // (hk 9190). The submitting host calls it after the local validation and before
-// the hub request, with the request id the spawn is submitted under. Without
-// --split-reason or --task it does nothing and makes no hk call. Any failure
-// fails open: one stderr line names the task and the error, and the spawn goes
-// on exactly as it would without the flag.
-func (a *App) recordSplitReason(ctx context.Context, s Spawn, requestID string) {
-	if strings.TrimSpace(s.SplitReason) == "" || s.Task == "" {
+// the hub request, with the request id the spawn is submitted under and what
+// checkSplitReason found. Without --task, or without both --split-reason and a
+// stored reason the check relies on, it does nothing and makes no hk call. Any
+// failure fails open: one stderr line names the task and the error, and the
+// spawn goes on exactly as it would without the flag.
+func (a *App) recordSplitReason(ctx context.Context, s Spawn, requestID string, check splitReasonCheck) {
+	if !check.records(s) {
 		return
 	}
-	if err := a.writeSplitReason(ctx, s, requestID); err != nil {
+	if err := a.writeSplitReason(ctx, s, requestID, check.task); err != nil {
 		fmt.Fprintf(a.Err, "split-reason not recorded for task %s: %s\n", s.Task, splitReasonErrText(err))
 	}
 }
@@ -114,15 +114,15 @@ func splitReasonErrText(err error) string {
 	return hkErrText(err)
 }
 
-// writeSplitReason reads the task for its project and expected duration, then
-// adds this spawn to the task's document and puts it back as a note bound to
+// writeSplitReason takes the task's project and expected duration from known,
+// or reads the task when known is nil, then adds this spawn to the task's document and puts it back as a note bound to
 // the task. A reason equal to the latest one is not appended again. A spawn
 // already in the document under the same request id is not appended again, so
 // a replay records it once. After each put it reads the document back and runs
 // the cycle again if this spawn is missing, which repairs a write that another
 // writer replaced. It cannot close the window in which a concurrent writer
 // replaces the document after the read-back; only a conditional hk write can.
-func (a *App) writeSplitReason(ctx context.Context, s Spawn, requestID string) error {
+func (a *App) writeSplitReason(ctx context.Context, s Spawn, requestID string, known *client.Task) error {
 	if !splitReasonTaskID.MatchString(s.Task) {
 		return errSplitReasonTaskID
 	}
@@ -131,9 +131,12 @@ func (a *App) writeSplitReason(ctx context.Context, s Spawn, requestID string) e
 		return errSplitReasonTaskID
 	}
 	task := strconv.FormatInt(id, 10)
-	t, err := hkGetTask(ctx, task)
-	if err != nil {
-		return err
+	if known == nil {
+		t, err := hkGetTask(ctx, task)
+		if err != nil {
+			return err
+		}
+		known = &t
 	}
 	key := splitReasonKeyPrefix + task
 	for attempt := 0; attempt < splitReasonWriteAttempts; attempt++ {
@@ -144,7 +147,7 @@ func (a *App) writeSplitReason(ctx context.Context, s Spawn, requestID string) e
 		if splitReasonHasRequest(rec, requestID) {
 			return nil
 		}
-		appendSplitReason(&rec, t, s, requestID, a.Now().UTC().Format(time.RFC3339Nano))
+		appendSplitReason(&rec, *known, s, requestID, a.Now().UTC().Format(time.RFC3339Nano))
 		body, err := json.Marshal(rec)
 		if err != nil {
 			return err
@@ -191,24 +194,32 @@ func splitReasonHasRequest(rec splitReasonDoc, requestID string) bool {
 }
 
 // appendSplitReason adds the spawn to rec: the task's project and expected
-// duration, the reason when it differs from the latest one, and the spawn.
+// duration, the reason when the spawn gives one that differs from the latest,
+// and the spawn.
 func appendSplitReason(rec *splitReasonDoc, t client.Task, s Spawn, requestID, now string) {
 	rec.Project = hkTaskProject(t)
 	rec.Expected = t.Expected
 	text := splitReasonText(strings.TrimSpace(s.SplitReason))
-	if n := len(rec.Reasons); n == 0 || rec.Reasons[n-1].Text != text {
+	if n := len(rec.Reasons); text != "" && (n == 0 || rec.Reasons[n-1].Text != text) {
 		rec.Reasons = append(rec.Reasons, splitReasonEntry{Text: text, At: now, Job: s.Job})
 	}
 	rec.Spawns = append(rec.Spawns, splitReasonSpawn{Job: s.Job, At: now, Role: firstNonempty(s.Role, "implementer"), Request: requestID})
 }
 
-// previewSplitReason is the dry run's word on the split reason: it names the
-// task it would record for and writes nothing (hk 9190).
-func (a *App) previewSplitReason(s Spawn) {
-	if strings.TrimSpace(s.SplitReason) == "" || s.Task == "" {
-		return
+// previewSplitReason is the dry run's word on the split reason: it applies the
+// rule, names the task it would record for and writes nothing (hk 9190, 9188).
+// The error is the rule's refusal.
+func (a *App) previewSplitReason(ctx context.Context, s Spawn) error {
+	check, err := a.checkSplitReason(ctx, s)
+	if err != nil || !check.records(s) {
+		return err
 	}
-	fmt.Fprintf(a.Out, "split-reason: would record for task %s\n", s.Task)
+	stored := ""
+	if check.stored {
+		stored = " (stored reason)"
+	}
+	fmt.Fprintf(a.Out, "split-reason: would record for task %s%s\n", s.Task, stored)
+	return nil
 }
 
 // readSplitReason parses a stored split-reason body and the times of its

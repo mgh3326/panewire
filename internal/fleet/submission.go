@@ -239,11 +239,16 @@ func (a *App) SubmitSpawn(ctx context.Context, s Spawn) error {
 	if !ok {
 		return fail(exitConfig, "hub transport cannot submit jobs; configure a current panewire hub")
 	}
+	// Before the receipt: a refused spawn saves no request and reaches no hub.
+	split, err := a.checkSplitReason(ctx, s)
+	if err != nil {
+		return err
+	}
 	request, err = a.saveSubmission(request)
 	if err != nil {
 		return err
 	}
-	a.recordSplitReason(ctx, s, request.RequestID)
+	a.recordSplitReason(ctx, s, request.RequestID, split)
 	accepted, err := submitter.Submit(ctx, request)
 	if err != nil {
 		return fail(ErrorCode(err), "spawn response is uncertain or refused; replay this same command and receipt request=%s: %v", request.RequestID, err)
