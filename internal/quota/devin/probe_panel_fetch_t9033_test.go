@@ -2,6 +2,7 @@ package devin
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -74,4 +75,52 @@ func TestProbeRejectsAQueuedFetchAtTimeout(t *testing.T) {
 			t.Fatalf("text = %q, err = %v, want the panel-fetch timeout and no screen text", run.text, run.err)
 		}
 	}
+}
+
+func TestProbeRejectsAReaderHeldFetchAtTimeout(t *testing.T) {
+	checkReaderHeldFetchAtTimeout(t, false)
+}
+
+func TestProbeTimeoutIsBoundedWithContinuousOutput(t *testing.T) {
+	checkReaderHeldFetchAtTimeout(t, true)
+}
+
+func checkReaderHeldFetchAtTimeout(t *testing.T, continuous bool) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		clock := newFakeClock()
+		stopOutput := make(chan struct{})
+		defer close(stopOutput)
+		run := runProbeWithClock(t, clock, statusLineBoot, func(typed string, f *fakeTerminal) {
+			if typed != "\r" {
+				return
+			}
+			// drive is still in Write. Eight chunks fill its queue, and
+			// the ninth reaches the reader before the deadline fires.
+			for range 8 {
+				f.emit("\r\n")
+			}
+			f.emit("Fetching account usage…\r\n")
+			if continuous {
+				go func() {
+					for {
+						select {
+						case f.out <- []byte("\r\n"):
+						case <-stopOutput:
+							return
+						}
+					}
+				}()
+			}
+			synctest.Wait()
+			clock.advance(ProbeTimeout - clock.elapsed())
+		})
+		if run.text != "" || run.err == nil || run.err.Error() != "probe timeout stage=panel-fetch" {
+			t.Fatalf("text = %q, err = %v, want the panel-fetch timeout and no screen text", run.text, run.err)
+		}
+		t.Logf("probe returned after %s of virtual time (%s after expiry)", run.elapsed, run.elapsed-ProbeTimeout)
+		if run.elapsed < ProbeTimeout || run.elapsed > ProbeTimeout+probeTick {
+			t.Fatalf("elapsed = %s, want within %s of the %s timeout", run.elapsed, probeTick, ProbeTimeout)
+		}
+	})
 }
