@@ -394,3 +394,45 @@ func TestStaleFinalJobLostIsFiledAndAcknowledged(t *testing.T) {
 		})
 	}
 }
+
+// A missing hk record does not widen the epoch-1 fallback: an epoch-2 final
+// loss settles only when the durable assignment proves that node and epoch.
+func TestJobLostMissingRecordEpoch2SettlesOnlyWithOwnershipProof(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		assignment bool
+		wantSettle bool
+	}{
+		{"matching epoch 2 assignment", true, true},
+		{"no ownership proof", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub, _, node, jobs, _ := t5351Settle(t, "lost")
+			hub.ownerTransferDir = t.TempDir()
+			hub.mu.Lock()
+			delete(hub.jobs, "test-job")
+			hub.mu.Unlock()
+			jobs.mu.Lock()
+			delete(jobs.records, "test-job")
+			jobs.mu.Unlock()
+			if tc.assignment {
+				if err := hub.saveOwnerAssignment(hubOwnerAssignment{Job: "test-job", Node: "machine-a", Epoch: 2}, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			payload := t5351FinalLost(2)
+			payload["agent_label"] = "test-job"
+			t5351SendJobLost(t, node, payload)
+			if tc.wantSettle {
+				eventually(t, 2*time.Second, "the epoch-2 final loss settles with ownership proof", func() bool { return t5351JobSettled(hub) })
+				return
+			}
+			// Proves nothing more happens: the hub ingests the frame asynchronously, so
+			// this window lets a settle that would happen land before the check.
+			time.Sleep(300 * time.Millisecond)
+			if t5351JobSettled(hub) {
+				t.Fatal("an epoch-2 final loss settled without ownership proof")
+			}
+		})
+	}
+}

@@ -363,6 +363,15 @@ func paneSweepClosed(j Job) bool {
 	return true
 }
 
+// paneSweepNonClosingLoss is an implementer's terminal job.lost that does not
+// close a live pane: no quota hand-over or final loss yet. A record-settled
+// loss stays nonclosing until job.completed exists; once both herdr listings
+// prove the pane itself is gone, the loss is still the end the pane-gone
+// settlement acts on.
+func paneSweepNonClosingLoss(j Job) bool {
+	return j.Terminal && paneSweepTaskRole(j) && j.Ended == "job.lost" && !paneSweepClosed(j)
+}
+
 const paneSweepFinalLossReason = "pane_gone_after_loss"
 
 // paneSweepFinalLossRecorded also recognizes legacy final losses recorded
@@ -380,10 +389,13 @@ func paneSweepFinalLossRecorded(j Job, reason string) bool {
 			payloadEpoch, _ := number(ev.Payload, "owner_epoch")
 			epoch = uint64(payloadEpoch)
 		}
-		if epoch == 0 {
-			return j.OwnerEpoch == 1 || (attemptSeq >= 0 && ledgerSeq(ev.name) > attemptSeq)
+		if epoch != 0 && epoch != j.OwnerEpoch {
+			return false
 		}
-		return epoch == j.OwnerEpoch
+		if attemptSeq >= 0 {
+			return ledgerSeq(ev.name) > attemptSeq
+		}
+		return epoch != 0 || j.OwnerEpoch == 1
 	})
 }
 
@@ -743,6 +755,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	for _, j := range candidates {
 		replaced := paneSweepReplaced(j)
 		closed := paneSweepClosed(j) || replaced
+		lossPaneGone := paneSweepNonClosingLoss(j) && paneOwnershipProof(j, agents) == "pane_unlisted"
 		var task string
 		var taskErr error
 		if paneSweepTaskRole(j) {
@@ -757,7 +770,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 		var status TaskStatus
 		switch {
 		case task == "":
-			if !closed {
+			if !closed && !lossPaneGone {
 				s.info("task pane kept", "job", j.ID, "pane", j.Pane, "reason", "no_task")
 				excludedPanes[j.Pane] = true
 				continue
@@ -768,7 +781,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 				read = s.readTask(ctx, task)
 				statuses[task] = read
 			}
-			if read.err != nil && !closed {
+			if read.err != nil && !closed && !lossPaneGone {
 				s.info("task pane kept", "job", j.ID, "task", task, "pane", j.Pane, "reason", "task_read_failed")
 				if !j.Keep {
 					counts["task_read_failed"]++
@@ -798,7 +811,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			// sighting of an earlier end, so a task that ends again starts a
 			// fresh deadline instead of reusing the old one.
 			delete(s.endedSince, paneSweepKey(j))
-			if !closed {
+			if !closed && !lossPaneGone {
 				continue
 			}
 			end = paneSweepJobEnd(j, status.State)
@@ -812,7 +825,11 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 		if j.Keep {
 			deadline = paneSweepKeepAge
 		}
-		due := now.Sub(s.paneSweepEndAt(j, now)) >= deadline
+		endAt := j.At
+		if !lossPaneGone || endAt.IsZero() {
+			endAt = s.paneSweepEndAt(j, now)
+		}
+		due := now.Sub(endAt) >= deadline
 		if j.Keep && !due {
 			continue
 		}
@@ -836,7 +853,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 		// A completed author can wait on its task binding beyond both timing
 		// limits. Preserve the open-PR check for task-derived ends and for
 		// older author records without a binding.
-		if !j.Keep && paneSweepTaskRole(j) && paneSweepWaitsOnPR(j) {
+		if !lossPaneGone && !j.Keep && paneSweepTaskRole(j) && paneSweepWaitsOnPR(j) {
 			var reason string
 			var number int
 			author := paneSweepAwaitsPR(j)
@@ -1567,7 +1584,7 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	}
 	// A revived or kept job always wins; the close re-judges the latest
 	// record rather than the snapshot the pass took.
-	if !s.closeStillEnded(ctx, j, latest, task, end) || (paneSweepWaitsOnPR(latest) && !paneSweepWaitsOnPR(j)) {
+	if !s.closeStillEnded(ctx, j, latest, task, end, false) || (paneSweepWaitsOnPR(latest) && !paneSweepWaitsOnPR(j)) {
 		delete(s.idleSince, key)
 		delete(s.endedSince, key)
 		return paneSweepKept("job_changed")
@@ -1587,7 +1604,7 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 		return paneSweepKept(refusal)
 	}
 	defer endUnlock()
-	if !s.closeStillEnded(ctx, j, current, task, end) || (paneSweepWaitsOnPR(current) && !paneSweepWaitsOnPR(j)) {
+	if !s.closeStillEnded(ctx, j, current, task, end, false) || (paneSweepWaitsOnPR(current) && !paneSweepWaitsOnPR(j)) {
 		return paneSweepKept("job_changed")
 	}
 	if reason := paneOwnershipProof(current, fresh); reason != "" {
@@ -1632,7 +1649,7 @@ func paneSweepAuthorCloseNoticed(j Job, end paneSweepEnd) bool {
 // task that reopened answers false and the close keeps the pane as
 // job_changed. A task-derived end re-reads the task at close, because a task
 // can come back to life between the pass's read and the close.
-func (s *TaskPaneSweeper) closeStillEnded(ctx context.Context, j, latest Job, task string, end paneSweepEnd) bool {
+func (s *TaskPaneSweeper) closeStillEnded(ctx context.Context, j, latest Job, task string, end paneSweepEnd, allowNonClosingLoss bool) bool {
 	if latest.Reaped || latest.Pane != j.Pane || latest.Label != j.Label {
 		return false
 	}
@@ -1643,7 +1660,7 @@ func (s *TaskPaneSweeper) closeStillEnded(ctx context.Context, j, latest Job, ta
 	} else if !paneSweepCandidate(latest) {
 		return false
 	}
-	if paneSweepClosed(latest) || paneSweepReplaced(latest) {
+	if paneSweepClosed(latest) || paneSweepReplaced(latest) || (allowNonClosingLoss && paneSweepNonClosingLoss(latest)) {
 		return true
 	}
 	if end.byJob || task == "" {
@@ -1676,7 +1693,7 @@ func (s *TaskPaneSweeper) paneUnlisted(ctx context.Context, a *App, j Job, task 
 		return paneSweepKept(refusal)
 	}
 	defer unlock()
-	if !s.closeStillEnded(ctx, j, current, task, end) || (paneSweepWaitsOnPR(current) && !paneSweepWaitsOnPR(j)) {
+	if !s.closeStillEnded(ctx, j, current, task, end, true) || (paneSweepWaitsOnPR(current) && !paneSweepWaitsOnPR(j)) {
 		return paneSweepKept("job_changed")
 	}
 	agents, err := a.agents(ctx)
@@ -1849,7 +1866,7 @@ func (a *App) settlePaneSweepFinalLoss(ctx context.Context, j Job, markErr error
 	}
 	rec, err := store.Get(ctx, j.ID)
 	if errors.Is(err, errJobNotFound) {
-		return nil
+		return a.recordPaneSweepFinalLoss(ctx, j)
 	}
 	if err != nil {
 		return err
@@ -1861,14 +1878,18 @@ func (a *App) settlePaneSweepFinalLoss(ctx context.Context, j Job, markErr error
 		}
 		return errors.New("handoffkeep job loss is not confirmed")
 	}
-	if state != "lost" {
-		return nil
-	}
 	for _, field := range strings.Fields(str(rec, "end_reason")) {
 		key, successor, _ := strings.Cut(field, "=")
 		if successor != "" && (key == "replaced_by" || key == "handed_over_to") {
 			return nil
 		}
+	}
+	if state == "completed" {
+		// Row 2b (design-lane decision): completed without done evidence keeps main's no-final behaviour because a final can contradict a completion.
+		return nil
+	}
+	if state != "lost" && state != "escalated" {
+		return nil
 	}
 	return a.recordPaneSweepFinalLoss(ctx, j)
 }
