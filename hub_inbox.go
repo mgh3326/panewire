@@ -343,7 +343,7 @@ func (h *HubServer) receiveInbox(kind string, event *hubJobEventPayload, sender 
 		h.logger.Error("inbox persistence failed; event remains unacknowledged", "kind", kind, "lane", lane)
 		return relayLaneEventResult{PersistFailed: true}, true
 	}
-	if event.quotaRefusalJob != "" && (item.Event.NotifyType != "decision" || item.Event.Text != event.Text || item.SupersededAt != 0) {
+	if event.quotaRefusalJob != "" && (item.Event.NotifyType != "decision" || item.SupersededAt != 0) {
 		return relayLaneEventResult{PersistFailed: true}, true
 	}
 	// The inbox row holds the whole event; the typed head points at it.
