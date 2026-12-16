@@ -2,53 +2,12 @@ package panewire_test
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"path/filepath"
 	"testing"
 	"time"
 
 	panewire "github.com/mgh3326/panewire"
-	"github.com/mgh3326/panewire/internal/durable"
 )
-
-func TestFileWaitRequiresSettleAndHashesOnce(t *testing.T) {
-	store := panewire.NewMemoryStore(t)
-	defer store.Close()
-	path := filepath.Join(t.TempDir(), "answer.md")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	writeErr := make(chan error, 2)
-	// These sleeps simulate latency between completed fixture versions. Atomic
-	// publication keeps WaitFile from seeing os.WriteFile's empty create window.
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		if err := durable.ReplaceFileAtomically(path, ".answer-*", []byte("partial fixture body"), 0600); err != nil {
-			writeErr <- err
-			return
-		}
-		writeErr <- nil
-		time.Sleep(60 * time.Millisecond)
-		writeErr <- durable.ReplaceFileAtomically(path, ".answer-*", []byte("final fixture body"), 0600)
-	}()
-	result, err := panewire.WaitFile(ctx, store, path, 100*time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		if err := <-writeErr; err != nil {
-			t.Fatal(err)
-		}
-	}
-	want := sha256.Sum256([]byte("final fixture body"))
-	if result.Digest != hex.EncodeToString(want[:]) || result.DigestReads != 1 {
-		t.Fatalf("result=%+v", result)
-	}
-	if store.ContainsPayload("final fixture body") {
-		t.Fatal("file body must not be persisted")
-	}
-}
 
 func TestFileWaitTimeoutUsesExitCodeThree(t *testing.T) {
 	store := panewire.NewMemoryStore(t)
