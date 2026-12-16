@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -388,6 +389,71 @@ func TestEndedSweepRecordsFinalLoss(t *testing.T) {
 			f.sweeper = &TaskPaneSweeper{Grace: 10 * time.Minute, TaskState: f.sweeper.TaskState, PR: f.sweeper.PR}
 			f.endedSweep(123, time.Hour)
 			check()
+		})
+	}
+}
+
+func TestPaneSweepFinalLossReviewEdges(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*paneSweepFixture, string)
+		reap   string
+		final  bool
+	}{
+		{"canceled task", func(f *paneSweepFixture, _ string) { f.tasks["42"] = "dropped" }, "task_dropped", true},
+		{"unconfirmed hk write", func(f *paneSweepFixture, _ string) { f.store.putErr = errors.New("hk unavailable") }, "", false},
+		{"hk successor", func(f *paneSweepFixture, _ string) {
+			f.store.records["j"]["state"] = "lost"
+			f.store.records["j"]["end_reason"] = "quota_stop pool=pool-a replaced_by=successor"
+		}, "job_lost", false},
+		{"moved label", func(f *paneSweepFixture, pane string) {
+			f.status["p-moved"], f.names["p-moved"] = "working", f.names[pane]
+		}, "", false},
+		{"moved session", func(f *paneSweepFixture, pane string) {
+			f.status["p-moved"], f.names["p-moved"], f.sessions["p-moved"] = "working", "new-name", f.sessions[pane]
+		}, "", false},
+		{"completed before close", func(f *paneSweepFixture, pane string) {
+			f.shut[pane] = false
+			f.onPaneRead(func() { putEvent(f.t, f.a, "j", "job.completed", nil) })
+		}, "job_lost", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPaneSweepFixture(t)
+			role, task := "implementer", "42"
+			if tc.name == "completed before close" {
+				role, task = "reviewer", ""
+			}
+			pane := f.job("j", role, task)
+			putEvent(t, f.a, "j", "job.lost", map[string]any{"pane_id": pane, "reason": "quota_stop", "pool": "pool-a"})
+			f.shut[pane] = true
+			tc.change(f, pane)
+			check := func(wantReap string, wantFinal bool) {
+				t.Helper()
+				events, err := f.a.events("j")
+				if err != nil {
+					t.Fatal(err)
+				}
+				finals := 0
+				for _, ev := range events {
+					if ev.Kind == "job.lost" && payloadBool(ev.Payload, "final") {
+						finals++
+					}
+				}
+				want := 0
+				if wantFinal {
+					want = 1
+				}
+				if reap := str(f.reaped("j"), "reason"); reap != wantReap || finals != want {
+					t.Fatalf("reap=%q, final losses=%d; want %q and %d", reap, finals, wantReap, want)
+				}
+			}
+			f.endedSweep(61, time.Hour)
+			check(tc.reap, tc.final)
+			if tc.name == "unconfirmed hk write" {
+				f.store.putErr = nil
+				f.endedSweep(62, time.Hour)
+				check("job_lost", true)
+			}
 		})
 	}
 }

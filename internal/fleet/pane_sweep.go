@@ -1718,9 +1718,44 @@ func (s *TaskPaneSweeper) paneUnlistedHeld(ctx context.Context, a *App, j Job, t
 			}
 		}
 	}
+	if end.state == "lost" && paneSweepLossNeedsFinal(j) {
+		if reason := a.paneSweepMovedLoss(ctx, j, panes); reason != "" {
+			return paneSweepUnproven(reason)
+		}
+	}
 	s.reapSweptPaneHeld(ctx, a, j, j, task, end, jobSession{}, false, a.Now())
 	swept.Reason = SweepPaneGone
 	return paneSweepClose{swept: swept}
+}
+
+// paneSweepMovedLoss checks whether another pane still carries the agent
+// before treating the disappearance of its recorded pane ID as a loss.
+func (a *App) paneSweepMovedLoss(ctx context.Context, j Job, panes []Pane) string {
+	for _, pane := range panes {
+		if j.Label != "" && (pane.Label == j.Label || pane.Name == j.Label) {
+			return "pane_moved"
+		}
+	}
+	agents, err := a.agents(ctx)
+	if err != nil {
+		return "herdr_unreadable"
+	}
+	session := paneRecordedSession(j)
+	for _, agent := range agents {
+		if agent.Pane == j.Pane || (j.Label != "" && agent.Name == j.Label) ||
+			(session != "" && agent.SessionID() == session) {
+			return "pane_moved"
+		}
+	}
+	return ""
+}
+
+// paneSweepLossNeedsFinal judges the job's own end independently of the
+// task-derived cleanup reason. A final loss already recorded for the grant
+// satisfies the sweep, including a retry before job.reaped.
+func paneSweepLossNeedsFinal(j Job) bool {
+	return j.Ended == "job.lost" && !j.Reassigned && paneSweepJobEnd(j, "").reason == "job_lost" &&
+		!slices.ContainsFunc(j.Events, func(ev Event) bool { return finalLossAtEpoch(ev, j.OwnerEpoch) })
 }
 
 // reapSweptPaneHeld is reapSweptPane run by a caller that already holds the
@@ -1747,7 +1782,13 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 			return
 		}
 	}
-	_ = a.markSweptJob(ctx, latest, end.state)
+	markErr := a.markSweptJob(ctx, latest, end.state)
+	if successor == "" && end.state == "lost" && paneSweepLossNeedsFinal(latest) {
+		if err := a.settlePaneSweepFinalLoss(ctx, latest, markErr); err != nil {
+			a.warn("pane sweep final loss not recorded: %v", err)
+			return
+		}
+	}
 	if err := a.releaseQuota(ctx, j); err != nil {
 		a.warn("quota retained: %v", err)
 	}
@@ -1755,12 +1796,6 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 		a.warn("lane %s retained: it belongs to machine %s and this host is %s", j.HubLane, j.Machine, owner)
 	} else if err := a.removeLane(ctx, j); err != nil {
 		a.warn("lane retained: %v", err)
-	}
-	if successor == "" && end.reason == "job_lost" {
-		if err := a.recordPaneSweepFinalLoss(ctx, latest); err != nil {
-			a.warn("pane sweep final loss not recorded: %v", err)
-			return
-		}
 	}
 	if err := a.event(ctx, j.ID, "job.reaped", map[string]any{"pane_id": j.Pane, "reason": end.reason}); err != nil {
 		a.warn("job.reaped not recorded: %v", err)
@@ -1782,6 +1817,36 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	s.sweepWorktree(ctx, a, latest, end)
 }
 
+// settlePaneSweepFinalLoss confirms the shared job record before asking the
+// hub to settle it. The hub uses finality to release the task role.
+func (a *App) settlePaneSweepFinalLoss(ctx context.Context, j Job, markErr error) error {
+	store, err := a.jobStore()
+	if err != nil {
+		return err
+	}
+	rec, err := store.Get(ctx, j.ID)
+	if err != nil {
+		return err
+	}
+	switch str(rec, "state") {
+	case "lost":
+		for _, field := range strings.Fields(str(rec, "end_reason")) {
+			key, successor, _ := strings.Cut(field, "=")
+			if successor != "" && (key == "replaced_by" || key == "handed_over_to") {
+				return nil
+			}
+		}
+		return a.recordPaneSweepFinalLoss(ctx, j)
+	case "completed":
+		return nil
+	default:
+		if markErr != nil {
+			return markErr
+		}
+		return errors.New("handoffkeep job loss is not confirmed")
+	}
+}
+
 // recordPaneSweepFinalLoss publishes the loss through the node's ledger
 // relay. The events lock orders it against a successor note or owner grant.
 // The event itself is the retry marker if the node stops before job.reaped.
@@ -1789,7 +1854,7 @@ func (a *App) recordPaneSweepFinalLoss(ctx context.Context, j Job) error {
 	recorded := errors.New("pane sweep final loss already recorded")
 	payload := map[string]any{
 		"reason": paneSweepFinalLossReason, "final": true, "pane_id": j.Pane,
-		"owner_lane": j.Owner, "owner_epoch": j.OwnerEpoch,
+		"owner_lane": j.Owner, "owner_epoch": j.OwnerEpoch, "agent_label": j.Label,
 	}
 	_, err := a.ledger().AppendEventIf(ctx, j.ID, "job.lost", payload, nil, func() error {
 		events, err := a.events(j.ID)
@@ -1801,6 +1866,15 @@ func (a *App) recordPaneSweepFinalLoss(ctx context.Context, j Job) error {
 		}
 		if slices.ContainsFunc(events, func(ev Event) bool { return finalLossAtEpoch(ev, j.OwnerEpoch) }) {
 			return recorded
+		}
+		current, err := foldJob(j.ID, events)
+		if err != nil {
+			return err
+		}
+		current.OwnerEpoch = j.OwnerEpoch
+		if !paneSweepLossNeedsFinal(current) || current.Pane != j.Pane || current.Label != j.Label ||
+			viewLedger(current.Events).Attempt != viewLedger(j.Events).Attempt {
+			return errors.New("job no longer ends in the loss being swept")
 		}
 		return nil
 	})

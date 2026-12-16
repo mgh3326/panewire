@@ -394,7 +394,21 @@ func TestLedgerFinalLostReadsTheDurableEventFile(t *testing.T) {
 }
 
 func TestPaneSweepFinalLossSettlesHubJob(t *testing.T) {
+	for _, restarted := range []bool{false, true} {
+		t.Run(map[bool]string{false: "registered", true: "after hub restart"}[restarted], func(t *testing.T) {
+			paneSweepFinalLossSettlesHubJob(t, restarted)
+		})
+	}
+}
+
+func paneSweepFinalLossSettlesHubJob(t *testing.T, restarted bool) {
+	t.Helper()
 	hub, _, node, jobs, held := t5351Settle(t, "lost")
+	if restarted {
+		hub.mu.Lock()
+		delete(hub.jobs, "test-job")
+		hub.mu.Unlock()
+	}
 	root := t.TempDir()
 	base := time.Now().UTC().Add(-2 * time.Hour)
 	jobDir := filepath.Join(root, "jobs", "test-job", "events")
@@ -409,7 +423,12 @@ func TestPaneSweepFinalLossSettlesHubJob(t *testing.T) {
 		{"job.spawned", map[string]any{"label": "test-job", "pane_id": roleHeldPane}},
 		{"job.lost", map[string]any{"reason": "quota_stop", "pool": "pool-a", "pane_id": roleHeldPane, "owner_lane": "lane-a"}},
 	} {
-		body, err := json.Marshal(map[string]any{"kind": ev.kind, "payload": ev.payload, "created_at": base.Add(time.Duration(i) * time.Second)})
+		at := base.Add(time.Duration(i) * time.Second)
+		if restarted && ev.kind == "job.claim" {
+			ev.payload["agent_label"] = "test-job"
+			at = base.Add(-hubJobActiveMaxAge())
+		}
+		body, err := json.Marshal(map[string]any{"kind": ev.kind, "payload": ev.payload, "created_at": at})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -428,7 +447,7 @@ func TestPaneSweepFinalLossSettlesHubJob(t *testing.T) {
 		t.Fatal("the role was not held before relay")
 	}
 	client := &HubClient{}
-	for _, event := range scanHubRelayEvents(root) {
+	for _, event := range scanHubRelayEventsWithin(root, relayOutboxMaxAge()) {
 		if event.Kind != "job.lost" {
 			continue
 		}
