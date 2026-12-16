@@ -405,15 +405,6 @@ func TestPaneSweepFinalLossReviewEdges(t *testing.T) {
 			f.tasks["42"] = "merged"
 			f.store.records["j"]["state"] = "lost"
 		}, "task_merged", true},
-		{"shared record absent", func(f *paneSweepFixture, _ string) { delete(f.store.records, "j") }, "job_lost", true},
-		{"merged task already completed", func(f *paneSweepFixture, _ string) {
-			f.tasks["42"] = "merged"
-			f.store.records["j"]["state"] = "completed"
-		}, "task_merged", true},
-		{"shared record escalated", func(f *paneSweepFixture, pane string) {
-			f.store.records["j"]["state"] = "escalated"
-			putEvent(f.t, f.a, "j", "job.lane_registered", map[string]any{"hub_lane": "lane-j", "hub_lane_machine": f.a.machine(), "pane_id": pane})
-		}, "job_lost", true},
 		{"hub reassigned", func(f *paneSweepFixture, _ string) {
 			f.store.putErr = errJobReassigned
 		}, "job_lost", false},
@@ -443,9 +434,6 @@ func TestPaneSweepFinalLossReviewEdges(t *testing.T) {
 			if tc.name == "completed before close" {
 				role, task = "reviewer", ""
 			}
-			if tc.name == "shared record escalated" {
-				seedLedger(t, f.a, "j")
-			}
 			pane := f.job("j", role, task)
 			putEvent(t, f.a, "j", "job.lost", map[string]any{"pane_id": pane, "reason": "quota_stop", "pool": "pool-a"})
 			f.shut[pane] = true
@@ -472,19 +460,47 @@ func TestPaneSweepFinalLossReviewEdges(t *testing.T) {
 			}
 			f.endedSweep(61, time.Hour)
 			check(tc.reap, tc.final)
-			switch tc.name {
-			case "shared record absent":
-				// No shared record is necessary to publish a ledger loss.
-			case "merged task already completed":
-				if got := str(f.store.record(t, "j"), "state"); got != "completed" {
-					t.Fatalf("the shared record was changed to %q", got)
-				}
-			case "shared record escalated":
-				if got := str(f.store.record(t, "j"), "state"); got != "escalated" {
-					t.Fatalf("the shared record was changed to %q", got)
-				}
-				f.endedSweep(123, time.Hour)
+			if tc.final && str(f.store.record(t, "j"), "state") != "lost" {
+				t.Fatal("the shared job record was not marked lost")
+			}
+			if tc.name == "unconfirmed hk write" {
+				f.store.putErr = nil
+				f.endedSweep(62, time.Hour)
 				check("job_lost", true)
+			}
+		})
+	}
+}
+
+func TestPaneSweepCleansUpWithoutConfirmedSharedLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, taskState, reason string
+	}{
+		{"absent", "", "", "job_lost"},
+		{"completed", "completed", "", "job_lost"},
+		{"merged and completed", "completed", "merged", "task_merged"},
+		{"escalated", "escalated", "", "job_lost"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPaneSweepFixture(t)
+			seedLedger(t, f.a, "j")
+			pane := f.job("j", "implementer", "42")
+			putEvent(t, f.a, "j", "job.lost", map[string]any{"pane_id": pane, "reason": "quota_stop", "pool": "pool-a"})
+			putEvent(t, f.a, "j", "job.lane_registered", map[string]any{"hub_lane": "lane-j", "hub_lane_machine": f.a.machine(), "pane_id": pane})
+			f.shut[pane] = true
+			f.tasks["42"] = tc.taskState
+			if tc.state == "" {
+				delete(f.store.records, "j")
+			} else {
+				f.store.records["j"]["state"] = tc.state
+				if tc.state == "completed" {
+					// The shared done result committed before the local job.completed.
+					f.store.records["j"]["result"] = "committed result"
+				}
+			}
+
+			assertCleanup := func() {
+				t.Helper()
 				pools, err := f.a.ledger().QuotaPools(t.Context(), "j")
 				if err != nil || len(pools) != 0 {
 					t.Fatalf("quota not released: pools=%v err=%v", pools, err)
@@ -504,23 +520,33 @@ func TestPaneSweepFinalLossReviewEdges(t *testing.T) {
 				}
 				reaps := 0
 				for _, ev := range events {
+					if ev.Kind == "job.lost" && payloadBool(ev.Payload, "final") {
+						t.Fatal("the sweep published a final loss without a shared lost record")
+					}
 					if ev.Kind == "job.reaped" {
 						reaps++
+						if got := str(ev.Payload, "reason"); got != tc.reason {
+							t.Fatalf("reap reason=%q, want %q", got, tc.reason)
+						}
 					}
 				}
 				if reaps != 1 {
 					t.Fatalf("reaps=%d, want 1", reaps)
 				}
-			default:
-				if tc.final && str(f.store.record(t, "j"), "state") != "lost" {
-					t.Fatal("the shared job record was not marked lost")
+				record, err := f.store.Get(t.Context(), "j")
+				if tc.state == "" {
+					if !errors.Is(err, errJobNotFound) {
+						t.Fatalf("expected the shared record to remain absent, got record=%v err=%v", record, err)
+					}
+				} else if err != nil || str(record, "state") != tc.state ||
+					(tc.state == "completed" && str(record, "result") != "committed result") {
+					t.Fatalf("shared record changed: record=%v err=%v", record, err)
 				}
 			}
-			if tc.name == "unconfirmed hk write" {
-				f.store.putErr = nil
-				f.endedSweep(62, time.Hour)
-				check("job_lost", true)
-			}
+			f.endedSweep(61, time.Hour)
+			assertCleanup()
+			f.endedSweep(123, time.Hour)
+			assertCleanup()
 		})
 	}
 }

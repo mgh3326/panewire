@@ -1845,16 +1845,20 @@ func (a *App) settlePaneSweepFinalLoss(ctx context.Context, j Job, markErr error
 	}
 	rec, err := store.Get(ctx, j.ID)
 	if errors.Is(err, errJobNotFound) {
-		return a.recordPaneSweepFinalLoss(ctx, j)
+		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if jobRecordClaimable(str(rec, "state")) {
+	state := str(rec, "state")
+	if jobRecordClaimable(state) {
 		if markErr != nil {
 			return markErr
 		}
 		return errors.New("handoffkeep job loss is not confirmed")
+	}
+	if state != "lost" {
+		return nil
 	}
 	for _, field := range strings.Fields(str(rec, "end_reason")) {
 		key, successor, _ := strings.Cut(field, "=")
