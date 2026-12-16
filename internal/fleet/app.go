@@ -365,9 +365,17 @@ var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 func validID(s string) bool { return idPattern.MatchString(s) && s != "." && s != ".." }
 func (a *App) Run(ctx context.Context, args []string) error {
+	// The weekly count reads hk and writes nothing. It runs before the placement
+	// flush, which writes records to hk and the local spool (hk 9190).
+	if len(args) > 1 && args[0] == "split-reasons" && (args[1] == "--help" || args[1] == "-h") {
+		return a.help(args[0])
+	}
+	if len(args) > 0 && args[0] == "split-reasons" {
+		return a.splitReasonsCmd(ctx, args[1:])
+	}
 	a.flushPlacements()
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(a.Out, "Usage: panewire <spawn|done|escalate|escalate-author|restore|reap|prune|lanes-missing|hosts|profiles|find|name-sync|artifacts|simulate|plan|resolve|preflight> [options]")
+		fmt.Fprintln(a.Out, "Usage: panewire <spawn|done|escalate|escalate-author|restore|reap|prune|lanes-missing|hosts|profiles|find|name-sync|artifacts|simulate|plan|resolve|preflight|split-reasons> [options]")
 		return nil
 	}
 	if args[0] == "lead" {
@@ -445,8 +453,10 @@ func (a *App) help(cmd string) error {
 	switch cmd {
 	case "work":
 		fmt.Fprintln(a.Out, "Usage: panewire work TASK [spawn flags override task defaults]")
+	case "split-reasons":
+		fmt.Fprintln(a.Out, "Usage: panewire split-reasons [--since DURATION (default 168h)] [--json] (read-only: per hk project, the spawns bound to a task in the window, with the task's expected duration and latest split reason; docs/config.md, Split reason)")
 	case "spawn":
-		fmt.Fprintln(a.Out, "Usage: panewire spawn (-c CWD | --checkout-origin URL --checkout-commit SHA --checkout-ref REF) [-m PROFILE|auto] -p BRIEF|hk:doc/KEY -w WORKSPACE -l LABEL --t T0..T3 [--task ID|--parent-job JOB] [--effort E] [--role implementer|reviewer|consult] [--review-pass 1..9 (reviewer only)] [--lane L] [--parent L] [--owner L] [--job ID] [--host auto|local|NAME] [--tags a,b,c] [--exclude-host a,b] [--exclude-pool P,P] [--report PATH] [--owner-notify final|never] [-L live|mock] [--keep] [--job-dup-ok] [--task-hk-bypass] [--allow-escalation] [--override-reason TEXT] [--containment hk:ID] [--operator-request REF] [--requested-by NAME] [--purpose PURPOSE] [--report-relative PATH] [--checkout-exclude PATTERN]... [--checkout-include PATH]... [--expires DUR] [--dry-run] (--expires: the request time limit, 1m to 24h, default 6h implementer / 1h reviewer and consult; pins require --containment hk:ID or --operator-request REF; --checkout-* names the worktree for a hub spawn instead of -c)")
+		fmt.Fprintln(a.Out, "Usage: panewire spawn (-c CWD | --checkout-origin URL --checkout-commit SHA --checkout-ref REF) [-m PROFILE|auto] -p BRIEF|hk:doc/KEY -w WORKSPACE -l LABEL --t T0..T3 [--task ID|--parent-job JOB] [--effort E] [--role implementer|reviewer|consult] [--review-pass 1..9 (reviewer only)] [--lane L] [--parent L] [--owner L] [--job ID] [--host auto|local|NAME] [--tags a,b,c] [--exclude-host a,b] [--exclude-pool P,P] [--report PATH] [--owner-notify final|never] [-L live|mock] [--keep] [--job-dup-ok] [--task-hk-bypass] [--allow-escalation] [--override-reason TEXT] [--split-reason TEXT] [--containment hk:ID] [--operator-request REF] [--requested-by NAME] [--purpose PURPOSE] [--report-relative PATH] [--checkout-exclude PATTERN]... [--checkout-include PATH]... [--expires DUR] [--dry-run] (--expires: the request time limit, 1m to 24h, default 6h implementer / 1h reviewer and consult; pins require --containment hk:ID or --operator-request REF; --checkout-* names the worktree for a hub spawn instead of -c)")
 		fmt.Fprintln(a.Out, spawnStatusUsage)
 		fmt.Fprintln(a.Out, spawnWithdrawUsage)
 	case "done":
