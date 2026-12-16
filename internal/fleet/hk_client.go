@@ -443,6 +443,18 @@ func hkDocumentListBody(ctx context.Context, prefix string) ([]byte, error) {
 	})
 }
 
+// hkDocumentList lists the documents under prefix, up to limit, over hk HTTP.
+// Listed documents carry no body; the caller reads each one with
+// hkGetDocument. The prefix is a SQL LIKE pattern, so the caller checks each
+// key. The limit is 1 to 1000 (hk refuses any other value).
+func hkDocumentList(ctx context.Context, prefix string, limit int) ([]client.Document, error) {
+	c, err := newHKClient()
+	if err != nil {
+		return nil, err
+	}
+	return c.ListDocuments(ctx, prefix, limit)
+}
+
 // hkCommentTask appends a comment to the task over hk HTTP, as `handoffkeep
 // tasks comment ID --body` did, under the call bound. hk checks the body as
 // the CLI checked it before sending (non-empty, at most hk's comment limit,

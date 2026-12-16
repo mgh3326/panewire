@@ -377,6 +377,30 @@ reviewers off its own host on every spawn) is policy, not a containment.
 task ID of at most nine digits. It is recorded in `job.placement` and does
 not replace the existing `--override-reason` requirement.
 
+### Split reason (`--split-reason`, hk 9190)
+
+`panewire spawn` and `panewire work` take `--split-reason TEXT`: why the
+spawn's hk task cannot be split. The submitting host writes it before the hub
+request, into the hk document `spawn-split-reason/<task id>` (kind `note`, bound
+to the task). The document keeps the task's project and expected duration, each
+distinct reason once with the job that gave it, and one entry per spawn. The
+text is cut to 500 runes and never reaches the hub. Without `--task` nothing is
+recorded.
+
+An hk error on that write prints one stderr line,
+`split-reason not recorded for task <id>: <error>`, and the spawn goes on as it
+would without the flag. `--dry-run` writes nothing and prints
+`split-reason: would record for task <id>`.
+
+`panewire split-reasons [--since 168h] [--json]` is the weekly count. It reads
+hk only, lists per project the spawns inside the window, and for each task
+its expected duration and latest reason. A document that does not parse is
+listed as `unreadable: <key>`. An hk failure fails the command with the config
+exit status.
+
+The flag refuses nothing. Refusing a spawn by its task's expected duration
+comes with hk 9188, which builds on this record.
+
 ### Hub transport (`via = "hub"`)
 
 A host with `via = "hub"` is spawned through the panewire hub (`POST /v1/spawn`,

@@ -97,6 +97,7 @@ func (a *App) PlanSubmission(ctx context.Context, request Submission) (SpawnPlan
 // hub that predates plan requests, this machine plans and its receipt says so.
 // Either way the receipt is a plan: it measures nothing.
 func (a *App) previewSpawn(ctx context.Context, s Spawn) error {
+	a.previewSplitReason(s)
 	a.planOnly = true
 	if str(a.Config.Hub, "hub_url") == "" {
 		return a.Spawn(ctx, s)

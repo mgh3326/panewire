@@ -243,6 +243,7 @@ func (a *App) SubmitSpawn(ctx context.Context, s Spawn) error {
 	if err != nil {
 		return err
 	}
+	a.recordSplitReason(ctx, s)
 	accepted, err := submitter.Submit(ctx, request)
 	if err != nil {
 		return fail(ErrorCode(err), "spawn response is uncertain or refused; replay this same command and receipt request=%s: %v", request.RequestID, err)

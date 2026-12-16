@@ -213,7 +213,7 @@ func fleetDesignLaneClassifier(path string) func(string) bool {
 
 func fleetCommand(command string) bool {
 	switch command {
-	case "spawn", "work", "lead", "reap", "prune", "done", "escalate", "escalate-author", "restore", "hosts", "profiles", "find", "name-sync", "lanes-missing", "artifacts", "simulate", "plan", "resolve", "preflight", "_watch", "_spawn-stdin", "_artifact-inventory":
+	case "spawn", "work", "lead", "reap", "prune", "done", "escalate", "escalate-author", "restore", "hosts", "profiles", "find", "name-sync", "lanes-missing", "artifacts", "simulate", "plan", "resolve", "preflight", "split-reasons", "_watch", "_spawn-stdin", "_artifact-inventory":
 		return true
 	}
 	return false
