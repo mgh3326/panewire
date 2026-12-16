@@ -186,16 +186,15 @@ func TestGiveUpLeavesABusyPaneAlone(t *testing.T) {
 // job.lost frame from its node. The frame starts the replacement (the real relay
 // path, the relayed reason) and is a control event: the owner lane is not handed
 // a loss for a review the hub is carrying on. An implementer's announcement on a
-// node without close ops and the hand-over check (this fixture) is relayed to its
-// owner as before and starts no replacement: the legacy close has none of the
-// hand-over checks its worktree needs (dirty or unpushed work). A capable node's
-// implementer goes through the guarded hand-over (hub_quota_handover_t5780_test.go).
+// node without the hand-over capabilities gets a refusal in its owner lane.
+// A capable node's implementer goes through the guarded hand-over
+// (hub_quota_handover_t5780_test.go).
 func TestAnnouncedReviewerQuotaStopStartsTheReplacementAndIsNotRelayedToTheOwner(t *testing.T) {
 	for role, isReviewer := range map[string]bool{"reviewer": true, "implementer": false} {
 		t.Run(role, func(t *testing.T) {
 			f := newQuotaReplaceFixture(t, role, "mwr-12-p1")
 			event := relayedQuotaStop(f.job, "devin-free")
-			raw, err := json.Marshal(map[string]any{"job_id": f.job, "epoch": 1, "owner_lane": "parent", "reason": event.Reason, "pane_id": roleHeldPane})
+			raw, err := json.Marshal(map[string]any{"job_id": f.job, "epoch": 1, "owner_lane": "parent", "reason": event.Reason, "pane_id": roleHeldPane, "event_id": "ev-1"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -208,7 +207,18 @@ func TestAnnouncedReviewerQuotaStopStartsTheReplacementAndIsNotRelayedToTheOwner
 					t.Fatalf("first node command %q, want the pane probe", op)
 				}
 			} else {
-				time.Sleep(1200 * time.Millisecond) // proves nothing is sent to the node for an implementer
+				eventually(t, 3*time.Second, "mergewake receives the hand-over refusal", func() bool {
+					items, err := f.hub.inbox.store.list("mergewake", false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, item := range items {
+						if item.Event.EventID == poolStopNoticeID(f.job, "ev-1") {
+							return strings.Contains(item.Event.Text, "node_lacks_handover_capabilities: ")
+						}
+					}
+					return false
+				})
 				f.hub.mu.Lock()
 				sent := len(f.hub.nodeCommands)
 				f.hub.mu.Unlock()
@@ -225,7 +235,7 @@ func TestAnnouncedReviewerQuotaStopStartsTheReplacementAndIsNotRelayedToTheOwner
 				}
 				return relayed
 			})
-			if relayed == isReviewer {
+			if relayed {
 				t.Fatalf("job.lost relayed to the owner = %v for a %s", relayed, role)
 			}
 		})

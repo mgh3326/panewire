@@ -480,11 +480,7 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	if guarded {
 		// The job's lock is held through the hand-over: it serializes overlapping
 		// deliveries of one announcement.
-		switch h.handOverAnnouncedImplementer(ctx, machine, event, holder, prior, announced) {
-		case quotaStopSettled:
-			return "", false
-		case quotaStopFiled:
-			retry = true // the ordinary relay owns the receipt
+		if h.handOverAnnouncedImplementer(ctx, machine, event, holder, prior) == quotaStopSettled {
 			return "", false
 		}
 		return retryLater("handover_pending")

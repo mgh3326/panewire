@@ -323,6 +323,11 @@ func (h *HubServer) stopHandedOverFailed(ctx context.Context, job string, exhaus
 			continue
 		}
 		if row.Data.Kind == poolActionKindRefusal {
+			// A capability refusal has no node attempt to match. Its identity is
+			// the producer event, including when the stop has no sequence.
+			if strings.HasPrefix(handover.Reason, quotaHandoverCapabilityRefusal) && handover.StopEvent != exhaustion.StopEvent {
+				continue
+			}
 			// Refusal rows written before hk 7367 did not carry account, reset
 			// or attempt. Missing values on those rows are unspecified, while a
 			// new row marked AttemptUnavailable only matches another unknown.

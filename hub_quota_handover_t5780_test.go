@@ -363,29 +363,71 @@ func TestAnnouncedStopResendFindsItsOutcomeBeforeProbing_t5780(t *testing.T) {
 }
 
 // hk 5780 review: the plain-loss fallback is not a control outcome. Its receipt is
-// the ordinary relay's, so the worker never acknowledges it as settled: a relay
-// that could not persist must not retire the node's outbox row. That covers a job
-// the hub never spawned, a role it does not carry on, a node that cannot close at
-// the stop's sequence, and a stop that names no sequence.
+// the ordinary relay's, so the worker never acknowledges an unknown job's stop
+// as settled: a relay that could not persist must not retire the node's outbox row.
 func TestAnnouncedStopFiledAsALossIsNotAcknowledgedAsSettled_t5780(t *testing.T) {
-	const job = "pw-fallback-5780"
-	f := announcedFixture(t, job)
+	f := announcedFixture(t, "pw-fallback-5780")
 	if settled, filed := deliver(t, f, stopEvent("never-spawned", "ev-1"), nil); settled != 0 || filed != 1 {
 		t.Fatalf("a job the hub never spawned: settled=%d filed=%d", settled, filed)
 	}
-	noSeq := stopEvent(job, "ev-2")
-	noSeq.Reason = "quota_stop pool=claude reset_at=2026-11-19T05:59:11Z"
-	if settled, filed := deliver(t, f, noSeq, nil); settled != 0 || filed != 1 {
-		t.Fatalf("a stop that names no sequence: settled=%d filed=%d", settled, filed)
-	}
-	f.hub.mu.Lock()
-	delete(f.hub.nodes["machine-a"].capabilities, hubCapabilityCloseOpStopSeq)
-	f.hub.mu.Unlock()
-	if settled, filed := deliver(t, f, stopEvent(job, "ev-3"), nil); settled != 0 || filed != 1 {
-		t.Fatalf("a node that cannot fence the close: settled=%d filed=%d", settled, filed)
-	}
-	if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), job); len(rows) != 0 {
-		t.Fatalf("a hand-over was queued for a stop it could not fence: %+v", rows)
+}
+
+func TestAnnouncedQuotaStopWithoutHandoverCapabilitiesNotifiesOwner(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		missing []string
+		reason  string
+		want    string
+	}{
+		{name: "close ops", missing: []string{hubCapabilityCloseOps}, want: hubCapabilityCloseOps},
+		{name: "stop sequence capability", missing: []string{hubCapabilityCloseOpStopSeq}, want: hubCapabilityCloseOpStopSeq},
+		{
+			name:    "unfenced stop without handover check",
+			missing: []string{hubCapabilityHandoverCheck},
+			reason:  "quota_stop pool=claude reset_at=2026-11-19T05:59:11Z",
+			want:    hubCapabilityHandoverCheck + ", stop_seq_unfenced",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const job = "pw-unavailable-handover-9223"
+			f := announcedFixture(t, job)
+			f.hub.mu.Lock()
+			for _, capability := range tc.missing {
+				delete(f.hub.nodes["machine-a"].capabilities, capability)
+			}
+			f.hub.mu.Unlock()
+			event := stopEvent(job, "ev-1")
+			event.OwnerLane = ""
+			if tc.reason != "" {
+				event.Reason = tc.reason
+			}
+			why := "node_lacks_handover_capabilities: " + tc.want
+			for _, delivery := range []string{"first delivery", "resend"} {
+				settled, filed := deliver(t, f, event, nil)
+				lines := ownerLines(t, f.hub, "pool-exhausted:")
+				if len(lines) != 1 || !strings.Contains(lines[0], why) {
+					t.Fatalf("%s: owner decisions=%q, want exactly one naming %s", delivery, lines, why)
+				}
+				if settled != 1 || filed != 0 {
+					t.Fatalf("%s: settled=%d filed=%d, want settled without a loss relay", delivery, settled, filed)
+				}
+				rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), job)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(rows) != 1 || rows[0].Phase != poolActionDone || rows[0].Data.Kind != poolActionKindRefusal ||
+					rows[0].Data.Handover == nil || rows[0].Data.Handover.StopEvent != event.EventID || rows[0].Data.Handover.Reason != why {
+					t.Fatalf("%s: pool actions=%+v, want exactly one final refusal for %s", delivery, rows, event.EventID)
+				}
+			}
+			// A second producer event can carry the same sequence or no sequence.
+			event.EventID = "ev-2"
+			settled, filed := deliver(t, f, event, nil)
+			if lines := ownerLines(t, f.hub, "pool-exhausted:"); len(lines) != 2 || settled != 1 || filed != 0 {
+				t.Fatalf("second stop: owner decisions=%q settled=%d filed=%d, want a new decision without a loss relay", lines, settled, filed)
+			}
+
+		})
 	}
 }
 
@@ -555,7 +597,7 @@ func TestOverlappingDeliveriesOfOneAnnouncementAreSerialized_t5780(t *testing.T)
 
 // hk 5780 review: a node that is not connected says nothing about what it can do.
 // A capable node's stop that reaches the worker across a disconnect stays with its
-// node; it is filed as a loss only for a node connected without the capability.
+// node until it reconnects.
 func TestAnnouncedStopAcrossADisconnectIsNotFiledAsALoss_t5780(t *testing.T) {
 	const job = "pw-disconnect-5780"
 	f := announcedFixture(t, job)
@@ -569,6 +611,9 @@ func TestAnnouncedStopAcrossADisconnectIsNotFiledAsALoss_t5780(t *testing.T) {
 	f.hub.mu.Unlock()
 	if settled != 0 || filed != 0 {
 		t.Fatalf("across a disconnect: settled=%d filed=%d, want the stop left with its node", settled, filed)
+	}
+	if lines := ownerLines(t, f.hub, "pool-exhausted:"); len(lines) != 0 {
+		t.Fatalf("across a disconnect: owner decisions=%q, want none", lines)
 	}
 }
 
