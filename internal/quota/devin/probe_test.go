@@ -140,6 +140,8 @@ func panelOnEnter(panel string) func(string, *fakeTerminal) {
 		case "\r":
 			if sawUsage {
 				f.emit(panel)
+				// A second read means the first chunk has reached the probe queue.
+				f.emit("")
 			}
 		}
 	}
@@ -158,8 +160,13 @@ type probeRun struct {
 // 35 s shows as elapsed >= 35 s.
 func runProbe(t *testing.T, boot string, script func(string, *fakeTerminal)) probeRun {
 	t.Helper()
-	clock := newFakeClock()
+	return runProbeWithClock(t, newFakeClock(), boot, script)
+}
+
+func runProbeWithClock(t *testing.T, clock *fakeClock, boot string, script func(string, *fakeTerminal)) probeRun {
+	t.Helper()
 	term := newFakeTerminal(script)
+	t.Cleanup(func() { _ = term.Close() })
 	cfg := config(nil, nil)
 	cfg.Clock = clock
 	result := make(chan probeRun, 1)
