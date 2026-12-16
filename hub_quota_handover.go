@@ -2,6 +2,8 @@ package panewire
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"strings"
 	"time"
@@ -64,6 +66,10 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 	}
 	exhaustion := poolExhaustion{Cause: poolCauseQuotaStop, StopSeq: stopSeq, StopEvent: event.EventID}
 	if len(missing) != 0 {
+		exhaustion.StopEvent = quotaCapabilityStopEventID(event)
+		if pool, _ := quotaStopReasonFields(event.Reason); spawnargs.ValuePattern.MatchString(pool) {
+			exhaustion.Pool = pool
+		}
 		why := quotaHandoverCapabilityRefusal + strings.Join(missing, ", ")
 		result := h.refuseAnnouncedHandover(ctx, exhaustion, holder, role, why)
 		if result.acted() || result.why == handedOverStopWhy {
@@ -185,6 +191,16 @@ func (h *HubServer) handoverRowOwns(ctx context.Context, job, stopEvent string) 
 	return false
 }
 
+// quotaCapabilityStopEventID gives an ID-less producer the same refusal
+// identity on each delivery without changing the wire receipt or relay key.
+func quotaCapabilityStopEventID(event hubJobEventPayload) string {
+	if event.EventID != "" {
+		return event.EventID
+	}
+	sum := sha256.Sum256([]byte(relayEventDedupeKey("job.lost", event)))
+	return "legacy-quota-stop:" + hex.EncodeToString(sum[:])
+}
+
 // savedStopOutcome resolves the durable outcome of an announcement (its producer
 // event id) before anything about the node or its capabilities is consulted: a
 // stop that has its hand-over row or its stored refusal never takes a fallback
@@ -193,16 +209,14 @@ func (h *HubServer) handoverRowOwns(ctx context.Context, job, stopEvent string) 
 // same idempotent notice) before the receipt. found is false for a stop with no
 // saved outcome. The caller holds the job's lock.
 func (h *HubServer) savedStopOutcome(ctx context.Context, event hubJobEventPayload) (outcome quotaStopOutcome, found bool) {
-	if event.EventID == "" {
-		return quotaStopRetry, false
-	}
+	stopEvent := quotaCapabilityStopEventID(event)
 	rows, err := h.inbox.store.poolActionsOf(ctx, event.JobID)
 	if err != nil {
 		return quotaStopRetry, true
 	}
 	for _, row := range rows {
 		handover := row.Data.Handover
-		if handover == nil || handover.StopEvent != event.EventID {
+		if handover == nil || handover.StopEvent != stopEvent {
 			continue
 		}
 		switch row.Data.Kind {
@@ -211,7 +225,7 @@ func (h *HubServer) savedStopOutcome(ctx context.Context, event hubJobEventPaylo
 		case poolActionKindRefusal:
 			task := hubSpawnTask{Job: event.JobID, Owner: row.Data.Owner}
 			exhaustion := poolExhaustion{Pool: handover.Pool, Cause: handover.Cause, StopSeq: handover.StopSeq, StopEvent: handover.StopEvent}
-			if result := h.notifyPoolExhaustedAs(ctx, exhaustion, task, "implementer", handover.Reason, poolStopNoticeID(event.JobID, event.EventID)); result.acted() {
+			if result := h.notifyPoolExhaustedAs(ctx, exhaustion, task, "implementer", handover.Reason, poolStopNoticeID(event.JobID, stopEvent)); result.acted() {
 				return quotaStopSettled, true
 			}
 			return quotaStopRetry, true

@@ -998,3 +998,76 @@ func TestQuotaStopGuardedWeeklyDevinHandOverExcludesCatalogPool(t *testing.T) {
 		})
 	}
 }
+
+func TestAnnouncedQuotaStopCapabilityRefusalSurvivesOwnerNotifyFinal(t *testing.T) {
+	const job = "pw-final-only-9223"
+	f := newQuotaReplaceFixtureWith(t, "implementer", job, func(request *fleet.Submission) {
+		request.Args = append(request.Args, fleet.OwnerNotifyArg, fleet.OwnerNotifyFinal)
+	})
+	event := stopEvent(job, "ev-final")
+	event.OwnerLane = ""
+	for _, delivery := range []string{"first delivery", "resend"} {
+		settled, filed := deliver(t, f, event, nil)
+		items, err := f.hub.inbox.store.list("parent", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(items) != 1 || items[0].Event.NotifyType != "decision" ||
+			!strings.Contains(items[0].Event.Text, hubCapabilityCloseOps) || settled != 1 || filed != 0 {
+			t.Fatalf("%s: owner inbox=%+v settled=%d filed=%d, want one actionable capability refusal", delivery, items, settled, filed)
+		}
+	}
+}
+
+func TestAnnouncedQuotaStopLegacyCapabilityRefusalHasItsOwnIdentity(t *testing.T) {
+	const job = "pw-legacy-stop-9223"
+	f := newQuotaReplaceFixture(t, "implementer", job)
+	sweep := poolExhaustion{Pool: "claude", Cause: poolCauseQuotaStop}
+	if result := f.hub.notifyPoolExhaustedAs(t.Context(), sweep, f.holder, "implementer", "", poolStopNoticeID(job, "")); !result.acted() {
+		t.Fatalf("could not seed the sweep notice: %+v", result)
+	}
+	event := stopEvent(job, "")
+	for _, delivery := range []string{"first delivery", "resend"} {
+		settled, filed := deliver(t, f, event, nil)
+		lines := ownerLines(t, f.hub, "pool-exhausted:")
+		rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), job)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(lines) != 2 || len(rows) != 1 || rows[0].Data.Handover == nil || rows[0].Data.Handover.StopEvent == "" ||
+			rows[0].Data.Kind != poolActionKindRefusal || settled != 1 || filed != 0 {
+			t.Fatalf("%s: owner notices=%q actions=%+v settled=%d filed=%d, want a separate durable refusal", delivery, lines, rows, settled, filed)
+		}
+	}
+}
+
+func TestAnnouncedQuotaStopCapabilityNoticeRequiresVerifyingTheStop(t *testing.T) {
+	for _, pool := range []string{"claude", ""} {
+		t.Run("pool="+pool, func(t *testing.T) {
+			const job = "pw-unverified-stop-9223"
+			f := newQuotaReplaceFixture(t, "implementer", job)
+			event := stopEvent(job, "ev-verify")
+			if pool == "" {
+				event.Reason = "quota_stop seq=7"
+			}
+			deliver(t, f, event, nil)
+			lines := ownerLines(t, f.hub, "pool-exhausted:")
+			if len(lines) != 1 || !strings.Contains(lines[0], "Verify the job is still stopped before closing it") ||
+				strings.Contains(lines[0], "panewire job close") {
+				t.Fatalf("owner notices=%q, want a verification requirement without a close command", lines)
+			}
+			want := "Quota stop reported for job " + job
+			if pool != "" {
+				want += " in pool " + pool
+			}
+			rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), job)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(lines[0], want+".") || len(rows) != 1 ||
+				rows[0].Data.Handover == nil || rows[0].Data.Handover.Pool != pool {
+				t.Fatalf("owner notices=%q actions=%+v, want %q and stored pool %q", lines, rows, want, pool)
+			}
+		})
+	}
+}
