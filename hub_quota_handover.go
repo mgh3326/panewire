@@ -2,7 +2,10 @@ package panewire
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/mgh3326/panewire/internal/fleet"
@@ -30,42 +33,50 @@ const (
 	// quotaStopSettled: the stop has a durable outcome of its own (the hand-over
 	// row, the owner's decision, or nothing left to hand over): the node may drop it.
 	quotaStopSettled
-	// quotaStopFiled: the stop was handed to the ordinary loss relay, which owns
-	// its receipt; it is not acknowledged as a control event (hk 5780 review).
-	quotaStopFiled
 )
+
+const quotaHandoverCapabilityRefusal = "node_lacks_handover_capabilities: "
 
 // handOverAnnouncedImplementer routes the stop the node announced for holder, an
 // implementer the hub spawned on machine. The caller holds the job's pool-action
 // lock for the whole call, so overlapping deliveries of one announcement are
 // serialized: the second finds the first's row or refusal (hk 5780 review).
 //
-// A connected node that cannot close a pane at the stop's own sequence (no
-// pane_close_op_stop_seq_v1, or a stop that names none) cannot prove the pane is
-// still the stopped one, and its stop is filed as a loss as it was before hk
-// 5780; so is one without the hand-over capabilities. A node that is not
-// connected says nothing about what it can do: the stop stays with it.
-func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine string, event hubJobEventPayload, holder hubSpawnTask, prior fleet.Spawn, announced *quotaAnnouncement) quotaStopOutcome {
+// A connected node without the capabilities or sequence to fence the hand-over
+// gets a refusal and an owner decision. A disconnected node keeps the stop.
+func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine string, event hubJobEventPayload, holder hubSpawnTask, prior fleet.Spawn) quotaStopOutcome {
 	const role = "implementer"
 	if h.spawnGrantDrain || h.spawnRollbackDrain || h.inbox.store.spawnFrozen {
 		// No successor may be created while grant rows drain (hk 4661).
 		return quotaStopRetry
 	}
 	stopSeq, fenced := quotaStopSeq(event.Reason)
-	capable := fenced
+	var missing []string
 	for _, capability := range []string{hubCapabilityCloseOps, hubCapabilityHandoverCheck, hubCapabilityCloseOpStopSeq} {
 		connected, has := h.nodeCapability(machine, capability)
 		if !connected {
 			return quotaStopRetry
 		}
-		capable = capable && has
+		if !has {
+			missing = append(missing, capability)
+		}
 	}
-	if !capable {
-		h.logger.Info("quota-stop hand-over needs a node with close ops, the hand-over check and a stop-sequence fence", "job", event.JobID, "node", machine, "fenced", fenced)
-		announced.fileLoss(ctx)
-		return quotaStopFiled
+	if !fenced {
+		missing = append(missing, "stop_seq_unfenced")
 	}
 	exhaustion := poolExhaustion{Cause: poolCauseQuotaStop, StopSeq: stopSeq, StopEvent: event.EventID}
+	if len(missing) != 0 {
+		exhaustion.StopEvent = quotaCapabilityStopEventID(event)
+		if pool, _ := quotaStopReasonFields(event.Reason); spawnargs.ValuePattern.MatchString(pool) {
+			exhaustion.Pool = pool
+		}
+		why := quotaHandoverCapabilityRefusal + strings.Join(missing, ", ")
+		result := h.refuseAnnouncedHandover(ctx, exhaustion, holder, role, why)
+		if result.acted() || result.why == handedOverStopWhy {
+			return quotaStopSettled
+		}
+		return quotaStopRetry
+	}
 	app, err := h.newSpawnApp(io.Discard, io.Discard)
 	if err != nil {
 		return quotaStopRetry
@@ -180,6 +191,16 @@ func (h *HubServer) handoverRowOwns(ctx context.Context, job, stopEvent string) 
 	return false
 }
 
+// quotaCapabilityStopEventID gives an ID-less producer the same refusal
+// identity on each delivery without changing the wire receipt or relay key.
+func quotaCapabilityStopEventID(event hubJobEventPayload) string {
+	if event.EventID != "" {
+		return event.EventID
+	}
+	sum := sha256.Sum256([]byte(relayEventDedupeKey("job.lost", event)))
+	return "legacy-quota-stop:" + hex.EncodeToString(sum[:])
+}
+
 // savedStopOutcome resolves the durable outcome of an announcement (its producer
 // event id) before anything about the node or its capabilities is consulted: a
 // stop that has its hand-over row or its stored refusal never takes a fallback
@@ -188,16 +209,14 @@ func (h *HubServer) handoverRowOwns(ctx context.Context, job, stopEvent string) 
 // same idempotent notice) before the receipt. found is false for a stop with no
 // saved outcome. The caller holds the job's lock.
 func (h *HubServer) savedStopOutcome(ctx context.Context, event hubJobEventPayload) (outcome quotaStopOutcome, found bool) {
-	if event.EventID == "" {
-		return quotaStopRetry, false
-	}
+	stopEvent := quotaCapabilityStopEventID(event)
 	rows, err := h.inbox.store.poolActionsOf(ctx, event.JobID)
 	if err != nil {
 		return quotaStopRetry, true
 	}
 	for _, row := range rows {
 		handover := row.Data.Handover
-		if handover == nil || handover.StopEvent != event.EventID {
+		if handover == nil || handover.StopEvent != stopEvent {
 			continue
 		}
 		switch row.Data.Kind {
@@ -206,7 +225,7 @@ func (h *HubServer) savedStopOutcome(ctx context.Context, event hubJobEventPaylo
 		case poolActionKindRefusal:
 			task := hubSpawnTask{Job: event.JobID, Owner: row.Data.Owner}
 			exhaustion := poolExhaustion{Pool: handover.Pool, Cause: handover.Cause, StopSeq: handover.StopSeq, StopEvent: handover.StopEvent}
-			if result := h.notifyPoolExhaustedAs(ctx, exhaustion, task, "implementer", handover.Reason, poolStopNoticeID(event.JobID, event.EventID)); result.acted() {
+			if result := h.notifyPoolExhaustedAs(ctx, exhaustion, task, "implementer", handover.Reason, poolStopNoticeID(event.JobID, stopEvent)); result.acted() {
 				return quotaStopSettled, true
 			}
 			return quotaStopRetry, true

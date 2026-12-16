@@ -323,6 +323,11 @@ func (h *HubServer) stopHandedOverFailed(ctx context.Context, job string, exhaus
 			continue
 		}
 		if row.Data.Kind == poolActionKindRefusal {
+			// savedStopOutcome matches capability refusals by event identity.
+			// They carry no evidence that a hand-over was tried for this attempt.
+			if strings.HasPrefix(handover.Reason, quotaHandoverCapabilityRefusal) {
+				continue
+			}
 			// Refusal rows written before hk 7367 did not carry account, reset
 			// or attempt. Missing values on those rows are unspecified, while a
 			// new row marked AttemptUnavailable only matches another unknown.
@@ -400,10 +405,12 @@ func poolStopNoticeID(job, stopEvent string) string {
 // idempotently until it is owned.
 func (h *HubServer) refuseAnnouncedHandover(ctx context.Context, exhaustion poolExhaustion, task hubSpawnTask, role, why string) poolJobResult {
 	if exhaustion.StopEvent != "" {
-		if failed, err := h.stopHandedOverFailed(ctx, task.Job, exhaustion); err != nil {
-			return poolJobSkip(role, "store_unavailable")
-		} else if failed {
-			return poolJobSkip(role, handedOverStopWhy)
+		if !strings.HasPrefix(why, quotaHandoverCapabilityRefusal) {
+			if failed, err := h.stopHandedOverFailed(ctx, task.Job, exhaustion); err != nil {
+				return poolJobSkip(role, "store_unavailable")
+			} else if failed {
+				return poolJobSkip(role, handedOverStopWhy)
+			}
 		}
 		id, err := fleet.NewRequestID()
 		if err != nil {
@@ -437,12 +444,30 @@ func poolNoticeOwner(task hubSpawnTask) string {
 // notifyPoolExhaustedAs is notifyPoolExhausted with the notice's event id: one
 // per job for the sweep, one per announced stop for a screen stop (hk 5780).
 func (h *HubServer) notifyPoolExhaustedAs(ctx context.Context, exhaustion poolExhaustion, task hubSpawnTask, role, why, eventID string) poolJobResult {
-	owner := poolNoticeOwner(task)
-	text := poolExhaustionText(exhaustion, task.Job)
-	if why != "" {
-		text += " (reason: " + why + ")"
+	event := hubJobEventPayload{EventID: eventID, Host: "hub", Epoch: 1}
+	var text string
+	if strings.HasPrefix(why, quotaHandoverCapabilityRefusal) {
+		event.OwnerLane = task.Owner
+		event.quotaRefusalJob = task.Job
+		// The hub cannot verify the pane is still at the reported stop.
+		event.NotifyType = "decision"
+		text = "Quota stop reported for job " + task.Job
+		if exhaustion.Pool != "" {
+			text += " in pool " + exhaustion.Pool
+		}
+		text += ". Hand-over refused (" + why + "). Verify the job is still stopped before closing it."
+	} else {
+		event.OwnerLane = poolNoticeOwner(task)
+		event.NotifyType = "info"
+		event.Notice = ownerNoticeFor(task.Job, "pool_exhausted", false)
+		text = poolExhaustionText(exhaustion, task.Job)
+		if why != "" {
+			text += " (reason: " + why + ")"
+		}
 	}
-	result := h.relayLaneEventContext(ctx, hubJobEventPayload{EventID: eventID, JobID: laneEventTransportID(owner, eventID), OwnerLane: owner, NotifyType: "info", Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1, Notice: ownerNoticeFor(task.Job, "pool_exhausted", false)}, nil)
+	event.JobID = laneEventTransportID(event.OwnerLane, eventID)
+	event.Text = utf8PrefixWithin(text, laneEventTextLimit)
+	result := h.relayLaneEventContext(ctx, event, nil)
 	if result.ID == 0 || result.PersistFailed {
 		return poolJobSkip(role, "owner_not_notified")
 	}

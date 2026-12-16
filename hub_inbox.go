@@ -335,12 +335,15 @@ func (h *HubServer) receiveInbox(kind string, event *hubJobEventPayload, sender 
 	}
 	item, err := h.inbox.store.putFrom(senderID, relayEventDedupeKey(kind, *event), lane, kind, class, *event, h.now().UTC(), deadline, window, hold)
 	if err != nil {
-		if class == "interrupt" {
+		if class == "interrupt" && event.quotaRefusalJob == "" {
 			event.DeliveryClass = class
 			h.logger.Error("interrupt inbox persistence failed; continuing relay delivery", "kind", kind, "lane", lane)
 			return result, false
 		}
 		h.logger.Error("inbox persistence failed; event remains unacknowledged", "kind", kind, "lane", lane)
+		return relayLaneEventResult{PersistFailed: true}, true
+	}
+	if event.quotaRefusalJob != "" && (item.Event.NotifyType != "decision" || item.Event.Text != event.Text || item.SupersededAt != 0) {
 		return relayLaneEventResult{PersistFailed: true}, true
 	}
 	// The inbox row holds the whole event; the typed head points at it.

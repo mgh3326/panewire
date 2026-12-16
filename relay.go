@@ -345,7 +345,11 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 		}
 		h.mu.Unlock()
 	}
-	if result, handled := h.receiveInbox("lane.event", &event, sender, hubAgentMachineID(sender), false, ctx); handled {
+	result, handled := h.receiveInbox("lane.event", &event, sender, hubAgentMachineID(sender), false, ctx)
+	if event.quotaRefusalJob != "" && event.inboxID == 0 {
+		return relayLaneEventResult{PersistFailed: true}
+	}
+	if handled {
 		if !result.PersistFailed {
 			h.noteInboxUndeliverable(ctx, event, sender)
 		}
