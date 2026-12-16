@@ -405,7 +405,18 @@ func TestPaneSweepFinalLossReviewEdges(t *testing.T) {
 			f.tasks["42"] = "merged"
 			f.store.records["j"]["state"] = "lost"
 		}, "task_merged", true},
-		{"shared record absent", func(f *paneSweepFixture, _ string) { delete(f.store.records, "j") }, "job_lost", false},
+		{"shared record absent", func(f *paneSweepFixture, _ string) { delete(f.store.records, "j") }, "job_lost", true},
+		{"merged task already completed", func(f *paneSweepFixture, _ string) {
+			f.tasks["42"] = "merged"
+			f.store.records["j"]["state"] = "completed"
+		}, "task_merged", true},
+		{"shared record escalated", func(f *paneSweepFixture, pane string) {
+			f.store.records["j"]["state"] = "escalated"
+			putEvent(f.t, f.a, "j", "job.lane_registered", map[string]any{"hub_lane": "lane-j", "hub_lane_machine": f.a.machine(), "pane_id": pane})
+		}, "job_lost", true},
+		{"hub reassigned", func(f *paneSweepFixture, _ string) {
+			f.store.putErr = errJobReassigned
+		}, "job_lost", false},
 		{"reused label", func(f *paneSweepFixture, pane string) {
 			f.status["p-other"], f.names["p-other"], f.sessions["p-other"] = "working", f.names[pane], `{"value":"other"}`
 		}, "job_lost", true},
@@ -431,6 +442,9 @@ func TestPaneSweepFinalLossReviewEdges(t *testing.T) {
 			role, task := "implementer", "42"
 			if tc.name == "completed before close" {
 				role, task = "reviewer", ""
+			}
+			if tc.name == "shared record escalated" {
+				seedLedger(t, f.a, "j")
 			}
 			pane := f.job("j", role, task)
 			putEvent(t, f.a, "j", "job.lost", map[string]any{"pane_id": pane, "reason": "quota_stop", "pool": "pool-a"})
@@ -458,8 +472,49 @@ func TestPaneSweepFinalLossReviewEdges(t *testing.T) {
 			}
 			f.endedSweep(61, time.Hour)
 			check(tc.reap, tc.final)
-			if tc.final && str(f.store.record(t, "j"), "state") != "lost" {
-				t.Fatal("the shared job record was not marked lost")
+			switch tc.name {
+			case "shared record absent":
+				// No shared record is necessary to publish a ledger loss.
+			case "merged task already completed":
+				if got := str(f.store.record(t, "j"), "state"); got != "completed" {
+					t.Fatalf("the shared record was changed to %q", got)
+				}
+			case "shared record escalated":
+				if got := str(f.store.record(t, "j"), "state"); got != "escalated" {
+					t.Fatalf("the shared record was changed to %q", got)
+				}
+				f.endedSweep(123, time.Hour)
+				check("job_lost", true)
+				pools, err := f.a.ledger().QuotaPools(t.Context(), "j")
+				if err != nil || len(pools) != 0 {
+					t.Fatalf("quota not released: pools=%v err=%v", pools, err)
+				}
+				removals := 0
+				for _, cmd := range f.runner.Calls {
+					if cmd.Name == "panewire" && strings.HasPrefix(strings.Join(cmd.Args, " "), "lanes rm lane-j ") {
+						removals++
+					}
+				}
+				if removals != 1 {
+					t.Fatalf("lane removals=%d, want 1", removals)
+				}
+				events, err := f.a.events("j")
+				if err != nil {
+					t.Fatal(err)
+				}
+				reaps := 0
+				for _, ev := range events {
+					if ev.Kind == "job.reaped" {
+						reaps++
+					}
+				}
+				if reaps != 1 {
+					t.Fatalf("reaps=%d, want 1", reaps)
+				}
+			default:
+				if tc.final && str(f.store.record(t, "j"), "state") != "lost" {
+					t.Fatal("the shared job record was not marked lost")
+				}
 			}
 			if tc.name == "unconfirmed hk write" {
 				f.store.putErr = nil

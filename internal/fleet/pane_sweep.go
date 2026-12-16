@@ -1831,34 +1831,33 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 // settlePaneSweepFinalLoss confirms the shared job record before asking the
 // hub to settle it. The hub uses finality to release the task role.
 func (a *App) settlePaneSweepFinalLoss(ctx context.Context, j Job, markErr error) error {
+	if errors.Is(markErr, errJobReassigned) {
+		return nil
+	}
 	store, err := a.jobStore()
 	if err != nil {
 		return err
 	}
 	rec, err := store.Get(ctx, j.ID)
 	if errors.Is(err, errJobNotFound) {
-		return nil
+		return a.recordPaneSweepFinalLoss(ctx, j)
 	}
 	if err != nil {
 		return err
 	}
-	switch str(rec, "state") {
-	case "lost":
-		for _, field := range strings.Fields(str(rec, "end_reason")) {
-			key, successor, _ := strings.Cut(field, "=")
-			if successor != "" && (key == "replaced_by" || key == "handed_over_to") {
-				return nil
-			}
-		}
-		return a.recordPaneSweepFinalLoss(ctx, j)
-	case "completed":
-		return nil
-	default:
+	if jobRecordClaimable(str(rec, "state")) {
 		if markErr != nil {
 			return markErr
 		}
 		return errors.New("handoffkeep job loss is not confirmed")
 	}
+	for _, field := range strings.Fields(str(rec, "end_reason")) {
+		key, successor, _ := strings.Cut(field, "=")
+		if successor != "" && (key == "replaced_by" || key == "handed_over_to") {
+			return nil
+		}
+	}
+	return a.recordPaneSweepFinalLoss(ctx, j)
 }
 
 // recordPaneSweepFinalLoss publishes the loss through the node's ledger
@@ -2032,6 +2031,10 @@ func (a *App) writeLocalPaneScreen(job string, screen []byte) error {
 	return durable.ReplaceFileAtomicallyInRoot(root, PaneScreenFile, screen, 0600)
 }
 
+func jobRecordClaimable(state string) bool {
+	return state == "claimed" || state == "spawned"
+}
+
 // markSweptJob writes the end state to the hk record of a job that never
 // reported done: completed for a completed task, lost for a canceled one.
 // A record that is already completed, escalated or lost, that hk does not
@@ -2053,7 +2056,7 @@ func (a *App) markSweptJob(ctx context.Context, j Job, endState string) error {
 		a.jobRecordFailed(ctx, j.ID, endState, err)
 		return err
 	}
-	if state := str(rec, "state"); state != "claimed" && state != "spawned" {
+	if !jobRecordClaimable(str(rec, "state")) {
 		return nil
 	}
 	if a.hubReassigned(j) {
