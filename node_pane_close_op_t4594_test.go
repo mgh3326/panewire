@@ -55,20 +55,30 @@ func closeOpNode(t *testing.T, inbox string, fake *nodeFakeHerdr) *HubClient {
 // reaches the developer's arbiter state or starts a process. The end lock is
 // the real one.
 type fakeHubClose struct {
-	watcher  fleet.HubCloseWatcher
-	notReady bool
-	intents  []fleet.HubCloseIntent
-	cancels  []string
-	acks     []string
-	settled  []string
-	state    fleet.HubCloseState
-	record   func(job string, in fleet.HubCloseIntent) error
+	watcher         fleet.HubCloseWatcher
+	notReady        bool
+	readinessReason string
+	intents         []fleet.HubCloseIntent
+	cancels         []string
+	acks            []string
+	settled         []string
+	state           fleet.HubCloseState
+	record          func(job string, in fleet.HubCloseIntent) error
 }
 
 func (f *fakeHubClose) LockEnd(ctx context.Context, dir string) (func(), error) {
 	return fleet.LockJobEndContext(ctx, dir)
 }
-func (f *fakeHubClose) CloseOpsReady(context.Context) bool     { return !f.notReady }
+func (f *fakeHubClose) CloseOpsReady(context.Context) bool { return !f.notReady }
+func (f *fakeHubClose) CloseOpsReadiness(context.Context) (bool, string) {
+	if f.notReady {
+		if f.readinessReason != "" {
+			return false, f.readinessReason
+		}
+		return false, "not_recovered"
+	}
+	return true, ""
+}
 func (f *fakeHubClose) SyncEvents(job *os.Root) error          { return syncNodeCloseEvents(job) }
 func (f *fakeHubClose) Fence(dir string) (func(), bool, error) { return fleet.FenceWatchers(dir) }
 func (f *fakeHubClose) Watcher(string) (fleet.HubCloseWatcher, error) {

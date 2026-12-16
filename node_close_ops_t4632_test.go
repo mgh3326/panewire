@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -37,14 +38,25 @@ func TestCloseOpRefusedUntilCloseOpsReady_t4632(t *testing.T) {
 // The hello carries close_ops_v1 exactly while the node is ready, and a node
 // without a jobs root never advertises it.
 func TestHelloAdvertisesCloseOpsOnlyWhenReady_t4632(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
 	ledger := &fakeHubClose{}
 	client := &HubClient{jobsInboxRoot: t.TempDir(), nodeHubClose: ledger}
 	if caps := client.spawnHelloCapabilities(t.Context()); !slices.Contains(caps, hubCapabilityCloseOps) || !client.closeOpsAdvertised.Load() {
 		t.Fatalf("ready node hello %v lacks %s", caps, hubCapabilityCloseOps)
 	}
+	if strings.Contains(logs.String(), "close ops not advertised") {
+		t.Fatalf("ready hello logged as not advertised: %s", logs.String())
+	}
 	ledger.notReady = true
+	ledger.readinessReason = "watcher_not_aware job=job-123 state=incompatible"
 	if caps := client.spawnHelloCapabilities(t.Context()); slices.Contains(caps, hubCapabilityCloseOps) || client.closeOpsAdvertised.Load() {
 		t.Fatalf("unready node hello %v advertises %s", caps, hubCapabilityCloseOps)
+	}
+	if !strings.Contains(logs.String(), "close ops not advertised") || !strings.Contains(logs.String(), "watcher_not_aware job=job-123 state=incompatible") {
+		t.Fatalf("missing close ops readiness warning: %s", logs.String())
 	}
 	if caps := (&HubClient{}).spawnHelloCapabilities(t.Context()); slices.Contains(caps, hubCapabilityCloseOps) {
 		t.Fatalf("node without a jobs root advertises %s", hubCapabilityCloseOps)
@@ -52,6 +64,9 @@ func TestHelloAdvertisesCloseOpsOnlyWhenReady_t4632(t *testing.T) {
 	// The real ledger: no barrier recorded under the jobs root.
 	if (&HubClient{jobsInboxRoot: t.TempDir()}).closeOpsReady(t.Context()) {
 		t.Fatal("ready without the barrier record")
+	}
+	if ready, reason := (&HubClient{jobsInboxRoot: t.TempDir()}).closeOpsReadiness(t.Context()); ready || reason != "not_recovered" {
+		t.Fatalf("unrecovered node readiness=(%v,%q), want not_recovered", ready, reason)
 	}
 }
 
@@ -63,6 +78,12 @@ type toggledHubClose struct {
 }
 
 func (f *toggledHubClose) CloseOpsReady(context.Context) bool { return f.ready.Load() }
+func (f *toggledHubClose) CloseOpsReadiness(context.Context) (bool, string) {
+	if f.ready.Load() {
+		return true, ""
+	}
+	return false, "watcher_not_aware job=job-a state=incompatible"
+}
 
 func helloAdvertisesCloseOps(hello map[string]any) bool {
 	capabilities, _ := hello["capabilities"].([]any)
@@ -73,6 +94,10 @@ func helloAdvertisesCloseOps(hello map[string]any) bool {
 // the node registers again when its readiness changes, both ways, and does
 // not repeat the hello while it does not change.
 func TestConnectedNodeReRegistersWhenCloseOpsReadinessChanges_t4632(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
 	hub := &helloFallbackHub{}
 	server := hub.serve(t)
 	ledger := &toggledHubClose{}
@@ -117,6 +142,9 @@ func TestConnectedNodeReRegistersWhenCloseOpsReadinessChanges_t4632(t *testing.T
 	eventually(t, 5*time.Second, "hello re-registering with close_ops_v1", func() bool {
 		h := hellos()
 		return len(h) == 2 && helloAdvertisesCloseOps(h[1])
+	})
+	eventually(t, 5*time.Second, "readiness change log", func() bool {
+		return strings.Contains(logs.String(), "close ops readiness changed") && strings.Contains(logs.String(), "ready=true")
 	})
 	ledger.ready.Store(false)
 	eventually(t, 5*time.Second, "hello re-registering without close_ops_v1", func() bool {
