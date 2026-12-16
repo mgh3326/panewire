@@ -110,14 +110,11 @@ func (v *ledgerView) apply(ev Event) {
 		v.Ended, v.closed, v.recordSettled, v.quota, v.Settled = "", false, false, nil, false
 	case "job.completed", "job.joined", "job.handed_off":
 		v.Ended, v.closed = ev.Kind, true
-	case eventRecordSettled:
-		// Ends for quota actions that the watcher still reads as a live run:
-		// report recovery and credit publication follow them.
-		v.closed, v.recordSettled = true, true
-	case "job.completion", "job.escalate":
+	case "job.completion", eventRecordSettled, "job.escalate":
 		// Ends for quota actions that the watcher still reads as a live run:
 		// report recovery and credit publication follow them.
 		v.closed = true
+		v.recordSettled = v.recordSettled || ev.Kind == eventRecordSettled
 	case "job.revoked":
 		v.Ended, v.Revoked = ev.Kind, true
 		if hubRevocation(ev) {
