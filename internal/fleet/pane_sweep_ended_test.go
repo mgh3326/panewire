@@ -615,6 +615,58 @@ func TestPaneSweepDoesNotReuseLegacyFinalLossFromAnEarlierAttempt(t *testing.T) 
 	}
 }
 
+func TestPaneSweepSettlesANonQuotaLossWhosePaneIsGone(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		listed bool
+		openPR bool
+	}{
+		{name: "pane still listed", listed: true},
+		{name: "pane gone from both listings"},
+		{name: "pane gone with an open PR", openPR: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPaneSweepFixture(t)
+			pane := f.job("j", "implementer", "42", map[string]any{"cwd": t.TempDir()})
+			f.tasks["42"] = "developing"
+			if tc.openPR {
+				f.prChanges["42"] = []PRChange{{Number: 9, State: "open", Head: paneSweepTestHead, Repo: "mgh3326/panewire"}}
+			}
+			putEvent(t, f.a, "j", "job.lost", map[string]any{"pane_id": pane, "reason": "decision_unanswered"})
+			if !tc.listed {
+				f.shut[pane] = true
+			}
+
+			closes := f.endedSweep(61, time.Hour)
+			events, err := f.a.events("j")
+			if err != nil {
+				t.Fatal(err)
+			}
+			finals, reaps := 0, 0
+			for _, ev := range events {
+				if ev.Kind == "job.lost" && payloadBool(ev.Payload, "final") {
+					finals++
+				}
+				if ev.Kind == "job.reaped" {
+					reaps++
+				}
+			}
+			if tc.listed {
+				if len(closes) != 0 || len(f.closed()) != 0 || finals != 0 || reaps != 0 {
+					t.Fatalf("a listed pane was settled as gone: closes=%+v closed=%v finals=%d reaps=%d", closes, f.closed(), finals, reaps)
+				}
+				return
+			}
+			if len(closes) != 1 || closes[0].Reason != SweepPaneGone || len(f.closed()) != 0 {
+				t.Fatalf("the gone pane was not reaped without a close: closes=%+v closed=%v", closes, f.closed())
+			}
+			if finals != 1 || reaps != 1 {
+				t.Fatalf("final losses=%d, reaps=%d; want one of each", finals, reaps)
+			}
+		})
+	}
+}
+
 func TestPaneSweepRecordsFinalLossWhenSharedRecordAbsent(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
