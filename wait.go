@@ -54,6 +54,10 @@ type FileWaitResult struct {
 }
 
 func WaitFile(ctx context.Context, store *Store, path string, settle time.Duration) (FileWaitResult, error) {
+	return waitFile(ctx, store, path, settle, nil)
+}
+
+func waitFile(ctx context.Context, store *Store, path string, settle time.Duration, beforeStat func() error) (FileWaitResult, error) {
 	if settle < 0 {
 		return FileWaitResult{}, &codedError{ExitUsage, fmt.Errorf("negative settle")}
 	}
@@ -63,6 +67,11 @@ func WaitFile(ctx context.Context, store *Store, path string, settle time.Durati
 	var lastMod time.Time
 	var stable time.Time
 	for {
+		if beforeStat != nil {
+			if err := beforeStat(); err != nil {
+				return FileWaitResult{}, err
+			}
+		}
 		info, err := os.Stat(path)
 		if err == nil && info.Mode().IsRegular() {
 			if info.Size() != lastSize || !info.ModTime().Equal(lastMod) {
