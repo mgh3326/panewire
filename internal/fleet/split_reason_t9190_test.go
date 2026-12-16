@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -137,16 +138,16 @@ func TestSplitReasonRepeatAddsSpawnNotReason(t *testing.T) {
 	a, s, _, hk := splitReasonFixture(t)
 	ctx := t.Context()
 	s.SplitReason = "same reason"
-	a.recordSplitReason(ctx, s)
+	a.recordSplitReason(ctx, s, "req-1")
 	s.Job = "job-b"
-	a.recordSplitReason(ctx, s)
+	a.recordSplitReason(ctx, s, "req-2")
 	rec := storedSplitReason(t, hk, "spawn-split-reason/42")
 	if len(rec.Reasons) != 1 || len(rec.Spawns) != 2 {
 		t.Fatalf("after a repeat: reasons %d spawns %d, want 1 and 2", len(rec.Reasons), len(rec.Spawns))
 	}
 	s.Job = "job-c"
 	s.SplitReason = "a new reason"
-	a.recordSplitReason(ctx, s)
+	a.recordSplitReason(ctx, s, "req-3")
 	rec = storedSplitReason(t, hk, "spawn-split-reason/42")
 	if len(rec.Reasons) != 2 || len(rec.Spawns) != 3 {
 		t.Fatalf("after a new reason: reasons %d spawns %d, want 2 and 3", len(rec.Reasons), len(rec.Spawns))
@@ -190,7 +191,7 @@ func TestSplitReasonDryRunAndAbsentFlagWriteNothing(t *testing.T) {
 		t.Fatalf("dry-run line %q", got)
 	}
 	s.SplitReason = ""
-	a.recordSplitReason(t.Context(), s)
+	a.recordSplitReason(t.Context(), s, "req-1")
 	for _, r := range hk.Requests() {
 		if strings.HasPrefix(r.Path, "/v1/documents/") {
 			t.Fatalf("document request without a reason: %s", r.Route())
@@ -346,7 +347,7 @@ func TestSplitReasonRefusesToOverwriteAnotherRecord(t *testing.T) {
 	errOut := &bytes.Buffer{}
 	a.Err = errOut
 	s.SplitReason = "x"
-	a.recordSplitReason(t.Context(), s)
+	a.recordSplitReason(t.Context(), s, "req-1")
 	if n := len(splitReasonPuts(hk, "spawn-split-reason/42")); n != 0 {
 		t.Fatalf("document written over another record: %d puts", n)
 	}
@@ -360,7 +361,7 @@ func TestSplitReasonRefusesToOverwriteAnotherRecord(t *testing.T) {
 func TestSplitReasonStoredTextIsBounded(t *testing.T) {
 	a, s, _, hk := splitReasonFixture(t)
 	s.SplitReason = strings.Repeat("é", 600)
-	a.recordSplitReason(t.Context(), s)
+	a.recordSplitReason(t.Context(), s, "req-1")
 	rec := storedSplitReason(t, hk, "spawn-split-reason/42")
 	if len(rec.Reasons) != 1 {
 		t.Fatalf("reasons %d, want 1", len(rec.Reasons))
@@ -389,5 +390,125 @@ func TestSplitReasonTextCutsAtRuneBoundary(t *testing.T) {
 				t.Fatalf("runes %d, want %d", n, tc.runes)
 			}
 		})
+	}
+}
+
+// A replay of the same request id records its spawn once: the second submit of
+// one hub operation adds no entry and no put.
+func TestSplitReasonReplayRecordsOnce(t *testing.T) {
+	a, s, _, hk := splitReasonFixture(t)
+	s.SplitReason = "replayed"
+	a.recordSplitReason(t.Context(), s, "req-replay")
+	a.recordSplitReason(t.Context(), s, "req-replay")
+	rec := storedSplitReason(t, hk, "spawn-split-reason/42")
+	if len(rec.Spawns) != 1 || len(rec.Reasons) != 1 {
+		t.Fatalf("after a replay: spawns %d reasons %d, want 1 and 1", len(rec.Spawns), len(rec.Reasons))
+	}
+	if n := len(splitReasonPuts(hk, "spawn-split-reason/42")); n != 1 {
+		t.Fatalf("puts after a replay: %d, want 1", n)
+	}
+}
+
+// The read-back repairs a write another writer replaced. The first put is
+// followed by a concurrent write that drops this spawn; the next cycle reads
+// that document, appends the spawn again, and keeps the other writer's spawn.
+func TestSplitReasonReadBackRepairsLostWrite(t *testing.T) {
+	a, s, _, hk := splitReasonFixture(t)
+	const key = "spawn-split-reason/42"
+	puts, clobbered := 0, false
+	hk.Handle(func(r hkRequest) (int, string, bool) {
+		if r.Method == http.MethodPut && r.Path == "/v1/documents/spawn-split-reason%2F42" {
+			puts++
+		}
+		if r.Method == http.MethodGet && r.Path == "/v1/documents/spawn-split-reason%2F42" && puts == 1 && !clobbered {
+			clobbered = true
+			hk.SetDoc(key, `{"schema":"spawn-split-reason/v1","task":42,"project":"panewire","expected":null,`+
+				`"reasons":[],"spawns":[{"job":"other","at":"2026-01-01T00:00:00Z","role":"implementer","request":"req-other"}]}`)
+		}
+		return 0, "", false
+	})
+	errOut := &bytes.Buffer{}
+	a.Err = errOut
+	s.SplitReason = "x"
+	a.recordSplitReason(t.Context(), s, "req-mine")
+	rec := storedSplitReason(t, hk, key)
+	seen := map[string]bool{}
+	for _, sp := range rec.Spawns {
+		seen[sp.Request] = true
+	}
+	if !seen["req-mine"] || !seen["req-other"] {
+		t.Fatalf("spawns %+v, want both req-mine and req-other", rec.Spawns)
+	}
+	if puts != 2 {
+		t.Fatalf("puts %d, want 2 (the lost write and its repair)", puts)
+	}
+	if errOut.Len() != 0 {
+		t.Fatalf("stderr %q, want none", errOut.String())
+	}
+}
+
+// A count whose list fills the page cannot be complete: the command refuses
+// before it prints anything.
+func TestSplitReasonsRefusesAFullPage(t *testing.T) {
+	a, _, _, hk := splitReasonFixture(t)
+	keys := make([]string, 0, splitReasonListLimit)
+	for i := 1; i <= splitReasonListLimit; i++ {
+		keys = append(keys, fmt.Sprintf("spawn-split-reason/%d", i))
+	}
+	splitReasonListing(hk, keys...)
+	out := &bytes.Buffer{}
+	a.Out = out
+	err := a.splitReasonsCmd(t.Context(), []string{"--since", "168h"})
+	if ErrorCode(err) != exitConfig {
+		t.Fatalf("exit %d, want %d (err %v)", ErrorCode(err), exitConfig, err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("a refused count printed %q", out.String())
+	}
+}
+
+// A spawn time keeps its fractional second. The spawn is recorded at
+// 00:00:00.9; the window starts at 00:00:00.5, after the whole second 00:00:00,
+// so a whole-second timestamp would fall outside it.
+func TestSplitReasonsKeepsFractionalSeconds(t *testing.T) {
+	a, s, _, hk := splitReasonFixture(t)
+	at := time.Date(2026, 1, 1, 0, 0, 0, 900_000_000, time.UTC)
+	a.Now = func() time.Time { return at }
+	s.SplitReason = "fractional"
+	a.recordSplitReason(t.Context(), s, "req-frac")
+	splitReasonListing(hk, "spawn-split-reason/42")
+	out := &bytes.Buffer{}
+	a.Out = out
+	if err := a.splitReasonsCmd(t.Context(), []string{"--since", "400ms"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "project panewire: 1 spawns, 1 tasks") {
+		t.Fatalf("fractional spawn not counted:\n%s", out.String())
+	}
+}
+
+// split-reasons runs before the placement flush: a spooled placement is neither
+// delivered nor warned about by the weekly count.
+func TestSplitReasonsSkipsPlacementFlush(t *testing.T) {
+	a, _, _, hk := splitReasonFixture(t)
+	splitReasonListing(hk)
+	dir := filepath.Join(a.stateDir(), "placements")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	spool := filepath.Join(dir, "job-x.1.json")
+	if err := os.WriteFile(spool, []byte(`{"job":"job-x"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	errOut := &bytes.Buffer{}
+	a.Err = errOut
+	if err := a.Run(t.Context(), []string{"split-reasons", "--since", "168h"}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(errOut.String(), "placement") {
+		t.Fatalf("the weekly count flushed placements: %q", errOut.String())
+	}
+	if _, err := os.Stat(spool); err != nil {
+		t.Fatalf("spooled placement moved: %v", err)
 	}
 }

@@ -382,10 +382,11 @@ not replace the existing `--override-reason` requirement.
 `panewire spawn` and `panewire work` take `--split-reason TEXT`: why the
 spawn's hk task cannot be split. The submitting host writes it before the hub
 request, into the hk document `spawn-split-reason/<task id>` (kind `note`, bound
-to the task). The document keeps the task's project and expected duration, each
-distinct reason once with the job that gave it, and one entry per spawn. The
-text is cut to 500 runes and never reaches the hub. Without `--task` nothing is
-recorded.
+to the task). The document keeps the task's project and expected duration, a
+reason each time it differs from the task's latest reason (with the job that
+gave it), and one entry per spawn carrying its hub request id. A replay of the
+same request adds no entry. The text is cut to 500 runes and never reaches the
+hub. Without `--task` nothing is recorded.
 
 An hk error on that write prints one stderr line,
 `split-reason not recorded for task <id>: <error>`, and the spawn goes on as it
@@ -396,7 +397,8 @@ would without the flag. `--dry-run` writes nothing and prints
 hk only, lists per project the spawns inside the window, and for each task
 its expected duration and latest reason. A document that does not parse is
 listed as `unreadable: <key>`. An hk failure fails the command with the config
-exit status.
+exit status. So does a list that fills its 1000-document page: hk has no cursor
+here, so the count would be partial.
 
 The flag refuses nothing. Refusing a spawn by its task's expected duration
 comes with hk 9188, which builds on this record.

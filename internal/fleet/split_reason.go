@@ -59,8 +59,8 @@ type splitReasonDoc struct {
 	Spawns   []splitReasonSpawn `json:"spawns"`
 }
 
-// splitReasonEntry is one distinct reason, with when it was first given and by
-// which job.
+// splitReasonEntry is one reason, recorded when it differs from the latest
+// reason of the task, with the time and job that gave it.
 type splitReasonEntry struct {
 	Text string `json:"text"`
 	At   string `json:"at"`
@@ -68,36 +68,61 @@ type splitReasonEntry struct {
 }
 
 // splitReasonSpawn is one spawn the task took while a split reason was on it.
+// Request is the hub request id the spawn was submitted under: a replay of the
+// same command carries the same id, so it is recorded once.
 type splitReasonSpawn struct {
-	Job  string `json:"job"`
-	At   string `json:"at"`
-	Role string `json:"role"`
+	Job     string `json:"job"`
+	At      string `json:"at"`
+	Role    string `json:"role"`
+	Request string `json:"request"`
 }
+
+// splitReasonWriteAttempts bounds the read, append, write and read-back cycle a
+// spawn runs when another writer replaces the document under it. hk's document
+// PUT is an unconditional upsert, so a write can be lost to a concurrent one.
+const splitReasonWriteAttempts = 3
+
+// errSplitReasonNotConfirmed is a write whose read-back never showed the spawn.
+var errSplitReasonNotConfirmed = splitReasonRefusal(fmt.Sprintf("write not confirmed after %d attempts; another writer kept replacing the document", splitReasonWriteAttempts))
+
+// errSplitReasonFullPage is a count that cannot be complete: hk answers at most
+// splitReasonListLimit documents in key order and has no cursor here.
+var errSplitReasonFullPage = splitReasonRefusal(fmt.Sprintf("hk returned a full page of %d documents; the count cannot be complete", splitReasonListLimit))
 
 // recordSplitReason writes the spawn's split reason into its task's hk document
 // (hk 9190). The submitting host calls it after the local validation and before
-// the hub request. Without --split-reason or --task it does nothing and makes no
-// hk call. Any failure fails open: one stderr line names the task and the error,
-// and the spawn goes on exactly as it would without the flag.
-func (a *App) recordSplitReason(ctx context.Context, s Spawn) {
+// the hub request, with the request id the spawn is submitted under. Without
+// --split-reason or --task it does nothing and makes no hk call. Any failure
+// fails open: one stderr line names the task and the error, and the spawn goes
+// on exactly as it would without the flag.
+func (a *App) recordSplitReason(ctx context.Context, s Spawn, requestID string) {
 	if strings.TrimSpace(s.SplitReason) == "" || s.Task == "" {
 		return
 	}
-	if err := a.writeSplitReason(ctx, s); err != nil {
-		text := hkErrText(err)
-		var refusal splitReasonRefusal
-		if errors.As(err, &refusal) {
-			text = err.Error()
-		}
-		fmt.Fprintf(a.Err, "split-reason not recorded for task %s: %s\n", s.Task, text)
+	if err := a.writeSplitReason(ctx, s, requestID); err != nil {
+		fmt.Fprintf(a.Err, "split-reason not recorded for task %s: %s\n", s.Task, splitReasonErrText(err))
 	}
 }
 
-// writeSplitReason reads the task for its project and expected duration, adds
-// this spawn to the task's document, and puts the document back as a note bound
-// to the task. A reason equal to the latest one is not appended again; every
-// spawn is.
-func (a *App) writeSplitReason(ctx context.Context, s Spawn) error {
+// splitReasonErrText is the text of a failed split-reason step: a refusal of
+// this host as it reads, an hk failure as hk's CLI printed it.
+func splitReasonErrText(err error) string {
+	var refusal splitReasonRefusal
+	if errors.As(err, &refusal) {
+		return err.Error()
+	}
+	return hkErrText(err)
+}
+
+// writeSplitReason reads the task for its project and expected duration, then
+// adds this spawn to the task's document and puts it back as a note bound to
+// the task. A reason equal to the latest one is not appended again. A spawn
+// already in the document under the same request id is not appended again, so
+// a replay records it once. After each put it reads the document back and runs
+// the cycle again if this spawn is missing, which repairs a write that another
+// writer replaced. It cannot close the window in which a concurrent writer
+// replaces the document after the read-back; only a conditional hk write can.
+func (a *App) writeSplitReason(ctx context.Context, s Spawn, requestID string) error {
 	if !splitReasonTaskID.MatchString(s.Task) {
 		return errSplitReasonTaskID
 	}
@@ -111,32 +136,70 @@ func (a *App) writeSplitReason(ctx context.Context, s Spawn) error {
 		return err
 	}
 	key := splitReasonKeyPrefix + task
-	rec := splitReasonDoc{Schema: splitReasonSchema, Task: id}
-	doc, err := hkGetDocument(ctx, key)
-	switch {
-	case errors.Is(err, errHKNotFound):
-	case err != nil:
-		return err
-	default:
-		prior, _, ok := readSplitReason(doc.Body)
-		if !ok {
-			return errSplitReasonUnreadable
+	for attempt := 0; attempt < splitReasonWriteAttempts; attempt++ {
+		rec, err := readSplitReasonDocument(ctx, key, id)
+		if err != nil {
+			return err
 		}
-		rec = prior
+		if splitReasonHasRequest(rec, requestID) {
+			return nil
+		}
+		appendSplitReason(&rec, t, s, requestID, a.Now().UTC().Format(time.RFC3339Nano))
+		body, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		if err := hkPutDocument(ctx, client.Document{Key: key, Kind: "note", TaskID: &id, Body: string(body)}); err != nil {
+			return err
+		}
+		back, err := readSplitReasonDocument(ctx, key, id)
+		if err != nil {
+			return err
+		}
+		if splitReasonHasRequest(back, requestID) {
+			return nil
+		}
 	}
-	now := a.Now().UTC().Format(time.RFC3339)
-	text := splitReasonText(strings.TrimSpace(s.SplitReason))
+	return errSplitReasonNotConfirmed
+}
+
+// readSplitReasonDocument reads the task's document, or an empty record when hk
+// has none. A stored document that is not a v1 record is errSplitReasonUnreadable.
+func readSplitReasonDocument(ctx context.Context, key string, id int64) (splitReasonDoc, error) {
+	doc, err := hkGetDocument(ctx, key)
+	if errors.Is(err, errHKNotFound) {
+		return splitReasonDoc{Schema: splitReasonSchema, Task: id, Reasons: []splitReasonEntry{}, Spawns: []splitReasonSpawn{}}, nil
+	}
+	if err != nil {
+		return splitReasonDoc{}, err
+	}
+	rec, _, ok := readSplitReason(doc.Body)
+	if !ok {
+		return splitReasonDoc{}, errSplitReasonUnreadable
+	}
+	return rec, nil
+}
+
+// splitReasonHasRequest reports whether a spawn under the request id is recorded.
+func splitReasonHasRequest(rec splitReasonDoc, requestID string) bool {
+	for _, sp := range rec.Spawns {
+		if sp.Request == requestID {
+			return true
+		}
+	}
+	return false
+}
+
+// appendSplitReason adds the spawn to rec: the task's project and expected
+// duration, the reason when it differs from the latest one, and the spawn.
+func appendSplitReason(rec *splitReasonDoc, t client.Task, s Spawn, requestID, now string) {
 	rec.Project = hkTaskProject(t)
 	rec.Expected = t.Expected
+	text := splitReasonText(strings.TrimSpace(s.SplitReason))
 	if n := len(rec.Reasons); n == 0 || rec.Reasons[n-1].Text != text {
 		rec.Reasons = append(rec.Reasons, splitReasonEntry{Text: text, At: now, Job: s.Job})
 	}
-	rec.Spawns = append(rec.Spawns, splitReasonSpawn{Job: s.Job, At: now, Role: firstNonempty(s.Role, "implementer")})
-	body, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	return hkPutDocument(ctx, client.Document{Key: key, Kind: "note", TaskID: &id, Body: string(body)})
+	rec.Spawns = append(rec.Spawns, splitReasonSpawn{Job: s.Job, At: now, Role: firstNonempty(s.Role, "implementer"), Request: requestID})
 }
 
 // previewSplitReason is the dry run's word on the split reason: it names the
@@ -209,7 +272,7 @@ func (a *App) splitReasonsCmd(ctx context.Context, args []string) error {
 	end := a.Now()
 	count, e := countSplitReasons(ctx, end.Add(-window), end)
 	if e != nil {
-		return fail(exitConfig, "split-reasons: %s", hkErrText(e))
+		return fail(exitConfig, "split-reasons: %s", splitReasonErrText(e))
 	}
 	if *asJSON {
 		b, e := json.MarshalIndent(count, "", "  ")
@@ -231,6 +294,9 @@ func countSplitReasons(ctx context.Context, start, end time.Time) (splitReasonCo
 	docs, err := hkDocumentList(ctx, splitReasonKeyPrefix, splitReasonListLimit)
 	if err != nil {
 		return out, err
+	}
+	if len(docs) >= splitReasonListLimit {
+		return out, errSplitReasonFullPage
 	}
 	var keys []string
 	for _, d := range docs {

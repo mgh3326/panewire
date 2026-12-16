@@ -365,6 +365,14 @@ var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 func validID(s string) bool { return idPattern.MatchString(s) && s != "." && s != ".." }
 func (a *App) Run(ctx context.Context, args []string) error {
+	// The weekly count reads hk and writes nothing. It runs before the placement
+	// flush, which writes records to hk and the local spool (hk 9190).
+	if len(args) > 1 && args[0] == "split-reasons" && (args[1] == "--help" || args[1] == "-h") {
+		return a.help(args[0])
+	}
+	if len(args) > 0 && args[0] == "split-reasons" {
+		return a.splitReasonsCmd(ctx, args[1:])
+	}
 	a.flushPlacements()
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		fmt.Fprintln(a.Out, "Usage: panewire <spawn|done|escalate|escalate-author|restore|reap|prune|lanes-missing|hosts|profiles|find|name-sync|artifacts|simulate|plan|resolve|preflight|split-reasons> [options]")
@@ -413,8 +421,6 @@ func (a *App) Run(ctx context.Context, args []string) error {
 			return a.previewSpawn(ctx, s)
 		}
 		return a.SubmitSpawn(ctx, s)
-	case "split-reasons":
-		return a.splitReasonsCmd(ctx, args[1:])
 	case "done", "escalate", "restore":
 		return a.lifecycle(ctx, args[0], args[1:])
 	case "escalate-author":
