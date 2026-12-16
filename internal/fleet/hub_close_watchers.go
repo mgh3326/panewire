@@ -44,12 +44,24 @@ func psProcesses(ctx context.Context) ([]byte, error) {
 // process listing is not ready: the caller then leaves close_ops_v1 out.
 // list nil runs ps.
 func HubCloseWatchersReady(ctx context.Context, jobs string, list ProcessLister) (bool, error) {
+	ready, _, err := hubCloseWatchersReadiness(ctx, jobs, list)
+	return ready, err
+}
+
+// HubCloseWatchersReadiness reports whether every live watcher is aware, with
+// a stable reason when the process listing or a watcher probe is not ready.
+func HubCloseWatchersReadiness(ctx context.Context, jobs string, list ProcessLister) (bool, string) {
+	ready, reason, _ := hubCloseWatchersReadiness(ctx, jobs, list)
+	return ready, reason
+}
+
+func hubCloseWatchersReadiness(ctx context.Context, jobs string, list ProcessLister) (bool, string, error) {
 	if list == nil {
 		list = psProcesses
 	}
 	out, err := list(ctx)
 	if err != nil {
-		return false, err
+		return false, "listing_failed: " + err.Error(), err
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
@@ -63,25 +75,36 @@ func HubCloseWatchersReady(ctx context.Context, jobs string, list ProcessLister)
 			if info, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
 				break // another jobs root's watcher
 			} else if err != nil {
-				return false, err
+				return false, "lock_unreadable job=" + fields[i+1] + ": " + err.Error(), err
 			} else if !info.IsDir() {
-				return false, nil
+				return false, "lock_unreadable job=" + fields[i+1] + ": not a directory", nil
 			}
 			watcher, err := ProbeHubCloseWatcher(dir)
 			if err != nil {
-				return false, err
+				return false, "lock_unreadable job=" + fields[i+1] + ": " + err.Error(), err
 			}
 			if watcher != HubCloseWatcherAware {
-				return false, nil
+				return false, "watcher_not_aware job=" + fields[i+1] + " state=" + hubCloseWatcherState(watcher), nil
 			}
 			break
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		// A listing not scanned to its end proves nothing about the rest.
-		return false, err
+		return false, "listing_failed: " + err.Error(), err
 	}
-	return true, nil
+	return true, "", nil
+}
+
+func hubCloseWatcherState(watcher HubCloseWatcher) string {
+	switch watcher {
+	case HubCloseWatcherAware:
+		return "aware"
+	case HubCloseWatcherIncompatible:
+		return "incompatible"
+	default:
+		return "none"
+	}
 }
 
 const (
@@ -162,14 +185,21 @@ func EnableCloseOps(ctx context.Context, jobs string, list ProcessLister, now ti
 // admit new closes now: the barrier and the advertise step were recorded,
 // and every live watcher is aware.
 func CloseOpsReady(ctx context.Context, jobs string, list ProcessLister) bool {
+	ready, _ := CloseOpsReadiness(ctx, jobs, list)
+	return ready
+}
+
+// CloseOpsReadiness reports whether close operations may be advertised,
+// returning the first failed readiness input in the established check order.
+func CloseOpsReadiness(ctx context.Context, jobs string, list ProcessLister) (bool, string) {
 	if draining, err := closeOpsDraining(jobs); err != nil || draining {
-		return false
+		return false, "draining"
 	}
-	for _, name := range []string{closeOpsEnabledFile, closeOpsAdvertiseFile} {
-		if info, err := os.Stat(filepath.Join(jobs, name)); err != nil || !info.Mode().IsRegular() {
-			return false
-		}
+	if info, err := os.Stat(filepath.Join(jobs, closeOpsEnabledFile)); err != nil || !info.Mode().IsRegular() {
+		return false, "no_enabled_file"
 	}
-	ready, err := HubCloseWatchersReady(ctx, jobs, list)
-	return err == nil && ready
+	if info, err := os.Stat(filepath.Join(jobs, closeOpsAdvertiseFile)); err != nil || !info.Mode().IsRegular() {
+		return false, "no_advertise_file"
+	}
+	return HubCloseWatchersReadiness(ctx, jobs, list)
 }

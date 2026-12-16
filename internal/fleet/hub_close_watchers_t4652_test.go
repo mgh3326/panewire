@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -146,5 +147,54 @@ func TestCloseOpsReadyNeedsTheBarrier_t4632(t *testing.T) {
 	}
 	if !CloseOpsReady(context.Background(), jobs, clean) {
 		t.Fatal("not ready after the barrier and the advertise step")
+	}
+}
+
+func TestCloseOpsReadinessReasons_t9235(t *testing.T) {
+	ctx := context.Background()
+	jobs := t.TempDir()
+	clean := listing("  1 /sbin/init\n")
+	if ready, reason := CloseOpsReadiness(ctx, jobs, clean); ready || reason != "no_enabled_file" {
+		t.Fatalf("readiness=(%v,%q), want no_enabled_file", ready, reason)
+	}
+	if err := os.WriteFile(filepath.Join(jobs, closeOpsEnabledFile), []byte("enabled"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ready, reason := CloseOpsReadiness(ctx, jobs, clean); ready || reason != "no_advertise_file" {
+		t.Fatalf("readiness=(%v,%q), want no_advertise_file", ready, reason)
+	}
+	if err := os.WriteFile(filepath.Join(jobs, closeOpsAdvertiseFile), []byte("advertised"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(jobs, closeOpsDrainingFile), []byte("draining"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ready, reason := CloseOpsReadiness(ctx, jobs, clean); ready || reason != "draining" {
+		t.Fatalf("readiness=(%v,%q), want draining", ready, reason)
+	}
+	if err := os.Remove(filepath.Join(jobs, closeOpsDrainingFile)); err != nil {
+		t.Fatal(err)
+	}
+	listErr := errors.New("ps unavailable")
+	if ready, reason := CloseOpsReadiness(ctx, jobs, func(context.Context) ([]byte, error) { return nil, listErr }); ready || reason != "listing_failed: ps unavailable" {
+		t.Fatalf("readiness=(%v,%q), want listing_failed detail", ready, reason)
+	}
+	if err := os.Mkdir(filepath.Join(jobs, "job-old"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	holdLock(t, filepath.Join(jobs, "job-old"), jobWatchLock)
+	oldWatcher := listing("  202 /old/panewire _watch job-old\n")
+	if ready, reason := CloseOpsReadiness(ctx, jobs, oldWatcher); ready || reason != "watcher_not_aware job=job-old state=incompatible" {
+		t.Fatalf("readiness=(%v,%q), want watcher_not_aware detail", ready, reason)
+	}
+	if err := os.Mkdir(filepath.Join(jobs, "job-bad-lock"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(jobs, "job-bad-lock", hubCloseWatchLock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	badLock := listing("  203 /old/panewire _watch job-bad-lock\n")
+	if ready, reason := CloseOpsReadiness(ctx, jobs, badLock); ready || !strings.HasPrefix(reason, "lock_unreadable job=job-bad-lock:") {
+		t.Fatalf("readiness=(%v,%q), want lock_unreadable detail", ready, reason)
 	}
 }
