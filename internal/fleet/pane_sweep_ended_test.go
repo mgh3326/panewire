@@ -524,3 +524,45 @@ func TestPaneSweepFinalLossReviewEdges(t *testing.T) {
 		})
 	}
 }
+
+func TestPaneSweepRetriesUnreadableLedgerBeforeFinalLoss(t *testing.T) {
+	f := newPaneSweepFixture(t)
+	pane := f.job("j", "reviewer", "")
+	putEvent(t, f.a, "j", "job.lost", map[string]any{"pane_id": pane, "reason": "quota_stop", "pool": "pool-a"})
+	f.shut[pane] = true
+	unreadable := filepath.Join(f.a.Jobs, "j", "events", "99999-job.note.json")
+	f.a.JobStore = revokingJobStore{JobStore: f.store, onGet: func() error {
+		// The ledger becomes unreadable after the sweep's initial fold,
+		// just before it checks ownership for the shared write.
+		return os.WriteFile(unreadable, []byte("{"), 0600)
+	}}
+	f.endedSweep(61, time.Hour)
+	if err := os.Remove(unreadable); err != nil {
+		t.Fatal(err)
+	}
+	if f.reaped("j") != nil {
+		t.Fatal("the sweep reaped a job whose ledger was unreadable during the ownership check")
+	}
+	if state := str(f.store.record(t, "j"), "state"); state != "spawned" {
+		t.Fatalf("shared job state=%q, want spawned", state)
+	}
+
+	f.a.JobStore = f.store
+	f.endedSweep(62, time.Hour)
+	events, err := f.a.events("j")
+	if err != nil {
+		t.Fatal(err)
+	}
+	finals := 0
+	for _, ev := range sequenceGroups(events) {
+		if ev.Kind == "job.lost" && payloadBool(ev.Payload, "final") {
+			finals++
+		}
+		if ev.Kind == "job.reaped" && finals != 1 {
+			t.Fatalf("final losses before reap=%d, want 1", finals)
+		}
+	}
+	if finals != 1 || f.reaped("j") == nil {
+		t.Fatalf("retry final losses=%d, reap=%v", finals, f.reaped("j"))
+	}
+}

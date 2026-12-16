@@ -1828,11 +1828,16 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	s.sweepWorktree(ctx, a, latest, end)
 }
 
+var errPaneSweepLedgerUnreadable = errors.New("pane sweep ownership ledger unreadable")
+
 // settlePaneSweepFinalLoss confirms the shared job record before asking the
 // hub to settle it. The hub uses finality to release the task role.
 func (a *App) settlePaneSweepFinalLoss(ctx context.Context, j Job, markErr error) error {
 	if errors.Is(markErr, errJobReassigned) {
 		return nil
+	}
+	if errors.Is(markErr, errPaneSweepLedgerUnreadable) {
+		return markErr
 	}
 	store, err := a.jobStore()
 	if err != nil {
@@ -2038,7 +2043,7 @@ func jobRecordClaimable(state string) bool {
 // markSweptJob writes the end state to the hk record of a job that never
 // reported done: completed for a completed task, lost for a canceled one.
 // A record that is already completed, escalated or lost, that hk does not
-// hold, or whose job the hub reassigned (hubReassigned, checked just before
+// hold, or whose job the hub reassigned (checked just before
 // the write) is left alone; a failed read or write is a warning plus
 // job.record_failed, and the sweep goes on.
 func (a *App) markSweptJob(ctx context.Context, j Job, endState string) error {
@@ -2059,7 +2064,11 @@ func (a *App) markSweptJob(ctx context.Context, j Job, endState string) error {
 	if !jobRecordClaimable(str(rec, "state")) {
 		return nil
 	}
-	if a.hubReassigned(j) {
+	reassigned, err := a.checkHubReassignment(j)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errPaneSweepLedgerUnreadable, err)
+	}
+	if reassigned {
 		a.warn("job %s swept: the hub reassigned the job; its hk record is left to the new owner", j.ID)
 		return errJobReassigned
 	}

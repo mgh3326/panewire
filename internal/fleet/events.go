@@ -85,12 +85,17 @@ func hubRevocation(ev Event) bool {
 // closed. The recheck narrows the window; the hub's own refusal to reassign a
 // job with a non-final close action is the other fence (hk 4745).
 func (a *App) hubReassigned(j Job) bool {
+	reassigned, err := a.checkHubReassignment(j)
+	return err != nil || reassigned
+}
+
+func (a *App) checkHubReassignment(j Job) (bool, error) {
 	current, err := a.job(j.ID)
 	if err != nil {
 		a.warn("job %s: ledger unreadable before a shared hk write; the write is skipped: %v", j.ID, err)
-		return true
+		return false, err
 	}
-	return current.Reassigned
+	return current.Reassigned, nil
 }
 
 // refuseReassigned is the refusal of a worker command (done, escalate) that
