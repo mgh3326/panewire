@@ -525,7 +525,7 @@ func (h *HubServer) observeJobRevocation(machineID string, event hubJobEventPayl
 }
 
 // observeJobLost settles a job from its node's final job.lost (hk 5351): the
-// node has already written the hk record lost, so the job has ended. It runs
+// node confirmed the shared record is lost. It runs
 // under the same owner and epoch fence as a revocation (lockEndingAssignment:
 // the current node and epoch only, the owner assignment ended on disk), and
 // then releases the holder's task role unless a pool action still owns the

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/jobowner"
 )
 
 // The node's own end of a reviewer or consult job that never ran `panewire
@@ -80,6 +82,23 @@ func TestPaneSweepEndsAReviewerWhosePaneIsGone(t *testing.T) {
 	}
 	if !f.infoHas("node ended a reviewer or consult job", "job=r", "reason="+SweepPaneGone) {
 		t.Fatalf("info lines = %q", f.info)
+	}
+}
+
+func TestPaneSweepDoesNotRepeatLegacyFinalLossAfterReassignment(t *testing.T) {
+	f := newPaneSweepFixture(t)
+	pane := f.job("r", "reviewer", "")
+	if err := jobowner.Assign(f.a.Jobs, "r", 2); err != nil {
+		t.Fatal(err)
+	}
+	delete(f.status, pane)
+	f.at(1)
+	f.at(62)
+	if got := endReasons(t, f.a, "r"); len(got) != 1 || got[0] != SweepPaneGone {
+		t.Fatalf("job.lost reasons=%v, want one %s", got, SweepPaneGone)
+	}
+	if f.reaped("r") == nil {
+		t.Fatal("the reviewer was not reaped")
 	}
 }
 

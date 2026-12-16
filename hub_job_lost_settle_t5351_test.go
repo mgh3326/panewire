@@ -3,6 +3,8 @@ package panewire
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +16,8 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/mgh3326/panewire/internal/arbiter"
+	"github.com/mgh3326/panewire/internal/fleet"
 )
 
 // hk 5351: a node's final job.lost ends the job on the hub, and the hub releases
@@ -386,5 +390,84 @@ func TestLedgerFinalLostReadsTheDurableEventFile(t *testing.T) {
 	}
 	if ledgerFinalLost(root, job("../00001-job.lost.json")) {
 		t.Fatal("an event id with a path was accepted")
+	}
+}
+
+func TestPaneSweepFinalLossSettlesHubJob(t *testing.T) {
+	for _, restarted := range []bool{false, true} {
+		t.Run(map[bool]string{false: "registered", true: "after hub restart"}[restarted], func(t *testing.T) {
+			paneSweepFinalLossSettlesHubJob(t, restarted)
+		})
+	}
+}
+
+func paneSweepFinalLossSettlesHubJob(t *testing.T, restarted bool) {
+	t.Helper()
+	hub, _, node, jobs, held := t5351Settle(t, "lost")
+	if restarted {
+		hub.mu.Lock()
+		delete(hub.jobs, "test-job")
+		hub.mu.Unlock()
+	}
+	root := t.TempDir()
+	base := time.Now().UTC().Add(-2 * time.Hour)
+	jobDir := filepath.Join(root, "jobs", "test-job", "events")
+	if err := os.MkdirAll(jobDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i, ev := range []struct {
+		kind    string
+		payload map[string]any
+	}{
+		{"job.claim", map[string]any{"owner_lane": "lane-a", "role": "implementer"}},
+		{"job.spawned", map[string]any{"label": "test-job", "pane_id": roleHeldPane}},
+		{"job.lost", map[string]any{"reason": "quota_stop", "pool": "pool-a", "pane_id": roleHeldPane, "owner_lane": "lane-a"}},
+	} {
+		at := base.Add(time.Duration(i) * time.Second)
+		if restarted && ev.kind == "job.claim" {
+			ev.payload["agent_label"] = "test-job"
+			at = base.Add(-hubJobActiveMaxAge())
+		}
+		body, err := json.Marshal(map[string]any{"kind": ev.kind, "payload": ev.payload, "created_at": at})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(jobDir, fmt.Sprintf("%05d-%s.json", i+1, ev.kind)), body, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	app := &fleet.App{Jobs: filepath.Join(root, "jobs"), Home: root, Runner: ttlNodeHerdr{},
+		Now: time.Now, Out: io.Discard, Err: io.Discard, JobStore: jobs,
+		Arbiter: &arbiter.Store{DB: filepath.Join(root, "ledger.db"), Inbox: filepath.Join(root, "jobs")}}
+	sweeper := &fleet.TaskPaneSweeper{}
+	if _, err := sweeper.SweepEnded(t.Context(), app, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if !t5351Held(t, hub, held.Request.RequestID) {
+		t.Fatal("the role was not held before relay")
+	}
+	client := &HubClient{}
+	for _, event := range scanHubRelayEventsWithin(root, relayOutboxMaxAge()) {
+		if event.Kind != "job.lost" {
+			continue
+		}
+		frame, ok := client.relayEventForSend(event)
+		if !ok {
+			t.Fatalf("loss was not queued: %+v", event)
+		}
+		peer := &hubClientConnection{}
+		peer.acceptsFinalLost.Store(true)
+		if err := wsjson.Write(t.Context(), node, peer.relayWire(frame)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, 2*time.Second, "the swept loss settles the hub job", func() bool { return t5351JobSettled(hub) })
+	eventually(t, 2*time.Second, "the swept loss releases the task role", func() bool { return !t5351Reserved(t, hub) })
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	for _, active := range hub.activeJobRecordsLocked() {
+		if active.JobID == "test-job" {
+			t.Fatal("the swept job is still listed active")
+		}
 	}
 }
