@@ -343,8 +343,18 @@ func (h *HubServer) receiveInbox(kind string, event *hubJobEventPayload, sender 
 		h.logger.Error("inbox persistence failed; event remains unacknowledged", "kind", kind, "lane", lane)
 		return relayLaneEventResult{PersistFailed: true}, true
 	}
-	if event.quotaRefusalJob != "" && (item.Event.NotifyType != "decision" || item.SupersededAt != 0) {
-		return relayLaneEventResult{PersistFailed: true}, true
+	if event.quotaRefusalJob != "" {
+		// Node and replay payloads have no Host. Operator ingress always
+		// supplies a Reason, even when its Host defaults to "hub".
+		if item.Event.Host != "hub" || item.Event.Reason != "" || item.Event.NotifyType != "decision" || item.SupersededAt != 0 {
+			return relayLaneEventResult{PersistFailed: true}, true
+		}
+		// Continue a pending interrupt with the wording the owner can read.
+		event.Text = item.Event.Text
+		event.Truncated = item.Event.Truncated
+		if !item.Fresh {
+			result = relayLaneEventResult{ID: item.ID, Routed: true, Machine: "inbox", Duplicate: true}
+		}
 	}
 	// The inbox row holds the whole event; the typed head points at it.
 	event.inboxID = item.ID

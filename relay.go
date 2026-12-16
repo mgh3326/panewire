@@ -308,7 +308,7 @@ func (h *HubServer) relayLaneEvent(event hubJobEventPayload, sender *hubAgent) r
 // Ordinary relays use context.Background so hub shutdown leaves delivery
 // intact; the inbox digest flush passes the close context so Close cancels a
 // sink write stuck on a hung handoffkeep.
-func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEventPayload, sender *hubAgent) relayLaneEventResult {
+func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEventPayload, sender *hubAgent) (delivery relayLaneEventResult) {
 	ingress := sender == nil
 	if event.OwnerLane == "" || event.EventID == "" || event.Text == "" {
 		return relayLaneEventResult{}
@@ -354,6 +354,15 @@ func (h *HubServer) relayLaneEventContext(ctx context.Context, event hubJobEvent
 			h.noteInboxUndeliverable(ctx, event, sender)
 		}
 		return result
+	}
+	if result.ID != 0 && event.quotaRefusalJob != "" {
+		// An existing inbox decision already serves as the receipt. Try
+		// the pending interrupt, but keep the receipt if relay fails.
+		defer func() {
+			if delivery.ID == 0 {
+				delivery = result
+			}
+		}()
 	}
 	key := relayEventDedupeKey("lane.event", event)
 	h.mu.Lock()
