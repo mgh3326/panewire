@@ -50,7 +50,11 @@ func closeOpsLock(ctx context.Context, jobs string, exclusive bool) (func(), err
 }
 
 func closeOpsDraining(jobs string) (bool, error) {
-	_, err := os.Lstat(filepath.Join(jobs, closeOpsDrainingFile))
+	return closeOpsDrainingWithStat(jobs, os.Lstat)
+}
+
+func closeOpsDrainingWithStat(jobs string, stat func(string) (os.FileInfo, error)) (bool, error) {
+	_, err := stat(filepath.Join(jobs, closeOpsDrainingFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}

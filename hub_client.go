@@ -314,8 +314,11 @@ type HubClient struct {
 	// closeOpsAdvertised is whether the newest capability hello carried
 	// close_ops_v1.
 	closeOpsAdvertised   atomic.Bool
+	closeOpsReasonMu     sync.Mutex
+	closeOpsReason       string
 	closeOpsRecovered    atomic.Bool
-	closeOpsRecheckEvery time.Duration // fixture seam; zero is closeOpsRecheckInterval.
+	closeOpsRecheckEvery time.Duration       // fixture seam; zero is closeOpsRecheckInterval.
+	processLister        fleet.ProcessLister // fixture seam for close-ops readiness.
 	// closeFences are the watch locks the node holds for jobs with an open
 	// hub close and no watcher (takeWatcherFence).
 	closeFenceMu    sync.Mutex
@@ -2532,10 +2535,20 @@ func (client *HubClient) serveConnection(ctx context.Context, connection *websoc
 				continue
 			}
 			ready, reason := client.closeOpsReadiness(ctx)
-			if ready == client.closeOpsAdvertised.Load() {
+			previousReady := client.closeOpsAdvertised.Load()
+			client.closeOpsReasonMu.Lock()
+			previousReason := client.closeOpsReason
+			if previousReady == ready && previousReason == reason {
+				client.closeOpsReasonMu.Unlock()
 				continue
 			}
-			slog.Info("close ops readiness changed", "ready", ready, "reason", reason)
+			client.closeOpsReason = reason
+			client.closeOpsReasonMu.Unlock()
+			attrs := append([]any{"ready", ready}, closeOpsReadinessLogAttrs(reason)...)
+			slog.Info("close ops readiness changed", attrs...)
+			if ready == previousReady {
+				continue
+			}
 			capabilities := client.helloCapabilities(client.helloCapabilitiesForCloseOpsReadiness(ctx, ready, reason))
 			if err := client.writeHello(ctx, peer, capabilities); err != nil {
 				return nil, err
