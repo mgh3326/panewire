@@ -615,6 +615,21 @@ func TestPaneSweepDoesNotReuseLegacyFinalLossFromAnEarlierAttempt(t *testing.T) 
 	}
 }
 
+func TestPaneSweepKeepsARecordSettledLossPaneUntilCompletion(t *testing.T) {
+	f := newPaneSweepFixture(t)
+	pane := f.job("j", "implementer", "42", map[string]any{"cwd": t.TempDir()})
+	f.tasks["42"], f.category["42"] = "reviewing", "started"
+	f.prChanges["42"] = []PRChange{{Number: 9, State: "open", Head: paneSweepTestHead, Repo: "mgh3326/panewire"}}
+	putEvent(t, f.a, "j", eventRecordSettled, map[string]any{"report_sha256": "abc123", "pinned": true})
+	putEvent(t, f.a, "j", "job.lost", map[string]any{"pane_id": pane, "reason": "decision_unanswered"})
+	f.store.records["j"]["state"] = "completed"
+
+	closes := f.endedSweep(61, time.Hour)
+	if len(closes) != 0 || len(f.closed()) != 0 || f.reaped("j") != nil {
+		t.Fatalf("a record-settled loss closed a live pane before job.completed: closes=%+v closed=%v reap=%v", closes, f.closed(), f.reaped("j"))
+	}
+}
+
 func TestPaneSweepSettlesANonQuotaLossWhosePaneIsGone(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

@@ -349,25 +349,25 @@ func paneSweepTaskRole(j Job) bool {
 // close (decision 266): a reviewer or consult ends on any terminal record —
 // completed, revoked, handed off, or lost, including a quota stop the hub
 // hands to a replacement pane — while an implementer ends on a terminal
-// record other than a plain loss: its job.lost ends the pane when it
-// announces a quota hand-over, the current attempt's shared record settled,
-// or the sweep already recorded its final loss. A job.joined is not an end:
-// the hub or another lane owns it.
+// record other than a plain loss: its job.lost ends the pane only when it
+// announces a quota hand-over or the sweep already recorded its final loss.
+// A job.joined is not an end: the hub or another lane owns it.
 func paneSweepClosed(j Job) bool {
 	if !j.Terminal || j.Ended == "job.joined" {
 		return false
 	}
 	if paneSweepTaskRole(j) && j.Ended == "job.lost" {
 		_, quota := announcedQuotaStop(j)
-		return quota || viewLedger(j.Events).recordSettled || paneSweepFinalLossRecorded(j, paneSweepFinalLossReason)
+		return quota || paneSweepFinalLossRecorded(j, paneSweepFinalLossReason)
 	}
 	return true
 }
 
 // paneSweepNonClosingLoss is an implementer's terminal job.lost that does not
-// close a live pane: no quota hand-over, settled completion, or final loss
-// yet. Once both herdr listings prove the pane itself is gone, the loss is
-// still the end the pane-gone settlement acts on.
+// close a live pane: no quota hand-over or final loss yet. A record-settled
+// loss stays nonclosing until job.completed exists; once both herdr listings
+// prove the pane itself is gone, the loss is still the end the pane-gone
+// settlement acts on.
 func paneSweepNonClosingLoss(j Job) bool {
 	return j.Terminal && paneSweepTaskRole(j) && j.Ended == "job.lost" && !paneSweepClosed(j)
 }

@@ -45,8 +45,7 @@ type ledgerView struct {
 	// closed is an end quota actions must not follow: a completion, a settled
 	// record, an escalation, a join, a hand-off or a loss that is not a
 	// non-final quota stop.
-	closed        bool
-	recordSettled bool
+	closed bool
 	// quota is the non-final quota stop the newest job.lost announced.
 	quota *quotastop.Stop
 }
@@ -107,14 +106,13 @@ func (v *ledgerView) apply(ev Event) {
 		// A re-prompt revives a live attempt on the same pane; it restores no
 		// ownership: a reap and a revocation survive it.
 		v.Attempt, v.Resume = ev.name, ev.name
-		v.Ended, v.closed, v.recordSettled, v.quota, v.Settled = "", false, false, nil, false
+		v.Ended, v.closed, v.quota, v.Settled = "", false, nil, false
 	case "job.completed", "job.joined", "job.handed_off":
 		v.Ended, v.closed = ev.Kind, true
 	case "job.completion", eventRecordSettled, "job.escalate":
 		// Ends for quota actions that the watcher still reads as a live run:
 		// report recovery and credit publication follow them.
 		v.closed = true
-		v.recordSettled = v.recordSettled || ev.Kind == eventRecordSettled
 	case "job.revoked":
 		v.Ended, v.Revoked = ev.Kind, true
 		if hubRevocation(ev) {
