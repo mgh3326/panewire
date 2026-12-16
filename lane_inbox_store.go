@@ -800,26 +800,6 @@ func (s *laneInboxStore) putFrom(sender, key, lane, kind, class string, e hubJob
 	if err != nil {
 		return item, err
 	}
-	upgraded := !fresh && e.quotaRefusalJob != "" && item.SupersededAt == 0 &&
-		item.Event.Host == "hub" && item.Event.NotifyType == "info" && item.Event.Notice != nil &&
-		item.Event.Notice.Job == e.quotaRefusalJob && item.Event.Notice.Cause == "pool_exhausted" &&
-		strings.Contains(item.Event.Text, " (reason: "+quotaHandoverCapabilityRefusal)
-	if upgraded {
-		// Reopen the legacy item in the inbox as a decision. The old info may
-		// have been read or batched, and its relay may already be marked delivered.
-		if _, err := tx.ExecContext(ctx, s.q(`UPDATE lane_inbox SET payload=?,class='inbox',must_ack=1,
-			read_at=0,acked_at=0,due_at=0,digest_at=0,digest_batch='',escalation_batch='',hold_until=0,
-			delivered_at=0,delivery_stage=?,delivery_at=?,delivery_reason='',delivery_machine='',delivery_pane='',relay_id=0
-			WHERE id=? AND must_ack=0 AND superseded_at=0`), string(raw), laneInboxStageInboxOnly, now.UnixMilli(), item.ID); err != nil {
-			return laneInboxItem{}, err
-		}
-		item, err = scanLaneInbox(tx.QueryRowContext(ctx, s.q(`SELECT `+laneInboxColumns+` FROM lane_inbox WHERE id=?`), item.ID))
-		if err != nil {
-			return laneInboxItem{}, err
-		}
-		upgraded = item.Event.NotifyType == "decision"
-		item.Fresh = upgraded
-	}
 	var superseded int
 	if item.Fresh && e.Cause != "" {
 		if superseded, err = s.supersede(ctx, tx, item, item.ID, now); err != nil {
@@ -829,18 +809,18 @@ func (s *laneInboxStore) putFrom(sender, key, lane, kind, class string, e hubJob
 	if err := tx.Commit(); err != nil {
 		return laneInboxItem{}, err
 	}
-	if superseded > 0 || upgraded {
-		// A superseded or upgraded item leaves its batch's active count, which can retire
+	if superseded > 0 {
+		// A superseded item leaves its batch's active count, which can retire
 		// that batch; note it only after the commit the page can see.
 		s.noteBatchesChanged()
 	}
-	if item.Fresh {
+	if fresh {
 		// A new row can carry a hold, a digest window or a deadline, and it
 		// is a new unread item (or, through a supersede, ends one).
 		s.noteWorkChanged()
 		s.noteInboxChanged(lane)
 	}
-	if item.Fresh && (item.Class == "inbox" || mustAck) {
+	if fresh && (class == "inbox" || mustAck) {
 		close(s.notify)
 		s.notify = make(chan struct{})
 	}

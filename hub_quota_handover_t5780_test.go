@@ -3,6 +3,7 @@ package panewire
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -1107,6 +1108,9 @@ func TestAnnouncedQuotaStopCapabilityRefusalRetriesFailedInboxWrite(t *testing.T
 	if lines := ownerLines(t, f.hub, "pool-exhausted:"); settled != 0 || filed != 0 || len(rows) != 1 || len(lines) != 0 {
 		t.Fatalf("during outage: settled=%d filed=%d refusal rows=%+v notices=%q, want a saved refusal without a receipt", settled, filed, rows, lines)
 	}
+	if attempts := f.relay.laneAttemptsFor("parent", poolStopNoticeID(job, event.EventID)); attempts != -1 {
+		t.Fatalf("during outage: Handoffkeep delivery attempts=%d, want no relay record", attempts)
+	}
 	if _, err := store.db.ExecContext(t.Context(), `DROP TRIGGER refuse_quota_decision`); err != nil {
 		t.Fatal(err)
 	}
@@ -1124,38 +1128,70 @@ func TestAnnouncedQuotaStopCapabilityRefusalRetriesFailedInboxWrite(t *testing.T
 	}
 }
 
-func TestAnnouncedQuotaStopCapabilityRefusalReplacesLegacyCloseInstruction(t *testing.T) {
-	const job = "pw-legacy-inbox-9223"
+func TestAnnouncedQuotaStopCapabilityRefusalAcceptsStoredDecisionWithDifferentText(t *testing.T) {
+	for _, tc := range []struct {
+		name, class string
+		relayDown   bool
+	}{
+		{name: "inbox", class: "inbox"},
+		{name: "interrupt", class: "interrupt"},
+		{name: "interrupt with relay outage", class: "interrupt", relayDown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const job = "pw-stored-decision-9237"
+			f := newQuotaReplaceFixture(t, "implementer", job)
+			store := f.hub.inbox.store
+			event := stopEvent(job, "ev-stored-decision")
+			id := poolStopNoticeID(job, event.EventID)
+			decision := hubJobEventPayload{
+				EventID: id, JobID: laneEventTransportID("parent", id), OwnerLane: "parent",
+				Host: "hub", Epoch: 1, NotifyType: "decision",
+				Text: "An earlier refusal decision. Verify the job is still stopped before closing it.",
+			}
+			stored, err := store.put(relayEventDedupeKey("lane.event", decision), "parent", "lane.event", tc.class, decision, f.hub.now(), 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if tc.relayDown {
+				f.relay.mu.Lock()
+				f.relay.status = http.StatusServiceUnavailable
+				f.relay.mu.Unlock()
+			}
+			settled, filed := deliver(t, f, event, nil)
+			items, err := store.list("parent", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if settled != 1 || filed != 0 || len(items) != 1 || items[0].ID != stored.ID || items[0].Event.Text != decision.Text {
+				t.Fatalf("settled=%d filed=%d inbox=%+v, want the original decision %d to settle the stop", settled, filed, items, stored.ID)
+			}
+			if tc.class == "interrupt" && !tc.relayDown {
+				f.relay.mu.Lock()
+				defer f.relay.mu.Unlock()
+				row := f.relay.rows[fakeHandoffkeepLaneEventKey("parent", id)]
+				if row == nil || row.Text != decision.Text {
+					t.Fatalf("relay record=%+v, want the stored decision text", row)
+				}
+			}
+		})
+	}
+}
+
+func TestAnnouncedQuotaStopCapabilityRefusalRejectsProducerDecision(t *testing.T) {
+	const job = "pw-producer-decision-9237"
 	f := newQuotaReplaceFixture(t, "implementer", job)
-	store := f.hub.inbox.store
-	event := stopEvent(job, "ev-upgrade")
-	exhaustion := poolExhaustion{Cause: poolCauseQuotaStop, StopEvent: event.EventID}
-	why := "node_lacks_handover_capabilities: " + hubCapabilityCloseOps
-	row := poolAction{ID: "legacy-refusal", Job: job, Node: "machine-a", Epoch: 1, Phase: poolActionDone, Data: poolActionData{
-		Owner: "parent", Kind: poolActionKindRefusal,
-		Handover: &poolHandover{Cause: exhaustion.Cause, StopEvent: exhaustion.StopEvent, Outcome: handoverFailed, Reason: why},
-	}}
-	now := f.hub.now()
-	if err := store.insertPoolAction(t.Context(), row, now); err != nil {
-		t.Fatal(err)
-	}
+	event := stopEvent(job, "ev-producer-decision")
 	id := poolStopNoticeID(job, event.EventID)
-	legacy := hubJobEventPayload{EventID: id, JobID: laneEventTransportID("parent", id), OwnerLane: "parent", Host: "hub", Epoch: 1,
-		NotifyType: "info", Notice: ownerNoticeFor(job, "pool_exhausted", false),
-		Text: poolExhaustionText(exhaustion, job) + " (reason: " + why + ")"}
-	if _, err := store.put(relayEventDedupeKey("lane.event", legacy), "parent", "lane.event", "interrupt", legacy, now, 0, 0); err != nil {
+	decision := hubJobEventPayload{
+		EventID: id, JobID: laneEventTransportID("parent", id), OwnerLane: "parent",
+		Epoch: 1, NotifyType: "decision", Text: "A node decision.",
+	}
+	store := f.hub.inbox.store
+	if _, err := store.putFrom("machine-a", relayEventDedupeKey("lane.event", decision), "parent", "lane.event", "inbox", decision, f.hub.now(), 0, 0); err != nil {
 		t.Fatal(err)
 	}
-	for _, delivery := range []string{"first replay", "resend"} {
-		settled, filed := deliver(t, f, event, nil)
-		items, err := store.list("parent", true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if settled != 1 || filed != 0 || len(items) != 1 || items[0].Event.NotifyType != "decision" ||
-			!strings.Contains(items[0].Event.Text, "Verify the job is still stopped before closing it") ||
-			strings.Contains(items[0].Event.Text, "panewire job close") {
-			t.Fatalf("%s: settled=%d filed=%d unread inbox=%+v, want a readable verification decision in place of the old instruction", delivery, settled, filed, items)
-		}
+	if settled, filed := deliver(t, f, event, nil); settled != 0 || filed != 0 {
+		t.Fatalf("settled=%d filed=%d, want the stop to remain unsettled", settled, filed)
 	}
 }
