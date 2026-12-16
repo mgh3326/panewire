@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -196,5 +197,17 @@ func TestCloseOpsReadinessReasons_t9235(t *testing.T) {
 	badLock := listing("  203 /old/panewire _watch job-bad-lock\n")
 	if ready, reason := CloseOpsReadiness(ctx, jobs, badLock); ready || !strings.HasPrefix(reason, "lock_unreadable job=job-bad-lock:") {
 		t.Fatalf("readiness=(%v,%q), want lock_unreadable detail", ready, reason)
+	}
+}
+
+func TestCloseOpsReadinessReportsDrainProbeFailure_t9247(t *testing.T) {
+	probeErr := syscall.EACCES
+	ready, reason := closeOpsReadiness(context.Background(), t.TempDir(), listing("  1 /sbin/init\n"), func(jobs string) (bool, error) {
+		return closeOpsDrainingWithStat(jobs, func(string) (os.FileInfo, error) {
+			return nil, probeErr
+		})
+	})
+	if ready || reason != "drain_probe_failed: permission denied" {
+		t.Fatalf("readiness=(%v,%q), want drain_probe_failed with filesystem detail", ready, reason)
 	}
 }

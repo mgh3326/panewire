@@ -192,7 +192,13 @@ func CloseOpsReady(ctx context.Context, jobs string, list ProcessLister) bool {
 // CloseOpsReadiness reports whether close operations may be advertised,
 // returning the first failed readiness input in the established check order.
 func CloseOpsReadiness(ctx context.Context, jobs string, list ProcessLister) (bool, string) {
-	if draining, err := closeOpsDraining(jobs); err != nil || draining {
+	return closeOpsReadiness(ctx, jobs, list, closeOpsDraining)
+}
+
+func closeOpsReadiness(ctx context.Context, jobs string, list ProcessLister, drainProbe func(string) (bool, error)) (bool, string) {
+	if draining, err := drainProbe(jobs); err != nil {
+		return false, "drain_probe_failed: " + err.Error()
+	} else if draining {
 		return false, "draining"
 	}
 	if info, err := os.Stat(filepath.Join(jobs, closeOpsEnabledFile)); err != nil || !info.Mode().IsRegular() {

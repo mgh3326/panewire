@@ -3,12 +3,14 @@ package panewire
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +18,23 @@ import (
 	"github.com/coder/websocket"
 	"github.com/mgh3326/panewire/internal/fleet"
 )
+
+type synchronizedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *synchronizedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *synchronizedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 // A node not ready for close ops refuses a close op as close_ops_not_ready
 // (retry later) and journals nothing; the same node, ready, closes.
@@ -38,7 +57,7 @@ func TestCloseOpRefusedUntilCloseOpsReady_t4632(t *testing.T) {
 // The hello carries close_ops_v1 exactly while the node is ready, and a node
 // without a jobs root never advertises it.
 func TestHelloAdvertisesCloseOpsOnlyWhenReady_t4632(t *testing.T) {
-	var logs bytes.Buffer
+	var logs synchronizedBuffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
@@ -74,13 +93,17 @@ func TestHelloAdvertisesCloseOpsOnlyWhenReady_t4632(t *testing.T) {
 // node's connection loop reads it.
 type toggledHubClose struct {
 	fakeHubClose
-	ready atomic.Bool
+	ready  atomic.Bool
+	reason atomic.Value
 }
 
 func (f *toggledHubClose) CloseOpsReady(context.Context) bool { return f.ready.Load() }
 func (f *toggledHubClose) CloseOpsReadiness(context.Context) (bool, string) {
 	if f.ready.Load() {
 		return true, ""
+	}
+	if reason := f.reason.Load(); reason != nil {
+		return false, reason.(string)
 	}
 	return false, "watcher_not_aware job=job-a state=incompatible"
 }
@@ -94,7 +117,7 @@ func helloAdvertisesCloseOps(hello map[string]any) bool {
 // the node registers again when its readiness changes, both ways, and does
 // not repeat the hello while it does not change.
 func TestConnectedNodeReRegistersWhenCloseOpsReadinessChanges_t4632(t *testing.T) {
-	var logs bytes.Buffer
+	var logs synchronizedBuffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
@@ -151,6 +174,122 @@ func TestConnectedNodeReRegistersWhenCloseOpsReadinessChanges_t4632(t *testing.T
 		h := hellos()
 		return len(h) == 3 && !helloAdvertisesCloseOps(h[2])
 	})
+}
+
+func TestConnectedNodeCloseOpsReasonOnlyReadinessChange_t9247(t *testing.T) {
+	var logs synchronizedBuffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	hub := &helloFallbackHub{}
+	server := hub.serve(t)
+	ledger := &toggledHubClose{}
+	ledger.reason.Store("listing_failed: ps unavailable")
+	client, err := NewHubClient(HubClientConfig{URL: t14WSURL(server.URL, ""), MachineID: "machine-a", Token: "node-token", AllowInsecureForTests: true, PingInterval: time.Hour, helloAckTimeout: time.Minute,
+		JobsInboxRoot:       t.TempDir(),
+		sessionCollector:    func(context.Context) ([]HerdrAgentState, error) { return nil, nil },
+		hostLoadCollector:   func(context.Context) (HubHostLoad, error) { return HubHostLoad{}, nil },
+		hostMemoryCollector: func(context.Context) (*HubHostMemory, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.nodeHubClose = ledger
+	client.closeOpsRecheckEvery = 20 * time.Millisecond
+	connection, _, err := websocket.Dial(t.Context(), client.endpoint, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = client.serve(ctx, connection)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	hellos := func() []map[string]any { h, _ := hub.snapshot(); return h }
+	eventually(t, 5*time.Second, "initial hello without close_ops_v1", func() bool {
+		h := hellos()
+		return len(h) == 1 && !helloAdvertisesCloseOps(h[0])
+	})
+	ledger.reason.Store("watcher_not_aware job=job-a state=incompatible")
+	eventually(t, 5*time.Second, "reason-only change logged", func() bool {
+		for _, line := range strings.Split(logs.String(), "\n") {
+			var record map[string]any
+			if json.Unmarshal([]byte(line), &record) == nil && record["msg"] == "close ops readiness changed" && record["reason"] == "watcher_not_aware" {
+				return true
+			}
+		}
+		return false
+	})
+	// Window that proves no capability hello or duplicate reason-change log follows.
+	time.Sleep(100 * time.Millisecond)
+	if h := hellos(); len(h) != 1 {
+		t.Fatalf("%d hellos after reason-only change, want 1", len(h))
+	}
+	changedLogs := 0
+	for _, line := range strings.Split(logs.String(), "\n") {
+		var record map[string]any
+		if json.Unmarshal([]byte(line), &record) == nil && record["msg"] == "close ops readiness changed" {
+			changedLogs++
+			if record["ready"] != false || record["reason"] != "watcher_not_aware" || record["job"] != "job-a" {
+				t.Fatalf("reason-change record=%v", record)
+			}
+		}
+	}
+	if changedLogs != 1 {
+		t.Fatalf("readiness-change logs=%d, want 1: %s", changedLogs, logs.String())
+	}
+}
+
+func TestProductionCloseOpsReadinessLogsStructuredReason_t9247(t *testing.T) {
+	inbox := t.TempDir()
+	jobs := filepath.Join(inbox, "jobs")
+	jobDir := filepath.Join(jobs, "job-old")
+	if err := os.MkdirAll(jobDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{".close-ops-enabled", ".close-ops-advertise"} {
+		if err := os.WriteFile(filepath.Join(jobs, name), []byte("ready"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release, ok, err := fleet.FenceWatchers(jobDir)
+	if err != nil || !ok {
+		t.Fatalf("hold legacy watcher lock: ok=%v err=%v", ok, err)
+	}
+	t.Cleanup(release)
+	var logs synchronizedBuffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	client := &HubClient{jobsInboxRoot: inbox, processLister: func(context.Context) ([]byte, error) {
+		return []byte("  202 /old/panewire _watch job-old\n"), nil
+	}}
+	client.closeOpsRecovered.Store(true)
+	if caps := client.spawnHelloCapabilities(t.Context()); slices.Contains(caps, hubCapabilityCloseOps) {
+		t.Fatalf("production readiness hello %v advertises %s", caps, hubCapabilityCloseOps)
+	}
+	var record map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(logs.String())), &record); err != nil {
+		t.Fatalf("decode readiness log: %v (%s)", err, logs.String())
+	}
+	if record["reason"] != "watcher_not_aware" || record["job"] != "job-old" {
+		t.Fatalf("structured readiness record=%v, want reason code and separate job", record)
+	}
+	client.nodeHubClose = &fakeHubClose{notReady: true, readinessReason: "listing_failed: ps unavailable"}
+	client.spawnHelloCapabilities(t.Context())
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	var failedRecord map[string]any
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &failedRecord); err != nil {
+		t.Fatalf("decode listing failure log: %v (%s)", err, lines[len(lines)-1])
+	}
+	if failedRecord["reason"] != "listing_failed" || failedRecord["err"] != "ps unavailable" {
+		t.Fatalf("structured listing failure record=%v, want reason code and separate err", failedRecord)
+	}
 }
 
 // The CLI barrier: refused while an older watcher runs, recorded once none

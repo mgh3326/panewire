@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -70,8 +71,11 @@ func (client *HubClient) spawnHelloCapabilities(ctx context.Context) []string {
 
 func (client *HubClient) helloCapabilitiesForCloseOpsReadiness(ctx context.Context, ready bool, reason string) []string {
 	client.closeOpsAdvertised.Store(ready)
+	client.closeOpsReasonMu.Lock()
+	client.closeOpsReason = reason
+	client.closeOpsReasonMu.Unlock()
 	if !ready {
-		slog.Warn("close ops not advertised", "reason", reason)
+		slog.Warn("close ops not advertised", closeOpsReadinessLogAttrs(reason)...)
 	}
 	capabilities := slices.Clone(hubSpawnCapabilities)
 	if ready {
@@ -87,6 +91,30 @@ func (client *HubClient) helloCapabilitiesForCloseOpsReadiness(ctx context.Conte
 		capabilities = append(capabilities, hubCapabilityCheckoutSparse)
 	}
 	return capabilities
+}
+
+func closeOpsReadinessLogAttrs(readiness string) []any {
+	if readiness == "" {
+		return []any{"reason", "unknown"}
+	}
+	codeEnd := strings.IndexAny(readiness, " :")
+	if codeEnd < 0 {
+		return []any{"reason", readiness}
+	}
+	code := readiness[:codeEnd]
+	detail := strings.TrimSpace(readiness[codeEnd:])
+	attrs := []any{"reason", code, "readiness_detail", readiness}
+	for _, field := range strings.Fields(detail) {
+		key, value, ok := strings.Cut(field, "=")
+		if ok && (key == "job" || key == "state") {
+			value = strings.TrimSuffix(value, ":")
+			attrs = append(attrs, key, value)
+		}
+	}
+	if i := strings.Index(detail, ":"); i >= 0 {
+		attrs = append(attrs, "err", strings.TrimSpace(detail[i+1:]))
+	}
+	return attrs
 }
 
 // Close operations (hk 4594; docs/node-commands.md, "Close operations") are
@@ -781,10 +809,17 @@ func (l nodeFleetHubClose) LockEnd(ctx context.Context, jobDir string) (func(), 
 	return fleet.LockJobEndContext(ctx, jobDir)
 }
 func (l nodeFleetHubClose) CloseOpsReady(ctx context.Context) bool {
-	return fleet.CloseOpsReady(ctx, l.jobs, nil)
+	return fleet.CloseOpsReady(ctx, l.jobs, l.processLister())
 }
 func (l nodeFleetHubClose) CloseOpsReadiness(ctx context.Context) (bool, string) {
-	return fleet.CloseOpsReadiness(ctx, l.jobs, nil)
+	return fleet.CloseOpsReadiness(ctx, l.jobs, l.processLister())
+}
+
+func (l nodeFleetHubClose) processLister() fleet.ProcessLister {
+	if l.client == nil {
+		return nil
+	}
+	return l.client.processLister
 }
 
 func syncNodeCloseEvents(job *os.Root) error {
