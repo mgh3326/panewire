@@ -444,10 +444,11 @@ func poolNoticeOwner(task hubSpawnTask) string {
 // notifyPoolExhaustedAs is notifyPoolExhausted with the notice's event id: one
 // per job for the sweep, one per announced stop for a screen stop (hk 5780).
 func (h *HubServer) notifyPoolExhaustedAs(ctx context.Context, exhaustion poolExhaustion, task hubSpawnTask, role, why, eventID string) poolJobResult {
-	owner := poolNoticeOwner(task)
-	event := hubJobEventPayload{EventID: eventID, JobID: laneEventTransportID(owner, eventID), OwnerLane: owner, Host: "hub", Epoch: 1}
+	event := hubJobEventPayload{EventID: eventID, Host: "hub", Epoch: 1}
 	var text string
 	if strings.HasPrefix(why, quotaHandoverCapabilityRefusal) {
+		event.OwnerLane = task.Owner
+		event.quotaRefusalJob = task.Job
 		// The hub cannot verify the pane is still at the reported stop.
 		event.NotifyType = "decision"
 		text = "Quota stop reported for job " + task.Job
@@ -456,6 +457,7 @@ func (h *HubServer) notifyPoolExhaustedAs(ctx context.Context, exhaustion poolEx
 		}
 		text += ". Hand-over refused (" + why + "). Verify the job is still stopped before closing it."
 	} else {
+		event.OwnerLane = poolNoticeOwner(task)
 		event.NotifyType = "info"
 		event.Notice = ownerNoticeFor(task.Job, "pool_exhausted", false)
 		text = poolExhaustionText(exhaustion, task.Job)
@@ -463,6 +465,7 @@ func (h *HubServer) notifyPoolExhaustedAs(ctx context.Context, exhaustion poolEx
 			text += " (reason: " + why + ")"
 		}
 	}
+	event.JobID = laneEventTransportID(event.OwnerLane, eventID)
 	event.Text = utf8PrefixWithin(text, laneEventTextLimit)
 	result := h.relayLaneEventContext(ctx, event, nil)
 	if result.ID == 0 || result.PersistFailed {

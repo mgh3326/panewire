@@ -207,8 +207,8 @@ func TestAnnouncedReviewerQuotaStopStartsTheReplacementAndIsNotRelayedToTheOwner
 					t.Fatalf("first node command %q, want the pane probe", op)
 				}
 			} else {
-				eventually(t, 3*time.Second, "mergewake receives the hand-over refusal", func() bool {
-					items, err := f.hub.inbox.store.list("mergewake", false)
+				eventually(t, 3*time.Second, "the submission owner receives the hand-over refusal", func() bool {
+					items, err := f.hub.inbox.store.list("parent", false)
 					if err != nil {
 						t.Fatal(err)
 					}

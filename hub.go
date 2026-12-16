@@ -399,6 +399,9 @@ type hubJobEventPayload struct {
 	// inboxID is the lane inbox row that holds this lane.event whole, set by
 	// receiveInbox. The typed head points at it (laneEventRelayText).
 	inboxID int64
+	// quotaRefusalJob identifies a hub-owned capability decision that needs
+	// an inbox receipt and may replace that stop's legacy info notice.
+	quotaRefusalJob string
 	// lane.event uses these relay-only fields. It deliberately never enters
 	// the hub's job registration paths despite sharing the delivery envelope.
 	EventID        string    `json:"event_id,omitempty"`

@@ -1071,3 +1071,91 @@ func TestAnnouncedQuotaStopCapabilityNoticeRequiresVerifyingTheStop(t *testing.T
 		})
 	}
 }
+
+func TestAnnouncedQuotaStopCapabilityRefusalUsesSubmissionOwner(t *testing.T) {
+	const job = "mwr-9-p1"
+	f := newQuotaReplaceFixture(t, "implementer", job)
+	event := stopEvent(job, "ev-owner")
+	event.OwnerLane = ""
+	for _, delivery := range []string{"first delivery", "resend"} {
+		settled, filed := deliver(t, f, event, nil)
+		parent := ownerLines(t, f.hub, "pool-exhausted:")
+		mergewake, err := f.hub.inbox.store.list("mergewake", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(parent) != 1 || len(mergewake) != 0 || settled != 1 || filed != 0 {
+			t.Fatalf("%s: parent=%q mergewake=%+v settled=%d filed=%d, want only the submission owner's decision", delivery, parent, mergewake, settled, filed)
+		}
+	}
+}
+
+func TestAnnouncedQuotaStopCapabilityRefusalRetriesFailedInboxWrite(t *testing.T) {
+	const job = "pw-inbox-outage-9223"
+	f := newQuotaReplaceFixture(t, "implementer", job)
+	store := f.hub.inbox.store
+	if _, err := store.db.ExecContext(t.Context(), `CREATE TRIGGER refuse_quota_decision BEFORE INSERT ON lane_inbox
+		BEGIN SELECT RAISE(ABORT, 'fixture inbox outage'); END`); err != nil {
+		t.Fatal(err)
+	}
+	event := stopEvent(job, "ev-outage")
+	settled, filed := deliver(t, f, event, nil)
+	rows, err := store.poolActionsOf(t.Context(), job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lines := ownerLines(t, f.hub, "pool-exhausted:"); settled != 0 || filed != 0 || len(rows) != 1 || len(lines) != 0 {
+		t.Fatalf("during outage: settled=%d filed=%d refusal rows=%+v notices=%q, want a saved refusal without a receipt", settled, filed, rows, lines)
+	}
+	if _, err := store.db.ExecContext(t.Context(), `DROP TRIGGER refuse_quota_decision`); err != nil {
+		t.Fatal(err)
+	}
+	settled, filed = deliver(t, f, event, nil)
+	items, err := store.list("parent", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err = store.poolActionsOf(t.Context(), job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settled != 1 || filed != 0 || len(rows) != 1 || len(items) != 1 || items[0].Event.NotifyType != "decision" {
+		t.Fatalf("after retry: settled=%d filed=%d refusal rows=%+v inbox=%+v, want one refusal and one decision", settled, filed, rows, items)
+	}
+}
+
+func TestAnnouncedQuotaStopCapabilityRefusalReplacesLegacyCloseInstruction(t *testing.T) {
+	const job = "pw-legacy-inbox-9223"
+	f := newQuotaReplaceFixture(t, "implementer", job)
+	store := f.hub.inbox.store
+	event := stopEvent(job, "ev-upgrade")
+	exhaustion := poolExhaustion{Cause: poolCauseQuotaStop, StopEvent: event.EventID}
+	why := "node_lacks_handover_capabilities: " + hubCapabilityCloseOps
+	row := poolAction{ID: "legacy-refusal", Job: job, Node: "machine-a", Epoch: 1, Phase: poolActionDone, Data: poolActionData{
+		Owner: "parent", Kind: poolActionKindRefusal,
+		Handover: &poolHandover{Cause: exhaustion.Cause, StopEvent: exhaustion.StopEvent, Outcome: handoverFailed, Reason: why},
+	}}
+	now := f.hub.now()
+	if err := store.insertPoolAction(t.Context(), row, now); err != nil {
+		t.Fatal(err)
+	}
+	id := poolStopNoticeID(job, event.EventID)
+	legacy := hubJobEventPayload{EventID: id, JobID: laneEventTransportID("parent", id), OwnerLane: "parent", Host: "hub", Epoch: 1,
+		NotifyType: "info", Notice: ownerNoticeFor(job, "pool_exhausted", false),
+		Text: poolExhaustionText(exhaustion, job) + " (reason: " + why + ")"}
+	if _, err := store.put(relayEventDedupeKey("lane.event", legacy), "parent", "lane.event", "interrupt", legacy, now, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, delivery := range []string{"first replay", "resend"} {
+		settled, filed := deliver(t, f, event, nil)
+		items, err := store.list("parent", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if settled != 1 || filed != 0 || len(items) != 1 || items[0].Event.NotifyType != "decision" ||
+			!strings.Contains(items[0].Event.Text, "Verify the job is still stopped before closing it") ||
+			strings.Contains(items[0].Event.Text, "panewire job close") {
+			t.Fatalf("%s: settled=%d filed=%d unread inbox=%+v, want a readable verification decision in place of the old instruction", delivery, settled, filed, items)
+		}
+	}
+}
