@@ -400,8 +400,37 @@ listed as `unreadable: <key>`. An hk failure fails the command with the config
 exit status. So does a list that fills its 1000-document page: hk has no cursor
 here, so the count would be partial.
 
-The flag refuses nothing. Refusing a spawn by its task's expected duration
-comes with hk 9188, which builds on this record.
+**A day-sized worker spawn needs a reason (hk 9188, decision 594).** A spawn is
+covered when all of these hold: the role is `implementer` (the default counts),
+`--task` is given, the task's kind is not `research`, and the task's expected
+duration is 24h or more. A covered spawn goes ahead when it gives
+`--split-reason` or when the task's document already holds a reason; in the
+second case the spawn is added to the document and no new reason is. With
+neither (no document, or a document without a reason), `panewire spawn` and
+`panewire work` exit 2 before the request is saved or sent to the hub, with
+this one line:
+
+`refused: hk task <id> expects <expected>, one day or more (decision 594): add --split-reason '<why this ticket cannot be split>' once; later spawns of this task reuse it`
+
+The refusal code is `split_reason_required`. Any other spawn is not checked.
+
+The check never refuses on an hk it cannot read:
+
+- the task's document cannot be read (an hk error other than not found) or is
+  not a `spawn-split-reason/v1` record: a spawn without `--split-reason` goes
+  ahead;
+- the task itself cannot be read: the spawn goes ahead, with or without
+  `--split-reason`, and is not recorded.
+
+Both print one stderr line, `split-reason check skipped for task <id>: <error>`.
+An hk that does not answer does not change the other task checks of a spawn.
+
+`--dry-run` applies the same rule: it prints the refusal and exits 2, or prints
+`split-reason: would record for task <id>`, with ` (stored reason)` when the
+spawn would go ahead on the task's stored reason. It writes nothing.
+
+Only the submitting host checks. The spawns the hub builds itself (ladder
+steps, successor placement, quota-stop resumes and retries) are not checked.
 
 ### Hub transport (`via = "hub"`)
 

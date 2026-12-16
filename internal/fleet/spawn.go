@@ -411,6 +411,9 @@ type Task struct {
 	// Expected is the task's expected duration ("24h0m0s"); nil when unset.
 	// The headroom key reads it (select_headroom.go).
 	Expected *string `json:"expected"`
+	// Kind is the task's kind ("implement", "research"); "" when unset. The
+	// split reason rule reads it (split_check.go).
+	Kind string `json:"kind"`
 }
 
 // unlinkedReviewer is a reviewer that names the author's family but no
