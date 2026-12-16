@@ -37,13 +37,26 @@ const closeOpsRecheckInterval = 30 * time.Second
 // closeOpsReady reports whether this node may advertise and admit close ops
 // now. A node without a jobs root (and no fixture ledger) never may.
 func (client *HubClient) closeOpsReady(ctx context.Context) bool {
+	ready, _ := client.closeOpsReadiness(ctx)
+	return ready
+}
+
+func (client *HubClient) closeOpsReadiness(ctx context.Context) (bool, string) {
 	if client.nodeHubClose == nil && client.jobsInboxRoot == "" {
-		return false
+		return false, "no_enabled_file"
 	}
 	if client.nodeHubClose == nil && !client.closeOpsRecovered.Load() {
-		return false
+		return false, "not_recovered"
 	}
-	return client.hubCloseLedger().CloseOpsReady(ctx)
+	if readiness, ok := client.hubCloseLedger().(interface {
+		CloseOpsReadiness(context.Context) (bool, string)
+	}); ok {
+		return readiness.CloseOpsReadiness(ctx)
+	}
+	if client.hubCloseLedger().CloseOpsReady(ctx) {
+		return true, ""
+	}
+	return false, "not_recovered"
 }
 
 // spawnHelloCapabilities is hubSpawnCapabilities plus close_ops_v1 when the
@@ -51,8 +64,15 @@ func (client *HubClient) closeOpsReady(ctx context.Context) bool {
 // checkout, read fresh; it records what it decided about close ops so the
 // connected re-check can tell a change.
 func (client *HubClient) spawnHelloCapabilities(ctx context.Context) []string {
-	ready := client.closeOpsReady(ctx)
+	ready, reason := client.closeOpsReadiness(ctx)
+	return client.helloCapabilitiesForCloseOpsReadiness(ctx, ready, reason)
+}
+
+func (client *HubClient) helloCapabilitiesForCloseOpsReadiness(ctx context.Context, ready bool, reason string) []string {
 	client.closeOpsAdvertised.Store(ready)
+	if !ready {
+		slog.Warn("close ops not advertised", "reason", reason)
+	}
 	capabilities := slices.Clone(hubSpawnCapabilities)
 	if ready {
 		capabilities = append(capabilities, hubCapabilityCloseOps, hubCapabilityHandoverCheck, hubCapabilityCloseMissing, hubCapabilityHandoverSnapshot, hubCapabilitySnapshotStopSeq, hubCapabilityLadderClose, hubCapabilityLadderRecovery)
@@ -734,6 +754,7 @@ type nodeHubCloseLedger interface {
 	// CloseOpsReady is the node-wide precondition: the migration barrier
 	// was recorded and no older watcher or launcher runs (fleet.CloseOpsReady).
 	CloseOpsReady(ctx context.Context) bool
+	CloseOpsReadiness(ctx context.Context) (bool, string)
 	// SyncEvents makes the ledger's observed event names durable.
 	SyncEvents(job *os.Root) error
 	RecordIntent(ctx context.Context, job string, in fleet.HubCloseIntent) error
@@ -761,6 +782,9 @@ func (l nodeFleetHubClose) LockEnd(ctx context.Context, jobDir string) (func(), 
 }
 func (l nodeFleetHubClose) CloseOpsReady(ctx context.Context) bool {
 	return fleet.CloseOpsReady(ctx, l.jobs, nil)
+}
+func (l nodeFleetHubClose) CloseOpsReadiness(ctx context.Context) (bool, string) {
+	return fleet.CloseOpsReadiness(ctx, l.jobs, nil)
 }
 
 func syncNodeCloseEvents(job *os.Root) error {

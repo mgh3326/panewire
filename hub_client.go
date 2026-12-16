@@ -2528,10 +2528,16 @@ func (client *HubClient) serveConnection(ctx context.Context, connection *websoc
 			// fallback the capable hello was sent again once acknowledged
 			// (capsResent), so a re-check resends it too; a hub that refuses
 			// capabilities drops it and keeps the record it has.
-			if !acked || helloRetried && !capsResent || client.closeOpsReady(ctx) == client.closeOpsAdvertised.Load() {
+			if !acked || helloRetried && !capsResent {
 				continue
 			}
-			if err := client.writeHello(ctx, peer, client.helloCapabilities(client.spawnHelloCapabilities(ctx))); err != nil {
+			ready, reason := client.closeOpsReadiness(ctx)
+			if ready == client.closeOpsAdvertised.Load() {
+				continue
+			}
+			slog.Info("close ops readiness changed", "ready", ready, "reason", reason)
+			capabilities := client.helloCapabilities(client.helloCapabilitiesForCloseOpsReadiness(ctx, ready, reason))
+			if err := client.writeHello(ctx, peer, capabilities); err != nil {
 				return nil, err
 			}
 			// A repeated hello resets the hub's job and host state for this
