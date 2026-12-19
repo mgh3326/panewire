@@ -86,6 +86,28 @@ func newQuotaStopManager(s *Store, root string, act bool, logger *slog.Logger) (
 	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS quota_stall_wakes (event_id TEXT PRIMARY KEY, pane_id TEXT NOT NULL, state_change_seq INTEGER NOT NULL)`); err != nil {
 		return nil, err
 	}
+	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS quota_observations (event_id TEXT PRIMARY KEY, pane_id TEXT NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', label TEXT NOT NULL DEFAULT '', agent_status TEXT NOT NULL, state_change_seq INTEGER NOT NULL, episode_seq INTEGER NOT NULL, changed_at INTEGER NOT NULL, due_at INTEGER NOT NULL, claimed_until INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, completed INTEGER NOT NULL DEFAULT 0, outcome TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL DEFAULT 0)`); err != nil {
+		return nil, err
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS quota_observations_due ON quota_observations(completed,due_at)`); err != nil {
+		return nil, err
+	}
+	// Claims from a previous process are recoverable at startup.
+	if _, err := s.db.Exec(`UPDATE quota_observations SET claimed_until=0 WHERE completed=0`); err != nil {
+		return nil, err
+	}
+	// On upgrade carry pending eligible idle candidates and blocked wakes
+	// forward into the observation journal; finalized decisions remain in
+	// quota_stop_decisions for deduplication.
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO quota_observations(event_id,pane_id,workspace_id,label,agent_status,state_change_seq,episode_seq,changed_at,due_at,created) SELECT c.event_id,c.pane_id,c.workspace_id,c.label,c.agent_status,c.state_change_seq,CASE WHEN c.episode_seq=0 THEN c.state_change_seq ELSE c.episode_seq END,c.changed_at,c.due_at,c.changed_at FROM idle_wake_candidates c WHERE c.decision IN ('assigned','suppressed') AND c.settled_at IS NOT NULL`); err != nil {
+		return nil, err
+	}
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO quota_observations(event_id,pane_id,workspace_id,label,agent_status,state_change_seq,episode_seq,changed_at,due_at,created) SELECT b.event_id,b.pane_id,b.workspace_id,b.label,'blocked',b.state_change_seq,b.state_change_seq,b.changed_at,b.due_at,b.changed_at FROM quota_blocked_wakes b WHERE b.processed=0`); err != nil {
+		return nil, err
+	}
+	if _, err := s.db.Exec(`UPDATE quota_blocked_wakes SET processed=1 WHERE processed=0`); err != nil {
+		return nil, err
+	}
 	if !storeHasColumn(s.db, "quota_stop_decisions", "action_retry") {
 		if _, err := s.db.Exec(`ALTER TABLE quota_stop_decisions ADD COLUMN action_retry INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return nil, err
@@ -308,18 +330,48 @@ func (q *quotaStopManager) jobForPane(ctx context.Context, pane string) (HubActi
 	return found, count == 1 && found.JobID != "" && !quotaExcluded(found.AgentLabel)
 }
 
-// completedJobForPane finds the most recently completed job on pane, whose
-// task is checked separately (hk 9397).
 func (q *quotaStopManager) completedJobForPane(ctx context.Context, pane string) (HubActiveJob, bool) {
+	job, ok, _ := q.completedJobForPaneChecked(ctx, pane)
+	return job, ok
+}
+
+// completedJobForPaneChecked is completedJobForPane with index errors
+// propagated so a transient scan failure cannot consume a wake as NoJob.
+func (q *quotaStopManager) completedJobForPaneChecked(ctx context.Context, pane string) (HubActiveJob, bool, error) {
 	jobs, err := hubIndexFor(q.root).completedJobsByPane(ctx)
 	if err != nil {
-		return HubActiveJob{}, false
+		return HubActiveJob{}, false, err
 	}
 	found, ok := jobs[pane]
 	if !ok || found.JobID == "" || quotaExcluded(found.AgentLabel) {
-		return HubActiveJob{}, false
+		return HubActiveJob{}, false, nil
 	}
-	return found, true
+	if !q.jobOwnsPane(found.JobID, pane) {
+		return HubActiveJob{}, false, nil
+	}
+	return found, true, nil
+}
+
+// jobOwnsPane reports whether job is the newest binding of pane in the job's
+// herdr session. A job with no binding of pane is allowed as a legacy fixture.
+func (q *quotaStopManager) jobOwnsPane(jobID, pane string) bool {
+	cands := quotaPaneBindings(q.root, pane)
+	var own *paneBindingCandidate
+	for i := range cands {
+		if cands[i].jobID == jobID {
+			own = &cands[i]
+		}
+	}
+	if own == nil {
+		return true
+	}
+	newest := *own
+	for _, cand := range cands {
+		if cand.session == own.session && newerPaneBinding(cand, newest) {
+			newest = cand
+		}
+	}
+	return newest.jobID == jobID
 }
 
 // oldJobsByPane maps each pane whose only job started before the active
@@ -546,7 +598,10 @@ func (q *quotaStopManager) quotaTaskResolvedPR(ctx context.Context, jobID, taskI
 		return "", true
 	}
 	joinedPR, cwd := q.jobPRFacts(jobID)
-	change, ok := fleet.SelectJobPRChange(ctx, joinedPR, cwd, changes)
+	change, ok, retry := fleet.SelectJobPRChangeRetry(ctx, joinedPR, cwd, changes)
+	if retry {
+		return "", true
+	}
 	if !ok {
 		return "", false
 	}
@@ -715,7 +770,99 @@ const (
 	// quotaObservationRetry means a transient failure left the observation
 	// unconsumed: no decision row holds it and the wake must be offered again.
 	quotaObservationRetry
+	// quotaObservationStale means the pane, its job binding or the job attempt
+	// no longer matches the observation; the wake must not be read or acted on.
+	quotaObservationStale
 )
+
+const (
+	quotaObservationClaim     = 2 * time.Minute
+	quotaObservationRetryBase = time.Minute
+	quotaObservationRetryMax  = 5 * time.Minute
+	quotaNoJobRetry           = 5 * time.Minute
+)
+
+// claimObservation takes the next due quota observation and marks it in
+// flight. A failed or interrupted claim becomes due again at its backoff.
+func (q *quotaStopManager) claimObservation(ctx context.Context, now time.Time) (idleWakeCandidate, int, bool, error) {
+	q.store.mu.Lock()
+	defer q.store.mu.Unlock()
+	var c idleWakeCandidate
+	var sequence, episode, changedAt, dueAt int64
+	var attempts int
+	err := q.store.db.QueryRowContext(ctx, `SELECT event_id,pane_id,workspace_id,label,agent_status,state_change_seq,episode_seq,changed_at,due_at,attempts FROM quota_observations WHERE completed=0 AND due_at<=? AND claimed_until<=? ORDER BY due_at,event_id LIMIT 1`, now.UnixMilli(), now.UnixMilli()).Scan(&c.EventID, &c.PaneID, &c.WorkspaceID, &c.Label, &c.Status, &sequence, &episode, &changedAt, &dueAt, &attempts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return idleWakeCandidate{}, 0, false, nil
+	}
+	if err != nil {
+		return idleWakeCandidate{}, 0, false, err
+	}
+	c.StateChangeSeq = uint64(sequence)
+	if episode == 0 {
+		episode = sequence
+	}
+	c.EpisodeSeq = uint64(episode)
+	c.ChangedAt = time.UnixMilli(changedAt).UTC()
+	c.DueAt = time.UnixMilli(dueAt).UTC()
+	result, err := q.store.db.ExecContext(ctx, `UPDATE quota_observations SET claimed_until=?,attempts=attempts+1 WHERE event_id=? AND completed=0 AND claimed_until<=?`, now.Add(quotaObservationClaim).UnixMilli(), c.EventID, now.UnixMilli())
+	if err != nil {
+		return idleWakeCandidate{}, 0, false, err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return idleWakeCandidate{}, 0, false, nil
+	}
+	return c, attempts + 1, true, nil
+}
+
+func (q *quotaStopManager) rescheduleObservation(ctx context.Context, eventID string, now time.Time, delay time.Duration) {
+	if delay < quotaObservationRetryBase {
+		delay = quotaObservationRetryBase
+	}
+	if delay > quotaObservationRetryMax {
+		delay = quotaObservationRetryMax
+	}
+	q.store.mu.Lock()
+	defer q.store.mu.Unlock()
+	_, _ = q.store.db.ExecContext(ctx, `UPDATE quota_observations SET claimed_until=0,due_at=?,outcome='' WHERE event_id=? AND completed=0`, now.Add(delay).UnixMilli(), eventID)
+}
+
+func (q *quotaStopManager) finishObservation(ctx context.Context, eventID, outcome string) {
+	q.store.mu.Lock()
+	defer q.store.mu.Unlock()
+	_, _ = q.store.db.ExecContext(ctx, `UPDATE quota_observations SET completed=1,outcome=?,claimed_until=0 WHERE event_id=? AND completed=0`, outcome, eventID)
+}
+
+func (q *quotaStopManager) observationWasSuppressed(ctx context.Context, eventID string) bool {
+	q.store.mu.Lock()
+	defer q.store.mu.Unlock()
+	var decision string
+	err := q.store.db.QueryRowContext(ctx, `SELECT decision FROM idle_wake_candidates WHERE event_id=?`, eventID).Scan(&decision)
+	return err == nil && decision == idleWakeDecisionSuppressed
+}
+
+// drainObservations claims at most one due observation per tick. A backlog of
+// retries therefore cannot add one lookup timeout per candidate to the same
+// tick, and each failed observation backoff is per candidate.
+func (q *quotaStopManager) drainObservations(ctx context.Context, now time.Time) {
+	c, attempts, ok, err := q.claimObservation(ctx, now)
+	if err != nil || !ok {
+		return
+	}
+	switch q.observe(ctx, c, now) {
+	case quotaObservationRetry:
+		q.rescheduleObservation(ctx, c.EventID, now, time.Duration(attempts)*quotaObservationRetryBase)
+	case quotaObservationNoJob:
+		if q.observationWasSuppressed(ctx, c.EventID) {
+			q.rescheduleObservation(ctx, c.EventID, now, quotaNoJobRetry)
+		} else {
+			q.finishObservation(ctx, c.EventID, "no_job")
+		}
+	case quotaObservationStale:
+		q.finishObservation(ctx, c.EventID, "stale")
+	default:
+		q.finishObservation(ctx, c.EventID, "done")
+	}
+}
 
 func (q *quotaStopManager) observeBounded(ctx context.Context, c idleWakeCandidate, now time.Time) (noJob bool) {
 	return q.observe(ctx, c, now) == quotaObservationNoJob
@@ -731,6 +878,48 @@ func (q *quotaStopManager) discardReservation(ctx context.Context, eventID strin
 	q.store.mu.Unlock()
 }
 
+// observationPaneCurrent reports whether an observation with a real episode
+// still describes the pane's live eligible episode. Candidates created directly
+// by older callers (EpisodeSeq zero) skip the fence.
+func (q *quotaStopManager) observationPaneCurrent(ctx context.Context, c idleWakeCandidate) bool {
+	if c.EpisodeSeq == 0 {
+		return true
+	}
+	q.store.mu.Lock()
+	defer q.store.mu.Unlock()
+	var status string
+	var sequence, episode int64
+	if err := q.store.db.QueryRowContext(ctx, `SELECT agent_status,state_change_seq,COALESCE(NULLIF(episode_seq,0),state_change_seq) FROM idle_wake_panes WHERE pane_id=?`, c.PaneID).Scan(&status, &sequence, &episode); err != nil {
+		return false
+	}
+	if c.Status == "blocked" {
+		return status == "blocked" && uint64(sequence) == c.StateChangeSeq
+	}
+	return (status == "idle" || status == "done") && uint64(episode) == c.EpisodeSeq
+}
+
+func (q *quotaStopManager) observationJobCurrent(ctx context.Context, c idleWakeCandidate, job HubActiveJob) bool {
+	if c.EpisodeSeq == 0 {
+		return true
+	}
+	return q.observationPaneCurrent(ctx, c) && q.jobOwnsPane(job.JobID, c.PaneID)
+}
+
+func (q *quotaStopManager) observationAttemptCurrent(ctx context.Context, eventID, jobID string) bool {
+	if eventID == "" || jobID == "" {
+		return true
+	}
+	q.store.mu.Lock()
+	var reserved string
+	err := q.store.db.QueryRowContext(ctx, `SELECT attempt FROM quota_stop_decisions WHERE event_id=?`, eventID).Scan(&reserved)
+	q.store.mu.Unlock()
+	if err != nil {
+		return false
+	}
+	current, err := fleet.CurrentAttempt(filepath.Join(q.root, "jobs"), jobID)
+	return err == nil && current == reserved
+}
+
 // observe reads candidate c's screen once and decides a quota stop on it.
 func (q *quotaStopManager) observe(ctx context.Context, c idleWakeCandidate, now time.Time) quotaObservation {
 	clock := q.clock
@@ -738,13 +927,26 @@ func (q *quotaStopManager) observe(ctx context.Context, c idleWakeCandidate, now
 		clock = time.Now
 	}
 	started := clock()
+	if !q.observationPaneCurrent(ctx, c) {
+		return quotaObservationStale
+	}
 	scanCtx, scanCancel := context.WithTimeout(ctx, quotaStopScanBudget)
 	defer scanCancel()
 	active, activeCount, activeRevived, activeErr := q.activeJobForPane(scanCtx, c.PaneID)
-	job, ok := active, activeErr == nil && activeCount == 1 && active.JobID != "" && !quotaExcluded(active.AgentLabel)
+	if activeErr != nil {
+		return quotaObservationRetry
+	}
+	job, ok := active, activeCount == 1 && active.JobID != "" && !quotaExcluded(active.AgentLabel)
+	if ok && !q.jobOwnsPane(active.JobID, c.PaneID) {
+		ok = false
+	}
 	completedJob := false
-	if !ok && activeErr == nil && activeCount == 0 {
-		if finished, found := q.completedJobForPane(scanCtx, c.PaneID); found {
+	if !ok && activeCount <= 1 {
+		finished, found, err := q.completedJobForPaneChecked(scanCtx, c.PaneID)
+		if err != nil {
+			return quotaObservationRetry
+		}
+		if found {
 			job, ok, completedJob = finished, true, true
 		}
 	}
@@ -795,6 +997,9 @@ func (q *quotaStopManager) observe(ctx context.Context, c idleWakeCandidate, now
 		}
 		lookupCancel()
 	}
+	if c.EpisodeSeq != 0 && !q.observationJobCurrent(ctx, c, job) {
+		return quotaObservationStale
+	}
 	// Reserve the wake before touching the screen. The reservation has its own
 	// DB budget after the task/PR lookups: the scan context may already have
 	// expired while a slow hk answer arrived (hk 9397 review).
@@ -808,6 +1013,10 @@ func (q *quotaStopManager) observe(ctx context.Context, c idleWakeCandidate, now
 	if !fresh {
 		return quotaObservationDone
 	}
+	if c.EpisodeSeq != 0 && (!q.observationJobCurrent(ctx, c, job) || !q.observationAttemptCurrent(ctx, c.EventID, job.JobID)) {
+		q.discardReservation(ctx, c.EventID)
+		return quotaObservationStale
+	}
 	scanned := clock()
 	// The screen read and herdr's agent explain share one budget, so the herdr
 	// lookup cannot add a second timeout to each serial scan.
@@ -816,6 +1025,10 @@ func (q *quotaStopManager) observe(ctx context.Context, c idleWakeCandidate, now
 	screen, err := q.read(readCtx, c.PaneID)
 	readErr := readCtx.Err()
 	read := clock()
+	if c.EpisodeSeq != 0 && (!q.observationJobCurrent(ctx, c, job) || !q.observationAttemptCurrent(ctx, c.EventID, job.JobID)) {
+		q.discardReservation(ctx, c.EventID)
+		return quotaObservationStale
+	}
 	timing := []any{"scan_ms", scanned.Sub(started).Milliseconds(), "read_ms", read.Sub(scanned).Milliseconds()}
 	if err != nil {
 		// The reason says which bound ended the read: its own deadline, the
@@ -847,6 +1060,10 @@ func (q *quotaStopManager) observe(ctx context.Context, c idleWakeCandidate, now
 	// Devin's request-rate-limit text names the account limit but not the rung
 	// that drew it: the running profile names the pool (hk 4644).
 	stop = fleet.QuotaStopPool(stop, profile)
+	if c.EpisodeSeq != 0 && (!q.observationJobCurrent(ctx, c, job) || !q.observationAttemptCurrent(ctx, c.EventID, job.JobID)) {
+		q.discardReservation(ctx, c.EventID)
+		return quotaObservationStale
+	}
 	outcome := "not_quota"
 	if ok {
 		outcome = "quota"
@@ -1324,6 +1541,7 @@ func (q *quotaStopManager) tick(ctx context.Context, now time.Time, advanceSettl
 	if advanceSettle {
 		q.drainBlocked(ctx, now)
 	}
+	q.drainObservations(ctx, now)
 	// A pending wait keeps its pane token before the outbox can clear it.
 	q.refreshQuotaWaits(ctx, now)
 	// A clear herdr refused earlier is tried again until the token lapses.

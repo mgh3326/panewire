@@ -53,7 +53,7 @@ type HerdrAgentState struct {
 type idleWakeCandidate struct {
 	PaneID, WorkspaceID, Label, Status string
 	EventID, OwnerLane, Text, JobID    string
-	StateChangeSeq                     uint64
+	StateChangeSeq, EpisodeSeq         uint64
 	ChangedAt, DueAt, SettledAt        time.Time
 }
 
@@ -234,15 +234,15 @@ func (s *Store) idleWakeNamespace(ctx context.Context) (string, error) {
 
 type idleWakePaneState struct {
 	WorkspaceID, Label, Status                                   string
-	StateChangeSeq                                               uint64
+	StateChangeSeq, EpisodeSeq                                   uint64
 	UpstreamRevision, UpstreamStateChangeSeq, UpstreamGeneration int64
 	ChangedAt                                                    time.Time
 }
 
 func scanIdleWakePaneState(row *sql.Row) (idleWakePaneState, bool, error) {
 	var state idleWakePaneState
-	var sequence, changedAt int64
-	err := row.Scan(&state.WorkspaceID, &state.Label, &state.Status, &sequence, &state.UpstreamRevision, &state.UpstreamStateChangeSeq, &state.UpstreamGeneration, &changedAt)
+	var sequence, episode, changedAt int64
+	err := row.Scan(&state.WorkspaceID, &state.Label, &state.Status, &sequence, &episode, &state.UpstreamRevision, &state.UpstreamStateChangeSeq, &state.UpstreamGeneration, &changedAt)
 	if err == sql.ErrNoRows {
 		return idleWakePaneState{}, false, nil
 	}
@@ -250,6 +250,10 @@ func scanIdleWakePaneState(row *sql.Row) (idleWakePaneState, bool, error) {
 		return idleWakePaneState{}, false, err
 	}
 	state.StateChangeSeq = uint64(sequence)
+	if episode == 0 {
+		episode = sequence
+	}
+	state.EpisodeSeq = uint64(episode)
 	state.ChangedAt = time.UnixMilli(changedAt).UTC()
 	return state, true, nil
 }
@@ -279,12 +283,12 @@ func (m *idleWakeManager) Observe(ctx context.Context, observation HerdrAgentSta
 		return err
 	}
 	defer tx.Rollback()
-	state, found, err := scanIdleWakePaneState(tx.QueryRowContext(ctx, `SELECT workspace_id,label,agent_status,state_change_seq,upstream_revision,upstream_state_change_seq,upstream_generation,changed_at FROM idle_wake_panes WHERE pane_id=?`, observation.PaneID))
+	state, found, err := scanIdleWakePaneState(tx.QueryRowContext(ctx, `SELECT workspace_id,label,agent_status,state_change_seq,episode_seq,upstream_revision,upstream_state_change_seq,upstream_generation,changed_at FROM idle_wake_panes WHERE pane_id=?`, observation.PaneID))
 	if err != nil {
 		return err
 	}
 	if !found {
-		_, err = tx.ExecContext(ctx, `INSERT INTO idle_wake_panes(pane_id,workspace_id,label,agent_status,state_change_seq,upstream_revision,upstream_state_change_seq,upstream_generation,changed_at) VALUES(?,?,?,?,?,?,?,?,?)`, observation.PaneID, observation.WorkspaceID, observation.Label, observation.Status, 1, observation.Revision, observation.SourceStateChangeSeq, 1, at.UnixMilli())
+		_, err = tx.ExecContext(ctx, `INSERT INTO idle_wake_panes(pane_id,workspace_id,label,agent_status,state_change_seq,episode_seq,upstream_revision,upstream_state_change_seq,upstream_generation,changed_at) VALUES(?,?,?,?,?,?,?,?,?,?)`, observation.PaneID, observation.WorkspaceID, observation.Label, observation.Status, 1, 1, observation.Revision, observation.SourceStateChangeSeq, 1, at.UnixMilli())
 		if err != nil {
 			return err
 		}
@@ -353,6 +357,13 @@ func (m *idleWakeManager) Observe(ctx context.Context, observation HerdrAgentSta
 		}
 	}
 	sequence := state.StateChangeSeq + 1
+	episode := state.EpisodeSeq
+	if episode == 0 {
+		episode = state.StateChangeSeq
+	}
+	if upstreamReset || !eligibleIdleWakeStatus(state.Status) || !eligibleIdleWakeStatus(observation.Status) {
+		episode = sequence
+	}
 	if !eligibleIdleWakeStatus(observation.Status) {
 		if _, err = tx.ExecContext(ctx, `UPDATE idle_wake_candidates SET decision=?,decision_reason=? WHERE pane_id=? AND decision='' AND settled_at IS NULL`, idleWakeDecisionCancelled, "state_flap", observation.PaneID); err != nil {
 			return err
@@ -361,17 +372,28 @@ func (m *idleWakeManager) Observe(ctx context.Context, observation HerdrAgentSta
 	if !upstreamReset && state.Status == "working" && eligibleIdleWakeStatus(observation.Status) {
 		due := at.Add(m.settle)
 		eventID := idleWakeEventID(namespace, observation.PaneID, sequence)
-		if _, err = tx.ExecContext(ctx, `INSERT INTO idle_wake_candidates(pane_id,state_change_seq,workspace_id,label,agent_status,changed_at,due_at,event_id) VALUES(?,?,?,?,?,?,?,?)`, observation.PaneID, int64(sequence), workspace, label, observation.Status, at.UnixMilli(), due.UnixMilli(), eventID); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO idle_wake_candidates(pane_id,state_change_seq,episode_seq,workspace_id,label,agent_status,changed_at,due_at,event_id) VALUES(?,?,?,?,?,?,?,?,?)`, observation.PaneID, int64(sequence), int64(episode), workspace, label, observation.Status, at.UnixMilli(), due.UnixMilli(), eventID); err != nil {
 			return err
 		}
 	}
 	if m.quota != nil && !upstreamReset && observation.Status == "blocked" {
 		eventID := "quota-blocked:" + idleWakeEventID(namespace, observation.PaneID, sequence)
-		if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO quota_blocked_wakes(event_id,pane_id,workspace_id,label,state_change_seq,changed_at,due_at) VALUES(?,?,?,?,?,?,?)`, eventID, observation.PaneID, workspace, label, int64(sequence), at.UnixMilli(), at.Add(m.settle).UnixMilli()); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO quota_observations(event_id,pane_id,workspace_id,label,agent_status,state_change_seq,episode_seq,changed_at,due_at,created) VALUES(?,?,?,?,?,?,?,?,?,?)`, eventID, observation.PaneID, workspace, label, "blocked", int64(sequence), int64(episode), at.UnixMilli(), at.Add(m.settle).UnixMilli(), at.UnixMilli()); err != nil {
 			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE idle_wake_panes SET workspace_id=?,label=?,agent_status=?,state_change_seq=?,upstream_revision=?,upstream_state_change_seq=?,upstream_generation=?,changed_at=? WHERE pane_id=?`, workspace, label, observation.Status, int64(sequence), nextRevision, nextSourceSequence, generation, at.UnixMilli(), observation.PaneID)
+	if m.quota != nil && !upstreamReset && eligibleIdleWakeStatus(state.Status) && eligibleIdleWakeStatus(observation.Status) {
+		// An idle↔done continuation keeps the episode: reopen a completed
+		// observation that found no stop, and clear an undecided reservation so
+		// the same wake identity can be read again for this episode (hk 9397).
+		if _, err = tx.ExecContext(ctx, `DELETE FROM quota_stop_decisions WHERE decision='' AND event_id IN (SELECT event_id FROM quota_observations WHERE pane_id=? AND episode_seq=?)`, observation.PaneID, int64(episode)); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE quota_observations SET completed=0,outcome='',due_at=?,claimed_until=0,attempts=0 WHERE pane_id=? AND episode_seq=? AND completed=1 AND event_id NOT IN (SELECT event_id FROM quota_stop_decisions WHERE decision<>'')`, at.UnixMilli(), observation.PaneID, int64(episode)); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE idle_wake_panes SET workspace_id=?,label=?,agent_status=?,state_change_seq=?,episode_seq=?,upstream_revision=?,upstream_state_change_seq=?,upstream_generation=?,changed_at=? WHERE pane_id=?`, workspace, label, observation.Status, int64(sequence), int64(episode), nextRevision, nextSourceSequence, generation, at.UnixMilli(), observation.PaneID)
 	if err != nil {
 		return err
 	}
@@ -432,7 +454,7 @@ func (s *Store) markIdleWakePanesMissing(ctx context.Context, seen map[string]st
 		if _, err := tx.ExecContext(ctx, `UPDATE idle_wake_candidates SET decision=?,decision_reason=? WHERE pane_id=? AND decision='' AND settled_at IS NULL`, idleWakeDecisionCancelled, "pane_missing", pane); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE idle_wake_panes SET agent_status='unknown',state_change_seq=state_change_seq+1,changed_at=? WHERE pane_id=? AND agent_status!='unknown'`, at.UTC().UnixMilli(), pane); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE idle_wake_panes SET agent_status='unknown',episode_seq=state_change_seq+1,state_change_seq=state_change_seq+1,changed_at=? WHERE pane_id=? AND agent_status!='unknown'`, at.UTC().UnixMilli(), pane); err != nil {
 			return err
 		}
 	}
@@ -441,11 +463,15 @@ func (s *Store) markIdleWakePanesMissing(ctx context.Context, seen map[string]st
 
 func scanIdleWakeCandidate(rows *sql.Rows) (idleWakeCandidate, error) {
 	var candidate idleWakeCandidate
-	var sequence, changedAt, dueAt, settledAt int64
-	if err := rows.Scan(&candidate.PaneID, &sequence, &candidate.WorkspaceID, &candidate.Label, &candidate.Status, &changedAt, &dueAt, &settledAt, &candidate.EventID, &candidate.OwnerLane, &candidate.Text, &candidate.JobID); err != nil {
+	var sequence, episode, changedAt, dueAt, settledAt int64
+	if err := rows.Scan(&candidate.PaneID, &sequence, &episode, &candidate.WorkspaceID, &candidate.Label, &candidate.Status, &changedAt, &dueAt, &settledAt, &candidate.EventID, &candidate.OwnerLane, &candidate.Text, &candidate.JobID); err != nil {
 		return idleWakeCandidate{}, err
 	}
 	candidate.StateChangeSeq = uint64(sequence)
+	if episode == 0 {
+		episode = sequence
+	}
+	candidate.EpisodeSeq = uint64(episode)
 	candidate.ChangedAt = time.UnixMilli(changedAt).UTC()
 	candidate.DueAt = time.UnixMilli(dueAt).UTC()
 	candidate.SettledAt = time.UnixMilli(settledAt).UTC()
@@ -472,7 +498,7 @@ func (s *Store) idleWakeCandidatesReady(ctx context.Context, now time.Time, adva
 			return nil, err
 		}
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT pane_id,state_change_seq,workspace_id,label,agent_status,changed_at,due_at,settled_at,event_id,owner_lane,text,job_id
+	rows, err := tx.QueryContext(ctx, `SELECT pane_id,state_change_seq,episode_seq,workspace_id,label,agent_status,changed_at,due_at,settled_at,event_id,owner_lane,text,job_id
 	 FROM idle_wake_candidates WHERE decision='' AND settled_at IS NOT NULL AND (route_requested_at IS NULL OR route_requested_at<=?) ORDER BY settled_at,pane_id,state_change_seq`, now.Add(-idleWakeRouteRetry).UnixMilli())
 	if err != nil {
 		return nil, err
@@ -534,12 +560,10 @@ func (s *Store) decideIdleWakeRoute(ctx context.Context, decision hubIdleWakeRou
 		if _, err := tx.ExecContext(ctx, `UPDATE idle_wake_candidates SET decision=?,decision_reason=? WHERE event_id=? AND decision=''`, idleWakeDecisionSuppressed, decision.Reason, decision.EventID); err != nil {
 			return idleWakeCandidate{}, false, err
 		}
-		return idleWakeCandidate{}, false, tx.Commit()
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE idle_wake_candidates SET decision=?,owner_lane=?,text=?,job_id=? WHERE event_id=? AND decision=''`, idleWakeDecisionAssigned, decision.Lane, decision.Text, decision.JobID, decision.EventID); err != nil {
+	} else if _, err := tx.ExecContext(ctx, `UPDATE idle_wake_candidates SET decision=?,owner_lane=?,text=?,job_id=? WHERE event_id=? AND decision=''`, idleWakeDecisionAssigned, decision.Lane, decision.Text, decision.JobID, decision.EventID); err != nil {
 		return idleWakeCandidate{}, false, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT pane_id,state_change_seq,workspace_id,label,agent_status,changed_at,due_at,settled_at,event_id,owner_lane,text,job_id FROM idle_wake_candidates WHERE event_id=?`, decision.EventID)
+	rows, err := tx.QueryContext(ctx, `SELECT pane_id,state_change_seq,episode_seq,workspace_id,label,agent_status,changed_at,due_at,settled_at,event_id,owner_lane,text,job_id FROM idle_wake_candidates WHERE event_id=?`, decision.EventID)
 	if err != nil {
 		return idleWakeCandidate{}, false, err
 	}
@@ -563,7 +587,7 @@ func (s *Store) decideIdleWakeRoute(ctx context.Context, decision hubIdleWakeRou
 func (s *Store) assignedIdleWakeCandidates(ctx context.Context) ([]idleWakeCandidate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT pane_id,state_change_seq,workspace_id,label,agent_status,changed_at,due_at,settled_at,event_id,owner_lane,text,job_id FROM idle_wake_candidates WHERE decision=? AND materialized_at IS NULL ORDER BY settled_at,pane_id,state_change_seq`, idleWakeDecisionAssigned)
+	rows, err := s.db.QueryContext(ctx, `SELECT pane_id,state_change_seq,episode_seq,workspace_id,label,agent_status,changed_at,due_at,settled_at,event_id,owner_lane,text,job_id FROM idle_wake_candidates WHERE decision=? AND materialized_at IS NULL ORDER BY settled_at,pane_id,state_change_seq`, idleWakeDecisionAssigned)
 	if err != nil {
 		return nil, err
 	}
@@ -590,7 +614,7 @@ func (s *Store) assignedIdleWakeCandidates(ctx context.Context) ([]idleWakeCandi
 func (s *Store) suppressedIdleWakeCandidates(ctx context.Context) ([]idleWakeCandidate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT c.pane_id,c.state_change_seq,c.workspace_id,c.label,c.agent_status,c.changed_at,c.due_at,c.settled_at,c.event_id,c.owner_lane,c.text,c.job_id FROM idle_wake_candidates c JOIN idle_wake_panes p ON p.pane_id=c.pane_id AND p.state_change_seq=c.state_change_seq AND p.agent_status IN ('idle','done') WHERE c.decision=? AND c.settled_at IS NOT NULL AND c.event_id NOT IN (SELECT event_id FROM quota_stop_decisions) ORDER BY c.settled_at,c.pane_id,c.state_change_seq`, idleWakeDecisionSuppressed)
+	rows, err := s.db.QueryContext(ctx, `SELECT c.pane_id,c.state_change_seq,COALESCE(NULLIF(c.episode_seq,0),c.state_change_seq),c.workspace_id,c.label,c.agent_status,c.changed_at,c.due_at,c.settled_at,c.event_id,c.owner_lane,c.text,c.job_id FROM idle_wake_candidates c JOIN idle_wake_panes p ON p.pane_id=c.pane_id AND CASE WHEN p.episode_seq=0 THEN p.state_change_seq ELSE p.episode_seq END=CASE WHEN c.episode_seq=0 THEN c.state_change_seq ELSE c.episode_seq END AND p.agent_status IN ('idle','done') WHERE c.decision=? AND c.settled_at IS NOT NULL AND c.event_id NOT IN (SELECT event_id FROM quota_observations) ORDER BY c.settled_at,c.pane_id,c.state_change_seq`, idleWakeDecisionSuppressed)
 	if err != nil {
 		return nil, err
 	}
@@ -604,6 +628,20 @@ func (s *Store) suppressedIdleWakeCandidates(ctx context.Context) ([]idleWakeCan
 		candidates = append(candidates, candidate)
 	}
 	return candidates, rows.Err()
+}
+
+func (s *Store) ensureQuotaObservation(ctx context.Context, c idleWakeCandidate) error {
+	episode := c.EpisodeSeq
+	if episode == 0 {
+		episode = c.StateChangeSeq
+	}
+	// A route decision is already settled: its observation is due at the next
+	// available read, even if the candidate's settle clock is ahead of now.
+	due := int64(0)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO quota_observations(event_id,pane_id,workspace_id,label,agent_status,state_change_seq,episode_seq,changed_at,due_at,created) VALUES(?,?,?,?,?,?,?,?,?,?)`, c.EventID, c.PaneID, c.WorkspaceID, c.Label, c.Status, int64(c.StateChangeSeq), int64(episode), c.ChangedAt.UnixMilli(), due, c.ChangedAt.UnixMilli())
+	return err
 }
 
 func (s *Store) markIdleWakeMaterialized(ctx context.Context, eventID string, at time.Time) error {
@@ -663,12 +701,17 @@ func (m *idleWakeManager) ApplyRoute(ctx context.Context, decision hubIdleWakeRo
 		m.logger.Warn("idle-wake route decision rejected")
 		return
 	}
-	_, _, err := m.store.decideIdleWakeRoute(ctx, decision)
+	candidate, recorded, err := m.store.decideIdleWakeRoute(ctx, decision)
 	if err != nil {
 		m.logger.Warn("idle-wake route decision was not recorded")
 		return
 	}
 	at := m.now().UTC()
+	if recorded && m.quota != nil {
+		if err := m.store.ensureQuotaObservation(ctx, candidate); err != nil {
+			m.logger.Warn("quota observation was not recorded")
+		}
+	}
 	if !decision.Eligible && decision.Reason != idleWakeReasonDesignLane {
 		// A design-lane suppression is the hub's class and is logged there once
 		// per event; the node's aggregate WARN tally is for routes the hub could
@@ -676,6 +719,9 @@ func (m *idleWakeManager) ApplyRoute(ctx context.Context, decision hubIdleWakeRo
 		m.recordSuppressionLocked(decision.Reason, at)
 	}
 	m.materializeAssigned(ctx, at)
+	if m.quota != nil {
+		m.quota.drainObservations(ctx, at)
+	}
 }
 
 // recordSuppressionLocked tallies one suppressed idle-wake candidate by
@@ -715,22 +761,9 @@ func (m *idleWakeManager) flushSuppressionLogLocked(at time.Time) {
 	m.suppressWindowStart = at
 }
 
-// assignedCandidateCurrent reports whether candidate still describes the
-// pane's current idle episode (same local sequence and status).
-func (m *idleWakeManager) assignedCandidateCurrent(ctx context.Context, c idleWakeCandidate) bool {
-	m.store.mu.Lock()
-	defer m.store.mu.Unlock()
-	var seq int64
-	var status string
-	if err := m.store.db.QueryRowContext(ctx, `SELECT state_change_seq,agent_status FROM idle_wake_panes WHERE pane_id=?`, c.PaneID).Scan(&seq, &status); err != nil {
-		return false
-	}
-	return uint64(seq) == c.StateChangeSeq && status == c.Status
-}
-
-// materializeAssigned also reads the quota stops of suppressed candidates
-// (see suppressedIdleWakeCandidates): they get no event, but a stopped worker
-// still needs its quota decision.
+// materializeAssigned publishes the idle-wake of assigned candidates
+// independently of quota observation (which lives in quota_observations), and
+// transfers assigned/suppressed candidates into that journal first.
 func (m *idleWakeManager) materializeAssigned(ctx context.Context, at time.Time) {
 	if m.quota != nil {
 		m.observeSuppressed(ctx, at)
@@ -741,11 +774,9 @@ func (m *idleWakeManager) materializeAssigned(ctx context.Context, at time.Time)
 		return
 	}
 	for _, candidate := range candidates {
-		if m.quota != nil && m.assignedCandidateCurrent(ctx, candidate) {
-			if m.quota.observe(ctx, candidate, at) == quotaObservationRetry {
-				// Keep the candidate unmaterialized so the next tick retries the
-				// observation before the idle-wake event is published.
-				continue
+		if m.quota != nil {
+			if err := m.store.ensureQuotaObservation(ctx, candidate); err != nil {
+				m.logger.Warn("quota observation was not recorded")
 			}
 		}
 		record := emitRecord{NotifyType: "idle-wake", Type: "lane.event", Epoch: 1, CreatedAt: candidate.ChangedAt.UTC().Format(time.RFC3339Nano), OwnerLane: candidate.OwnerLane, Label: candidate.Label, PaneID: candidate.PaneID, EventID: candidate.EventID, Text: candidate.Text}
@@ -761,42 +792,18 @@ func (m *idleWakeManager) materializeAssigned(ctx context.Context, at time.Time)
 	}
 }
 
-// quotaNoJobRetry is how long a suppressed candidate whose pane has no local job
-// is left alone before the next look for one. Such a pane (a human's, say) can
-// stay idle for days, and every look scans the jobs directory.
-const quotaNoJobRetry = 5 * time.Minute
-
-// observeSuppressed reads the quota stop of each suppressed candidate still
-// waiting for its one read. Caller holds m.mu.
-func (m *idleWakeManager) observeSuppressed(ctx context.Context, at time.Time) {
+// observeSuppressed transfers suppressed idle-wake candidates into the
+// quota observation journal. It does not read the screen itself: the journal
+// retries quota observation independently of idle-wake delivery.
+func (m *idleWakeManager) observeSuppressed(ctx context.Context, _ time.Time) {
 	candidates, err := m.store.suppressedIdleWakeCandidates(ctx)
 	if err != nil {
 		m.logger.Warn("idle-wake suppressed quota scan unavailable")
 		return
 	}
-	live := make(map[string]struct{}, len(candidates))
 	for _, candidate := range candidates {
-		live[candidate.EventID] = struct{}{}
-		if retry, ok := m.quotaNoJob[candidate.EventID]; ok && at.Before(retry) {
-			continue
-		}
-		switch m.quota.observe(ctx, candidate, at) {
-		case quotaObservationNoJob:
-			if ctx.Err() == nil {
-				if m.quotaNoJob == nil {
-					m.quotaNoJob = make(map[string]time.Time)
-				}
-				m.quotaNoJob[candidate.EventID] = at.Add(quotaNoJobRetry)
-			} else {
-				delete(m.quotaNoJob, candidate.EventID)
-			}
-		default:
-			delete(m.quotaNoJob, candidate.EventID)
-		}
-	}
-	for id := range m.quotaNoJob {
-		if _, ok := live[id]; !ok {
-			delete(m.quotaNoJob, id)
+		if err := m.store.ensureQuotaObservation(ctx, candidate); err != nil {
+			m.logger.Warn("quota observation was not recorded")
 		}
 	}
 }

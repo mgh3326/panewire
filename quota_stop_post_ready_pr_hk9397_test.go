@@ -59,6 +59,10 @@ func TestQuotaStopPostReadyChangeLookupRetries_hk9397(t *testing.T) {
 		t.Fatalf("first change failure finalized: calls=%d decisions=%d blocked=%d", calls, rig.decisionRows(t), len(rig.blockedEvents()))
 	}
 	rig.manager.Tick(context.Background(), observeAt.Add(2*time.Second))
+	if calls != 1 || rig.decisionRows(t) != 0 || len(rig.blockedEvents()) != 0 {
+		t.Fatalf("failed change lookup retried before backoff: calls=%d decisions=%d blocked=%d", calls, rig.decisionRows(t), len(rig.blockedEvents()))
+	}
+	rig.manager.Tick(context.Background(), observeAt.Add(time.Minute+2*time.Second))
 	if calls != 2 || rig.decisionRows(t) != 1 || len(rig.blockedEvents()) != 1 {
 		t.Fatalf("change retry did not finalize: calls=%d decisions=%d blocked=%d", calls, rig.decisionRows(t), len(rig.blockedEvents()))
 	}

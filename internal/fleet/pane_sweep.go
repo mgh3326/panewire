@@ -1062,11 +1062,18 @@ func (s *TaskPaneSweeper) paneSweepPRCheck(ctx context.Context, a *App, j Job, t
 }
 
 // SelectJobPRChange picks the open change among changes that belongs to the
-// job's worktree, using the pane sweep's association: the job's joined PR
-// first, then the worktree's head and repository/ancestry. joined is the job's
-// named PR (job.joined), cwd its worktree. ok is false when no open change can
-// be associated with the job.
+// job's worktree, using the pane sweep's association; ok is false when no open
+// change can be associated. Retryable Git failures are reported by
+// SelectJobPRChangeRetry and read as a miss here for raw callers.
 func SelectJobPRChange(ctx context.Context, joined, cwd string, changes []PRChange) (PRChange, bool) {
+	change, ok, _ := SelectJobPRChangeRetry(ctx, joined, cwd, changes)
+	return change, ok
+}
+
+// SelectJobPRChangeRetry is SelectJobPRChange with retry reporting: joined is
+// the job's named PR (job.joined), cwd its worktree. retry is true when an
+// indeterminate Git failure may resolve on a later observation.
+func SelectJobPRChangeRetry(ctx context.Context, joined, cwd string, changes []PRChange) (PRChange, bool, bool) {
 	var open []PRChange
 	for _, change := range changes {
 		if change.Number > 0 && strings.EqualFold(change.State, "open") {
@@ -1074,7 +1081,7 @@ func SelectJobPRChange(ctx context.Context, joined, cwd string, changes []PRChan
 		}
 	}
 	if len(open) == 0 {
-		return PRChange{}, false
+		return PRChange{}, false, false
 	}
 	joinedNumber := prNumber(joined)
 	if joinedNumber > 0 {
@@ -1086,31 +1093,179 @@ func SelectJobPRChange(ctx context.Context, joined, cwd string, changes []PRChan
 			if repo != "" && strings.TrimSpace(change.Repo) != "" && !strings.EqualFold(strings.TrimSpace(change.Repo), repo) {
 				continue
 			}
-			return change, true
+			return change, true, false
 		}
 	}
-	if joinedNumber == 0 && len(open) == 1 {
-		return open[0], true
-	}
 	if cwd == "" {
-		return PRChange{}, false
+		if joinedNumber == 0 && len(open) == 1 {
+			return open[0], true, false
+		}
+		return PRChange{}, false, false
 	}
 	app := &App{Runner: ExecRunner{Timeout: 5 * time.Second}, Now: time.Now}
-	heads, ok := paneSweepHeads(ctx, app, cwd)
-	if !ok {
+	// Local HEAD is the cheapest exact identity and must be checked before any
+	// remote call that can time out.
+	headResult := app.call(ctx, "git", "-C", cwd, "rev-parse", "HEAD")
+	head := strings.TrimSpace(headResult.Out)
+	if headResult.Code != 0 || head == "" {
+		if jobPRGitIndeterminate(headResult) {
+			return PRChange{}, false, true
+		}
+		return PRChange{}, false, false
+	}
+	if change, ok := jobPRHeadMatch(open, head); ok {
+		// If two repositories carry the same exact head, use origin to tell
+		// which change is this worktree's before giving up.
+		matches := jobPRHeadMatches(open, head)
+		if len(matches) > 1 {
+			if originResult := app.call(ctx, "git", "-C", cwd, "remote", "get-url", "origin"); originResult.Code == 0 {
+				originRepo := originRepoName(strings.TrimSpace(originResult.Out))
+				for _, candidate := range matches {
+					repo := strings.TrimSpace(candidate.Repo)
+					if repo != "" && originRepo != "" && strings.EqualFold(repo, originRepo) {
+						return candidate, true, false
+					}
+				}
+			}
+		}
+		return change, true, false
+	}
+	branchResult := app.call(ctx, "git", "-C", cwd, "branch", "--show-current")
+	if branchResult.Code != 0 {
+		if jobPRGitIndeterminate(branchResult) {
+			return PRChange{}, false, true
+		}
+		return PRChange{}, false, false
+	}
+	heads := []string{head}
+	branch := strings.TrimSpace(branchResult.Out)
+	if branch != "" {
+		remote := app.call(ctx, "git", "-C", cwd, "ls-remote", "--exit-code", "origin", "refs/heads/"+branch)
+		switch remote.Code {
+		case 0:
+			tip, _, _ := strings.Cut(strings.TrimSpace(remote.Out), "\t")
+			if tip = strings.TrimSpace(tip); tip != "" && tip != head {
+				heads = append(heads, tip)
+			}
+		case 2:
+			// --exit-code: origin has no such branch.
+		default:
+			if !jobPRNoRemote(remote) {
+				return PRChange{}, false, true
+			}
+		}
+	}
+	if matches := jobPRHeadMatchesAny(open, heads); len(matches) == 1 {
+		return matches[0], true, false
+	} else if len(matches) > 1 {
+		originRepo := ""
+		if originResult := app.call(ctx, "git", "-C", cwd, "remote", "get-url", "origin"); originResult.Code == 0 {
+			originRepo = originRepoName(strings.TrimSpace(originResult.Out))
+		}
+		for _, candidate := range matches {
+			repo := strings.TrimSpace(candidate.Repo)
+			if repo != "" && originRepo != "" && strings.EqualFold(repo, originRepo) {
+				return candidate, true, false
+			}
+		}
+	}
+	originResult := app.call(ctx, "git", "-C", cwd, "remote", "get-url", "origin")
+	originRepo := ""
+	if originResult.Code == 0 {
+		originRepo = originRepoName(strings.TrimSpace(originResult.Out))
+	} else if !jobPRNoRemote(originResult) {
+		if jobPRGitIndeterminate(originResult) {
+			return PRChange{}, false, true
+		}
+	}
+	retry := false
+	for _, change := range open {
+		repo := strings.TrimSpace(change.Repo)
+		mayBeOurs := repo == "" || originRepo == "" || strings.EqualFold(repo, originRepo)
+		recorded := strings.TrimSpace(change.Head)
+		if !paneSweepCommitID.MatchString(recorded) {
+			continue
+		}
+		for _, candidateHead := range heads {
+			if candidateHead == "" {
+				continue
+			}
+			r := app.call(ctx, "git", "-C", cwd, "merge-base", "--is-ancestor", recorded, candidateHead)
+			switch {
+			case r.Code == 0:
+				return change, true, false
+			case r.Code == 1 && strings.TrimSpace(r.Err) == "":
+			default:
+				if jobPRGitIndeterminate(r) || r.Code == 1 {
+					retry = true
+				} else if !mayBeOurs {
+					continue
+				}
+			}
+		}
+	}
+	if retry {
+		return PRChange{}, false, true
+	}
+	return PRChange{}, false, false
+}
+
+func jobPRHeadMatch(changes []PRChange, head string) (PRChange, bool) {
+	matches := jobPRHeadMatches(changes, head)
+	if len(matches) == 0 {
 		return PRChange{}, false
 	}
-	if number, found := paneSweepOpenPR(open, heads); found {
-		return prChangeByNumber(open, number)
+	return matches[0], true
+}
+
+func jobPRHeadMatches(changes []PRChange, head string) []PRChange {
+	var matches []PRChange
+	for _, change := range changes {
+		if head != "" && strings.EqualFold(strings.TrimSpace(change.Head), head) {
+			matches = append(matches, change)
+		}
 	}
-	origin := paneSweepOriginRepo(ctx, app, cwd)
-	ancestor := func(recorded, head string) paneSweepAncestry {
-		return paneSweepIsAncestor(ctx, app, cwd, recorded, head)
+	return matches
+}
+
+func jobPRHeadMatchesAny(changes []PRChange, heads []string) []PRChange {
+	var matches []PRChange
+	for _, change := range changes {
+		changeHead := strings.TrimSpace(change.Head)
+		for _, head := range heads {
+			if head != "" && strings.EqualFold(changeHead, head) {
+				matches = append(matches, change)
+				break
+			}
+		}
 	}
-	if number, ancestry := paneSweepDescendantPR(open, heads, origin, ancestor); ancestry == paneSweepAncestorYes {
-		return prChangeByNumber(open, number)
+	return matches
+}
+
+func jobPRNoRemote(r Result) bool {
+	if r.Code == exitTimeout {
+		return false
 	}
-	return PRChange{}, false
+	msg := strings.ToLower(r.Err + " " + r.Out)
+	return strings.Contains(msg, "no such remote") || strings.Contains(msg, "does not appear to be a git repository")
+}
+
+func jobPRGitIndeterminate(r Result) bool {
+	if r.Code == exitTimeout {
+		return true
+	}
+	msg := strings.ToLower(r.Err)
+	if strings.Contains(msg, "not a git repository") || strings.Contains(msg, "no such file or directory") || strings.Contains(msg, "cannot change to") {
+		return false
+	}
+	switch r.Code {
+	case 1:
+		return strings.TrimSpace(r.Err) != ""
+	case 128:
+		return false
+	default:
+		return r.Code != 0 && r.Code != 2
+	}
 }
 
 func prChangeByNumber(changes []PRChange, number int) (PRChange, bool) {

@@ -387,6 +387,11 @@ func TestQuotaStopPostReadyScreenReadFailureRetries_hk9397(t *testing.T) {
 			} else {
 				rig.routeAssigned(request, at)
 			}
+			if calls != 1 || rig.decisionRows(t) != 0 || len(rig.blockedEvents()) != 0 {
+				t.Fatalf("first failed observation reads=%d decisions=%d blocked=%d, want 1, 0 and 0", calls, rig.decisionRows(t), len(rig.blockedEvents()))
+			}
+			// The retry has its own backoff and does not run before its due time.
+			rig.manager.Tick(context.Background(), rig.now.Add(time.Minute+2*time.Second))
 			if calls != 2 {
 				t.Fatalf("screen reads = %d, want 2 (one failed, one retry)", calls)
 			}
@@ -419,7 +424,7 @@ func TestQuotaStopPostReadyScreenReadFailureRetries_hk9397(t *testing.T) {
 			t.Fatalf("first blocked tick reads=%d decisions=%d, want 1 and 0", calls, rig.decisionRows(t))
 		}
 		var dueAt int64
-		if err := rig.store.db.QueryRow(`SELECT due_at FROM quota_blocked_wakes`).Scan(&dueAt); err != nil {
+		if err := rig.store.db.QueryRow(`SELECT due_at FROM quota_observations WHERE event_id LIKE 'quota-blocked:%'`).Scan(&dueAt); err != nil {
 			t.Fatal(err)
 		}
 		if dueAt <= rig.now.Add(2*time.Second).UnixMilli() {
@@ -497,6 +502,10 @@ func TestQuotaStopPostReadyTransientTaskLookupRetries_hk9397(t *testing.T) {
 				t.Fatalf("first transient lookup consumed wake: calls=%d decisions=%d blocked=%d sends=%d announced=%v", calls, rig.decisionRows(t), len(rig.blockedEvents()), rig.sends, rig.announce)
 			}
 			rig.manager.Tick(context.Background(), observeAt.Add(2*time.Second))
+			if calls != 1 || rig.decisionRows(t) != 0 || len(rig.blockedEvents()) != 0 {
+				t.Fatalf("failed observation retried before its backoff due: calls=%d decisions=%d blocked=%d", calls, rig.decisionRows(t), len(rig.blockedEvents()))
+			}
+			rig.manager.Tick(context.Background(), observeAt.Add(time.Minute+2*time.Second))
 			if calls != 2 || rig.decisionRows(t) != 1 || len(rig.blockedEvents()) != 1 || len(rig.announce) != 0 || rig.sends != 0 {
 				t.Fatalf("retry did not deliver one notice: calls=%d decisions=%d blocked=%d sends=%d announced=%v", calls, rig.decisionRows(t), len(rig.blockedEvents()), rig.sends, rig.announce)
 			}
@@ -523,6 +532,7 @@ func TestQuotaStopPostReadyAssignedRetrySkipsStalePane_hk9397(t *testing.T) {
 	}
 	rig.observe("working", 13, rig.now.Add(time.Second))
 	rig.manager.Tick(context.Background(), rig.now.Add(2*time.Second))
+	rig.manager.Tick(context.Background(), rig.now.Add(time.Minute+2*time.Second))
 	if rig.reads != 1 {
 		t.Fatalf("stale assigned wake was read again: reads=%d", rig.reads)
 	}
