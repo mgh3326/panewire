@@ -149,13 +149,15 @@ func spawnSentryFailurePolicy(reason string) (sentry.Level, bool) {
 }
 
 // spawnSentryClient is the hub's private Sentry client, built once from the
-// configured DSN; nil when reporting is not configured.
+// configured DSN; nil when reporting is not configured. Its error events are
+// bounded per key (hub_spawn_event_bound.go).
 func (h *HubServer) spawnSentryClient() *sentry.Client {
 	h.spawnTraceOnce.Do(func() {
 		if h.spawnSentry == nil {
-			client, err := sentry.NewClient(spawnSentryOptions(strings.TrimSpace(os.Getenv(crashReportDSNEnv))))
+			client, err := h.newSpawnSentryClient(strings.TrimSpace(os.Getenv(crashReportDSNEnv)), nil)
 			if err == nil {
 				h.spawnSentry = client
+				h.logger.Info("sentry event bound", "first", "always", "per_key", 1, "window", "10m")
 			}
 		}
 	})

@@ -15,6 +15,7 @@ import (
 	"github.com/mgh3326/panewire/internal/fleetevent"
 	"github.com/mgh3326/panewire/internal/hubretry"
 	"github.com/mgh3326/panewire/internal/quota/shared"
+	"github.com/mgh3326/panewire/internal/sentrybound"
 )
 
 // BuildVersion and BuildCommit are set by the binary's main from its link-time
@@ -134,6 +135,10 @@ type App struct {
 	// SentryWarning sends one warning-level Sentry event. Tests substitute it;
 	// nil uses SENTRY_DSN_PANEWIRE (sentry_warning.go).
 	SentryWarning func(fingerprint []string, message string, tags map[string]string)
+	// sentryBound holds repeats of one warning back before SentryWarning; it is
+	// allocated on first use by sentryLimiter (sentry_warning.go). App is copied
+	// by value in places, so the limiter is held by pointer.
+	sentryBound *sentrybound.Limiter
 	// IsDesignLane is the loaded hub relay policy's design-lane classifier.
 	// Root CLI and hub callers inject it so consult selection shares that
 	// policy. Nil uses the built-in list (consultDesignLane).

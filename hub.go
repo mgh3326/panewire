@@ -26,6 +26,7 @@ import (
 	"github.com/getsentry/sentry-go"
 	"github.com/mgh3326/panewire/internal/configkeys"
 	"github.com/mgh3326/panewire/internal/fleet"
+	"github.com/mgh3326/panewire/internal/sentrybound"
 )
 
 const (
@@ -556,6 +557,7 @@ type HubServer struct {
 	dbHealth             *hubDatabaseHealth
 	spawnTraceOnce       sync.Once
 	spawnSentry          *sentry.Client
+	spawnEventBound      sentrybound.Limiter
 	spawnCoordinatorOnce sync.Once
 	poolActionOnce       sync.Once
 	poolStoreWarningOnce sync.Once

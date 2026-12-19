@@ -1,0 +1,82 @@
+// Package sentrybound bounds how many error events one failure sends to Sentry.
+// The hub's spawn client and the node's warning path both use it, so a single
+// repeated failure cannot use the whole error-event allowance.
+package sentrybound
+
+import (
+	"container/list"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// Window is how long events of a key are held after one of them is sent.
+	Window = 10 * time.Minute
+	// MaxKeys caps the keys remembered at once. The least recently used key is
+	// forgotten first, and its held count with it.
+	MaxKeys = 512
+
+	keySeparator = "\x1f"
+)
+
+// Limiter sends the first event of a key at once, then holds further events of
+// that key until Window has passed since the last send. The zero value is ready
+// to use. It runs no goroutine or timer: each call checks and updates state
+// under one mutex.
+type Limiter struct {
+	mu   sync.Mutex
+	keys map[string]*keyState
+	// recent orders the keys by last use, most recent at the front.
+	recent list.List
+}
+
+type keyState struct {
+	key    string
+	sentAt time.Time
+	held   int
+	elem   *list.Element
+}
+
+// Key names the failure an event belongs to: its fingerprint joined with a
+// separator, or its message when it has no fingerprint.
+func Key(fingerprint []string, message string) string {
+	if len(fingerprint) == 0 {
+		return message
+	}
+	return strings.Join(fingerprint, keySeparator)
+}
+
+// Allow reports whether an event for key is sent at now. When it is sent after
+// held events, heldBack counts the events held since the key's previous send;
+// otherwise heldBack is 0.
+func (l *Limiter) Allow(key string, now time.Time) (send bool, heldBack int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.keys == nil {
+		l.keys = make(map[string]*keyState)
+	}
+	state, ok := l.keys[key]
+	if !ok {
+		if len(l.keys) >= MaxKeys {
+			oldest := l.recent.Back()
+			l.recent.Remove(oldest)
+			delete(l.keys, oldest.Value.(*keyState).key)
+		}
+		state = &keyState{key: key, sentAt: now}
+		state.elem = l.recent.PushFront(state)
+		l.keys[key] = state
+		return true, 0
+	}
+	l.recent.MoveToFront(state.elem)
+	// A clock that moved back is not a hold: the event is sent and the window
+	// restarts, so a backward step cannot silence a key until the clock catches up.
+	if elapsed := now.Sub(state.sentAt); elapsed >= 0 && elapsed < Window {
+		state.held++
+		return false, 0
+	}
+	heldBack = state.held
+	state.held = 0
+	state.sentAt = now
+	return true, heldBack
+}
