@@ -48,10 +48,13 @@ func Key(fingerprint []string, message string) string {
 
 // Allow reports whether an event for key is sent at now. When it is sent after
 // held events, heldBack counts the events held since the key's previous send;
-// otherwise heldBack is 0.
-func (l *Limiter) Allow(key string, now time.Time) (send bool, heldBack int) {
+// otherwise heldBack is 0. now is called once, under the limiter's mutex, as the
+// first step of the check, so the instant it returns is the instant the window
+// is judged against.
+func (l *Limiter) Allow(key string, now func() time.Time) (send bool, heldBack int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	at := now()
 	if l.keys == nil {
 		l.keys = make(map[string]*keyState)
 	}
@@ -61,19 +64,19 @@ func (l *Limiter) Allow(key string, now time.Time) (send bool, heldBack int) {
 		if len(l.keys) >= MaxKeys {
 			l.forgetLeastRecentlyUsed()
 		}
-		l.keys[key] = &keyState{sentAt: now, used: l.uses}
+		l.keys[key] = &keyState{sentAt: at, used: l.uses}
 		return true, 0
 	}
 	state.used = l.uses
 	// A clock that moved back is not a hold: the event is sent and the window
 	// restarts, so a backward step cannot silence a key until the clock catches up.
-	if elapsed := now.Sub(state.sentAt); elapsed >= 0 && elapsed < Window {
+	if elapsed := at.Sub(state.sentAt); elapsed >= 0 && elapsed < Window {
 		state.held++
 		return false, 0
 	}
 	heldBack = state.held
 	state.held = 0
-	state.sentAt = now
+	state.sentAt = at
 	return true, heldBack
 }
 

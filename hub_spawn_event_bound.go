@@ -23,7 +23,7 @@ func (h *HubServer) newSpawnSentryClient(dsn string, transport sentry.Transport)
 			return nil
 		}
 		key := sentrybound.Key(event.Fingerprint, event.Message)
-		send, heldBack := h.spawnEventBound.Allow(key, h.now())
+		send, heldBack := h.spawnEventBound.Allow(key, h.now)
 		if !send {
 			return nil
 		}

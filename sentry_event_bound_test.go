@@ -108,3 +108,25 @@ func TestSentryEventBoundHubLogsOnce(t *testing.T) {
 		t.Fatalf("bound line=%q", lines[0])
 	}
 }
+
+// A client with no DSN sends nothing, so the hub does not claim a bound for it.
+func TestSentryEventBoundHubNoLogWithoutDSN(t *testing.T) {
+	var logs bytes.Buffer
+	hub, err := NewHubServer(HubServerConfig{
+		Tokens: map[string]string{"operator": "op", "host-a": "node-token"},
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hub.Close() })
+	t.Setenv(crashReportDSNEnv, "")
+	t.Setenv("SENTRY_DSN", "")
+
+	if client := hub.spawnSentryClient(); client != nil {
+		t.Cleanup(client.Close)
+	}
+	if strings.Contains(logs.String(), "sentry event bound") {
+		t.Fatalf("bound line logged without a DSN: %q", logs.String())
+	}
+}

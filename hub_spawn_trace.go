@@ -157,7 +157,9 @@ func (h *HubServer) spawnSentryClient() *sentry.Client {
 			client, err := h.newSpawnSentryClient(strings.TrimSpace(os.Getenv(crashReportDSNEnv)), nil)
 			if err == nil {
 				h.spawnSentry = client
-				h.logger.Info("sentry event bound", "first", "always", "per_key", 1, "window", "10m")
+				if client.Options().Dsn != "" {
+					h.logger.Info("sentry event bound", "first", "always", "per_key", 1, "window", "10m")
+				}
 			}
 		}
 	})
