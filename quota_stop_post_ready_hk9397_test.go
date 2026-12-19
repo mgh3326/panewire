@@ -357,6 +357,46 @@ func TestQuotaStopPostReadyAuthorPRRef_hk9397(t *testing.T) {
 	}
 }
 
+// A failed notice policy lookup must neither keep an expired notice deadline
+// nor poison the manager's shared policy cache used by the running-job path.
+func TestQuotaStopPostReadyPolicyFailureDoesNotPoisonRunningPath_hk9397(t *testing.T) {
+	rig := newPostReadyQuotaRig(t, true, postReadyTaskJSON("reviewing", 3), postReadyClaudeLimitScreen)
+	originalPolicy := rig.q.hk.policy
+	calls := 0
+	rig.q.hk.policy = func(ctx context.Context) ([]byte, error) {
+		calls++
+		if calls == 1 {
+			return nil, errors.New("hk policy unavailable")
+		}
+		return originalPolicy(ctx)
+	}
+	request := rig.settle("done")
+	if noJob := rig.q.observeBounded(context.Background(), rig.candidate(request), rig.now); !noJob {
+		t.Fatalf("notice observe returned noJob=%v, want true", noJob)
+	}
+	if len(rig.blockedEvents()) != 0 || calls != 1 {
+		t.Fatalf("failed notice policy lookup produced events=%+v calls=%d, want none and 1", rig.blockedEvents(), calls)
+	}
+	// The same job is live again: the running path uses the shared policy cache.
+	if err := os.Remove(filepath.Join(rig.manager.inboxRoot, "jobs", "job-post-ready", "events", "00003-job.completed.json")); err != nil {
+		t.Fatal(err)
+	}
+	rig.q.read = func(context.Context, string) (string, error) { return postReadyRunningLimitScreen, nil }
+	c := rig.candidate(request)
+	c.Status = "idle"
+	c.EventID += "-running"
+	if noJob := rig.q.observeBounded(context.Background(), c, rig.now); noJob {
+		t.Fatalf("running observe returned noJob=true, want main's active path")
+	}
+	var decision, reason string
+	if err := rig.store.db.QueryRow(`SELECT decision,reason FROM quota_stop_decisions WHERE event_id=?`, c.EventID).Scan(&decision, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if decision != "wait" || reason != "reset_within_expected" || calls != 2 {
+		t.Fatalf("running decision=%s reason=%s policy calls=%d, want wait reset_within_expected after fresh fetch", decision, reason, calls)
+	}
+}
+
 // A revived completed job takes today's running path and never emits the
 // post-READY notice.
 func TestQuotaStopPostReadyAuthorRevivedJobTakesRunningPath_hk9397(t *testing.T) {

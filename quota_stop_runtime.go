@@ -755,7 +755,21 @@ func (q *quotaStopManager) noticePostReadyAuthor(ctx context.Context, c idleWake
 		return
 	}
 	stop = fleet.QuotaStopPool(stop, profile)
-	policy, policyOK := q.loadPolicy(lookupCtx, now)
+	policyCtx, policyCancel := context.WithTimeout(ctx, quotaStopLookupBudget)
+	policyBody, policyErr := q.hk.policy(policyCtx)
+	policyCancel()
+	if policyErr != nil {
+		warn("policy_lookup", policyErr)
+		return
+	}
+	var policyDoc struct {
+		Body string `json:"body"`
+	}
+	if err := json.Unmarshal(policyBody, &policyDoc); err != nil {
+		warn("policy_lookup", errors.New("unreadable_policy"))
+		return
+	}
+	policy, policyOK := parseQuotaPolicy(policyDoc.Body)
 	if !policyOK {
 		warn("policy_lookup", errors.New("policy_unavailable"))
 		return
