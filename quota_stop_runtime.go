@@ -163,7 +163,9 @@ func newQuotaStopManager(s *Store, root string, act bool, logger *slog.Logger) (
 	q.publishRung = fleet.PublishLimitObserved
 	q.read = func(ctx context.Context, pane string) (string, error) {
 		session := ""
-		if q.session != nil {
+		if requested, ok := relaySessionFrom(ctx); ok {
+			session = requested
+		} else if q.session != nil {
 			session = q.session("", pane)
 		}
 		readCtx := withRelaySession(ctx, session)
@@ -607,36 +609,55 @@ func (q *quotaStopManager) noticePostReadyAuthor(ctx context.Context, c idleWake
 		session     string
 		completedAt time.Time
 	}
-	var runs []completedRun
-	scanCtx, scanCancel := context.WithTimeout(ctx, quotaStopScanBudget)
-	err := hubIndexFor(q.root).visitJobs(scanCtx, true, func(indexed *hubIndexedJob) bool {
-		run := indexed.reduction.ended
-		if run.kind != "job.completed" || run.paneID != c.PaneID || !validHubActiveJob(run.active) || quotaExcluded(run.active.AgentLabel) {
+	collectRuns := func() ([]completedRun, error) {
+		var runs []completedRun
+		scanCtx, scanCancel := context.WithTimeout(ctx, quotaStopScanBudget)
+		defer scanCancel()
+		err := hubIndexFor(q.root).visitJobs(scanCtx, true, func(indexed *hubIndexedJob) bool {
+			run := indexed.reduction.ended
+			if run.kind != "job.completed" || run.paneID != c.PaneID || !validHubActiveJob(run.active) || quotaExcluded(run.active.AgentLabel) {
+				return true
+			}
+			var binding *hubPaneBindingFact
+			for i := range indexed.bindings {
+				fact := &indexed.bindings[i]
+				if fact.pane != c.PaneID {
+					continue
+				}
+				if binding == nil || fact.createdAt > binding.createdAt || fact.createdAt == binding.createdAt && fact.seq > binding.seq {
+					binding = fact
+				}
+			}
+			active := run.active
+			active.Pane = run.paneID
+			active.Profile = run.profile
+			active.LastEventKind = run.kind
+			active.LastEventAt = run.completedAt.UTC().Format(time.RFC3339Nano)
+			session := ""
+			if binding != nil {
+				session = binding.session
+			}
+			runs = append(runs, completedRun{jobs: active, session: session, completedAt: run.completedAt})
 			return true
-		}
-		var binding *hubPaneBindingFact
-		for i := range indexed.bindings {
-			fact := &indexed.bindings[i]
-			if fact.pane != c.PaneID {
+		})
+		return runs, err
+	}
+	selectRun := func(runs []completedRun, session string) (completedRun, bool) {
+		var selected completedRun
+		for _, run := range runs {
+			if session != "" && run.session != session {
 				continue
 			}
-			if binding == nil || fact.createdAt > binding.createdAt || fact.createdAt == binding.createdAt && fact.seq > binding.seq {
-				binding = fact
+			if selected.jobs.JobID == "" || run.completedAt.After(selected.completedAt) {
+				selected = run
 			}
 		}
-		active := run.active
-		active.Pane = run.paneID
-		active.Profile = run.profile
-		active.LastEventKind = run.kind
-		active.LastEventAt = run.completedAt.UTC().Format(time.RFC3339Nano)
-		session := ""
-		if binding != nil {
-			session = binding.session
+		if selected.jobs.JobID == "" || quotaExcluded(selected.jobs.AgentLabel) {
+			return completedRun{}, false
 		}
-		runs = append(runs, completedRun{jobs: active, session: session, completedAt: run.completedAt})
-		return true
-	})
-	scanCancel()
+		return selected, true
+	}
+	runs, err := collectRuns()
 	if err != nil {
 		warn("job_index", err)
 		return
@@ -671,16 +692,8 @@ func (q *quotaStopManager) noticePostReadyAuthor(ctx context.Context, c idleWake
 			}
 		}
 	}
-	var selected completedRun
-	for _, run := range runs {
-		if observedSession != "" && run.session != observedSession {
-			continue
-		}
-		if selected.jobs.JobID == "" || run.completedAt.After(selected.completedAt) {
-			selected = run
-		}
-	}
-	if selected.jobs.JobID == "" || quotaExcluded(selected.jobs.AgentLabel) {
+	selected, ok := selectRun(runs, observedSession)
+	if !ok {
 		return
 	}
 	job := selected.jobs
@@ -690,26 +703,44 @@ func (q *quotaStopManager) noticePostReadyAuthor(ctx context.Context, c idleWake
 	}
 	// Pane reuse: a newer job bound to the same pane in the observed session
 	// takes precedence; another session's pane ID is a different pane.
-	activeBindings := quotaPaneBindings(q.root, c.PaneID)
-	if selectedSession != "" {
-		filtered := make([]paneBindingCandidate, 0, len(activeBindings))
-		for _, binding := range activeBindings {
-			if binding.session == selectedSession {
-				filtered = append(filtered, binding)
+	ownsNewestBinding := func() bool {
+		activeBindings := quotaPaneBindings(q.root, c.PaneID)
+		if selectedSession != "" {
+			filtered := make([]paneBindingCandidate, 0, len(activeBindings))
+			for _, binding := range activeBindings {
+				if binding.session == selectedSession {
+					filtered = append(filtered, binding)
+				}
+			}
+			activeBindings = filtered
+			if len(activeBindings) == 0 {
+				return false
 			}
 		}
-		activeBindings = filtered
-	}
-	if len(activeBindings) > 0 {
+		if len(activeBindings) == 0 {
+			return true
+		}
 		newest := activeBindings[0]
 		for _, binding := range activeBindings[1:] {
 			if newerPaneBinding(binding, newest) {
 				newest = binding
 			}
 		}
-		if newest.jobID != job.JobID {
-			return
+		return newest.jobID == job.JobID
+	}
+	if !ownsNewestBinding() {
+		return
+	}
+	validateSelected := func() (bool, error) {
+		currentRuns, err := collectRuns()
+		if err != nil {
+			return false, err
 		}
+		current, ok := selectRun(currentRuns, selectedSession)
+		if !ok || current.jobs.JobID != selected.jobs.JobID || !current.completedAt.Equal(selected.completedAt) || current.session != selected.session {
+			return false, nil
+		}
+		return ownsNewestBinding(), nil
 	}
 	_, inherited, taskID, profile := q.jobFacts(job.JobID, job.Role)
 	type postReadyTask struct {
@@ -827,23 +858,16 @@ func (q *quotaStopManager) noticePostReadyAuthor(ctx context.Context, c idleWake
 	if task.state != "reviewing" || (fleet.TaskStatus{State: task.state, Category: task.category}).Ended() {
 		return
 	}
+	if valid, err := validateSelected(); err != nil {
+		warn("job_index", err)
+		return
+	} else if !valid {
+		return
+	}
 	readCtx, readCancel := context.WithTimeout(ctx, quotaStopReadBudget)
 	defer readCancel()
 	readCtx = withRelaySession(readCtx, selectedSession)
-	readScreen := func() (string, error) {
-		if selectedSession != "" && q.session != nil {
-			original := q.session
-			q.session = func(job, pane string) string {
-				if job == "" && pane == c.PaneID {
-					return selectedSession
-				}
-				return original(job, pane)
-			}
-			defer func() { q.session = original }()
-		}
-		return q.read(readCtx, c.PaneID)
-	}
-	screen, err := readScreen()
+	screen, err := q.read(readCtx, c.PaneID)
 	if err != nil {
 		warn("screen_read", err)
 		return
@@ -900,6 +924,12 @@ func (q *quotaStopManager) noticePostReadyAuthor(ctx context.Context, c idleWake
 	reset := "unknown"
 	if !stop.Reset.IsZero() {
 		reset = stop.Reset.UTC().Format(time.RFC3339)
+	}
+	if valid, err := validateSelected(); err != nil {
+		warn("job_index", err)
+		return
+	} else if !valid {
+		return
 	}
 	eventID := "quota-stop-blocked:" + c.EventID
 	text := fmt.Sprintf("[quota-stop] blocked: job=%s pane=%s task=%s pr=%s reset=%s policy=%s", job.JobID, c.PaneID, task.id, task.pr, reset, policyRow)

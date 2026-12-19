@@ -419,10 +419,12 @@ func TestQuotaStopPostReadyAuthorSelectsObservedSessionPane_hk9397(t *testing.T)
 	writeRigEvent(t, eventsB, "00003-job.completed.json", `{"kind":"job.completed","type":"job.completed","created_at":"`+completedB+`","pane_id":"workspace:pane-1"}`)
 
 	readSession := ""
+	sessionDuringRead := ""
 	rig.q.read = func(ctx context.Context, _ string) (string, error) {
 		if session, ok := relaySessionFrom(ctx); ok {
 			readSession = session
 		}
+		sessionDuringRead = rig.q.session("", "workspace:pane-1")
 		rig.reads++
 		return postReadyClaudeLimitScreen, nil
 	}
@@ -436,6 +438,64 @@ func TestQuotaStopPostReadyAuthorSelectsObservedSessionPane_hk9397(t *testing.T)
 	}
 	if readSession != "sess-a" {
 		t.Fatalf("screen read session = %q, want observed sess-a", readSession)
+	}
+	if sessionDuringRead != "sess-b" {
+		t.Fatalf("q.session during read = %q, want unchanged sess-b", sessionDuringRead)
+	}
+}
+
+// A job rebound to the same session and pane while the hk task or policy
+// request is in flight invalidates the completed author before a screen read or
+// before publishing the notice.
+func TestQuotaStopPostReadyAuthorRebindsDuringLookup_hk9397(t *testing.T) {
+	for _, stage := range []string{"task", "policy"} {
+		t.Run(stage, func(t *testing.T) {
+			rig := newPostReadyQuotaRig(t, true, postReadyTaskJSON("reviewing", 2), postReadyClaudeLimitScreen)
+			request := rig.settle("done")
+			eventsA := filepath.Join(rig.manager.inboxRoot, "jobs", "job-post-ready", "events")
+			oldAt := rig.now.Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+			writeRigEvent(t, eventsA, "00000-job.spawned.json", `{"kind":"job.spawned","type":"job.spawned","created_at":"`+oldAt+`","payload":{"pane_id":"workspace:pane-1","herdr_session":"sess-a"}}`)
+			added := false
+			rebind := func() {
+				if added {
+					return
+				}
+				added = true
+				dir := filepath.Join(rig.manager.inboxRoot, "jobs", "job-inflight")
+				if err := os.MkdirAll(filepath.Join(dir, "events"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				at := rig.now.UTC().Format(time.RFC3339)
+				writeRigEvent(t, filepath.Join(dir, "events"), "00001-job.claimed.json", `{"kind":"job.claimed","type":"job.claimed","created_at":"`+at+`","agent_label":"worker-synthetic","owner_lane":"owner-new","role":"implementer","task_id":"42","epoch":1}`)
+				writeRigEvent(t, filepath.Join(dir, "events"), "00002-job.spawned.json", `{"kind":"job.spawned","type":"job.spawned","created_at":"`+at+`","pane_id":"workspace:pane-1","role":"implementer","task_id":"42","payload":{"pane_id":"workspace:pane-1","herdr_session":"sess-a"}}`)
+			}
+			if stage == "task" {
+				original := rig.q.hk.task
+				rig.q.hk.task = func(ctx context.Context, id string) ([]byte, error) {
+					rebind()
+					return original(ctx, id)
+				}
+			} else {
+				original := rig.q.hk.policy
+				rig.q.hk.policy = func(ctx context.Context) ([]byte, error) {
+					rebind()
+					return original(ctx)
+				}
+			}
+			ctx := withRelaySession(context.Background(), "sess-a")
+			if noJob := rig.q.observeBounded(ctx, rig.candidate(request), rig.now); !noJob {
+				t.Fatalf("observe returned noJob=%v, want true", noJob)
+			}
+			if len(rig.blockedEvents()) != 0 {
+				t.Fatalf("%s-stage rebind emitted events: %+v", stage, rig.blockedEvents())
+			}
+			if stage == "task" && rig.reads != 0 {
+				t.Fatalf("task-stage rebind read screen %d times, want 0", rig.reads)
+			}
+			if stage == "policy" && rig.reads != 1 {
+				t.Fatalf("policy-stage rebind screen reads=%d, want 1 (read happened before policy gap)", rig.reads)
+			}
+		})
 	}
 }
 
