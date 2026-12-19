@@ -125,7 +125,16 @@ func newQuotaStopManager(s *Store, root string, act bool, logger *slog.Logger) (
 			return nil, err
 		}
 	}
-	for _, column := range []string{"role", "owner", "attempt", "quota_window"} {
+	// post_ready marks a stop of a completed author job whose task is still
+	// reviewing (hk 9397): its policy row is reported to the owner lane as one
+	// blocked lane event and never acted on; task_id and pr name what the notice
+	// reports.
+	if !storeHasColumn(s.db, "quota_stop_decisions", "post_ready") {
+		if _, err := s.db.Exec(`ALTER TABLE quota_stop_decisions ADD COLUMN post_ready INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return nil, err
+		}
+	}
+	for _, column := range []string{"role", "owner", "attempt", "quota_window", "task_id", "pr"} {
 		if !storeHasColumn(s.db, "quota_stop_decisions", column) {
 			if _, err := s.db.Exec(`ALTER TABLE quota_stop_decisions ADD COLUMN ` + column + ` TEXT NOT NULL DEFAULT ''`); err != nil {
 				return nil, err
@@ -266,10 +275,11 @@ func quotaTaskPriority(value any) (int, bool) {
 	return 0, false
 }
 
-// jobForPane finds the one active job bound to pane. It reads through the
-// inbox index (docs/job-event-index.md), so a lookup costs a stat per job
-// directory and re-reads only the directories that changed.
-func (q *quotaStopManager) jobForPane(ctx context.Context, pane string) (HubActiveJob, bool) {
+// activeJobForPane scans active jobs bound to pane. It reads through the inbox
+// index (docs/job-event-index.md), so a lookup costs a stat per job directory
+// and re-reads only the directories that changed. count is every active match,
+// so a caller can tell no job from more than one.
+func (q *quotaStopManager) activeJobForPane(ctx context.Context, pane string) (HubActiveJob, int, error) {
 	var found HubActiveJob
 	count := 0
 	now := time.Now()
@@ -281,10 +291,30 @@ func (q *quotaStopManager) jobForPane(ctx context.Context, pane string) (HubActi
 		}
 		return true
 	})
+	return found, count, err
+}
+
+// jobForPane finds the one active job bound to pane.
+func (q *quotaStopManager) jobForPane(ctx context.Context, pane string) (HubActiveJob, bool) {
+	found, count, err := q.activeJobForPane(ctx, pane)
 	if err != nil {
 		return HubActiveJob{}, false
 	}
 	return found, count == 1 && found.JobID != "" && !quotaExcluded(found.AgentLabel)
+}
+
+// completedJobForPane finds the most recently completed job on pane, whose
+// task is checked separately (hk 9397).
+func (q *quotaStopManager) completedJobForPane(ctx context.Context, pane string) (HubActiveJob, bool) {
+	jobs, err := hubIndexFor(q.root).completedJobsByPane(ctx)
+	if err != nil {
+		return HubActiveJob{}, false
+	}
+	found, ok := jobs[pane]
+	if !ok || found.JobID == "" || quotaExcluded(found.AgentLabel) {
+		return HubActiveJob{}, false
+	}
+	return found, true
 }
 
 // oldJobsByPane maps each pane whose only job started before the active
@@ -406,40 +436,62 @@ func (q *quotaStopManager) loadPolicy(ctx context.Context, now time.Time) (quota
 	return q.policy, false
 }
 
+// quotaTaskDetails is the hk task metadata a quota stop needs: the values the
+// policy row reads and, for a completed author job, the reviewing state and PR.
+type quotaTaskDetails struct {
+	priority int
+	expected time.Duration
+	state    string
+	pr       string
+}
+
+func quotaTaskPR(value any) string {
+	if s, ok := value.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
 // task finds the hk task bound to the job, or to the job a replacement implementer
 // inherited its task from.
 func (q *quotaStopManager) task(ctx context.Context, job HubActiveJob, inherited, taskID string) (int, time.Duration, bool) {
+	details, ok := q.taskDetails(ctx, job, inherited, taskID)
+	return details.priority, details.expected, ok
+}
+
+func (q *quotaStopManager) taskDetails(ctx context.Context, job HubActiveJob, inherited, taskID string) (quotaTaskDetails, bool) {
 	if taskID != "" {
 		b, err := q.hk.task(ctx, taskID)
 		if err != nil {
 			q.logger.Warn("quota-stop task lookup failed", "job", job.JobID, "task", taskID, "error", err)
-			return 0, 0, false
+			return quotaTaskDetails{}, false
 		}
 		var t struct {
 			Priority any     `json:"priority"`
 			Expected *string `json:"expected"`
+			State    string  `json:"state"`
 			Refs     struct {
 				Job string `json:"job_id"`
+				PR  any    `json:"pr"`
 			} `json:"refs"`
 		}
 		if json.Unmarshal(b, &t) != nil || t.Refs.Job != job.JobID && (inherited == "" || t.Refs.Job != inherited) {
 			q.logger.Warn("quota-stop task lookup failed", "job", job.JobID, "task", taskID, "error", "unreadable_or_unbound_task")
-			return 0, 0, false
+			return quotaTaskDetails{}, false
 		}
 		priority, valid := quotaTaskPriority(t.Priority)
 		if !valid {
 			q.logger.Warn("quota-stop task lookup failed", "job", job.JobID, "task", taskID, "error", "invalid_priority")
-			return 0, 0, false
+			return quotaTaskDetails{}, false
 		}
 		var duration time.Duration
 		if t.Expected != nil {
 			duration, _ = quotaDuration(*t.Expected)
 		}
-		return priority, duration, true
+		return quotaTaskDetails{priority: priority, expected: duration, state: t.State, pr: quotaTaskPR(t.Refs.PR)}, true
 	}
 	n := 0
-	priority := 0
-	var duration time.Duration
+	var details quotaTaskDetails
 	var afterID int64
 	for {
 		var v struct {
@@ -447,19 +499,21 @@ func (q *quotaStopManager) task(ctx context.Context, job HubActiveJob, inherited
 				ID       json.Number `json:"id"`
 				Priority any         `json:"priority"`
 				Expected *string     `json:"expected"`
+				State    string      `json:"state"`
 				Refs     struct {
 					Job string `json:"job_id"`
+					PR  any    `json:"pr"`
 				} `json:"refs"`
 			} `json:"tasks"`
 		}
 		b, err := q.hk.tasks(ctx, afterID)
 		if err != nil {
 			q.logger.Warn("quota-stop task lookup failed", "job", job.JobID, "after_id", afterID, "error", err)
-			return 0, 0, false
+			return quotaTaskDetails{}, false
 		}
 		if json.Unmarshal(b, &v) != nil {
 			q.logger.Warn("quota-stop task lookup failed", "job", job.JobID, "after_id", afterID, "error", "unreadable_task_page")
-			return 0, 0, false
+			return quotaTaskDetails{}, false
 		}
 		for _, t := range v.Tasks {
 			if t.Refs.Job == job.JobID || inherited != "" && t.Refs.Job == inherited {
@@ -467,12 +521,15 @@ func (q *quotaStopManager) task(ctx context.Context, job HubActiveJob, inherited
 				parsedPriority, valid := quotaTaskPriority(t.Priority)
 				if !valid {
 					q.logger.Warn("quota-stop task lookup failed", "job", job.JobID, "task", quotaTaskID(t.ID), "error", "invalid_priority")
-					return 0, 0, false
+					return quotaTaskDetails{}, false
 				}
-				priority = parsedPriority
+				details.priority = parsedPriority
+				details.expected = 0
 				if t.Expected != nil {
-					duration, _ = quotaDuration(*t.Expected)
+					details.expected, _ = quotaDuration(*t.Expected)
 				}
+				details.state = t.State
+				details.pr = quotaTaskPR(t.Refs.PR)
 			}
 		}
 		if len(v.Tasks) < quotaStopTaskLimit {
@@ -481,7 +538,7 @@ func (q *quotaStopManager) task(ctx context.Context, job HubActiveJob, inherited
 		lastID, err := strconv.ParseInt(string(v.Tasks[len(v.Tasks)-1].ID), 10, 64)
 		if err != nil || lastID <= afterID {
 			q.logger.Warn("quota-stop task lookup failed", "job", job.JobID, "after_id", afterID, "error", "invalid_task_page_cursor")
-			return 0, 0, false
+			return quotaTaskDetails{}, false
 		}
 		afterID = lastID
 	}
@@ -491,9 +548,9 @@ func (q *quotaStopManager) task(ctx context.Context, job HubActiveJob, inherited
 			reason = "ambiguous_matching_tasks"
 		}
 		q.logger.Warn("quota-stop task lookup failed", "job", job.JobID, "error", reason)
-		return priority, duration, false
+		return details, false
 	}
-	return priority, duration, true
+	return details, true
 }
 
 // Observation budgets. Each phase has its own bound, so a slow job scan or a
@@ -523,12 +580,32 @@ func (q *quotaStopManager) observe(ctx context.Context, c idleWakeCandidate, now
 	started := clock()
 	scanCtx, scanCancel := context.WithTimeout(ctx, quotaStopScanBudget)
 	defer scanCancel()
-	job, ok := q.jobForPane(scanCtx, c.PaneID)
+	active, activeCount, activeErr := q.activeJobForPane(scanCtx, c.PaneID)
+	job, ok := active, activeErr == nil && activeCount == 1 && active.JobID != "" && !quotaExcluded(active.AgentLabel)
+	completedJob := false
+	if !ok && activeErr == nil && activeCount == 0 {
+		if finished, found := q.completedJobForPane(scanCtx, c.PaneID); found {
+			job, ok, completedJob = finished, true, true
+		}
+	}
 	if !ok || quotaExcluded(c.Label) {
 		return true
 	}
 	var inherited, taskID, profile string
 	job.Role, inherited, taskID, profile = q.jobFacts(job.JobID, job.Role)
+	var postReadyTask quotaTaskDetails
+	if completedJob {
+		// A completed job is exempt unless hk says its task is still reviewing,
+		// which means an open PR with findings that can still reach this pane
+		// (hk 9397). Any other terminal task state keeps the old exemption.
+		lookupCtx, lookupCancel := context.WithTimeout(ctx, quotaStopLookupBudget)
+		var taskOK bool
+		postReadyTask, taskOK = q.taskDetails(lookupCtx, job, inherited, taskID)
+		lookupCancel()
+		if !taskOK || postReadyTask.state != "reviewing" {
+			return true
+		}
+	}
 	// Reserve the wake before touching the screen. A restart can never reread it.
 	fresh, _, err := q.reserveDecision(scanCtx, c, job, now)
 	if err != nil || !fresh {
@@ -582,6 +659,12 @@ func (q *quotaStopManager) observe(ctx context.Context, c idleWakeCandidate, now
 	// handoff lets the hub mark the account from its placement record.
 	if !stop.CreditExhaustedAt.IsZero() && stop.Pool != "commandcode" {
 		return
+	}
+	if completedJob {
+		// The owner lane decides for a post-READY author: report the policy row
+		// that applies as one blocked lane event, never a wait or a hand-over.
+		_ = q.noticePostReadyQuotaStop(ctx, c, job, taskID, stop, postReadyTask, basis, now)
+		return false
 	}
 	// recordDecisionFor logs a failed write itself; there is nothing more to do here.
 	_ = q.actOnQuotaStop(ctx, c, job, inherited, taskID, stop, basis, now)
@@ -782,6 +865,33 @@ func ruleName(raw json.RawMessage) string {
 	return ""
 }
 
+// quotaStopPolicyDecision picks the policy/quota-stop row for a stop on a job
+// of role. It is shared by the running-pane action and the post-READY notice
+// (hk 9397), so both read the same row from the same inputs.
+func quotaStopPolicyDecision(policy quotaPolicy, policyOK bool, priority int, expected time.Duration, started time.Time, waits int, role, paneStatus string, taskOK bool, waitErr error, stop quotaStop, now time.Time) (string, string) {
+	decision, reason := quotaDecision(policy, policyOK, priority, expected, waits, stop, now)
+	if quotaActsFor(role) {
+		decision, reason = quotaDecisionJob(policy, policyOK, priority, expected, started, waits, stop, now)
+	}
+	if role == "reviewer" {
+		// A reviewer's limit stop is announced for the hub to carry on to another
+		// pool (hk 5690), through the same path as an implementer's, unless the
+		// reset is short: then it may wait and be resumed once, after the job's
+		// watcher has adopted the wait (hk 5355, hk 5749).
+		decision, reason = quotaDecisionReviewer(policy, policyOK, priority, started, expected, waits, stop, now)
+	}
+	if !taskOK || waitErr != nil {
+		decision, reason = "handover", "task_unavailable"
+	}
+	// herdr refuses agent.prompt on a blocked pane (agent_blocked) and sends
+	// nothing, so a blocked wake can only be observed and handed over; a
+	// resume would always fail and spend the pane's one wait (hk 2850).
+	if paneStatus == "blocked" && decision == "wait" {
+		decision, reason = "handover", "blocked_dialog"
+	}
+	return decision, reason
+}
+
 // actOnQuotaStop decides the policy action for a stop recognised on job and
 // records it in the outbox. tick then writes the hk quota-stop note and runs
 // the hand-over or resume. basis names the signal that recognised the stop.
@@ -819,27 +929,8 @@ func (q *quotaStopManager) actOnQuotaStop(ctx context.Context, c idleWakeCandida
 	var waits int
 	waitErr := q.store.db.QueryRowContext(dbCtx, `SELECT count(*) FROM quota_stop_decisions WHERE job=? AND attempted=1`, job.JobID).Scan(&waits)
 	q.store.mu.Unlock()
-	decision, reason := quotaDecision(policy, policyOK, priority, expected, waits, stop, now)
 	started, _ := time.Parse(time.RFC3339, job.StartedAt)
-	if quotaActsFor(job.Role) {
-		decision, reason = quotaDecisionJob(policy, policyOK, priority, expected, started, waits, stop, now)
-	}
-	if job.Role == "reviewer" {
-		// A reviewer's limit stop is announced for the hub to carry on to another
-		// pool (hk 5690), through the same path as an implementer's, unless the
-		// reset is short: then it may wait and be resumed once, after the job's
-		// watcher has adopted the wait (hk 5355, hk 5749).
-		decision, reason = quotaDecisionReviewer(policy, policyOK, priority, started, expected, waits, stop, now)
-	}
-	if !taskOK || waitErr != nil {
-		decision, reason = "handover", "task_unavailable"
-	}
-	// herdr refuses agent.prompt on a blocked pane (agent_blocked) and sends
-	// nothing, so a blocked wake can only be observed and handed over; a
-	// resume would always fail and spend the pane's one wait (hk 2850).
-	if c.Status == "blocked" && decision == "wait" {
-		decision, reason = "handover", "blocked_dialog"
-	}
+	decision, reason := quotaStopPolicyDecision(policy, policyOK, priority, expected, started, waits, job.Role, c.Status, taskOK, waitErr, stop, now)
 	reset := "unknown"
 	due := int64(0)
 	if !stop.Reset.IsZero() {
@@ -890,6 +981,37 @@ func (q *quotaStopManager) actOnQuotaStop(ctx context.Context, c idleWakeCandida
 	return nil
 }
 
+// noticePostReadyQuotaStop decides the policy row for a stop on a completed
+// author job whose task is still reviewing and records it for tick to report
+// as one blocked lane event (hk 9397). It never waits, resumes or hands over.
+func (q *quotaStopManager) noticePostReadyQuotaStop(ctx context.Context, c idleWakeCandidate, job HubActiveJob, taskID string, stop quotaStop, task quotaTaskDetails, basis string, now time.Time) error {
+	lookupCtx, lookupCancel := context.WithTimeout(ctx, quotaStopLookupBudget)
+	defer lookupCancel()
+	policy, policyOK := q.loadPolicy(lookupCtx, now)
+	dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(lookupCtx), time.Second)
+	defer dbCancel()
+	q.store.mu.Lock()
+	var waits int
+	waitErr := q.store.db.QueryRowContext(dbCtx, `SELECT count(*) FROM quota_stop_decisions WHERE job=? AND attempted=1`, job.JobID).Scan(&waits)
+	q.store.mu.Unlock()
+	started, _ := time.Parse(time.RFC3339, job.StartedAt)
+	decision, reason := quotaStopPolicyDecision(policy, policyOK, task.priority, task.expected, started, waits, job.Role, c.Status, true, waitErr, stop, now)
+	reset := "unknown"
+	due := int64(0)
+	if !stop.Reset.IsZero() {
+		reset = stop.Reset.UTC().Format(time.RFC3339)
+		sum := sha256.Sum256([]byte(c.EventID))
+		due = stop.Reset.Add(time.Duration(1+int(sum[0])%5) * time.Second).UnixMilli()
+	}
+	q.logger.Info("quota-stop post-ready notice", "pane", c.PaneID, "basis", basis, "pool", stop.Pool, "decision", decision, "reason", reason)
+	creditAt := ""
+	if !stop.CreditExhaustedAt.IsZero() {
+		creditAt = stop.CreditExhaustedAt.UTC().Format(time.RFC3339Nano)
+	}
+	_, err := q.recordPostReadyDecisionFor(dbCtx, c, job.Role, now, stop.Pool, reset, decision, reason, policy.ResumeText, due, creditAt, stop.Window, taskID, task.pr)
+	return err
+}
+
 // recordDecision deduplicates known resets exactly; unknown resets are scoped
 // to an hour so a later independent stop on a reused pane is still reported.
 func (q *quotaStopManager) recordDecision(ctx context.Context, c idleWakeCandidate, now time.Time, pool, reset, decision, reason, resume string, due int64) error {
@@ -902,9 +1024,23 @@ func (q *quotaStopManager) recordDecision(ctx context.Context, c idleWakeCandida
 // false when a duplicate decision or an existing pane+reset left the row as it
 // was, so a caller can tell that this call decided nothing.
 func (q *quotaStopManager) recordDecisionFor(ctx context.Context, c idleWakeCandidate, role string, now time.Time, pool, reset, decision, reason, resume string, due int64, creditAt, window string) (recorded bool, err error) {
+	return q.recordDecisionRow(ctx, c, role, now, pool, reset, decision, reason, resume, due, creditAt, window, false, "", "")
+}
+
+func (q *quotaStopManager) recordPostReadyDecisionFor(ctx context.Context, c idleWakeCandidate, role string, now time.Time, pool, reset, decision, reason, resume string, due int64, creditAt, window, taskID, pr string) (recorded bool, err error) {
+	return q.recordDecisionRow(ctx, c, role, now, pool, reset, decision, reason, resume, due, creditAt, window, true, taskID, pr)
+}
+
+func (q *quotaStopManager) recordDecisionRow(ctx context.Context, c idleWakeCandidate, role string, now time.Time, pool, reset, decision, reason, resume string, due int64, creditAt, window string, postReady bool, taskID, pr string) (recorded bool, err error) {
 	shadow := !q.act && !quotaActsOn(role, pool)
+	actionRecorded := boolInt(shadow)
+	if postReady {
+		// The post-READY notice is always delivered by tick, even in shadow
+		// mode: the owner lane, not the manager, decides the success or hand-over.
+		actionRecorded = 0
+	}
 	q.store.mu.Lock()
-	result, err := q.store.db.ExecContext(ctx, `UPDATE quota_stop_decisions SET pool=?,reset=?,decision=?,reason=?,resume_text=?,due=?,action_recorded=?,credit_exhausted_at=?,quota_window=? WHERE event_id=? AND decision='' AND NOT EXISTS (SELECT 1 FROM quota_stop_decisions d WHERE d.pane=? AND d.reset=? AND d.quota_window=? AND d.attempt=(SELECT attempt FROM quota_stop_decisions WHERE event_id=?) AND d.decision<>'' AND d.event_id<>? AND (? <> 'unknown' OR d.created / 3600000 = ?))`, pool, reset, decision, reason, resume, due, boolInt(shadow), creditAt, window, c.EventID, c.PaneID, reset, window, c.EventID, c.EventID, reset, now.UnixMilli()/3600000)
+	result, err := q.store.db.ExecContext(ctx, `UPDATE quota_stop_decisions SET pool=?,reset=?,decision=?,reason=?,resume_text=?,due=?,action_recorded=?,credit_exhausted_at=?,quota_window=?,post_ready=?,task_id=?,pr=? WHERE event_id=? AND decision='' AND (?=1 OR NOT EXISTS (SELECT 1 FROM quota_stop_decisions d WHERE d.pane=? AND d.reset=? AND d.quota_window=? AND d.attempt=(SELECT attempt FROM quota_stop_decisions WHERE event_id=?) AND d.decision<>'' AND d.event_id<>? AND (? <> 'unknown' OR d.created / 3600000 = ?)))`, pool, reset, decision, reason, resume, due, actionRecorded, creditAt, window, boolInt(postReady), taskID, pr, c.EventID, boolInt(postReady), c.PaneID, reset, window, c.EventID, c.EventID, reset, now.UnixMilli()/3600000)
 	q.store.mu.Unlock()
 	if err != nil {
 		q.logger.Warn("quota-stop decision was not recorded", "error", err)
@@ -916,6 +1052,57 @@ func (q *quotaStopManager) recordDecisionFor(ctx context.Context, c idleWakeCand
 	}
 	return n != 0, nil
 }
+
+type quotaStopDecisionRow struct {
+	id, job, pane, label, pool, reset, decision, reason, text, role, owner, attempt string
+	due, created, actionRetry                                                       int64
+	waitUntil, waitRequested, waitAdopted                                           int64
+	attempted, hk, action                                                           int
+	creditAt, window, taskID, pr                                                    string
+	autoContinue, postReady                                                         int
+}
+
+func quotaPostReadyPolicyRow(decision string) string {
+	if decision == "wait" {
+		return "wait"
+	}
+	return "hand over"
+}
+
+func quotaPostReadyEventText(r quotaStopDecisionRow) string {
+	task, pr := r.taskID, r.pr
+	if task == "" {
+		task = "unknown"
+	}
+	if pr == "" {
+		pr = "unknown"
+	}
+	return fmt.Sprintf("[quota-stop] blocked: job=%s pane=%s task=%s pr=%s reset=%s policy=%s", r.job, r.pane, task, pr, r.reset, quotaPostReadyPolicyRow(r.decision))
+}
+
+// emitPostReadyNotice records one blocked lane event for the completed job's
+// owner lane, with a stable event id derived from the wake (pane id and
+// state-change sequence). A repeated observation finds the same id and row.
+func (q *quotaStopManager) emitPostReadyNotice(ctx context.Context, r quotaStopDecisionRow, now time.Time) {
+	if r.owner == "" {
+		q.logger.Warn("quota-stop post-ready notice has no owner lane", "job", r.job, "pane", r.pane)
+		q.update(ctx, r.id, "action_recorded", 1)
+		return
+	}
+	eventID := "quota-stop-blocked:" + r.id
+	text := quotaPostReadyEventText(r)
+	record := emitRecord{Type: "lane.event", Epoch: 1, CreatedAt: time.UnixMilli(r.created).UTC().Format(time.RFC3339Nano), OwnerLane: r.owner, EventID: eventID, Text: text, NotifyType: "blocked", PaneID: r.pane, Label: r.label}
+	if _, err := ensureLaneEmitRecord(q.root, record); err != nil {
+		q.logger.Warn("quota-stop post-ready notice was not written", "job", r.job, "pane", r.pane, "error", err)
+		q.backoffAction(ctx, r.id, now)
+		return
+	}
+	if q.enqueue != nil {
+		q.enqueue(hubScannedRelayEvent{Kind: "lane.event", NotifyType: "blocked", HubActiveJob: HubActiveJob{JobID: laneEventTransportID(r.owner, eventID), Epoch: 1, OwnerLane: r.owner, Label: r.label}, PaneID: r.pane, EventID: eventID, Text: text})
+	}
+	q.update(ctx, r.id, "action_recorded", 1)
+}
+
 func (q *quotaStopManager) tick(ctx context.Context, now time.Time, advanceSettle bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -928,23 +1115,15 @@ func (q *quotaStopManager) tick(ctx context.Context, now time.Time, advanceSettl
 	q.retryQuotaClears(ctx, now)
 	// The outbox is drained separately from the one-per-wake screen read.
 	q.store.mu.Lock()
-	rows, err := q.store.db.QueryContext(ctx, `SELECT event_id,job,pane,label,pool,reset,decision,reason,resume_text,due,attempted,hk_recorded,action_recorded,created,action_retry,role,owner,attempt,wait_until,wait_requested,wait_adopted,credit_exhausted_at,auto_continue,quota_window FROM quota_stop_decisions WHERE decision<>'' AND ((hk_recorded=0 AND hk_retry<=?) OR (action_recorded=0 AND action_retry<=? AND (decision='handover' OR due<=? OR (decision='wait' AND role='reviewer' AND wait_adopted=0)))) ORDER BY action_recorded, event_id LIMIT 1`, now.UnixMilli(), now.UnixMilli(), now.UnixMilli())
+	rows, err := q.store.db.QueryContext(ctx, `SELECT event_id,job,pane,label,pool,reset,decision,reason,resume_text,due,attempted,hk_recorded,action_recorded,created,action_retry,role,owner,attempt,wait_until,wait_requested,wait_adopted,credit_exhausted_at,auto_continue,quota_window,post_ready,task_id,pr FROM quota_stop_decisions WHERE decision<>'' AND ((hk_recorded=0 AND hk_retry<=?) OR (action_recorded=0 AND action_retry<=? AND (post_ready=1 OR decision='handover' OR due<=? OR (decision='wait' AND role='reviewer' AND wait_adopted=0)))) ORDER BY action_recorded, event_id LIMIT 1`, now.UnixMilli(), now.UnixMilli(), now.UnixMilli())
 	if err != nil {
 		q.store.mu.Unlock()
 		return
 	}
-	type row struct {
-		id, job, pane, label, pool, reset, decision, reason, text, role, owner, attempt string
-		due, created, actionRetry                                                       int64
-		waitUntil, waitRequested, waitAdopted                                           int64
-		attempted, hk, action                                                           int
-		creditAt, window                                                                string
-		autoContinue                                                                    int
-	}
-	var pending []row
+	var pending []quotaStopDecisionRow
 	for rows.Next() {
-		var r row
-		if rows.Scan(&r.id, &r.job, &r.pane, &r.label, &r.pool, &r.reset, &r.decision, &r.reason, &r.text, &r.due, &r.attempted, &r.hk, &r.action, &r.created, &r.actionRetry, &r.role, &r.owner, &r.attempt, &r.waitUntil, &r.waitRequested, &r.waitAdopted, &r.creditAt, &r.autoContinue, &r.window) == nil {
+		var r quotaStopDecisionRow
+		if rows.Scan(&r.id, &r.job, &r.pane, &r.label, &r.pool, &r.reset, &r.decision, &r.reason, &r.text, &r.due, &r.attempted, &r.hk, &r.action, &r.created, &r.actionRetry, &r.role, &r.owner, &r.attempt, &r.waitUntil, &r.waitRequested, &r.waitAdopted, &r.creditAt, &r.autoContinue, &r.window, &r.postReady, &r.taskID, &r.pr) == nil {
 			pending = append(pending, r)
 		}
 	}
@@ -969,6 +1148,10 @@ func (q *quotaStopManager) tick(ctx context.Context, now time.Time, advanceSettl
 			}
 		}
 		if r.action != 0 || r.actionRetry > now.UnixMilli() {
+			continue
+		}
+		if r.postReady != 0 {
+			q.emitPostReadyNotice(ctx, r, now)
 			continue
 		}
 		// An implementer is acted on whatever --quota-stop-act says (hk
