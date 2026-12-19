@@ -49,18 +49,22 @@ func TestSentryEventBoundLimiterEvictsLeastRecentlyUsedKeyAtCap(t *testing.T) {
 			t.Fatalf("first event of k%d held", i)
 		}
 	}
+	// Touching k0 (a held event) makes it recent, so k1 is the least recently used key.
+	if send, _ := l.Allow("k0", boundStart); send {
+		t.Fatal("k0 sent inside the window")
+	}
 	if send, _ := l.Allow(fmt.Sprintf("k%d", MaxKeys), boundStart); !send {
 		t.Fatal("first event of the 513th key held")
 	}
 	if got := len(l.keys); got != MaxKeys {
 		t.Fatalf("remembered %d keys, want the cap %d", got, MaxKeys)
 	}
-	// k0 was the least recently used key, so it was dropped: its next event is a first event.
-	if send, _ := l.Allow("k1", boundStart); send {
-		t.Fatal("k1 was dropped; it should still be held")
+	// k1 was dropped, so its next event is a first event; k0 was touched and is still held.
+	if send, heldBack := l.Allow("k1", boundStart); !send || heldBack != 0 {
+		t.Fatalf("evicted k1: send=%v heldBack=%d, want a first event", send, heldBack)
 	}
-	if send, heldBack := l.Allow("k0", boundStart); !send || heldBack != 0 {
-		t.Fatalf("evicted k0: send=%v heldBack=%d, want a first event", send, heldBack)
+	if send, _ := l.Allow("k0", boundStart); send {
+		t.Fatal("k0 was dropped although it was touched after k1")
 	}
 }
 

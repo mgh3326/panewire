@@ -4,7 +4,6 @@
 package sentrybound
 
 import (
-	"container/list"
 	"strings"
 	"sync"
 	"time"
@@ -23,19 +22,19 @@ const (
 // Limiter sends the first event of a key at once, then holds further events of
 // that key until Window has passed since the last send. The zero value is ready
 // to use. It runs no goroutine or timer: each call checks and updates state
-// under one mutex.
+// under one mutex, and its only work is map work.
 type Limiter struct {
 	mu   sync.Mutex
 	keys map[string]*keyState
-	// recent orders the keys by last use, most recent at the front.
-	recent list.List
+	// uses numbers every call that names a key; the smallest number on a key
+	// is the least recently used key.
+	uses uint64
 }
 
 type keyState struct {
-	key    string
 	sentAt time.Time
 	held   int
-	elem   *list.Element
+	used   uint64
 }
 
 // Key names the failure an event belongs to: its fingerprint joined with a
@@ -56,19 +55,16 @@ func (l *Limiter) Allow(key string, now time.Time) (send bool, heldBack int) {
 	if l.keys == nil {
 		l.keys = make(map[string]*keyState)
 	}
+	l.uses++
 	state, ok := l.keys[key]
 	if !ok {
 		if len(l.keys) >= MaxKeys {
-			oldest := l.recent.Back()
-			l.recent.Remove(oldest)
-			delete(l.keys, oldest.Value.(*keyState).key)
+			l.forgetLeastRecentlyUsed()
 		}
-		state = &keyState{key: key, sentAt: now}
-		state.elem = l.recent.PushFront(state)
-		l.keys[key] = state
+		l.keys[key] = &keyState{sentAt: now, used: l.uses}
 		return true, 0
 	}
-	l.recent.MoveToFront(state.elem)
+	state.used = l.uses
 	// A clock that moved back is not a hold: the event is sent and the window
 	// restarts, so a backward step cannot silence a key until the clock catches up.
 	if elapsed := now.Sub(state.sentAt); elapsed >= 0 && elapsed < Window {
@@ -79,4 +75,18 @@ func (l *Limiter) Allow(key string, now time.Time) (send bool, heldBack int) {
 	state.held = 0
 	state.sentAt = now
 	return true, heldBack
+}
+
+// forgetLeastRecentlyUsed drops the key with the smallest use number. It scans
+// the map, which holds at most MaxKeys entries, and runs only when a new key
+// arrives at the cap.
+func (l *Limiter) forgetLeastRecentlyUsed() {
+	var oldestKey string
+	oldestUse := ^uint64(0)
+	for key, state := range l.keys {
+		if state.used < oldestUse {
+			oldestKey, oldestUse = key, state.used
+		}
+	}
+	delete(l.keys, oldestKey)
 }
