@@ -15,7 +15,6 @@ import (
 var nodeEventStoreLazyTables = []string{
 	"quota_stop_decisions",
 	"quota_blocked_wakes",
-	"quota_observations",
 	"quota_stall_wakes",
 	"stall_safety_episodes",
 	"stall_safety_examinations",

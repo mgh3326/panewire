@@ -105,9 +105,6 @@ type hubJobReduction struct {
 	// sweep revives (fleet.CompletedPaneReviveReason, hk 5799) is live again on
 	// that run, so the reprompt restores it.
 	ended hubEndedRun
-	// revived marks the active run as a completed job restored by a
-	// completed-pane revive (hk 9397): its prior READY/completion still holds.
-	revived bool
 }
 
 // hubEndedRun is the live run an end event cleared, kept so a revive can
@@ -349,7 +346,6 @@ func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction 
 			// A claim starts a new run: the prior run's placement is not its
 			// profile until its own job.spawned names one.
 			r.profile = ""
-			r.revived = false
 		case "job.spawned":
 			// The spawn record is the only place the worker pane and the
 			// placed profile are named.
@@ -368,7 +364,6 @@ func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction 
 				}
 				r.active, r.claimTime, r.paneID, r.profile = r.ended.active, claimed, r.ended.paneID, r.ended.profile
 				r.ended = hubEndedRun{}
-				r.revived = true
 			}
 		default:
 			if hubJobEndKind(ev.kind) {
@@ -377,7 +372,6 @@ func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction 
 				}
 				r.active, r.claimTime, r.paneID = HubActiveJob{}, time.Time{}, ""
 				r.profile = ""
-				r.revived = false
 			}
 		}
 	}

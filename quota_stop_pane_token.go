@@ -148,7 +148,7 @@ func (q *quotaStopManager) refreshQuotaWaits(ctx context.Context, now time.Time)
 	}
 	type pendingWait struct{ pane, pool, reset, role string }
 	q.store.mu.Lock()
-	rows, err := q.store.db.QueryContext(ctx, `SELECT pane,pool,reset,role FROM quota_stop_decisions WHERE decision='wait' AND action_recorded=0 AND post_ready=0`)
+	rows, err := q.store.db.QueryContext(ctx, `SELECT pane,pool,reset,role FROM quota_stop_decisions WHERE decision='wait' AND action_recorded=0`)
 	var waits []pendingWait
 	if err == nil {
 		for rows.Next() {

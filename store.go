@@ -273,8 +273,7 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_first_delivery.deliv
 	}
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS idle_wake_panes (
 	 pane_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL DEFAULT '', label TEXT NOT NULL DEFAULT '',
-	 agent_status TEXT NOT NULL, state_change_seq INTEGER NOT NULL, episode_seq INTEGER NOT NULL DEFAULT 0,
-	 upstream_revision INTEGER NOT NULL DEFAULT 0,
+	 agent_status TEXT NOT NULL, state_change_seq INTEGER NOT NULL, upstream_revision INTEGER NOT NULL DEFAULT 0,
 	 upstream_state_change_seq INTEGER NOT NULL DEFAULT 0,
 	 upstream_generation INTEGER NOT NULL DEFAULT 1, changed_at INTEGER NOT NULL
 	)`); err != nil {
@@ -284,50 +283,25 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_first_delivery.deliv
 	// Additive migration for journals created by the first ROB-1353 candidate.
 	// Inspect first so only the expected already-migrated case is skipped;
 	// incompatible schemas and other SQLite failures must fail OpenStore.
-	for _, column := range []struct{ name, definition string }{
-		{"upstream_state_change_seq", "INTEGER NOT NULL DEFAULT 0"},
-		{"episode_seq", "INTEGER NOT NULL DEFAULT 0"},
-	} {
-		var name string
-		columnErr := db.QueryRow(`SELECT name FROM pragma_table_info('idle_wake_panes') WHERE name=?`, column.name).Scan(&name)
-		if columnErr == sql.ErrNoRows {
-			if _, err := db.Exec(`ALTER TABLE idle_wake_panes ADD COLUMN ` + column.name + ` ` + column.definition); err != nil {
-				db.Close()
-				return nil, err
-			}
-		} else if columnErr != nil {
+	var sourceSequenceColumn string
+	columnErr := db.QueryRow(`SELECT name FROM pragma_table_info('idle_wake_panes') WHERE name='upstream_state_change_seq'`).Scan(&sourceSequenceColumn)
+	if columnErr == sql.ErrNoRows {
+		if _, err := db.Exec(`ALTER TABLE idle_wake_panes ADD COLUMN upstream_state_change_seq INTEGER NOT NULL DEFAULT 0`); err != nil {
 			db.Close()
-			return nil, columnErr
+			return nil, err
 		}
-	}
-	if _, err := db.Exec(`UPDATE idle_wake_panes SET episode_seq=state_change_seq WHERE episode_seq=0`); err != nil {
+	} else if columnErr != nil {
 		db.Close()
-		return nil, err
+		return nil, columnErr
 	}
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS idle_wake_candidates (
-	 pane_id TEXT NOT NULL, state_change_seq INTEGER NOT NULL, episode_seq INTEGER NOT NULL DEFAULT 0,
-	 workspace_id TEXT NOT NULL DEFAULT '',
+	 pane_id TEXT NOT NULL, state_change_seq INTEGER NOT NULL, workspace_id TEXT NOT NULL DEFAULT '',
 	 label TEXT NOT NULL DEFAULT '', agent_status TEXT NOT NULL, changed_at INTEGER NOT NULL,
 	 due_at INTEGER NOT NULL, settled_at INTEGER, route_requested_at INTEGER,
 	 decision TEXT NOT NULL DEFAULT '', decision_reason TEXT NOT NULL DEFAULT '', owner_lane TEXT NOT NULL DEFAULT '',
 	 event_id TEXT NOT NULL UNIQUE, text TEXT NOT NULL DEFAULT '', job_id TEXT NOT NULL DEFAULT '', materialized_at INTEGER,
 	 PRIMARY KEY(pane_id,state_change_seq)
 	)`); err != nil {
-		db.Close()
-		return nil, err
-	}
-	var candidateEpisode string
-	candidateColumnErr := db.QueryRow(`SELECT name FROM pragma_table_info('idle_wake_candidates') WHERE name='episode_seq'`).Scan(&candidateEpisode)
-	if candidateColumnErr == sql.ErrNoRows {
-		if _, err := db.Exec(`ALTER TABLE idle_wake_candidates ADD COLUMN episode_seq INTEGER NOT NULL DEFAULT 0`); err != nil {
-			db.Close()
-			return nil, err
-		}
-	} else if candidateColumnErr != nil {
-		db.Close()
-		return nil, candidateColumnErr
-	}
-	if _, err := db.Exec(`UPDATE idle_wake_candidates SET episode_seq=state_change_seq WHERE episode_seq=0`); err != nil {
 		db.Close()
 		return nil, err
 	}
