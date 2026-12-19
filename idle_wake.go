@@ -715,6 +715,19 @@ func (m *idleWakeManager) flushSuppressionLogLocked(at time.Time) {
 	m.suppressWindowStart = at
 }
 
+// assignedCandidateCurrent reports whether candidate still describes the
+// pane's current idle episode (same local sequence and status).
+func (m *idleWakeManager) assignedCandidateCurrent(ctx context.Context, c idleWakeCandidate) bool {
+	m.store.mu.Lock()
+	defer m.store.mu.Unlock()
+	var seq int64
+	var status string
+	if err := m.store.db.QueryRowContext(ctx, `SELECT state_change_seq,agent_status FROM idle_wake_panes WHERE pane_id=?`, c.PaneID).Scan(&seq, &status); err != nil {
+		return false
+	}
+	return uint64(seq) == c.StateChangeSeq && status == c.Status
+}
+
 // materializeAssigned also reads the quota stops of suppressed candidates
 // (see suppressedIdleWakeCandidates): they get no event, but a stopped worker
 // still needs its quota decision.
@@ -728,10 +741,12 @@ func (m *idleWakeManager) materializeAssigned(ctx context.Context, at time.Time)
 		return
 	}
 	for _, candidate := range candidates {
-		if m.quota != nil && m.quota.observe(ctx, candidate, at) == quotaObservationRetry {
-			// Keep the candidate unmaterialized so the next tick retries the
-			// observation before the idle-wake event is published.
-			continue
+		if m.quota != nil && m.assignedCandidateCurrent(ctx, candidate) {
+			if m.quota.observe(ctx, candidate, at) == quotaObservationRetry {
+				// Keep the candidate unmaterialized so the next tick retries the
+				// observation before the idle-wake event is published.
+				continue
+			}
 		}
 		record := emitRecord{NotifyType: "idle-wake", Type: "lane.event", Epoch: 1, CreatedAt: candidate.ChangedAt.UTC().Format(time.RFC3339Nano), OwnerLane: candidate.OwnerLane, Label: candidate.Label, PaneID: candidate.PaneID, EventID: candidate.EventID, Text: candidate.Text}
 		if _, err := m.writeRecord(m.inboxRoot, record); err != nil {

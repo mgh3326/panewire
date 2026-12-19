@@ -418,7 +418,18 @@ func TestQuotaStopPostReadyScreenReadFailureRetries_hk9397(t *testing.T) {
 		if calls != 1 || rig.decisionRows(t) != 0 {
 			t.Fatalf("first blocked tick reads=%d decisions=%d, want 1 and 0", calls, rig.decisionRows(t))
 		}
+		var dueAt int64
+		if err := rig.store.db.QueryRow(`SELECT due_at FROM quota_blocked_wakes`).Scan(&dueAt); err != nil {
+			t.Fatal(err)
+		}
+		if dueAt <= rig.now.Add(2*time.Second).UnixMilli() {
+			t.Fatalf("failed blocked wake due_at=%d, want a bounded future retry after %d", dueAt, rig.now.Add(2*time.Second).UnixMilli())
+		}
 		rig.manager.Tick(context.Background(), rig.now.Add(3*time.Second))
+		if calls != 1 || rig.decisionRows(t) != 0 || len(rig.blockedEvents()) != 0 {
+			t.Fatalf("failed blocked wake retried before its due time: reads=%d decisions=%d blocked=%d", calls, rig.decisionRows(t), len(rig.blockedEvents()))
+		}
+		rig.manager.Tick(context.Background(), rig.now.Add(time.Minute+3*time.Second))
 		if calls != 2 {
 			t.Fatalf("screen reads = %d, want 2", calls)
 		}
@@ -455,6 +466,71 @@ func TestQuotaStopPostReadyNumericPRRef_hk9397(t *testing.T) {
 	}
 	if !strings.Contains(blocked[0].Text, "pr=7") || strings.Contains(blocked[0].Text, "pr=unknown") {
 		t.Fatalf("blocked event text %q does not name pr=7", blocked[0].Text)
+	}
+}
+
+// A transient hk task lookup failure keeps the wake retryable for completed
+// and revived authors; it never falls through to live-job wait/handover.
+func TestQuotaStopPostReadyTransientTaskLookupRetries_hk9397(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		revive bool
+	}{
+		{name: "completed"},
+		{name: "revived", revive: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newPostReadyQuotaRigEvents(t, true, postReadyTaskJSON("reviewing", 2), postReadyClaudeLimitScreen, "42", tc.revive)
+			original := rig.q.hk.task
+			calls := 0
+			rig.q.hk.task = func(ctx context.Context, id string) ([]byte, error) {
+				calls++
+				if calls == 1 {
+					return nil, errors.New("temporary hk task failure")
+				}
+				return original(ctx, id)
+			}
+			request := rig.settle("done")
+			observeAt := rig.now
+			rig.manager.ApplyRoute(context.Background(), hubIdleWakeRouteEvent{Type: "idle-wake.route", EventID: request.EventID, Pane: request.Pane, Eligible: false, Reason: idleWakeReasonAmbiguous})
+			if calls != 1 || rig.decisionRows(t) != 0 || len(rig.blockedEvents()) != 0 || len(rig.announce) != 0 || rig.sends != 0 {
+				t.Fatalf("first transient lookup consumed wake: calls=%d decisions=%d blocked=%d sends=%d announced=%v", calls, rig.decisionRows(t), len(rig.blockedEvents()), rig.sends, rig.announce)
+			}
+			rig.manager.Tick(context.Background(), observeAt.Add(2*time.Second))
+			if calls != 2 || rig.decisionRows(t) != 1 || len(rig.blockedEvents()) != 1 || len(rig.announce) != 0 || rig.sends != 0 {
+				t.Fatalf("retry did not deliver one notice: calls=%d decisions=%d blocked=%d sends=%d announced=%v", calls, rig.decisionRows(t), len(rig.blockedEvents()), rig.sends, rig.announce)
+			}
+		})
+	}
+}
+
+// An assigned wake kept pending after a read error skips the quota read once
+// its pane has moved to a new episode, while still delivering its idle-wake
+// event.
+func TestQuotaStopPostReadyAssignedRetrySkipsStalePane_hk9397(t *testing.T) {
+	rig := newPostReadyQuotaRig(t, true, postReadyTaskJSON("reviewing", 2), postReadyClaudeLimitScreen)
+	rig.q.read = func(context.Context, string) (string, error) {
+		rig.reads++
+		if rig.reads == 1 {
+			return "", errors.New("screen unavailable")
+		}
+		return postReadyClaudeLimitScreen, nil
+	}
+	request := rig.settle("done")
+	rig.manager.ApplyRoute(context.Background(), hubIdleWakeRouteEvent{Type: "idle-wake.route", EventID: request.EventID, Pane: request.Pane, Eligible: true, Lane: "owner", Text: idleWakeRouteText(request, idleWakeOwnerResolution{Lane: "owner"})})
+	if rig.reads != 1 || rig.decisionRows(t) != 0 || len(rig.blockedEvents()) != 0 {
+		t.Fatalf("first failed assignment reads=%d decisions=%d blocked=%d, want 1, 0 and 0", rig.reads, rig.decisionRows(t), len(rig.blockedEvents()))
+	}
+	rig.observe("working", 13, rig.now.Add(time.Second))
+	rig.manager.Tick(context.Background(), rig.now.Add(2*time.Second))
+	if rig.reads != 1 {
+		t.Fatalf("stale assigned wake was read again: reads=%d", rig.reads)
+	}
+	if rig.decisionRows(t) != 0 || len(rig.blockedEvents()) != 0 {
+		t.Fatalf("stale assigned wake acted: decisions=%d blocked=%d", rig.decisionRows(t), len(rig.blockedEvents()))
+	}
+	if len(rig.emitted) != 1 || rig.emitted[0].NotifyType != "idle-wake" || rig.emitted[0].EventID != request.EventID {
+		t.Fatalf("assigned idle-wake event was not preserved: %+v", rig.emitted)
 	}
 }
 

@@ -1061,6 +1061,67 @@ func (s *TaskPaneSweeper) paneSweepPRCheck(ctx context.Context, a *App, j Job, t
 	return "", 0, true
 }
 
+// SelectJobPRChange picks the open change among changes that belongs to the
+// job's worktree, using the pane sweep's association: the job's joined PR
+// first, then the worktree's head and repository/ancestry. joined is the job's
+// named PR (job.joined), cwd its worktree. ok is false when no open change can
+// be associated with the job.
+func SelectJobPRChange(ctx context.Context, joined, cwd string, changes []PRChange) (PRChange, bool) {
+	var open []PRChange
+	for _, change := range changes {
+		if change.Number > 0 && strings.EqualFold(change.State, "open") {
+			open = append(open, change)
+		}
+	}
+	if len(open) == 0 {
+		return PRChange{}, false
+	}
+	joinedNumber := prNumber(joined)
+	if joinedNumber > 0 {
+		repo := prRepoName(joined)
+		for _, change := range open {
+			if change.Number != joinedNumber {
+				continue
+			}
+			if repo != "" && strings.TrimSpace(change.Repo) != "" && !strings.EqualFold(strings.TrimSpace(change.Repo), repo) {
+				continue
+			}
+			return change, true
+		}
+	}
+	if joinedNumber == 0 && len(open) == 1 {
+		return open[0], true
+	}
+	if cwd == "" {
+		return PRChange{}, false
+	}
+	app := &App{Runner: ExecRunner{Timeout: 5 * time.Second}, Now: time.Now}
+	heads, ok := paneSweepHeads(ctx, app, cwd)
+	if !ok {
+		return PRChange{}, false
+	}
+	if number, found := paneSweepOpenPR(open, heads); found {
+		return prChangeByNumber(open, number)
+	}
+	origin := paneSweepOriginRepo(ctx, app, cwd)
+	ancestor := func(recorded, head string) paneSweepAncestry {
+		return paneSweepIsAncestor(ctx, app, cwd, recorded, head)
+	}
+	if number, ancestry := paneSweepDescendantPR(open, heads, origin, ancestor); ancestry == paneSweepAncestorYes {
+		return prChangeByNumber(open, number)
+	}
+	return PRChange{}, false
+}
+
+func prChangeByNumber(changes []PRChange, number int) (PRChange, bool) {
+	for _, change := range changes {
+		if change.Number == number {
+			return change, true
+		}
+	}
+	return PRChange{}, false
+}
+
 // paneSweepNamedPR is the change list the open-PR match runs over. A job that
 // joined a PR (job.joined names its number) and whose change is open in the
 // list is matched to that change only: a branch merely based on another open
