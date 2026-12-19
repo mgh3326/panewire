@@ -2,6 +2,7 @@ package panewire
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -43,10 +44,22 @@ type postReadyQuotaRig struct {
 }
 
 func postReadyTaskJSON(state string, priority int) string {
-	return fmt.Sprintf(`{"id":42,"state":%q,"priority":%d,"expected":"4h","refs":{"job_id":"job-post-ready","pr":"https://github.com/mgh3326/panewire/pull/1110"}}`, state, priority)
+	return postReadyTaskJSONParts(state, "", priority, `"job_id":"job-post-ready","pr":"https://github.com/mgh3326/panewire/pull/1110"`)
+}
+
+func postReadyTaskJSONParts(state, category string, priority int, refs string) string {
+	categoryPart := ""
+	if category != "" {
+		categoryPart = fmt.Sprintf(`"category":%q,`, category)
+	}
+	return fmt.Sprintf(`{"id":42,"state":%q,%s"priority":%d,"expected":"4h","refs":{%s}}`, state, categoryPart, priority, refs)
 }
 
 func newPostReadyQuotaRig(t *testing.T, completed bool, taskJSON, screen string) *postReadyQuotaRig {
+	return newPostReadyQuotaRigEvents(t, completed, taskJSON, screen, "42", false)
+}
+
+func newPostReadyQuotaRigEvents(t *testing.T, completed bool, taskJSON, screen, eventTaskID string, revive bool) *postReadyQuotaRig {
 	t.Helper()
 	rig := &postReadyQuotaRig{idleWakeTestRig: newIdleWakeTestRig(t, time.Second)}
 	rig.now = time.Now().UTC().Truncate(time.Second)
@@ -58,12 +71,20 @@ func newPostReadyQuotaRig(t *testing.T, completed bool, taskJSON, screen string)
 	claimAt := rig.now.Add(-time.Hour)
 	spawnedAt := claimAt.Add(time.Minute)
 	completedAt := spawnedAt.Add(time.Minute)
+	taskPart := ""
+	if eventTaskID != "" {
+		taskPart = `,"task_id":"` + eventTaskID + `"`
+	}
 	files := map[string]string{
-		"00001-job.claimed.json": `{"kind":"job.claimed","type":"job.claimed","created_at":"` + claimAt.Format(time.RFC3339) + `","agent_label":"worker-synthetic","owner_lane":"owner","role":"implementer","task_id":"42","epoch":1}`,
-		"00002-job.spawned.json": `{"kind":"job.spawned","type":"job.spawned","created_at":"` + spawnedAt.Format(time.RFC3339) + `","pane_id":"workspace:pane-1","role":"implementer","task_id":"42"}`,
+		"00001-job.claimed.json": `{"kind":"job.claimed","type":"job.claimed","created_at":"` + claimAt.Format(time.RFC3339) + `","agent_label":"worker-synthetic","owner_lane":"owner","role":"implementer"` + taskPart + `,"epoch":1}`,
+		"00002-job.spawned.json": `{"kind":"job.spawned","type":"job.spawned","created_at":"` + spawnedAt.Format(time.RFC3339) + `","pane_id":"workspace:pane-1","role":"implementer"` + taskPart + `}`,
 	}
 	if completed {
 		files["00003-job.completed.json"] = `{"kind":"job.completed","type":"job.completed","created_at":"` + completedAt.Format(time.RFC3339) + `","pane_id":"workspace:pane-1"}`
+	}
+	if revive {
+		at := rig.now.Add(-30 * time.Minute).UTC().Format(time.RFC3339)
+		files["00004-job.reprompted.json"] = `{"kind":"job.reprompted","type":"job.reprompted","created_at":"` + at + `","reason":"completed_pane_busy","pane_id":"workspace:pane-1"}`
 	}
 	for name, body := range files {
 		if err := os.WriteFile(filepath.Join(events, name), []byte(body), 0600); err != nil {
@@ -303,5 +324,180 @@ func TestQuotaStopPostReadyWaitPolicyStillOnlyNotices_hk9397(t *testing.T) {
 	}
 	if rig.sends != 0 || len(rig.announce) != 0 || rig.showCalls != 0 {
 		t.Fatalf("post-READY wait notice acted: sends=%d announced=%v tokenReports=%d", rig.sends, rig.announce, rig.showCalls)
+	}
+}
+
+// A completed-pane revive (job.reprompted reason completed_pane_busy) restores
+// the job to the active set; a still-reviewing author's stop must remain the
+// owner-lane notice, never a wait or replacement.
+func TestQuotaStopPostReadyRevivedAuthorOnlyNotices_hk9397(t *testing.T) {
+	rig := newPostReadyQuotaRigEvents(t, true, postReadyTaskJSON("reviewing", 2), postReadyClaudeLimitScreen, "42", true)
+	request := rig.settle("done")
+	rig.routeSuppressed(request, rig.now.Add(time.Second))
+	if rows := rig.decisionRows(t); rows != 1 {
+		t.Fatalf("quota decisions = %d, want 1", rows)
+	}
+	blocked := rig.blockedEvents()
+	if len(blocked) != 1 || !strings.Contains(blocked[0].Text, "policy=hand over") {
+		t.Fatalf("blocked events = %+v, want one hand-over notice", blocked)
+	}
+	if rig.sends != 0 || len(rig.announce) != 0 {
+		t.Fatalf("revived post-READY author acted: sends=%d announced=%v", rig.sends, rig.announce)
+	}
+}
+
+// A reviewing-task lookup that outlives the two-second scan budget still gets a
+// fresh reservation budget and reads the pane.
+func TestQuotaStopPostReadySlowTaskLookupStillReserves_hk9397(t *testing.T) {
+	rig := newPostReadyQuotaRig(t, true, postReadyTaskJSON("reviewing", 2), postReadyClaudeLimitScreen)
+	original := rig.q.hk.task
+	rig.q.hk.task = func(ctx context.Context, id string) ([]byte, error) {
+		time.Sleep(2100 * time.Millisecond)
+		return original(ctx, id)
+	}
+	request := rig.settle("done")
+	rig.routeSuppressed(request, rig.now.Add(time.Second))
+	if rows := rig.decisionRows(t); rows != 1 {
+		t.Fatalf("quota decisions after slow task lookup = %d, want 1", rows)
+	}
+	blocked := rig.blockedEvents()
+	if len(blocked) != 1 || rig.reads != 1 {
+		t.Fatalf("blocked events=%d screen reads=%d, want one each", len(blocked), rig.reads)
+	}
+}
+
+// A transient screen-read failure on a completed reviewing job is retryable on
+// every wake path; it never records a spurious hand-over or consumes the wake.
+func TestQuotaStopPostReadyScreenReadFailureRetries_hk9397(t *testing.T) {
+	for _, mode := range []string{"suppressed", "assigned"} {
+		t.Run(mode, func(t *testing.T) {
+			rig := newPostReadyQuotaRig(t, true, postReadyTaskJSON("reviewing", 2), postReadyClaudeLimitScreen)
+			calls := 0
+			rig.q.read = func(context.Context, string) (string, error) {
+				calls++
+				if calls == 1 {
+					return "", errors.New("screen unavailable")
+				}
+				return postReadyClaudeLimitScreen, nil
+			}
+			request := rig.settle("done")
+			at := rig.now.Add(time.Second)
+			if mode == "suppressed" {
+				rig.routeSuppressed(request, at)
+			} else {
+				rig.routeAssigned(request, at)
+			}
+			if calls != 2 {
+				t.Fatalf("screen reads = %d, want 2 (one failed, one retry)", calls)
+			}
+			if rows := rig.decisionRows(t); rows != 1 {
+				t.Fatalf("quota decisions = %d, want 1", rows)
+			}
+			if blocked := rig.blockedEvents(); len(blocked) != 1 {
+				t.Fatalf("blocked events = %d, want 1: %+v", len(blocked), rig.owner)
+			}
+			if len(rig.announce) != 0 || rig.sends != 0 {
+				t.Fatalf("read failure handed over or resumed: sends=%d announced=%v", rig.sends, rig.announce)
+			}
+		})
+	}
+
+	t.Run("blocked", func(t *testing.T) {
+		rig := newPostReadyQuotaRig(t, true, postReadyTaskJSON("reviewing", 2), postReadyClaudeLimitScreen)
+		calls := 0
+		rig.q.read = func(context.Context, string) (string, error) {
+			calls++
+			if calls == 1 {
+				return "", errors.New("screen unavailable")
+			}
+			return postReadyClaudeLimitScreen, nil
+		}
+		rig.observe("working", 1, rig.now.Add(-time.Second))
+		rig.observe("blocked", 12, rig.now)
+		rig.manager.Tick(context.Background(), rig.now.Add(2*time.Second))
+		if calls != 1 || rig.decisionRows(t) != 0 {
+			t.Fatalf("first blocked tick reads=%d decisions=%d, want 1 and 0", calls, rig.decisionRows(t))
+		}
+		rig.manager.Tick(context.Background(), rig.now.Add(3*time.Second))
+		if calls != 2 {
+			t.Fatalf("screen reads = %d, want 2", calls)
+		}
+		if rows := rig.decisionRows(t); rows != 1 {
+			t.Fatalf("quota decisions = %d, want 1", rows)
+		}
+		if blocked := rig.blockedEvents(); len(blocked) != 1 {
+			t.Fatalf("blocked events = %d, want 1: %+v", len(blocked), rig.owner)
+		}
+	})
+}
+
+// A reviewing task in hk's canceled category is already ended and keeps the
+// completed-job exemption.
+func TestQuotaStopPostReadyCanceledReviewingTaskYieldsNothing_hk9397(t *testing.T) {
+	task := postReadyTaskJSONParts("reviewing", "canceled", 2, `"job_id":"job-post-ready","pr":"https://github.com/mgh3326/panewire/pull/1110"`)
+	rig := newPostReadyQuotaRig(t, true, task, postReadyClaudeLimitScreen)
+	request := rig.settle("done")
+	rig.routeSuppressed(request, rig.now.Add(time.Second))
+	if rig.reads != 0 || rig.decisionRows(t) != 0 || len(rig.blockedEvents()) != 0 {
+		t.Fatalf("canceled task was examined: reads=%d decisions=%d blocked=%d", rig.reads, rig.decisionRows(t), len(rig.blockedEvents()))
+	}
+}
+
+// A numeric refs.pr is named in the notice, not pr=unknown.
+func TestQuotaStopPostReadyNumericPRRef_hk9397(t *testing.T) {
+	task := postReadyTaskJSONParts("reviewing", "", 2, `"job_id":"job-post-ready","pr":7`)
+	rig := newPostReadyQuotaRig(t, true, task, postReadyClaudeLimitScreen)
+	request := rig.settle("done")
+	rig.routeSuppressed(request, rig.now.Add(time.Second))
+	blocked := rig.blockedEvents()
+	if len(blocked) != 1 {
+		t.Fatalf("blocked events = %d, want 1: %+v", len(blocked), rig.owner)
+	}
+	if !strings.Contains(blocked[0].Text, "pr=7") || strings.Contains(blocked[0].Text, "pr=unknown") {
+		t.Fatalf("blocked event text %q does not name pr=7", blocked[0].Text)
+	}
+}
+
+// A completed job whose events omit task_id still finds its unique reviewing
+// task through the paginated lookup and names that task in the notice.
+func TestQuotaStopPostReadyListLookupCarriesTaskID_hk9397(t *testing.T) {
+	task := postReadyTaskJSONParts("reviewing", "", 2, `"job_id":"job-post-ready","pr":"https://github.com/mgh3326/panewire/pull/1110"`)
+	rig := newPostReadyQuotaRigEvents(t, true, task, postReadyClaudeLimitScreen, "", false)
+	request := rig.settle("done")
+	rig.routeSuppressed(request, rig.now.Add(time.Second))
+	blocked := rig.blockedEvents()
+	if len(blocked) != 1 {
+		t.Fatalf("blocked events = %d, want 1: %+v", len(blocked), rig.owner)
+	}
+	if !strings.Contains(blocked[0].Text, "task=42") || strings.Contains(blocked[0].Text, "task=unknown") {
+		t.Fatalf("blocked event text %q does not name task=42", blocked[0].Text)
+	}
+}
+
+// The same stop observed through a second wake id (done then blocked) produces
+// one blocked notice, not two.
+func TestQuotaStopPostReadyDistinctWakeIDsDeduplicateOneStop_hk9397(t *testing.T) {
+	anchor := time.Now().AddDate(0, 0, 2)
+	screen := "  ⚠ Usage limit reached · limit resets " + anchor.In(time.Local).Format("Jan 2, 3:04pm") + " · clau.de/wrap-up\n" +
+		"────────────────────────────────────────\n" +
+		"❯ \n" +
+		"────────────────────────────────────────\n"
+	rig := newPostReadyQuotaRig(t, true, postReadyTaskJSON("reviewing", 2), screen)
+	request := rig.settle("done")
+	observeAt := rig.now
+	rig.routeSuppressed(request, observeAt.Add(time.Second))
+	first := rig.blockedEvents()
+	if len(first) != 1 || rig.decisionRows(t) != 1 {
+		t.Fatalf("first stop blocked=%d decisions=%d, want 1 and 1", len(first), rig.decisionRows(t))
+	}
+	blockedAt := observeAt.Add(2 * time.Second)
+	rig.observe("blocked", 12, blockedAt)
+	rig.manager.Tick(context.Background(), blockedAt.Add(2*time.Second))
+	if rows := rig.decisionRows(t); rows != 1 {
+		t.Fatalf("quota decisions after blocked wake = %d, want 1", rows)
+	}
+	again := rig.blockedEvents()
+	if len(again) != 1 || again[0].EventID != first[0].EventID {
+		t.Fatalf("blocked events after blocked wake = %+v, want one with id %q", again, first[0].EventID)
 	}
 }

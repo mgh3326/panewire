@@ -728,8 +728,10 @@ func (m *idleWakeManager) materializeAssigned(ctx context.Context, at time.Time)
 		return
 	}
 	for _, candidate := range candidates {
-		if m.quota != nil {
-			m.quota.observeBounded(ctx, candidate, at)
+		if m.quota != nil && m.quota.observe(ctx, candidate, at) == quotaObservationRetry {
+			// Keep the candidate unmaterialized so the next tick retries the
+			// observation before the idle-wake event is published.
+			continue
 		}
 		record := emitRecord{NotifyType: "idle-wake", Type: "lane.event", Epoch: 1, CreatedAt: candidate.ChangedAt.UTC().Format(time.RFC3339Nano), OwnerLane: candidate.OwnerLane, Label: candidate.Label, PaneID: candidate.PaneID, EventID: candidate.EventID, Text: candidate.Text}
 		if _, err := m.writeRecord(m.inboxRoot, record); err != nil {
@@ -763,12 +765,17 @@ func (m *idleWakeManager) observeSuppressed(ctx context.Context, at time.Time) {
 		if retry, ok := m.quotaNoJob[candidate.EventID]; ok && at.Before(retry) {
 			continue
 		}
-		if m.quota.observeBounded(ctx, candidate, at) && ctx.Err() == nil {
-			if m.quotaNoJob == nil {
-				m.quotaNoJob = make(map[string]time.Time)
+		switch m.quota.observe(ctx, candidate, at) {
+		case quotaObservationNoJob:
+			if ctx.Err() == nil {
+				if m.quotaNoJob == nil {
+					m.quotaNoJob = make(map[string]time.Time)
+				}
+				m.quotaNoJob[candidate.EventID] = at.Add(quotaNoJobRetry)
+			} else {
+				delete(m.quotaNoJob, candidate.EventID)
 			}
-			m.quotaNoJob[candidate.EventID] = at.Add(quotaNoJobRetry)
-		} else {
+		default:
 			delete(m.quotaNoJob, candidate.EventID)
 		}
 	}

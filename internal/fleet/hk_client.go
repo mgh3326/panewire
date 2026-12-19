@@ -518,3 +518,17 @@ func HKTaskListPageAnswer(ctx context.Context, afterID int64, limit int) ([]byte
 func HKTaskAnswer(ctx context.Context, task string) ([]byte, error) {
 	return hkTaskBody(ctx, task)
 }
+
+// HKTaskPRs reads the PRs hk links to task through GET /v1/changes?task=<id>,
+// the same source the pane sweep's PR reader uses (internal/fleet/pane_sweep.go).
+func HKTaskPRs(ctx context.Context, task string) ([]PRChange, error) {
+	creds, err := hkcred.Load()
+	if err != nil {
+		return nil, err
+	}
+	read, err := NewPRReader(creds.URL, creds.Token, creds.CFID, creds.CFSecret)
+	if err != nil {
+		return nil, err
+	}
+	return read(ctx, task)
+}
