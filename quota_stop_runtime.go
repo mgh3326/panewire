@@ -602,21 +602,107 @@ func (q *quotaStopManager) noticePostReadyAuthor(ctx context.Context, c idleWake
 	warn := func(stage string, err error) {
 		q.logger.Warn("quota-stop post-ready notice skipped", "stage", stage, "pane", c.PaneID, "error", err)
 	}
+	type completedRun struct {
+		jobs        HubActiveJob
+		session     string
+		completedAt time.Time
+	}
+	var runs []completedRun
 	scanCtx, scanCancel := context.WithTimeout(ctx, quotaStopScanBudget)
-	completed, err := hubIndexFor(q.root).completedJobsByPane(scanCtx)
+	err := hubIndexFor(q.root).visitJobs(scanCtx, true, func(indexed *hubIndexedJob) bool {
+		run := indexed.reduction.ended
+		if run.kind != "job.completed" || run.paneID != c.PaneID || !validHubActiveJob(run.active) || quotaExcluded(run.active.AgentLabel) {
+			return true
+		}
+		var binding *hubPaneBindingFact
+		for i := range indexed.bindings {
+			fact := &indexed.bindings[i]
+			if fact.pane != c.PaneID {
+				continue
+			}
+			if binding == nil || fact.createdAt > binding.createdAt || fact.createdAt == binding.createdAt && fact.seq > binding.seq {
+				binding = fact
+			}
+		}
+		active := run.active
+		active.Pane = run.paneID
+		active.Profile = run.profile
+		active.LastEventKind = run.kind
+		active.LastEventAt = run.completedAt.UTC().Format(time.RFC3339Nano)
+		session := ""
+		if binding != nil {
+			session = binding.session
+		}
+		runs = append(runs, completedRun{jobs: active, session: session, completedAt: run.completedAt})
+		return true
+	})
 	scanCancel()
 	if err != nil {
 		warn("job_index", err)
 		return
 	}
-	job, ok := completed[c.PaneID]
-	if !ok || job.JobID == "" || quotaExcluded(job.AgentLabel) {
+	if len(runs) == 0 {
 		return
 	}
-	// Pane reuse: a newer job bound to the pane takes precedence.
-	if bindings := quotaPaneBindings(q.root, c.PaneID); len(bindings) > 0 {
-		newest := bindings[0]
-		for _, binding := range bindings[1:] {
+	observedSession := ""
+	if session, ok := relaySessionFrom(ctx); ok {
+		observedSession = session
+	} else {
+		var observedCandidates []string
+		if q.announceNode != nil {
+			if session := q.announceNode(""); session != "" {
+				observedCandidates = append(observedCandidates, session)
+			}
+		}
+		if q.session != nil {
+			if session := q.session("", c.PaneID); session != "" {
+				observedCandidates = append(observedCandidates, session)
+			}
+		}
+		for _, session := range observedCandidates {
+			for _, run := range runs {
+				if run.session == session {
+					observedSession = session
+					break
+				}
+			}
+			if observedSession != "" {
+				break
+			}
+		}
+	}
+	var selected completedRun
+	for _, run := range runs {
+		if observedSession != "" && run.session != observedSession {
+			continue
+		}
+		if selected.jobs.JobID == "" || run.completedAt.After(selected.completedAt) {
+			selected = run
+		}
+	}
+	if selected.jobs.JobID == "" || quotaExcluded(selected.jobs.AgentLabel) {
+		return
+	}
+	job := selected.jobs
+	selectedSession := observedSession
+	if selectedSession == "" {
+		selectedSession = selected.session
+	}
+	// Pane reuse: a newer job bound to the same pane in the observed session
+	// takes precedence; another session's pane ID is a different pane.
+	activeBindings := quotaPaneBindings(q.root, c.PaneID)
+	if selectedSession != "" {
+		filtered := make([]paneBindingCandidate, 0, len(activeBindings))
+		for _, binding := range activeBindings {
+			if binding.session == selectedSession {
+				filtered = append(filtered, binding)
+			}
+		}
+		activeBindings = filtered
+	}
+	if len(activeBindings) > 0 {
+		newest := activeBindings[0]
+		for _, binding := range activeBindings[1:] {
 			if newerPaneBinding(binding, newest) {
 				newest = binding
 			}
@@ -743,7 +829,21 @@ func (q *quotaStopManager) noticePostReadyAuthor(ctx context.Context, c idleWake
 	}
 	readCtx, readCancel := context.WithTimeout(ctx, quotaStopReadBudget)
 	defer readCancel()
-	screen, err := q.read(readCtx, c.PaneID)
+	readCtx = withRelaySession(readCtx, selectedSession)
+	readScreen := func() (string, error) {
+		if selectedSession != "" && q.session != nil {
+			original := q.session
+			q.session = func(job, pane string) string {
+				if job == "" && pane == c.PaneID {
+					return selectedSession
+				}
+				return original(job, pane)
+			}
+			defer func() { q.session = original }()
+		}
+		return q.read(readCtx, c.PaneID)
+	}
+	screen, err := readScreen()
 	if err != nil {
 		warn("screen_read", err)
 		return

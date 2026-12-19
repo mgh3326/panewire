@@ -397,6 +397,48 @@ func TestQuotaStopPostReadyPolicyFailureDoesNotPoisonRunningPath_hk9397(t *testi
 	}
 }
 
+// A completed author is selected by its observed herdr session and pane, not
+// the newest binding of the same bare pane ID in another session; the reuse
+// check, screen read and agent lookup use that same session.
+func TestQuotaStopPostReadyAuthorSelectsObservedSessionPane_hk9397(t *testing.T) {
+	rig := newPostReadyQuotaRig(t, true, postReadyTaskJSON("reviewing", 2), postReadyClaudeLimitScreen)
+	request := rig.settle("done")
+	eventsA := filepath.Join(rig.manager.inboxRoot, "jobs", "job-post-ready", "events")
+	oldAt := rig.now.Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+	writeRigEvent(t, eventsA, "00000-job.spawned.json", `{"kind":"job.spawned","type":"job.spawned","created_at":"`+oldAt+`","payload":{"pane_id":"workspace:pane-1","herdr_session":"sess-a"}}`)
+
+	eventsB := filepath.Join(rig.manager.inboxRoot, "jobs", "job-other-session", "events")
+	if err := os.MkdirAll(eventsB, 0700); err != nil {
+		t.Fatal(err)
+	}
+	claimB := rig.now.Add(-50 * time.Minute).UTC().Format(time.RFC3339)
+	spawnB := rig.now.Add(-49 * time.Minute).UTC().Format(time.RFC3339)
+	completedB := rig.now.Add(-10 * time.Minute).UTC().Format(time.RFC3339)
+	writeRigEvent(t, eventsB, "00001-job.claimed.json", `{"kind":"job.claimed","type":"job.claimed","created_at":"`+claimB+`","agent_label":"worker-synthetic","owner_lane":"owner-b","role":"implementer","task_id":"42","epoch":1}`)
+	writeRigEvent(t, eventsB, "00002-job.spawned.json", `{"kind":"job.spawned","type":"job.spawned","created_at":"`+spawnB+`","pane_id":"workspace:pane-1","role":"implementer","task_id":"42","payload":{"pane_id":"workspace:pane-1","herdr_session":"sess-b"}}`)
+	writeRigEvent(t, eventsB, "00003-job.completed.json", `{"kind":"job.completed","type":"job.completed","created_at":"`+completedB+`","pane_id":"workspace:pane-1"}`)
+
+	readSession := ""
+	rig.q.read = func(ctx context.Context, _ string) (string, error) {
+		if session, ok := relaySessionFrom(ctx); ok {
+			readSession = session
+		}
+		rig.reads++
+		return postReadyClaudeLimitScreen, nil
+	}
+	ctx := withRelaySession(context.Background(), "sess-a")
+	if noJob := rig.q.observeBounded(ctx, rig.candidate(request), rig.now); !noJob {
+		t.Fatalf("observe returned noJob=%v, want true", noJob)
+	}
+	blocked := rig.blockedEvents()
+	if len(blocked) != 1 || blocked[0].OwnerLane != "owner" || !strings.Contains(blocked[0].Text, "job=job-post-ready") {
+		t.Fatalf("blocked events = %+v, want one notice for job-post-ready owner", blocked)
+	}
+	if readSession != "sess-a" {
+		t.Fatalf("screen read session = %q, want observed sess-a", readSession)
+	}
+}
+
 // A revived completed job takes today's running path and never emits the
 // post-READY notice.
 func TestQuotaStopPostReadyAuthorRevivedJobTakesRunningPath_hk9397(t *testing.T) {
