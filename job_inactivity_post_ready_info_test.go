@@ -91,7 +91,9 @@ func TestPostReadyInfoCompletedTurnOrder(t *testing.T) {
 			case tc.ownerEvents:
 				root := t.TempDir()
 				for i, eventID := range []string{"stall:prior", "stall-info:prior"} {
-					at := infoAt.Add(time.Duration(i) * time.Second)
+					// A nonzero fraction keeps laneOwnerEventAt from replacing
+					// the test clock with the file's live ModTime.
+					at := infoAt.Add(time.Duration(i)*time.Second + time.Millisecond)
 					if _, err := writeLaneEmitRecord(root, emitRecord{
 						Type: "lane.event", NotifyType: "info", OwnerLane: owner, PaneID: pane,
 						EventID: eventID, Text: "stall notice", Epoch: 1,
