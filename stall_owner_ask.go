@@ -16,6 +16,7 @@ import (
 // owner already holds such a question, so the stall net sends nothing for it.
 var stallAskNotifyTypes = map[string]bool{"decision": true, "blocked": true, "ready": true, "findings": true}
 var stallCompletionNotifyTypes = map[string]bool{"findings": true}
+var stallInfoNotifyTypes = map[string]bool{"info": true}
 
 var stallCompletionMarker = regexp.MustCompile(`^(\[[^\]]*\]\s*)?(READY|DONE)\b`)
 
@@ -66,6 +67,14 @@ func laneOwnerEventIDExists(inboxRoot, owner, eventID string) (bool, error) {
 
 func laneOwnerCompletionAt(inboxRoot, pane, owner string) (time.Time, bool, error) {
 	return laneOwnerEventAt(inboxRoot, pane, owner, stallCompletionNotifyTypes, true, true)
+}
+
+// laneOwnerInfoAt is the newest lane event of type info pane sent owner, read
+// from the lane emit records with the same whole-second publication fallback
+// laneOwnerCompletionAt uses. The stall net's own notices are excluded by
+// laneOwnerEventAt.
+func laneOwnerInfoAt(inboxRoot, pane, owner string) (time.Time, bool, error) {
+	return laneOwnerEventAt(inboxRoot, pane, owner, stallInfoNotifyTypes, true, false)
 }
 
 // jobDoneAt is when the job's newest completion record was written: a
