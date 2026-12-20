@@ -99,6 +99,9 @@ type stallSafetyManager struct {
 	lastAsk        func(context.Context, string, string) (time.Time, bool, error)
 	workerActivity func(context.Context, string, string) (time.Time, bool, error)
 	lastComplete   func(context.Context, string, string) (time.Time, bool, error)
+	// lastInfo is the newest lane event of type info the pane sent its owner
+	// lane. It completes a post-READY round after the last delivery.
+	lastInfo func(context.Context, string, string) (time.Time, bool, error)
 	// lastDone is the job's newest panewire done record (jobDoneAt). It is a
 	// completion only when it is newer than the last delivery.
 	lastDone     func(context.Context, HubActiveJob) (time.Time, bool)
@@ -174,6 +177,9 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 	}
 	m.lastComplete = func(_ context.Context, pane, owner string) (time.Time, bool, error) {
 		return laneOwnerCompletionAt(q.root, pane, owner)
+	}
+	m.lastInfo = func(_ context.Context, pane, owner string) (time.Time, bool, error) {
+		return laneOwnerInfoAt(q.root, pane, owner)
 	}
 	m.lastDone = func(_ context.Context, job HubActiveJob) (time.Time, bool) {
 		return jobDoneAt(filepath.Join(q.root, "jobs"), job.JobID)
@@ -415,6 +421,15 @@ func (m *stallSafetyManager) completedTurnOrder(ctx context.Context, job HubActi
 	}
 	if !found {
 		return false, false, delivered, nil
+	}
+	if delivered.After(completeAt) {
+		// A post-READY round ends with one info to its owner naming the
+		// follow-up task. Only a completion found before the last delivery
+		// reaches this point, so an info never completes a pre-READY turn. An
+		// error reading the info is no info: the stall stays a stall.
+		if infoAt, infoFound, infoErr := m.lastInfo(ctx, pane, job.OwnerLane); infoErr == nil && infoFound && infoAt.After(delivered) {
+			return true, false, delivered, nil
+		}
 	}
 	return true, delivered.After(completeAt), delivered, nil
 }
