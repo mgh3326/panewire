@@ -94,12 +94,13 @@ func Measure(ctx context.Context, cfg Config) (quota.Observation, error) {
 	}
 	var observed quota.Observation
 	var usedToken string
+	var usedCLI bool
 	if expires, ok := finiteNumber(oauth["expiresAt"]); ok && expires < float64(cfg.now().UnixMilli()) {
 		// The stored access token is short-lived and only the claude CLI
 		// refreshes it, so an expired one on an idle host is not a lost login.
 		// Skip the API, which would refuse it, and let the CLI refresh and
 		// measure.
-		cli, cliErr := cfg.fetchCLI(ctx, loc.shareable)
+		cli, cliErr := cfg.fetchCLI(ctx)
 		if cliErr != nil {
 			current, live := cfg.currentToken(ctx, loc)
 			if !live {
@@ -113,6 +114,7 @@ func Measure(ctx context.Context, cfg Config) (quota.Observation, error) {
 			usedToken = current
 		} else {
 			observed = cli
+			usedCLI = true
 			if loc.shareable {
 				current, live := cfg.currentToken(ctx, loc)
 				if !live {
@@ -125,11 +127,12 @@ func Measure(ctx context.Context, cfg Config) (quota.Observation, error) {
 		var err error
 		observed, err = cfg.fetchAPI(ctx, token)
 		if err != nil {
-			cli, cliErr := cfg.fetchCLI(ctx, loc.shareable)
+			cli, cliErr := cfg.fetchCLI(ctx)
 			if cliErr != nil {
 				return quota.Observation{}, err
 			}
 			observed = cli
+			usedCLI = true
 			if loc.shareable {
 				current, live := cfg.currentToken(ctx, loc)
 				if !live {
@@ -148,6 +151,13 @@ func Measure(ctx context.Context, cfg Config) (quota.Observation, error) {
 		}
 		if identityFP := cfg.accountFP(loc.identity); identityFP == "" || fp != identityFP {
 			return quota.Observation{}, quota.Fail(quota.ErrKindAccountMismatch, "measured account differs from the stored login")
+		}
+		if usedCLI {
+			// The CLI may take an API key, apiKeyHelper or env credential from
+			// user, project, local, MDM, remote or policy-helper managed settings,
+			// none of which can be ruled out from here. Its panel therefore cannot
+			// be proven to belong to the stored login, so it is never shareable.
+			return quota.Observation{}, quota.Fail(quota.ErrKindAccountUnverified, "CLI measurement cannot be bound to the stored login")
 		}
 		observed.AccountFP = fp
 	}

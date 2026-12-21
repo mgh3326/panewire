@@ -229,6 +229,28 @@ func TestMeasureCLIReadingRequiresLiveTokenProfile(t *testing.T) {
 	})
 }
 
+// A CLI-sourced reading whose profile matches the stored identity still fails
+// closed: managed settings can give the CLI another credential, so its panel
+// cannot be proven to belong to the stored login.
+func TestMeasureCLIReadingIsNeverShareable(t *testing.T) {
+	server := newBindServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(profileResponse(testIdentityUUID)))
+	})
+	server.usageReply = func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}
+	home := t.TempDir()
+	writeTempLogin(t, home, secretToken, testNow.Add(time.Hour), testIdentityUUID)
+	cfg := bindConfig(t, home, server)
+	cfg.RunCLI = func(context.Context, string, string, string) (string, error) {
+		return fixture(t, "claude_usage.txt"), nil
+	}
+	o, err := Measure(t.Context(), cfg)
+	if quota.KindOf(err) != quota.ErrKindAccountUnverified || o.Source != "" || len(o.Buckets) != 0 || o.AccountFP != "" {
+		t.Fatalf("observation %+v err=%v, want account_unverified and no reading", o, err)
+	}
+}
+
 // (e) A non-shareable location never calls the profile endpoint.
 func TestMeasureNonShareableNeverReadsProfile(t *testing.T) {
 	server := newBindServer(t, func(w http.ResponseWriter, r *http.Request) {

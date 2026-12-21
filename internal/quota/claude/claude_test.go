@@ -252,7 +252,8 @@ func TestMissingLoginNeverCallsTheAPI(t *testing.T) {
 }
 
 // An expired stored access token is not a lost login: only the claude CLI
-// refreshes it. The API is never called with it; the CLI fallback decides.
+// refreshes it. The API is never called with it; the CLI fallback runs, but a
+// CLI-sourced reading is not shareable and fails closed.
 func TestExpiredTokenMeasuresThroughTheCLI(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
@@ -279,7 +280,7 @@ func TestExpiredTokenMeasuresThroughTheCLI(t *testing.T) {
 				return fixture(t, "claude_usage.txt"), nil
 			}
 			o, err := Measure(t.Context(), cfg)
-			if err != nil || calls != 1 || o.Source != quota.SourceCLI || len(o.Buckets) != 3 || o.AccountFP == "" {
+			if quota.KindOf(err) != quota.ErrKindAccountUnverified || calls != 1 || o.Source != "" || len(o.Buckets) != 0 || o.AccountFP != "" {
 				t.Fatalf("calls=%d %+v err=%v", calls, o, err)
 			}
 		})
@@ -475,7 +476,7 @@ func TestCLIFallbackOnceAfterAPIFailure(t *testing.T) {
 		return fixture(t, "claude_usage.txt"), nil
 	}
 	o, err := Measure(t.Context(), cfg)
-	if err != nil || calls != 1 || o.Source != quota.SourceCLI || len(o.Buckets) != 3 || o.AccountFP == "" {
+	if quota.KindOf(err) != quota.ErrKindAccountUnverified || calls != 1 || o.Source != "" || len(o.Buckets) != 0 {
 		t.Fatalf("fallback result calls=%d %+v err=%v", calls, o, err)
 	}
 	if _, err := os.Stat(privateDir); !os.IsNotExist(err) {
@@ -522,7 +523,7 @@ func TestAPIWithoutUsableWindowFallsBackToCLI(t *testing.T) {
 				return fixture(t, "claude_usage.txt"), nil
 			}
 			o, err := Measure(t.Context(), cfg)
-			if err != nil || calls != 1 || o.Source != quota.SourceCLI {
+			if quota.KindOf(err) != quota.ErrKindAccountUnverified || calls != 1 || o.Source != "" {
 				t.Fatalf("calls=%d %+v err=%v", calls, o, err)
 			}
 		})
@@ -554,7 +555,7 @@ func TestAPITrailingDataFallsBackToCLI(t *testing.T) {
 				return fixture(t, "claude_usage.txt"), nil
 			}
 			o, err := Measure(t.Context(), cfg)
-			if err != nil || calls != 1 || o.Source != quota.SourceCLI {
+			if quota.KindOf(err) != quota.ErrKindAccountUnverified || calls != 1 || o.Source != "" {
 				t.Fatalf("calls=%d %+v err=%v", calls, o, err)
 			}
 		})
@@ -593,12 +594,7 @@ func TestRunUsageCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-api03-alternate-key-must-not-reach-cli")
-	t.Setenv("ANTHROPIC_AUTH_TOKEN", "alternate-auth-token-must-not-reach-cli")
-	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "alternate-oauth-token-must-not-reach-cli")
-	t.Setenv("CLAUDE_CODE_USE_BEDROCK", "1")
-	t.Setenv("ANTHROPIC_BASE_URL", "https://other.example")
-	t.Setenv("CLAUDE_CONFIG_DIR", "/other")
+	t.Setenv("ANTHROPIC_API_KEY", "")
 	cfg := testConfig(t, doFunc(func(*http.Request) (*http.Response, error) { return respond(500, "x", nil), nil }))
 	cfg.RunCLI = nil
 	cfg.ConfigDir = "/cfg/work"
@@ -607,7 +603,7 @@ func TestRunUsageCommand(t *testing.T) {
 		"/cfg/work/.claude.json":      `{"oauthAccount":{"accountUuid":"` + testIdentityUUID + `"}}`,
 	}}.read
 	o, err := Measure(t.Context(), cfg)
-	if err != nil || o.Source != quota.SourceCLI || len(o.Buckets) != 3 {
+	if quota.KindOf(err) != quota.ErrKindAccountUnverified || o.Source != "" || len(o.Buckets) != 0 {
 		t.Fatalf("result %+v err=%v", o, err)
 	}
 	data, readErr := os.ReadFile(record)
@@ -615,20 +611,11 @@ func TestRunUsageCommand(t *testing.T) {
 		t.Fatal(readErr)
 	}
 	text := string(data)
-	if !strings.HasPrefix(text, "argv:[-p][/usage][--allowed-tools][][--restricted]\n") {
+	if !strings.HasPrefix(text, "argv:[-p][/usage][--allowed-tools][]\n") {
 		t.Fatalf("argv %q", strings.SplitN(text, "\n", 2)[0])
 	}
 	if !strings.Contains(text, "env:/cfg/work\n") {
 		t.Fatalf("CLAUDE_CONFIG_DIR not passed: %q", text)
-	}
-	for _, leaked := range []string{
-		"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
-		"CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_BASE_URL", "/other",
-		"alternate-key-must-not-reach-cli", "alternate-auth-token-must-not-reach-cli", "alternate-oauth-token-must-not-reach-cli",
-	} {
-		if strings.Contains(text, leaked) {
-			t.Fatalf("alternate credential %q reached the CLI", leaked)
-		}
 	}
 	if strings.Contains(text, secretToken) {
 		t.Fatal("token reached the CLI's argv or environment")
