@@ -67,19 +67,23 @@ func (a *App) captureSentryWarning(fingerprint []string, message string, tags ma
 	client.Flush(sentryWarningFlush)
 }
 
+// sentryWarningBoundWrite publishes the state file; tests substitute a failing
+// writer to exercise the fail-open path.
+var sentryWarningBoundWrite = durable.ReplaceFileAtomically
+
 // sentryWarningAllowed consults the node's file-backed bound for key. It
 // takes the sibling exclusive lock so concurrent processes read-modify-write
 // the state one at a time. The lock wait is bounded by wall time; a lock that
 // cannot be taken within the wait refuses the send, because a lost warning is
-// acceptable and a flood is not. An unreadable or corrupt state file is
-// treated as empty and rewritten, so delivery fails open. An empty (or
-// relative) StateDir has nowhere to persist the bound: the warning is sent
-// unbounded, as it was before the bound existed.
+// acceptable and a flood is not. An unreadable, corrupt or invalid state file
+// is treated as empty and rewritten, so delivery fails open. When the App has
+// no local state directory (a.stateDir() is empty), nothing can be persisted:
+// the warning is sent unbounded, as it was before the bound existed.
 func (a *App) sentryWarningAllowed(key string) (send bool, heldBack int) {
-	if a.StateDir == "" || !filepath.IsAbs(a.StateDir) {
+	dir := a.stateDir()
+	if dir == "" {
 		return true, 0
 	}
-	dir := a.StateDir
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return true, 0
 	}
@@ -92,24 +96,38 @@ func (a *App) sentryWarningAllowed(key string) (send bool, heldBack int) {
 	defer release()
 
 	statePath := filepath.Join(dir, sentryWarningBoundFile)
-	var state sentrybound.State
+	state := sentrybound.State{}
 	if data, err := os.ReadFile(statePath); err == nil {
-		if json.Unmarshal(data, &state) != nil {
+		if json.Unmarshal(data, &state) != nil || !sentryWarningBoundStateValid(state) {
 			state = sentrybound.State{}
 		}
-	} else {
-		state = sentrybound.State{}
 	}
 	now := a.Now
 	if now == nil {
 		now = time.Now
 	}
 	send, heldBack = state.Decide(key, now())
-	if out, err := json.Marshal(state); err == nil {
-		// Delivery fails open: a state write that fails still sends this event.
-		_ = durable.ReplaceFileAtomically(statePath, ".sentry-warning-bound-*", out, 0600)
+	out, err := json.Marshal(state)
+	if err != nil {
+		return true, 0
+	}
+	if err := sentryWarningBoundWrite(statePath, ".sentry-warning-bound-*", out, 0600); err != nil {
+		// Delivery fails open: if the state could not be recorded, the event is
+		// still sent and carries no held_back count it cannot persist.
+		return true, 0
 	}
 	return send, heldBack
+}
+
+// sentryWarningBoundStateValid rejects decoded entries that would panic
+// Decide, such as a JSON null in the keys map.
+func sentryWarningBoundStateValid(state sentrybound.State) bool {
+	for _, entry := range state.Keys {
+		if entry == nil {
+			return false
+		}
+	}
+	return true
 }
 
 func sentryWarningTagsWithHeldBack(tags map[string]string, heldBack int) map[string]string {

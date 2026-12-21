@@ -3,6 +3,7 @@ package fleet
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -210,5 +211,83 @@ func TestSentryWarningBoundConcurrentAppsSendExactlyOne(t *testing.T) {
 
 	if got := len(rec.snapshot()); got != 1 {
 		t.Fatalf("%d concurrent apps sent %d warnings for one key, want exactly 1", n, got)
+	}
+}
+
+func TestSentryWarningBoundUsesHomeStateDirWhenStateDirEmpty(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", "")
+	clock := sentryBoundInstant
+	rec := &sentryWarningRecorder{}
+	a := &App{Home: home, Now: func() time.Time { return clock }}
+	a.SentryWarning = rec.hook
+
+	a.captureSentryWarning([]string{"job-result-conflict"}, "first", nil)
+	a.captureSentryWarning([]string{"job-result-conflict"}, "second", nil)
+
+	if got := len(rec.snapshot()); got != 1 {
+		t.Fatalf("sent %d warnings with an empty StateDir and absolute Home, want 1", got)
+	}
+	statePath := filepath.Join(home, ".local", "state", "panewire", sentryWarningBoundFile)
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("bound state not written under Home state dir: %v", err)
+	}
+}
+
+func TestSentryWarningBoundReplacesStateWithNullEntry(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, sentryWarningBoundFile)
+	if err := os.WriteFile(statePath, []byte(`{"keys":{"job-result-conflict":null}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rec := &sentryWarningRecorder{}
+	a := sentryWarningBoundApp(dir, func() time.Time { return sentryBoundInstant }, rec)
+
+	a.captureSentryWarning([]string{"job-result-conflict"}, "conflict", nil)
+	if got := len(rec.snapshot()); got != 1 {
+		t.Fatalf("null state entry suppressed the warning: sent %d, want 1", got)
+	}
+	data, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state sentrybound.State
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatalf("rewritten state is not valid JSON: %v (state=%q)", err, data)
+	}
+	if state.Keys["job-result-conflict"] == nil {
+		t.Fatalf("rewritten state still has null entries: %s", data)
+	}
+	a.captureSentryWarning([]string{"job-result-conflict"}, "conflict", nil)
+	if got := len(rec.snapshot()); got != 1 {
+		t.Fatalf("rewritten bound did not hold the next warning: sent %d, want 1", got)
+	}
+}
+
+func TestSentryWarningBoundWriteFailureStillSends(t *testing.T) {
+	dir := t.TempDir()
+	clock := sentryBoundInstant
+	rec := &sentryWarningRecorder{}
+	a := sentryWarningBoundApp(dir, func() time.Time { return clock }, rec)
+	fp := []string{"job-result-conflict"}
+
+	a.captureSentryWarning(fp, "conflict", nil)
+	if got := len(rec.snapshot()); got != 1 {
+		t.Fatalf("first warning sent %d, want 1", got)
+	}
+	original := sentryWarningBoundWrite
+	sentryWarningBoundWrite = func(string, string, []byte, os.FileMode) error {
+		return errors.New("disk full")
+	}
+	t.Cleanup(func() { sentryWarningBoundWrite = original })
+
+	a.captureSentryWarning(fp, "conflict", nil)
+	calls := rec.snapshot()
+	if len(calls) != 2 {
+		t.Fatalf("failed state write dropped the warning: sent %d, want 2", len(calls))
+	}
+	if got := calls[1].tags["held_back"]; got != "" {
+		t.Fatalf("failed state write carried held_back=%q, want none", got)
 	}
 }

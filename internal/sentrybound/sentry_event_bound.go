@@ -47,8 +47,8 @@ func (s *State) Decide(key string, at time.Time) (send bool, heldBack int) {
 	}
 	s.Uses++
 	state, ok := s.Keys[key]
-	if !ok {
-		if len(s.Keys) >= MaxKeys {
+	if !ok || state == nil {
+		if !ok && len(s.Keys) >= MaxKeys {
 			s.forgetLeastRecentlyUsed()
 		}
 		s.Keys[key] = &KeyState{SentAt: at, Used: s.Uses}
