@@ -24,6 +24,16 @@ const (
 	releasePreparationBudget = releaseSpawnWaitMax + releaseReviewWaitMax + 2*time.Minute
 )
 
+// releaseHostPlatform is the only platform pair this host can stage and
+// activate.
+func releaseHostPlatform() string {
+	return runtime.GOOS + "/" + runtime.GOARCH
+}
+
+func releasePlatformMatchesHost(platform string) bool {
+	return platform == releaseHostPlatform()
+}
+
 func releaseEventID(attempt string, sequence int) string {
 	return fmt.Sprintf("%x-%d", sha256.Sum256([]byte(attempt)), sequence)
 }
@@ -59,7 +69,7 @@ func (client *HubClient) handleNewRelease(ctx context.Context, config nodeReleas
 		release()
 		return releaseWireResult(p, "preparing", "", "", 0, false)
 	}
-	if p.Order.Platform != runtime.GOOS+"/"+runtime.GOARCH || client.version != p.Incumbent ||
+	if !releasePlatformMatchesHost(p.Order.Platform) || client.version != p.Incumbent ||
 		p.Machines != strings.Join(roster, ",") ||
 		!slices.Contains(config.CompatibleTags, p.Incumbent) ||
 		!slices.ContainsFunc(config.Services, func(service releaseServiceTarget) bool { return service.Machine == client.machineID }) {

@@ -276,6 +276,9 @@ func validateReleaseStageRequest(req releaseStageRequest) error {
 	if _, err := ReleaseAssetName(req.Tag, req.Platform); err != nil {
 		return refuseReleaseArtifact("%v", err)
 	}
+	if !releasePlatformMatchesHost(req.Platform) {
+		return refuseReleaseArtifact("platform %s is not this host's platform %s", req.Platform, releaseHostPlatform())
+	}
 	if !releaseDigestPattern.MatchString(req.Digest) {
 		return refuseReleaseArtifact("pinned digest %q is not a lowercase sha256 digest", req.Digest)
 	}
@@ -416,10 +419,10 @@ func (s *releaseArtifactStore) fetchReleaseArtifactOnce(ctx context.Context, raw
 
 // releaseArtifactStamp runs the candidate's own version command under a
 // bounded context and output, so a wrong build cannot be staged as the tag.
-// A caller cancellation, the stamp timeout or a failure to start the process
-// is a deferral: the candidate was never judged. Only a stamp that ran and
-// failed, printed more than the output bound, or printed the wrong tag is a
-// definitive refusal.
+// A caller cancellation, the stamp timeout, a signal-killed child or a failure
+// to start the process is a deferral: the candidate was never judged. A stamp
+// that ran and exited non-zero, printed more than the output bound, printed
+// the wrong tag, or cannot execute on this host is a definitive refusal.
 func (s *releaseArtifactStore) releaseArtifactStamp(ctx context.Context, candidate string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.stampTimeout)
 	defer cancel()
@@ -429,16 +432,27 @@ func (s *releaseArtifactStore) releaseArtifactStamp(ctx context.Context, candida
 	command.Env = []string{}
 	command.Stdout = stdout
 	command.Stderr = io.Discard
-	if err := command.Run(); err != nil {
-		if ctx.Err() != nil {
-			return "", deferReleaseArtifact("candidate version stamp did not finish", ctx.Err())
-		}
-		if errors.Is(err, errReleaseArtifactStampOutput) {
-			return "", refuseReleaseArtifact("candidate version stamp exceeds %d bytes", s.stampBytes)
-		}
+	err := command.Run()
+	if err != nil && ctx.Err() != nil {
+		return "", deferReleaseArtifact("candidate version stamp did not finish", ctx.Err())
+	}
+	if stdout.overflow || errors.Is(err, errReleaseArtifactStampOutput) {
+		return "", refuseReleaseArtifact("candidate version stamp exceeds %d bytes", s.stampBytes)
+	}
+	if err != nil {
 		var exitError *exec.ExitError
 		if errors.As(err, &exitError) {
+			signaled := exitError.ExitCode() == -1
+			if state, ok := exitError.Sys().(syscall.WaitStatus); ok {
+				signaled = signaled || state.Signaled()
+			}
+			if signaled {
+				return "", deferReleaseArtifact("candidate version stamp was killed by a signal", err)
+			}
 			return "", refuseReleaseArtifact("candidate version stamp exited %d", exitError.ExitCode())
+		}
+		if releaseArtifactStartUnsupported(err) {
+			return "", refuseReleaseArtifact("candidate version stamp cannot execute on this host: %v", err)
 		}
 		return "", deferReleaseArtifact("candidate version stamp could not start", err)
 	}
@@ -450,12 +464,17 @@ func (s *releaseArtifactStore) releaseArtifactStamp(ctx context.Context, candida
 var errReleaseArtifactStampOutput = errors.New("release artifact stamp output exceeds bound")
 
 type releaseLimitedBuffer struct {
-	buf   []byte
-	limit int64
+	buf      []byte
+	limit    int64
+	overflow bool
 }
 
 func (b *releaseLimitedBuffer) Write(p []byte) (int, error) {
+	if b.overflow {
+		return 0, errReleaseArtifactStampOutput
+	}
 	if int64(len(b.buf))+int64(len(p)) > b.limit {
+		b.overflow = true
 		return 0, errReleaseArtifactStampOutput
 	}
 	b.buf = append(b.buf, p...)

@@ -79,7 +79,7 @@ type releaseArtifactTestFixture struct {
 
 func newReleaseArtifactTestFixture(t *testing.T, tag string, body []byte) *releaseArtifactTestFixture {
 	t.Helper()
-	asset, err := ReleaseAssetName(tag, "darwin/arm64")
+	asset, err := ReleaseAssetName(tag, releaseHostPlatform())
 	if err != nil {
 		t.Fatalf("asset name: %v", err)
 	}
@@ -149,7 +149,7 @@ func (f *releaseArtifactTestFixture) writeBody(w http.ResponseWriter, status int
 func (f *releaseArtifactTestFixture) request() releaseStageRequest {
 	return releaseStageRequest{
 		Tag:      f.tag,
-		Platform: "darwin/arm64",
+		Platform: releaseHostPlatform(),
 		Digest:   releaseArtifactTestDigest(f.body),
 		Origin:   f.origin(),
 	}
@@ -270,6 +270,11 @@ func TestReleaseArtifactAssetNames(t *testing.T) {
 func TestReleaseArtifactStageRefusals(t *testing.T) {
 	script := releaseArtifactTestScript(releaseArtifactTestTag)
 	other := releaseArtifactTestScript("v9.9.9")
+	foreignPlatform := releaseArtifactTestForeignPlatform(t)
+	foreignAsset, err := ReleaseAssetName(releaseArtifactTestTag, foreignPlatform)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name   string
 		reason string
@@ -287,7 +292,7 @@ func TestReleaseArtifactStageRefusals(t *testing.T) {
 			name:   "missing manifest entry",
 			reason: "no entry",
 			setup: func(f *releaseArtifactTestFixture, _ *releaseArtifactStore) {
-				f.manifest = releaseArtifactTestManifestLine("panewire_v1.2.3_linux_amd64", script)
+				f.manifest = releaseArtifactTestManifestLine(foreignAsset, script)
 			},
 		},
 		{
@@ -506,9 +511,9 @@ func TestReleaseArtifactStageRefusesUnconfiguredOrigin(t *testing.T) {
 	store, root := releaseArtifactTestStore(t)
 	before := snapshotReleaseArtifactTree(t, root)
 	for _, request := range []releaseStageRequest{
-		{Tag: releaseArtifactTestTag, Platform: "darwin/arm64", Digest: releaseArtifactTestDigest(nil)},
+		{Tag: releaseArtifactTestTag, Platform: releaseHostPlatform(), Digest: releaseArtifactTestDigest(nil)},
 		{Tag: releaseArtifactTestTag, Platform: "windows/amd64", Digest: releaseArtifactTestDigest(nil), Origin: "https://example.invalid/releases"},
-		{Tag: releaseArtifactTestTag, Platform: "darwin/arm64", Digest: "not-a-digest", Origin: "https://example.invalid/releases"},
+		{Tag: releaseArtifactTestTag, Platform: releaseHostPlatform(), Digest: "not-a-digest", Origin: "https://example.invalid/releases"},
 	} {
 		_, err := store.stageReleaseCandidate(context.Background(), request)
 		var refusal *releaseArtifactRefusal
@@ -611,6 +616,124 @@ func TestReleaseArtifactStageStampTransientFailureIsDeferral(t *testing.T) {
 			t.Error("stage after a stamp timeout did not publish")
 		}
 	})
+}
+
+// releaseArtifactTestForeignPlatform returns a published stage platform that
+// is not this host's.
+func releaseArtifactTestForeignPlatform(t *testing.T) string {
+	t.Helper()
+	host := releaseHostPlatform()
+	for _, platform := range releaseAssetTargets {
+		if platform != host {
+			return platform
+		}
+	}
+	t.Fatalf("no published release target differs from host platform %s", host)
+	return ""
+}
+
+func TestReleaseArtifactStageRefusesForeignPlatformBeforeFetch(t *testing.T) {
+	script := releaseArtifactTestScript(releaseArtifactTestTag)
+	store, root := releaseArtifactTestStore(t)
+	fixture := newReleaseArtifactTestFixture(t, releaseArtifactTestTag, script)
+	request := fixture.request()
+	request.Platform = releaseArtifactTestForeignPlatform(t)
+	before := snapshotReleaseArtifactTree(t, root)
+
+	_, err := store.stageReleaseCandidate(context.Background(), request)
+	var refusal *releaseArtifactRefusal
+	if !errors.As(err, &refusal) {
+		t.Fatalf("stage error = %v, want a typed refusal", err)
+	}
+	if !strings.Contains(refusal.Error(), "platform") {
+		t.Errorf("refusal %q does not mention the platform", refusal.Error())
+	}
+	if asset, total := fixture.requestCounts(); asset != 0 || total != 0 {
+		t.Errorf("requests asset=%d total=%d, want no fetch for a foreign platform", asset, total)
+	}
+	if after := snapshotReleaseArtifactTree(t, root); !reflect.DeepEqual(before, after) {
+		t.Error("foreign platform refusal changed the store")
+	}
+	if releaseArtifactTestCandidateVisible(t, store, request.Digest, fixture.asset) {
+		t.Error("foreign platform request published a candidate")
+	}
+}
+
+func TestReleaseArtifactStageStampSignalDefers(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "stamp-marker")
+	script := []byte("#!/bin/sh\nif [ ! -e '" + marker + "' ]; then : > '" + marker + "'; kill -KILL $$; fi\necho '" + releaseArtifactTestTag + "'\n")
+	store, _ := releaseArtifactTestStore(t)
+	fixture := newReleaseArtifactTestFixture(t, releaseArtifactTestTag, script)
+	request := fixture.request()
+
+	_, err := store.stageReleaseCandidate(context.Background(), request)
+	var deferral *releaseArtifactDeferral
+	if !errors.As(err, &deferral) {
+		t.Fatalf("stage error = %v, want a typed deferral", err)
+	}
+	if _, refused := store.refused[request.Digest]; refused {
+		t.Fatal("signal-killed stamp remembered the digest as refused")
+	}
+	_, fetched := fixture.requestCounts()
+
+	record, err := store.stageReleaseCandidate(context.Background(), request)
+	if err != nil {
+		t.Fatalf("stage after a signal-killed stamp: %v", err)
+	}
+	if _, again := fixture.requestCounts(); again <= fetched {
+		t.Errorf("stage after a signal-killed stamp fetched %d times, want a new fetch", again-fetched)
+	}
+	if !releaseArtifactTestCandidateVisible(t, store, record.Digest, fixture.asset) {
+		t.Error("stage after a signal-killed stamp did not publish")
+	}
+}
+
+func TestReleaseArtifactStageStampExitStatusRefuses(t *testing.T) {
+	script := []byte("#!/bin/sh\nexit 3\n")
+	store, _ := releaseArtifactTestStore(t)
+	fixture := newReleaseArtifactTestFixture(t, releaseArtifactTestTag, script)
+
+	_, err := store.stageReleaseCandidate(context.Background(), fixture.request())
+	var refusal *releaseArtifactRefusal
+	if !errors.As(err, &refusal) {
+		t.Fatalf("stage error = %v, want a typed refusal", err)
+	}
+	if !strings.Contains(refusal.Error(), "exited 3") {
+		t.Errorf("refusal %q does not mention exit status 3", refusal.Error())
+	}
+}
+
+func TestReleaseArtifactStageStampUnsupportedExecRefuses(t *testing.T) {
+	script := []byte("this fixture is not an executable format\n")
+	store, _ := releaseArtifactTestStore(t)
+	fixture := newReleaseArtifactTestFixture(t, releaseArtifactTestTag, script)
+
+	_, err := store.stageReleaseCandidate(context.Background(), fixture.request())
+	var refusal *releaseArtifactRefusal
+	if !errors.As(err, &refusal) {
+		t.Fatalf("stage error = %v, want a typed refusal", err)
+	}
+	if !strings.Contains(refusal.Error(), "execute") {
+		t.Errorf("refusal %q does not mention execution", refusal.Error())
+	}
+}
+
+func TestReleaseArtifactStageStampOutputOverflowRefuses(t *testing.T) {
+	script := []byte("#!/bin/sh\nwhile :; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done\n")
+	store, _ := releaseArtifactTestStore(t)
+	fixture := newReleaseArtifactTestFixture(t, releaseArtifactTestTag, script)
+
+	_, err := store.stageReleaseCandidate(context.Background(), fixture.request())
+	var refusal *releaseArtifactRefusal
+	if !errors.As(err, &refusal) {
+		t.Fatalf("stage error = %v, want a typed refusal", err)
+	}
+	if !strings.Contains(refusal.Error(), "exceeds") {
+		t.Errorf("refusal %q does not mention the output bound", refusal.Error())
+	}
+	if _, refused := store.refused[fixture.request().Digest]; !refused {
+		t.Error("overflowing stamp did not remember the digest as refused")
+	}
 }
 
 func TestReleaseArtifactStoreSweepsStaleScratch(t *testing.T) {
