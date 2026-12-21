@@ -545,7 +545,7 @@ type HubServer struct {
 	artifactTargets        map[string]*hubArtifactTarget
 	artifactOrders         map[hubArtifactOrderKey]hubArtifactOrder
 	artifactRollouts       map[hubArtifactRolloutKey]*hubArtifactRollout
-	artifactRolloutSeen    map[hubArtifactRolloutKey]bool
+	artifactRolloutSeen    map[hubArtifactRolloutKey]time.Time
 	artifactLatestDelivery map[hubArtifactLaneKey]string
 	artifactParents        map[hubArtifactRolloutKey]map[string]bool
 	artifactNotify         func(hubJobEventPayload) bool
