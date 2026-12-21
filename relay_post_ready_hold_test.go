@@ -29,7 +29,18 @@ func postReadyWriteJobEvents(t *testing.T, inboxRoot string, kinds ...string) {
 	}
 	write := func(index int, kind string) {
 		t.Helper()
-		body, _ := json.Marshal(map[string]any{"kind": kind, "job_id": t3276Worker, "payload": map[string]any{"agent_label": t3276Worker}})
+		payload := map[string]any{"job_id": t3276Worker, "agent_label": t3276Worker}
+		if kind == "quota_pool.release" || kind == "quota_pool.release.force" {
+			// The payload internal/arbiter/lease.go records for a release.
+			payload = map[string]any{
+				"job_id":     t3276Worker,
+				"pool":       "pool-a",
+				"profile":    "profile-a",
+				"started_at": "2026-12-20T00:00:00Z",
+				"forced":     kind == "quota_pool.release.force",
+			}
+		}
+		body, _ := json.Marshal(map[string]any{"kind": kind, "job_id": t3276Worker, "payload": payload})
 		name := fmt.Sprintf("%05d-%s.json", index, kind)
 		if err := os.WriteFile(filepath.Join(events, name), body, 0o600); err != nil {
 			t.Fatal(err)
@@ -164,6 +175,55 @@ func TestPostReadyHoldOmpCompletedStaysHeldTypedOnIdle(t *testing.T) {
 	}
 }
 
+// A normal quota-backed completion writes job.completed and then
+// quota_pool.release for the same attempt (internal/fleet/lifecycle_done.go
+// calls releaseQuota after the event). The ordinary cleanup must leave the
+// completion standing: the held row stays through the working wait and is
+// typed when the pane turns idle.
+func TestPostReadyHoldCompletedQuotaReleaseKeepsHold(t *testing.T) {
+	rig, clock := t3411Start(t)
+	root := t.TempDir()
+	rig.node.jobsInboxRoot = root
+	postReadyWriteJobEvents(t, root, "job.completed", "quota_pool.release")
+	pane := postReadyOmpInstall(t, "working")
+	held := t3384Hold(t, rig, relayDeliverDirective)
+	want := t3276TypedFor(held[0])
+	pane.setEcho(want)
+
+	t3411ExpireWorking(t, rig, clock, defaultRelayMaxWait+time.Minute)
+
+	if got := pane.calls(t, "agent prompt"); got != 0 {
+		t.Fatalf("agent prompt called %d times while the completed job's pane was working, want 0", got)
+	}
+	if kinds, payloads := rig.drainEvents(); len(kinds) != 0 {
+		t.Fatalf("events=%v dropped=%+v after the old max_wait, want none: quota cleanup after a completion keeps the held row", kinds, payloads["relay.dropped"])
+	}
+	rows := t3384HeldRows(t, rig)
+	if len(rows) != 1 || rows[0].EventID != held[0].EventID {
+		t.Fatalf("held rows=%+v, want row %d still held", rows, held[0].EventID)
+	}
+
+	pane.setStatus("idle")
+	rig.node.relayBusyManager().release(t.Context(), "w1:pW", false)
+
+	if got := pane.calls(t, "agent prompt"); got != 1 {
+		t.Fatalf("agent prompt called %d times after idle, want 1 (typed=%q)", got, pane.typed())
+	}
+	if typed := pane.typed(); len(typed) != 1 || typed[0] != want {
+		t.Fatalf("typed=%q, want the row text %q", typed, want)
+	}
+	kinds, payloads := rig.drainEvents()
+	if t3276Count(kinds, "relay.delivered") != 1 || t3276Count(kinds, "relay.dropped") != 0 || t3276Count(kinds, "relay.unconfirmed") != 0 {
+		t.Fatalf("events=%v, want one proven relay.delivered (reason=%q)", kinds, payloads["relay.delivered"].Reason)
+	}
+	if rows := t3384HeldRows(t, rig); len(rows) != 0 {
+		t.Fatalf("held rows=%+v after the idle delivery, want none", rows)
+	}
+	if row := rig.row(held[0].EventID); row.DeliveredAt == "" {
+		t.Fatalf("the delivered row stayed undelivered: %+v", row)
+	}
+}
+
 // Table row 2: the same job.completed held row, but the pane is reused by
 // another occupant: the lease gate drops it, nothing is typed.
 func TestPostReadyHoldCompletedPaneReusedDroppedByLease(t *testing.T) {
@@ -207,7 +267,11 @@ func TestPostReadyHoldLostAndRevokedDropJobEnded(t *testing.T) {
 	}{
 		{"lost", []string{"job.lost"}},
 		{"revoked", []string{"job.revoked"}},
+		{"quota-release-standalone", []string{"quota_pool.release"}},
+		{"quota-release-force", []string{"job.completed", "quota_pool.release.force"}},
 		{"completed-then-lost", []string{"job.completed", "job.lost"}},
+		{"completed-quota-release-then-lost", []string{"job.completed", "quota_pool.release", "job.lost"}},
+		{"completed-quota-release-then-revoked", []string{"job.completed", "quota_pool.release", "job.revoked"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rig, clock := t3411Start(t)

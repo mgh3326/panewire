@@ -86,14 +86,17 @@ row is dropped only when:
   gate: `pane_occupant_gone`, `pane_occupant_changed`, `lease_unverifiable`,
   `lane_rerouted`);
 - the node's own record of the lane's job (`jobs/<lane>/events`) shows the job
-  ended without completing (`job_ended`: `job.lost`, `job.revoked`, quota
-  release, ...), checked at every release, so a row is not typed into the pane
-  of an ended job even once it turns idle. A completed job (`job.completed`, a
-  worker's READY or done) keeps its held rows until the pane is gone or reused
-  (the lease gate above), the `relay.cmd_hold_max` ceiling passes, or the row
-  is delivered; the PR author stays the PR's owner until merge, so an order
-  from the owner lane still reaches it. A lane with no job record keeps its
-  hold;
+  ended without completing (`job_ended`: `job.lost`, `job.revoked`, a
+  standalone or forced quota release, ...), checked at every release, so a row
+  is not typed into the pane of an ended job even once it turns idle. A
+  completed job (`job.completed`, a worker's READY or done) keeps its held rows
+  until the pane is gone or reused (the lease gate above), the
+  `relay.cmd_hold_max` ceiling passes, or the row is delivered; the PR author
+  stays the PR's owner until merge, so an order from the owner lane still
+  reaches it. An ordinary `quota_pool.release` written after `job.completed` in
+  the same attempt (the completion's quota cleanup) leaves the completion
+  standing, while a later `job.lost` or `job.revoked` still ends the job. A
+  lane with no job record keeps its hold;
 - the `relay.cmd_hold_max` ceiling passes, counted from when the row was held
   (default 24h; set it on the node with `PANEWIRE_RELAY_CMD_HOLD_MAX`, a Go
   duration; a ceiling below the policy wait also caps the first wait). Then the row is dropped as `working_wait_expired`, the design lane
