@@ -215,6 +215,10 @@ func (a *nodeArtifact) recoverInstall(ctx context.Context, name string, now time
 	switch intent.Phase {
 	case artifactPrepared, artifactTargetStarted:
 		if r.InstalledHead == intent.Previous && intent.Phase == artifactPrepared {
+			if err := a.removeEmptyArtifactAttempt(intent); err != nil {
+				slog.Warn("unswitched artifact output cleanup failed", "artifact", name, "error", err)
+				return r
+			}
 			if err := a.retainArtifactVersions(r.InstalledHead, completed.retainedPredecessor()); err != nil {
 				slog.Warn("unswitched artifact export retention failed", "artifact", name, "error", err)
 				return r

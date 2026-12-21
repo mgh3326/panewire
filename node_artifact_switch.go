@@ -75,16 +75,28 @@ func (a *nodeArtifact) artifactSiblingForSwitch(from, to string) (artifactLinkEx
 	}
 	previous := a.directory() + ".prev"
 	head := a.artifactLinkHeadAt(previous)
-	if head == to {
-		return exchange, true, nil
+	managed := false
+	if head != "" {
+		info, err := os.Lstat(a.version(head))
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			managed = true
+		case err != nil:
+			return exchange, false, err
+		default:
+			managed = info.IsDir()
+		}
 	}
 	if _, err := os.Lstat(previous); errors.Is(err, os.ErrNotExist) {
 		return exchange, false, nil
 	} else if err != nil {
 		return exchange, false, err
 	}
-	if head == "" {
+	if !managed {
 		return exchange, false, deferArtifactSwitch(fmt.Errorf("artifact sibling path %q is occupied", previous))
+	}
+	if head == to {
+		return exchange, true, nil
 	}
 	retryAt := exchange.SwappedAt.Add(artifactDisplacedLinkMinAge)
 	if a.now().Before(retryAt) {
@@ -139,11 +151,12 @@ func (a *nodeArtifact) publishArtifactLink(staged, installed, from, to string) e
 	}
 	if err := exchangeLinks(previous, installed); err != nil {
 		linkErr := &os.LinkError{Op: "exchange", Old: previous, New: installed, Err: err}
-		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOTSUP) {
-			cause := fmt.Errorf("artifact link exchange unavailable on filesystem containing %q: %w", installed, linkErr)
-			return deferArtifactSwitch(cause)
+		if !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOSYS) && !errors.Is(err, syscall.ENOTSUP) {
+			return linkErr
 		}
-		return linkErr
+		if renameErr := os.Rename(previous, installed); renameErr != nil {
+			return &os.LinkError{Op: "rename", Old: previous, New: installed, Err: renameErr}
+		}
 	}
 	if a.afterVersionExchange != nil {
 		a.afterVersionExchange()
