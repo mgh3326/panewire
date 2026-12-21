@@ -204,6 +204,125 @@ func TestObserveDoesNotDeleteNewCacheWhenCandidatesDeduplicate(t *testing.T) {
 	}
 }
 
+func TestClearRetractionLeavesNoHoldForReaderIgnoringRetracted(t *testing.T) {
+	now := testNow.UTC()
+	cache := t.TempDir()
+	cfg := Config{
+		Home:     t.TempDir(),
+		Now:      func() time.Time { return now },
+		Hostname: func() (string, error) { return "host-a", nil },
+		UID:      func() int { return 1000 },
+		LookupEnv: func(name string) (string, bool) {
+			if name == "XDG_CACHE_HOME" {
+				return cache, true
+			}
+			return "", false
+		},
+	}
+	if err := ObserveFreeLimit(cfg, now.Add(2*time.Hour).Format(time.RFC3339Nano), "", "swe-2-high", "job:test", "", false, false); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	if err := ObserveFreeLimit(cfg, "", "", "", "", "", false, true); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(cache, "panewire", "devin-free-limit.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacy struct {
+		Records map[string]struct {
+			ResetAt    string `json:"reset_at"`
+			ObservedAt string `json:"observed_at"`
+		} `json:"records"`
+	}
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	retraction, ok := legacy.Records[hostUserID("host-a", 1000)]
+	if !ok {
+		t.Fatalf("clear did not write this host's record: %s", data)
+	}
+	if retraction.ResetAt == "" || retraction.ResetAt != retraction.ObservedAt {
+		t.Fatalf("retraction reset_at = %q, observed_at = %q; want reset_at = observed_at", retraction.ResetAt, retraction.ObservedAt)
+	}
+	ignoring := limitRecord{ResetAt: retraction.ResetAt, ObservedAt: retraction.ObservedAt}
+	if reset, ok := ignoring.effectiveReset(); !ok || reset.After(now) {
+		t.Fatalf("reader ignoring retracted derives hold until %v (ok %v) from %s", reset, ok, data)
+	}
+}
+
+func TestConservativeLimitRecordOrdersObservedAtByTime(t *testing.T) {
+	encode := func(record limitRecord) json.RawMessage {
+		t.Helper()
+		data, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	const reset = "2026-11-06T15:00:00Z"
+	for _, test := range []struct {
+		name          string
+		left, right   limitRecord
+		wantRetracted bool
+		wantObserved  string
+	}{
+		{
+			name:          "hold half a second after retraction",
+			left:          limitRecord{ResetAt: reset, ObservedAt: "2026-11-06T12:00:00Z", Retracted: true},
+			right:         limitRecord{ResetAt: reset, ObservedAt: "2026-11-06T12:00:00.5Z"},
+			wantRetracted: false,
+			wantObserved:  "2026-11-06T12:00:00.5Z",
+		},
+		{
+			name:          "hold half a second after retraction, reversed arguments",
+			left:          limitRecord{ResetAt: reset, ObservedAt: "2026-11-06T12:00:00.5Z"},
+			right:         limitRecord{ResetAt: reset, ObservedAt: "2026-11-06T12:00:00Z", Retracted: true},
+			wantRetracted: false,
+			wantObserved:  "2026-11-06T12:00:00.5Z",
+		},
+		{
+			name:          "retraction half a second after hold",
+			left:          limitRecord{ResetAt: reset, ObservedAt: "2026-11-06T12:00:00.5Z", Retracted: true},
+			right:         limitRecord{ResetAt: reset, ObservedAt: "2026-11-06T12:00:00Z"},
+			wantRetracted: true,
+			wantObserved:  "2026-11-06T12:00:00.5Z",
+		},
+		{
+			name:          "hold with trimmed trailing zero after retraction",
+			left:          limitRecord{ResetAt: reset, ObservedAt: "2026-11-06T12:00:00.12Z", Retracted: true},
+			right:         limitRecord{ResetAt: reset, ObservedAt: "2026-11-06T12:00:00.123Z"},
+			wantRetracted: false,
+			wantObserved:  "2026-11-06T12:00:00.123Z",
+		},
+		{
+			name:          "hold with trimmed trailing zero after retraction, reversed arguments",
+			left:          limitRecord{ResetAt: reset, ObservedAt: "2026-11-06T12:00:00.123Z"},
+			right:         limitRecord{ResetAt: reset, ObservedAt: "2026-11-06T12:00:00.12Z", Retracted: true},
+			wantRetracted: false,
+			wantObserved:  "2026-11-06T12:00:00.123Z",
+		},
+		{
+			name:          "retraction with trimmed trailing zero after hold",
+			left:          limitRecord{ResetAt: reset, ObservedAt: "2026-11-06T12:00:00.123Z", Retracted: true},
+			right:         limitRecord{ResetAt: reset, ObservedAt: "2026-11-06T12:00:00.12Z"},
+			wantRetracted: true,
+			wantObserved:  "2026-11-06T12:00:00.123Z",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var merged limitRecord
+			if err := json.Unmarshal(conservativeLimitRecord(encode(test.left), encode(test.right)), &merged); err != nil {
+				t.Fatal(err)
+			}
+			if merged.Retracted != test.wantRetracted || merged.ObservedAt != test.wantObserved {
+				t.Fatalf("merged retracted=%v observed_at=%q, want retracted=%v observed_at=%q", merged.Retracted, merged.ObservedAt, test.wantRetracted, test.wantObserved)
+			}
+		})
+	}
+}
+
 func TestObserveFreeLimitClearRemovesLegacyOnlyHold(t *testing.T) {
 	now := testNow.UTC()
 	cache := t.TempDir()
@@ -484,6 +603,9 @@ func TestObserveFreeLimitWritesAndClearsPrivateRecord(t *testing.T) {
 func TestAccountScopedClearDoesNotRetractHostRecord(t *testing.T) {
 	now := testNow.UTC()
 	home := t.TempDir()
+	other := t.TempDir()
+	t.Setenv("PANEWIRE_CACHE", filepath.Join(other, "panewire-cache.json"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(other, "xdg"))
 	files := map[string][]byte{
 		filepath.Join(home, ".local/share/devin/credentials.toml"): []byte("windsurf_api_key = 'fixture-token'"),
 		filepath.Join(home, ".config/devin/config.json"):           []byte(`{"devin":{"org_id":"org-fixture"}}`),
@@ -491,6 +613,12 @@ func TestAccountScopedClearDoesNotRetractHostRecord(t *testing.T) {
 	cfg := Config{
 		Home: home, Now: func() time.Time { return now },
 		Hostname: func() (string, error) { return "host-a", nil }, UID: func() int { return 1000 },
+		LookupEnv: func(name string) (string, bool) {
+			if name == "XDG_CACHE_HOME" {
+				return filepath.Join(home, ".cache"), true
+			}
+			return "", false
+		},
 		ReadFile: func(path string) ([]byte, error) {
 			data, ok := files[path]
 			if ok {
@@ -507,6 +635,10 @@ func TestAccountScopedClearDoesNotRetractHostRecord(t *testing.T) {
 	}
 	if got := LocalFree(cfg)(now); got.State != shared.FreeExhausted || got.ResetsAt == nil || !got.ResetsAt.Equal(now.Add(time.Hour)) {
 		t.Fatalf("account-scoped clear removed host hold: %+v", got)
+	}
+	entries, err := os.ReadDir(other)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("isolated test wrote under host env cache dir %s: %v, %v", other, entries, err)
 	}
 }
 
