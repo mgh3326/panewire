@@ -1,6 +1,7 @@
 package panewire
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -403,13 +404,14 @@ func TestPaneSweepFinalLossSettlesHubJob(t *testing.T) {
 
 func paneSweepFinalLossSettlesHubJob(t *testing.T, restarted bool) {
 	t.Helper()
-	hub, _, node, jobs, held := t5351Settle(t, "lost")
+	hub, server, node, jobs, held := t5351Settle(t, "lost")
 	if restarted {
 		hub.mu.Lock()
 		delete(hub.jobs, "test-job")
 		hub.mu.Unlock()
 	}
 	root := t.TempDir()
+	t5351StopHubNodeBeforeTempDirCleanup(t, hub, server, node)
 	base := time.Now().UTC().Add(-2 * time.Hour)
 	jobDir := filepath.Join(root, "jobs", "test-job", "events")
 	if err := os.MkdirAll(jobDir, 0700); err != nil {
@@ -470,4 +472,32 @@ func paneSweepFinalLossSettlesHubJob(t *testing.T, restarted bool) {
 			t.Fatal("the swept job is still listed active")
 		}
 	}
+}
+
+// t5351StopHubNodeBeforeTempDirCleanup closes the node session and joins the
+// hub before TempDir removes state used by the sweep and relay handler. It is
+// registered after that TempDir so this cleanup runs first.
+func t5351StopHubNodeBeforeTempDirCleanup(t *testing.T, hub *HubServer, server *httptest.Server, node *websocket.Conn) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		if err := node.Close(websocket.StatusNormalClosure, "test cleanup"); err != nil {
+			_ = node.CloseNow()
+		}
+		deadline, ok := ctx.Deadline()
+		if !ok || !waitUntil(time.Until(deadline), func() bool {
+			hub.mu.Lock()
+			defer hub.mu.Unlock()
+			record := hub.nodes["machine-a"]
+			return record == nil || record.agent == nil
+		}) {
+			_ = node.CloseNow()
+			t.Errorf("timed out waiting for the hub node handler to stop")
+		}
+		server.Close()
+		if err := hub.Close(); err != nil {
+			t.Errorf("close hub: %v", err)
+		}
+	})
 }
