@@ -479,20 +479,20 @@ func paneSweepFinalLossSettlesHubJob(t *testing.T, restarted bool) {
 // registered after that TempDir so this cleanup runs first.
 func t5351StopHubNodeBeforeTempDirCleanup(t *testing.T, hub *HubServer, server *httptest.Server, node *websocket.Conn) {
 	t.Helper()
+	handlerDone := make(chan string, 1)
+	hub.mu.Lock()
+	hub.testAgentHandlerDone = func(machineID string) { handlerDone <- machineID }
+	hub.mu.Unlock()
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
 		defer cancel()
-		if err := node.Close(websocket.StatusNormalClosure, "test cleanup"); err != nil {
-			_ = node.CloseNow()
-		}
-		deadline, ok := ctx.Deadline()
-		if !ok || !waitUntil(time.Until(deadline), func() bool {
-			hub.mu.Lock()
-			defer hub.mu.Unlock()
-			record := hub.nodes["machine-a"]
-			return record == nil || record.agent == nil
-		}) {
-			_ = node.CloseNow()
+		_ = node.CloseNow()
+		select {
+		case machineID := <-handlerDone:
+			if machineID != "machine-a" {
+				t.Errorf("hub node handler stopped for %q, want machine-a", machineID)
+			}
+		case <-ctx.Done():
 			t.Errorf("timed out waiting for the hub node handler to stop")
 		}
 		server.Close()

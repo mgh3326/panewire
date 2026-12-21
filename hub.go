@@ -644,7 +644,10 @@ type HubServer struct {
 
 	// poolActionObserved avoids repeating inventory logs while an action is active.
 	poolActionObserved sync.Map
-	placementTraces    hubKeyedLocks
+	// testAgentHandlerDone, when set by a test, signals after an accepted node
+	// websocket handler has finished its cleanup. It is nil in production.
+	testAgentHandlerDone func(string)
+	placementTraces      hubKeyedLocks
 	// placementStalls holds the reason last logged for each attempt whose
 	// record is still undelivered (hub_placement_stall.go).
 	placementStallMu sync.Mutex
@@ -1633,6 +1636,14 @@ func (h *HubServer) handleAgent(writer http.ResponseWriter, request *http.Reques
 	if err != nil {
 		return
 	}
+	defer func() {
+		h.mu.Lock()
+		done := h.testAgentHandlerDone
+		h.mu.Unlock()
+		if done != nil {
+			done(machineID)
+		}
+	}()
 	connection.SetReadLimit(max(hubMaxMessageBytes, laneEventFrameMax))
 	agentContext, agentCancel := context.WithCancel(request.Context())
 	agent := &hubAgent{conn: connection, lifetime: agentContext, machineID: machineID, credential: hubRequestBearerToken(request), failovers: make(chan hubFailoverEvent, 64), revocations: make(chan hubJobRevokedEvent, 64), assignments: make(chan hubJobAssignedEvent, 64), relays: make(chan hubRelayInjectEvent, 64), persisted: make(chan hubRelayPersistedEvent, 64), idleRoutes: make(chan hubIdleWakeRouteEvent, 64)}
