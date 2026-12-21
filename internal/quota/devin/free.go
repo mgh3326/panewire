@@ -133,18 +133,15 @@ func ObserveFreeLimit(cfg Config, resetAt, observedAt, rung, source, accountKey 
 		records = map[string]json.RawMessage{}
 	}
 	if clear {
+		encoded, err := json.Marshal(limitRecord{
+			ResetAt:    observed.Format(time.RFC3339Nano),
+			ObservedAt: observed.Format(time.RFC3339Nano),
+			Retracted:  true,
+		})
+		if err != nil {
+			return fmt.Errorf("%w: devin 쿼터 observation을 인코딩할 수 없습니다", ErrFreeLimitStore)
+		}
 		for _, id := range identities {
-			retracted := limitRecord{ObservedAt: observed.Format(time.RFC3339Nano), Retracted: true}
-			if raw, ok := records[id]; ok {
-				var previous limitRecord
-				if json.Unmarshal(raw, &previous) == nil {
-					retracted.ResetAt = previous.ResetAt
-				}
-			}
-			encoded, err := json.Marshal(retracted)
-			if err != nil {
-				return fmt.Errorf("%w: devin 쿼터 observation을 인코딩할 수 없습니다", ErrFreeLimitStore)
-			}
 			records[id] = encoded
 		}
 	} else {
@@ -378,15 +375,22 @@ func conservativeLimitRecord(a, b json.RawMessage) json.RawMessage {
 	if !rightOKJSON {
 		right = limitRecord{}
 	}
-	leftReset, leftOK := left.effectiveReset()
-	rightReset, rightOK := right.effectiveReset()
+	leftObserved, rightObserved := parseObservedAt(left.ObservedAt), parseObservedAt(right.ObservedAt)
+	leftReset, leftOK := time.Time{}, leftOKJSON
+	rightReset, rightOK := time.Time{}, rightOKJSON
+	if !left.Retracted {
+		leftReset, leftOK = left.effectiveReset()
+	}
+	if !right.Retracted {
+		rightReset, rightOK = right.effectiveReset()
+	}
 	merged := left
 	switch {
-	case left.Retracted && !right.Retracted && left.ObservedAt >= right.ObservedAt:
+	case left.Retracted && !right.Retracted && !leftObserved.Before(rightObserved):
 		merged = left
-	case right.Retracted && !left.Retracted && right.ObservedAt >= left.ObservedAt:
+	case right.Retracted && !left.Retracted && !rightObserved.Before(leftObserved):
 		merged = right
-	case left.Retracted && right.Retracted && right.ObservedAt > left.ObservedAt:
+	case left.Retracted && right.Retracted && rightObserved.After(leftObserved):
 		merged = right
 	case left.Retracted && !right.Retracted:
 		merged = right
