@@ -225,3 +225,27 @@ func TestQuotaReplacementReconcileEndsThePredecessorRecord_T9640(t *testing.T) {
 	}
 	t9640AssertEnded(t, f.hub, job)
 }
+
+// The end is fenced to the assignment the close ran against: a record on
+// another node, at another epoch or under reassignment stays as it is.
+func TestFinalLossClosedPredecessorKeepsAMovedRecord_T9640(t *testing.T) {
+	const job = "pa-9640-moved"
+	for name, move := range map[string]func(*hubJobRecord){
+		"another node":  func(r *hubJobRecord) { r.Node = "machine-b" },
+		"another epoch": func(r *hubJobRecord) { r.Epoch = 3 },
+		"reassigning":   func(r *hubJobRecord) { r.Reassigning = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newQuotaReplaceFixture(t, "reviewer", job)
+			t9640Seed(f, job, "machine-a", roleHeldPane)
+			f.hub.mu.Lock()
+			move(f.hub.jobs[job])
+			f.hub.mu.Unlock()
+			f.hub.settleClosedPredecessor(job, "machine-a", 1)
+			t9640AssertLive(t, f.hub, job)
+			if _, found, err := f.hub.ownerAssignment(job); err != nil || found {
+				t.Fatalf("owner assignment found=%v err=%v, want none written", found, err)
+			}
+		})
+	}
+}

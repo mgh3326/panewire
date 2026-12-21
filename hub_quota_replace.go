@@ -536,6 +536,7 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	}
 	// Place nothing while the old pane is busy or unreadable.
 	name := heldAgentName(holder, record)
+	epoch := h.jobEpochOn(event.JobID, spawnHolderHost(holder))
 	probe := h.probeHeldPane(ctx, spawnHolderHost(holder), holder.Outcome.Pane, name)
 	// A reviewer's close is fenced to the pane state its stop was observed in
 	// (stop_seq); a stop that carries none (a row reserved before the upgrade) never
@@ -608,6 +609,8 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 		}
 		if !lost {
 			h.logger.Warn("quota-stop replacement: the stopped job's record was not written", "job", event.JobID, "replacement", newJob, "reason", reason)
+		} else if reason != nodeJobMarkLostCompleted {
+			h.settleClosedPredecessor(event.JobID, spawnHolderHost(holder), epoch)
 		}
 		return lost, unproven
 	}
@@ -1175,6 +1178,7 @@ func (h *HubServer) finishQuotaReplacement(ctx context.Context, app *fleet.App, 
 		return false
 	}
 	name := heldAgentName(holder, record)
+	epoch := h.jobEpochOn(old, spawnHolderHost(holder))
 	probe := h.probeHeldPane(ctx, spawnHolderHost(holder), holder.Outcome.Pane, name)
 	switch {
 	case probe.state == heldPanePresent && quotaPaneStopped(probe.row.AgentStatus, stopSeq != nil) && validNodeCommandPath(probe.row.Cwd):
@@ -1192,7 +1196,10 @@ func (h *HubServer) finishQuotaReplacement(ctx context.Context, app *fleet.App, 
 	if _, proven := h.quotaStartProof(ctx, successor.Request.RequestID); !proven {
 		return false
 	}
-	if lost, _ := h.markHolderJobLostBecause(ctx, app, holder, name, endReason); lost {
+	if lost, reason := h.markHolderJobLostBecause(ctx, app, holder, name, endReason); lost {
+		if reason != nodeJobMarkLostCompleted {
+			h.settleClosedPredecessor(old, spawnHolderHost(holder), epoch)
+		}
 		h.logger.Info("quota-stop replacement reconciled", "job", old, "replacement", successor.Job)
 		return true
 	}

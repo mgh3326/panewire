@@ -579,15 +579,67 @@ func (h *HubServer) observeJobLost(machineID string, event hubJobEventPayload, r
 		h.mu.Unlock()
 		return finalLossStale
 	}
+	h.markJobLostSettledLocked(job, received)
+	h.mu.Unlock()
+	h.releaseEndedJobRole(h.closeCtx, event.JobID)
+	return finalLossSettled
+}
+
+// markJobLostSettledLocked ends job's record as a settled final loss does: the
+// state, the gone pane and one console entry. The caller holds h.mu and has
+// ended the owner assignment on disk.
+func (h *HubServer) markJobLostSettledLocked(job *hubJobRecord, received time.Time) {
 	alreadyClosed := job.Completed
 	job.Completed, job.LostSettled, job.Orphaned, job.LastSeen = true, true, false, received
 	markHubJobPaneGone(job, received, "job_lost")
 	if !alreadyClosed {
-		h.recordUIEventWithJobLocked("job", "lost", machineID, event.JobID, received)
+		h.recordUIEventWithJobLocked("job", "lost", job.Node, job.JobID, received)
 	}
+}
+
+// jobEpochOn is the epoch of job's record on node, 0 when the hub holds none
+// there. A replacement reads it before its close, under the job's pool-action
+// lock, and ends the record only at that epoch.
+func (h *HubServer) jobEpochOn(jobID, node string) uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if job := h.jobs[jobID]; job != nil && job.Node == node {
+		return job.Epoch
+	}
+	return 0
+}
+
+// settleClosedPredecessor ends the record of a job whose pane the hub closed to
+// hand it over or to replace it, once hk holds it lost (hk 9640). No final
+// job.lost does this: the node records the hub close's one without an owner
+// lane, so its relay never sends it, and a quota replacement records none.
+// node and epoch are the assignment the close ran against; a record reassigned
+// or re-epoched since stays as it is. No task role is released here (the
+// hand-over and the replacement pass it on themselves) and no owner notice is
+// sent beyond theirs. The caller holds job's pool-action lock.
+func (h *HubServer) settleClosedPredecessor(jobID, node string, epoch uint64) {
+	current := func() *hubJobRecord {
+		job := h.jobs[jobID]
+		if job == nil || job.Reassigning || job.Node != node || job.Epoch != epoch || job.LostSettled {
+			return nil
+		}
+		return job
+	}
+	h.mu.Lock()
+	open := current() != nil
 	h.mu.Unlock()
-	h.releaseEndedJobRole(h.closeCtx, event.JobID)
-	return finalLossSettled
+	if !open {
+		return
+	}
+	if err := h.endOwnerAssignmentAs(jobID, node, epoch, true); err != nil {
+		h.logger.Warn("job assignment end unavailable", "job", jobID)
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if job := current(); job != nil {
+		h.markJobLostSettledLocked(job, h.now())
+	}
 }
 
 // releaseEndedJobRole frees the task role of a job the node settled lost. It
