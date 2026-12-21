@@ -93,6 +93,123 @@ func TestStallDoneOrdersAgainstLastDelivery(t *testing.T) {
 	}
 }
 
+// A whole-second done timestamp counts as at or after a delivery inside the
+// same second. A millisecond-precise done keeps the strict order.
+func TestDoneSecondOrdersAgainstDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		doneOffset     time.Duration
+		deliveryOffset time.Duration
+		stall          bool
+	}{
+		{
+			name:           "whole-second done in delivery second is a completion",
+			deliveryOffset: 400 * time.Millisecond,
+		},
+		{
+			name:           "whole-second done before delivery second is older",
+			deliveryOffset: time.Second + 100*time.Millisecond,
+			stall:          true,
+		},
+		{
+			name:           "millisecond done before delivery is older",
+			doneOffset:     300 * time.Millisecond,
+			deliveryOffset: 400 * time.Millisecond,
+			stall:          true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig, m, agent := stallDoneRig(t)
+			ctx := context.Background()
+			// base is the whole-second timestamp panewire done records.
+			base := rig.now.Add(2 * time.Minute)
+			if err := rig.store.RecordRelayDelivered(ctx, "owner", 9558, agent.PaneID, "order", base.Add(tc.deliveryOffset)); err != nil {
+				t.Fatal(err)
+			}
+			writeStallCompletedRecord(t, rig, base.Add(tc.doneOffset))
+			if err := m.scan(ctx, []HerdrAgentState{agent}, rig.now.Add(31*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.stall {
+				if design, _, _ := stallNoticesByLane(rig.owner, "panewire-design", "owner"); len(design) != 1 {
+					t.Fatalf("older done raised %d design stalls, want 1 as with no completion: %+v", len(design), rig.owner)
+				}
+			} else if len(rig.owner) != 0 {
+				t.Fatalf("completed pane raised a stall event: %+v", rig.owner)
+			}
+		})
+	}
+}
+
+// A done that qualifies against the delivery completes the turn even when the
+// hub already indexed the same job.completed record as the job's completion,
+// or an earlier READY in that second precedes the delivery. The case uses the
+// real completed-job lookup, not a pinned active job view.
+func TestDoneSecondOverridesExistingCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		readyBefore bool
+	}{
+		{name: "hub completed job uses the same done timestamp"},
+		{name: "earlier READY precedes the delivery", readyBefore: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newRoleStopRig(t, "implementer", time.Hour, `{"tasks":[{"priority":1,"expected":"4h","refs":{"job_id":"job-active"}}]}`)
+			stallSafetyWatcherJournal(t, rig)
+			rig.observe("idle", 1, rig.now)
+			m := newStallReplayManager(t, rig)
+			m.hkJob = func(context.Context, string) (map[string]any, error) {
+				return map[string]any{"state": "completed", "task_id": float64(42)}, nil
+			}
+			m.hkTask = func(context.Context, string) ([]byte, error) {
+				return []byte(`{"id":42,"state":"reviewing","refs":{"job_id":"job-active"}}`), nil
+			}
+			agent := HerdrAgentState{PaneID: "workspace:pane-1", WorkspaceID: "workspace", Label: "worker-synthetic", Status: "idle", Harness: "codex"}
+			ctx := context.Background()
+			if err := m.scan(ctx, []HerdrAgentState{agent}, rig.now); err != nil {
+				t.Fatal(err)
+			}
+			base := rig.now.Add(2 * time.Minute)
+			if tc.readyBefore {
+				if _, err := writeLaneEmitRecord(rig.q.root, emitRecord{
+					Type: "lane.event", NotifyType: "ready", OwnerLane: "owner", PaneID: agent.PaneID,
+					EventID: "worker-ready", Text: "READY", Epoch: 1,
+					CreatedAt: base.Add(200 * time.Millisecond).UTC().Format(time.RFC3339Nano),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := rig.store.RecordRelayDelivered(ctx, "owner", 9558, agent.PaneID, "order", base.Add(400*time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+			writeStallCompletedRecord(t, rig, base)
+			if _, active := m.lookup(ctx, agent.PaneID); active {
+				t.Fatal("completed job is still the active lookup")
+			}
+			completed, found, err := m.completedJob(ctx, agent.PaneID)
+			if err != nil || !found {
+				t.Fatalf("completedJobsByPane found=%t err=%v, want the indexed job", found, err)
+			}
+			if completed.LastEventKind != "job.completed" || completed.LastEventAt == "" {
+				t.Fatalf("completed job kind=%q lastEventAt=%q, want indexed completion", completed.LastEventKind, completed.LastEventAt)
+			}
+			foundTurn, newOrder, _, err := m.completedTurnOrder(ctx, completed, agent.PaneID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !foundTurn || newOrder {
+				t.Fatalf("completed-job turn found=%t newOrder=%t, want found=true newOrder=false", foundTurn, newOrder)
+			}
+			if err := m.scan(ctx, []HerdrAgentState{agent}, rig.now.Add(31*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			if len(rig.owner) != 0 {
+				t.Fatalf("qualifying completed-job done raised a stall event: %+v", rig.owner)
+			}
+		})
+	}
+}
+
 // An unreadable or missing done record is no completion at the completion
 // check. For the truncated body the job ledger read fails too, so the delivery
 // time is unknown; TestStallDoneReaderSkipsUnreadableRecords pins the reader.

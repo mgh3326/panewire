@@ -128,6 +128,17 @@ func jobDoneAt(jobsRoot, job string) (time.Time, bool) {
 	return newest, found
 }
 
+// doneAtOrAfterDelivery reports whether a done record counts as written at or
+// after delivered. A whole-second done was stamped with second precision, so a
+// delivery inside that same second does not make the done older. Millisecond-
+// precise completion sources keep the strict order.
+func doneAtOrAfterDelivery(doneAt, delivered time.Time) bool {
+	if doneAt.Nanosecond() == 0 {
+		return doneAt.After(delivered) || doneAt.Equal(delivered.Truncate(time.Second))
+	}
+	return doneAt.After(delivered)
+}
+
 func laneOwnerEventAt(inboxRoot, pane, owner string, notifyTypes map[string]bool, publicationFallback, markerCompletion bool) (time.Time, bool, error) {
 	if pane == "" || owner == "" {
 		return time.Time{}, false, nil
