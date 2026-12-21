@@ -150,13 +150,28 @@ func (c Config) drive(ctx context.Context, terminal Terminal) (string, error) {
 	queued := make(chan struct{}, queuedReads)
 	done := make(chan struct{})
 	defer close(done)
+	// handoff is a mutex ordering a completed Read with the timeout snapshot.
+	// The reader takes it immediately after terminal.Read returns, publishes
+	// the chunk while holding it, and releases it before waiting for a queued
+	// token. The timeout branch takes it before snapshotting len(chunks) and
+	// holds it through the drain: a Read that returned before the timeout
+	// took it is in the reading, one that returns after is not. It is never
+	// held across terminal.Read or the queued wait, because the reserved slot
+	// makes the publish non-blocking. A buffered channel keeps its wait
+	// visible to testing/synctest.
+	handoff := make(chan struct{}, 1)
 	go func() {
 		defer close(chunks)
 		buf := make([]byte, 8192)
 		for {
 			n, err := terminal.Read(buf)
 			if n > 0 {
+				handoff <- struct{}{}
+				if c.afterRead != nil {
+					c.afterRead()
+				}
 				chunks <- append([]byte(nil), buf[:n]...)
+				<-handoff
 				select {
 				case queued <- struct{}{}:
 				case <-done:
@@ -199,29 +214,46 @@ func (c Config) drive(ctx context.Context, terminal Terminal) (string, error) {
 	fetchStarted := func() bool {
 		return submitted && strings.Contains(strings.ToLower(cleanScreen(string(out.b[submitAt:]))), "fetching account usage")
 	}
+	// expire returns the timeout reading. It holds the hand-off mutex across
+	// the snapshot and drain, so the reader cannot publish a chunk whose Read
+	// returned after the timeout took the mutex; the snapshot length is exact
+	// and the drain cannot block.
+	expire := func() (string, error) {
+		handoff <- struct{}{}
+		if submitted {
+			// Include the reader's published chunk even when the queue
+			// is full. Take one snapshot so fresh output cannot extend
+			// the deadline.
+			for range len(chunks) {
+				out.write(<-chunks)
+				stage = "unparsed"
+			}
+		}
+		<-handoff
+		if !panelDrawn() && fetchStarted() {
+			return "", errors.New("probe timeout stage=panel-fetch")
+		}
+		// A devin with no usage panel draws only its status line after
+		// /usage. That screen is the reading, not an error.
+		if submitted && !panelDrawn() && parsed() {
+			return string(out.b), nil
+		}
+		return "", errors.New("probe timeout stage=" + stage)
+	}
 	for {
+		// The timeout handler runs before any normal chunk receive once the
+		// timer is ready, so the reading boundary does not depend on select
+		// ordering.
+		select {
+		case <-expired:
+			return expire()
+		default:
+		}
 		select {
 		case <-ctx.Done():
 			return "", errors.New("probe cancelled stage=" + stage)
 		case <-expired:
-			if submitted {
-				// Include the reader's published chunk even when the queue
-				// is full. Take one snapshot so fresh output cannot extend
-				// the deadline.
-				for range len(chunks) {
-					out.write(<-chunks)
-					stage = "unparsed"
-				}
-			}
-			if !panelDrawn() && fetchStarted() {
-				return "", errors.New("probe timeout stage=panel-fetch")
-			}
-			// A devin with no usage panel draws only its status line after
-			// /usage. That screen is the reading, not an error.
-			if submitted && !panelDrawn() && parsed() {
-				return string(out.b), nil
-			}
-			return "", errors.New("probe timeout stage=" + stage)
+			return expire()
 		case chunk, ok := <-chunks:
 			if !ok {
 				if !panelDrawn() && fetchStarted() {

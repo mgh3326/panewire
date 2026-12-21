@@ -73,6 +73,9 @@ type Config struct {
 	// StartProbe starts the devin TUI on a pseudo-terminal; nil starts the real
 	// binary. Closing the terminal ends and reaps the process.
 	StartProbe func(ctx context.Context, binary, dir string, args []string) (Terminal, error)
+	// afterRead is a test seam called after terminal.Read returns while the
+	// reader holds the hand-off mutex; nil in production.
+	afterRead func()
 }
 
 func (c Config) now() time.Time {
