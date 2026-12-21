@@ -287,6 +287,50 @@ func TestFleetQuotaClaudeLoginClassification(t *testing.T) {
 	}
 }
 
+// (d) A live shareable token's /usage 429 keeps its Retry-After even when a
+// parseable CLI panel is available, and the shared Flow backs the account off:
+// a refresh during the delay makes no further /usage request.
+func TestFleetQuotaClaudeRateLimitBackoffKeepsRetryAfter(t *testing.T) {
+	hk := newClaudeHK(t)
+	spawn := claudeStore(t, hk.server.URL)
+	panel, err := os.ReadFile(filepath.Join("internal", "quota", "claude", "testdata", "screens", "claude_usage.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := claudeLoginFiles(claudeSecret, claudeTestNow.Add(time.Hour))
+	usageCalls, profileCalls := 0, 0
+	api := claudeAPIFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/profile") {
+			profileCalls++
+			return claudeAPIReply(200, claudeProfileBody)(r)
+		}
+		usageCalls++
+		response, _ := claudeAPIReply(429, "slow")(r)
+		response.Header.Set("Retry-After", "120")
+		return response, nil
+	})
+	src := claudeTestSource(spawn, files, api)
+	src.Claude.HTTP = api
+	cliCalls := 0
+	src.Claude.RunCLI = func(context.Context, string, string, string) (string, error) {
+		cliCalls++
+		return string(panel), nil
+	}
+
+	_, err = src.Refresh(t.Context())
+	var failure *quota.Error
+	if !errors.As(err, &failure) || failure.Kind != quota.ErrKindRateLimited || failure.RetryAfter != 120*time.Second {
+		t.Fatalf("err = %+v, want rate_limited with Retry-After 120s", err)
+	}
+	if usageCalls != 1 || cliCalls != 0 || profileCalls != 0 || hk.published() != 0 {
+		t.Fatalf("first refresh: usage=%d cli=%d profile=%d published=%d, want 1/0/0/0", usageCalls, cliCalls, profileCalls, hk.published())
+	}
+
+	if _, err := src.Refresh(t.Context()); quota.KindOf(err) != quota.ErrKindRateLimited || usageCalls != 1 {
+		t.Fatalf("refresh during backoff: err=%v usage calls=%d, want rate_limited and no further /usage request", err, usageCalls)
+	}
+}
+
 // Acceptance 4: the quota.refresh node op measures claude itself and still
 // execs pacelever for another pool.
 func TestNodeQuotaRefreshClaudeIsNative(t *testing.T) {

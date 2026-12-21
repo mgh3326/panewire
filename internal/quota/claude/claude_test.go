@@ -72,6 +72,37 @@ func testConfig(t *testing.T, client Doer) Config {
 	}
 }
 
+// nonShareableConfig is a login whose credential store is steered away from
+// its config dir, so only the local measurement path applies. A nil files map
+// is the live default login.
+func nonShareableConfig(t *testing.T, files map[string]string, client Doer) Config {
+	t.Helper()
+	if files == nil {
+		files = map[string]string{
+			"/vault/.credentials.json": credentialFile(secretToken, testNow.Add(time.Hour)),
+			"/cfg/work/.claude.json":   `{"oauthAccount":{"accountUuid":"` + testIdentityUUID + `"}}`,
+		}
+	}
+	return Config{
+		HTTP: client, Now: func() time.Time { return testNow }, Home: "/home/u",
+		ReadFile: login{files: files}.read,
+		LookupEnv: func(name string) (string, bool) {
+			switch name {
+			case "CLAUDE_CONFIG_DIR":
+				return "/cfg/work", true
+			case "CLAUDE_SECURESTORAGE_CONFIG_DIR":
+				return "/vault", true
+			}
+			return "", false
+		},
+		GOOS: "linux",
+		RunCLI: func(context.Context, string, string, string) (string, error) {
+			t.Error("the CLI fallback ran")
+			return "", errors.New("unexpected")
+		},
+	}
+}
+
 func fixture(t *testing.T, name string) string {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join("testdata", "screens", name))
@@ -190,8 +221,8 @@ func TestAPIRequestShape(t *testing.T) {
 }
 
 // Status mapping: 401/403→auth, 429→rate_limited, other→http,
-// transport→network, bad JSON or no windows→parse_error. The CLI fallback runs
-// once and its failure leaves the API kind.
+// transport→network, bad JSON or no windows→parse_error. A shareable
+// location returns the API failure intact and never runs the CLI.
 func TestErrorKindMapping(t *testing.T) {
 	leak := "response-body-must-not-escape " + secretToken
 	for _, tt := range []struct {
@@ -218,8 +249,8 @@ func TestErrorKindMapping(t *testing.T) {
 			if quota.KindOf(err) != tt.kind {
 				t.Fatalf("kind = %q, want %q (err %v)", quota.KindOf(err), tt.kind, err)
 			}
-			if cliRuns != 1 {
-				t.Fatalf("CLI fallback ran %d times, want once", cliRuns)
+			if cliRuns != 0 {
+				t.Fatalf("CLI fallback ran %d times, want none", cliRuns)
 			}
 			if strings.Contains(err.Error(), "must-not-escape") || strings.Contains(err.Error(), secretToken) {
 				t.Fatalf("error leaks: %v", err)
@@ -251,10 +282,10 @@ func TestMissingLoginNeverCallsTheAPI(t *testing.T) {
 	}
 }
 
-// An expired stored access token is not a lost login: only the claude CLI
-// refreshes it. The API is never called with it; the CLI fallback runs, but a
-// CLI-sourced reading is not shareable and fails closed.
-func TestExpiredTokenMeasuresThroughTheCLI(t *testing.T) {
+// A non-shareable location keeps the CLI panel fallback: an expired stored
+// token is read through the panel with an empty fingerprint and no profile
+// request, whatever the stored expiry is.
+func TestNonShareableExpiredTokenUsesCLIPanel(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
 		expiresAt time.Time
@@ -264,23 +295,21 @@ func TestExpiredTokenMeasuresThroughTheCLI(t *testing.T) {
 		{"within the second", testNow.Add(-500 * time.Millisecond)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := testConfig(t, doFunc(func(*http.Request) (*http.Response, error) {
-				t.Error("API called with a token known to be expired")
+			files := map[string]string{
+				"/vault/.credentials.json": credentialFile(secretToken, tt.expiresAt),
+				"/cfg/work/.claude.json":   `{"oauthAccount":{"accountUuid":"` + testIdentityUUID + `"}}`,
+			}
+			cfg := nonShareableConfig(t, files, doFunc(func(r *http.Request) (*http.Response, error) {
+				t.Errorf("HTTP request %s on the non-shareable CLI path", r.URL.Path)
 				return nil, errors.New("unexpected")
 			}))
-			files := map[string]string{
-				"/home/u/.claude/.credentials.json": credentialFile(secretToken, tt.expiresAt),
-				"/home/u/.claude.json":              `{"oauthAccount":{"accountUuid":"` + testIdentityUUID + `"}}`,
-			}
-			cfg.ReadFile = login{files: files}.read
 			calls := 0
 			cfg.RunCLI = func(context.Context, string, string, string) (string, error) {
 				calls++
-				files["/home/u/.claude/.credentials.json"] = credentialFile(refreshedToken, testNow.Add(time.Hour))
 				return fixture(t, "claude_usage.txt"), nil
 			}
 			o, err := Measure(t.Context(), cfg)
-			if quota.KindOf(err) != quota.ErrKindAccountUnverified || calls != 1 || o.Source != "" || len(o.Buckets) != 0 || o.AccountFP != "" {
+			if err != nil || calls != 1 || o.Source != quota.SourceCLI || len(o.Buckets) != 3 || o.AccountFP != "" {
 				t.Fatalf("calls=%d %+v err=%v", calls, o, err)
 			}
 		})
@@ -298,10 +327,14 @@ func TestExpiredTokenWithFailingCLIIsTokenExpired(t *testing.T) {
 				return nil, errors.New("unexpected")
 			}))
 			cfg.ReadFile = login{files: map[string]string{"/home/u/.claude/.credentials.json": credentialFile(secretToken, testNow.Add(-time.Hour))}}.read
-			cfg.RunCLI = run
+			calls := 0
+			cfg.RunCLI = func(ctx context.Context, binary, dir, configDir string) (string, error) {
+				calls++
+				return run(ctx, binary, dir, configDir)
+			}
 			_, err := Measure(t.Context(), cfg)
-			if quota.KindOf(err) != quota.ErrKindTokenExpired || strings.Contains(err.Error(), secretToken) {
-				t.Fatalf("err = %v, want kind %s", err, quota.ErrKindTokenExpired)
+			if quota.KindOf(err) != quota.ErrKindTokenExpired || calls != 1 || strings.Contains(err.Error(), secretToken) {
+				t.Fatalf("calls=%d err = %v, want kind %s", calls, err, quota.ErrKindTokenExpired)
 			}
 		})
 	}
@@ -323,11 +356,15 @@ func TestRetryAfter(t *testing.T) {
 		cfg := testConfig(t, doFunc(func(*http.Request) (*http.Response, error) {
 			return respond(429, `{}`, http.Header{"Retry-After": []string{tt.header}}), nil
 		}))
-		cfg.RunCLI = func(context.Context, string, string, string) (string, error) { return "", errors.New("no") }
+		cliCalls := 0
+		cfg.RunCLI = func(context.Context, string, string, string) (string, error) {
+			cliCalls++
+			return fixture(t, "claude_usage.txt"), nil
+		}
 		_, err := Measure(t.Context(), cfg)
 		var failure *quota.Error
-		if !errors.As(err, &failure) || failure.Kind != quota.ErrKindRateLimited || failure.RetryAfter != tt.want {
-			t.Fatalf("retry-after %q: %+v, want %s", tt.header, err, tt.want)
+		if !errors.As(err, &failure) || failure.Kind != quota.ErrKindRateLimited || failure.RetryAfter != tt.want || cliCalls != 0 {
+			t.Fatalf("retry-after %q: %+v cli calls %d, want %s", tt.header, err, cliCalls, tt.want)
 		}
 	}
 }
@@ -448,15 +485,16 @@ func TestMeasureAttachesFingerprint(t *testing.T) {
 	}
 }
 
-// An API failure gets exactly one CLI attempt in a dedicated empty directory,
-// with the account selector and nothing of the token.
+// A non-shareable location's API failure gets exactly one CLI attempt in a
+// dedicated empty directory, with the account selector and nothing of the
+// token; the panel reading keeps an empty fingerprint.
 func TestCLIFallbackOnceAfterAPIFailure(t *testing.T) {
-	cfg := testConfig(t, doFunc(func(*http.Request) (*http.Response, error) { return respond(429, "do not leak", nil), nil }))
+	files := map[string]string{
+		"/vault/.credentials.json": credentialFile(secretToken, testNow.Add(time.Hour)),
+		"/cfg/work/.claude.json":   `{"oauthAccount":{"accountUuid":"` + testIdentityUUID + `"}}`,
+	}
+	cfg := nonShareableConfig(t, files, doFunc(func(*http.Request) (*http.Response, error) { return respond(429, "do not leak", nil), nil }))
 	cfg.Binary, cfg.ConfigDir = "fake-claude", "/cfg/work"
-	cfg.ReadFile = login{files: map[string]string{
-		"/cfg/work/.credentials.json": credentialFile(secretToken, testNow.Add(time.Hour)),
-		"/cfg/work/.claude.json":      `{"oauthAccount":{"accountUuid":"00000000-0000-4000-8000-000000000001"}}`,
-	}}.read
 	calls := 0
 	var privateDir string
 	cfg.RunCLI = func(_ context.Context, binary, dir, configDir string) (string, error) {
@@ -476,7 +514,7 @@ func TestCLIFallbackOnceAfterAPIFailure(t *testing.T) {
 		return fixture(t, "claude_usage.txt"), nil
 	}
 	o, err := Measure(t.Context(), cfg)
-	if quota.KindOf(err) != quota.ErrKindAccountUnverified || calls != 1 || o.Source != "" || len(o.Buckets) != 0 {
+	if err != nil || calls != 1 || o.Source != quota.SourceCLI || len(o.Buckets) != 3 || o.AccountFP != "" {
 		t.Fatalf("fallback result calls=%d %+v err=%v", calls, o, err)
 	}
 	if _, err := os.Stat(privateDir); !os.IsNotExist(err) {
@@ -497,7 +535,7 @@ func TestCLIFailureKeepsAPIFailure(t *testing.T) {
 			func(*http.Request) (*http.Response, error) { return respond(401, "x", nil), nil }, quota.ErrKindAuth},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := testConfig(t, tt.do)
+			cfg := nonShareableConfig(t, nil, tt.do)
 			cfg.RunCLI = tt.run
 			o, err := Measure(t.Context(), cfg)
 			if quota.KindOf(err) != tt.kind || len(o.Buckets) != 0 {
@@ -507,8 +545,9 @@ func TestCLIFailureKeepsAPIFailure(t *testing.T) {
 	}
 }
 
-// A 200 whose windows are null or out of range measured nothing; the CLI
-// still gets its one attempt, and a partial answer stays an API success.
+// On a non-shareable location a 200 whose windows are null or out of range
+// measured nothing; the CLI still gets its one attempt, and a partial answer
+// stays an API success.
 func TestAPIWithoutUsableWindowFallsBackToCLI(t *testing.T) {
 	for name, body := range map[string]string{
 		"null windows":   `{"five_hour":null,"seven_day":null}`,
@@ -516,51 +555,51 @@ func TestAPIWithoutUsableWindowFallsBackToCLI(t *testing.T) {
 		"out of range":   `{"five_hour":{"utilization":120}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			cfg := testConfig(t, doFunc(func(*http.Request) (*http.Response, error) { return respond(200, body, nil), nil }))
+			cfg := nonShareableConfig(t, nil, doFunc(func(*http.Request) (*http.Response, error) { return respond(200, body, nil), nil }))
 			calls := 0
 			cfg.RunCLI = func(context.Context, string, string, string) (string, error) {
 				calls++
 				return fixture(t, "claude_usage.txt"), nil
 			}
 			o, err := Measure(t.Context(), cfg)
-			if quota.KindOf(err) != quota.ErrKindAccountUnverified || calls != 1 || o.Source != "" {
+			if err != nil || calls != 1 || o.Source != quota.SourceCLI || len(o.Buckets) != 3 || o.AccountFP != "" {
 				t.Fatalf("calls=%d %+v err=%v", calls, o, err)
 			}
 		})
 	}
-	cfg := testConfig(t, doFunc(func(*http.Request) (*http.Response, error) {
+	cfg := nonShareableConfig(t, nil, doFunc(func(*http.Request) (*http.Response, error) {
 		return respond(200, `{"five_hour":null,"seven_day":{"utilization":20}}`, nil), nil
 	}))
 	cfg.RunCLI = func(context.Context, string, string, string) (string, error) {
 		t.Error("CLI ran after a partial API answer")
 		return "", errors.New("unexpected")
 	}
-	if o, err := Measure(t.Context(), cfg); err != nil || o.Source != quota.SourceUsageAPI {
+	if o, err := Measure(t.Context(), cfg); err != nil || o.Source != quota.SourceUsageAPI || o.AccountFP != "" {
 		t.Fatalf("partial answer %+v err=%v", o, err)
 	}
 }
 
 // Anything after the JSON object makes the body untrustworthy, so it is a
-// parse failure and the CLI gets its one attempt.
+// parse failure and a non-shareable location's CLI gets its one attempt.
 func TestAPITrailingDataFallsBackToCLI(t *testing.T) {
 	for name, body := range map[string]string{
 		"garbage":    `{"five_hour":{"utilization":12}} garbage`,
 		"second doc": `{"five_hour":{"utilization":12}}{"x":1}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			cfg := testConfig(t, doFunc(func(*http.Request) (*http.Response, error) { return respond(200, body, nil), nil }))
+			cfg := nonShareableConfig(t, nil, doFunc(func(*http.Request) (*http.Response, error) { return respond(200, body, nil), nil }))
 			calls := 0
 			cfg.RunCLI = func(context.Context, string, string, string) (string, error) {
 				calls++
 				return fixture(t, "claude_usage.txt"), nil
 			}
 			o, err := Measure(t.Context(), cfg)
-			if quota.KindOf(err) != quota.ErrKindAccountUnverified || calls != 1 || o.Source != "" {
+			if err != nil || calls != 1 || o.Source != quota.SourceCLI || len(o.Buckets) != 3 || o.AccountFP != "" {
 				t.Fatalf("calls=%d %+v err=%v", calls, o, err)
 			}
 		})
 	}
-	cfg := testConfig(t, doFunc(func(*http.Request) (*http.Response, error) {
+	cfg := nonShareableConfig(t, nil, doFunc(func(*http.Request) (*http.Response, error) {
 		return respond(200, "{\"five_hour\":{\"utilization\":12}}\n", nil), nil
 	}))
 	cfg.RunCLI = func(context.Context, string, string, string) (string, error) {
@@ -595,15 +634,11 @@ func TestRunUsageCommand(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("ANTHROPIC_API_KEY", "")
-	cfg := testConfig(t, doFunc(func(*http.Request) (*http.Response, error) { return respond(500, "x", nil), nil }))
+	cfg := nonShareableConfig(t, nil, doFunc(func(*http.Request) (*http.Response, error) { return respond(500, "x", nil), nil }))
 	cfg.RunCLI = nil
 	cfg.ConfigDir = "/cfg/work"
-	cfg.ReadFile = login{files: map[string]string{
-		"/cfg/work/.credentials.json": credentialFile(secretToken, testNow.Add(time.Hour)),
-		"/cfg/work/.claude.json":      `{"oauthAccount":{"accountUuid":"` + testIdentityUUID + `"}}`,
-	}}.read
 	o, err := Measure(t.Context(), cfg)
-	if quota.KindOf(err) != quota.ErrKindAccountUnverified || o.Source != "" || len(o.Buckets) != 0 {
+	if err != nil || o.Source != quota.SourceCLI || len(o.Buckets) != 3 || o.AccountFP != "" {
 		t.Fatalf("result %+v err=%v", o, err)
 	}
 	data, readErr := os.ReadFile(record)
@@ -635,7 +670,7 @@ func TestRunUsageCommandTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	cfg := testConfig(t, doFunc(func(*http.Request) (*http.Response, error) { return respond(500, "x", nil), nil }))
+	cfg := nonShareableConfig(t, nil, doFunc(func(*http.Request) (*http.Response, error) { return respond(500, "x", nil), nil }))
 	cfg.RunCLI = nil
 	cfg.CLITimeout = 200 * time.Millisecond
 	start := time.Now()
