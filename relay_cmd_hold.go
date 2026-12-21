@@ -3,12 +3,16 @@ package panewire
 // Contract: docs/relay-harness-delivery.md (workingUnprovable).
 //
 // hk 3411: a held row for a harness that cannot prove text typed into a
-// working pane (cmd) has no working-wait expiry while its job is live. The
+// working pane (omp, cmd) has no working-wait expiry while its job is live. The
 // release used to drop such a row as working_wait_expired once max_wait ran
 // out, and a cmd worker that works for an hour never got its findings. The row
 // now stays held and the existing wake types it when the pane turns idle or
-// done. It is dropped only when the pane is gone or reassigned (the lease
-// gate), when the job has ended, or when the relay.cmd_hold_max ceiling passes.
+// done. It is dropped when the pane is gone or reassigned (the lease gate),
+// when the job has ended without completing, or when the relay.cmd_hold_max
+// ceiling passes. hk 9402: a completed job (job.completed, a worker's READY or
+// done) keeps its held rows until the pane is gone, the ceiling passes, or the
+// row is delivered; every other end kind (job.lost, job.revoked, ...) drops
+// them as job_ended.
 
 import (
 	"context"
@@ -30,8 +34,9 @@ const (
 	// short so a frozen screen is seen within about relay.cmd_stale_after plus
 	// one recheck.
 	relayCmdHoldRecheck = 5 * time.Minute
-	// relayDroppedJobEnded drops a held row whose job has ended. The durable
-	// row stays undelivered, as with every other lease expiry.
+	// relayDroppedJobEnded drops a held row whose job has ended without
+	// completing. The durable row stays undelivered, as with every other lease
+	// expiry.
 	relayDroppedJobEnded = "job_ended"
 )
 
@@ -53,9 +58,10 @@ func (client *HubClient) relayCmdHoldMax() time.Duration {
 
 // keepWorkingCmdHold decides an expired held row whose pane is working and
 // cannot be typed into (hk 3411); the release filter has already dropped a row
-// whose job ended. It reports true when the row stays held, with its deadline
-// moved one recheck later (never past the ceiling). False means the ceiling has
-// passed and the caller takes the working_wait_expired drop.
+// whose job ended without completing. It reports true when the row stays held,
+// with its deadline moved one recheck later (never past the ceiling). False
+// means the ceiling has passed and the caller takes the working_wait_expired
+// drop.
 func (manager *relayBusyManager) keepWorkingCmdHold(parent context.Context, item relayHeld) bool {
 	now := manager.client.nowUTC()
 	ceiling := item.HeldSince.Add(manager.client.relayCmdHoldMax())
@@ -89,16 +95,24 @@ func (manager *relayBusyManager) keepWorkingCmdHold(parent context.Context, item
 // record, an unreadable one, a lane that is not a job id, or a job that was
 // never claimed proves nothing, and the row keeps its hold up to the ceiling.
 func relayLaneJobEnded(inboxRoot, lane string) bool {
+	return relayLaneJobEndKind(inboxRoot, lane) != ""
+}
+
+// relayLaneJobEndKind returns the kind of the last end event in this node's
+// own record of the job that runs in lane, or "" when the record has no end.
+// The proof rules are relayLaneJobEnded's: no record, an unreadable one, a lane
+// that is not a job id, or a job that was never claimed proves nothing.
+func relayLaneJobEndKind(inboxRoot, lane string) string {
 	if inboxRoot == "" || !hubJobIDPattern.MatchString(lane) {
-		return false
+		return ""
 	}
 	eventsDir := filepath.Join(inboxRoot, "jobs", lane, "events")
 	entries, err := os.ReadDir(eventsDir)
 	if err != nil {
-		return false
+		return ""
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-	claimed, ended := false, false
+	claimed, lastKind := false, ""
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
@@ -113,10 +127,27 @@ func relayLaneJobEnded(inboxRoot, lane string) bool {
 		}
 		switch kind := event.eventKind(); {
 		case kind == "job.claimed" || kind == "job.claim":
-			claimed, ended = true, false
+			claimed, lastKind = true, ""
 		case hubJobEndKind(kind):
-			ended = claimed
+			if claimed {
+				lastKind = kind
+			}
 		}
 	}
-	return ended
+	return lastKind
+}
+
+// relayLaneJobEndedForHold reports whether this node's record says the job
+// that runs in lane has ended in a way that drops its held rows (hk 9402). A
+// completed job (job.completed, or the legacy job.completion record a worker's
+// READY or done writes) still hosts the lane's agent, so its held rows keep
+// waiting for the pane to turn idle; the lease gate drops them once the pane is
+// gone or reused. Every other end kind (job.lost, job.revoked, quota release,
+// ...) drops the row as job_ended.
+func relayLaneJobEndedForHold(inboxRoot, lane string) bool {
+	switch relayLaneJobEndKind(inboxRoot, lane) {
+	case "", "job.completed", "job.completion":
+		return false
+	}
+	return true
 }

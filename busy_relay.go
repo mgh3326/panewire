@@ -1186,9 +1186,13 @@ func (manager *relayBusyManager) filterDeliverableHeld(parent context.Context, i
 			manager.expireHeldLease(parent, item, reason, harness)
 			continue
 		}
-		if relayHarnessWorkingUnprovable(harness) && relayLaneJobEnded(manager.client.jobsInboxRoot, item.Lane) {
-			// hk 3411: a cmd row is held for its job; once the job has ended it
-			// is dropped, whether the pane is still working or turned idle.
+		if relayHarnessWorkingUnprovable(harness) && relayLaneJobEndedForHold(manager.client.jobsInboxRoot, item.Lane) {
+			// hk 3411: a cmd/omp row is held for its job; once the job has
+			// ended without completing it is dropped, whether the pane is still
+			// working or turned idle. hk 9402: a completed job (post-READY)
+			// still hosts the lane's agent, so its row keeps waiting for the
+			// pane to turn idle; the lease gate above drops it once the pane is
+			// gone or reused.
 			manager.expireHeldLease(parent, item, relayDroppedJobEnded, harness)
 			continue
 		}
