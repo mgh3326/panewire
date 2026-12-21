@@ -99,7 +99,7 @@ func Measure(ctx context.Context, cfg Config) (quota.Observation, error) {
 		// refreshes it, so an expired one on an idle host is not a lost login.
 		// Skip the API, which would refuse it, and let the CLI refresh and
 		// measure.
-		cli, cliErr := cfg.fetchCLI(ctx)
+		cli, cliErr := cfg.fetchCLI(ctx, loc.shareable)
 		if cliErr != nil {
 			current, live := cfg.currentToken(ctx, loc)
 			if !live {
@@ -125,7 +125,7 @@ func Measure(ctx context.Context, cfg Config) (quota.Observation, error) {
 		var err error
 		observed, err = cfg.fetchAPI(ctx, token)
 		if err != nil {
-			cli, cliErr := cfg.fetchCLI(ctx)
+			cli, cliErr := cfg.fetchCLI(ctx, loc.shareable)
 			if cliErr != nil {
 				return quota.Observation{}, err
 			}

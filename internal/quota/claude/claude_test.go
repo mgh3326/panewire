@@ -593,7 +593,12 @@ func TestRunUsageCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-api03-alternate-key-must-not-reach-cli")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "alternate-auth-token-must-not-reach-cli")
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "alternate-oauth-token-must-not-reach-cli")
+	t.Setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+	t.Setenv("ANTHROPIC_BASE_URL", "https://other.example")
+	t.Setenv("CLAUDE_CONFIG_DIR", "/other")
 	cfg := testConfig(t, doFunc(func(*http.Request) (*http.Response, error) { return respond(500, "x", nil), nil }))
 	cfg.RunCLI = nil
 	cfg.ConfigDir = "/cfg/work"
@@ -610,11 +615,20 @@ func TestRunUsageCommand(t *testing.T) {
 		t.Fatal(readErr)
 	}
 	text := string(data)
-	if !strings.HasPrefix(text, "argv:[-p][/usage][--allowed-tools][]\n") {
+	if !strings.HasPrefix(text, "argv:[-p][/usage][--allowed-tools][][--restricted]\n") {
 		t.Fatalf("argv %q", strings.SplitN(text, "\n", 2)[0])
 	}
 	if !strings.Contains(text, "env:/cfg/work\n") {
 		t.Fatalf("CLAUDE_CONFIG_DIR not passed: %q", text)
+	}
+	for _, leaked := range []string{
+		"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+		"CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_BASE_URL", "/other",
+		"alternate-key-must-not-reach-cli", "alternate-auth-token-must-not-reach-cli", "alternate-oauth-token-must-not-reach-cli",
+	} {
+		if strings.Contains(text, leaked) {
+			t.Fatalf("alternate credential %q reached the CLI", leaked)
+		}
 	}
 	if strings.Contains(text, secretToken) {
 		t.Fatal("token reached the CLI's argv or environment")
