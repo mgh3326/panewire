@@ -580,15 +580,29 @@ func TestMySQLStoredKeyHashesAKeyThatDoesNotFit(t *testing.T) {
 	}
 }
 
-func TestHubMySQLLoggablePoolAction(t *testing.T) {
-	const plain = "hand-over held until the pane is idle"
+func TestHubMySQLLoggableRedactsRowDecodeError(t *testing.T) {
+	const sentinel = "sensitive-cell-bytes-9554"
+	err := &strconv.NumError{Func: "ParseInt", Num: sentinel, Err: strconv.ErrSyntax}
+	if !strings.Contains(err.Error(), sentinel) {
+		t.Fatalf("fixture error does not quote the cell: %q", err)
+	}
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	logger.Warn("pool actions unavailable", "error", (mysqlDialect{}).loggable("pool action", err))
+	const want = "hub database pool action failed (*strconv.NumError)"
+	if got := logs.String(); strings.Contains(got, sentinel) || !strings.Contains(got, "error="+strconv.Quote(want)) {
+		t.Fatalf("warning = %q, want error %q without the cell value", got, want)
+	}
+}
+
+func TestHubMySQLLoggableRedactsServerError(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
 		want string
 	}{
-		{"reconcile", errors.New(plain), plain},
-		{"driver", fmt.Errorf("wrapped query body: %w", &mysql.MySQLError{Number: 1064, Message: "sensitive query body"}), "hub database pool action failed: MySQL error 1064"},
+		{"server", &mysql.MySQLError{Number: 1064, Message: "sensitive query body"}, "hub database pool action failed: MySQL error 1064"},
+		{"wrapped server", fmt.Errorf("wrapped query body: %w", &mysql.MySQLError{Number: 1064, Message: "sensitive query body"}), "hub database pool action failed: MySQL error 1064"},
 		{"network", &net.OpError{Op: "read", Err: errors.New("sensitive server address")}, "hub database pool action failed (*net.OpError)"},
 		{"invalid connection", fmt.Errorf("sensitive connection detail: %w", mysql.ErrInvalidConn), "hub database pool action failed (*fmt.wrapError)"},
 	} {
@@ -600,5 +614,18 @@ func TestHubMySQLLoggablePoolAction(t *testing.T) {
 				t.Fatalf("warning = %q, want error %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestHubMySQLLoggablePrintsMarkedPoolActionDiagnostic(t *testing.T) {
+	const text = "hand-over held until the pane is idle"
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	logger.Warn("pool action pending", "error", (mysqlDialect{}).loggable("pool action", hubPrintableDiagnostic{msg: text}))
+	if got := logs.String(); !strings.Contains(got, "error="+strconv.Quote(text)) {
+		t.Fatalf("warning = %q, want the marked diagnostic %q", got, text)
+	}
+	if got := (mysqlDialect{}).loggable("pool action", errors.New(text)).Error(); strings.Contains(got, text) || got != "hub database pool action failed (*errors.errorString)" {
+		t.Fatalf("unmarked plain error = %q, want it redacted", got)
 	}
 }
