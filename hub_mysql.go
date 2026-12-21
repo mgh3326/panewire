@@ -230,14 +230,14 @@ func (mysqlDialect) beforeInboxPrune(context.Context, *sql.Tx) error { return ni
 
 // hubPrintableDiagnostic is a pool-action diagnostic written by the hub: a
 // fixed sentence for the operator with no server, credential or row value.
-// loggable prints only this type verbatim and reduces every other error.
+// loggable prints only this bare type verbatim and reduces every other error,
+// including a joined error that carries it alongside a database failure.
 type hubPrintableDiagnostic struct{ msg string }
 
 func (e hubPrintableDiagnostic) Error() string { return e.msg }
 
 func (mysqlDialect) loggable(step string, err error) error {
-	var printable hubPrintableDiagnostic
-	if errors.As(err, &printable) {
+	if printable, ok := err.(hubPrintableDiagnostic); ok {
 		return printable
 	}
 	return hubDatabaseError(step, err)

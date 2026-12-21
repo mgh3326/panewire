@@ -629,3 +629,17 @@ func TestHubMySQLLoggablePrintsMarkedPoolActionDiagnostic(t *testing.T) {
 		t.Fatalf("unmarked plain error = %q, want it redacted", got)
 	}
 }
+
+func TestHubMySQLLoggableKeepsJoinedDatabaseFailure(t *testing.T) {
+	err := errors.Join(
+		hubPrintableDiagnostic{msg: "hand-over held until the pane is idle"},
+		&mysql.MySQLError{Number: 1064, Message: "sensitive query body"},
+	)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	logger.Warn("pool action pending", "error", (mysqlDialect{}).loggable("pool action", err))
+	const want = "hub database pool action failed: MySQL error 1064"
+	if got := logs.String(); strings.Contains(got, "sensitive") || strings.Contains(got, "hand-over held until the pane is idle") || !strings.Contains(got, "error="+strconv.Quote(want)) {
+		t.Fatalf("warning = %q, want error %q", got, want)
+	}
+}
