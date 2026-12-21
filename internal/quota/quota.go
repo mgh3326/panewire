@@ -26,6 +26,7 @@ const (
 	ErrKindTimeout             = "timeout"       // the collection deadline passed
 	ErrKindTokenExpired        = "token_expired" // the saved login is past its expiry
 	ErrKindAccountMismatch     = "account_mismatch"
+	ErrKindAccountUnverified   = "account_unverified"
 	ErrKindAccountUnknown      = "account_unknown"
 	ErrKindProbeFailed         = "probe_failed"
 	ErrKindSharedFailed        = "shared_failed" // an in-flight shared measurement ended without a publication
