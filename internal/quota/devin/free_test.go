@@ -323,6 +323,44 @@ func TestConservativeLimitRecordOrdersObservedAtByTime(t *testing.T) {
 	}
 }
 
+// A timestamp-free retraction still marks the merged record damaged, so an
+// expired hold leaves the cache unknown instead of available.
+func TestTimestampFreeRetractionKeepsMergedHoldDamaged(t *testing.T) {
+	now := testNow.UTC()
+	cache := t.TempDir()
+	cfg := Config{
+		Home:     t.TempDir(),
+		Now:      func() time.Time { return now },
+		Hostname: func() (string, error) { return "host-a", nil },
+		UID:      func() int { return 1000 },
+		LookupEnv: func(name string) (string, bool) {
+			if name == "XDG_CACHE_HOME" {
+				return cache, true
+			}
+			return "", false
+		},
+	}
+	id := hostUserID("host-a", 1000)
+	holdReset := now.Add(time.Hour)
+	for path, raw := range map[string]string{
+		filepath.Join(cache, "panewire", "devin-free-limit.json"):  `{"records":{` + record(id, holdReset.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano)) + `}}`,
+		filepath.Join(cache, "pacelever", "devin-free-limit.json"): `{"records":{"` + id + `":{"retracted":true}}}`,
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := LocalFree(cfg)(now); got.State != shared.FreeExhausted {
+		t.Fatalf("active hold merged with timestamp-free retraction = %+v", got)
+	}
+	if got := LocalFree(cfg)(holdReset.Add(time.Minute)); got.State != shared.FreeUnknown {
+		t.Fatalf("expired hold merged with timestamp-free retraction = %+v, want unknown (damaged)", got)
+	}
+}
+
 func TestObserveFreeLimitClearRemovesLegacyOnlyHold(t *testing.T) {
 	now := testNow.UTC()
 	cache := t.TempDir()
