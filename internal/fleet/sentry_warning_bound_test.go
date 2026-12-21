@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -172,6 +173,25 @@ func TestSentryWarningBoundHeldLockRefusesSend(t *testing.T) {
 	}
 }
 
+func TestSentryWarningBoundReadOnlyStateDirFailsOpen(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root can create files in a read-only directory")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+	rec := &sentryWarningRecorder{}
+	a := sentryWarningBoundApp(dir, func() time.Time { return sentryBoundInstant }, rec)
+
+	a.captureSentryWarning([]string{"job-result-conflict"}, "conflict", nil)
+
+	if got := len(rec.snapshot()); got != 1 {
+		t.Fatalf("read-only state dir suppressed the warning: sent %d, want 1", got)
+	}
+}
+
 func TestSentryWarningBoundStateFileModeIs0600(t *testing.T) {
 	dir := t.TempDir()
 	statePath := filepath.Join(dir, sentryWarningBoundFile)
@@ -258,6 +278,47 @@ func TestSentryWarningBoundReplacesStateWithNullEntry(t *testing.T) {
 	}
 	if state.Keys["job-result-conflict"] == nil {
 		t.Fatalf("rewritten state still has null entries: %s", data)
+	}
+	a.captureSentryWarning([]string{"job-result-conflict"}, "conflict", nil)
+	if got := len(rec.snapshot()); got != 1 {
+		t.Fatalf("rewritten bound did not hold the next warning: sent %d, want 1", got)
+	}
+}
+
+func TestSentryWarningBoundReplacesOversizedStateAndSends(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, sentryWarningBoundFile)
+	keys := make(map[string]*sentrybound.KeyState, sentrybound.MaxKeys+1)
+	for i := range sentrybound.MaxKeys + 1 {
+		keys[fmt.Sprintf("key-%d", i)] = &sentrybound.KeyState{SentAt: sentryBoundInstant}
+	}
+	data, err := json.Marshal(sentrybound.State{Keys: keys, Uses: sentrybound.MaxKeys + 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	rec := &sentryWarningRecorder{}
+	a := sentryWarningBoundApp(dir, func() time.Time { return sentryBoundInstant }, rec)
+
+	a.captureSentryWarning([]string{"job-result-conflict"}, "conflict", nil)
+	if got := len(rec.snapshot()); got != 1 {
+		t.Fatalf("oversized state suppressed the warning: sent %d, want 1", got)
+	}
+	data, err = os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state sentrybound.State
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatalf("rewritten state is not valid JSON: %v (state=%q)", err, data)
+	}
+	if len(state.Keys) != 1 {
+		t.Fatalf("rewritten state has %d keys, want only the new key (state=%s)", len(state.Keys), data)
+	}
+	if _, ok := state.Keys["job-result-conflict"]; !ok {
+		t.Fatalf("rewritten state lost the sent key: %s", data)
 	}
 	a.captureSentryWarning([]string{"job-result-conflict"}, "conflict", nil)
 	if got := len(rec.snapshot()); got != 1 {
