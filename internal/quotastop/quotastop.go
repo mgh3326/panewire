@@ -126,7 +126,7 @@ var (
 	// insufficient_quota / "You exceeded your current quota" (the errors
 	// credit_rejection.go reads from a session).
 	creditAnthropic = regexp.MustCompile(`(?i)credit balance is too low`)
-	creditOpenAI    = regexp.MustCompile(`(?i)^(?:(?:⏺\s*)?(?:(?:api )?error:\s*)?429\b.*(?:insufficient_quota|exceeded your current quota)|(?:error:\s*)?you exceeded your current quota)`)
+	creditOpenAI    = regexp.MustCompile(`(?i)^(?:(?:⏺\s*)?(?:(?:(?:original )?error|api error):\s*)?429\b.*(?:insufficient_quota|exceeded your current quota)|(?:error:\s*)?you exceeded your current quota)`)
 	// creditCommandcode is the Command Code provider's rejection as omp renders
 	// it as an error row. It anchors on the status and omp's error prefixes,
 	// never on the sentence anywhere in ordinary output. The sentence itself
