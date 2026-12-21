@@ -27,12 +27,76 @@ func deployCheckpointHub(t *testing.T, path string, now func() time.Time) *HubSe
 
 func deployCheckpointGate(t *testing.T, h *HubServer, operation string) {
 	t.Helper()
-	r := httptest.NewRequest(http.MethodPost, hubRestartGatePath+"?operation="+operation, nil)
+	deployGatePhase(t, h, operation, "")
+}
+
+func deployGatePhase(t *testing.T, h *HubServer, operation, phase string) (int, string) {
+	t.Helper()
+	query := url.Values{"operation": {operation}}
+	if phase != "" {
+		query.Set("phase", phase)
+	}
+	r := httptest.NewRequest(http.MethodPost, hubRestartGatePath+"?"+query.Encode(), nil)
 	r.Header.Set("Authorization", "Bearer "+t14OperatorToken)
 	w := httptest.NewRecorder()
 	h.Handler().ServeHTTP(w, r)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"decision":"go"`) {
-		t.Fatalf("restart gate: %d %s", w.Code, w.Body.String())
+	if phase == "" {
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"decision":"go"`) {
+			t.Fatalf("restart gate: %d %s", w.Code, w.Body.String())
+		}
+	}
+	return w.Code, w.Body.String()
+}
+
+func TestRestartGateEarlyThenLockedBindsCurrentInstance(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.sqlite3")
+	early := deployCheckpointHub(t, path, time.Now)
+	if code, body := deployGatePhase(t, early, deployTestOperation, restartGatePhaseEarly); code != http.StatusOK || !strings.Contains(body, `"decision":"go"`) {
+		t.Fatalf("early gate: %d %s", code, body)
+	}
+	if err := early.Close(); err != nil {
+		t.Fatal(err)
+	}
+	locked := deployCheckpointHub(t, path, time.Now)
+	if locked.instanceID == early.instanceID {
+		t.Fatal("restarted hub reused the early hub instance")
+	}
+	if code, body := deployGatePhase(t, locked, deployTestOperation, restartGatePhaseLocked); code != http.StatusOK || !strings.Contains(body, `"decision":"go"`) {
+		t.Fatalf("locked gate: %d %s", code, body)
+	}
+	var bound string
+	if err := locked.inbox.store.db.QueryRowContext(t.Context(), "SELECT instance_id FROM hub_deploy_operations WHERE operation_id = ?", deployTestOperation).Scan(&bound); err != nil || bound != locked.instanceID {
+		t.Fatalf("bound instance=%q want=%q, error=%v", bound, locked.instanceID, err)
+	}
+}
+
+func TestRestartGateLockedCheckRejectsDifferentInstance(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.sqlite3")
+	first := deployCheckpointHub(t, path, time.Now)
+	if code, body := deployGatePhase(t, first, deployTestOperation, restartGatePhaseLocked); code != http.StatusOK || !strings.Contains(body, `"decision":"go"`) {
+		t.Fatalf("first locked gate: %d %s", code, body)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second := deployCheckpointHub(t, path, time.Now)
+	if second.instanceID == first.instanceID {
+		t.Fatal("restarted hub reused the first instance")
+	}
+	if code, body := deployGatePhase(t, second, deployTestOperation, restartGatePhaseLocked); code != http.StatusServiceUnavailable || !strings.Contains(body, "cannot capture running instance") {
+		t.Fatalf("second locked gate: %d %s", code, body)
+	}
+}
+
+func TestRestartGateEarlyCheckWritesNoInstance(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.sqlite3")
+	h := deployCheckpointHub(t, path, time.Now)
+	if code, body := deployGatePhase(t, h, deployTestOperation, restartGatePhaseEarly); code != http.StatusOK || !strings.Contains(body, `"decision":"go"`) {
+		t.Fatalf("early gate: %d %s", code, body)
+	}
+	var rows int
+	if err := h.inbox.store.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM hub_deploy_operations").Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("early gate wrote %d instance rows, error=%v", rows, err)
 	}
 }
 
