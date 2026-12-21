@@ -410,10 +410,24 @@ func TestQuotaReplacementCommittedPointerEndsThePredecessorRecord_T9640(t *testi
 			pointer string
 			// failed is a successor that ended after its pointer committed.
 			failed bool
-		}{"this successor": {pointer: next}, "a successor that then failed": {pointer: next, failed: true}, "another job": {pointer: other}} {
+			// epoch is the record's, above 1 once the job was reassigned.
+			epoch uint64
+			// inferred is a record a reconnect completed without the pane.
+			inferred bool
+		}{"this successor": {pointer: next}, "a successor that then failed": {pointer: next, failed: true}, "another job": {pointer: other},
+			"a reassigned job": {pointer: next, epoch: 3}, "an inferred completion": {pointer: next, inferred: true}} {
+			// The reconcile pass reads nothing for a successor that ended: a lost
+			// reply is settled on the first pass (the test below).
+			if path == "reconcile" && c.failed {
+				continue
+			}
 			t.Run(path+" pointer names "+name, func(t *testing.T) {
 				f := newQuotaReplaceFixture(t, "reviewer", job)
 				t9640Seed(f, job, "machine-a", roleHeldPane)
+				f.hub.mu.Lock()
+				record := f.hub.jobs[job]
+				record.Epoch, record.Completed, record.EndInferred = max(c.epoch, 1), c.inferred, c.inferred
+				f.hub.mu.Unlock()
 				outcome := t9640Placed
 				if c.failed {
 					outcome = hubSpawnOutcome{RC: 1, Stage: "failed", Host: quotaPlaced}
@@ -429,16 +443,106 @@ func TestQuotaReplacementCommittedPointerEndsThePredecessorRecord_T9640(t *testi
 				} else if n := f.hub.reconcileQuotaReplacements(t.Context()); n != 0 {
 					t.Fatalf("wrote %d records, want none", n)
 				}
-				if c.pointer != next {
-					// A lost record naming another job is not this replacement's end.
+				if c.pointer != next || c.epoch > 1 {
+					// Another job's pointer is not this replacement's end, and a
+					// later epoch is not the assignment its close ran against.
 					t9640AssertLive(t, f.hub, job)
 					return
 				}
-				t9640AssertEnded(t, f.hub, job)
+				if c.inferred {
+					// The console already showed it ended: only the loss is new.
+					if assignment, found, err := f.hub.ownerAssignment(job); err != nil || !found || !assignment.Ended || !assignment.Lost {
+						t.Fatalf("assignment=%+v found=%v err=%v, want ended and lost", assignment, found, err)
+					}
+				} else {
+					t9640AssertEnded(t, f.hub, job)
+				}
 				if path == "replay" && !acked {
 					t.Fatal("the replayed stop was not acknowledged")
 				}
 			})
 		}
+	}
+}
+
+// A mark_lost whose reply is lost on the first pass is acknowledged, so the hub
+// ends the record itself: at once, or, while hk cannot be read, from a later
+// quota pass that does not need the successor in its scan.
+func TestQuotaReplacementLostMarkReplyEndsThePredecessorAtOnce_T9640(t *testing.T) {
+	for name, unreadable := range map[string]bool{"hk readable": false, "hk unreadable then": true} {
+		t.Run(name, func(t *testing.T) { t9640LostMarkReply(t, unreadable) })
+	}
+}
+
+func t9640LostMarkReply(t *testing.T, unreadable bool) {
+	const job, next = "mwr-9645-p1", "mwr-9645-p1-q1"
+	f := newQuotaReplaceFixture(t, "reviewer", job)
+	f.hub.quotaMarkBackoff = time.Millisecond
+	t9640Seed(f, job, "machine-a", roleHeldPane)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.hub.replaceQuotaStopped(t.Context(), "machine-a", quotaStopEvent(job, "claude"))
+	}()
+	roleReplyPanes(t, f.node, nodeCommandRead(t, f.node), []nodeAgentRow{{PaneID: roleHeldPane, Name: job, AgentStatus: "idle", Cwd: "/work/project.checkout"}}, true)
+	nodeCommandReplyTo(t, f.node, nodeCommandRead(t, f.node), map[string]any{"result": map[string]any{"outcome": nodeCaptureScreen, "saved": "/jobs/" + job + "/pane-screen.txt"}})
+	nodeCommandReplyTo(t, f.node, nodeCommandRead(t, f.node), map[string]any{"result": map[string]any{"outcome": nodePaneClosed}})
+	var successor hubSpawnTask
+	eventually(t, 2*time.Second, "the successor to be claimed", func() bool {
+		var err error
+		successor, err = f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+		return err == nil
+	})
+	if _, err := f.hub.inbox.store.completeSpawn(t.Context(), successor, t9640Placed, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := range quotaMarkAttempts {
+		command := nodeCommandRead(t, f.node)
+		if attempt == 0 {
+			// The node commits the pointer; hk refuses every later write.
+			f.jobs.mu.Lock()
+			f.jobs.records[job]["state"] = "lost"
+			f.jobs.records[job]["end_reason"] = fleet.QuotaStopEndReason("claude", time.Time{}, "replaced_by", next)
+			f.jobs.mu.Unlock()
+		}
+		if unreadable && attempt == quotaMarkAttempts-1 {
+			f.jobs.mu.Lock()
+			f.jobs.failGets = 1
+			f.jobs.mu.Unlock()
+		}
+		nodeCommandReplyTo(t, f.node, command, map[string]any{"error": "mark_lost_failed"})
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the replacement did not finish")
+	}
+	if unreadable {
+		t9640AssertLive(t, f.hub, job)
+		// The successor has left the rows the quota pass scans.
+		if _, err := f.hub.inbox.store.db.ExecContext(t.Context(), f.hub.inbox.store.q(`UPDATE spawn_operations SET replaced_from=NULL WHERE job=?`), next); err != nil {
+			t.Fatal(err)
+		}
+		f.hub.reconcileQuotaReplacements(t.Context())
+	}
+	t9640AssertEnded(t, f.hub, job)
+}
+
+// The pass reads no hk record for a successor that ended: such reads would come
+// before the pointer writes still pending.
+func TestQuotaReplacementReconcileReadsNothingForAnEndedSuccessor_T9640(t *testing.T) {
+	const job, next = "mwr-9646-p1", "mwr-9646-p1-q1"
+	f := newQuotaReplaceFixture(t, "reviewer", job)
+	t9640Seed(f, job, "machine-a", roleHeldPane)
+	t9640PlaceSuccessor(t, f, job, next, hubSpawnOutcome{RC: 1, Stage: "failed", Host: quotaPlaced})
+	reads := 0
+	f.jobs.mu.Lock()
+	f.jobs.afterGet = func(string) { reads++ }
+	f.jobs.mu.Unlock()
+	f.hub.reconcileQuotaReplacements(t.Context())
+	f.jobs.mu.Lock()
+	defer f.jobs.mu.Unlock()
+	if reads != 0 {
+		t.Fatalf("the pass read %d records for an ended successor, want none", reads)
 	}
 }

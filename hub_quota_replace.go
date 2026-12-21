@@ -613,6 +613,11 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 		}
 		if !lost {
 			h.logger.Warn("quota-stop replacement: the stopped job's record was not written", "job", event.JobID, "replacement", newJob, "reason", reason)
+			// A reviewer's write may have committed with its reply lost. This stop
+			// is acknowledged, so settle from hk here, at the close's own epoch.
+			if role == "reviewer" {
+				h.settleOnPointer(context.WithoutCancel(ctx), app, hubClosedAssignment{job: event.JobID, node: spawnHolderHost(holder), epoch: epoch}, newJob)
+			}
 		} else if reason != nodeJobMarkLostCompleted {
 			h.settleClosedPredecessor(event.JobID, spawnHolderHost(holder), epoch)
 		}
@@ -956,8 +961,7 @@ func (h *HubServer) reconcileQuotaReplacements(ctx context.Context) int {
 		// (accepted, waiting), only bound (never sent) or ended unplaced is not a
 		// pointer target: it may never start, and the replay or the give-up owns it
 		// (hk 5690).
-		// One that ended is read for a pointer committed before it did.
-		if !quotaSuccessorSent(successor) && spawnStatusActive(successor.Status) {
+		if !quotaSuccessorSent(successor) {
 			continue
 		}
 		old := successor.ReplacedFrom
@@ -977,6 +981,8 @@ func (h *HubServer) reconcileQuotaReplacements(ctx context.Context) int {
 			h.loopClearSilent(site)
 		}
 	}
+	// After every pointer write, so these reads delay none of them.
+	h.retryClosedPredecessors(ctx, app)
 	return written
 }
 
@@ -1142,7 +1148,7 @@ func (h *HubServer) reconcileQuotaReplacement(ctx context.Context, app *fleet.Ap
 	// Only a record the hub still holds open is worth the extra hk read.
 	h.mu.Lock()
 	job := h.jobs[old]
-	open := job != nil && !job.Completed && !job.LostSettled
+	open := job != nil && !job.LostSettled && (!job.Completed || job.EndInferred)
 	h.mu.Unlock()
 	if open {
 		h.settleCommittedReplacement(ctx, app, successor, old)
@@ -1150,26 +1156,65 @@ func (h *HubServer) reconcileQuotaReplacement(ctx context.Context, app *fleet.Ap
 	return false
 }
 
-// settleCommittedReplacement ends the hub's record of old when hk already holds
-// it lost with exactly successor's pointer: job.mark_lost committed and its
-// reply was lost, and hk takes no second write (hk 9640). It reports whether hk
-// holds that end. The caller holds old's pool-action lock.
-func (h *HubServer) settleCommittedReplacement(ctx context.Context, app *fleet.App, successor hubSpawnTask, old string) bool {
-	holder, err := h.inbox.store.latestSpawnForJob(ctx, old)
-	if err != nil || holder.Status != "succeeded" || !quotaLineageHolds(successor, holder, old) {
-		return false
-	}
+// hubPointerState is what hk says of a predecessor's successor pointer.
+type hubPointerState int
+
+const (
+	// pointerPending: hk cannot be read, or the record is still live, so the
+	// pointer may yet commit.
+	pointerPending hubPointerState = iota
+	// pointerCommitted: hk holds the job lost with exactly this pointer.
+	pointerCommitted
+	// pointerNever: the record ended some other way.
+	pointerNever
+)
+
+func pointerState(ctx context.Context, app *fleet.App, old, successor string) hubPointerState {
 	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	record, exists, err := app.ExistingJob(readCtx, old)
-	cancel()
 	state, _ := record["state"].(string)
 	pool, _ := record["pool"].(string)
 	endReason, _ := record["end_reason"].(string)
-	if err != nil || !exists || state != "lost" || endReason != fleet.QuotaStopEndReason(pool, time.Time{}, "replaced_by", successor.Job) {
+	switch {
+	case err != nil || !exists || !hkTerminalState(state):
+		return pointerPending
+	case state == "lost" && endReason == fleet.QuotaStopEndReason(pool, time.Time{}, "replaced_by", successor):
+		return pointerCommitted
+	}
+	return pointerNever
+}
+
+// settleOnPointer ends closed once hk holds it lost with successor's pointer,
+// keeps it for a later quota pass while hk cannot say, and drops it once the
+// record ended another way. The caller holds the job's pool-action lock.
+func (h *HubServer) settleOnPointer(ctx context.Context, app *fleet.App, closed hubClosedAssignment, successor string) {
+	switch pointerState(ctx, app, closed.job, successor) {
+	case pointerPending:
+		h.keepUnendedPredecessor(closed, successor)
+	case pointerCommitted:
+		h.settleClosedPredecessor(closed.job, closed.node, closed.epoch)
+	case pointerNever:
+		h.mu.Lock()
+		delete(h.unendedPredecessors, closed)
+		h.mu.Unlock()
+	}
+}
+
+// settleCommittedReplacement ends the hub's record of old when hk already holds
+// it lost with exactly successor's pointer: job.mark_lost committed and its
+// reply was lost, and hk takes no second write (hk 9640). It reports whether hk
+// holds that end. The close's epoch is not known here, so only a job never
+// reassigned (epoch 1) is ended: legacy hk lets a lost job be reassigned, and a
+// later epoch is another assignment. The caller holds old's pool-action lock.
+func (h *HubServer) settleCommittedReplacement(ctx context.Context, app *fleet.App, successor hubSpawnTask, old string) bool {
+	holder, err := h.inbox.store.latestSpawnForJob(ctx, old)
+	if err != nil || holder.Status != "succeeded" || !quotaLineageHolds(successor, holder, old) || pointerState(ctx, app, old, successor.Job) != pointerCommitted {
 		return false
 	}
-	node := spawnHolderHost(holder)
-	h.settleClosedPredecessor(old, node, h.jobEpochOn(old, node))
+	if node := spawnHolderHost(holder); h.jobEpochOn(old, node) == 1 {
+		h.settleClosedPredecessor(old, node, 1)
+	}
 	return true
 }
 
@@ -1243,6 +1288,7 @@ func (h *HubServer) finishQuotaReplacement(ctx context.Context, app *fleet.App, 
 		h.logger.Info("quota-stop replacement reconciled", "job", old, "replacement", successor.Job)
 		return true
 	}
+	h.settleOnPointer(ctx, app, hubClosedAssignment{job: old, node: spawnHolderHost(holder), epoch: epoch}, successor.Job)
 	return false
 }
 

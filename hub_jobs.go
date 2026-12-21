@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -649,12 +648,7 @@ func (h *HubServer) settleClosedPredecessor(jobID, node string, epoch uint64) {
 	}
 	if err := h.endOwnerAssignmentAs(jobID, node, epoch, true); err != nil {
 		h.logger.Warn("job assignment end unavailable", "job", jobID)
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if h.unendedPredecessors == nil {
-			h.unendedPredecessors = make(map[hubClosedAssignment]struct{})
-		}
-		h.unendedPredecessors[closed] = struct{}{}
+		h.keepUnendedPredecessor(closed, "")
 		return
 	}
 	h.mu.Lock()
@@ -665,17 +659,38 @@ func (h *HubServer) settleClosedPredecessor(jobID, node string, epoch uint64) {
 	}
 }
 
-// retryClosedPredecessors retries the ends settleClosedPredecessor could not
-// write. A job whose lock is held waits for the next pass.
-func (h *HubServer) retryClosedPredecessors() {
+// keepUnendedPredecessor keeps closed for a retry. successor names the pointer
+// hk has yet to show, "" once it is known to hold the end.
+func (h *HubServer) keepUnendedPredecessor(closed hubClosedAssignment, successor string) {
 	h.mu.Lock()
-	unended := slices.Collect(maps.Keys(h.unendedPredecessors))
+	defer h.mu.Unlock()
+	if h.unendedPredecessors == nil {
+		h.unendedPredecessors = make(map[hubClosedAssignment]string)
+	}
+	h.unendedPredecessors[closed] = successor
+}
+
+// retryClosedPredecessors retries the ends the hub could not finish. An entry
+// whose pointer is unconfirmed needs app to read hk; without one it waits for
+// the quota pass. A job whose lock is held waits for the next pass.
+func (h *HubServer) retryClosedPredecessors(ctx context.Context, app *fleet.App) {
+	h.mu.Lock()
+	unended := maps.Clone(h.unendedPredecessors)
 	h.mu.Unlock()
-	for _, closed := range unended {
-		if unlock, ok := h.poolActionLocks.tryLock(closed.job); ok {
-			h.settleClosedPredecessor(closed.job, closed.node, closed.epoch)
-			unlock()
+	for closed, successor := range unended {
+		if successor != "" && app == nil {
+			continue
 		}
+		unlock, ok := h.poolActionLocks.tryLock(closed.job)
+		if !ok {
+			continue
+		}
+		if successor == "" {
+			h.settleClosedPredecessor(closed.job, closed.node, closed.epoch)
+		} else {
+			h.settleOnPointer(ctx, app, closed, successor)
+		}
+		unlock()
 	}
 }
 

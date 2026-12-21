@@ -638,7 +638,7 @@ type HubServer struct {
 	poolActionLocks        hubKeyedLocks
 	poolActionMu           sync.Mutex
 	// unendedPredecessors is guarded by mu (settleClosedPredecessor).
-	unendedPredecessors map[hubClosedAssignment]struct{}
+	unendedPredecessors map[hubClosedAssignment]string
 
 	// quotaRevoked holds the owner revocations a quota-stop withdrawal resumes from.
 	quotaRevokedMu sync.Mutex
