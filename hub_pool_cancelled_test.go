@@ -118,8 +118,8 @@ func TestPoolActionFinalizationLogsNodeAndAction(t *testing.T) {
 		{"guarded", "intent_cancelled", "guarded", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, action := poolActionFixture(t)
-			logs := captureHubLog(f.hub)
+			f, logs := poolActionLogFixture(t, nil)
+			action := seedPoolActionFixture(t, f)
 			response := poolActionReply{op: nodeCommandPaneCloseStatus, result: map[string]any{"state": tc.state, "settled": tc.settled, "attempt": action.Data.Args.Attempt}}
 			if err := runPoolActionStep(t, f.hub, f.node, action, response); err != nil {
 				t.Fatal(err)
@@ -135,8 +135,8 @@ func TestPoolActionFinalizationLogsNodeAndAction(t *testing.T) {
 }
 
 func TestPoolActionFinalizationDoesNotLogFailedSave(t *testing.T) {
-	f, action := poolActionFixture(t)
-	logs := captureHubLog(f.hub)
+	f, logs := poolActionLogFixture(t, nil)
+	action := seedPoolActionFixture(t, f)
 	if err := f.hub.inbox.store.close(); err != nil {
 		t.Fatal(err)
 	}

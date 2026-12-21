@@ -4,21 +4,28 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 )
 
+func poolActionLogFixture(t *testing.T, now func() time.Time) (*quotaReplaceFixture, *lockedBuffer) {
+	t.Helper()
+	logs := &lockedBuffer{}
+	f := newQuotaReplaceFixtureConfigured(t, "reviewer", "action-job", nil, slog.New(slog.NewJSONHandler(logs, nil)), now)
+	return f, logs
+}
+
 func TestPoolActionInventoryCompletesBeforeSlowNode(t *testing.T) {
-	f, first := poolActionFixture(t)
+	started := time.Date(2026, time.November, 18, 1, 2, 3, 0, time.UTC)
+	f, logs := poolActionLogFixture(t, func() time.Time { return started })
+	first := seedPoolActionFixture(t, f)
 	second := first
 	second.ID, second.Job, second.Node = "action-2", "later-job", "machine-b"
 	if err := f.hub.inbox.store.insertPoolAction(t.Context(), second, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	started := time.Date(2026, time.November, 18, 1, 2, 3, 0, time.UTC)
-	f.hub.now = func() time.Time { return started }
-	logs := captureHubLog(f.hub)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan struct{})
@@ -57,8 +64,8 @@ func TestPoolActionInventoryCompletesBeforeSlowNode(t *testing.T) {
 }
 
 func TestPoolActionInventoryDoesNotCompleteWhenStoreUnavailable(t *testing.T) {
-	f, _ := poolActionFixture(t)
-	logs := captureHubLog(f.hub)
+	f, logs := poolActionLogFixture(t, nil)
+	seedPoolActionFixture(t, f)
 	if err := f.hub.inbox.store.close(); err != nil {
 		t.Fatal(err)
 	}
@@ -69,15 +76,16 @@ func TestPoolActionInventoryDoesNotCompleteWhenStoreUnavailable(t *testing.T) {
 }
 
 func TestPoolActionInventoryReportsEmptySnapshot(t *testing.T) {
-	f, action := poolActionFixture(t)
+	f, logs := poolActionLogFixture(t, nil)
+	action := seedPoolActionFixture(t, f)
 	action.Phase = poolActionRefused
 	if err := f.hub.inbox.store.savePoolAction(t.Context(), action, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	logs := captureHubLog(f.hub)
+	previous := logs.String()
 	f.hub.reconcilePoolActions(t.Context())
 	var line map[string]any
-	if err := json.Unmarshal([]byte(strings.TrimSpace(logs.String())), &line); err != nil {
+	if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(logs.String(), previous))), &line); err != nil {
 		t.Fatal(err)
 	}
 	if line["msg"] != "pool close action inventory complete" || line["count"] != float64(0) || line["inventory"] == "" {
@@ -86,12 +94,11 @@ func TestPoolActionInventoryReportsEmptySnapshot(t *testing.T) {
 }
 
 func TestPoolActionCreationLogsNodeAndAction(t *testing.T) {
-	f := newQuotaReplaceFixture(t, "reviewer", "action-job")
+	f, logs := poolActionLogFixture(t, nil)
 	f.hub.mu.Lock()
 	f.hub.nodes["machine-a"].capabilities[hubCapabilityCloseOps] = true
 	f.hub.jobs[f.job] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: f.job, Epoch: 1}, Node: "machine-a"}
 	f.hub.mu.Unlock()
-	logs := captureHubLog(f.hub)
 	app, err := f.hub.newSpawnApp(io.Discard, io.Discard)
 	if err != nil {
 		t.Fatal(err)
@@ -109,12 +116,11 @@ func TestPoolActionCreationLogsNodeAndAction(t *testing.T) {
 }
 
 func TestPoolActionCreationDoesNotLogStoreFailure(t *testing.T) {
-	f := newQuotaReplaceFixture(t, "reviewer", "action-job")
+	f, logs := poolActionLogFixture(t, nil)
 	f.hub.mu.Lock()
 	f.hub.nodes["machine-a"].capabilities[hubCapabilityCloseOps] = true
 	f.hub.jobs[f.job] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: f.job, Epoch: 1}, Node: "machine-a"}
 	f.hub.mu.Unlock()
-	logs := captureHubLog(f.hub)
 	app, err := f.hub.newSpawnApp(io.Discard, io.Discard)
 	if err != nil {
 		t.Fatal(err)
@@ -131,8 +137,8 @@ func TestPoolActionCreationDoesNotLogStoreFailure(t *testing.T) {
 }
 
 func TestPoolActionRetryLogsNodeAndBothIDs(t *testing.T) {
-	f, original := poolActionFixture(t)
-	logs := captureHubLog(f.hub)
+	f, logs := poolActionLogFixture(t, nil)
+	original := seedPoolActionFixture(t, f)
 	runUnknownRetry(t, f, original, original.Data.Args.Attempt)
 	actions, err := f.hub.inbox.store.activePoolActions(t.Context())
 	if err != nil || len(actions) != 2 {
@@ -153,9 +159,9 @@ func TestPoolActionRetryLogsNodeAndBothIDs(t *testing.T) {
 }
 
 func TestPoolActionPendingObservedOnceAfterHubRestart(t *testing.T) {
-	f, action := poolActionFixture(t)
+	f, logs := poolActionLogFixture(t, nil)
+	action := seedPoolActionFixture(t, f)
 	restartPoolActionHub(t, f)
-	logs := captureHubLog(f.hub)
 	for range 2 {
 		done := make(chan struct{})
 		go func() { defer close(done); f.hub.reconcilePoolActions(t.Context()) }()
@@ -175,13 +181,13 @@ func TestPoolActionPendingObservedOnceAfterHubRestart(t *testing.T) {
 }
 
 func TestPoolActionGuardedFinalizationObservedAfterHubRestart(t *testing.T) {
-	f, action := poolActionFixture(t)
+	f, logs := poolActionLogFixture(t, nil)
+	action := seedPoolActionFixture(t, f)
 	action.Phase = poolActionGuarded
 	if err := f.hub.inbox.store.savePoolAction(t.Context(), action, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	restartPoolActionHub(t, f)
-	logs := captureHubLog(f.hub)
 	for range 2 {
 		done := make(chan struct{})
 		go func() { defer close(done); f.hub.reconcilePoolActions(t.Context()) }()

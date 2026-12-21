@@ -137,6 +137,11 @@ func newQuotaReplaceFixtureWith(t *testing.T, role, job string, mutate func(*fle
 // the server (hk 5282: a DATA RACE under -race). logs must accept concurrent writes.
 func newQuotaReplaceFixtureLogged(t *testing.T, role, job string, mutate func(*fleet.Submission), logs io.Writer, placedProfile ...string) *quotaReplaceFixture {
 	t.Helper()
+	return newQuotaReplaceFixtureConfigured(t, role, job, mutate, slog.New(slog.NewTextHandler(logs, nil)), nil, placedProfile...)
+}
+
+func newQuotaReplaceFixtureConfigured(t *testing.T, role, job string, mutate func(*fleet.Submission), logger *slog.Logger, now func() time.Time, placedProfile ...string) *quotaReplaceFixture {
+	t.Helper()
 	t.Setenv(crashReportDSNEnv, "")
 	fake, client, stop := newFakeHandoffkeep(t)
 	t.Cleanup(stop)
@@ -144,7 +149,8 @@ func newQuotaReplaceFixtureLogged(t *testing.T, role, job string, mutate func(*f
 		Tokens:          map[string]string{"operator": t14OperatorToken, "machine-a": "node-token", "machine-b": "desk-token"},
 		InboxStorePath:  filepath.Join(t.TempDir(), "inbox.sqlite3"),
 		ReportRelayPath: r20LanesFile(t, `{"lanes":{"parent":{"machine":"machine-b","pane":"w1:p1"}}}`),
-		Logger:          slog.New(slog.NewTextHandler(logs, nil)),
+		Logger:          logger,
+		Now:             now,
 		handoffkeep:     client,
 	})
 	if err != nil {

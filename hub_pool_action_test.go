@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -20,6 +19,11 @@ import (
 func poolActionFixture(t *testing.T) (*quotaReplaceFixture, poolAction) {
 	t.Helper()
 	f := newQuotaReplaceFixture(t, "reviewer", "action-job")
+	return f, seedPoolActionFixture(t, f)
+}
+
+func seedPoolActionFixture(t *testing.T, f *quotaReplaceFixture) poolAction {
+	t.Helper()
 	f.hub.mu.Lock()
 	f.hub.nodes["machine-a"].capabilities[hubCapabilityCloseOps] = true
 	f.hub.jobs[f.job] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: f.job, Epoch: 1}, Node: "machine-a", Orphaned: true}
@@ -30,7 +34,7 @@ func poolActionFixture(t *testing.T) (*quotaReplaceFixture, poolAction) {
 	if err := f.hub.inbox.store.insertPoolAction(t.Context(), action, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	return f, action
+	return action
 }
 
 func TestPoolActionSweepQueuesReviewerAndConsult(t *testing.T) {
@@ -419,7 +423,7 @@ func restartPoolActionHub(t *testing.T, f *quotaReplaceFixture) {
 	hub, err := NewHubServer(HubServerConfig{
 		Tokens:         map[string]string{"operator": t14OperatorToken, "machine-a": "node-token", "machine-b": "desk-token"},
 		InboxStorePath: path, ReportRelayPath: routes, handoffkeep: relay, SupersedeClose: old.supersedeClose,
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger: old.logger,
 	})
 	if err != nil {
 		t.Fatal(err)
