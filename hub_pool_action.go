@@ -579,7 +579,20 @@ func (h *HubServer) reconcileWithdrawnPoolAction(ctx context.Context, action poo
 		return errors.New("close status unavailable")
 	}
 	if status.Settled {
-		return h.refusePoolAction(ctx, action)
+		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		record, exists, err := h.readJobRecord(readCtx, action.Job)
+		cancel()
+		moved, ownerErr := poolActionOwnerMoved(action, record)
+		if err != nil || !exists || ownerErr != nil || moved || record["state"] != "lost" || record["end_reason"] != action.Data.EndReason {
+			return h.refusePoolAction(ctx, action)
+		}
+		// Persist the matching close proof before settling. A failed owner
+		// write can replay this withdrawal without another node reply.
+		action.Phase = poolActionSettled
+		if err := h.inbox.store.savePoolAction(ctx, action, h.now().UTC()); err != nil {
+			return err
+		}
+		return h.finishPoolAction(ctx, action)
 	}
 	if missingAsked && status.MissingEpoch != 0 {
 		// The node's tombstone proves the job directory gone: nothing is left to fence.
@@ -789,6 +802,13 @@ func (h *HubServer) finishPoolAction(ctx context.Context, action poolAction) err
 	if owner, err := h.inbox.store.poolActionOwns(ctx, action.Job); err != nil || owner != "" && owner != action.ID {
 		return errors.New("another close action is pending")
 	}
+	closed := hubClosedAssignment{job: action.Job, node: action.Node, epoch: action.Epoch}
+	if action.Data.Withdrawn {
+		if _, err := h.settlePredecessor(closed, &action.Data); err != nil {
+			return err
+		}
+		return h.refusePoolAction(ctx, action)
+	}
 	h.mu.Lock()
 	job := h.jobs[action.Job]
 	moved := job != nil && (job.Node != action.Node || job.Epoch != action.Epoch)
@@ -841,6 +861,14 @@ func (h *HubServer) finishPoolAction(ctx context.Context, action poolAction) err
 	if err != nil {
 		return err
 	}
+	if !moved && action.Data.Kind == poolActionKindHandover && state == "lost" && reason == action.Data.EndReason {
+		// The action remains replayable until the assignment and hub record
+		// have ended, including when the close predates this hub process.
+		moved, err = h.settlePredecessor(closed, &action.Data)
+		if err != nil {
+			return err
+		}
+	}
 	if moved {
 		action.Phase = poolActionDone
 		if err := h.inbox.store.savePoolAction(ctx, action, h.now().UTC()); err != nil {
@@ -854,11 +882,6 @@ func (h *HubServer) finishPoolAction(ctx context.Context, action poolAction) err
 		return errors.New("terminal job record unavailable")
 	}
 	if action.Data.Kind == poolActionKindHandover {
-		// This close wrote the old job's end, so its record ends now, not
-		// when the successor settles (hk 9640).
-		if state == "lost" && reason == action.Data.EndReason {
-			h.settleClosedPredecessor(action.Job, action.Node, action.Epoch)
-		}
 		// The old job's task role passes to the successor in its claim, or
 		// is released when the hand-over fails (finishHandover).
 		return h.finishHandover(ctx, action, state, reason)
