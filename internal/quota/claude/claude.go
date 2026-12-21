@@ -1,6 +1,8 @@
-// Package claude measures the claude pool's quota the way pacelever does: the
-// OAuth usage API first, one `claude -p /usage` fallback if that fails, the
-// same buckets, the same error kinds and the same account fingerprint.
+// Package claude measures the claude pool's quota: a shareable location reads
+// the OAuth usage API only (the CLI is run once only to refresh an expired
+// login) and binds the reading to the token's profile account; a non-shareable
+// location uses the same API with one `claude -p /usage` panel fallback and no
+// account binding.
 //
 // The OAuth token is read into memory for the one request. It is never
 // logged, written, placed in an error, or put on a command line.
@@ -79,12 +81,11 @@ func (c Config) now() time.Time {
 	return time.Now().UTC()
 }
 
-// Measure reads the claude quota: the usage API, then one CLI fallback. The
-// error is a *quota.Error whose kind names the first (API) failure when both
-// fail, as pacelever reports it. A stored token past its expiry skips the API
-// and goes to the CLI. If the CLI fails, the login is re-read: a token the CLI
-// refreshed before it failed is measured once through the API, and only a
-// token still expired then is token_expired.
+// Measure reads the claude quota. A shareable location uses the OAuth usage
+// API as its only quota source; the CLI panel is never its reading. A
+// non-shareable location keeps the local path: the API first, one CLI panel
+// fallback if it fails, and an expired token refreshed by the CLI panel, with
+// no account fingerprint or profile check.
 func Measure(ctx context.Context, cfg Config) (quota.Observation, error) {
 	loc := cfg.locations()
 	oauth := cfg.oauth(ctx, loc)
@@ -92,76 +93,84 @@ func Measure(ctx context.Context, cfg Config) (quota.Observation, error) {
 	if token == "" {
 		return quota.Observation{}, quota.Fail(quota.ErrKindCredentials, "credentials unavailable")
 	}
-	var observed quota.Observation
-	var usedToken string
-	var usedCLI bool
-	if expires, ok := finiteNumber(oauth["expiresAt"]); ok && expires < float64(cfg.now().UnixMilli()) {
-		// The stored access token is short-lived and only the claude CLI
-		// refreshes it, so an expired one on an idle host is not a lost login.
-		// Skip the API, which would refuse it, and let the CLI refresh and
-		// measure.
+	expired := cfg.tokenExpired(oauth)
+	if loc.shareable {
+		return measureShareable(ctx, cfg, loc, token, expired)
+	}
+	return measureLocal(ctx, cfg, loc, token, expired)
+}
+
+// measureShareable reads a shareable location. A live token goes to /usage
+// once and any failure is returned intact, including its kind and Retry-After.
+// An expired token runs the CLI once to refresh the login, then re-reads the
+// credential location whatever the CLI outcome: a token still not live is
+// token_expired, and a live one goes to /usage once. After a successful /usage
+// the profile is read with the exact bearer that request used. A stored
+// identity that is missing, unreadable or empty is account_unverified with no
+// reading; account_mismatch is only two known identities that differ.
+func measureShareable(ctx context.Context, cfg Config, loc locations, token string, expired bool) (quota.Observation, error) {
+	usedToken := token
+	if expired {
+		// Only the claude CLI refreshes a short-lived login. Its outcome is
+		// irrelevant to a shareable reading: its panel is never published, and
+		// whether it refreshed the login is decided by re-reading the store.
+		_, _ = cfg.fetchCLI(ctx)
+		current, live := cfg.currentToken(ctx, loc)
+		if !live {
+			return quota.Observation{}, quota.Fail(quota.ErrKindTokenExpired, "token expired")
+		}
+		usedToken = current
+	}
+	observed, err := cfg.fetchAPI(ctx, usedToken)
+	if err != nil {
+		return quota.Observation{}, err
+	}
+	fp, err := cfg.verifyAccount(ctx, usedToken)
+	if err != nil {
+		return quota.Observation{}, err
+	}
+	identityFP := cfg.accountFP(loc.identity)
+	if identityFP == "" {
+		return quota.Observation{}, quota.Fail(quota.ErrKindAccountUnverified, "account not verified")
+	}
+	if fp != identityFP {
+		return quota.Observation{}, quota.Fail(quota.ErrKindAccountMismatch, "measured account differs from the stored login")
+	}
+	observed.AccountFP = fp
+	return observed, nil
+}
+
+// measureLocal reads a non-shareable location: the CLI panel may supply the
+// reading when the API fails or when an expired login succeeds through the
+// CLI. The reading keeps an empty account fingerprint and the profile is never
+// read.
+func measureLocal(ctx context.Context, cfg Config, loc locations, token string, expired bool) (quota.Observation, error) {
+	if expired {
 		cli, cliErr := cfg.fetchCLI(ctx)
 		if cliErr != nil {
 			current, live := cfg.currentToken(ctx, loc)
 			if !live {
 				return quota.Observation{}, quota.Fail(quota.ErrKindTokenExpired, "token expired")
 			}
-			var err error
-			observed, err = cfg.fetchAPI(ctx, current)
-			if err != nil {
-				return quota.Observation{}, err
-			}
-			usedToken = current
-		} else {
-			observed = cli
-			usedCLI = true
-			if loc.shareable {
-				current, live := cfg.currentToken(ctx, loc)
-				if !live {
-					return quota.Observation{}, quota.Fail(quota.ErrKindAccountUnverified, "account not verified")
-				}
-				usedToken = current
-			}
+			return cfg.fetchAPI(ctx, current)
 		}
-	} else {
-		var err error
-		observed, err = cfg.fetchAPI(ctx, token)
-		if err != nil {
-			cli, cliErr := cfg.fetchCLI(ctx)
-			if cliErr != nil {
-				return quota.Observation{}, err
-			}
-			observed = cli
-			usedCLI = true
-			if loc.shareable {
-				current, live := cfg.currentToken(ctx, loc)
-				if !live {
-					return quota.Observation{}, quota.Fail(quota.ErrKindAccountUnverified, "account not verified")
-				}
-				usedToken = current
-			}
-		} else {
-			usedToken = token
-		}
+		return cli, nil
 	}
-	if loc.shareable {
-		fp, err := cfg.verifyAccount(ctx, usedToken)
-		if err != nil {
+	observed, err := cfg.fetchAPI(ctx, token)
+	if err != nil {
+		cli, cliErr := cfg.fetchCLI(ctx)
+		if cliErr != nil {
 			return quota.Observation{}, err
 		}
-		if identityFP := cfg.accountFP(loc.identity); identityFP == "" || fp != identityFP {
-			return quota.Observation{}, quota.Fail(quota.ErrKindAccountMismatch, "measured account differs from the stored login")
-		}
-		if usedCLI {
-			// The CLI may take an API key, apiKeyHelper or env credential from
-			// user, project, local, MDM, remote or policy-helper managed settings,
-			// none of which can be ruled out from here. Its panel therefore cannot
-			// be proven to belong to the stored login, so it is never shareable.
-			return quota.Observation{}, quota.Fail(quota.ErrKindAccountUnverified, "CLI measurement cannot be bound to the stored login")
-		}
-		observed.AccountFP = fp
+		return cli, nil
 	}
 	return observed, nil
+}
+
+// tokenExpired reports whether oauth stores a numeric expiry that has passed.
+func (c Config) tokenExpired(oauth map[string]any) bool {
+	expires, ok := finiteNumber(oauth["expiresAt"])
+	return ok && expires < float64(c.now().UnixMilli())
 }
 
 // currentToken re-reads the login and returns its access token with true when

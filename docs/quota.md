@@ -22,23 +22,46 @@ same code. The shared store flow below is shared with
 [commandcode](#native-measurement-commandcode). Other pools still run pacelever
 until their own change.
 
-- **API first.** `GET /api/oauth/usage` on Anthropic's API host with the
-  OAuth bearer token and `anthropic-beta: oauth-2025-04-20`; 20 s timeout,
-  redirects refused, 2 MiB body cap. `five_hour` is the `5h` and `seven_day`
-  the `7d` account bucket; each `limits[].scope.model.display_name` is a `7d`
-  model bucket.
-- **One CLI fallback.** If the API fails, `claude -p /usage --allowed-tools ""`
-  runs once in a private temporary directory (15 s, its own process group
-  killed on timeout, stderr discarded) and its panel is parsed: "current
-  session" is `5h`, "current week (all models)" `7d`, other weeks model
-  buckets; `% used` and `% left` both read. If the CLI fails too, the API's
-  failure is the result. The CLI gets the inherited environment plus
-  `CLAUDE_CONFIG_DIR` when an account is selected; never the token.
+- **API first, and the only shareable source.** `GET /api/oauth/usage` on
+  Anthropic's API host with the OAuth bearer token and
+  `anthropic-beta: oauth-2025-04-20`; 20 s timeout, redirects refused, 2 MiB
+  body cap. `five_hour` is the `5h` and `seven_day` the `7d` account bucket;
+  each `limits[].scope.model.display_name` is a `7d` model bucket. For a
+  shareable location (the secure-storage dir is not steered away from the
+  config dir) a live stored token is sent to `/usage` once, and any failure is
+  returned intact with its kind and `Retry-After`. The CLI panel is never a
+  shareable reading: on an `/usage` failure the CLI does not run.
+- **Expired login: CLI refresh only.** When a shareable location's stored
+  token is past its expiry, `claude -p /usage --allowed-tools ""` runs once
+  (15 s, its own process group killed on timeout, stderr discarded) to refresh
+  the login, and the credential location is re-read
+  whatever the CLI outcome: a token still not live is `token_expired` and
+  `/usage` is not called; a live token is then sent to `/usage` once. The CLI
+  panel is never used as the shareable reading.
+- **Account binding.** After a successful shareable `/usage`, `/profile` is
+  read with the exact bearer that `/usage` used. The reading gets
+  `AccountFP` only when the profile's `account.uuid` fingerprint equals the
+  stored identity file's; a missing or unreadable identity file, an empty
+  fingerprint, or an unreadable profile fails `account_unverified` with no
+  observation, and `account_mismatch` is only when both identities are known
+  and differ.
+- **One CLI panel fallback (non-shareable only).** A non-shareable location
+  keeps the local path: if the API fails, `claude -p /usage --allowed-tools ""`
+  runs once in a private temporary directory and its panel may supply the
+  local reading; an expired token may likewise be refreshed and read through
+  the CLI panel. Its panel is parsed: "current session" is `5h`, "current week
+  (all models)" `7d`, other weeks model buckets; `% used` and `% left` both
+  read. If the CLI fails too, the API's failure is the result (and an expired
+  token whose refresh is still not live is `token_expired`). Local CLI
+  readings keep an empty account fingerprint and never read `/profile`. The
+  CLI gets the inherited environment plus `CLAUDE_CONFIG_DIR` when an account
+  is selected; never the token.
 - **Error kinds** are pacelever's names (`auth` for 401/403, `rate_limited` for
   429 with `Retry-After` seconds or date capped at a day and a 300 s default,
   `http`, `network`, `parse_error`, `probe_error`, `credentials`,
   `token_expired`, and the shared-store kinds `account_mismatch`,
-  `account_unknown`, `probe_failed`, `shared_*`). The node's login rule is
+  `account_unverified`, `account_unknown`, `probe_failed`, `shared_*`). The
+  node's login rule is
   unchanged: Login is missing only for `auth`, `auth_failed`, `credentials`
   and `token_expired`.
 - **Credentials** are located, not copied: `<dir>/.credentials.json`
