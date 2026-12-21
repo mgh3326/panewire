@@ -416,7 +416,7 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 					return retryLater("spawn_config_unavailable")
 				}
 				stopSeq, _ := quotaStopSeq(event.Reason)
-				if !h.finishQuotaReplacement(ctx, app, successor, event.JobID, stopSeq) {
+				if !h.finishQuotaReplacement(ctx, app, successor, event.JobID, stopSeq) && !h.settleCommittedReplacement(ctx, app, successor, event.JobID) {
 					// The pointer is not written yet: the node keeps the announcement
 					// and the next delivery tries again.
 					return retryLater("successor_finish_pending", "replacement", claimed)
@@ -428,6 +428,10 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 				// worker that made it, or the periodic pass, owns it. Not
 				// acknowledged, never taken for stale or replaced.
 				return retryLater("successor_in_flight", "status", successor.Status)
+			}
+			// The successor ended, but its pointer may have committed first.
+			if app, err := h.newSpawnApp(io.Discard, io.Discard); err == nil && h.settleCommittedReplacement(ctx, app, successor, event.JobID) {
+				return skip("already_replaced", "replacement", claimed)
 			}
 			// The claimed successor ended without being placed: no other pool could
 			// take the review, and this delivery finishes the give-up.
@@ -952,7 +956,8 @@ func (h *HubServer) reconcileQuotaReplacements(ctx context.Context) int {
 		// (accepted, waiting), only bound (never sent) or ended unplaced is not a
 		// pointer target: it may never start, and the replay or the give-up owns it
 		// (hk 5690).
-		if !quotaSuccessorSent(successor) {
+		// One that ended is read for a pointer committed before it did.
+		if !quotaSuccessorSent(successor) && spawnStatusActive(successor.Status) {
 			continue
 		}
 		old := successor.ReplacedFrom
@@ -1130,7 +1135,42 @@ func (h *HubServer) reconcileQuotaReplacement(ctx context.Context, app *fleet.Ap
 		return false
 	}
 	defer unlock()
-	return h.finishQuotaReplacement(ctx, app, successor, old, nil)
+	if h.finishQuotaReplacement(ctx, app, successor, old, nil) {
+		return true
+	}
+	// A pointer that committed without its reply is not a write of this pass.
+	// Only a record the hub still holds open is worth the extra hk read.
+	h.mu.Lock()
+	job := h.jobs[old]
+	open := job != nil && !job.Completed && !job.LostSettled
+	h.mu.Unlock()
+	if open {
+		h.settleCommittedReplacement(ctx, app, successor, old)
+	}
+	return false
+}
+
+// settleCommittedReplacement ends the hub's record of old when hk already holds
+// it lost with exactly successor's pointer: job.mark_lost committed and its
+// reply was lost, and hk takes no second write (hk 9640). It reports whether hk
+// holds that end. The caller holds old's pool-action lock.
+func (h *HubServer) settleCommittedReplacement(ctx context.Context, app *fleet.App, successor hubSpawnTask, old string) bool {
+	holder, err := h.inbox.store.latestSpawnForJob(ctx, old)
+	if err != nil || holder.Status != "succeeded" || !quotaLineageHolds(successor, holder, old) {
+		return false
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	record, exists, err := app.ExistingJob(readCtx, old)
+	cancel()
+	state, _ := record["state"].(string)
+	pool, _ := record["pool"].(string)
+	endReason, _ := record["end_reason"].(string)
+	if err != nil || !exists || state != "lost" || endReason != fleet.QuotaStopEndReason(pool, time.Time{}, "replaced_by", successor.Job) {
+		return false
+	}
+	node := spawnHolderHost(holder)
+	h.settleClosedPredecessor(old, node, h.jobEpochOn(old, node))
+	return true
 }
 
 // finishQuotaReplacement writes the replaced_by record for a claimed successor

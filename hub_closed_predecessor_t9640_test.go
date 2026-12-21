@@ -134,13 +134,14 @@ func TestPoolHandoverEndsThePredecessorRecord_T9640(t *testing.T) {
 	t9640Seed(f, job, "machine-a", roleHeldPane)
 	routes := loadReportRelayRoutes(f.hub.reportRelayPath)
 	sweepHandover(t, f, window5h(), handoverReadReply(job))
+	t9640Seed(f, next, "machine-b", "w9:p1")
 	action := closeHandover(t, f, readOnlyPoolAction(t, f.hub))
 	t9640NodeEndsClose(t, f, action)
 	finishSettled(t, f)
 	// The record ends with the close, before the successor is even placed.
 	t9640AssertEnded(t, f.hub, job)
+	t9640AssertLive(t, f.hub, next)
 	placeSuccessor(t, f, next)
-	t9640Seed(f, next, "machine-b", "w9:p1")
 	finishSettled(t, f)
 	t9640AssertEnded(t, f.hub, job)
 	t9640AssertLive(t, f.hub, next)
@@ -168,12 +169,12 @@ func TestQuotaReplacementEndsThePredecessorRecord_T9640(t *testing.T) {
 			const job, next = "mwr-9640-p1", "mwr-9640-p1-q1"
 			f := newQuotaReplaceFixture(t, role, job)
 			t9640Seed(f, job, "machine-a", roleHeldPane)
+			t9640Seed(f, next, "machine-b", "w9:p1")
 			placed := hubSpawnOutcome{RC: 0, Stage: "done", Host: quotaPlaced, Pane: "w9:p1", Profile: "sonnet"}
 			if result, _ := f.run(t, placed, 4); !result.ok || result.job != next {
 				t.Fatalf("replacement=%+v", result)
 			}
 			t9640AssertEnded(t, f.hub, job)
-			t9640Seed(f, next, "machine-b", "w9:p1")
 			t9640AssertLive(t, f.hub, next)
 			if role != "implementer" {
 				return
@@ -190,12 +191,13 @@ func TestQuotaReplacementEndsThePredecessorRecord_T9640(t *testing.T) {
 	}
 }
 
-// The reconcile pass writes a pointer a replacement did not get to write (a hub
-// restart between the claim and the write): that end ends the record too.
-func TestQuotaReplacementReconcileEndsThePredecessorRecord_T9640(t *testing.T) {
-	const job, next = "mwr-9641-p1", "mwr-9641-p1-q1"
-	f := newQuotaReplaceFixture(t, "reviewer", job)
-	t9640Seed(f, job, "machine-a", roleHeldPane)
+// t9640Placed is a successor that landed.
+var t9640Placed = hubSpawnOutcome{RC: 0, Stage: "done", Host: quotaPlaced, Pane: "w9:p1", Profile: "sonnet"}
+
+// t9640PlaceSuccessor claims and places job's reviewer replacement without
+// writing the replacement pointer.
+func t9640PlaceSuccessor(t *testing.T, f *quotaReplaceFixture, job, next string, outcome hubSpawnOutcome) {
+	t.Helper()
 	request, err := quotaReplacementRequest(f.holder.Request, job, next, "claude", "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
@@ -207,9 +209,16 @@ func TestQuotaReplacementReconcileEndsThePredecessorRecord_T9640(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.hub.inbox.store.completeSpawn(t.Context(), task, hubSpawnOutcome{RC: 0, Stage: "done", Host: quotaPlaced, Pane: "w9:p1", Profile: "sonnet"}, time.Now()); err != nil {
+	if _, err := f.hub.inbox.store.completeSpawn(t.Context(), task, outcome, time.Now()); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// t9640ReconcileWrite places job's successor, then runs the reconcile pass that
+// writes the replacement pointer.
+func t9640ReconcileWrite(t *testing.T, f *quotaReplaceFixture, job, next string) {
+	t.Helper()
+	t9640PlaceSuccessor(t, f, job, next, t9640Placed)
 	wrote := make(chan int, 1)
 	go func() { wrote <- f.hub.reconcileQuotaReplacements(t.Context()) }()
 	// The old pane is already gone (the hub closed it before it stopped).
@@ -223,6 +232,15 @@ func TestQuotaReplacementReconcileEndsThePredecessorRecord_T9640(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the reconcile pass did not finish")
 	}
+}
+
+// The reconcile pass writes a pointer a replacement did not get to write (a hub
+// restart between the claim and the write): that end ends the record too.
+func TestQuotaReplacementReconcileEndsThePredecessorRecord_T9640(t *testing.T) {
+	const job, next = "mwr-9641-p1", "mwr-9641-p1-q1"
+	f := newQuotaReplaceFixture(t, "reviewer", job)
+	t9640Seed(f, job, "machine-a", roleHeldPane)
+	t9640ReconcileWrite(t, f, job, next)
 	t9640AssertEnded(t, f.hub, job)
 }
 
@@ -247,5 +265,180 @@ func TestFinalLossClosedPredecessorKeepsAMovedRecord_T9640(t *testing.T) {
 				t.Fatalf("owner assignment found=%v err=%v, want none written", found, err)
 			}
 		})
+	}
+}
+
+// t9640BreakAssignment makes job's assignment record unreadable and unwritable
+// (a directory in its place, which also fails for root) and returns the repair.
+func t9640BreakAssignment(t *testing.T, hub *HubServer, job string) func() {
+	t.Helper()
+	path, err := hub.ownerAssignmentPath(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, readErr := os.ReadFile(path)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		t.Fatal(readErr)
+	}
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if readErr == nil {
+			if err := os.WriteFile(path, body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// A predecessor end whose assignment write failed is retried by the pool-action
+// loop: by then the hand-over row or the replacement is finished, so no caller
+// comes back for it.
+func TestFinalLossClosedPredecessorRetriesAFailedEnd_T9640(t *testing.T) {
+	// Each path runs to its end with job's assignment store broken, and returns
+	// the successor's spawn request, "" where the path holds no task role.
+	paths := map[string]func(t *testing.T, job, next string) (*quotaReplaceFixture, func(), string){
+		"hand-over": func(t *testing.T, job, next string) (*quotaReplaceFixture, func(), string) {
+			f := handoverFixture(t, job, 1, 3*time.Hour)
+			t9640Seed(f, job, "machine-a", roleHeldPane)
+			sweepHandover(t, f, window5h(), handoverReadReply(job))
+			t9640Seed(f, next, "machine-b", "w9:p1")
+			action := closeHandover(t, f, readOnlyPoolAction(t, f.hub))
+			t9640NodeEndsClose(t, f, action)
+			repair := t9640BreakAssignment(t, f.hub, job)
+			finishSettled(t, f)
+			placeSuccessor(t, f, next)
+			finishSettled(t, f)
+			return f, repair, action.Data.Handover.Successor.RequestID
+		},
+		"quota replacement": func(t *testing.T, job, next string) (*quotaReplaceFixture, func(), string) {
+			f := newQuotaReplaceFixture(t, "implementer", job)
+			t9640Seed(f, job, "machine-a", roleHeldPane)
+			t9640Seed(f, next, "machine-b", "w9:p1")
+			repair := t9640BreakAssignment(t, f.hub, job)
+			placed := hubSpawnOutcome{RC: 0, Stage: "done", Host: quotaPlaced, Pane: "w9:p1", Profile: "sonnet"}
+			if result, _ := f.run(t, placed, 4); !result.ok || result.job != next {
+				t.Fatalf("replacement=%+v", result)
+			}
+			successor, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return f, repair, successor.Request.RequestID
+		},
+		"reconcile": func(t *testing.T, job, next string) (*quotaReplaceFixture, func(), string) {
+			f := newQuotaReplaceFixture(t, "reviewer", job)
+			t9640Seed(f, job, "machine-a", roleHeldPane)
+			t9640Seed(f, next, "machine-b", "w9:p1")
+			repair := t9640BreakAssignment(t, f.hub, job)
+			t9640ReconcileWrite(t, f, job, next)
+			return f, repair, ""
+		},
+	}
+	for name, run := range paths {
+		t.Run(name, func(t *testing.T) {
+			const job, next = "mwr-9642-p1", "mwr-9642-p1-q1"
+			f, repair, successor := run(t, job, next)
+			role := ""
+			if successor != "" {
+				role = taskRoleOf(t, f.hub, successor)
+			}
+			// No pool row is left to run the settle again: only the retry can.
+			if actions, err := f.hub.inbox.store.activePoolActions(t.Context()); err != nil || len(actions) != 0 {
+				t.Fatalf("open pool actions=%+v err=%v, want none", actions, err)
+			}
+			// Still broken: the pass cannot end the record and keeps the retry.
+			f.hub.reconcilePoolActions(t.Context())
+			t9640AssertLive(t, f.hub, job)
+			repair()
+			f.hub.reconcilePoolActions(t.Context())
+			t9640AssertEnded(t, f.hub, job)
+			t9640AssertLive(t, f.hub, next)
+			if assignment, found, err := f.hub.ownerAssignment(job); err != nil || !found || !assignment.Ended || !assignment.Lost {
+				t.Fatalf("assignment=%+v found=%v err=%v, want ended and lost", assignment, found, err)
+			}
+			if successor != "" && (role == "" || taskRoleOf(t, f.hub, successor) != role) {
+				t.Fatalf("successor task role=%q, was %q before the retry", taskRoleOf(t, f.hub, successor), role)
+			}
+		})
+	}
+}
+
+// A retry is dropped once the record is no longer the closed assignment's.
+func TestFinalLossClosedPredecessorDropsARetryOfAMovedRecord_T9640(t *testing.T) {
+	const job = "pa-9643-moved"
+	f := newQuotaReplaceFixture(t, "reviewer", job)
+	t9640Seed(f, job, "machine-a", roleHeldPane)
+	repair := t9640BreakAssignment(t, f.hub, job)
+	f.hub.settleClosedPredecessor(job, "machine-a", 1)
+	repair()
+	f.hub.mu.Lock()
+	f.hub.jobs[job].Epoch = 3
+	f.hub.mu.Unlock()
+	f.hub.reconcilePoolActions(t.Context())
+	// Moved back, the old epoch is not retried again.
+	f.hub.mu.Lock()
+	f.hub.jobs[job].Epoch = 1
+	f.hub.mu.Unlock()
+	f.hub.reconcilePoolActions(t.Context())
+	t9640AssertLive(t, f.hub, job)
+	if _, found, err := f.hub.ownerAssignment(job); err != nil || found {
+		t.Fatalf("owner assignment found=%v err=%v, want none written", found, err)
+	}
+}
+
+// job.mark_lost can commit and lose its reply: hk then holds the pointer and
+// refuses to take it again, so the replayed stop and the reconcile pass end the
+// hub's record from the committed one.
+func TestQuotaReplacementCommittedPointerEndsThePredecessorRecord_T9640(t *testing.T) {
+	const job, next, other = "mwr-9644-p1", "mwr-9644-p1-q1", "mwr-9644-p1-q9"
+	replay := func(t *testing.T, f *quotaReplaceFixture) bool {
+		acked := false
+		f.hub.replaceQuotaStoppedAck(t.Context(), "machine-a", quotaStopEvent(job, "claude"), func() { acked = true }, nil)
+		return acked
+	}
+	for _, path := range []string{"replay", "reconcile"} {
+		for name, c := range map[string]struct {
+			pointer string
+			// failed is a successor that ended after its pointer committed.
+			failed bool
+		}{"this successor": {pointer: next}, "a successor that then failed": {pointer: next, failed: true}, "another job": {pointer: other}} {
+			t.Run(path+" pointer names "+name, func(t *testing.T) {
+				f := newQuotaReplaceFixture(t, "reviewer", job)
+				t9640Seed(f, job, "machine-a", roleHeldPane)
+				outcome := t9640Placed
+				if c.failed {
+					outcome = hubSpawnOutcome{RC: 1, Stage: "failed", Host: quotaPlaced}
+				}
+				t9640PlaceSuccessor(t, f, job, next, outcome)
+				f.jobs.mu.Lock()
+				f.jobs.records[job]["state"] = "lost"
+				f.jobs.records[job]["end_reason"] = fleet.QuotaStopEndReason("claude", time.Time{}, "replaced_by", c.pointer)
+				f.jobs.mu.Unlock()
+				acked := false
+				if path == "replay" {
+					acked = replay(t, f)
+				} else if n := f.hub.reconcileQuotaReplacements(t.Context()); n != 0 {
+					t.Fatalf("wrote %d records, want none", n)
+				}
+				if c.pointer != next {
+					// A lost record naming another job is not this replacement's end.
+					t9640AssertLive(t, f.hub, job)
+					return
+				}
+				t9640AssertEnded(t, f.hub, job)
+				if path == "replay" && !acked {
+					t.Fatal("the replayed stop was not acknowledged")
+				}
+			})
+		}
 	}
 }

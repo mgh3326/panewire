@@ -150,6 +150,7 @@ func (h *HubServer) reconcilePoolActions(ctx context.Context) {
 	}
 	defer h.poolActionMu.Unlock()
 	h.loopTick(loopPoolActions)
+	h.retryClosedPredecessors()
 	started := h.now().UTC()
 	actions, err := h.inbox.store.activePoolActions(ctx)
 	if err != nil {

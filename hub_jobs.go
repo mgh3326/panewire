@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -609,6 +610,12 @@ func (h *HubServer) jobEpochOn(jobID, node string) uint64 {
 	return 0
 }
 
+// hubClosedAssignment is the assignment a hub close ran against.
+type hubClosedAssignment struct {
+	job, node string
+	epoch     uint64
+}
+
 // settleClosedPredecessor ends the record of a job whose pane the hub closed to
 // hand it over or to replace it, once hk holds it lost (hk 9640). No final
 // job.lost does this: the node records the hub close's one without an owner
@@ -616,11 +623,20 @@ func (h *HubServer) jobEpochOn(jobID, node string) uint64 {
 // node and epoch are the assignment the close ran against; a record reassigned
 // or re-epoched since stays as it is. No task role is released here (the
 // hand-over and the replacement pass it on themselves) and no owner notice is
-// sent beyond theirs. The caller holds job's pool-action lock.
+// sent beyond theirs. The hand-over and the replacement finish either way, so
+// an end whose assignment write fails is kept for retryClosedPredecessors. The
+// caller holds job's pool-action lock.
 func (h *HubServer) settleClosedPredecessor(jobID, node string, epoch uint64) {
+	closed := hubClosedAssignment{job: jobID, node: node, epoch: epoch}
+	// current is called under h.mu. It drops the retry of a record that has
+	// ended or left this assignment.
 	current := func() *hubJobRecord {
 		job := h.jobs[jobID]
-		if job == nil || job.Reassigning || job.Node != node || job.Epoch != epoch || job.LostSettled {
+		if job == nil || job.Node != node || job.Epoch != epoch || job.LostSettled {
+			delete(h.unendedPredecessors, closed)
+			return nil
+		}
+		if job.Reassigning {
 			return nil
 		}
 		return job
@@ -633,12 +649,33 @@ func (h *HubServer) settleClosedPredecessor(jobID, node string, epoch uint64) {
 	}
 	if err := h.endOwnerAssignmentAs(jobID, node, epoch, true); err != nil {
 		h.logger.Warn("job assignment end unavailable", "job", jobID)
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.unendedPredecessors == nil {
+			h.unendedPredecessors = make(map[hubClosedAssignment]struct{})
+		}
+		h.unendedPredecessors[closed] = struct{}{}
 		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if job := current(); job != nil {
+		delete(h.unendedPredecessors, closed)
 		h.markJobLostSettledLocked(job, h.now())
+	}
+}
+
+// retryClosedPredecessors retries the ends settleClosedPredecessor could not
+// write. A job whose lock is held waits for the next pass.
+func (h *HubServer) retryClosedPredecessors() {
+	h.mu.Lock()
+	unended := slices.Collect(maps.Keys(h.unendedPredecessors))
+	h.mu.Unlock()
+	for _, closed := range unended {
+		if unlock, ok := h.poolActionLocks.tryLock(closed.job); ok {
+			h.settleClosedPredecessor(closed.job, closed.node, closed.epoch)
+			unlock()
+		}
 	}
 }
 
