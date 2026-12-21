@@ -21,7 +21,9 @@ import (
 
 const (
 	// UsageEndpoint is the OAuth usage API.
-	UsageEndpoint    = "https://api.anthropic.com/api/oauth/usage"
+	UsageEndpoint = "https://api.anthropic.com/api/oauth/usage"
+	// ProfileEndpoint is the OAuth profile API naming the token's account.
+	ProfileEndpoint  = "https://api.anthropic.com/api/oauth/profile"
 	apiTimeout       = 20 * time.Second
 	apiBodyLimit     = 2 << 20
 	defaultRateWait  = 300 * time.Second
@@ -37,8 +39,11 @@ type Doer interface {
 // value measures this host's login with the real filesystem, keychain, claude
 // binary and wall clock; tests replace the seams.
 type Config struct {
-	HTTP     Doer   // nil: 20 s timeout, redirects refused
-	Endpoint string // empty: UsageEndpoint
+	HTTP Doer // nil: 20 s timeout, redirects refused
+	// Endpoint is the usage API URL; empty is UsageEndpoint.
+	Endpoint string
+	// ProfileEndpoint is the OAuth profile API URL; empty is ProfileEndpoint.
+	ProfileEndpoint string
 	// Now is the clock for token expiry and CLI reset dates; nil is the wall
 	// clock.
 	Now func() time.Time
@@ -88,6 +93,7 @@ func Measure(ctx context.Context, cfg Config) (quota.Observation, error) {
 		return quota.Observation{}, quota.Fail(quota.ErrKindCredentials, "credentials unavailable")
 	}
 	var observed quota.Observation
+	var usedToken string
 	if expires, ok := finiteNumber(oauth["expiresAt"]); ok && expires < float64(cfg.now().UnixMilli()) {
 		// The stored access token is short-lived and only the claude CLI
 		// refreshes it, so an expired one on an idle host is not a lost login.
@@ -104,8 +110,16 @@ func Measure(ctx context.Context, cfg Config) (quota.Observation, error) {
 			if err != nil {
 				return quota.Observation{}, err
 			}
+			usedToken = current
 		} else {
 			observed = cli
+			if loc.shareable {
+				current, live := cfg.currentToken(ctx, loc)
+				if !live {
+					return quota.Observation{}, quota.Fail(quota.ErrKindAccountUnverified, "account not verified")
+				}
+				usedToken = current
+			}
 		}
 	} else {
 		var err error
@@ -116,10 +130,26 @@ func Measure(ctx context.Context, cfg Config) (quota.Observation, error) {
 				return quota.Observation{}, err
 			}
 			observed = cli
+			if loc.shareable {
+				current, live := cfg.currentToken(ctx, loc)
+				if !live {
+					return quota.Observation{}, quota.Fail(quota.ErrKindAccountUnverified, "account not verified")
+				}
+				usedToken = current
+			}
+		} else {
+			usedToken = token
 		}
 	}
 	if loc.shareable {
-		observed.AccountFP = cfg.accountFP(loc.identity)
+		fp, err := cfg.verifyAccount(ctx, usedToken)
+		if err != nil {
+			return quota.Observation{}, err
+		}
+		if identityFP := cfg.accountFP(loc.identity); identityFP == "" || fp != identityFP {
+			return quota.Observation{}, quota.Fail(quota.ErrKindAccountMismatch, "measured account differs from the stored login")
+		}
+		observed.AccountFP = fp
 	}
 	return observed, nil
 }
@@ -151,19 +181,11 @@ func (c Config) fetchAPI(ctx context.Context, token string) (quota.Observation, 
 	if endpoint == "" {
 		endpoint = UsageEndpoint
 	}
-	client := c.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: apiTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	request, err := c.oauthRequest(ctx, endpoint, token)
 	if err != nil {
 		return quota.Observation{}, quota.Fail(quota.ErrKindNetwork, "usage request failed")
 	}
-	request.Header.Set("Authorization", "Bearer "+token)
-	request.Header.Set("anthropic-beta", "oauth-2025-04-20")
-	request.Header.Set("Accept", "application/json")
-	request.Header.Set("User-Agent", "panewire")
-	response, err := client.Do(request)
+	response, err := c.client().Do(request)
 	if err != nil {
 		return quota.Observation{}, quota.Fail(quota.ErrKindNetwork, "usage request failed")
 	}
@@ -181,6 +203,64 @@ func (c Config) fetchAPI(ctx context.Context, token string) (quota.Observation, 
 		return quota.Observation{}, quota.Fail(quota.ErrKindParse, "usage response has no usable windows")
 	}
 	return observed, nil
+}
+
+// verifyAccount reads the OAuth profile with the token's own login and returns
+// the account fingerprint from account.uuid. Every unreadable answer is
+// account_unverified: unknown evidence may not be published as a shareable
+// reading.
+func (c Config) verifyAccount(ctx context.Context, token string) (string, error) {
+	endpoint := c.ProfileEndpoint
+	if endpoint == "" {
+		endpoint = ProfileEndpoint
+	}
+	request, err := c.oauthRequest(ctx, endpoint, token)
+	if err != nil {
+		return "", quota.Fail(quota.ErrKindAccountUnverified, "account not verified")
+	}
+	response, err := c.client().Do(request)
+	if err != nil {
+		return "", quota.Fail(quota.ErrKindAccountUnverified, "account not verified")
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return "", quota.Fail(quota.ErrKindAccountUnverified, "account not verified")
+	}
+	var payload struct {
+		Account struct {
+			UUID string `json:"uuid"`
+		} `json:"account"`
+	}
+	body := json.NewDecoder(io.LimitReader(response.Body, apiBodyLimit))
+	if body.Decode(&payload) != nil || body.Decode(&struct{}{}) != io.EOF {
+		return "", quota.Fail(quota.ErrKindAccountUnverified, "account not verified")
+	}
+	fp := fingerprint(strings.TrimSpace(payload.Account.UUID))
+	if fp == "" {
+		return "", quota.Fail(quota.ErrKindAccountUnverified, "account not verified")
+	}
+	return fp, nil
+}
+
+// client is the HTTP client both OAuth requests go through.
+func (c Config) client() Doer {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return &http.Client{Timeout: apiTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+// oauthRequest is one bearer-authorized API GET with the contract headers.
+func (c Config) oauthRequest(ctx context.Context, endpoint, token string) (*http.Request, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("anthropic-beta", "oauth-2025-04-20")
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("User-Agent", "panewire")
+	return request, nil
 }
 
 // hasMeasuredBucket reports whether any window carries a valid utilisation. A

@@ -129,13 +129,21 @@ func claudeLoginFiles(token string, expires time.Time) map[string]string {
 	return files
 }
 
+const claudeProfileBody = `{"account":{"uuid":"00000000-0000-4000-8000-000000000001"}}`
+
 // claudeTestSource is a claude measurement over fakes: the login files, the
 // usage API, no claude binary.
 func claudeTestSource(spawnConfig string, files map[string]string, api claudeAPIFunc) *nativeQuotaSource {
+	routed := claudeAPIFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/profile") {
+			return claudeAPIReply(200, claudeProfileBody)(r)
+		}
+		return api(r)
+	})
 	return &nativeQuotaSource{
 		Pool: "claude", SpawnConfigPath: spawnConfig, HostID: "node-a", Now: func() time.Time { return claudeTestNow }, Wait: 5 * time.Millisecond,
 		Claude: claude.Config{
-			HTTP: api, Home: "/home/u", GOOS: "linux", LookupEnv: func(string) (string, bool) { return "", false },
+			HTTP: routed, Home: "/home/u", GOOS: "linux", LookupEnv: func(string) (string, bool) { return "", false },
 			ReadFile: func(path string) ([]byte, error) {
 				if body, ok := files[path]; ok {
 					return []byte(body), nil

@@ -55,9 +55,12 @@ func itoa(n int64) string { b, _ := json.Marshal(n); return string(b) }
 // testConfig is a login in /home/u/.claude with a valid token and account.
 func testConfig(t *testing.T, client Doer) Config {
 	t.Helper()
+	if client != nil {
+		client = profileRoutingDoer{usage: client, profile: testIdentityUUID}
+	}
 	l := login{files: map[string]string{
 		"/home/u/.claude/.credentials.json": credentialFile(secretToken, testNow.Add(time.Hour)),
-		"/home/u/.claude.json":              `{"oauthAccount":{"accountUuid":"00000000-0000-4000-8000-000000000001"}}`,
+		"/home/u/.claude.json":              `{"oauthAccount":{"accountUuid":"` + testIdentityUUID + `"}}`,
 	}}
 	return Config{
 		HTTP: client, Now: func() time.Time { return testNow }, Home: "/home/u", ReadFile: l.read,
@@ -264,13 +267,15 @@ func TestExpiredTokenMeasuresThroughTheCLI(t *testing.T) {
 				t.Error("API called with a token known to be expired")
 				return nil, errors.New("unexpected")
 			}))
-			cfg.ReadFile = login{files: map[string]string{
+			files := map[string]string{
 				"/home/u/.claude/.credentials.json": credentialFile(secretToken, tt.expiresAt),
-				"/home/u/.claude.json":              `{"oauthAccount":{"accountUuid":"00000000-0000-4000-8000-000000000001"}}`,
-			}}.read
+				"/home/u/.claude.json":              `{"oauthAccount":{"accountUuid":"` + testIdentityUUID + `"}}`,
+			}
+			cfg.ReadFile = login{files: files}.read
 			calls := 0
 			cfg.RunCLI = func(context.Context, string, string, string) (string, error) {
 				calls++
+				files["/home/u/.claude/.credentials.json"] = credentialFile(refreshedToken, testNow.Add(time.Hour))
 				return fixture(t, "claude_usage.txt"), nil
 			}
 			o, err := Measure(t.Context(), cfg)
@@ -361,7 +366,10 @@ func TestKeychainReadOnlyOnDarwin(t *testing.T) {
 		return respond(200, `{"five_hour":{"utilization":1}}`, nil), nil
 	})
 	cfg := testConfig(t, ok)
-	cfg.ReadFile = login{files: map[string]string{}}.read
+	cfg.ReadFile = login{files: map[string]string{
+		"/home/u/.claude.json":   `{"oauthAccount":{"accountUuid":"` + testIdentityUUID + `"}}`,
+		"/cfg/work/.claude.json": `{"oauthAccount":{"accountUuid":"` + testIdentityUUID + `"}}`,
+	}}.read
 	cfg.Keychain = keychain
 	if _, err := Measure(t.Context(), cfg); quota.KindOf(err) != quota.ErrKindCredentials || len(services) != 0 {
 		t.Fatalf("keychain read off darwin: err=%v services=%v", err, services)
@@ -589,7 +597,10 @@ func TestRunUsageCommand(t *testing.T) {
 	cfg := testConfig(t, doFunc(func(*http.Request) (*http.Response, error) { return respond(500, "x", nil), nil }))
 	cfg.RunCLI = nil
 	cfg.ConfigDir = "/cfg/work"
-	cfg.ReadFile = login{files: map[string]string{"/cfg/work/.credentials.json": credentialFile(secretToken, testNow.Add(time.Hour))}}.read
+	cfg.ReadFile = login{files: map[string]string{
+		"/cfg/work/.credentials.json": credentialFile(secretToken, testNow.Add(time.Hour)),
+		"/cfg/work/.claude.json":      `{"oauthAccount":{"accountUuid":"` + testIdentityUUID + `"}}`,
+	}}.read
 	o, err := Measure(t.Context(), cfg)
 	if err != nil || o.Source != quota.SourceCLI || len(o.Buckets) != 3 {
 		t.Fatalf("result %+v err=%v", o, err)
