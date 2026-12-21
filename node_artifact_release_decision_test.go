@@ -2,6 +2,7 @@ package panewire
 
 import (
 	"context"
+	"flag"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,13 +12,27 @@ import (
 	"time"
 )
 
-const releaseDecisionFixtureRoot = "PANEWIRE_TEST_RELEASE_DECISION_ROOT"
+const releaseDecisionFixtureChildFlag = "release-decision-fixture-child"
+
+var releaseDecisionFixtureChild = flag.Bool(releaseDecisionFixtureChildFlag, false,
+	"run the release decision fixture as a child process")
+
+func releaseDecisionCoverDir() string {
+	if testing.CoverMode() == "" {
+		return ""
+	}
+	coverDir := flag.Lookup("test.gocoverdir")
+	if coverDir == nil {
+		return ""
+	}
+	return coverDir.Value.String()
+}
 
 // runReleaseDecisionInChild keeps the selector and the running executable on
 // the same pathname throughout the test, with a fresh store for each child.
 func runReleaseDecisionInChild(t *testing.T) bool {
 	t.Helper()
-	if os.Getenv(releaseDecisionFixtureRoot) != "" {
+	if *releaseDecisionFixtureChild {
 		return false
 	}
 	root := filepath.Join(t.TempDir(), "release-store")
@@ -30,10 +45,16 @@ func runReleaseDecisionInChild(t *testing.T) bool {
 	for i, name := range pattern {
 		pattern[i] = "^" + regexp.QuoteMeta(name) + "$"
 	}
+	args := []string{
+		"-test.run=" + strings.Join(pattern, "/"),
+		"-" + releaseDecisionFixtureChildFlag,
+	}
+	if coverDir := releaseDecisionCoverDir(); coverDir != "" {
+		args = append(args, "-test.gocoverdir="+coverDir)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, incumbent, "-test.run="+strings.Join(pattern, "/"))
-	cmd.Env = append(cmd.Environ(), releaseDecisionFixtureRoot+"="+root)
+	cmd := exec.CommandContext(ctx, incumbent, args...)
 	cmd.WaitDelay = time.Second
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("release decision fixture: %v\n%s", err, output)
@@ -43,10 +64,16 @@ func runReleaseDecisionInChild(t *testing.T) bool {
 
 func currentReleaseDecisionFixture(t *testing.T) (*releaseArtifactStore, *HubClient, ActivationPermit) {
 	t.Helper()
-	root := os.Getenv(releaseDecisionFixtureRoot)
-	if root == "" {
+	if !*releaseDecisionFixtureChild {
 		t.Fatal("release decision tests require runReleaseDecisionInChild")
 	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The parent copies this executable into the fixture store root, so the
+	// child derives its store beside itself instead of trusting inherited env.
+	root := filepath.Dir(self)
 	store := releaseArtifactTestStoreAt(t, root)
 	if err := os.Symlink("incumbent", filepath.Join(root, releaseHostSelector)); err != nil {
 		t.Fatal(err)
