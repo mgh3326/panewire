@@ -376,14 +376,8 @@ func conservativeLimitRecord(a, b json.RawMessage) json.RawMessage {
 		right = limitRecord{}
 	}
 	leftObserved, rightObserved := parseObservedAt(left.ObservedAt), parseObservedAt(right.ObservedAt)
-	leftReset, leftOK := time.Time{}, leftOKJSON
-	rightReset, rightOK := time.Time{}, rightOKJSON
-	if !left.Retracted {
-		leftReset, leftOK = left.effectiveReset()
-	}
-	if !right.Retracted {
-		rightReset, rightOK = right.effectiveReset()
-	}
+	leftReset, leftOK := left.effectiveReset()
+	rightReset, rightOK := right.effectiveReset()
 	merged := left
 	switch {
 	case left.Retracted && !right.Retracted && !leftObserved.Before(rightObserved):
