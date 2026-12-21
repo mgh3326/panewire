@@ -150,6 +150,7 @@ func (h *HubServer) reconcilePoolActions(ctx context.Context) {
 	}
 	defer h.poolActionMu.Unlock()
 	h.loopTick(loopPoolActions)
+	h.retryClosedPredecessors(ctx, nil)
 	started := h.now().UTC()
 	actions, err := h.inbox.store.activePoolActions(ctx)
 	if err != nil {
@@ -853,6 +854,11 @@ func (h *HubServer) finishPoolAction(ctx context.Context, action poolAction) err
 		return errors.New("terminal job record unavailable")
 	}
 	if action.Data.Kind == poolActionKindHandover {
+		// This close wrote the old job's end, so its record ends now, not
+		// when the successor settles (hk 9640).
+		if state == "lost" && reason == action.Data.EndReason {
+			h.settleClosedPredecessor(action.Job, action.Node, action.Epoch)
+		}
 		// The old job's task role passes to the successor in its claim, or
 		// is released when the hand-over fails (finishHandover).
 		return h.finishHandover(ctx, action, state, reason)

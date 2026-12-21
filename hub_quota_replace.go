@@ -116,6 +116,7 @@ const (
 	// The old record is written with up to quotaMarkAttempts tries, quotaMarkBackoff apart.
 	quotaMarkAttempts = 3
 	quotaMarkBackoff  = 5 * time.Second
+	quotaRetryBudget  = 10 * time.Second
 )
 
 // quotaReplacePoll is how often the hub looks for the successor's outcome.
@@ -416,7 +417,7 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 					return retryLater("spawn_config_unavailable")
 				}
 				stopSeq, _ := quotaStopSeq(event.Reason)
-				if !h.finishQuotaReplacement(ctx, app, successor, event.JobID, stopSeq) {
+				if !h.finishQuotaReplacement(ctx, app, successor, event.JobID, stopSeq) && !h.settleCommittedReplacement(ctx, app, successor, event.JobID) {
 					// The pointer is not written yet: the node keeps the announcement
 					// and the next delivery tries again.
 					return retryLater("successor_finish_pending", "replacement", claimed)
@@ -428,6 +429,10 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 				// worker that made it, or the periodic pass, owns it. Not
 				// acknowledged, never taken for stale or replaced.
 				return retryLater("successor_in_flight", "status", successor.Status)
+			}
+			// The successor ended, but its pointer may have committed first.
+			if app, err := h.newSpawnApp(io.Discard, io.Discard); err == nil && h.settleCommittedReplacement(ctx, app, successor, event.JobID) {
+				return skip("already_replaced", "replacement", claimed)
 			}
 			// The claimed successor ended without being placed: no other pool could
 			// take the review, and this delivery finishes the give-up.
@@ -536,6 +541,7 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	}
 	// Place nothing while the old pane is busy or unreadable.
 	name := heldAgentName(holder, record)
+	epoch := h.jobEpochOn(event.JobID, spawnHolderHost(holder))
 	probe := h.probeHeldPane(ctx, spawnHolderHost(holder), holder.Outcome.Pane, name)
 	// A reviewer's close is fenced to the pane state its stop was observed in
 	// (stop_seq); a stop that carries none (a row reserved before the upgrade) never
@@ -608,6 +614,13 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 		}
 		if !lost {
 			h.logger.Warn("quota-stop replacement: the stopped job's record was not written", "job", event.JobID, "replacement", newJob, "reason", reason)
+			// A reviewer's write may have committed with its reply lost. This stop
+			// is acknowledged, so settle from hk here, at the close's own epoch.
+			if role == "reviewer" {
+				h.settleOnPointer(context.WithoutCancel(ctx), app, hubClosedAssignment{job: event.JobID, node: spawnHolderHost(holder), epoch: epoch}, newJob)
+			}
+		} else if reason != nodeJobMarkLostCompleted {
+			h.settleClosedPredecessor(event.JobID, spawnHolderHost(holder), epoch)
 		}
 		return lost, unproven
 	}
@@ -969,6 +982,8 @@ func (h *HubServer) reconcileQuotaReplacements(ctx context.Context) int {
 			h.loopClearSilent(site)
 		}
 	}
+	// After every pointer write, so these reads delay none of them.
+	h.retryClosedPredecessors(ctx, app)
 	return written
 }
 
@@ -1127,7 +1142,89 @@ func (h *HubServer) reconcileQuotaReplacement(ctx context.Context, app *fleet.Ap
 		return false
 	}
 	defer unlock()
-	return h.finishQuotaReplacement(ctx, app, successor, old, nil)
+	if h.finishQuotaReplacement(ctx, app, successor, old, nil) {
+		return true
+	}
+	// A pointer that committed without its reply is not a write of this pass.
+	// The pointer may already be committed. Only a record the hub still holds
+	// open is worth asking hk about, after the write scan, and only for a job
+	// never reassigned, as in settleCommittedReplacement.
+	h.mu.Lock()
+	job := h.jobs[old]
+	open := job != nil && !job.LostSettled && (!job.Completed || job.EndInferred)
+	h.mu.Unlock()
+	if !open {
+		return false
+	}
+	holder, err := h.inbox.store.latestSpawnForJob(ctx, old)
+	if err == nil && holder.Status == "succeeded" && quotaLineageHolds(successor, holder, old) {
+		if node := spawnHolderHost(holder); h.jobEpochOn(old, node) == 1 {
+			h.keepUnendedPredecessor(hubClosedAssignment{job: old, node: node, epoch: 1}, successor.Job)
+		}
+	}
+	return false
+}
+
+// hubPointerState is what hk says of a predecessor's successor pointer.
+type hubPointerState int
+
+const (
+	// pointerPending: hk cannot be read, or the record is still live, so the
+	// pointer may yet commit.
+	pointerPending hubPointerState = iota
+	// pointerCommitted: hk holds the job lost with exactly this pointer.
+	pointerCommitted
+	// pointerNever: the record ended some other way.
+	pointerNever
+)
+
+func pointerState(ctx context.Context, app *fleet.App, old, successor string) hubPointerState {
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	record, exists, err := app.ExistingJob(readCtx, old)
+	state, _ := record["state"].(string)
+	pool, _ := record["pool"].(string)
+	endReason, _ := record["end_reason"].(string)
+	switch {
+	case err != nil || !exists || !hkTerminalState(state):
+		return pointerPending
+	case state == "lost" && endReason == fleet.QuotaStopEndReason(pool, time.Time{}, "replaced_by", successor):
+		return pointerCommitted
+	}
+	return pointerNever
+}
+
+// settleOnPointer ends closed once hk holds it lost with successor's pointer,
+// keeps it for a later quota pass while hk cannot say, and drops it once the
+// record ended another way. The caller holds the job's pool-action lock.
+func (h *HubServer) settleOnPointer(ctx context.Context, app *fleet.App, closed hubClosedAssignment, successor string) {
+	switch pointerState(ctx, app, closed.job, successor) {
+	case pointerPending:
+		h.keepUnendedPredecessor(closed, successor)
+	case pointerCommitted:
+		h.settleClosedPredecessor(closed.job, closed.node, closed.epoch)
+	case pointerNever:
+		h.mu.Lock()
+		delete(h.unendedPredecessors, closed)
+		h.mu.Unlock()
+	}
+}
+
+// settleCommittedReplacement ends the hub's record of old when hk already holds
+// it lost with exactly successor's pointer: job.mark_lost committed and its
+// reply was lost, and hk takes no second write (hk 9640). It reports whether hk
+// holds that end. The close's epoch is not known here, so only a job never
+// reassigned (epoch 1) is ended: legacy hk lets a lost job be reassigned, and a
+// later epoch is another assignment. The caller holds old's pool-action lock.
+func (h *HubServer) settleCommittedReplacement(ctx context.Context, app *fleet.App, successor hubSpawnTask, old string) bool {
+	holder, err := h.inbox.store.latestSpawnForJob(ctx, old)
+	if err != nil || holder.Status != "succeeded" || !quotaLineageHolds(successor, holder, old) || pointerState(ctx, app, old, successor.Job) != pointerCommitted {
+		return false
+	}
+	if node := spawnHolderHost(holder); h.jobEpochOn(old, node) == 1 {
+		h.settleClosedPredecessor(old, node, 1)
+	}
+	return true
 }
 
 // finishQuotaReplacement writes the replaced_by record for a claimed successor
@@ -1175,6 +1272,7 @@ func (h *HubServer) finishQuotaReplacement(ctx context.Context, app *fleet.App, 
 		return false
 	}
 	name := heldAgentName(holder, record)
+	epoch := h.jobEpochOn(old, spawnHolderHost(holder))
 	probe := h.probeHeldPane(ctx, spawnHolderHost(holder), holder.Outcome.Pane, name)
 	switch {
 	case probe.state == heldPanePresent && quotaPaneStopped(probe.row.AgentStatus, stopSeq != nil) && validNodeCommandPath(probe.row.Cwd):
@@ -1192,9 +1290,16 @@ func (h *HubServer) finishQuotaReplacement(ctx context.Context, app *fleet.App, 
 	if _, proven := h.quotaStartProof(ctx, successor.Request.RequestID); !proven {
 		return false
 	}
-	if lost, _ := h.markHolderJobLostBecause(ctx, app, holder, name, endReason); lost {
+	if lost, reason := h.markHolderJobLostBecause(ctx, app, holder, name, endReason); lost {
+		if reason != nodeJobMarkLostCompleted {
+			h.settleClosedPredecessor(old, spawnHolderHost(holder), epoch)
+		}
 		h.logger.Info("quota-stop replacement reconciled", "job", old, "replacement", successor.Job)
 		return true
+	}
+	// Confirming reads hk, so it waits until the pass has made its writes.
+	if epoch != 0 {
+		h.keepUnendedPredecessor(hubClosedAssignment{job: old, node: spawnHolderHost(holder), epoch: epoch}, successor.Job)
 	}
 	return false
 }

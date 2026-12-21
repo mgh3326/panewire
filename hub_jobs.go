@@ -579,15 +579,131 @@ func (h *HubServer) observeJobLost(machineID string, event hubJobEventPayload, r
 		h.mu.Unlock()
 		return finalLossStale
 	}
+	h.markJobLostSettledLocked(job, received)
+	h.mu.Unlock()
+	h.releaseEndedJobRole(h.closeCtx, event.JobID)
+	return finalLossSettled
+}
+
+// markJobLostSettledLocked ends job's record as a settled final loss does: the
+// state, the gone pane and one console entry. The caller holds h.mu and has
+// ended the owner assignment on disk.
+func (h *HubServer) markJobLostSettledLocked(job *hubJobRecord, received time.Time) {
 	alreadyClosed := job.Completed
 	job.Completed, job.LostSettled, job.Orphaned, job.LastSeen = true, true, false, received
 	markHubJobPaneGone(job, received, "job_lost")
 	if !alreadyClosed {
-		h.recordUIEventWithJobLocked("job", "lost", machineID, event.JobID, received)
+		h.recordUIEventWithJobLocked("job", "lost", job.Node, job.JobID, received)
 	}
+}
+
+// jobEpochOn is the epoch of job's record on node, 0 when the hub holds none
+// there. A replacement reads it before its close, under the job's pool-action
+// lock, and ends the record only at that epoch.
+func (h *HubServer) jobEpochOn(jobID, node string) uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if job := h.jobs[jobID]; job != nil && job.Node == node {
+		return job.Epoch
+	}
+	return 0
+}
+
+// hubClosedAssignment is the assignment a hub close ran against.
+type hubClosedAssignment struct {
+	job, node string
+	epoch     uint64
+}
+
+// settleClosedPredecessor ends the record of a job whose pane the hub closed to
+// hand it over or to replace it, once hk holds it lost (hk 9640). No final
+// job.lost does this: the node records the hub close's one without an owner
+// lane, so its relay never sends it, and a quota replacement records none.
+// node and epoch are the assignment the close ran against; a record reassigned
+// or re-epoched since stays as it is. No task role is released here (the
+// hand-over and the replacement pass it on themselves) and no owner notice is
+// sent beyond theirs. The hand-over and the replacement finish either way, so
+// an end whose assignment write fails is kept for retryClosedPredecessors. The
+// caller holds job's pool-action lock.
+func (h *HubServer) settleClosedPredecessor(jobID, node string, epoch uint64) {
+	closed := hubClosedAssignment{job: jobID, node: node, epoch: epoch}
+	// current is called under h.mu. It drops the retry of a record that has
+	// ended or left this assignment.
+	current := func() *hubJobRecord {
+		job := h.jobs[jobID]
+		if job == nil || job.Node != node || job.Epoch != epoch || job.LostSettled {
+			delete(h.unendedPredecessors, closed)
+			return nil
+		}
+		if job.Reassigning {
+			return nil
+		}
+		return job
+	}
+	h.mu.Lock()
+	open := current() != nil
 	h.mu.Unlock()
-	h.releaseEndedJobRole(h.closeCtx, event.JobID)
-	return finalLossSettled
+	if !open {
+		return
+	}
+	if err := h.endOwnerAssignmentAs(jobID, node, epoch, true); err != nil {
+		h.logger.Warn("job assignment end unavailable", "job", jobID)
+		h.keepUnendedPredecessor(closed, "")
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if job := current(); job != nil {
+		delete(h.unendedPredecessors, closed)
+		h.markJobLostSettledLocked(job, h.now())
+	}
+}
+
+// keepUnendedPredecessor keeps closed for a retry. successor names the pointer
+// hk has yet to show, "" once it is known to hold the end, which a later
+// attempt that could not read hk does not undo.
+func (h *HubServer) keepUnendedPredecessor(closed hubClosedAssignment, successor string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.unendedPredecessors == nil {
+		h.unendedPredecessors = make(map[hubClosedAssignment]string)
+	}
+	if prior, kept := h.unendedPredecessors[closed]; kept && prior == "" {
+		return
+	}
+	h.unendedPredecessors[closed] = successor
+}
+
+// retryClosedPredecessors retries the ends the hub could not finish. An entry
+// whose pointer is unconfirmed needs app to read hk; without one it waits for
+// the quota pass. A job whose lock is held waits for the next pass, as do the
+// unconfirmed entries left once the pass has used its time for hk reads.
+func (h *HubServer) retryClosedPredecessors(ctx context.Context, app *fleet.App) {
+	h.mu.Lock()
+	unended := maps.Clone(h.unendedPredecessors)
+	h.mu.Unlock()
+	budget := h.quotaRetryBudget
+	if budget == 0 {
+		budget = quotaRetryBudget
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	// Map order is random, so later passes reach what this one leaves.
+	for closed, successor := range unended {
+		if successor != "" && (app == nil || ctx.Err() != nil) {
+			continue
+		}
+		unlock, ok := h.poolActionLocks.tryLock(closed.job)
+		if !ok {
+			continue
+		}
+		if successor == "" {
+			h.settleClosedPredecessor(closed.job, closed.node, closed.epoch)
+		} else {
+			h.settleOnPointer(ctx, app, closed, successor)
+		}
+		unlock()
+	}
 }
 
 // releaseEndedJobRole frees the task role of a job the node settled lost. It
