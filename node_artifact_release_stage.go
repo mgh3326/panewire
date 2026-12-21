@@ -432,13 +432,14 @@ func (s *releaseArtifactStore) releaseArtifactStamp(ctx context.Context, candida
 	command.Env = []string{}
 	command.Stdout = stdout
 	command.Stderr = io.Discard
-	if err := command.Run(); err != nil {
-		if ctx.Err() != nil {
-			return "", deferReleaseArtifact("candidate version stamp did not finish", ctx.Err())
-		}
-		if errors.Is(err, errReleaseArtifactStampOutput) {
-			return "", refuseReleaseArtifact("candidate version stamp exceeds %d bytes", s.stampBytes)
-		}
+	err := command.Run()
+	if err != nil && ctx.Err() != nil {
+		return "", deferReleaseArtifact("candidate version stamp did not finish", ctx.Err())
+	}
+	if stdout.overflow || errors.Is(err, errReleaseArtifactStampOutput) {
+		return "", refuseReleaseArtifact("candidate version stamp exceeds %d bytes", s.stampBytes)
+	}
+	if err != nil {
 		var exitError *exec.ExitError
 		if errors.As(err, &exitError) {
 			signaled := exitError.ExitCode() == -1
@@ -463,12 +464,17 @@ func (s *releaseArtifactStore) releaseArtifactStamp(ctx context.Context, candida
 var errReleaseArtifactStampOutput = errors.New("release artifact stamp output exceeds bound")
 
 type releaseLimitedBuffer struct {
-	buf   []byte
-	limit int64
+	buf      []byte
+	limit    int64
+	overflow bool
 }
 
 func (b *releaseLimitedBuffer) Write(p []byte) (int, error) {
+	if b.overflow {
+		return 0, errReleaseArtifactStampOutput
+	}
 	if int64(len(b.buf))+int64(len(p)) > b.limit {
+		b.overflow = true
 		return 0, errReleaseArtifactStampOutput
 	}
 	b.buf = append(b.buf, p...)

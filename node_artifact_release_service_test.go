@@ -156,7 +156,7 @@ func testReleaseServiceManager(t *testing.T, manager releaseServiceManager, scop
 		t.Fatal(err)
 	}
 	p := testReleaseActivationPermit(targets[0].Machine, "fixture-attempt")
-	p.Order.Release, p.Order.Digest, p.Incumbent = candidate.Tag, candidate.Digest, "v1.2.2"
+	p.Order.Release, p.Order.Platform, p.Order.Digest, p.Incumbent = candidate.Tag, candidate.Platform, candidate.Digest, "v1.2.2"
 	intent := releaseHostIntent{
 		Grant: p, Phase: releasePrepared, PreviousLink: "incumbent", PreviousTag: p.Incumbent,
 		Candidate: candidate, Predecessor: previous, Services: targets, Baseline: baseline,

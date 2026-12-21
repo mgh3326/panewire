@@ -270,6 +270,11 @@ func TestReleaseArtifactAssetNames(t *testing.T) {
 func TestReleaseArtifactStageRefusals(t *testing.T) {
 	script := releaseArtifactTestScript(releaseArtifactTestTag)
 	other := releaseArtifactTestScript("v9.9.9")
+	foreignPlatform := releaseArtifactTestForeignPlatform(t)
+	foreignAsset, err := ReleaseAssetName(releaseArtifactTestTag, foreignPlatform)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name   string
 		reason string
@@ -287,7 +292,7 @@ func TestReleaseArtifactStageRefusals(t *testing.T) {
 			name:   "missing manifest entry",
 			reason: "no entry",
 			setup: func(f *releaseArtifactTestFixture, _ *releaseArtifactStore) {
-				f.manifest = releaseArtifactTestManifestLine("panewire_v1.2.3_linux_amd64", script)
+				f.manifest = releaseArtifactTestManifestLine(foreignAsset, script)
 			},
 		},
 		{
@@ -710,6 +715,24 @@ func TestReleaseArtifactStageStampUnsupportedExecRefuses(t *testing.T) {
 	}
 	if !strings.Contains(refusal.Error(), "execute") {
 		t.Errorf("refusal %q does not mention execution", refusal.Error())
+	}
+}
+
+func TestReleaseArtifactStageStampOutputOverflowRefuses(t *testing.T) {
+	script := []byte("#!/bin/sh\nwhile :; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done\n")
+	store, _ := releaseArtifactTestStore(t)
+	fixture := newReleaseArtifactTestFixture(t, releaseArtifactTestTag, script)
+
+	_, err := store.stageReleaseCandidate(context.Background(), fixture.request())
+	var refusal *releaseArtifactRefusal
+	if !errors.As(err, &refusal) {
+		t.Fatalf("stage error = %v, want a typed refusal", err)
+	}
+	if !strings.Contains(refusal.Error(), "exceeds") {
+		t.Errorf("refusal %q does not mention the output bound", refusal.Error())
+	}
+	if _, refused := store.refused[fixture.request().Digest]; !refused {
+		t.Error("overflowing stamp did not remember the digest as refused")
 	}
 }
 

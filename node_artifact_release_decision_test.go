@@ -52,6 +52,7 @@ func currentReleaseDecisionFixture(t *testing.T) (*releaseArtifactStore, *HubCli
 		t.Fatal(err)
 	}
 	grant := testReleaseActivationPermit("machine-a", "attempt-a")
+	grant.Order.Platform = releaseHostPlatform()
 	client := &HubClient{machineID: grant.Order.Machine, version: grant.Incumbent, now: store.now}
 	return store, client, grant
 }
@@ -205,7 +206,7 @@ func prepareReleaseStagedFixture(t *testing.T) (*releaseArtifactStore, releaseHo
 		t.Fatal(err)
 	}
 	permit := testReleaseActivationPermit("node-a", "attempt-a")
-	permit.Order.Release, permit.Order.Digest = candidate.Tag, candidate.Digest
+	permit.Order.Release, permit.Order.Platform, permit.Order.Digest = candidate.Tag, candidate.Platform, candidate.Digest
 	permit.Incumbent = "v1.2.2"
 	intent := releaseHostIntent{
 		Grant: permit, Phase: releaseStaged, PreviousLink: "incumbent",
