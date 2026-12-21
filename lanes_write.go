@@ -1044,6 +1044,34 @@ func withLanesFileLock(path string, operation func() error) error {
 	return nil
 }
 
+// tryWithLanesFileLock is withLanesFileLock without waiting: it takes the
+// same lock file and returns false when another holder already has it.
+func tryWithLanesFileLock(path string, operation func() error) (bool, error) {
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return false, fmt.Errorf("%w: open lanes lock: %v", errLanesWriteFailed, err)
+	}
+	defer lock.Close()
+	if err := lock.Chmod(0600); err != nil {
+		return false, fmt.Errorf("%w: secure lanes lock: %v", errLanesWriteFailed, err)
+	}
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+			return false, nil
+		}
+		return false, fmt.Errorf("%w: lock lanes file: %v", errLanesWriteFailed, err)
+	}
+	operationErr := operation()
+	unlockErr := unix.Flock(int(lock.Fd()), unix.LOCK_UN)
+	if operationErr != nil {
+		return true, operationErr
+	}
+	if unlockErr != nil {
+		return true, fmt.Errorf("%w: unlock lanes file: %v", errLanesWriteFailed, unlockErr)
+	}
+	return true, nil
+}
+
 // encodeLanesFile serializes the route set exactly the way replaceLanesFile
 // persists it, so a size check sees the same bytes the file would contain.
 func encodeLanesFile(snapshot lanesFileSnapshot) ([]byte, error) {

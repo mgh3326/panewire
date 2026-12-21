@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -750,4 +751,204 @@ func TestArtifactPreExpiryRegistrationRetriesFailedDelivery(t *testing.T) {
 func TestArtifactEnrollmentWithoutDeliveryPolicy(t *testing.T) {
 	h := &HubServer{inbox: &hubInbox{}}
 	h.enrollArtifactLane("alpha-design", time.Now())
+}
+
+func TestArtifactRolloutRetentionUsesHubObservationClock(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		offset  time.Duration
+		advance time.Duration
+		want    bool
+	}{
+		{"ahead", 2 * time.Hour, 24*time.Hour + time.Second, false},
+		{"behind", -2 * time.Hour, 23 * time.Hour, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _, _ := spawnNotifyHubLanes(t, "")
+			hubNow := h.now().UTC()
+			h.now = func() time.Time { return hubNow }
+			var lanes []string
+			h.artifactNotify = func(event hubJobEventPayload) bool {
+				lanes = append(lanes, event.OwnerLane)
+				return true
+			}
+			h.mu.Lock()
+			h.observeArtifactsLocked(&hubNodeRecord{}, []artifactReport{{
+				Artifact:      "rstack",
+				State:         "installed",
+				InstalledHead: strings.Repeat("a", 40),
+				At:            hubNow.Add(tc.offset),
+			}})
+			h.mu.Unlock()
+			h.mu.Lock()
+			admitted := len(h.artifactRollouts) == 1
+			h.mu.Unlock()
+			if !admitted {
+				t.Fatal("report within retention by r.At was not admitted")
+			}
+			hubNow = hubNow.Add(tc.advance)
+			h.reportRelayPath = r20LanesFile(t, `{"lanes":{"alpha-design":{"machine":"machine-b","pane":"w1:p1"}}}`)
+			h.deliverArtifactRollouts()
+			h.deliverArtifactRollouts()
+			if got := len(lanes) != 0; got != tc.want {
+				t.Fatalf("delivered=%v, want %v (lanes %v)", got, tc.want, lanes)
+			}
+		})
+	}
+}
+
+func TestArtifactDeliverPassPrunesExpiredSeenAndParents(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "")
+	hubNow := h.now().UTC()
+	h.now = func() time.Time { return hubNow }
+	head, parent := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	report := artifactReport{
+		Artifact:      "rstack",
+		State:         "installed",
+		InstalledHead: head,
+		Previous:      parent,
+		At:            hubNow.Add(-25 * time.Hour),
+	}
+	h.mu.Lock()
+	h.observeArtifactsLocked(&hubNodeRecord{}, []artifactReport{report})
+	h.mu.Unlock()
+	key := hubArtifactRolloutKey{"rstack", head}
+	h.mu.Lock()
+	_, seen := h.artifactRolloutSeen[key]
+	hasParent := h.artifactParents[key][parent]
+	pending := len(h.artifactRollouts)
+	h.mu.Unlock()
+	if !seen || !hasParent || pending != 0 {
+		t.Fatalf("before prune: seen=%v parent=%v rollouts=%d", seen, hasParent, pending)
+	}
+	hubNow = hubNow.Add(2*artifactRolloutRetention + time.Second)
+	h.deliverArtifactRollouts()
+	h.mu.Lock()
+	seenCount, parentCount := len(h.artifactRolloutSeen), len(h.artifactParents)
+	h.mu.Unlock()
+	if seenCount != 0 || parentCount != 0 {
+		t.Fatalf("after prune: seen=%d parents=%d", seenCount, parentCount)
+	}
+	h.mu.Lock()
+	h.observeArtifactsLocked(&hubNodeRecord{}, []artifactReport{report})
+	h.mu.Unlock()
+	h.mu.Lock()
+	rollouts := len(h.artifactRollouts)
+	h.mu.Unlock()
+	if rollouts != 0 {
+		t.Fatalf("old head was re-admitted: %d rollouts", rollouts)
+	}
+}
+
+func TestArtifactDeliverPassKeepsPendingSeenAndParents(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "")
+	server := httptest.NewServer(h.Handler())
+	t.Cleanup(server.Close)
+	hubNow := h.now().UTC()
+	h.now = func() time.Time { return hubNow }
+	h.artifactNotify = func(event hubJobEventPayload) bool { return false }
+	head, parent := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	h.mu.Lock()
+	h.observeArtifactsLocked(&hubNodeRecord{}, []artifactReport{{
+		Artifact:      "rstack",
+		State:         "installed",
+		InstalledHead: head,
+		Previous:      parent,
+		At:            hubNow,
+	}})
+	h.mu.Unlock()
+	h.artifactPassMu.Lock()
+	hubNow = hubNow.Add(time.Hour)
+	status, _, response := t14HTTP(t, "PUT", server.URL+"/v1/lanes/alpha-design", t14OperatorToken,
+		hubLaneWriteRequest{Machine: "machine-b", Pane: "w1:p1"})
+	h.artifactPassMu.Unlock()
+	if status != 201 {
+		t.Fatalf("register: %d %s", status, response)
+	}
+	hubNow = hubNow.Add(2*artifactRolloutRetention + time.Second)
+	h.deliverArtifactRollouts()
+	key := hubArtifactRolloutKey{"rstack", head}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, pending := h.artifactRollouts[key]; !pending {
+		t.Fatal("pending rollout was settled")
+	}
+	if _, seen := h.artifactRolloutSeen[key]; !seen {
+		t.Fatal("pending rollout seen entry was pruned")
+	}
+	if !h.artifactParents[key][parent] {
+		t.Fatal("pending rollout parent entry was pruned")
+	}
+}
+
+func TestArtifactDeliverSettlementDoesNotBlockOnLanesLock(t *testing.T) {
+	h, _, _ := spawnNotifyHubLanes(t, "", "alpha-design")
+	var lanes []string
+	h.artifactNotify = func(event hubJobEventPayload) bool {
+		lanes = append(lanes, event.OwnerLane)
+		return true
+	}
+	hubNow := h.now().UTC()
+	h.now = func() time.Time { return hubNow }
+	head := strings.Repeat("a", 40)
+	lock, err := os.OpenFile(h.reportRelayPath+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lock.Close()
+		t.Fatal(err)
+	}
+	released := false
+	release := func() {
+		if released {
+			return
+		}
+		released = true
+		_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+		_ = lock.Close()
+	}
+	defer release()
+	h.mu.Lock()
+	h.observeArtifactsLocked(&hubNodeRecord{}, []artifactReport{{
+		Artifact:      "rstack",
+		State:         "installed",
+		InstalledHead: head,
+		At:            hubNow,
+	}})
+	h.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		h.deliverArtifactRollouts()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(750 * time.Millisecond):
+		release()
+		t.Fatal("deliverArtifactRollouts blocked on a held lanes lock")
+	}
+	key := hubArtifactRolloutKey{"rstack", head}
+	h.mu.Lock()
+	pending := h.artifactRollouts[key] != nil
+	h.mu.Unlock()
+	if !pending {
+		release()
+		t.Fatal("rollout settled while the lanes lock was held")
+	}
+	if len(lanes) != 1 {
+		release()
+		t.Fatalf("delivered %v, want one attempt", lanes)
+	}
+	release()
+	h.deliverArtifactRollouts()
+	h.mu.Lock()
+	pending = h.artifactRollouts[key] != nil
+	h.mu.Unlock()
+	if pending {
+		t.Fatal("rollout stayed pending after the lanes lock was released")
+	}
+	if len(lanes) != 1 {
+		t.Fatalf("delivered %v after retry, want no duplicate", lanes)
+	}
 }

@@ -32,6 +32,7 @@ type hubArtifactRolloutKey struct {
 type hubArtifactRollout struct {
 	text       string
 	installed  time.Time
+	observed   time.Time // hub clock at first observation; expiry is observed + retention
 	delivered  map[string]bool
 	registered map[string]bool
 }
@@ -72,17 +73,18 @@ func (h *HubServer) observeArtifactsLocked(record *hubNodeRecord, reports []arti
 				h.artifactParents[key][r.Previous] = true
 			}
 			if h.artifactRolloutSeen == nil {
-				h.artifactRolloutSeen = make(map[hubArtifactRolloutKey]bool)
+				h.artifactRolloutSeen = make(map[hubArtifactRolloutKey]time.Time)
 			}
-			if h.artifactRolloutSeen[key] {
+			if _, seen := h.artifactRolloutSeen[key]; seen {
 				continue
 			}
-			h.artifactRolloutSeen[key] = true
-			if h.now().UTC().Before(r.At.Add(artifactRolloutRetention)) {
+			now := h.now().UTC()
+			h.artifactRolloutSeen[key] = now
+			if now.Before(r.At.Add(artifactRolloutRetention)) {
 				if h.artifactRollouts == nil {
 					h.artifactRollouts = make(map[hubArtifactRolloutKey]*hubArtifactRollout)
 				}
-				h.artifactRollouts[key] = &hubArtifactRollout{text: r.Notice, installed: r.At, delivered: map[string]bool{}}
+				h.artifactRollouts[key] = &hubArtifactRollout{text: r.Notice, installed: r.At, observed: now, delivered: map[string]bool{}}
 			}
 		}
 	}
@@ -204,6 +206,20 @@ func (h *HubServer) deliverArtifactRollouts() {
 		return
 	}
 	h.mu.Lock()
+	now := h.now().UTC()
+	// An old head re-reported after its records are pruned is judged by the
+	// hub-clock admission test in observeArtifactsLocked: when r.At is already
+	// past retention on the hub clock it is not re-admitted.
+	for key, observed := range h.artifactRolloutSeen {
+		if now.Sub(observed) <= 2*artifactRolloutRetention {
+			continue
+		}
+		if _, pending := h.artifactRollouts[key]; pending {
+			continue
+		}
+		delete(h.artifactRolloutSeen, key)
+		delete(h.artifactParents, key)
+	}
 	pending := maps.Clone(h.artifactRollouts)
 	h.mu.Unlock()
 	keys := slices.Collect(maps.Keys(pending))
@@ -235,7 +251,8 @@ func (h *HubServer) deliverArtifactRollouts() {
 			} else {
 				// PUT enrolls the lane under this same lock after publishing
 				// the route. Settlement cannot pass a published registration.
-				_ = withLanesFileLock(h.reportRelayPath, settle)
+				// A contended lock leaves the rollout pending for the next pass.
+				_, _ = tryWithLanesFileLock(h.reportRelayPath, settle)
 			}
 		}
 	}
@@ -245,7 +262,7 @@ func (h *HubServer) deliverArtifactRollouts() {
 // a registration during a delivery is included before settling the rollout.
 func (h *HubServer) deliverArtifactRollout(key hubArtifactRolloutKey, rollout *hubArtifactRollout) bool {
 	attempted := make(map[string]bool)
-	expires := rollout.installed.Add(artifactRolloutRetention)
+	expires := rollout.observed.Add(artifactRolloutRetention)
 	for {
 		if h.now().UTC().Before(expires) {
 			for lane := range h.inboxWakeRoutes() {
@@ -316,7 +333,7 @@ func (h *HubServer) enrollArtifactLane(lane string, at time.Time) {
 	}
 	h.mu.Lock()
 	for _, rollout := range h.artifactRollouts {
-		if at.Before(rollout.installed.Add(artifactRolloutRetention)) {
+		if at.Before(rollout.observed.Add(artifactRolloutRetention)) {
 			if rollout.registered == nil {
 				rollout.registered = make(map[string]bool)
 			}
