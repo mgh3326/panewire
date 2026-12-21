@@ -4,8 +4,8 @@ package panewire
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -154,58 +154,230 @@ func TestArtifactRecoveryAcrossSiblingExchange(t *testing.T) {
 	}
 }
 
-func TestArtifactExchangeUnsupportedDefers(t *testing.T) {
+func TestArtifactExchangeUnsupportedFallsBackToRenameOver(t *testing.T) {
 	for _, errno := range []syscall.Errno{syscall.EINVAL, syscall.ENOSYS, syscall.ENOTSUP} {
 		t.Run(errno.Error(), func(t *testing.T) {
 			f := newArtifactFixture(t)
-			f.write(f.origin, "release", "target")
-			intent := f.prepareSwitch(f.commit("target"))
+			now := time.Now()
 			a := f.artifact()
+			a.now = func() time.Time { return now }
+			f.write(f.origin, "release", "target")
+			target := f.commit("target")
 			a.exchangeVersionLinks = func(_, _ string) error { return errno }
 
-			err := a.switchArtifactVersion(intent, intent.Previous, intent.Target)
-			var deferred *artifactSwitchDeferral
-			if !errors.As(err, &deferred) || !errors.Is(err, errno) || !strings.Contains(err.Error(), a.directory()) {
-				t.Fatalf("switch error = %v, want a deferral identifying the filesystem and wrapping %v", err, errno)
+			if r := f.install(target); r.State != "installed" || r.InstalledHead != target {
+				t.Fatalf("fallback install: %+v", r)
 			}
-			if head := a.installedHead(); head != intent.Previous {
-				t.Fatalf("installed head = %q, want %q", head, intent.Previous)
+			if head := a.installedHead(); head != target {
+				t.Fatalf("installed head = %q, want %q", head, target)
 			}
-			if r := f.install(intent.Target); r.State != "refused:busy" || r.InstalledHead != intent.Previous || a.hasArtifactIntent() {
-				t.Fatalf("install with unavailable exchange: %+v, pending=%v", r, a.hasArtifactIntent())
+			if link, err := os.Readlink(a.directory()); err != nil || link != a.version(target) {
+				t.Fatalf("installed link = %q, %v; want %q", link, err, a.version(target))
 			}
-			a.exchangeVersionLinks = nil
-			if r := f.install(intent.Target); r.State != "installed" || r.InstalledHead != intent.Target {
-				t.Fatalf("retry after exchange became available: %+v", r)
+			if _, err := os.Lstat(a.directory() + ".prev"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("rename-over left a displaced sibling: %v", err)
+			}
+			data, err := os.ReadFile(a.artifactExchangePath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var exchange artifactLinkExchange
+			if err := json.Unmarshal(data, &exchange); err != nil {
+				t.Fatal(err)
+			}
+			if exchange.PendingHead != "" || !exchange.SwappedAt.Equal(now) {
+				t.Fatalf("exchange record = %+v, want completed switch at %v", exchange, now)
 			}
 		})
 	}
 }
 
-func TestArtifactDeferralReclaimsUnusedAttemptsAndExports(t *testing.T) {
+func TestArtifactExchangeOtherErrorReturned(t *testing.T) {
 	f := newArtifactFixture(t)
 	f.write(f.origin, "release", "target")
 	intent := f.prepareSwitch(f.commit("target"))
 	a := f.artifact()
-	a.exchangeVersionLinks = func(_, _ string) error { return syscall.EINVAL }
-	for i := range 6 {
-		if err := os.Mkdir(a.version(fmt.Sprintf("%040x", i)), 0700); err != nil {
+	exchangeErr := errors.New("exchange rejected")
+	a.exchangeVersionLinks = func(_, _ string) error { return exchangeErr }
+
+	err := a.switchArtifactVersion(intent, intent.Previous, intent.Target)
+	if !errors.Is(err, exchangeErr) {
+		t.Fatalf("switch error = %v, want wrapping %v", err, exchangeErr)
+	}
+	var deferred *artifactSwitchDeferral
+	if errors.As(err, &deferred) {
+		t.Fatalf("switch error = %v, want a hard error", err)
+	}
+	if head := a.installedHead(); head != intent.Previous {
+		t.Fatalf("installed head = %q, want %q", head, intent.Previous)
+	}
+}
+
+func TestArtifactSiblingTargetMustBeDirectoryOrAbsent(t *testing.T) {
+	t.Run("regular_file_occupied", func(t *testing.T) {
+		f := newArtifactFixture(t)
+		f.write(f.origin, "release", "target")
+		target := f.commit("target")
+		a := f.artifact()
+		intent := f.prepareSwitch(target)
+		if err := removeArtifactVersion(a.version(target)); err != nil {
 			t.Fatal(err)
 		}
-		if r := f.install(intent.Target); r.State != "refused:busy" {
-			t.Fatalf("deferral %d: %+v", i, r)
+		if err := os.WriteFile(a.version(target), []byte("occupied"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(a.version(target), f.clone+".prev"); err != nil {
+			t.Fatal(err)
+		}
+		if r := f.install(target); r.State != "refused:busy" || r.InstalledHead != intent.Previous {
+			t.Fatalf("regular file sibling: %+v", r)
+		}
+		if link, err := os.Readlink(f.clone + ".prev"); err != nil || link != a.version(target) {
+			t.Fatalf("occupied sibling changed: %q, %v", link, err)
+		}
+	})
+	t.Run("symlink_occupied", func(t *testing.T) {
+		f := newArtifactFixture(t)
+		f.write(f.origin, "release", "target")
+		target := f.commit("target")
+		a := f.artifact()
+		intent := f.prepareSwitch(target)
+		other := filepath.Join(a.store, "other-export")
+		if err := os.Mkdir(other, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := removeArtifactVersion(a.version(target)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(other, a.version(target)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(a.version(target), f.clone+".prev"); err != nil {
+			t.Fatal(err)
+		}
+		if r := f.install(target); r.State != "refused:busy" || r.InstalledHead != intent.Previous {
+			t.Fatalf("symlink sibling target: %+v", r)
+		}
+	})
+	t.Run("missing_target_accepted", func(t *testing.T) {
+		f := newArtifactFixture(t)
+		f.write(f.origin, "release", "target")
+		target := f.commit("target")
+		a := f.artifact()
+		f.prepareSwitch(target)
+		if err := removeArtifactVersion(a.version(target)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(a.version(target), f.clone+".prev"); err != nil {
+			t.Fatal(err)
+		}
+		if r := f.install(target); r.State != "installed" || r.InstalledHead != target {
+			t.Fatalf("dangling managed sibling: %+v", r)
+		}
+		if sibling := a.displacedArtifactHead(); sibling != f.previous {
+			t.Fatalf("displaced head = %q, want %q", sibling, f.previous)
+		}
+	})
+	t.Run("directory_target_accepted", func(t *testing.T) {
+		f := newArtifactFixture(t)
+		f.write(f.origin, "release", "target")
+		target := f.commit("target")
+		a := f.artifact()
+		f.prepareSwitch(target)
+		if err := os.Symlink(a.version(target), f.clone+".prev"); err != nil {
+			t.Fatal(err)
+		}
+		if r := f.install(target); r.State != "installed" || r.InstalledHead != target {
+			t.Fatalf("directory sibling target: %+v", r)
+		}
+		if sibling := a.displacedArtifactHead(); sibling != f.previous {
+			t.Fatalf("displaced head = %q, want %q", sibling, f.previous)
+		}
+	})
+}
+
+func TestArtifactDeferredCleanupRetriesAfterRemovalFailure(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	intent := f.prepareSwitch(target)
+	intent.Attempt = "deferred-retry"
+	a := f.artifact()
+	output, err := a.makeArtifactOutputDir(intent, "target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.makeArtifactOutputDir(intent, "rollback"); err != nil {
+		t.Fatal(err)
+	}
+	blocker := filepath.Join(output, "blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.saveIntent(intent)
+
+	a.cleanDeferredArtifactInstall(intent, artifactReport{Artifact: "rstack", InstalledHead: a.installedHead()})
+	if !a.hasArtifactIntent() {
+		t.Fatal("deferred cleanup cleared intent despite removal failure")
+	}
+	if info, err := os.Lstat(output); err != nil || !info.IsDir() {
+		t.Fatalf("deferred output removed despite failure: %v", err)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+
+	f.client = f.restarted()
+	f.client.recoverArtifactInstalls(t.Context())
+	a = f.artifact()
+	if a.hasArtifactIntent() {
+		t.Fatal("recovery did not clear intent after removals succeeded")
+	}
+	attempt := filepath.Join(a.store, "attempts", intent.Attempt)
+	for _, path := range []string{output, filepath.Join(attempt, "rollback"), attempt} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("attempt path %q remains: %v", path, err)
 		}
 	}
-	attempts, err := os.ReadDir(filepath.Join(a.store, "attempts"))
-	if err != nil || len(attempts) != 0 {
-		t.Fatalf("unused attempts: %v, %v", attempts, err)
+	if entries, err := os.ReadDir(filepath.Join(a.store, "attempts")); err != nil || len(entries) != 0 {
+		t.Fatalf("attempts directory entries = %v, %v", entries, err)
 	}
-	versions, err := os.ReadDir(filepath.Join(a.store, "versions"))
-	if err != nil || len(versions) > 4 {
-		t.Fatalf("retained versions: %v, %v", versions, err)
+}
+
+func TestArtifactPreparedRecoveryRemovesAttemptDirectories(t *testing.T) {
+	f := newArtifactFixture(t)
+	f.write(f.origin, "release", "target")
+	target := f.commit("target")
+	intent := f.prepareSwitch(target)
+	intent.Attempt = "prepared-recovery"
+	a := f.artifact()
+	output, err := a.makeArtifactOutputDir(intent, "target")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if live, sibling := a.installedHead(), a.artifactHeadAt(f.clone+".prev"); live != intent.Previous || sibling != intent.Target {
-		t.Fatalf("after deferrals: live=%q sibling=%q", live, sibling)
+	rollback, err := a.makeArtifactOutputDir(intent, "rollback")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.saveIntent(intent)
+
+	f.client = f.restarted()
+	f.client.recoverArtifactInstalls(t.Context())
+	a = f.artifact()
+	if a.hasArtifactIntent() {
+		t.Fatal("prepared recovery did not clear intent")
+	}
+	attempt := filepath.Join(a.store, "attempts", intent.Attempt)
+	for _, path := range []string{output, rollback, attempt} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("attempt path %q remains: %v", path, err)
+		}
+	}
+	if entries, err := os.ReadDir(filepath.Join(a.store, "attempts")); err != nil || len(entries) != 0 {
+		t.Fatalf("attempts directory entries = %v, %v", entries, err)
+	}
+	if head := a.installedHead(); head != intent.Previous {
+		t.Fatalf("installed head = %q, want %q", head, intent.Previous)
 	}
 }
 

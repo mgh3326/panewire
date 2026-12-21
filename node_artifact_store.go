@@ -296,13 +296,26 @@ func (a *nodeArtifact) install(ctx context.Context, target string, r artifactRep
 	return a.finishInstall(ctx, intent, r, "installed")
 }
 
-func (a *nodeArtifact) cleanDeferredArtifactInstall(intent artifactInstallIntent, r artifactReport) {
-	// No hook ran. Remove only this attempt's empty output directories.
+func (a *nodeArtifact) removeEmptyArtifactAttempt(intent artifactInstallIntent) error {
 	attempt := filepath.Join(a.store, "attempts", intent.Attempt)
+	var errs []error
 	for _, path := range []string{filepath.Join(attempt, "target"), filepath.Join(attempt, "rollback"), attempt} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			slog.Warn("deferred artifact output cleanup failed", "artifact", r.Artifact, "error", err)
+			errs = append(errs, err)
 		}
+	}
+	attempts := filepath.Join(a.store, "attempts")
+	if err := syncArtifactDirectory(attempts); err != nil && !errors.Is(err, os.ErrNotExist) {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func (a *nodeArtifact) cleanDeferredArtifactInstall(intent artifactInstallIntent, r artifactReport) {
+	// No hook ran. Remove only this attempt's empty output directories.
+	if err := a.removeEmptyArtifactAttempt(intent); err != nil {
+		slog.Warn("deferred artifact output cleanup failed", "artifact", r.Artifact, "error", err)
+		return
 	}
 	completed := a.completedArtifactReport(r.Artifact, r.InstalledHead)
 	if err := a.retainArtifactVersions(r.InstalledHead, completed.retainedPredecessor()); err != nil {
