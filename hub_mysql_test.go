@@ -9,6 +9,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -580,15 +583,52 @@ func TestMySQLStoredKeyHashesAKeyThatDoesNotFit(t *testing.T) {
 	}
 }
 
-func TestHubMySQLLoggablePoolAction(t *testing.T) {
-	const plain = "hand-over held until the pane is idle"
+func TestHubMySQLLoggableRedactsRowDecodeError(t *testing.T) {
+	const sentinel = "sensitive-cell-bytes-9554"
+	decodeErr := &strconv.NumError{Func: "ParseInt", Num: sentinel, Err: strconv.ErrSyntax}
+	if !strings.Contains(decodeErr.Error(), sentinel) {
+		t.Fatalf("fixture error does not quote the cell: %q", decodeErr)
+	}
+	hub := &HubServer{
+		now:   time.Now,
+		inbox: &hubInbox{store: newLaneInboxStore(sql.OpenDB(rowDecodeDriver{err: decodeErr}), dialectMySQL)},
+	}
+	t.Cleanup(func() { _ = hub.inbox.store.close() })
+	logs := captureHubLog(hub)
+	hub.reconcilePoolActions(t.Context())
+	text := logs.String()
+	if strings.Contains(text, sentinel) {
+		t.Fatalf("logs contain the quoted cell value: %s", text)
+	}
+	const want = "hub database pool actions failed (*strconv.NumError)"
+	seen := map[string]bool{}
+	for _, raw := range strings.Split(strings.TrimSpace(text), "\n") {
+		var line map[string]any
+		if err := json.Unmarshal([]byte(raw), &line); err != nil {
+			t.Fatalf("log line %q: %v", raw, err)
+		}
+		msg, _ := line["msg"].(string)
+		if msg != "hub loop silent error; retrying" && msg != "pool actions unavailable" {
+			t.Fatalf("unexpected log line: %s", raw)
+		}
+		if line["error"] != want {
+			t.Fatalf("%s error = %v, want %q", msg, line["error"], want)
+		}
+		seen[msg] = true
+	}
+	if !seen["hub loop silent error; retrying"] || !seen["pool actions unavailable"] {
+		t.Fatalf("reconciler logs = %s, want both warnings", text)
+	}
+}
+
+func TestHubMySQLLoggableRedactsServerError(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
 		want string
 	}{
-		{"reconcile", errors.New(plain), plain},
-		{"driver", fmt.Errorf("wrapped query body: %w", &mysql.MySQLError{Number: 1064, Message: "sensitive query body"}), "hub database pool action failed: MySQL error 1064"},
+		{"server", &mysql.MySQLError{Number: 1064, Message: "sensitive query body"}, "hub database pool action failed: MySQL error 1064"},
+		{"wrapped server", fmt.Errorf("wrapped query body: %w", &mysql.MySQLError{Number: 1064, Message: "sensitive query body"}), "hub database pool action failed: MySQL error 1064"},
 		{"network", &net.OpError{Op: "read", Err: errors.New("sensitive server address")}, "hub database pool action failed (*net.OpError)"},
 		{"invalid connection", fmt.Errorf("sensitive connection detail: %w", mysql.ErrInvalidConn), "hub database pool action failed (*fmt.wrapError)"},
 	} {
@@ -602,3 +642,57 @@ func TestHubMySQLLoggablePoolAction(t *testing.T) {
 		})
 	}
 }
+
+func TestHubMySQLLoggablePrintsMarkedPoolActionDiagnostic(t *testing.T) {
+	const text = "hand-over held until the pane is idle"
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	logger.Warn("pool action pending", "error", (mysqlDialect{}).loggable("pool action", hubPrintableDiagnostic{msg: text}))
+	if got := logs.String(); !strings.Contains(got, "error="+strconv.Quote(text)) {
+		t.Fatalf("warning = %q, want the marked diagnostic %q", got, text)
+	}
+	if got := (mysqlDialect{}).loggable("pool action", errors.New(text)).Error(); strings.Contains(got, text) || got != "hub database pool action failed (*errors.errorString)" {
+		t.Fatalf("unmarked plain error = %q, want it redacted", got)
+	}
+}
+
+func TestHubMySQLLoggableKeepsJoinedDatabaseFailure(t *testing.T) {
+	err := errors.Join(
+		hubPrintableDiagnostic{msg: "hand-over held until the pane is idle"},
+		&mysql.MySQLError{Number: 1064, Message: "sensitive query body"},
+	)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	logger.Warn("pool action pending", "error", (mysqlDialect{}).loggable("pool action", err))
+	const want = "hub database pool action failed: MySQL error 1064"
+	if got := logs.String(); strings.Contains(got, "sensitive") || strings.Contains(got, "hand-over held until the pane is idle") || !strings.Contains(got, "error="+strconv.Quote(want)) {
+		t.Fatalf("warning = %q, want error %q", got, want)
+	}
+}
+
+// rowDecodeDriver is a database/sql driver whose query returns rows that fail
+// on Next with err, as go-sql-driver/mysql does when a cell does not parse.
+type rowDecodeDriver struct{ err error }
+
+func (d rowDecodeDriver) Connect(context.Context) (driver.Conn, error) { return rowDecodeConn(d), nil }
+func (d rowDecodeDriver) Driver() driver.Driver                        { return d }
+func (d rowDecodeDriver) Open(string) (driver.Conn, error)             { return rowDecodeConn(d), nil }
+
+type rowDecodeConn struct{ err error }
+
+func (rowDecodeConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("prepare not used") }
+func (rowDecodeConn) Close() error                        { return nil }
+func (rowDecodeConn) Begin() (driver.Tx, error)           { return nil, errors.New("begin not used") }
+func (c rowDecodeConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	return rowDecodeRows{err: c.err}, nil
+}
+
+var _ driver.QueryerContext = rowDecodeConn{}
+
+type rowDecodeRows struct{ err error }
+
+func (rowDecodeRows) Columns() []string {
+	return []string{"id", "job", "node", "epoch", "phase", "data"}
+}
+func (rowDecodeRows) Close() error                { return nil }
+func (r rowDecodeRows) Next([]driver.Value) error { return r.err }

@@ -1063,7 +1063,7 @@ func (h *HubServer) handoverBeforeClose(ctx context.Context, action *poolAction)
 	case !quotaPaneStopped(probe.row.AgentStatus, handover.StopSeq != nil):
 		// A pane blocked on the limit dialog is the stop itself, and is closed
 		// only for a stop with its sequence: the node's close is fenced to it.
-		return false, errors.New("hand-over held until the pane is idle")
+		return false, hubPrintableDiagnostic{msg: "hand-over held until the pane is idle"}
 	}
 	return true, nil
 }

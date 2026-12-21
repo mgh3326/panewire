@@ -153,8 +153,9 @@ func (h *HubServer) reconcilePoolActions(ctx context.Context) {
 	started := h.now().UTC()
 	actions, err := h.inbox.store.activePoolActions(ctx)
 	if err != nil {
-		h.loopNoteSilentError(loopPoolActions, "hub_pool_action.go:activePoolActions", err)
-		h.logger.Warn("pool actions unavailable", "error", h.inbox.store.loggable("pool actions", err))
+		redacted := h.inbox.store.loggable("pool actions", err)
+		h.loopNoteSilentError(loopPoolActions, "hub_pool_action.go:activePoolActions", redacted)
+		h.logger.Warn("pool actions unavailable", "error", redacted)
 		return
 	}
 	h.loopClearSilent("hub_pool_action.go:activePoolActions")
