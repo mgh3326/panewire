@@ -619,7 +619,11 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 			record, exists, err := app.ExistingJob(readCtx, event.JobID)
 			cancel()
 			if err == nil && exists && record["state"] == "lost" && record["end_reason"] == endReason {
-				lost, reason = true, nodeJobMarkLostLost
+				owner, _, ownerErr := fleet.JobOwnerFromRecord(record)
+				grant := fleet.JobOwner{Node: spawnHolderHost(holder), Epoch: epoch}
+				if ownerErr == nil && (owner.Node == "" || owner == grant) {
+					lost, reason = true, nodeJobMarkLostLost
+				}
 			}
 		}
 		if !lost {

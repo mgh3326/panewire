@@ -165,7 +165,7 @@ func TestPoolHandoverWithdrawnClosedPredecessorSettlesBeforeRefusal_T9656(t *tes
 				if err == nil {
 					t.Fatal("withdrawal retired despite the failed predecessor end")
 				}
-				t9656AssertPhase(t, h, job, poolActionSettled)
+				t9656AssertPhase(t, h, job, poolActionPending)
 				if owns, _ := h.inbox.store.poolActionOwns(t.Context(), job); owns != action.ID {
 					t.Fatalf("the job fence=%q, want %s", owns, action.ID)
 				}
@@ -199,11 +199,15 @@ func TestPoolHandoverWithdrawnClosedPredecessorSettlesBeforeRefusal_T9656(t *tes
 }
 
 func TestQuotaReplaceImplementerLostReplyContinuesFromCommittedMark_T9656(t *testing.T) {
-	for _, state := range []string{"committed", "other reason", "unreadable"} {
+	for _, state := range []string{"committed", "matching owner", "moved owner", "moved epoch", "other reason", "unreadable"} {
 		t.Run(state, func(t *testing.T) {
 			const job, next = "mwr-9656-p1", "mwr-9656-p1-q1"
 			f := newQuotaReplaceFixture(t, "implementer", job)
 			h := f.hub
+			committed := state == "committed" || state == "matching owner"
+			if strings.HasPrefix(state, "moved ") {
+				h.quotaWait = 250 * time.Millisecond
+			}
 			routes := loadReportRelayRoutes(h.reportRelayPath)
 			t9640Seed(f, job, "machine-a", roleHeldPane)
 			t9640Seed(f, next, "machine-b", "w9:p1")
@@ -232,6 +236,15 @@ func TestQuotaReplaceImplementerLostReplyContinuesFromCommittedMark_T9656(t *tes
 				if attempt == 0 {
 					f.jobs.records[job]["state"] = "lost"
 					f.jobs.records[job]["end_reason"] = args.EndReason
+					if state == "matching owner" || strings.HasPrefix(state, "moved ") {
+						f.jobs.records[job]["owner_node"], f.jobs.records[job]["owner_epoch"] = "machine-a", 1
+						if state == "moved owner" {
+							f.jobs.records[job]["owner_node"] = "machine-b"
+						}
+						if state == "moved epoch" {
+							f.jobs.records[job]["owner_epoch"] = 2
+						}
+					}
 					if state == "other reason" {
 						f.jobs.records[job]["end_reason"] = fleet.QuotaStopEndReason("claude", time.Time{}, "handed_over_to", next+"0")
 					}
@@ -242,7 +255,7 @@ func TestQuotaReplaceImplementerLostReplyContinuesFromCommittedMark_T9656(t *tes
 				f.jobs.mu.Unlock()
 				nodeCommandReplyTo(t, f.node, command, map[string]any{"error": "mark_lost_failed"})
 			}
-			if state == "committed" {
+			if committed {
 				eventually(t, 2*time.Second, "the successor to be claimed after the committed mark", func() bool {
 					return len(spawnOperations(t, h, next)) == 1
 				})
@@ -251,7 +264,7 @@ func TestQuotaReplaceImplementerLostReplyContinuesFromCommittedMark_T9656(t *tes
 			select {
 			case got := <-done:
 				want := result{acked: true}
-				if state == "committed" {
+				if committed {
 					want = result{next, true, true}
 				}
 				if got != want {
@@ -262,8 +275,8 @@ func TestQuotaReplaceImplementerLostReplyContinuesFromCommittedMark_T9656(t *tes
 			}
 			t9640AssertLive(t, h, next)
 			t9656AssertRoutes(t, h, routes)
-			t9656AssertAssignment(t, h, job, "machine-a", 1, state == "committed")
-			if state != "committed" {
+			t9656AssertAssignment(t, h, job, "machine-a", 1, committed)
+			if !committed {
 				t9640AssertLive(t, h, job)
 				if ids := spawnOperations(t, h, next); len(ids) != 0 {
 					t.Fatalf("successor claimed without the committed mark: %v", ids)
@@ -307,6 +320,14 @@ func TestPoolHandoverClosedPredecessorFences_T9656(t *testing.T) {
 			}
 			h.reconcilePoolActions(t.Context())
 			t9656AssertAssignment(t, h, job, node, epoch, false)
+			if strings.HasPrefix(fence, "durable owner") {
+				if role := taskRoleOf(t, h, action.Data.SpawnRequest); role != "42:implementer" {
+					t.Fatalf("moved predecessor role=%q, want 42:implementer", role)
+				}
+				if ids := spawnOperations(t, h, action.Data.Handover.Job); len(ids) != 0 {
+					t.Fatalf("moved predecessor gained a new successor: %v", ids)
+				}
+			}
 			switch fence {
 			case "durable owner without row":
 				if rows := h.ownJobs("parent"); len(rows) != 0 {
@@ -324,5 +345,79 @@ func TestPoolHandoverClosedPredecessorFences_T9656(t *testing.T) {
 				t9640AssertLive(t, h, job)
 			}
 		})
+	}
+}
+
+func TestPoolHandoverClosedPredecessorReconcilesProvenObsoleteTransfer_T9656(t *testing.T) {
+	const job = "ft9656-transfer"
+	f, action := t9656SettledHandover(t, job)
+	h := f.hub
+	intent := hubOwnerTransfer{Job: job, From: action.Node, To: "offline-node", Epoch: action.Epoch}
+	if err := h.saveOwnerTransfer(intent); err != nil {
+		t.Fatal(err)
+	}
+
+	// A legacy record without an owner cannot disprove the open transfer.
+	h.reconcilePoolActions(t.Context())
+	t9656AssertAssignment(t, h, job, action.Node, action.Epoch, false)
+	t9656AssertPhase(t, h, job, poolActionSettled)
+	if found, err := h.hasOwnerTransfer(intent); err != nil || !found {
+		t.Fatalf("unresolved transfer was cleared: found=%v err=%v", found, err)
+	}
+
+	// HK now proves the close's owner ended the job. The destination never
+	// connects and cannot be relied on to recover this obsolete intent.
+	f.jobs.mu.Lock()
+	f.jobs.records[job]["owner_node"], f.jobs.records[job]["owner_epoch"] = action.Node, action.Epoch
+	f.jobs.mu.Unlock()
+	h.reconcilePoolActions(t.Context())
+	t9656AssertAssignment(t, h, job, action.Node, action.Epoch, true)
+	t9640AssertEnded(t, h, job)
+	if found, err := h.hasOwnerTransfer(intent); err != nil || found {
+		t.Fatalf("obsolete transfer remained: found=%v err=%v", found, err)
+	}
+	if ids := spawnOperations(t, h, action.Data.Handover.Job); len(ids) != 1 {
+		t.Fatalf("successor claims=%v, want one", ids)
+	}
+}
+
+func TestPoolHandoverClosedPredecessorRestoresSpawnOwner_T9656(t *testing.T) {
+	const job = "mwr-9656-owner-p1"
+	f, action := t9656SettledHandover(t, job)
+	if action.Data.Owner != "mergewake" || f.holder.Owner != "parent" {
+		t.Fatalf("notice owner=%q spawn owner=%q, want distinct lanes", action.Data.Owner, f.holder.Owner)
+	}
+	restartPoolActionHub(t, f)
+	f.hub.reconcilePoolActions(t.Context())
+	t9640AssertEnded(t, f.hub, job)
+	if rows := f.hub.ownJobs("mergewake"); len(rows) != 0 {
+		t.Fatalf("notice lane listed predecessor as its own: %+v", rows)
+	}
+}
+
+func TestPoolHandoverDurableMoveKeepsAClaimedSuccessor_T9656(t *testing.T) {
+	const job = "ft9656-durable-move"
+	f, action := t9656SettledHandover(t, job)
+	h := f.hub
+	successor := action.Data.Handover
+	if _, _, err := h.inbox.store.claimHandoverSuccessor(t.Context(), successor.Successor, successor.Job, action.Data.Owner, action.Data.SpawnRequest, job, h.now()); err != nil {
+		t.Fatal(err)
+	}
+	// The claim landed before Submitted was saved. Only the on-disk
+	// assignment shows the owner's move after the hub restarted.
+	restartPoolActionHub(t, f)
+	h = f.hub
+	t9656SaveAssignment(t, h, job, "machine-b", action.Epoch+1)
+	h.reconcilePoolActions(t.Context())
+	t9656AssertPhase(t, h, job, poolActionSettled)
+	if saved := readOnlyPoolAction(t, h); !saved.Data.Handover.Submitted {
+		t.Fatal("the moved hand-over did not resume tracking the existing claim")
+	}
+	placeSuccessor(t, f, successor.Job)
+	h.reconcilePoolActions(t.Context())
+	t9656AssertPhase(t, h, job, poolActionDone)
+	t9656AssertAssignment(t, h, job, "machine-b", action.Epoch+1, false)
+	if lines := ownerLines(t, h, "pool-handover:"); len(lines) != 1 || !strings.Contains(lines[0], "handed "+job+" over to "+successor.Job) {
+		t.Fatalf("owner notices=%q, want the claimed successor's outcome", lines)
 	}
 }

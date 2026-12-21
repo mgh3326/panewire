@@ -569,6 +569,9 @@ func (h *HubServer) reconcileWithdrawnPoolAction(ctx context.Context, action poo
 	if err := h.noticeWithdrawnHandover(ctx, action); err != nil {
 		return err
 	}
+	if action.Data.WithdrawnLossProven {
+		return h.finishPoolAction(ctx, action)
+	}
 	ref := nodeCloseOpRefArgs{RequestID: action.ID, Job: action.Job}
 	missingAsked := h.nodeHasCapability(action.Node, hubCapabilityCloseMissing)
 	if missingAsked {
@@ -586,9 +589,9 @@ func (h *HubServer) reconcileWithdrawnPoolAction(ctx context.Context, action poo
 		if err != nil || !exists || ownerErr != nil || moved || record["state"] != "lost" || record["end_reason"] != action.Data.EndReason {
 			return h.refusePoolAction(ctx, action)
 		}
-		// Persist the matching close proof before settling. A failed owner
-		// write can replay this withdrawal without another node reply.
-		action.Phase = poolActionSettled
+		// Keep the withdrawn phase so an older hub still dispatches the
+		// withdrawal path. The proof lets this hub retry the assignment write.
+		action.Data.WithdrawnLossProven = true
 		if err := h.inbox.store.savePoolAction(ctx, action, h.now().UTC()); err != nil {
 			return err
 		}
@@ -793,6 +796,63 @@ func (h *HubServer) saveFinalPoolAction(ctx context.Context, action poolAction, 
 	return nil
 }
 
+// finishMovedHandover tracks a successor whose claim landed before the
+// predecessor moved. The caller holds the predecessor's pool-action lock.
+func (h *HubServer) finishMovedHandover(ctx context.Context, action poolAction, durableMove bool) error {
+	// Reassignment is fenced while the row is active, so this is a move
+	// the fence did not see. A successor already claimed (even when the
+	// flag was not yet saved) is tracked to its own outcome; one never
+	// claimed is not placed beside the moved job, and the row ends
+	// handover_failed with the owner's notice (hk 4633).
+	handover := action.Data.Handover
+	if handover != nil && handover.Outcome == "" && !handover.Submitted {
+		if _, err := h.inbox.store.spawnTask(ctx, handover.Successor.RequestID); err == nil {
+			handover.Submitted = true
+			if err := h.inbox.store.savePoolAction(ctx, action, h.now().UTC()); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		} else if durableMove {
+			// This action never claimed a successor. A durable move retires
+			// the action while the new owner keeps the predecessor's role.
+			return h.finishMovedPoolAction(ctx, action)
+		} else {
+			handover.Outcome, handover.Reason = handoverFailed, "old job moved to another owner"
+		}
+	}
+	return h.finishHandover(ctx, action, "lost", action.Data.EndReason)
+}
+
+func (h *HubServer) finishMovedPoolAction(ctx context.Context, action poolAction) error {
+	action.Phase = poolActionDone
+	if err := h.inbox.store.savePoolAction(ctx, action, h.now().UTC()); err != nil {
+		return err
+	}
+	h.poolActionObserved.Delete(action.ID)
+	h.loopNoteDone(loopPoolActions, action.ID)
+	return nil
+}
+
+// poolPredecessorOwnerLane restores the stored spawn owner. The pool action's
+// notice recipient can be a different lane.
+func (h *HubServer) poolPredecessorOwnerLane(ctx context.Context, job, request string, record map[string]any) (string, error) {
+	spawn, err := h.inbox.store.spawnTask(ctx, request)
+	switch {
+	case err == nil:
+		if spawn.Job == job && validLaneReference(spawn.Owner) {
+			return spawn.Owner, nil
+		}
+	case !errors.Is(err, sql.ErrNoRows):
+		return "", err
+	}
+	lane, _ := record["owner_lane"].(string)
+	if validLaneReference(lane) {
+		return lane, nil
+	}
+	return "", nil
+}
+
 func (h *HubServer) finishPoolAction(ctx context.Context, action poolAction) error {
 	unlock, err := h.poolActionLocks.lock(ctx, action.Job)
 	if err != nil {
@@ -804,7 +864,7 @@ func (h *HubServer) finishPoolAction(ctx context.Context, action poolAction) err
 	}
 	closed := hubClosedAssignment{job: action.Job, node: action.Node, epoch: action.Epoch}
 	if action.Data.Withdrawn {
-		if _, err := h.settlePredecessor(closed, &action.Data); err != nil {
+		if _, err := h.settlePredecessor(ctx, closed, &action.Data, nil); err != nil {
 			return err
 		}
 		return h.refusePoolAction(ctx, action)
@@ -814,36 +874,12 @@ func (h *HubServer) finishPoolAction(ctx context.Context, action poolAction) err
 	moved := job != nil && (job.Node != action.Node || job.Epoch != action.Epoch)
 	h.mu.Unlock()
 	if moved && action.Data.Kind == poolActionKindHandover {
-		// Reassignment is fenced while the row is active, so this is a move
-		// the fence did not see. A successor already claimed (even when the
-		// flag was not yet saved) is tracked to its own outcome; one never
-		// claimed is not placed beside the moved job, and the row ends
-		// handover_failed with the owner's notice (hk 4633).
-		handover := action.Data.Handover
-		if handover != nil && handover.Outcome == "" && !handover.Submitted {
-			if _, err := h.inbox.store.spawnTask(ctx, handover.Successor.RequestID); err == nil {
-				handover.Submitted = true
-				if err := h.inbox.store.savePoolAction(ctx, action, h.now().UTC()); err != nil {
-					return err
-				}
-			} else if !errors.Is(err, sql.ErrNoRows) {
-				return err
-			} else {
-				handover.Outcome, handover.Reason = handoverFailed, "old job moved to another owner"
-			}
-		}
-		return h.finishHandover(ctx, action, "lost", action.Data.EndReason)
+		return h.finishMovedHandover(ctx, action, false)
 	}
 	if moved {
 		// Settlement permits reassignment. Once another owner has the job,
 		// this old action must not release its role or announce its end.
-		action.Phase = poolActionDone
-		if err := h.inbox.store.savePoolAction(ctx, action, h.now().UTC()); err != nil {
-			return err
-		}
-		h.poolActionObserved.Delete(action.ID)
-		h.loopNoteDone(loopPoolActions, action.ID)
-		return nil
+		return h.finishMovedPoolAction(ctx, action)
 	}
 	app, err := h.newSpawnApp(io.Discard, io.Discard)
 	if err != nil {
@@ -864,19 +900,16 @@ func (h *HubServer) finishPoolAction(ctx context.Context, action poolAction) err
 	if !moved && action.Data.Kind == poolActionKindHandover && state == "lost" && reason == action.Data.EndReason {
 		// The action remains replayable until the assignment and hub record
 		// have ended, including when the close predates this hub process.
-		moved, err = h.settlePredecessor(closed, &action.Data)
+		assignmentMoved, err := h.settlePredecessor(ctx, closed, &action.Data, record)
 		if err != nil {
 			return err
 		}
+		if assignmentMoved {
+			return h.finishMovedHandover(ctx, action, true)
+		}
 	}
 	if moved {
-		action.Phase = poolActionDone
-		if err := h.inbox.store.savePoolAction(ctx, action, h.now().UTC()); err != nil {
-			return err
-		}
-		h.poolActionObserved.Delete(action.ID)
-		h.loopNoteDone(loopPoolActions, action.ID)
-		return nil
+		return h.finishMovedPoolAction(ctx, action)
 	}
 	if !hkTerminalState(state) {
 		return errors.New("terminal job record unavailable")

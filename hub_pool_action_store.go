@@ -63,6 +63,9 @@ type poolActionData struct {
 	// the same row update as the outcome, never after it, and a withdrawn row is
 	// never offered a close or a retry (reconcileWithdrawnPoolAction).
 	Withdrawn bool `json:",omitempty"`
+	// WithdrawnLossProven records a settled close and its matching HK loss.
+	// The withdrawn row stays pending until the assignment end is durable.
+	WithdrawnLossProven bool `json:",omitempty"`
 }
 
 // retryPoolAction atomically keeps the uncertain request fenced and records
