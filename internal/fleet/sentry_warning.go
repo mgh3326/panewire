@@ -3,6 +3,7 @@ package fleet
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -75,10 +76,13 @@ var sentryWarningBoundWrite = durable.ReplaceFileAtomically
 // takes the sibling exclusive lock so concurrent processes read-modify-write
 // the state one at a time. The lock wait is bounded by wall time; a lock that
 // cannot be taken within the wait refuses the send, because a lost warning is
-// acceptable and a flood is not. An unreadable, corrupt or invalid state file
-// is treated as empty and rewritten, so delivery fails open. When the App has
-// no local state directory (a.stateDir() is empty), nothing can be persisted:
-// the warning is sent unbounded, as it was before the bound existed.
+// acceptable and a flood is not. A lock file that cannot be opened or created
+// (read-only or inaccessible state dir) fails open: the warning is sent
+// unbounded, like an empty StateDir. An unreadable, corrupt or invalid state
+// file (including one with more than sentrybound.MaxKeys keys) is treated as
+// empty and rewritten, so delivery fails open. When the App has no local state
+// directory (a.stateDir() is empty), nothing can be persisted: the warning is
+// sent unbounded, as it was before the bound existed.
 func (a *App) sentryWarningAllowed(key string) (send bool, heldBack int) {
 	dir := a.stateDir()
 	if dir == "" {
@@ -91,7 +95,10 @@ func (a *App) sentryWarningAllowed(key string) (send bool, heldBack int) {
 	defer cancel()
 	release, err := filelock.Acquire(ctx, filepath.Join(dir, sentryWarningBoundLockFile))
 	if err != nil {
-		return false, 0
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return false, 0
+		}
+		return true, 0
 	}
 	defer release()
 
@@ -120,8 +127,12 @@ func (a *App) sentryWarningAllowed(key string) (send bool, heldBack int) {
 }
 
 // sentryWarningBoundStateValid rejects decoded entries that would panic
-// Decide, such as a JSON null in the keys map.
+// Decide, such as a JSON null in the keys map, and a map larger than the
+// persisted key cap.
 func sentryWarningBoundStateValid(state sentrybound.State) bool {
+	if len(state.Keys) > sentrybound.MaxKeys {
+		return false
+	}
 	for _, entry := range state.Keys {
 		if entry == nil {
 			return false
