@@ -76,6 +76,9 @@ type Config struct {
 	// afterRead is a test seam called after terminal.Read returns while the
 	// reader holds the hand-off mutex; nil in production.
 	afterRead func()
+	// beforeExpireDrain is a test seam called while the timeout branch holds
+	// the hand-off lock, before it snapshots the chunks; nil in production.
+	beforeExpireDrain func()
 }
 
 func (c Config) now() time.Time {

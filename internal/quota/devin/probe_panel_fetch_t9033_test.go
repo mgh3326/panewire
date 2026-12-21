@@ -2,6 +2,7 @@ package devin
 
 import (
 	"io"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -212,6 +213,9 @@ type continuousTerminal struct {
 	late      [][]byte
 	lateReady chan struct{}
 	produced  atomic.Int64
+	lateReads atomic.Int64
+	lateOnce  sync.Once
+	firstLate chan struct{}
 }
 
 func newContinuousTerminal(script func(string, *continuousTerminal)) *continuousTerminal {
@@ -220,6 +224,7 @@ func newContinuousTerminal(script func(string, *continuousTerminal)) *continuous
 		closed:    make(chan struct{}),
 		script:    script,
 		lateReady: make(chan struct{}, 1),
+		firstLate: make(chan struct{}),
 	}
 }
 
@@ -255,6 +260,8 @@ func (f *continuousTerminal) takeLate() []byte {
 func (f *continuousTerminal) Read(p []byte) (int, error) {
 	for {
 		if chunk := f.takeLate(); chunk != nil {
+			f.lateReads.Add(1)
+			f.lateOnce.Do(func() { close(f.firstLate) })
 			return copy(p, chunk), nil
 		}
 		select {
@@ -284,51 +291,68 @@ func (f *continuousTerminal) Close() error {
 }
 
 // The writer keeps producing after expiry independently of drive and of the
-// probe's tick receives. The post-expiry panel is produced but must not join
-// the reading, and the time from expiry to return is measured on the live
-// clock, not on ticks the probe happens to receive.
+// probe's tick receives. A late panel reaches the reader's hand-off while the
+// timeout branch holds the lock; it is excluded from the cutoff reading, and
+// the time from expiry to return is measured on the live clock, not on ticks
+// the probe happens to receive.
 func TestProbeTimeoutIsBoundedWithContinuousOutput(t *testing.T) {
-	const postExpiryChunks = 16
 	clock := newLiveClock()
-	held := make(chan struct{})
-	release := make(chan struct{})
-	produced := make(chan struct{})
+	var term *continuousTerminal
+	var startOnce sync.Once
+	stopOutput := make(chan struct{})
+	startProducer := make(chan struct{})
+	producerDone := make(chan struct{})
+	defer func() {
+		close(stopOutput)
+		startOnce.Do(func() { close(startProducer) })
+		<-producerDone
+	}()
+	go func() {
+		defer close(producerDone)
+		<-startProducer
+		for {
+			select {
+			case <-stopOutput:
+				return
+			default:
+			}
+			term.produce([]byte(usagePanel))
+			runtime.Gosched()
+		}
+	}()
+	markerRead := make(chan struct{})
 	enterSeen := make(chan struct{})
 	var enterOnce sync.Once
 	var reads int
 	var expiryAt time.Time
-	var term *continuousTerminal
 	term = newContinuousTerminal(func(typed string, f *continuousTerminal) {
 		if typed != "\r" {
 			return
 		}
 		enterOnce.Do(func() { close(enterSeen) })
-		// drive is still in Write. Fill the queue and let the ninth Read
-		// return the fetch marker into the seam holding the hand-off mutex.
-		for range 8 {
+		// drive is still in Write. Seven chunks leave a free queue token so
+		// the fetch marker is published and the reader goes on to Read.
+		for range 7 {
 			f.emit("\r\n")
 		}
 		f.emit("Fetching account usage…\r\n")
-		<-held
+		<-markerRead
 		clock.advance(ProbeTimeout - clock.elapsed())
 		expiryAt = clock.Now()
-		go func() {
-			for range postExpiryChunks {
-				f.produce([]byte(usagePanel))
-			}
-			close(produced)
-		}()
-		<-produced
-		close(release)
 	})
 	cfg := config(nil, nil)
 	cfg.Clock = clock
 	cfg.afterRead = func() {
 		reads++
-		if reads == 10 { // boot, eight queued chunks, the fetch marker
-			close(held)
-			<-release
+		if reads == 9 { // boot, seven queued chunks, the fetch marker
+			close(markerRead)
 		}
+	}
+	cfg.beforeExpireDrain = func() {
+		// The timeout branch already holds the hand-off lock. Keep the writer
+		// active until a late panel has reached the reader's hand-off.
+		startOnce.Do(func() { close(startProducer) })
+		<-term.firstLate
 	}
 	result := make(chan probeRun, 1)
 	go func() {
@@ -353,12 +377,15 @@ enter:
 	if run.text != "" || run.err == nil || run.err.Error() != "probe timeout stage=panel-fetch" {
 		t.Fatalf("text = %q, err = %v, want the panel-fetch timeout and no post-expiry panel in the reading", run.text, run.err)
 	}
-	if got := term.produced.Load(); got != postExpiryChunks {
-		t.Fatalf("post-expiry output produced = %d, want %d", got, postExpiryChunks)
+	if got := term.lateReads.Load(); got == 0 {
+		t.Fatal("the post-expiry panel never reached the reader")
+	}
+	if got := term.produced.Load(); got == 0 {
+		t.Fatal("the post-expiry writer produced no output")
 	}
 	elapsed := returnedAt.Sub(expiryAt)
 	if elapsed < 0 || elapsed > probeTick {
 		t.Fatalf("probe returned %s after expiry, want within %s measured on the live clock", elapsed, probeTick)
 	}
-	t.Logf("probe returned %s after expiry on the live clock (%d post-expiry chunks produced)", elapsed, postExpiryChunks)
+	t.Logf("probe returned %s after expiry on the live clock (%d post-expiry chunks produced, %d read before the cutoff)", elapsed, term.produced.Load(), term.lateReads.Load())
 }

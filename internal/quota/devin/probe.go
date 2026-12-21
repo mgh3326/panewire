@@ -220,6 +220,9 @@ func (c Config) drive(ctx context.Context, terminal Terminal) (string, error) {
 	// and the drain cannot block.
 	expire := func() (string, error) {
 		handoff <- struct{}{}
+		if c.beforeExpireDrain != nil {
+			c.beforeExpireDrain()
+		}
 		if submitted {
 			// Include the reader's published chunk even when the queue
 			// is full. Take one snapshot so fresh output cannot extend
