@@ -415,10 +415,11 @@ func (m *stallSafetyManager) completedTurnOrder(ctx context.Context, job HubActi
 		return false, false, delivered, nil
 	}
 	// A done older than the last delivery is a prior round and counts for
-	// nothing. A newer one is a completion at its own time, as a READY lane
-	// event at that time would be.
+	// nothing. One that qualifies against the delivery completes the turn at
+	// its own time, even when an existing completion has the same whole-second
+	// timestamp or an earlier fractional one in that second.
 	doneCompletion := false
-	if doneFound && doneAtOrAfterDelivery(doneAt, delivered) && (!found || doneAt.After(completeAt)) {
+	if doneFound && doneAtOrAfterDelivery(doneAt, delivered) {
 		completeAt, found = doneAt, true
 		doneCompletion = true
 	}
