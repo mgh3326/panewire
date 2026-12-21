@@ -103,7 +103,8 @@ type stallSafetyManager struct {
 	// lane. It completes a post-READY round after the last delivery.
 	lastInfo func(context.Context, string, string) (time.Time, bool, error)
 	// lastDone is the job's newest panewire done record (jobDoneAt). It is a
-	// completion only when it is newer than the last delivery.
+	// completion when it is at or after the last delivery under whole-second
+	// done precision.
 	lastDone     func(context.Context, HubActiveJob) (time.Time, bool)
 	lastDelivery func(context.Context, HubActiveJob, string) (time.Time, error)
 	// designLane receives every unrecognised stall (--stall-design-lane).
@@ -416,13 +417,19 @@ func (m *stallSafetyManager) completedTurnOrder(ctx context.Context, job HubActi
 	// A done older than the last delivery is a prior round and counts for
 	// nothing. A newer one is a completion at its own time, as a READY lane
 	// event at that time would be.
-	if doneFound && doneAt.After(delivered) && (!found || doneAt.After(completeAt)) {
+	doneCompletion := false
+	if doneFound && doneAtOrAfterDelivery(doneAt, delivered) && (!found || doneAt.After(completeAt)) {
 		completeAt, found = doneAt, true
+		doneCompletion = true
 	}
 	if !found {
 		return false, false, delivered, nil
 	}
-	if delivered.After(completeAt) {
+	deliveredAfterCompletion := delivered.After(completeAt)
+	if doneCompletion && completeAt.Nanosecond() == 0 {
+		deliveredAfterCompletion = !doneAtOrAfterDelivery(completeAt, delivered)
+	}
+	if deliveredAfterCompletion {
 		// A post-READY round ends with one info to its owner naming the
 		// follow-up task. Only a completion found before the last delivery
 		// reaches this point, so an info never completes a pre-READY turn. An
@@ -431,7 +438,7 @@ func (m *stallSafetyManager) completedTurnOrder(ctx context.Context, job HubActi
 			return true, false, delivered, nil
 		}
 	}
-	return true, delivered.After(completeAt), delivered, nil
+	return true, deliveredAfterCompletion, delivered, nil
 }
 
 // idleMinutes is the whole minutes the pane had been idle when the examination

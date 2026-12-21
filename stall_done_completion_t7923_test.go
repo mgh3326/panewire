@@ -93,6 +93,54 @@ func TestStallDoneOrdersAgainstLastDelivery(t *testing.T) {
 	}
 }
 
+// A whole-second done timestamp counts as at or after a delivery inside the
+// same second. A millisecond-precise done keeps the strict order.
+func TestDoneSecondOrdersAgainstDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		doneOffset     time.Duration
+		deliveryOffset time.Duration
+		stall          bool
+	}{
+		{
+			name:           "whole-second done in delivery second is a completion",
+			deliveryOffset: 400 * time.Millisecond,
+		},
+		{
+			name:           "whole-second done before delivery second is older",
+			deliveryOffset: time.Second + 100*time.Millisecond,
+			stall:          true,
+		},
+		{
+			name:           "millisecond done before delivery is older",
+			doneOffset:     300 * time.Millisecond,
+			deliveryOffset: 400 * time.Millisecond,
+			stall:          true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig, m, agent := stallDoneRig(t)
+			ctx := context.Background()
+			// base is the whole-second timestamp panewire done records.
+			base := rig.now.Add(2 * time.Minute)
+			if err := rig.store.RecordRelayDelivered(ctx, "owner", 9558, agent.PaneID, "order", base.Add(tc.deliveryOffset)); err != nil {
+				t.Fatal(err)
+			}
+			writeStallCompletedRecord(t, rig, base.Add(tc.doneOffset))
+			if err := m.scan(ctx, []HerdrAgentState{agent}, rig.now.Add(31*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.stall {
+				if design, _, _ := stallNoticesByLane(rig.owner, "panewire-design", "owner"); len(design) != 1 {
+					t.Fatalf("older done raised %d design stalls, want 1 as with no completion: %+v", len(design), rig.owner)
+				}
+			} else if len(rig.owner) != 0 {
+				t.Fatalf("completed pane raised a stall event: %+v", rig.owner)
+			}
+		})
+	}
+}
+
 // An unreadable or missing done record is no completion at the completion
 // check. For the truncated body the job ledger read fails too, so the delivery
 // time is unknown; TestStallDoneReaderSkipsUnreadableRecords pins the reader.
