@@ -354,9 +354,7 @@ func waitHubReady(ctx context.Context, interval time.Duration, healthURL string,
 				// A plan can take time, so check for peers again before passing.
 				current, err = nodes(ctx)
 				if ctx.Err() != nil {
-					if placement == "ADMITTED" {
-						placement = ""
-					}
+					placement = ""
 					break
 				}
 				if err != nil {

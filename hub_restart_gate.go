@@ -17,7 +17,13 @@ import (
 const (
 	hubRestartGatePath       = "/v1/hub/restart-gate"
 	restartGateReviewerLimit = 15 * time.Minute
+	restartGatePhaseEarly    = "early"
+	restartGatePhaseLocked   = "locked"
 )
+
+func validRestartGatePhase(phase string) bool {
+	return phase == restartGatePhaseEarly || phase == restartGatePhaseLocked
+}
 
 type restartGateSpawn struct {
 	RequestID string    `json:"request_id"`
@@ -49,8 +55,16 @@ func (h *HubServer) handleRestartGate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	operation := r.URL.Query().Get("operation")
+	phase := r.URL.Query().Get("phase")
+	if phase == "" {
+		phase = restartGatePhaseLocked
+	}
 	if r.Method == http.MethodPost && !hubDeployOperationID.MatchString(operation) {
 		http.Error(w, "invalid operation", http.StatusBadRequest)
+		return
+	}
+	if r.Method == http.MethodPost && !validRestartGatePhase(phase) {
+		http.Error(w, "invalid phase", http.StatusBadRequest)
 		return
 	}
 	if h.inbox == nil {
@@ -86,7 +100,7 @@ func (h *HubServer) handleRestartGate(w http.ResponseWriter, r *http.Request) {
 	} else if len(result.ExecutingSpawns) != 0 || len(result.LiveReviewers) != 0 {
 		result.Decision = "wait"
 	}
-	if r.Method == http.MethodPost && result.Decision == "go" {
+	if r.Method == http.MethodPost && phase == restartGatePhaseLocked && result.Decision == "go" {
 		if err := h.captureDeployInstance(r.Context(), operation); err != nil {
 			http.Error(w, "cannot capture running instance", http.StatusServiceUnavailable)
 			return
@@ -190,13 +204,14 @@ func runHubRestartGateCLI(args []string, stdout, stderr io.Writer, deps hubCLIDe
 	flags.SetOutput(io.Discard)
 	asJSON := flags.Bool("json", false, "write the decision and blocking items as JSON")
 	operation := flags.String("operation", "", "deploy operation ID")
+	phase := flags.String("phase", restartGatePhaseLocked, "restart gate phase: early (read-only) or locked")
 	parseErr := flags.Parse(args)
 	var strict bool
 	flags.Visit(func(f *flag.Flag) { strict = strict || f.Name == "operation" })
-	if parseErr != nil || flags.NArg() != 0 || (strict && !hubDeployOperationID.MatchString(*operation)) {
-		return writeHubCLIUsage(stderr, "hub restart-gate: invalid arguments", "Usage: panewire hub restart-gate [--json] [--operation ID]")
+	if parseErr != nil || flags.NArg() != 0 || (strict && !hubDeployOperationID.MatchString(*operation)) || !validRestartGatePhase(*phase) {
+		return writeHubCLIUsage(stderr, "hub restart-gate: invalid arguments", "Usage: panewire hub restart-gate [--json] [--operation ID] [--phase early|locked]")
 	}
-	result, err := readHubRestartGate(deps, *operation)
+	result, err := readHubRestartGate(deps, *operation, *phase)
 	if err != nil {
 		fmt.Fprintln(stderr, "hub restart-gate:", err)
 		return ExitFailure
@@ -216,7 +231,7 @@ func runHubRestartGateCLI(args []string, stdout, stderr io.Writer, deps hubCLIDe
 	return ExitOK
 }
 
-func readHubRestartGate(deps hubCLIDeps, operation string) (restartGateResult, error) {
+func readHubRestartGate(deps hubCLIDeps, operation, phase string) (restartGateResult, error) {
 	var result restartGateResult
 	client, err := newConfiguredHubOperatorClient(deps)
 	if err != nil {
@@ -228,7 +243,7 @@ func readHubRestartGate(deps hubCLIDeps, operation string) (restartGateResult, e
 	var query url.Values
 	if operation != "" {
 		method = http.MethodPost
-		query = url.Values{"operation": {operation}}
+		query = url.Values{"operation": {operation}, "phase": {phase}}
 	}
 	response, err := client.do(ctx, method, hubRestartGatePath, query, nil)
 	if err != nil {

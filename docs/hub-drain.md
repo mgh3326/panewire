@@ -106,8 +106,21 @@ health: ["/usr/bin/curl", "-fsS", "http://127.0.0.1:9377/healthz"]
 
 - H2 runs both candidate commands before install.
 - H3 and H4 check the current hub's spawn operations and job index before stop.
-  Shiftgate runs `restart-gate` early, then runs it again under its host lock
-  immediately before `systemctl stop`. After a hub restart, the gate returns
+  Shiftgate currently runs the same `gate` hook from the YAML above for both
+  checks, under the host lock, with `{phase}` set to `forward`. The hook
+  passes no `--phase`, so both calls use the default `locked` phase and the
+  early `go` still captures the incumbent's instance ID. A hub older than this
+  change also ignores `phase` and captures on an early call, so the incumbent
+  must run a release that reads `phase` before the read-only claim holds.
+  Until Shiftgate ships a distinct early-gate hook that runs
+  `panewire hub restart-gate --json --operation {op_id} --phase early`
+  (tracked in hk 9583), treat both calls as `locked` and do not rely on the
+  early check being read-only: a hub restart between the two checks of one
+  operation can still make the authoritative check return 503 `cannot capture
+  running instance`. Once that hook ships, the early step passes `--phase early`
+  and is read-only, while `gate` stays unchanged at its default `locked` phase
+  and captures the incumbent's instance ID under the lock; that binding is
+  immutable. After a hub restart, the gate returns
   exit 3 with reason `nodes_unreported` until every connected node has
   reported active jobs. Exit 0 returns
   `"decision":"go"`. Exit 3 returns `"decision":"wait"` with

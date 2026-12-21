@@ -118,6 +118,30 @@ func TestHubReadyStopNodesSurviveReopen(t *testing.T) {
 	}
 }
 
+func TestHubReadyRefusalThenAdmissionDeadlineReportsPending(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	planned := 0
+	missing, err := waitHubReady(ctx, 10*time.Millisecond, server.URL, func(context.Context) (string, error) {
+		planned++
+		if planned == 1 {
+			return "NO_ELIGIBLE_HOST", nil
+		}
+		return "ADMITTED", nil
+	}, func(ctx context.Context) ([]string, error) {
+		if planned >= 2 {
+			cancel()
+			return nil, ctx.Err()
+		}
+		return []string{}, nil
+	})
+	if err != nil || !slices.Equal(missing, []string{"placement:PENDING"}) {
+		t.Fatalf("missing=%v error=%v", missing, err)
+	}
+}
+
 func TestHubReadyRejectsFailedStopCheckpoint(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hub.sqlite3")
 	old := drainHubWithStore(t, path, time.Now)
