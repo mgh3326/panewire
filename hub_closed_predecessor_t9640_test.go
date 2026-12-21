@@ -299,26 +299,12 @@ func t9640BreakAssignment(t *testing.T, hub *HubServer, job string) func() {
 	}
 }
 
-// A predecessor end whose assignment write failed is retried by the pool-action
-// loop: by then the hand-over row or the replacement is finished, so no caller
-// comes back for it.
+// A quota replacement's failed assignment write is retried by the pool-action
+// loop even after the replacement finished.
 func TestFinalLossClosedPredecessorRetriesAFailedEnd_T9640(t *testing.T) {
 	// Each path runs to its end with job's assignment store broken, and returns
 	// the successor's spawn request, "" where the path holds no task role.
 	paths := map[string]func(t *testing.T, job, next string) (*quotaReplaceFixture, func(), string){
-		"hand-over": func(t *testing.T, job, next string) (*quotaReplaceFixture, func(), string) {
-			f := handoverFixture(t, job, 1, 3*time.Hour)
-			t9640Seed(f, job, "machine-a", roleHeldPane)
-			sweepHandover(t, f, window5h(), handoverReadReply(job))
-			t9640Seed(f, next, "machine-b", "w9:p1")
-			action := closeHandover(t, f, readOnlyPoolAction(t, f.hub))
-			t9640NodeEndsClose(t, f, action)
-			repair := t9640BreakAssignment(t, f.hub, job)
-			finishSettled(t, f)
-			placeSuccessor(t, f, next)
-			finishSettled(t, f)
-			return f, repair, action.Data.Handover.Successor.RequestID
-		},
 		"quota replacement": func(t *testing.T, job, next string) (*quotaReplaceFixture, func(), string) {
 			f := newQuotaReplaceFixture(t, "implementer", job)
 			t9640Seed(f, job, "machine-a", roleHeldPane)

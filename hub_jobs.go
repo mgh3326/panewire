@@ -615,48 +615,127 @@ type hubClosedAssignment struct {
 	epoch     uint64
 }
 
-// settleClosedPredecessor ends the record of a job whose pane the hub closed to
-// hand it over or to replace it, once hk holds it lost (hk 9640). No final
-// job.lost does this: the node records the hub close's one without an owner
-// lane, so its relay never sends it, and a quota replacement records none.
-// node and epoch are the assignment the close ran against; a record reassigned
-// or re-epoched since stays as it is. No task role is released here (the
-// hand-over and the replacement pass it on themselves) and no owner notice is
-// sent beyond theirs. The hand-over and the replacement finish either way, so
-// an end whose assignment write fails is kept for retryClosedPredecessors. The
-// caller holds job's pool-action lock.
+// settleClosedPredecessor ends a replaced job once hk holds it lost. Quota
+// replacement retries a failed end in memory. The caller holds the job's
+// pool-action lock.
 func (h *HubServer) settleClosedPredecessor(jobID, node string, epoch uint64) {
 	closed := hubClosedAssignment{job: jobID, node: node, epoch: epoch}
-	// current is called under h.mu. It drops the retry of a record that has
-	// ended or left this assignment.
-	current := func() *hubJobRecord {
-		job := h.jobs[jobID]
-		if job == nil || job.Node != node || job.Epoch != epoch || job.LostSettled {
-			delete(h.unendedPredecessors, closed)
-			return nil
-		}
-		if job.Reassigning {
-			return nil
-		}
-		return job
-	}
-	h.mu.Lock()
-	open := current() != nil
-	h.mu.Unlock()
-	if !open {
-		return
-	}
-	if err := h.endOwnerAssignmentAs(jobID, node, epoch, true); err != nil {
+	if _, err := h.settlePredecessor(h.closeCtx, closed, nil, nil); err != nil {
 		h.logger.Warn("job assignment end unavailable", "job", jobID)
 		h.keepUnendedPredecessor(closed, "")
 		return
 	}
 	h.mu.Lock()
+	delete(h.unendedPredecessors, closed)
+	h.mu.Unlock()
+}
+
+// settlePredecessor records the hub's end for a close already settled lost
+// in hk. A pool hand-over supplies its durable action data to restore a
+// missing hub record. Its caller keeps the action active on error. Moved
+// assignments are left alone. The caller holds the job's pool-action lock,
+// which also fences changes to its owner assignment.
+func (h *HubServer) settlePredecessor(ctx context.Context, closed hubClosedAssignment, data *poolActionData, record map[string]any) (moved bool, err error) {
+	h.mu.Lock()
+	job := h.jobs[closed.job]
+	moved = job != nil && (job.Node != closed.node || job.Epoch != closed.epoch)
+	reassigning := job != nil && job.Reassigning
+	skip := data == nil && (job == nil || job.LostSettled)
+	h.mu.Unlock()
+	if moved || skip {
+		return moved, nil
+	}
+	if reassigning {
+		return false, errOwnerTransferPending
+	}
+	if data != nil || h.ownerTransferDir != "" {
+		assignment, found, err := h.ownerAssignment(closed.job)
+		if err != nil {
+			return false, err
+		}
+		// endOwnerAssignmentAs also fences this write, but returns nil on
+		// mismatch. Do not take that as permission to end the hub record.
+		if found && (assignment.Node != closed.node || assignment.Epoch != closed.epoch) {
+			return true, nil
+		}
+	}
+	var transfers []hubOwnerTransfer
+	var ownerLane string
+	if data != nil {
+		var misplacedIntent bool
+		if err := h.walkJobOwnerTransfers(closed.job, func(intent hubOwnerTransfer, path string) bool {
+			expected, err := h.ownerTransferPath(intent)
+			misplacedIntent = err != nil || expected != path
+			transfers = append(transfers, intent)
+			return !misplacedIntent
+		}); err != nil {
+			return false, err
+		}
+		if misplacedIntent {
+			return false, errOwnerTransferPending
+		}
+		if len(transfers) != 0 {
+			if record == nil {
+				// A replayed withdrawal already holds the close proof, but
+				// only a current HK grant can disprove an outstanding CAS.
+				readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				fresh, exists, err := h.readJobRecord(readCtx, closed.job)
+				cancel()
+				if err != nil || !exists {
+					return false, errOwnerTransferPending
+				}
+				record = fresh
+			}
+			owner, _, err := fleet.JobOwnerFromRecord(record)
+			if err != nil {
+				return false, err
+			}
+			grant := fleet.JobOwner{Node: closed.node, Epoch: closed.epoch}
+			if owner.Node != "" && owner != grant {
+				return true, nil
+			}
+			if owner != grant || record["state"] != "lost" || record["end_reason"] != data.EndReason {
+				return false, errOwnerTransferPending
+			}
+			for _, intent := range transfers {
+				if intent.Epoch > grant.Epoch || intent.Epoch == grant.Epoch && intent.From != grant.Node {
+					return false, errOwnerTransferPending
+				}
+			}
+		}
+		if job == nil {
+			var err error
+			ownerLane, err = h.poolPredecessorOwnerLane(ctx, closed.job, data.SpawnRequest, record)
+			if err != nil {
+				return false, err
+			}
+		}
+	}
+	if err := h.endOwnerAssignmentAs(closed.job, closed.node, closed.epoch, true); err != nil {
+		return false, err
+	}
+	// A terminal grant rules out these transfers. Retire the assignment
+	// before removing their journals so a restart cannot revive it.
+	for _, intent := range transfers {
+		if err := h.removeOwnerTransfer(intent); err != nil {
+			return false, err
+		}
+	}
+	h.mu.Lock()
 	defer h.mu.Unlock()
-	if job := current(); job != nil {
-		delete(h.unendedPredecessors, closed)
+	job = h.jobs[closed.job]
+	if job == nil && data != nil {
+		job = &hubJobRecord{
+			HubActiveJob: HubActiveJob{JobID: closed.job, AgentLabel: data.Label, Epoch: closed.epoch, OwnerLane: ownerLane},
+			Node:         closed.node,
+			FencedNodes:  make(map[string]uint64),
+		}
+		h.jobs[closed.job] = job
+	}
+	if job != nil && !job.LostSettled {
 		h.markJobLostSettledLocked(job, h.now())
 	}
+	return false, nil
 }
 
 // keepUnendedPredecessor keeps closed for a retry. successor names the pointer

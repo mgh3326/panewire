@@ -612,6 +612,20 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 			}
 			lost, reason = h.markHolderJobLostBecause(ctx, app, holder, name, endReason)
 		}
+		if !lost && role != "reviewer" {
+			// A failed reply can follow a committed hand-over. Only the exact
+			// pointer this call wrote permits the successor claim.
+			readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			record, exists, err := app.ExistingJob(readCtx, event.JobID)
+			cancel()
+			if err == nil && exists && record["state"] == "lost" && record["end_reason"] == endReason {
+				owner, _, ownerErr := fleet.JobOwnerFromRecord(record)
+				grant := fleet.JobOwner{Node: spawnHolderHost(holder), Epoch: epoch}
+				if ownerErr == nil && (owner.Node == "" || owner == grant) {
+					lost, reason = true, nodeJobMarkLostLost
+				}
+			}
+		}
 		if !lost {
 			h.logger.Warn("quota-stop replacement: the stopped job's record was not written", "job", event.JobID, "replacement", newJob, "reason", reason)
 			// A reviewer's write may have committed with its reply lost. This stop

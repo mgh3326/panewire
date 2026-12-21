@@ -275,12 +275,23 @@ func (h *HubServer) restoreAssignmentFencesLocked(job *hubJobRecord, assignment 
 // intent prevents an old durable assignment from authorizing an outage fallback.
 // The caller holds the per-job action lock while checking and admitting it.
 func (h *HubServer) hasPendingOwnerTransfer(job string) (bool, error) {
+	found := false
+	err := h.walkJobOwnerTransfers(job, func(hubOwnerTransfer, string) bool {
+		found = true
+		return false
+	})
+	return found, err
+}
+
+// walkJobOwnerTransfers visits this job's intents until visit returns false.
+// The caller holds the job's pool-action lock.
+func (h *HubServer) walkJobOwnerTransfers(job string, visit func(hubOwnerTransfer, string) bool) error {
 	entries, err := os.ReadDir(h.ownerTransferDir)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		return nil
 	}
 	if err != nil {
-		return false, err
+		return err
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() || entry.Name() == "_assignments" {
@@ -289,20 +300,21 @@ func (h *HubServer) hasPendingOwnerTransfer(job string) (bool, error) {
 		dir := filepath.Join(h.ownerTransferDir, entry.Name())
 		files, err := os.ReadDir(dir)
 		if err != nil {
-			return false, err
+			return err
 		}
 		for _, file := range files {
 			if file.IsDir() || !strings.HasPrefix(file.Name(), job+"--") || !strings.HasSuffix(file.Name(), ".json") {
 				continue
 			}
-			intent, err := readHubOwnerTransfer(filepath.Join(dir, file.Name()))
+			path := filepath.Join(dir, file.Name())
+			intent, err := readHubOwnerTransfer(path)
 			if err != nil {
-				return false, err
+				return err
 			}
-			if intent.Job == job {
-				return true, nil
+			if intent.Job == job && !visit(intent, path) {
+				return nil
 			}
 		}
 	}
-	return false, nil
+	return nil
 }
