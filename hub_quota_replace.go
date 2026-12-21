@@ -116,6 +116,7 @@ const (
 	// The old record is written with up to quotaMarkAttempts tries, quotaMarkBackoff apart.
 	quotaMarkAttempts = 3
 	quotaMarkBackoff  = 5 * time.Second
+	quotaRetryBudget  = 10 * time.Second
 )
 
 // quotaReplacePoll is how often the hub looks for the successor's outcome.
@@ -1145,13 +1146,21 @@ func (h *HubServer) reconcileQuotaReplacement(ctx context.Context, app *fleet.Ap
 		return true
 	}
 	// A pointer that committed without its reply is not a write of this pass.
-	// Only a record the hub still holds open is worth the extra hk read.
+	// The pointer may already be committed. Only a record the hub still holds
+	// open is worth asking hk about, after the write scan, and only for a job
+	// never reassigned, as in settleCommittedReplacement.
 	h.mu.Lock()
 	job := h.jobs[old]
 	open := job != nil && !job.LostSettled && (!job.Completed || job.EndInferred)
 	h.mu.Unlock()
-	if open {
-		h.settleCommittedReplacement(ctx, app, successor, old)
+	if !open {
+		return false
+	}
+	holder, err := h.inbox.store.latestSpawnForJob(ctx, old)
+	if err == nil && holder.Status == "succeeded" && quotaLineageHolds(successor, holder, old) {
+		if node := spawnHolderHost(holder); h.jobEpochOn(old, node) == 1 {
+			h.keepUnendedPredecessor(hubClosedAssignment{job: old, node: node, epoch: 1}, successor.Job)
+		}
 	}
 	return false
 }
@@ -1288,7 +1297,10 @@ func (h *HubServer) finishQuotaReplacement(ctx context.Context, app *fleet.App, 
 		h.logger.Info("quota-stop replacement reconciled", "job", old, "replacement", successor.Job)
 		return true
 	}
-	h.settleOnPointer(ctx, app, hubClosedAssignment{job: old, node: spawnHolderHost(holder), epoch: epoch}, successor.Job)
+	// Confirming reads hk, so it waits until the pass has made its writes.
+	if epoch != 0 {
+		h.keepUnendedPredecessor(hubClosedAssignment{job: old, node: spawnHolderHost(holder), epoch: epoch}, successor.Job)
+	}
 	return false
 }
 

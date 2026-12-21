@@ -660,25 +660,37 @@ func (h *HubServer) settleClosedPredecessor(jobID, node string, epoch uint64) {
 }
 
 // keepUnendedPredecessor keeps closed for a retry. successor names the pointer
-// hk has yet to show, "" once it is known to hold the end.
+// hk has yet to show, "" once it is known to hold the end, which a later
+// attempt that could not read hk does not undo.
 func (h *HubServer) keepUnendedPredecessor(closed hubClosedAssignment, successor string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.unendedPredecessors == nil {
 		h.unendedPredecessors = make(map[hubClosedAssignment]string)
 	}
+	if prior, kept := h.unendedPredecessors[closed]; kept && prior == "" {
+		return
+	}
 	h.unendedPredecessors[closed] = successor
 }
 
 // retryClosedPredecessors retries the ends the hub could not finish. An entry
 // whose pointer is unconfirmed needs app to read hk; without one it waits for
-// the quota pass. A job whose lock is held waits for the next pass.
+// the quota pass. A job whose lock is held waits for the next pass, as do the
+// unconfirmed entries left once the pass has used its time for hk reads.
 func (h *HubServer) retryClosedPredecessors(ctx context.Context, app *fleet.App) {
 	h.mu.Lock()
 	unended := maps.Clone(h.unendedPredecessors)
 	h.mu.Unlock()
+	budget := h.quotaRetryBudget
+	if budget == 0 {
+		budget = quotaRetryBudget
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	// Map order is random, so later passes reach what this one leaves.
 	for closed, successor := range unended {
-		if successor != "" && app == nil {
+		if successor != "" && (app == nil || ctx.Err() != nil) {
 			continue
 		}
 		unlock, ok := h.poolActionLocks.tryLock(closed.job)

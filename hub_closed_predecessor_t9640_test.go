@@ -546,3 +546,88 @@ func TestQuotaReplacementReconcileReadsNothingForAnEndedSuccessor_T9640(t *testi
 		t.Fatalf("the pass read %d records for an ended successor, want none", reads)
 	}
 }
+
+// A pointer write that fails adds no hk read ahead of the writes still pending:
+// the confirmation is queued for the end of the pass.
+func TestQuotaReplacementFailedWriteConfirmsAfterTheScan_T9640(t *testing.T) {
+	const job, next = "mwr-9647-p1", "mwr-9647-p1-q1"
+	f := newQuotaReplaceFixture(t, "reviewer", job)
+	t9640Seed(f, job, "machine-a", roleHeldPane)
+	t9640PlaceSuccessor(t, f, job, next, t9640Placed)
+	successor, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := f.hub.newSpawnApp(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrote := make(chan bool, 1)
+	go func() { wrote <- f.hub.reconcileQuotaReplacement(t.Context(), app, successor, job) }()
+	roleReplyPanes(t, f.node, nodeCommandRead(t, f.node), []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, true)
+	command := nodeCommandRead(t, f.node)
+	reads := 0
+	f.jobs.mu.Lock()
+	f.jobs.afterGet = func(string) { reads++ }
+	f.jobs.mu.Unlock()
+	nodeCommandReplyTo(t, f.node, command, map[string]any{"error": "mark_lost_failed"})
+	select {
+	case ok := <-wrote:
+		if ok {
+			t.Fatal("a failed write was reported written")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the reconcile did not finish")
+	}
+	f.jobs.mu.Lock()
+	inline := reads
+	// The node committed the pointer after all.
+	f.jobs.records[job]["state"] = "lost"
+	f.jobs.records[job]["end_reason"] = fleet.QuotaStopEndReason("claude", time.Time{}, "replaced_by", next)
+	f.jobs.mu.Unlock()
+	if inline != 0 {
+		t.Fatalf("the failed write read %d records inside the scan, want none", inline)
+	}
+	f.hub.retryClosedPredecessors(t.Context(), app)
+	t9640AssertEnded(t, f.hub, job)
+}
+
+// The queued confirmations of one pass share a time budget, so an hk outage
+// cannot hold the quota loop for every one of them; the rest wait.
+func TestQuotaReplacementQueuedConfirmationsShareABudget_T9640(t *testing.T) {
+	f := newQuotaReplaceFixture(t, "reviewer", "mwr-9648-p1")
+	f.hub.quotaRetryBudget = 50 * time.Millisecond
+	for _, job := range []string{"mwr-9648-a", "mwr-9648-b", "mwr-9648-c"} {
+		f.jobs.mu.Lock()
+		f.jobs.records[job] = map[string]any{"state": "claimed", "pool": "claude"}
+		f.jobs.mu.Unlock()
+		f.hub.keepUnendedPredecessor(hubClosedAssignment{job: job, node: "machine-a", epoch: 1}, job+"-q1")
+	}
+	app, err := f.hub.newSpawnApp(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads := 0
+	f.jobs.mu.Lock()
+	// Simulated hk latency, longer than the whole budget.
+	f.jobs.afterGet = func(string) { reads++; time.Sleep(100 * time.Millisecond) }
+	f.jobs.mu.Unlock()
+	f.hub.retryClosedPredecessors(t.Context(), app)
+	f.jobs.mu.Lock()
+	defer f.jobs.mu.Unlock()
+	if reads != 1 || len(f.hub.unendedPredecessors) != 3 {
+		t.Fatalf("reads=%d kept=%d, want 1 read and all 3 kept", reads, len(f.hub.unendedPredecessors))
+	}
+}
+
+// A confirmed end whose save failed is not downgraded by a later attempt that
+// could not read hk.
+func TestQuotaReplacementConfirmedEndStaysConfirmed_T9640(t *testing.T) {
+	f := newQuotaReplaceFixture(t, "reviewer", "mwr-9649-p1")
+	closed := hubClosedAssignment{job: "mwr-9649-p1", node: "machine-a", epoch: 1}
+	f.hub.keepUnendedPredecessor(closed, "")
+	f.hub.keepUnendedPredecessor(closed, "mwr-9649-p1-q1")
+	if successor := f.hub.unendedPredecessors[closed]; successor != "" {
+		t.Fatalf("kept successor=%q, want the confirmed entry", successor)
+	}
+}

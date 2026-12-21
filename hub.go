@@ -579,6 +579,9 @@ type HubServer struct {
 	// quotaMarkBackoff overrides the wait between tries to write the stopped
 	// job's record; zero uses quotaMarkBackoff.
 	quotaMarkBackoff time.Duration
+	// quotaRetryBudget bounds the hk reads of one pass over the unconfirmed
+	// predecessor ends; zero uses quotaRetryBudget.
+	quotaRetryBudget time.Duration
 	// quotaWait overrides how long a replacement waits for its successor; zero
 	// uses quotaReplaceWait.
 	quotaWait time.Duration
