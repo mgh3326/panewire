@@ -192,8 +192,14 @@ func (h *HubServer) drainWakeLaneStep(ctx context.Context, lane string, state *d
 		return
 	}
 	if len(backlogIDs) == 0 {
-		// Nothing open for the lane's project: the drain owes no line.
+		// Nothing open for the lane's project: the drain owes no line. The
+		// remembered set goes too, so a later drain that finds the same IDs
+		// again (a held task released) is not taken as unchanged. Every line
+		// queued so far is settled as superseded, so a late confirmation of one
+		// of them cannot restore the cleared set in drainWakeSettle.
 		state.pending, state.pendingGen, state.owedBy = false, 0, ""
+		state.lastIDs = nil
+		state.lastConfirmedGen = state.gen
 		h.persistDrainWake(ctx, lane, state)
 		return
 	}

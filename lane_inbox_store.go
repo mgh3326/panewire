@@ -202,6 +202,7 @@ func openLaneInboxStore(path string) (*laneInboxStore, error) {
 		`INSERT OR IGNORE INTO supersede_fence(singleton,generation) VALUES(1,1)`,
 		supersedeLandingSchema,
 		`CREATE INDEX IF NOT EXISTS supersede_landings_pending ON supersede_landings(state, tried_ms, created_ms)`,
+		quotaSettlementSchema,
 	} {
 		if _, err := db.ExecContext(ctx, q); err != nil {
 			db.Close()

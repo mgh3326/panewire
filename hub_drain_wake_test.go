@@ -1071,3 +1071,113 @@ func TestDrainWakeReportGraceClearsStreakWhenReported(t *testing.T) {
 		t.Fatalf("silent streak still open after every host reported")
 	}
 }
+
+// hk 9733: a drain that finds no dispatchable task forgets the confirmed ID
+// set, so the same ID returning after a hold (released) owes a line.
+func TestDrainWakeEmptyDrainClearsRememberedIDs(t *testing.T) {
+	tasks := []t4473Task{{ID: 1, Project: "handoffkeep", State: "backlog"}}
+	holdWaits := `{"sections":[{"key":"waiting_on","count":1,"rows":[{"key":"wait:1","task_id":1}]}]}`
+	var held atomic.Bool
+	wrap := func(next http.Handler) http.Handler {
+		hold := t4473WaitsServer(0, holdWaits)(next)
+		free := t4473WaitsServer(0, t4473EmptyWaits)(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if held.Load() {
+				hold.ServeHTTP(w, r)
+				return
+			}
+			free.ServeHTTP(w, r)
+		})
+	}
+	rig, clock := t4473RigWith(t, tasks, wrap)
+	const want = "1 backlog, 0 in work: dispatch the next batch"
+	t4473SetInFlight(rig, t4473Lane, 1)
+	t4473Sweep(rig)
+	t4473SetInFlight(rig, t4473Lane, 0)
+	t4473Sweep(rig)
+	if got := t4473Lines(rig); len(got) != 1 || got[0] != want {
+		t.Fatalf("first drain lines=%q, want [%q]", got, want)
+	}
+
+	held.Store(true)
+	clock.advance(time.Hour + time.Minute)
+	t4473SetInFlight(rig, t4473Lane, 1)
+	t4473Sweep(rig)
+	clock.advance(time.Hour + time.Minute)
+	t4473SetInFlight(rig, t4473Lane, 0)
+	t4473Sweep(rig) // task 1 held: the drain finds nothing to dispatch
+	if got := t4473Lines(rig); len(got) != 0 {
+		t.Fatalf("held drain sent %q", got)
+	}
+	if state := rig.h.drainWake[t4473Lane]; state == nil || state.pending {
+		t.Fatalf("held drain state=%+v, want no owed line", state)
+	}
+
+	held.Store(false)
+	clock.advance(time.Hour + time.Minute)
+	t4473SetInFlight(rig, t4473Lane, 1)
+	t4473Sweep(rig)
+	clock.advance(time.Hour + time.Minute)
+	t4473SetInFlight(rig, t4473Lane, 0)
+	t4473Sweep(rig) // task 1 released: the same ID is dispatchable again
+	if got := t4473Lines(rig); len(got) != 1 || got[0] != want {
+		t.Fatalf("released drain lines=%q, want [%q]", got, want)
+	}
+}
+
+// hk 9733: a line for {1} queued but never confirmed, then an empty drain,
+// then its late confirmation. The confirmation must not restore {1}, so a later
+// drain that sees {1} again owes a line.
+func TestDrainWakeLateConfirmationAfterEmptyDrainDoesNotRestoreIDs(t *testing.T) {
+	tasks := []t4473Task{{ID: 1, Project: "handoffkeep", State: "backlog"}}
+	holdWaits := `{"sections":[{"key":"waiting_on","count":1,"rows":[{"key":"wait:1","task_id":1}]}]}`
+	var held atomic.Bool
+	wrap := func(next http.Handler) http.Handler {
+		hold := t4473WaitsServer(0, holdWaits)(next)
+		free := t4473WaitsServer(0, t4473EmptyWaits)(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if held.Load() {
+				hold.ServeHTTP(w, r)
+				return
+			}
+			free.ServeHTTP(w, r)
+		})
+	}
+	rig, clock := t4473RigWith(t, tasks, wrap)
+	t4473SetInFlight(rig, t4473Lane, 1)
+	t4473Sweep(rig)
+	t4473SetInFlight(rig, t4473Lane, 0)
+	t4473Sweep(rig)
+	var old hubRelayInjectEvent
+	select {
+	case old = <-rig.agent.relays:
+	default:
+		t.Fatal("first drain line was not queued")
+	}
+
+	held.Store(true)
+	clock.advance(time.Hour + time.Minute)
+	t4473SetInFlight(rig, t4473Lane, 1)
+	t4473Sweep(rig)
+	clock.advance(time.Hour + time.Minute)
+	t4473SetInFlight(rig, t4473Lane, 0)
+	t4473Sweep(rig) // empty observation while the first line is unconfirmed
+	if got := t4473Lines(rig); len(got) != 0 {
+		t.Fatalf("empty drain sent %q", got)
+	}
+
+	old.Delivered() // late confirmation of the older line
+	t4473Sweep(rig) // the sweep that applies the writer's confirmation
+
+	held.Store(false)
+	clock.advance(time.Hour + time.Minute)
+	t4473SetInFlight(rig, t4473Lane, 1)
+	t4473Sweep(rig)
+	clock.advance(time.Hour + time.Minute)
+	t4473SetInFlight(rig, t4473Lane, 0)
+	t4473Sweep(rig)
+	const want = "1 backlog, 0 in work: dispatch the next batch"
+	if got := t4473Lines(rig); len(got) != 1 || got[0] != want {
+		t.Fatalf("drain after late confirmation lines=%q, want [%q]", got, want)
+	}
+}
