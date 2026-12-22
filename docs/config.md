@@ -2406,8 +2406,10 @@ report. A lane's last told head is deleted 48 hours after it was told, and
 stops holding back later heads then. A head's row is stored before any lane is
 told of it. The hub reads the state before nodes report; while that read fails
 it sends no rollout notice and writes nothing over the stored rows, and the
-artifact pass reads again. Lanes that register meanwhile are kept for the
-stored rollouts. If the hub stops between telling a lane and storing the
+artifact pass reads again. A lane that registers meanwhile is kept for every
+rollout still owed, stored or first seen meanwhile. A head whose 24 hours end
+before a read works is announced only to lanes that registered for it in time.
+If the hub stops between telling a lane and storing the
 result, the next start finds the notice in the lane's inbox and does not send
 it again. A rollout whose recipients were all told is settled, even when the
 hub stopped before storing that. A lane registration that was not yet written

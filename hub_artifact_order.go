@@ -440,19 +440,26 @@ func (h *HubServer) enrollArtifactLane(lane string, at time.Time) {
 		return
 	}
 	h.mu.Lock()
-	// A stored rollout that is still unread has no entry below to enroll in.
+	// Kept for the load: an unread row has no entry below, nor has a head that
+	// is not seen yet.
 	if _, kept := h.artifactEarlyLanes[lane]; !h.artifactLoaded && !kept {
 		if h.artifactEarlyLanes == nil {
 			h.artifactEarlyLanes = make(map[string]time.Time)
 		}
 		h.artifactEarlyLanes[lane] = at
 	}
+	h.registerArtifactLaneLocked(lane, at)
+	h.mu.Unlock()
+}
+
+// registerArtifactLaneLocked records the lane on every pending rollout whose
+// window was still open at at.
+func (h *HubServer) registerArtifactLaneLocked(lane string, at time.Time) {
 	for key, rollout := range h.artifactRollouts {
 		if at.Before(rollout.observed.Add(artifactRolloutRetention)) && rollout.register(lane, at) {
 			h.markArtifactRolloutLocked(key)
 		}
 	}
-	h.mu.Unlock()
 }
 
 // Return -1 for a head already covered, 1 when it can be sent, and 0

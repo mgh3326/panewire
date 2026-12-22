@@ -507,6 +507,46 @@ func TestArtifactOwedOlderHeadStaysBehindAFiledNewerOne(t *testing.T) {
 	}
 }
 
+// Two notices to one lane filed in the same millisecond, neither result stored:
+// the one filed later is the lane's last head, whichever row is read first. The
+// pass stores a result before it files a later head, so the rows are written
+// here directly.
+func TestArtifactRecoveredNoticesAreOrderedByFiling(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.sqlite3")
+	clock := time.Now().UTC()
+	old := t9735Start(t, path, &clock, "alpha-design")
+	// a descends from b through c. a's row is read first, b's last.
+	row := func(head string, parents ...string) artifactRolloutRow {
+		return artifactRolloutRow{key: hubArtifactRolloutKey{"rstack", t9735Head(head)}, observedMS: clock.UnixMilli(), installedMS: clock.UnixMilli(), parents: parents, lanes: artifactRolloutLanes{Delivered: map[string]bool{"alpha-design": false}}}
+	}
+	rows := []artifactRolloutRow{row("a", t9735Head("b"), t9735Head("c")), row("b")}
+	if err := old.inbox.store.writeArtifactChanges(t.Context(), artifactChanges{rollouts: rows}); err != nil {
+		t.Fatal(err)
+	}
+	for _, head := range []string{"b", "a"} {
+		id := t9735Event(head, "alpha-design")
+		event := hubJobEventPayload{EventID: id, JobID: laneEventTransportID("alpha-design", id), OwnerLane: "alpha-design", NotifyType: "order", Text: "rstack is now " + head, Host: "hub", Epoch: 1}
+		if old.relayLaneEventContext(old.closeCtx, event, nil).ID == 0 {
+			t.Fatal("the notice was not filed")
+		}
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	current := t9735Start(t, path, &clock, "alpha-design")
+	current.artifactNotify = nil
+	current.observe(t9735Installed("c", "b", clock))
+	current.pass()
+	var filed int
+	if err := current.inbox.store.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM lane_inbox WHERE lane='alpha-design'`).Scan(&filed); err != nil {
+		t.Fatal(err)
+	}
+	if filed != 2 {
+		t.Fatalf("the inbox holds %d notices, want 2: c is older than the last head a", filed)
+	}
+}
+
 // A head is installed again after its rollout was pruned, and the hub stops
 // before telling. The inbox still holds the first notice. The lane's last head is
 // still set from this rollout, so an older one stays behind it.
@@ -561,13 +601,16 @@ func TestArtifactLaneRegisteredDuringAFailedLoadIsStillOwed(t *testing.T) {
 		t.Fatal("an unreadable row loaded")
 	}
 	current.enrollArtifactLane("beta-design", clock)
+	// c is first seen after the lane registered, so it had no entry to join.
+	current.observe(t9735Installed("c", "a", clock))
+	current.pass()
 	clock = clock.Add(artifactRolloutRetention)
 	if _, err := db.ExecContext(t.Context(), `UPDATE artifact_rollouts SET lanes=?`, lanes); err != nil {
 		t.Fatal(err)
 	}
 	current.pass()
-	if got := current.told(); got != t9735Event("a", "beta-design") {
-		t.Fatalf("told %q, want the lane that registered in time", got)
+	if got, want := current.told(), t9735Event("a", "beta-design")+","+t9735Event("c", "beta-design"); got != want {
+		t.Fatalf("told %q, want both heads to the lane that registered in time: %q", got, want)
 	}
 }
 
@@ -868,6 +911,29 @@ func TestLaneInboxStoreArtifactRolloutContract(t *testing.T) {
 				}
 			}
 			check(nil, nil)
+			// The load finds a filed notice by its key; ids grow in filing order.
+			receipt := func(key string) (int64, int64, bool) {
+				t.Helper()
+				id, at, filed, err := s.artifactNoticeReceipt(key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return id, at.UnixMilli(), filed
+			}
+			var ids []int64
+			for _, key := range []string{"filed-1", "filed-2"} {
+				if _, err := s.put(key, "alpha-design", "lane.event", "inbox", quietEvent(key, "notice"), time.UnixMilli(observed), 0, 0); err != nil {
+					t.Fatal(err)
+				}
+				id, at, filed := receipt(key)
+				if !filed || at != observed {
+					t.Fatalf("receipt of %s: filed=%v at=%d, want at %d", key, filed, at, observed)
+				}
+				ids = append(ids, id)
+			}
+			if _, _, filed := receipt("never-filed"); filed || ids[1] <= ids[0] {
+				t.Fatalf("an unfiled key: filed=%v; ids %v, want growing", filed, ids)
+			}
 			// Names that differ only in case are two keys.
 			write(artifactChanges{rollouts: []artifactRolloutRow{upper, lower}, told: []artifactToldRow{told}})
 			check([]artifactRolloutRow{upper, lower}, []artifactToldRow{told})

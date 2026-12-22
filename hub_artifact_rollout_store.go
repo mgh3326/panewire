@@ -2,6 +2,7 @@ package panewire
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"maps"
 	"slices"
@@ -172,13 +173,31 @@ func (s *laneInboxStore) writeArtifactChanges(parent context.Context, changes ar
 	return tx.Commit()
 }
 
+// artifactNoticeReceipt is the inbox row of a filed notice: its id, which grows
+// in filing order, and when it was filed.
+func (s *laneInboxStore) artifactNoticeReceipt(key string) (int64, time.Time, bool, error) {
+	ctx, done := s.op(s.life)
+	defer done()
+	where, args := s.eventKeyPredicate(key)
+	var id, created int64
+	err := s.db.QueryRowContext(ctx, s.q(`SELECT id,created_at FROM lane_inbox WHERE `+where), args...).Scan(&id, &created)
+	if err == sql.ErrNoRows {
+		return 0, time.Time{}, false, nil
+	}
+	return id, time.UnixMilli(created).UTC(), err == nil, err
+}
+
 // recoverFiledArtifactNotices marks told each owed lane whose notice its inbox
 // already holds: the hub filed it and stopped before storing that. It moves the
-// lane's entry in last to the newest such head, and returns the rows and lanes
-// it changed.
+// lane's entry in last to the last such notice filed, and returns the rows and
+// lanes it changed.
 func (s *laneInboxStore) recoverFiledArtifactNotices(rows []artifactRolloutRow, last map[hubArtifactLaneKey]hubArtifactTold) (map[hubArtifactRolloutKey]bool, []hubArtifactLaneKey, error) {
 	changed := make(map[hubArtifactRolloutKey]bool)
-	var moved []hubArtifactLaneKey
+	type receipt struct {
+		id   int64
+		told hubArtifactTold
+	}
+	filedLast := make(map[hubArtifactLaneKey]receipt)
 	for _, row := range rows {
 		if row.settled {
 			continue
@@ -188,7 +207,7 @@ func (s *laneInboxStore) recoverFiledArtifactNotices(rows []artifactRolloutRow, 
 				continue
 			}
 			notice := hubJobEventPayload{OwnerLane: lane, EventID: artifactNoticeID(row.key, lane)}
-			at, filed, err := s.eventCreatedAt(relayEventDedupeKey("lane.event", notice))
+			id, at, filed, err := s.artifactNoticeReceipt(relayEventDedupeKey("lane.event", notice))
 			if err != nil {
 				return nil, nil, err
 			}
@@ -199,13 +218,20 @@ func (s *laneInboxStore) recoverFiledArtifactNotices(rows []artifactRolloutRow, 
 			}
 			row.lanes.Delivered[lane] = true
 			changed[row.key] = true
+			// Filing times can tie within a millisecond; the ids do not.
 			key := hubArtifactLaneKey{row.key.name, lane}
-			// A lane gets no later head until its result is written, so a
-			// recovered notice is its newest, a tie with a stored one included.
-			if !at.Before(last[key].at) {
-				last[key] = hubArtifactTold{head: row.key.head, at: at}
-				moved = append(moved, key)
+			if id > filedLast[key].id {
+				filedLast[key] = receipt{id, hubArtifactTold{head: row.key.head, at: at}}
 			}
+		}
+	}
+	var moved []hubArtifactLaneKey
+	for key, notice := range filedLast {
+		// A lane gets no later head until its result is written, so a recovered
+		// notice is its newest, a tie with a stored one included.
+		if !notice.told.at.Before(last[key].at) {
+			last[key] = notice.told
+			moved = append(moved, key)
 		}
 	}
 	return changed, moved, nil
@@ -237,6 +263,11 @@ func (h *HubServer) loadArtifactRollouts(ctx context.Context) error {
 	defer h.mu.Unlock()
 	for _, row := range rollouts {
 		h.restoreArtifactRolloutLocked(row, recovered[row.key])
+	}
+	// A lane that registered while the rows were unread found no entry for a
+	// stored rollout, nor for a head first seen after it registered.
+	for lane, at := range h.artifactEarlyLanes {
+		h.registerArtifactLaneLocked(lane, at)
 	}
 	for _, key := range moved {
 		h.markArtifactToldLocked(key)
@@ -272,16 +303,10 @@ func (h *HubServer) restoreArtifactRolloutLocked(row artifactRolloutRow, recover
 	}
 	settled := row.settled || row.lanes.allTold()
 	changed := recovered || settled != row.settled
-	if !settled {
-		var early []map[string]time.Time
-		if seen := h.artifactRolloutSeen[row.key]; seen != nil {
-			early = append(early, seen.registered)
-		}
-		for _, registered := range append(early, h.artifactEarlyLanes) {
-			for lane, at := range registered {
-				if at.Before(rollout.observed.Add(artifactRolloutRetention)) {
-					changed = rollout.register(lane, at) || changed
-				}
+	if seen := h.artifactRolloutSeen[row.key]; seen != nil && !settled {
+		for lane, at := range seen.registered {
+			if at.Before(rollout.observed.Add(artifactRolloutRetention)) {
+				changed = rollout.register(lane, at) || changed
 			}
 		}
 	}
