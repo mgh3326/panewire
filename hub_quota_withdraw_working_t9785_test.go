@@ -49,8 +49,35 @@ func (f *quotaReplaceFixture) expectNodeCommand(t *testing.T, op string) map[str
 // working, so pane.close cannot take it.
 func (f *quotaReplaceFixture) serveWorkingPane(t *testing.T, task hubSpawnTask) {
 	t.Helper()
-	command := f.expectNodeCommand(t, nodeCommandAgentsList)
-	roleReplyPanes(t, f.node, command, []nodeAgentRow{{PaneID: roleHeldPane, Name: hubSpawnArg(task.Request.Args, "-l"), AgentStatus: "working", Cwd: "/work/project.checkout"}}, true)
+	f.serveList(t, workingRow(task, roleHeldPane))
+}
+
+// serveList answers the next agents.list with these panes. A node sends an
+// empty list, never null.
+func (f *quotaReplaceFixture) serveList(t *testing.T, rows ...nodeAgentRow) {
+	t.Helper()
+	roleReplyPanes(t, f.node, f.expectNodeCommand(t, nodeCommandAgentsList), append([]nodeAgentRow{}, rows...), true)
+}
+
+func workingRow(task hubSpawnTask, pane string) nodeAgentRow {
+	return nodeAgentRow{PaneID: pane, Name: hubSpawnArg(task.Request.Args, "-l"), AgentStatus: "working", Cwd: "/work/project.checkout"}
+}
+
+// onHubHost makes the successor's host the hub's own, so the hub writes the
+// record itself. The fixture's app has no clock; that write needs one.
+func onHubHost(t *testing.T) {
+	t.Helper()
+	env := filepath.Join(t.TempDir(), "hub-node.env")
+	if err := os.WriteFile(env, []byte("HUB_MACHINE_ID=machine-a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PANEWIRE_NODE_ENV", env)
+}
+
+func (f *quotaReplaceFixture) useClock() {
+	f.hub.spawnNewApp = func(out, errout io.Writer) (*fleet.App, error) {
+		return &fleet.App{JobStore: f.jobs, Now: time.Now, Out: out, Err: errout}, nil
+	}
 }
 
 // nodeCloseAnswer is what the node's own job.close answers for this command
@@ -195,10 +222,12 @@ func TestQuotaStopClosedPredecessorWorkingReviewerIsReapedAndEndsLost(t *testing
 	for _, test := range []struct {
 		name, job, reap string
 		closed          []string // the ledger events job.close meets after the claim
+		shell           bool     // a shell is still listed at the pane pane-gone names
 	}{
 		{name: "receipt then closed", job: "mwr-201-p1", reap: nodeJobReapClosed},
 		{name: "receipt then pane-gone", job: "mwr-202-p1", reap: nodeJobReapPaneGone},
 		{name: "already revoked then closed", job: "mwr-203-p1", reap: nodeJobReapClosed, closed: []string{"job.revoked"}},
+		{name: "receipt then pane-gone with its shell left", job: "mwr-204-p1", reap: nodeJobReapPaneGone, shell: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f, task, logs := workingSuccessor(t, "reviewer", test.job)
@@ -213,6 +242,12 @@ func TestQuotaStopClosedPredecessorWorkingReviewerIsReapedAndEndsLost(t *testing
 			f.serveWorkingPane(t, task)
 			f.serveJobClose(t, task, test.closed...)
 			f.serveJobReap(t, task, reapOutcome(test.reap))
+			switch {
+			case test.shell:
+				f.serveList(t, nodeAgentRow{PaneID: roleHeldPane, Label: hubSpawnArg(task.Request.Args, "-l")})
+			case test.reap == nodeJobReapPaneGone:
+				f.serveList(t)
+			}
 			f.serveMarkLost(t, task)
 			if line := requireWithdrawnLine(t, logs, test.job, task.Job); !strings.Contains(line, "via=job_close") {
 				t.Fatalf("%q", line)
@@ -470,6 +505,7 @@ func TestQuotaStopClosedPredecessorWorkingReviewerRecordDecidesTheWrite(t *testi
 			f.serveWorkingPane(t, task)
 			f.serveJobClose(t, task, "job.revoked")
 			f.serveJobReap(t, task, reapOutcome(nodeJobReapPaneGone))
+			f.serveList(t)
 			f.serveMarkLost(t, task)
 		})
 		requireWithdrawnLine(t, logs, "mwr-263-p1", task.Job)
@@ -505,16 +541,9 @@ func TestQuotaStopClosedPredecessorWorkingReviewerOnTheHubHost(t *testing.T) {
 		{name: "completed first", job: "mwr-266-p1", state: "completed", completes: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			env := filepath.Join(t.TempDir(), "hub-node.env")
-			if err := os.WriteFile(env, []byte("HUB_MACHINE_ID=machine-a\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("PANEWIRE_NODE_ENV", env)
+			onHubHost(t)
 			f, task, logs := workingSuccessor(t, "reviewer", test.job)
-			// The fixture's app has no clock; the hub's own write needs one.
-			f.hub.spawnNewApp = func(out, errout io.Writer) (*fleet.App, error) {
-				return &fleet.App{JobStore: f.jobs, Now: time.Now, Out: out, Err: errout}, nil
-			}
+			f.useClock()
 			f.revoke(t)
 			f.serveWorkingPane(t, task)
 			f.serveJobClose(t, task)
@@ -534,6 +563,76 @@ func TestQuotaStopClosedPredecessorWorkingReviewerOnTheHubHost(t *testing.T) {
 			if withdrawn == test.completes {
 				t.Fatalf("record %v", f.recordState(task.Job))
 			}
+		})
+	}
+}
+
+// job.reap looks up only the pane id the job landed in, so a pane herdr moved
+// answers pane-gone while its reviewer works on. Unless the hub's own list then
+// has the successor nowhere else, nothing is released, written or logged as
+// withdrawn, and the next pass tries again.
+func TestQuotaStopClosedPredecessorWorkingReviewerInAMovedPaneIsNotRecordedGone(t *testing.T) {
+	const moved = "w5:p1"
+	for _, test := range []struct {
+		name, job, first, listed string // first: the pane the pass's first list names
+		hubHost, unreadable      bool
+	}{
+		{name: "moved before the pass", job: "mwr-291-p1", first: moved, listed: moved},
+		{name: "moved between the list and the reap", job: "mwr-292-p1", first: roleHeldPane, listed: moved},
+		{name: "on the hub host", job: "mwr-293-p1", first: moved, listed: moved, hubHost: true},
+		{name: "second list unreadable", job: "mwr-294-p1", first: roleHeldPane, listed: "node_error", unreadable: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.hubHost {
+				onHubHost(t)
+			}
+			f, task, logs := workingSuccessor(t, "reviewer", test.job)
+			f.useClock()
+			f.hub.mu.Lock()
+			f.hub.jobs[task.Job] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: task.Job, Epoch: 1, OwnerLane: "parent"}, Node: "machine-a", FencedNodes: map[string]uint64{}}
+			f.hub.mu.Unlock()
+			if err := os.WriteFile(f.hub.reportRelayPath, []byte(`{"lanes":{"review-pane":{"machine":"machine-a","pane":"`+roleHeldPane+`"}}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			serve := func(events ...string) {
+				f.serveList(t, workingRow(task, test.first))
+				f.serveJobClose(t, task, events...)
+				f.serveJobReap(t, task, reapOutcome(nodeJobReapPaneGone))
+				if test.unreadable {
+					nodeCommandReplyTo(t, f.node, f.expectNodeCommand(t, nodeCommandAgentsList), map[string]any{"error": "herdr_failed"})
+					return
+				}
+				f.serveList(t, workingRow(task, moved))
+			}
+			untouched := func() {
+				t.Helper()
+				f.requireNoMoreNodeCommands(t)
+				f.hub.mu.Lock()
+				gone := f.hub.jobs[task.Job].PaneGone
+				f.hub.mu.Unlock()
+				if gone {
+					t.Fatal("a pane that is not gone was recorded gone")
+				}
+				if _, held := loadReportRelayRoutes(f.hub.reportRelayPath)["review-pane"]; !held {
+					t.Fatal("the lane row was released")
+				}
+				if state := f.recordState(task.Job); state != "spawned" {
+					t.Fatalf("record %v", state)
+				}
+				if lines := withdrawnLines(logs); len(lines) != 0 {
+					t.Fatalf("withdrawn lines %q", lines)
+				}
+			}
+			f.revoke(t)
+			serve()
+			eventually(t, 3*time.Second, "the unclosed pane to be logged", func() bool { return len(logs.lines("reason=pane_not_closed")) == 1 })
+			if line := logs.lines("reason=pane_not_closed")[0]; !strings.Contains(line, "outcome=pane-gone") || !strings.Contains(line, "listed="+test.listed) {
+				t.Fatalf("%q", line)
+			}
+			f.awaitWithdrawalIdle(t)
+			untouched()
+			f.reconcilePass(t, func() { serve("job.revoked") })
+			untouched()
 		})
 	}
 }

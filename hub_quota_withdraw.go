@@ -410,6 +410,15 @@ func (h *HubServer) closeWorkingQuotaSuccessor(ctx context.Context, app hubLostJ
 		warn("pane_not_closed", "pane", successor.Outcome.Pane, "outcome", firstNonempty(reaped.Outcome, code, "no_answer"))
 		return "", false
 	}
+	// job.reap looks up only the pane id the job landed in, and a pane herdr
+	// moved has another one. So pane-gone counts only when a list read now has
+	// the successor's name nowhere else.
+	if reaped.Outcome == nodeJobReapPaneGone {
+		if at := h.probeNodePanes(ctx, host, "", name); at.state != heldPaneAbsent && (at.state != heldPanePresent || at.row.PaneID != reaped.Pane) {
+			warn("pane_not_closed", "pane", successor.Outcome.Pane, "outcome", reaped.Outcome, "listed", firstNonempty(at.row.PaneID, at.reason))
+			return "", false
+		}
+	}
 	h.recordJobReaped(host, successor.Job, reaped.Pane, commandStart)
 	lost, why := h.markHolderJobLostBecause(ctx, app, successor, name, quotaPredecessorRevoked)
 	// Otherwise the record says how the job ended: the other successes
