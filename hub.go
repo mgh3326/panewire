@@ -555,6 +555,7 @@ type HubServer struct {
 	artifactToldChanged map[hubArtifactLaneKey]bool
 	artifactLoaded      bool
 	artifactLoadFailed  bool
+	artifactEarlyLanes  map[string]time.Time // registered while the stored rows were unread
 
 	// replayMu excludes registration changes and report settlement from replay walks.
 	replayMu             sync.RWMutex

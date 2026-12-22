@@ -50,6 +50,21 @@ type artifactToldRow struct {
 	toldMS int64
 }
 
+// allTold reports whether the row has recipients and every one was told.
+func (l artifactRolloutLanes) allTold() bool {
+	for lane := range l.Registered {
+		if !l.Delivered[lane] {
+			return false
+		}
+	}
+	for _, told := range l.Delivered {
+		if !told {
+			return false
+		}
+	}
+	return len(l.Delivered) != 0
+}
+
 // artifactChanges is what one transaction writes.
 type artifactChanges struct {
 	rollouts []artifactRolloutRow
@@ -157,12 +172,60 @@ func (s *laneInboxStore) writeArtifactChanges(parent context.Context, changes ar
 	return tx.Commit()
 }
 
+// recoverFiledArtifactNotices marks told each owed lane whose notice its inbox
+// already holds: the hub filed it and stopped before storing that. It moves the
+// lane's entry in last to the newest such head, and returns the rows and lanes
+// it changed.
+func (s *laneInboxStore) recoverFiledArtifactNotices(rows []artifactRolloutRow, last map[hubArtifactLaneKey]hubArtifactTold) (map[hubArtifactRolloutKey]bool, []hubArtifactLaneKey, error) {
+	changed := make(map[hubArtifactRolloutKey]bool)
+	var moved []hubArtifactLaneKey
+	for _, row := range rows {
+		if row.settled {
+			continue
+		}
+		for lane, told := range row.lanes.Delivered {
+			if told {
+				continue
+			}
+			notice := hubJobEventPayload{OwnerLane: lane, EventID: artifactNoticeID(row.key, lane)}
+			at, filed, err := s.eventCreatedAt(relayEventDedupeKey("lane.event", notice))
+			if err != nil {
+				return nil, nil, err
+			}
+			// The id carries no time: a notice from before this row was
+			// observed belongs to an earlier rollout of the same head.
+			if !filed || at.UnixMilli() < row.observedMS {
+				continue
+			}
+			row.lanes.Delivered[lane] = true
+			changed[row.key] = true
+			key := hubArtifactLaneKey{row.key.name, lane}
+			// A lane gets no later head until its result is written, so a
+			// recovered notice is its newest, a tie with a stored one included.
+			if !at.Before(last[key].at) {
+				last[key] = hubArtifactTold{head: row.key.head, at: at}
+				moved = append(moved, key)
+			}
+		}
+	}
+	return changed, moved, nil
+}
+
 // loadArtifactRollouts reads the stored rollout state. serveHub calls it before
 // nodes can report. While it fails the hub holds only what it saw itself,
 // writes nothing over the stored rows and tells no lane, and the artifact pass
 // calls it again.
 func (h *HubServer) loadArtifactRollouts(ctx context.Context) error {
 	rollouts, told, err := h.inbox.store.artifactRolloutState(ctx)
+	last := make(map[hubArtifactLaneKey]hubArtifactTold, len(told))
+	for _, row := range told {
+		last[row.key] = hubArtifactTold{head: row.head, at: time.UnixMilli(row.toldMS).UTC()}
+	}
+	var recovered map[hubArtifactRolloutKey]bool
+	var moved []hubArtifactLaneKey
+	if err == nil {
+		recovered, moved, err = h.inbox.store.recoverFiledArtifactNotices(rollouts, last)
+	}
 	if err != nil {
 		h.mu.Lock()
 		h.artifactLoadFailed = true
@@ -173,25 +236,28 @@ func (h *HubServer) loadArtifactRollouts(ctx context.Context) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, row := range rollouts {
-		h.restoreArtifactRolloutLocked(row)
+		h.restoreArtifactRolloutLocked(row, recovered[row.key])
+	}
+	for _, key := range moved {
+		h.markArtifactToldLocked(key)
 	}
 	now := h.now().UTC()
-	for _, row := range told {
-		at := time.UnixMilli(row.toldMS).UTC()
-		if now.Sub(at) > artifactStateRetention {
-			h.markArtifactToldLocked(row.key) // not held, so the next write deletes it
+	for key, told := range last {
+		if now.Sub(told.at) > artifactStateRetention {
+			h.markArtifactToldLocked(key) // not held, so the next write deletes it
 			continue
 		}
-		h.setArtifactToldLocked(row.key, hubArtifactTold{head: row.head, at: at})
+		h.setArtifactToldLocked(key, told)
 	}
-	h.artifactLoaded, h.artifactLoadFailed = true, false
+	h.artifactLoaded, h.artifactLoadFailed, h.artifactEarlyLanes = true, false, nil
 	return nil
 }
 
 // restoreArtifactRolloutLocked puts a stored head back. The hub may have seen
 // it before it could read the row: the stored observation time and outcome
-// stand, and its new parents and in-time registrations are added.
-func (h *HubServer) restoreArtifactRolloutLocked(row artifactRolloutRow) {
+// stand, and its new parents and in-time registrations are added. A row whose
+// recipients were all told is settled even if that write never happened.
+func (h *HubServer) restoreArtifactRolloutLocked(row artifactRolloutRow, recovered bool) {
 	rollout := &hubArtifactRollout{
 		text:      row.text,
 		installed: time.UnixMilli(row.installedMS).UTC(),
@@ -204,11 +270,18 @@ func (h *HubServer) restoreArtifactRolloutLocked(row artifactRolloutRow) {
 	for lane, at := range row.lanes.Registered {
 		rollout.register(lane, time.UnixMilli(at).UTC())
 	}
-	changed := false
-	if seen := h.artifactRolloutSeen[row.key]; seen != nil && !row.settled {
-		for lane, at := range seen.registered {
-			if at.Before(rollout.observed.Add(artifactRolloutRetention)) {
-				changed = rollout.register(lane, at) || changed
+	settled := row.settled || row.lanes.allTold()
+	changed := recovered || settled != row.settled
+	if !settled {
+		var early []map[string]time.Time
+		if seen := h.artifactRolloutSeen[row.key]; seen != nil {
+			early = append(early, seen.registered)
+		}
+		for _, registered := range append(early, h.artifactEarlyLanes) {
+			for lane, at := range registered {
+				if at.Before(rollout.observed.Add(artifactRolloutRetention)) {
+					changed = rollout.register(lane, at) || changed
+				}
 			}
 		}
 	}
@@ -225,7 +298,7 @@ func (h *HubServer) restoreArtifactRolloutLocked(row artifactRolloutRow) {
 		h.artifactParents = make(map[hubArtifactRolloutKey]map[string]bool)
 	}
 	h.artifactParents[row.key] = parents
-	h.holdArtifactRolloutLocked(row.key, rollout, !row.settled)
+	h.holdArtifactRolloutLocked(row.key, rollout, !settled)
 	if changed {
 		h.markArtifactRolloutLocked(row.key)
 	} else {

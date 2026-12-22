@@ -2406,10 +2406,13 @@ report. A lane's last told head is deleted 48 hours after it was told, and
 stops holding back later heads then. A head's row is stored before any lane is
 told of it. The hub reads the state before nodes report; while that read fails
 it sends no rollout notice and writes nothing over the stored rows, and the
-artifact pass reads again. A crash between telling a lane and storing the
-result sends the same event id again, which the relay drops. A lane
-registration that was not yet written when the hub crashed is lost. Which head
-is ordered onto which node is not stored.
+artifact pass reads again. Lanes that register meanwhile are kept for the
+stored rollouts. If the hub stops between telling a lane and storing the
+result, the next start finds the notice in the lane's inbox and does not send
+it again. A rollout whose recipients were all told is settled, even when the
+hub stopped before storing that. A lane registration that was not yet written
+when the hub crashed is lost. Which head is ordered onto which node is not
+stored.
 
 On the hub's hosts.toml, pause new orders without pausing reports:
 

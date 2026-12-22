@@ -392,49 +392,248 @@ func TestArtifactSettlementIsStoredByALaterPass(t *testing.T) {
 	})
 }
 
-// A hub that dies between telling a lane and storing the result leaves the lane
-// owed, so the next one sends the same event id. The relay files it once and
-// answers with the item it holds, which counts as told.
-func TestArtifactNoticeToldAgainAfterACrashIsOneInboxItem(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "hub.sqlite3")
-	clock := time.Now().UTC()
-	filed := func(h *t9735Hub) string {
-		t.Helper()
-		var count int
-		var keys string
-		if err := h.inbox.store.db.QueryRowContext(t.Context(), `SELECT COUNT(*), COALESCE(GROUP_CONCAT(event_key), '') FROM lane_inbox WHERE lane='alpha-design'`).Scan(&count, &keys); err != nil {
+// t9735Filed is the heads of the notices in a lane's inbox, oldest first.
+func t9735Filed(t *testing.T, h *t9735Hub, lane string) string {
+	t.Helper()
+	rows, err := h.inbox.store.db.QueryContext(t.Context(), `SELECT event_key FROM lane_inbox WHERE lane=? ORDER BY id`, lane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var heads string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
 			t.Fatal(err)
 		}
-		if count != 1 || !strings.Contains(keys, t9735Event("a", "alpha-design")) {
-			t.Fatalf("inbox holds %d items (%q), want the one notice", count, keys)
+		for _, head := range []string{"a", "b"} {
+			if strings.Contains(key, t9735Event(head, lane)) {
+				heads += head
+			}
 		}
-		return keys
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return heads
+}
+
+// A hub can stop between any two steps of a rollout. Wherever it stopped, the
+// next one sends no lane an older head after a newer one, and does not open a
+// rollout whose recipients were all told. b follows a; a late node reports a.
+func TestArtifactRestartAtEachStopPoint(t *testing.T) {
+	for _, point := range []struct {
+		name         string
+		fail         string // the write that never commits before the stop
+		unfiled      bool   // the notice does not reach the inbox either
+		alpha, gamma string // the heads in each inbox afterwards, in filing order
+	}{
+		{name: "before the row is stored", fail: `BEFORE INSERT ON artifact_rollouts`, alpha: "ab", gamma: "ab"},
+		{name: "before the notice is filed", unfiled: true, alpha: "ab", gamma: "ab"},
+		{name: "before the result is stored", fail: `BEFORE INSERT ON artifact_lane_heads`, alpha: "b", gamma: "a"},
+		{name: "before the settlement is stored", fail: `BEFORE INSERT ON artifact_rollouts WHEN NEW.settled=1`, alpha: "b", gamma: "a"},
+		{name: "after everything is stored", alpha: "b", gamma: "a"},
+	} {
+		t.Run(point.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "hub.sqlite3")
+			clock := time.Now().UTC()
+			old := t9735Start(t, path, &clock, "alpha-design")
+			old.artifactNotify = nil // the real relay
+			if point.unfiled {
+				old.artifactNotify = func(hubJobEventPayload) bool { return false }
+			}
+			if point.fail != "" {
+				t9735Exec(t, old.inbox.store.db, `CREATE TRIGGER stop `+point.fail+` BEGIN SELECT RAISE(ABORT, 'fixture'); END`)
+			}
+			old.observe(t9735Installed("b", "a", clock))
+			old.pass()
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			current := t9735Open(t, path, &clock, "alpha-design", "gamma-design")
+			current.artifactNotify = nil
+			t9735Exec(t, current.inbox.store.db, `DROP TRIGGER IF EXISTS stop`)
+			if err := current.loadArtifactRollouts(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			current.observe(t9735Installed("a", "0", clock.Add(-time.Hour)), t9735Installed("b", "a", clock))
+			current.pass()
+			current.pass()
+			if alpha, gamma := t9735Filed(t, current, "alpha-design"), t9735Filed(t, current, "gamma-design"); alpha != point.alpha || gamma != point.gamma {
+				t.Fatalf("inboxes hold alpha=%q gamma=%q, want %q and %q", alpha, gamma, point.alpha, point.gamma)
+			}
+		})
+	}
+}
+
+// The older head is already owed when the newer one reaches the lane, and the
+// hub stops before it stores that. An earlier head was recorded in the same
+// millisecond, so the recovered notice has to win a tie.
+func TestArtifactOwedOlderHeadStaysBehindAFiledNewerOne(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.sqlite3")
+	clock := time.Now().UTC()
 	old := t9735Start(t, path, &clock, "alpha-design")
-	old.artifactNotify = nil // the real relay
-	t9735Exec(t, old.inbox.store.db, `CREATE TRIGGER fail_told BEFORE INSERT ON artifact_lane_heads BEGIN SELECT RAISE(ABORT, 'fixture'); END`)
-	old.observe(t9735Installed("a", "0", clock))
+	old.artifactNotify = func(event hubJobEventPayload) bool {
+		if event.EventID == t9735Event("a", "alpha-design") {
+			return false
+		}
+		return old.relayLaneEventContext(old.closeCtx, event, nil).ID != 0
+	}
+	old.observe(t9735Installed("9", "0", clock.Add(-2*time.Hour)))
 	old.pass()
-	first := filed(old)
+	old.observe(t9735Installed("a", "9", clock.Add(-time.Hour)))
+	old.pass()
+	t9735Exec(t, old.inbox.store.db, `CREATE TRIGGER stop BEFORE INSERT ON artifact_lane_heads BEGIN SELECT RAISE(ABORT, 'fixture'); END`)
+	old.observe(t9735Installed("b", "a", clock))
+	old.pass()
+	if got := t9735Filed(t, old, "alpha-design"); got != "b" {
+		t.Fatalf("before the stop the inbox holds %q, want b", got)
+	}
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
+
 	current := t9735Open(t, path, &clock, "alpha-design")
 	current.artifactNotify = nil
-	db := current.inbox.store.db
-	t9735Exec(t, db, `DROP TRIGGER fail_told`)
+	t9735Exec(t, current.inbox.store.db, `DROP TRIGGER stop`)
 	if err := current.loadArtifactRollouts(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if rows := t9735Rows(t, db); len(rows) != 1 || !strings.Contains(rows[0], `"alpha-design":false`) {
-		t.Fatalf("stored before the second send: %q, want the lane still owed", rows)
+	current.pass()
+	current.pass()
+	if got := t9735Filed(t, current, "alpha-design"); got != "b" {
+		t.Fatalf("inbox holds %q, want the newer head alone", got)
+	}
+}
+
+// A head is installed again after its rollout was pruned, and the hub stops
+// before telling. The inbox still holds the first notice. The lane's last head is
+// still set from this rollout, so an older one stays behind it.
+func TestArtifactEarlierNoticeIsNotTheNextRolloutsReceipt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.sqlite3")
+	clock := time.Now().UTC()
+	old := t9735Start(t, path, &clock, "alpha-design")
+	old.artifactNotify = nil
+	old.observe(t9735Installed("a", "b", clock))
+	old.pass()
+	clock = clock.Add(artifactStateRetention + time.Hour)
+	old.pass() // prunes both rows
+	old.artifactNotify = func(hubJobEventPayload) bool { return false }
+	old.observe(t9735Installed("a", "b", clock))
+	old.pass()
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	current := t9735Start(t, path, &clock, "alpha-design")
+	current.artifactNotify = nil
+	current.pass()
+	current.observe(t9735Installed("b", "0", clock.Add(-time.Hour)))
+	current.pass()
+	if got := t9735Filed(t, current, "alpha-design"); got != "a" {
+		t.Fatalf("inbox holds %q, want the newer head alone", got)
+	}
+}
+
+// A lane registers while the stored rows cannot be read, and they are read only
+// after the window has closed.
+func TestArtifactLaneRegisteredDuringAFailedLoadIsStillOwed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.sqlite3")
+	clock := time.Now().UTC()
+	old := t9735Start(t, path, &clock, "alpha-design")
+	old.refuse["alpha-design"] = true
+	old.observe(t9735Installed("a", "0", clock))
+	old.pass()
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	clock = clock.Add(time.Hour)
+	current := t9735Open(t, path, &clock, "alpha-design", "beta-design")
+	db := current.inbox.store.db
+	var lanes string
+	if err := db.QueryRowContext(t.Context(), `SELECT lanes FROM artifact_rollouts`).Scan(&lanes); err != nil {
+		t.Fatal(err)
+	}
+	t9735Exec(t, db, `UPDATE artifact_rollouts SET lanes='{'`)
+	if current.loadArtifactRollouts(t.Context()) == nil {
+		t.Fatal("an unreadable row loaded")
+	}
+	current.enrollArtifactLane("beta-design", clock)
+	clock = clock.Add(artifactRolloutRetention)
+	if _, err := db.ExecContext(t.Context(), `UPDATE artifact_rollouts SET lanes=?`, lanes); err != nil {
+		t.Fatal(err)
 	}
 	current.pass()
-	if second := filed(current); second != first {
-		t.Fatalf("the repeat changed the item: %q then %q", first, second)
+	if got := current.told(); got != t9735Event("a", "beta-design") {
+		t.Fatalf("told %q, want the lane that registered in time", got)
 	}
-	if rows := t9735Rows(t, db); len(rows) != 2 || !strings.Contains(rows[0], `settled=1`) || !strings.Contains(rows[0], `"alpha-design":true`) || !strings.HasPrefix(rows[1], "told alpha-design a ") {
-		t.Fatalf("stored after the second send: %q", rows)
+}
+
+// Another rollout's write can store a registration before the pass has made the
+// lane a recipient. Every recipient told does not settle such a row.
+func TestArtifactStoredRegistrationKeepsARolloutOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.sqlite3")
+	clock := time.Now().UTC()
+	old := t9735Start(t, path, &clock, "alpha-design")
+	old.observe(t9735Installed("a", "0", clock))
+	old.pass()
+	if _, err := old.inbox.store.db.ExecContext(t.Context(), `UPDATE artifact_rollouts SET settled=0, lanes=?`,
+		fmt.Sprintf(`{"delivered":{"alpha-design":true},"registered":{"beta-design":%d}}`, clock.UnixMilli())); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(artifactRolloutRetention + time.Hour)
+	current := t9735Start(t, path, &clock, "alpha-design", "beta-design")
+	current.pass()
+	if got := current.told(); got != t9735Event("a", "beta-design") {
+		t.Fatalf("told %q, want the lane that had registered", got)
+	}
+}
+
+// Nothing is left to deliver or to write, and the rows still go.
+func TestArtifactIdleHubExpiresStoredRows(t *testing.T) {
+	clock := time.Now().UTC()
+	h := t9735Start(t, filepath.Join(t.TempDir(), "hub.sqlite3"), &clock, "alpha-design")
+	h.observe(t9735Installed("a", "0", clock))
+	h.pass()
+	db := h.inbox.store.db
+	if rows := t9735Rows(t, db); len(rows) != 2 || h.pending("a") {
+		t.Fatalf("rows %q, pending %v; want a settled rollout and its last head", rows, h.pending("a"))
+	}
+	clock = clock.Add(artifactStateRetention + time.Minute)
+	h.startArtifactPass(false)
+	eventually(t, 5*time.Second, "both rows are deleted", func() bool { return len(t9735Rows(t, db)) == 0 })
+}
+
+// The window is judged the same with and without a restart, to the fraction of
+// a millisecond.
+func TestArtifactWindowIsTheSameAfterARestartWithinAMillisecond(t *testing.T) {
+	var inTime []bool
+	for _, restart := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "hub.sqlite3")
+		clock := time.Now().UTC().Truncate(time.Millisecond).Add(900 * time.Microsecond)
+		h := t9735Start(t, path, &clock, "alpha-design")
+		h.refuse["alpha-design"] = true
+		h.observe(t9735Installed("a", "0", clock))
+		h.pass()
+		if restart {
+			if err := h.Close(); err != nil {
+				t.Fatal(err)
+			}
+			h = t9735Start(t, path, &clock, "alpha-design")
+		}
+		h.enrollArtifactLane("beta-design", clock.Truncate(time.Millisecond).Add(artifactRolloutRetention+500*time.Microsecond))
+		h.HubServer.mu.Lock()
+		_, registered := h.artifactRollouts[hubArtifactRolloutKey{"rstack", t9735Head("a")}].registered["beta-design"]
+		h.HubServer.mu.Unlock()
+		inTime = append(inTime, registered)
+	}
+	if inTime[0] != inTime[1] {
+		t.Fatalf("registered without a restart %v, after one %v", inTime[0], inTime[1])
 	}
 }
 
@@ -639,9 +838,9 @@ func TestArtifactHeartbeatCompletesWhileStoreIsBlocked(t *testing.T) {
 	}
 }
 
-// The store functions answer the same on every backend; Postgres and MySQL run
-// in CI.
-func TestArtifactRolloutStoreContract(t *testing.T) {
+// The store functions answer the same on every backend. Postgres and MySQL run
+// in CI, whose database jobs select tests by name: keep LaneInboxStore in it.
+func TestLaneInboxStoreArtifactRolloutContract(t *testing.T) {
 	for _, backend := range laneInboxBackends() {
 		t.Run(backend.name, func(t *testing.T) {
 			open := backend.fresh(t)
