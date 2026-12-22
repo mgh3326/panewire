@@ -3,6 +3,8 @@ package panewire
 import (
 	"bytes"
 	"context"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -168,6 +170,42 @@ func TestHubReadyRejectsFailedStopCheckpoint(t *testing.T) {
 	current.Handler().ServeHTTP(reply, request)
 	if reply.Code != http.StatusServiceUnavailable {
 		t.Fatalf("readiness status=%d, body=%q", reply.Code, reply.Body.String())
+	}
+	var rows int
+	if err := current.inbox.store.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM hub_stop_checkpoints").Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("operation checkpoint rows=%d after a failed legacy write, error=%v", rows, err)
+	}
+}
+
+func TestHubReadyKeepsStopNodesWhenOperationStopCheckpointFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.sqlite3")
+	old := deployCheckpointHub(t, path, time.Now)
+	deployCheckpointGate(t, old, deployTestOperation)
+	old.nodes["machine-a"] = &hubNodeRecord{state: "connected", lastPing: old.now()}
+	if _, err := old.inbox.store.db.ExecContext(t.Context(), `CREATE TRIGGER fail_checkpoint
+		BEFORE INSERT ON hub_stop_checkpoints
+		BEGIN SELECT RAISE(ABORT, 'checkpoint fixture'); END`); err != nil {
+		t.Fatal(err)
+	}
+	var logged bytes.Buffer
+	old.logger = slog.New(slog.NewTextHandler(&logged, nil))
+	old.Drain(time.Second)
+	if !strings.Contains(logged.String(), "operation stop checkpoint: ") {
+		t.Errorf("drain log does not name the failed checkpoint: %q", logged.String())
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	current := deployCheckpointHub(t, path, time.Now)
+	request := httptest.NewRequest(http.MethodGet, hubReadyNodesPath, nil)
+	request.Header.Set("Authorization", "Bearer "+t14OperatorToken)
+	reply := httptest.NewRecorder()
+	current.Handler().ServeHTTP(reply, request)
+	if reply.Code != http.StatusOK || strings.TrimSpace(reply.Body.String()) != `{"missing":["machine-a"]}` {
+		t.Fatalf("readiness status=%d, body=%q", reply.Code, reply.Body.String())
+	}
+	if err := current.inbox.store.pinDeployCheckpoint(t.Context(), deployTestOperation); !errors.Is(err, errHubDeployCheckpoint) {
+		t.Fatalf("pin error=%v, want %v", err, errHubDeployCheckpoint)
 	}
 }
 
