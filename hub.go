@@ -545,10 +545,17 @@ type HubServer struct {
 	artifactTargets        map[string]*hubArtifactTarget
 	artifactOrders         map[hubArtifactOrderKey]hubArtifactOrder
 	artifactRollouts       map[hubArtifactRolloutKey]*hubArtifactRollout
-	artifactRolloutSeen    map[hubArtifactRolloutKey]time.Time
-	artifactLatestDelivery map[hubArtifactLaneKey]string
+	artifactRolloutSeen    map[hubArtifactRolloutKey]*hubArtifactRollout // settled heads too
+	artifactLatestDelivery map[hubArtifactLaneKey]hubArtifactTold
 	artifactParents        map[hubArtifactRolloutKey]map[string]bool
 	artifactNotify         func(hubJobEventPayload) bool
+	// Rows the artifact pass still has to write, and whether the stored ones
+	// have been read (hub_artifact_rollout_store.go).
+	artifactChanged     map[hubArtifactRolloutKey]bool
+	artifactToldChanged map[hubArtifactLaneKey]bool
+	artifactLoaded      bool
+	artifactLoadFailed  bool
+	artifactEarlyLanes  map[string]time.Time // registered while the stored rows were unread
 
 	// replayMu excludes registration changes and report settlement from replay walks.
 	replayMu             sync.RWMutex
@@ -579,9 +586,17 @@ type HubServer struct {
 	// quotaMarkBackoff overrides the wait between tries to write the stopped
 	// job's record; zero uses quotaMarkBackoff.
 	quotaMarkBackoff time.Duration
-	// quotaRetryBudget bounds the hk reads of one pass over the unconfirmed
-	// predecessor ends; zero uses quotaRetryBudget.
+	// quotaRetryBudget bounds one pass over stored quota settlements.
 	quotaRetryBudget time.Duration
+	// quotaScanBudget overrides how long one reconcile scan keeps starting
+	// successors; zero uses quotaScanBudget.
+	quotaScanBudget time.Duration
+	// quotaVisited is when the reconcile scan last started on each successor job
+	// (guarded by mu). It is not stored: a restart starts empty.
+	quotaVisited map[string]time.Time
+	// quotaLocalTried is when a settlement pass without hk last tried each
+	// confirmed row (guarded by mu). It is not stored.
+	quotaLocalTried map[quotaSettlementKey]time.Time
 	// quotaWait overrides how long a replacement waits for its successor; zero
 	// uses quotaReplaceWait.
 	quotaWait time.Duration
@@ -640,8 +655,6 @@ type HubServer struct {
 	ownerWork              hubOwnerWork
 	poolActionLocks        hubKeyedLocks
 	poolActionMu           sync.Mutex
-	// unendedPredecessors is guarded by mu (settleClosedPredecessor).
-	unendedPredecessors map[hubClosedAssignment]string
 
 	// quotaRevoked holds the owner revocations a quota-stop withdrawal resumes from.
 	quotaRevokedMu sync.Mutex

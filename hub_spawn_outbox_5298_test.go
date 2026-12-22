@@ -39,7 +39,8 @@ func outboxKeys(t *testing.T, s *laneInboxStore, query string) []string {
 
 func placementOutboxKeys(t *testing.T, s *laneInboxStore) []string {
 	t.Helper()
-	return outboxKeys(t, s, `SELECT request_id||'/'||attempt FROM placement_record_outbox`)
+	key := s.dialect.concat("request_id", "'/'", "attempt")
+	return outboxKeys(t, s, `SELECT `+key+` FROM placement_record_outbox`)
 }
 
 func noticeOutboxKeys(t *testing.T, s *laneInboxStore) []string {
@@ -87,8 +88,8 @@ func TestSpawnOutboxPlacementRowFollowsSnapshot_t5298(t *testing.T) {
 
 // The upgrade copies every snapshot not yet recorded (0 and frozen 2) and every
 // notification not yet delivered (0, held 2, publishing 3) into the outboxes
-// and nothing else. SQLite runs it from ensureSpawnTasks, Postgres from
-// migration 0028.
+// and nothing else. Postgres migration 0028 also copies the rows, while
+// the SQLite and MySQL startup paths reconcile them after creating the tables.
 func TestSpawnOutboxUpgradeBackfillsPendingRows_t5298(t *testing.T) {
 	forEachLaneInboxBackend(t, func(t *testing.T, open func() *laneInboxStore) {
 		s := open()
@@ -97,8 +98,11 @@ func TestSpawnOutboxUpgradeBackfillsPendingRows_t5298(t *testing.T) {
 		}
 		// The store as the previous release left it: no outbox, history only.
 		legacy := []string{`DROP TABLE placement_record_outbox`, `DROP TABLE spawn_notice_outbox`}
-		if s.dialect == dialectPostgres {
+		switch s.dialect {
+		case dialectPostgres:
 			legacy = append(legacy, `DELETE FROM panewire_schema_migrations WHERE version='0028_spawn_outboxes'`)
+		case dialectMySQL:
+			legacy = append(legacy, `DELETE FROM panewire_schema_migrations WHERE version IN ('0020_placement_record_outbox','0021_spawn_notice_outbox')`)
 		}
 		for _, statement := range legacy {
 			if _, err := s.db.Exec(statement); err != nil {
@@ -318,16 +322,23 @@ func TestSpawnOutboxReconcileReadsOwedRowsByIndex_t5298(t *testing.T) {
 			t.Fatal(err)
 		}
 		catalog := `SELECT name FROM sqlite_master WHERE type='index'`
-		if s.dialect == dialectPostgres {
+		noticeIndex := "spawn_notifications_undelivered"
+		switch s.dialect {
+		case dialectPostgres:
 			catalog = `SELECT indexname FROM pg_indexes WHERE schemaname=current_schema()`
+		case dialectMySQL:
+			catalog = `SELECT index_name FROM information_schema.statistics WHERE table_schema=DATABASE()
+				AND seq_in_index=1 AND ((table_name='spawn_placement_snapshots' AND column_name='recorded')
+				OR (table_name='spawn_notifications' AND column_name='delivered'))`
+			noticeIndex = "spawn_notifications_delivered"
 		}
 		have := outboxKeys(t, s, catalog)
-		for _, name := range []string{"spawn_placement_snapshots_unsealed", "spawn_notifications_undelivered"} {
+		for _, name := range []string{"spawn_placement_snapshots_unsealed", noticeIndex} {
 			if !slices.Contains(have, name) {
 				t.Fatalf("index %s missing from %v", name, have)
 			}
 		}
-		if s.dialect == dialectPostgres {
+		if s.dialect != dialectSQLite {
 			return // the planner's choice on an empty table proves nothing; CI checks the index exists
 		}
 		for query, index := range map[string]string{

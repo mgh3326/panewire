@@ -2385,8 +2385,9 @@ stop the node and move the managed link aside before renaming
 `<dir>.legacy-<attempt>` back to `<dir>`.
 
 The first installed or recovered report for a head starts a rollout
-notice for registered design lanes. The notice remains owed for up to
-24 hours from the install for enrolling recipients, including when no
+notice for registered design lanes, unless the install is already more than
+24 hours old. The notice remains owed for up to 24 hours from the hub's first
+report of the head for enrolling recipients, including when no
 lanes are registered. A lane that registers during this window while
 delivery is pending remains eligible for retries after the deadline. Once all
 recipients have been settled, later registrations do not reopen the
@@ -2395,6 +2396,28 @@ its newest delivered notice. Successful reports include recent Git
 ancestors so the hub can order notices across skipped installs. If the
 available history cannot establish the order, the notice stays owed
 within its window.
+
+The hub stores this state in its database (`artifact_rollouts`,
+`artifact_lane_heads`), so a restart continues where it stopped: a finished
+rollout stays finished, only the lanes still owed are told, the 24 hours still
+count from the first report, and a lane is not told of a head older than the
+last one it got, or was getting when the hub stopped. A settled or expired head
+is deleted 48 hours after its first report. A lane's last head is deleted 48
+hours after the hub last filed it or tried to, and stops holding back later
+heads then. Before each attempt the hub stores, in one transaction, that head as
+the lane's last head and a filing mark for the lane. If that write fails nothing
+is filed and a later pass tries again. While that head stays the lane's last
+head, a lane that still has the mark is filed again under the same event id, so
+a notice still in its inbox is not repeated. The hub reads the state before
+nodes report; while that read fails it sends no rollout notice and writes
+nothing over the stored rows, and the artifact pass reads again. A lane that
+registers meanwhile is kept for every rollout still owed that was first reported
+at or before the registration; a later head takes its lanes from the routes. A
+head whose 24 hours end before a read works is announced only to lanes that
+registered for it in time. A rollout whose recipients were all told is settled,
+even when the hub stopped before storing that. A lane registration that was not
+yet written when the hub crashed is lost. Which head is ordered onto which node
+is not stored.
 
 On the hub's hosts.toml, pause new orders without pausing reports:
 

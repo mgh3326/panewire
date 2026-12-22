@@ -193,6 +193,8 @@ func openLaneInboxStore(path string) (*laneInboxStore, error) {
 		`CREATE TABLE IF NOT EXISTS hub_running_instance (slot VARCHAR(16) PRIMARY KEY, instance_id VARCHAR(36) NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS hub_stop_checkpoints (instance_id VARCHAR(36) PRIMARY KEY, cohort TEXT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS hub_deploy_operations (operation_id VARCHAR(16) PRIMARY KEY, instance_id VARCHAR(36) NOT NULL, pinned BIGINT NOT NULL)`,
+		artifactRolloutSchema,
+		artifactLaneHeadSchema,
 		poolActionSchema,
 		`CREATE INDEX IF NOT EXISTS pool_actions_job ON pool_actions(job, phase)`,
 		`CREATE INDEX IF NOT EXISTS pool_actions_phase ON pool_actions(phase, id)`,

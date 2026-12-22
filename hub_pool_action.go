@@ -150,7 +150,7 @@ func (h *HubServer) reconcilePoolActions(ctx context.Context) {
 	}
 	defer h.poolActionMu.Unlock()
 	h.loopTick(loopPoolActions)
-	h.retryClosedPredecessors(ctx, nil)
+	replayErr := h.replayQuotaSettlements(ctx, nil)
 	started := h.now().UTC()
 	actions, err := h.inbox.store.activePoolActions(ctx)
 	if err != nil {
@@ -160,6 +160,9 @@ func (h *HubServer) reconcilePoolActions(ctx context.Context) {
 		return
 	}
 	h.loopClearSilent("hub_pool_action.go:activePoolActions")
+	if replayErr != nil {
+		h.logger.Warn("quota-stop predecessor settlements unavailable", "error", h.inbox.store.loggable("quota settlements", replayErr))
+	}
 	for _, action := range actions {
 		h.loopNoteMade(loopPoolActions, action.ID)
 	}
@@ -585,8 +588,13 @@ func (h *HubServer) reconcileWithdrawnPoolAction(ctx context.Context, action poo
 		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		record, exists, err := h.readJobRecord(readCtx, action.Job)
 		cancel()
+		if err != nil {
+			// Not known yet, which is no mismatch: the row stays pending and
+			// the next pass reads again (hk 9669).
+			return fmt.Errorf("withdrawn hand-over job record unavailable: %w", err)
+		}
 		moved, ownerErr := poolActionOwnerMoved(action, record)
-		if err != nil || !exists || ownerErr != nil || moved || record["state"] != "lost" || record["end_reason"] != action.Data.EndReason {
+		if !exists || ownerErr != nil || moved || record["state"] != "lost" || record["end_reason"] != action.Data.EndReason {
 			return h.refusePoolAction(ctx, action)
 		}
 		// Keep the withdrawn phase so an older hub still dispatches the
@@ -864,7 +872,7 @@ func (h *HubServer) finishPoolAction(ctx context.Context, action poolAction) err
 	}
 	closed := hubClosedAssignment{job: action.Job, node: action.Node, epoch: action.Epoch}
 	if action.Data.Withdrawn {
-		if _, err := h.settlePredecessor(ctx, closed, &action.Data, nil); err != nil {
+		if _, err := h.settlePredecessor(ctx, closed, action.Data, nil, false, h.readJobRecord); err != nil {
 			return err
 		}
 		return h.refusePoolAction(ctx, action)
@@ -900,7 +908,7 @@ func (h *HubServer) finishPoolAction(ctx context.Context, action poolAction) err
 	if !moved && action.Data.Kind == poolActionKindHandover && state == "lost" && reason == action.Data.EndReason {
 		// The action remains replayable until the assignment and hub record
 		// have ended, including when the close predates this hub process.
-		assignmentMoved, err := h.settlePredecessor(ctx, closed, &action.Data, record)
+		assignmentMoved, err := h.settlePredecessor(ctx, closed, action.Data, record, false, h.readJobRecord)
 		if err != nil {
 			return err
 		}

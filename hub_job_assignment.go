@@ -107,9 +107,11 @@ func (h *HubServer) sweepOwnerAssignments(ctx context.Context) {
 	}
 }
 
+var errOwnerAssignmentStoreUnavailable = errors.New("job assignment store unavailable")
+
 func (h *HubServer) ownerAssignmentPath(job string) (string, error) {
 	if h.ownerTransferDir == "" || !hubJobIDPattern.MatchString(job) {
-		return "", errors.New("job assignment store unavailable")
+		return "", errOwnerAssignmentStoreUnavailable
 	}
 	return filepath.Join(h.ownerTransferDir, "_assignments", job+".json"), nil
 }

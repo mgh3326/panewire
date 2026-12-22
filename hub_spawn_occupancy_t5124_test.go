@@ -54,20 +54,24 @@ func TestPlacedColumnsMigrationAppliesBothDialects_t5124(t *testing.T) {
 		if bound := bind(first, 1, "commandcode:fp1"); bound.PlacedAccountKey != "commandcode:fp1" || bound.PlacedAttempt != 1 {
 			t.Fatalf("fresh placed = %q/%d, want commandcode:fp1/1", bound.PlacedAccountKey, bound.PlacedAttempt)
 		}
-		// Roll back to a pre-column store, then upgrade: dropping the columns
-		// and re-running the migration path must bring them back.
-		for _, statement := range []string{
-			`ALTER TABLE spawn_operations DROP COLUMN placed_account_key`,
-			`ALTER TABLE spawn_operations DROP COLUMN placed_attempt`,
-		} {
-			if _, err := s.db.Exec(statement); err != nil {
-				t.Fatal(err)
+		// MySQL's initial spawn_operations migration already includes these
+		// columns. SQLite and Postgres also have a pre-column schema to upgrade.
+		if s.dialect != dialectMySQL {
+			for _, statement := range []string{
+				`ALTER TABLE spawn_operations DROP COLUMN placed_account_key`,
+				`ALTER TABLE spawn_operations DROP COLUMN placed_attempt`,
+			} {
+				if _, err := s.db.Exec(statement); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 		if s.dialect == dialectPostgres {
 			if _, err := s.db.Exec(`DELETE FROM panewire_schema_migrations WHERE version='0022_spawn_placed_account'`); err != nil {
 				t.Fatal(err)
 			}
+		}
+		if s.dialect != dialectSQLite {
 			_ = s.close()
 			s = open()
 		}

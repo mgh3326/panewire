@@ -314,10 +314,13 @@ type HubClient struct {
 	nodeHubClose nodeHubCloseLedger
 	// closeOpsAdvertised is whether the newest capability hello carried
 	// close_ops_v1.
-	closeOpsAdvertised   atomic.Bool
-	closeOpsReasonMu     sync.Mutex
-	closeOpsReason       string
-	closeOpsRecovered    atomic.Bool
+	closeOpsAdvertised atomic.Bool
+	closeOpsReasonMu   sync.Mutex
+	closeOpsReason     string
+	closeOpsRecovered  atomic.Bool
+	// closeOpsBlocked is the readiness answer naming the job that failed the
+	// last recovery try; nil when no try named one.
+	closeOpsBlocked      atomic.Pointer[string]
 	closeOpsRecheckEvery time.Duration       // fixture seam; zero is closeOpsRecheckInterval.
 	processLister        fleet.ProcessLister // fixture seam for close-ops readiness.
 	// closeFences are the watch locks the node holds for jobs with an open

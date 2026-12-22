@@ -616,10 +616,11 @@ type hubCloseLedger struct {
 	pending, clean, folded bool
 }
 
-// hubCloseLedgerRead decides one job's ledger. A job with no events directory
-// is neither pending nor clean: there is nothing to remember.
+// hubCloseLedgerRead decides one job's ledger. A job with no events directory,
+// or with one that holds no close (holdsNoClose), is neither pending nor clean:
+// there is nothing to remember, and the next scan reads it again.
 func hubCloseLedgerRead(a *App, id string) hubCloseLedger {
-	evs, err := a.events(id)
+	evs, entries, err := a.listEvents(id)
 	if errors.Is(err, fs.ErrNotExist) {
 		return hubCloseLedger{}
 	}
@@ -627,6 +628,9 @@ func hubCloseLedgerRead(a *App, id string) hubCloseLedger {
 	// happens to name an intent.
 	if err != nil {
 		return hubCloseLedger{pending: true}
+	}
+	if a.holdsNoClose(id, entries) {
+		return hubCloseLedger{}
 	}
 	if hubPlacementOnly(evs) {
 		return hubCloseLedger{clean: true}
@@ -640,6 +644,25 @@ func hubCloseLedgerRead(a *App, id string) hubCloseLedger {
 		return hubCloseLedger{pending: true, folded: true}
 	}
 	return hubCloseLedger{clean: true, folded: true}
+}
+
+// holdsNoClose reports whether a job can hold no hub close, given how many
+// entries the listing of its events directory held. An open close is always an
+// event, so an empty listing holds none, unless the close-op journal holds an
+// entry or cannot be listed.
+func (a *App) holdsNoClose(id string, entries int) bool {
+	if entries != 0 {
+		return false
+	}
+	dir := filepath.Join(a.Jobs, id, CloseOpDir)
+	if noSymlinks(dir) != nil {
+		return false
+	}
+	ops, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	return err == nil && len(ops) == 0
 }
 
 // hubClosePanePresent asks whether the job's pane is still in the receipt's

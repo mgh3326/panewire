@@ -3,6 +3,7 @@ package panewire
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"os"
@@ -47,6 +48,9 @@ func (client *HubClient) closeOpsReadiness(ctx context.Context) (bool, string) {
 		return false, "no_enabled_file"
 	}
 	if client.nodeHubClose == nil && !client.closeOpsRecovered.Load() {
+		if blocked := client.closeOpsBlocked.Load(); blocked != nil {
+			return false, *blocked
+		}
 		return false, "not_recovered"
 	}
 	if readiness, ok := client.hubCloseLedger().(interface {
@@ -1138,6 +1142,13 @@ func (client *HubClient) runHubCloseSettle(ctx context.Context) {
 			}
 			if recoveryCtx.Err() != nil {
 				return
+			}
+			var failed *fleet.CloseRecoveryJobError
+			if errors.As(err, &failed) {
+				blocked := fmt.Sprintf("not_recovered job=%s: %v", failed.Job, failed.Err)
+				client.closeOpsBlocked.Store(&blocked)
+			} else {
+				client.closeOpsBlocked.Store(nil)
 			}
 			slog.Warn("hub close legacy recovery waits", "error", err)
 			client.nodeLoopNoteError(nodeHubCloseSettle)
