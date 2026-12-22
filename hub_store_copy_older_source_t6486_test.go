@@ -34,7 +34,7 @@ func TestHubStoreCopyOlderSourceReadsMissingTablesAsEmpty_t6486(t *testing.T) {
 	backend := &storeCopyDB{db: db, dialect: dialectSQLite, sqlite: true}
 	// Named here, not read from storeCopyOlderSourceTables, so dropping a table
 	// from that set cannot also drop it from this check.
-	for _, name := range []string{"supersede_lane_cause", "delivery_obligations", "delivery_incidents", "delivery_notice_slots", "delivery_reconciler_state", "hub_stop_nodes"} {
+	for _, name := range []string{"supersede_lane_cause", "delivery_obligations", "delivery_incidents", "delivery_notice_slots", "delivery_reconciler_state", "hub_stop_nodes", "quota_settlements"} {
 		table, ok := storeCopyTableNamed(name)
 		if !ok {
 			t.Fatalf("%s is not a portable table", name)
@@ -89,7 +89,8 @@ func TestHubStoreCopyOlderSourceReadsPresentTable_t6486(t *testing.T) {
 }
 
 // hk 6486, CI only (MySQL and Postgres service containers): a MySQL source
-// written before hk 6384 has none of the delivery tables. The copy completes,
+// written before hk 6384 has none of the delivery tables,
+// nor quota_settlements (hk 9734). The copy completes,
 // and each of those tables is reported as an empty copy. Before the tolerance
 // covered the high-water read, this copy failed after the target was written.
 func TestHubStoreCopyFromOlderSourceWithoutDeliveryTables_t6486(t *testing.T) {
@@ -103,14 +104,14 @@ func TestHubStoreCopyFromOlderSourceWithoutDeliveryTables_t6486(t *testing.T) {
 	// The source's hub has started on this build (hk 6433).
 	recordSpawnBoundBackfill(t, source)
 	delivery := []string{"delivery_obligations", "delivery_incidents", "delivery_notice_slots", "delivery_reconciler_state"}
-	if _, err := source.db.Exec(`DROP TABLE ` + strings.Join(delivery, ", ")); err != nil {
+	if _, err := source.db.Exec(`DROP TABLE quota_settlements, ` + strings.Join(delivery, ", ")); err != nil {
 		t.Fatal(err)
 	}
 	var report bytes.Buffer
 	if err := copyHubStore(t.Context(), mysqlURL, pgURL, "", false, false, &report); err != nil {
 		t.Fatalf("copy from an older source: %v\n%s", err, report.String())
 	}
-	for _, name := range delivery {
+	for _, name := range append(delivery, "quota_settlements") {
 		if !strings.Contains(report.String(), name+" source=0 ") {
 			t.Errorf("missing table %s is not reported as an empty copy:\n%s", name, report.String())
 		}

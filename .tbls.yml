@@ -2,7 +2,7 @@ name: panewire_hub
 desc: |
   Built with MySQL ${MYSQL_VERSION:-8.4} in CI (production is MySQL 26.10.0-cloud, CI is 8.4).
 
-  The hub's MySQL store: 40 tables in eight domains (viewpoints). Each table's comment says why it exists, its role, the store functions that read and write it (file.go:function), and its retention rule as the code has it. MySQL has no foreign keys here (hk 6128); the relations below name each join, lookup or sweep the code walks. Store-to-store copy (hub_store_copy.go) is a migration path and is not listed per table.
+  The hub's MySQL store: 39 tables in eight domains (viewpoints). Each table's comment says why it exists, its role, the store functions that read and write it (file.go:function), and its retention rule as the code has it. MySQL has no foreign keys here (hk 6128); the relations below name each join, lookup or sweep the code walks. Store-to-store copy (hub_store_copy.go) is a migration path and is not listed per table.
 
   Roles (one per table):
   - source of record: the row a fact is read from
@@ -17,7 +17,7 @@ desc: |
   | Lane inbox and digests | 8 |
   | Spawn operations | 5 |
   | Spawn notices, outboxes and placement records | 7 |
-  | Supersede and pool actions | 4 |
+  | Supersede and pool actions | 5 |
   | Consults and owner notices | 2 |
   | Quota, accounts and operator notices | 3 |
   | Delivery obligations, incidents and rollouts | 6 |
@@ -30,7 +30,7 @@ desc: |
     inbox["Lane inbox and digests (7)"]
     ops["Spawn operations (5)"]
     notices["Spawn notices, outboxes, placement (7)"]
-    supersede["Supersede and pool actions (4)"]
+    supersede["Supersede and pool actions (5)"]
     consults["Consults and owner notices (2)"]
     accounts["Quota, accounts, operator notices (3)"]
     delivery["Delivery obligations, incidents and rollouts (6)"]
@@ -386,6 +386,14 @@ comments:
       Read: hub_pool_action_store.go:activePoolActions, poolActionsOf, pendingPoolAction, guardedPoolAction, hasPoolAction, poolRetryReady, observePoolActionStuck.
       Write: hub_pool_action_store.go:insertPoolAction, retryPoolAction, savePoolAction, observePoolActionStuck, replaceSupersedeAction, insertSupersedeAction (INSERT ... SELECT from supersede_fence).
       Retention: hub_store_retention.go:pruneHubStore. Deletes a done or refused row 30 days (poolActionRetention) after final_ms, when no spawn operation for its job is still non-terminal.
+  - table: quota_settlements
+    tableComment: |
+      Why: ends the hub still owes a predecessor's assignment after a quota replacement, kept so a restart does not forget them (hk 9734). confirmed is 1 once hk has shown the end.
+      Role: queue/outbox.
+      Read: hub_quota_settlement_store.go:dueQuotaSettlements, saveQuotaSettlement. No hub code calls them yet (hk 9657).
+      Write: hub_quota_settlement_store.go:saveQuotaSettlement (upsert), confirmQuotaSettlement, deferQuotaSettlement, deleteQuotaSettlement.
+      Retention: none needed: the table holds open debts only, and deleteQuotaSettlement removes a finished one.
+      Relations: none yet: no code joins it (hk 9657 adds the use).
   - table: supersede_fence
     tableComment: |
       Why: the generation fence that revokes supersede landings. One row (singleton=1) holds the current generation.
@@ -581,12 +589,13 @@ viewpoints:
       - launch_fault_episode_locks
   - id: supersede
     name: "Supersede and pool actions"
-    desc: "Pool action intents and the supersede close: landings owed to a parent pane, the generation fence that revokes them, and the lane lock taken per supersede."
+    desc: "Pool action intents and the supersede close: landings owed to a parent pane, ends owed to a quota-replaced predecessor, the generation fence that revokes them, and the lane lock taken per supersede."
     tables:
       - pool_actions
       - supersede_fence
       - supersede_landings
       - supersede_lane_cause
+      - quota_settlements
   - id: consults
     name: "Consults and owner notices"
     desc: "Consult requests answered by a spawn operation, and the recorded decision for each owner notice."
