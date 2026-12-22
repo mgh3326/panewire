@@ -58,11 +58,17 @@ see the next section.
       node clock, nothing is closed (hk 9780): someone may have used the pane;
     - the job's ledger read whole: the events directory listed and every event
       file read within the size bound and decoded, since a skipped one could be
-      this request's `job.brief_submitting`. Only closing needs this; a
+      this request's `job.brief_submitting`. A name starting with `.` is the
+      ledger writer's unpublished temporary file, not an event file: it is not
+      read (hk 9773). Only closing needs this; a
       recorded pane already gone still ends the row `pane_gone`;
-    - the pane is proven the spawn's own — the same proof a killed agent start
+    - the pane is proven the spawn's own — the proof a killed agent start
       uses: tab and pane still match, no working agent, the same state on two
-      reads across the settle. A label match alone never proves it.
+      reads across the settle. Here an agent row with an empty name also counts
+      when the `job.pane_opened` record's `kind` is `devin` or `cmd`, the row's
+      kind is the same and it passes every other check (not focused, cwd,
+      status): those panes are named only once the agent is idle (hk 9773). A
+      label match alone never proves it.
 
     The close is `herdr pane close` of that pane, never of its tab, so a pane
     someone added to the tab survives (hk 9780). When any condition fails,
