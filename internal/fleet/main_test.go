@@ -94,6 +94,12 @@ func TestMain(m *testing.M) {
 	// that does not exist. A test that wants the file sets PANEWIRE_HK_ENV,
 	// or clears it under a temporary HOME.
 	os.Setenv(hkcred.PathEnv, filepath.Join(cache, "no-hk-svc.env"))
+	// A detached watcher runs this stand-in, not the test binary, which would run the suite as a watcher (hk 9702).
+	standIn, err := writeWatcherStandIn(cache)
+	if err != nil {
+		panic(err)
+	}
+	SetWatcherExecutable(func() (string, error) { return standIn, nil })
 	code := m.Run()
 	for _, path := range []string{cache, home} {
 		if err := teststate.RemoveAll(path); err != nil {
