@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -136,29 +137,64 @@ func TestSpawnPaneOpenedWriteFailureRunsNothingAndClosesTab_hk9755(t *testing.T)
 	}
 }
 
-// If the submission record cannot be written, nothing is typed into the pane;
-// the spawn takes its normal failure path.
+// If the submission record cannot be written, nothing is typed into the pane
+// and the tab the spawn launched is closed by the own-pane proof, which needs
+// no confirmed harness session (hk 9780): herdr reports none here, so the
+// session-bound cleanup would keep the pane.
 func TestSpawnBriefSubmittingWriteFailureTypesNothing_hk9755(t *testing.T) {
-	a, s, f, _ := cmdFixture(t)
-	original := f.Do
-	armed := false
-	f.Do = func(c Command) Result {
-		args := strings.Join(c.Args, " ")
-		if strings.HasPrefix(args, "agent wait") && !armed {
-			// The harness is up and idle; the next step types the brief. Break
-			// the ledger now so the submission record cannot be written.
-			armed = true
-			breakEvents(t, a, s.Job)
-		}
-		return original(c)
-	}
-	e := a.Spawn(t.Context(), s)
-	if e == nil {
-		t.Fatal("the spawn landed although its submission record failed")
-	}
-	for _, c := range callsOf(f) {
-		if strings.HasPrefix(c, "pane send-text") || strings.HasPrefix(c, "agent prompt") {
-			t.Fatalf("the brief was typed although its record failed: %q", c)
-		}
+	for _, tc := range []struct {
+		name, kind string
+		fixture    func(t *testing.T) (*App, Spawn, *fakeRunner)
+		// lastRead is the harness's final call before the record is written.
+		lastRead string
+	}{
+		{"cmd", "cmd", func(t *testing.T) (*App, Spawn, *fakeRunner) {
+			a, s, f, _ := cmdFixture(t)
+			return a, s, f
+		}, "agent wait"},
+		{"codex", "codex", func(t *testing.T) (*App, Spawn, *fakeRunner) {
+			footer := "  >_ OpenAI Codex (v0.166.0)\n  directory: ~/tree\n  model: gpt-6.1-example high\n› Ask Codex to do anything\n\n  GPT-6.1 Example high · ~/tree\n  ? for shortcuts\n"
+			a, s, f, _ := newCodexHooksFixture(t, footer)
+			return a, s, f
+		}, "pane read"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, s, f := tc.fixture(t)
+			original := f.Do
+			started, armed := false, false
+			f.Do = func(c Command) Result {
+				args := strings.Join(c.Args, " ")
+				r := original(c)
+				switch {
+				case strings.HasPrefix(args, "pane run") && !strings.Contains(args, " echo "), strings.HasPrefix(args, "agent start"):
+					started = true
+				case strings.HasPrefix(args, "pane list"):
+					return Result{Out: fmt.Sprintf(`{"result":{"panes":[{"pane_id":"w:p1","tab_id":"w:t1","cwd":%q}]}}`, s.CWD)}
+				case strings.HasPrefix(args, "tab list"):
+					return Result{Out: fmt.Sprintf(`{"result":{"tabs":[{"tab_id":"w:t1","label":%q}]}}`, s.Label)}
+				case strings.HasPrefix(args, "agent list"):
+					return Result{Out: fmt.Sprintf(`{"result":{"agents":[{"pane_id":"w:p1","tab_id":"w:t1","name":%q,"agent":%q,"agent_status":"idle","cwd":%q,"state_change_seq":1}]}}`, s.Label, tc.kind, s.CWD)}
+				}
+				if started && !armed && strings.HasPrefix(args, tc.lastRead) {
+					// The harness is up; the next step types the brief. Break
+					// the ledger now so the submission record cannot be written.
+					armed = true
+					breakEvents(t, a, s.Job)
+				}
+				return r
+			}
+			if e := a.Spawn(t.Context(), s); e == nil {
+				t.Fatal("the spawn landed although its submission record failed")
+			}
+			if !armed {
+				t.Fatalf("the ledger was never broken: %v", callsOf(f))
+			}
+			if input := jobInput(t, f); len(input) > 0 {
+				t.Fatalf("the brief was typed although its record failed: %v", input)
+			}
+			if calls := callsOf(f); !slices.Contains(calls, "tab close w:t1") {
+				t.Fatalf("the launched tab was not closed: %v", calls)
+			}
+		})
 	}
 }

@@ -1446,6 +1446,10 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	// is back, so no harness ran (harness_not_started.go). Its cleanup takes the
 	// same proof as a killed agent start, with no cleanup_pending hold.
 	harnessNotStarted := false
+	// submitUnrecorded: job.brief_submitting could not be written, so nothing
+	// was typed. The pane needs no session proof; it takes the killed agent
+	// start's own-pane proof (hk 9780).
+	submitUnrecorded := false
 	// The row records the grant this attempt starts under, so its release
 	// finds the row whatever grant the job holds by then (hk 5294).
 	quotaEpoch, e := jobowner.Epoch(a.Jobs, s.Job)
@@ -1462,7 +1466,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 				switch {
 				case unstarted:
 					closeErr = a.closeUnstartedSpawn(cleanup, s, tab, pane, seat.Kind)
-				case agentStartCut, harnessNotStarted:
+				case agentStartCut, harnessNotStarted, submitUnrecorded:
 					closeErr = a.closeKilledAgentStart(cleanup, s, tab, pane, seat.Kind)
 				default:
 					closeErr = a.closeFailedSpawn(cleanup, s, pane, seat.Kind, harnessSession, briefMayHaveBeenSent, idleWaitTimedOut || ErrorCode(err) == exitSubmitUnconfirmed)
@@ -1733,19 +1737,22 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	// job.brief_submitting is written right before the first call that can
 	// type the brief (hk 9755): a node cut off after it may have the brief
 	// running, so the restart settle never closes the pane. If the write
-	// fails nothing is typed and the spawn takes its normal failure path. For
-	// Codex the composer proof runs first, so its write follows that proof.
+	// fails nothing is typed and the spawn takes its failure path, closing the
+	// pane by the own-pane proof. For Codex the composer proof runs first, so
+	// its write follows that proof.
 	if seat.Kind == "codex" {
 		initialScreen, e = a.codexInitialScreen(launchCtx, s, launch, pane, idleDeadline, &harnessSession)
 		if e != nil {
 			return a.launchBudgetSpent(launchCtx, ctx, e)
 		}
 		if e = a.recordBriefSubmitting(ctx, s, seat, pane, tab); e != nil {
+			submitUnrecorded = true
 			return e
 		}
 		e = a.submitInitialBrief(ctx, seat.Kind, pane, pointer, markPossiblySent)
 	} else {
 		if e = a.recordBriefSubmitting(ctx, s, seat, pane, tab); e != nil {
+			submitUnrecorded = true
 			return e
 		}
 		initialScreen, e = a.sendBriefTracking(ctx, seat.Kind, pane, pointer, markPossiblySent)

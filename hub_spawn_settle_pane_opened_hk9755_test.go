@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // hk 9755: a node cut off after tab create and before the brief once left an
@@ -15,15 +16,25 @@ import (
 // the spawn opened and job.brief_submitting the point after which the brief
 // may be running, and the restart settle ends the row itself.
 
+// ledgerTime is t in the form the ledger records an event's created_at.
+func ledgerTime(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05-07:00") }
+
 // recordJobEvent writes one job event file in the fixture's ledger, numbered
-// so the ledger sequence is the write order.
+// so the ledger sequence is the write order, recorded now.
 func (f *settleFixture) recordJobEvent(t *testing.T, seq int, kind string, payload map[string]any) {
+	t.Helper()
+	f.writeJobEvent(t, seq, map[string]any{"kind": kind, "payload": payload, "created_at": ledgerTime(time.Now())})
+}
+
+// writeJobEvent writes one event file as given.
+func (f *settleFixture) writeJobEvent(t *testing.T, seq int, body map[string]any) {
 	t.Helper()
 	dir := filepath.Join(f.jobs, "jobs", "job-a", "events")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	event, _ := json.Marshal(map[string]any{"kind": kind, "payload": payload})
+	kind, _ := body["kind"].(string)
+	event, _ := json.Marshal(body)
 	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%04d-%s.json", seq, kind)), event, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -68,8 +79,8 @@ func TestSpawnSettleCutOffBeforeBriefClosesPaneAndEndsLost_hk9755(t *testing.T) 
 	if result.Pane != "w1:p1" {
 		t.Fatalf("settled result names pane %q, want the recorded w1:p1", result.Pane)
 	}
-	if herdr.called("tab", "close", "w:t1")+herdr.called("pane", "close", "w:p1") != 1 {
-		t.Fatalf("the proven pane was not closed exactly once: %v", herdr.calls)
+	if herdr.called("pane", "close", "w1:p1") != 1 || herdr.called("tab", "close") != 0 {
+		t.Fatalf("want the proven pane closed exactly once and no tab close: %v", herdr.calls)
 	}
 	wire, _ := json.Marshal(spawnResultWire(*result, true))
 	if parsed, ok := parseHubSpawnResult(wire); !ok || parsed.RC == 0 {
@@ -337,5 +348,175 @@ func TestSpawnSettleRepairedLedgerClosesNextPass_hk9755(t *testing.T) {
 	}
 	if herdr.called("tab", "close")+herdr.called("pane", "close") != 1 {
 		t.Fatalf("pane not closed once the ledger read whole: %v", herdr.calls)
+	}
+}
+
+// otherRequestID is a second attempt of the same job (--job-dup-ok).
+const otherRequestID = "00000000-0000-4000-8000-000000000999"
+
+// The close is bounded by the record's age on the node clock (hk 9780): a pane
+// idle and proven is closed 9 minutes after its job.pane_opened and not 11
+// minutes after, since someone may have used it by then. A record with no
+// readable time has no known age and closes nothing. A pane gone from both
+// lists ends lost whatever the age.
+func TestSpawnSettleCutOffClosesOnlyInsideTheWindow_hk9780(t *testing.T) {
+	recorded := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		at     any // the record's created_at; nil leaves the key out
+		age    time.Duration
+		gone   bool
+		reason string // "" leaves the row executing
+	}{
+		{"9 minutes old", ledgerTime(recorded), 9 * time.Minute, false, spawnLostCutOff},
+		{"11 minutes old", ledgerTime(recorded), 11 * time.Minute, false, ""},
+		{"dated after the node clock", ledgerTime(recorded), -time.Minute, false, ""},
+		{"no event time", nil, time.Minute, false, ""},
+		{"a time that does not parse", "yesterday", time.Minute, false, ""},
+		{"a time that is not a string", 1767323045, time.Minute, false, ""},
+		{"11 minutes old and the pane gone", ledgerTime(recorded), 11 * time.Minute, true, spawnLostPaneGone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			herdr := cutOffHerdr()
+			if tc.gone {
+				herdr.panes = `{"result":{"panes":[]}}`
+			}
+			f := newSettleFixture(t, herdr.run)
+			f.client.now = func() time.Time { return recorded.Add(tc.age) }
+			opened := map[string]any{"kind": "job.pane_opened", "payload": f.paneOpenedPayload()}
+			if tc.at != nil {
+				opened["created_at"] = tc.at
+			}
+			f.writeJobEvent(t, 2, opened)
+			settled, left := f.client.settleExecutingSpawns(t.Context(), f.journal)
+			result, closes := f.stored(t), herdr.called("pane", "close")+herdr.called("tab", "close")
+			if tc.reason == "" {
+				if settled != 0 || left != 1 || result != nil || closes != 0 {
+					t.Fatalf("settled=%d left=%d stored=%+v closes=%d, want the row left executing and nothing closed", settled, left, result, closes)
+				}
+				return
+			}
+			if result == nil || !strings.Contains(result.StdoutTail, "lost: "+tc.reason) {
+				t.Fatalf("settled as %+v, want lost: %s", result, tc.reason)
+			}
+			if want := map[bool]int{false: 1, true: 0}[tc.gone]; closes != want {
+				t.Fatalf("closes=%d, want %d: %v", closes, want, herdr.calls)
+			}
+		})
+	}
+}
+
+// Any job.brief_submitting of this request protects the pane, not only the
+// newest: two overlapping attempts can order their records so that the other
+// one's comes last (hk 9780).
+func TestSpawnSettleAnyBriefSubmittingOfTheRequestProtects_hk9780(t *testing.T) {
+	herdr := cutOffHerdr()
+	f := newSettleFixture(t, herdr.run)
+	foreign := f.paneOpenedPayload()
+	foreign["node_request_id"], foreign["pane_id"] = otherRequestID, "w1:p7"
+	f.recordJobEvent(t, 1, "job.claim", map[string]any{"owner_lane": "owner"})
+	f.recordJobEvent(t, 2, "job.pane_opened", foreign)
+	f.recordJobEvent(t, 3, "job.pane_opened", f.paneOpenedPayload())
+	f.recordJobEvent(t, 4, "job.brief_submitting", map[string]any{"pane_id": "w1:p1", "node_request_id": f.orphan.RequestID})
+	f.recordJobEvent(t, 5, "job.brief_submitting", map[string]any{"pane_id": "w1:p7", "node_request_id": otherRequestID})
+	if settled, left := f.client.settleExecutingSpawns(t.Context(), f.journal); settled != 0 || left != 1 || f.stored(t) != nil {
+		t.Fatalf("settled=%d left=%d stored=%+v", settled, left, f.stored(t))
+	}
+	if herdr.called("pane", "close")+herdr.called("tab", "close") != 0 {
+		t.Fatalf("a pane whose brief was submitted was closed: %v", herdr.calls)
+	}
+}
+
+// Another attempt's later job.pane_opened does not hide this request's own:
+// its pane is still the one the settle proves and closes.
+func TestSpawnSettleLaterForeignPaneOpenedKeepsOurs_hk9780(t *testing.T) {
+	herdr := cutOffHerdr()
+	f := newSettleFixture(t, herdr.run)
+	f.recordPaneOpened(t)
+	foreign := f.paneOpenedPayload()
+	foreign["node_request_id"], foreign["pane_id"] = otherRequestID, "w1:p7"
+	f.recordJobEvent(t, 3, "job.pane_opened", foreign)
+	f.client.runSpawnSettle(t.Context())
+	if result := f.stored(t); result == nil || !strings.Contains(result.StdoutTail, "lost: "+spawnLostCutOff) || result.Pane != "w1:p1" {
+		t.Fatalf("settled as %+v, want this request's pane cut off", result)
+	}
+	if herdr.called("pane", "close", "w1:p1") != 1 || herdr.called("pane", "close")+herdr.called("tab", "close") != 1 {
+		t.Fatalf("want only this request's pane closed: %v", herdr.calls)
+	}
+}
+
+// With job.brief_submitting of this request and no job.spawned, the label
+// rules never decide (hk 9780): only this request's recorded pane gone from
+// both lists ends the row, as pane_gone. Every other case stays executing.
+func TestSpawnSettleSubmittingNeverUsesLabelFallback_hk9780(t *testing.T) {
+	lookalike := `{"result":{"panes":[{"pane_id":"w1:p9","tab_id":"w:t9","label":"label-a","cwd":"/work/a"}]}}`
+	for _, tc := range []struct {
+		name     string
+		panes    string
+		openedBy string // the request of the job.pane_opened record; "" writes none
+		lost     bool
+	}{
+		{"recorded pane present, no matching label", cutOffHerdr().panes, "ours", false},
+		{"recorded pane gone, no matching label", `{"result":{"panes":[]}}`, "ours", true},
+		{"recorded pane gone, a label lookalike remains", lookalike, "ours", true},
+		{"no pane record, no matching label", `{"result":{"panes":[]}}`, "", false},
+		{"only another request's pane record", `{"result":{"panes":[]}}`, otherRequestID, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			herdr := cutOffHerdr()
+			herdr.panes = tc.panes
+			f := newSettleFixture(t, herdr.run)
+			if tc.openedBy != "" {
+				opened := f.paneOpenedPayload()
+				if tc.openedBy != "ours" {
+					opened["node_request_id"] = tc.openedBy
+				}
+				f.recordJobEvent(t, 2, "job.pane_opened", opened)
+			}
+			f.recordJobEvent(t, 3, "job.brief_submitting", map[string]any{"pane_id": "w1:p1", "node_request_id": f.orphan.RequestID})
+			settled, left := f.client.settleExecutingSpawns(t.Context(), f.journal)
+			result := f.stored(t)
+			if !tc.lost {
+				if settled != 0 || left != 1 || result != nil {
+					t.Fatalf("settled=%d left=%d stored=%+v, want the row left executing", settled, left, result)
+				}
+			} else if result == nil || !strings.Contains(result.StdoutTail, "lost: "+spawnLostPaneGone) || result.Pane != "w1:p1" || result.Retryable {
+				t.Fatalf("settled as %+v, want lost: pane_gone of w1:p1", result)
+			}
+			if herdr.called("pane", "close")+herdr.called("tab", "close") != 0 {
+				t.Fatalf("a pane whose brief may be running was closed: %v", herdr.calls)
+			}
+		})
+	}
+}
+
+// The settle closes the proven pane only (hk 9780): a sibling pane someone
+// added to the same tab survives, and no tab close is sent.
+func TestSpawnSettleCutOffClosesOnlyTheProvenPane_hk9780(t *testing.T) {
+	herdr := cutOffHerdr()
+	herdr.agents = []string{nodeAgentList(nodeAgentJSON("w1:p2", "other-work", "working", "/work/a"))}
+	herdr.panes = `{"result":{"panes":[{"pane_id":"w1:p1","tab_id":"w:t1","cwd":"/work/a","agent_status":""},{"pane_id":"w1:p2","tab_id":"w:t1","cwd":"/work/a","agent_status":"working"}]}}`
+	// open is what herdr would still hold: a tab close takes every pane of
+	// the tab, a pane close only the one it names.
+	open := map[string]bool{"w1:p1": true, "w1:p2": true}
+	f := newSettleFixture(t, func(ctx context.Context, args ...string) ([]byte, error) {
+		switch strings.Join(args[:2], " ") {
+		case "pane close":
+			delete(open, args[2])
+		case "tab close":
+			clear(open)
+		}
+		return herdr.run(ctx, args...)
+	})
+	f.recordPaneOpened(t)
+	f.client.runSpawnSettle(t.Context())
+	if result := f.stored(t); result == nil || !strings.Contains(result.StdoutTail, "lost: "+spawnLostCutOff) {
+		t.Fatalf("settled as %+v", result)
+	}
+	if open["w1:p1"] || !open["w1:p2"] {
+		t.Fatalf("panes left %v, want only the sibling w1:p2: %v", open, herdr.calls)
+	}
+	if herdr.called("tab", "close") != 0 {
+		t.Fatalf("the settle sent a tab close: %v", herdr.calls)
 	}
 }
