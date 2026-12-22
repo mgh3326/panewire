@@ -68,6 +68,7 @@ type Daemon struct {
 	caps             GuardResult
 	eventDone        chan struct{}
 	idleDone         chan struct{}
+	quotaDone        chan struct{}
 	hubDone          chan struct{}
 	stallDone        chan struct{}
 	stallSafetyDone  chan struct{}
@@ -320,7 +321,6 @@ func (d *Daemon) Start(ctx context.Context) (startErr error) {
 			if err := d.initStallSafety(); err != nil {
 				return err
 			}
-			d.cfg.Hub.Client.SetIdleWakeManager(manager)
 		}
 	}
 	if d.cfg.InboxRoot != "" {
@@ -406,6 +406,10 @@ func (d *Daemon) Start(ctx context.Context) (startErr error) {
 	d.listener = l
 	runCtx, cancel := context.WithCancel(ctx)
 	d.cancel = cancel
+	if d.idleWake != nil {
+		d.startQuotaPasses(runCtx)
+		d.cfg.Hub.Client.SetIdleWakeManager(d.idleWake)
+	}
 	go d.serve(runCtx)
 	d.startGoroutineDumpSignal(runCtx)
 	go d.runStoreLockMonitor(runCtx, storeLockMonitorPoll, storeLockMonitorWarnAfter, storeLockMonitorRewarn)
@@ -836,6 +840,10 @@ func agentDetectionArrival(ev HerdrEvent) bool {
 	return len(agent) > 0 && !bytes.Equal(agent, []byte("null"))
 }
 
+func (d *Daemon) startQuotaPasses(ctx context.Context) {
+	d.quotaDone = d.idleWake.quota.startPasses(ctx)
+}
+
 func (d *Daemon) idleWakeRetryLoop(ctx context.Context) {
 	d.idleWake.RetrySettled(ctx, time.Now().UTC())
 	ticker := time.NewTicker(time.Second)
@@ -1058,6 +1066,10 @@ func (d *Daemon) Stop() error {
 	if d.idleDone != nil {
 		<-d.idleDone
 		d.idleDone = nil
+	}
+	if d.quotaDone != nil {
+		<-d.quotaDone
+		d.quotaDone = nil
 	}
 	if d.hubDone != nil {
 		<-d.hubDone

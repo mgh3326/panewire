@@ -21,6 +21,11 @@ import (
 	"github.com/mgh3326/panewire/internal/quotastop"
 )
 
+type quotaPassRequest struct {
+	at      time.Time
+	advance bool
+}
+
 type quotaStopManager struct {
 	store   *Store
 	root    string
@@ -53,10 +58,17 @@ type quotaStopManager struct {
 	// publishRetry is how long a failed publication waits before it is tried
 	// again; zero is rungPublishRetry.
 	publishRetry time.Duration
-	mu           sync.Mutex
-	lastPolicy   time.Time
-	policy       quotaPolicy
-	policyOK     bool
+	// mu serializes quota passes and stall actions and protects the policy
+	// cache and no-job retry times. passMu protects only the request mailbox.
+	mu         sync.Mutex
+	lastPolicy time.Time
+	policy     quotaPolicy
+	policyOK   bool
+	quotaNoJob map[string]time.Time
+
+	passMu      sync.Mutex
+	passWake    chan struct{}
+	pendingPass *quotaPassRequest
 	// clock times the observation phases; nil is time.Now.
 	clock func() time.Time
 	// show reports a pane's quota wait token, or clears it with an empty
@@ -373,6 +385,7 @@ func (q *quotaStopManager) jobFacts(jobID, scanned string) (role, inherited, tas
 	return role, inherited, taskID, profile
 }
 
+// loadPolicy reads or refreshes the policy cache. Caller holds q.mu.
 func (q *quotaStopManager) loadPolicy(ctx context.Context, now time.Time) (quotaPolicy, bool) {
 	if !q.lastPolicy.IsZero() && now.Sub(q.lastPolicy) < 5*time.Minute {
 		return q.policy, q.policyOK
@@ -508,6 +521,86 @@ const (
 	quotaStopLookupBudget = 5 * time.Second
 )
 
+// quotaNoJobRetry bounds how often a pane with no single local job incurs a
+// jobs-directory scan while the same idle episode lasts.
+const quotaNoJobRetry = 5 * time.Minute
+
+// pendingQuotaWake is shared by the ordered scan and the check before each
+// observation. Reservation rows count even if they have no decision yet.
+const pendingQuotaWake = ` FROM idle_wake_candidates c
+JOIN idle_wake_panes p ON p.pane_id=c.pane_id AND p.episode_seq=c.state_change_seq AND p.agent_status IN ('idle','done')
+WHERE c.settled_at IS NOT NULL
+AND (c.decision='suppressed' OR (c.decision='assigned' AND c.materialized_at IS NOT NULL))
+AND NOT EXISTS (SELECT 1 FROM quota_stop_decisions d WHERE d.event_id=c.event_id)`
+
+func (s *Store) pendingQuotaWakeIDs(ctx context.Context) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.QueryContext(ctx, `SELECT c.event_id`+pendingQuotaWake+` ORDER BY c.settled_at,c.pane_id,c.state_change_seq`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (s *Store) pendingQuotaWake(ctx context.Context, id string) (idleWakeCandidate, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return scanIdleWakeCandidate(s.db.QueryRowContext(ctx, `SELECT c.pane_id,p.state_change_seq,c.workspace_id,c.label,p.agent_status,c.changed_at,c.due_at,c.settled_at,c.event_id,c.owner_lane,c.text,c.job_id`+pendingQuotaWake+` AND c.event_id=?`, id))
+}
+
+// observePending reads eligible wakes in settle order. Caller holds q.mu.
+func (q *quotaStopManager) observePending(ctx context.Context, at time.Time) {
+	ids, err := q.store.pendingQuotaWakeIDs(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			q.logger.Warn("idle-wake pending quota scan unavailable")
+		}
+		return
+	}
+	live := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
+		live[id] = struct{}{}
+		if at.Before(q.quotaNoJob[id]) {
+			continue
+		}
+		candidate, err := q.store.pendingQuotaWake(ctx, id)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				delete(q.quotaNoJob, id)
+			} else if ctx.Err() == nil {
+				q.logger.Warn("idle-wake pending quota candidate unavailable")
+			}
+			continue
+		}
+		if q.observeBounded(ctx, candidate, at) && ctx.Err() == nil {
+			if q.quotaNoJob == nil {
+				q.quotaNoJob = make(map[string]time.Time)
+			}
+			q.quotaNoJob[id] = at.Add(quotaNoJobRetry)
+		} else {
+			delete(q.quotaNoJob, id)
+		}
+	}
+	for id := range q.quotaNoJob {
+		if _, ok := live[id]; !ok {
+			delete(q.quotaNoJob, id)
+		}
+	}
+}
+
 func (q *quotaStopManager) observeBounded(ctx context.Context, c idleWakeCandidate, now time.Time) (noJob bool) {
 	return q.observe(ctx, c, now)
 }
@@ -642,13 +735,14 @@ func (q *quotaStopManager) keepRungOut(ctx context.Context, job string, stop quo
 // exist yet. fresh reports that this call created it; decided reports that the
 // row already carries a decision, so the stop was acted on before.
 func (q *quotaStopManager) reserveDecision(ctx context.Context, c idleWakeCandidate, job HubActiveJob, now time.Time) (fresh, decided bool, err error) {
-	q.store.mu.Lock()
-	defer q.store.mu.Unlock()
 	// A reservation made earlier (observe reserves before it reads the screen,
 	// actOnQuotaStop reserves again) keeps its attempt: the ledger is not read
 	// again, so a transient read failure cannot strand an undecided row.
 	var decision string
-	switch err := q.store.db.QueryRowContext(ctx, `SELECT decision FROM quota_stop_decisions WHERE event_id=?`, c.EventID).Scan(&decision); {
+	q.store.mu.Lock()
+	err = q.store.db.QueryRowContext(ctx, `SELECT decision FROM quota_stop_decisions WHERE event_id=?`, c.EventID).Scan(&decision)
+	q.store.mu.Unlock()
+	switch {
 	case err == nil:
 		return false, decision != "", nil
 	case !errors.Is(err, sql.ErrNoRows):
@@ -661,6 +755,19 @@ func (q *quotaStopManager) reserveDecision(ctx context.Context, c idleWakeCandid
 	attempt, err := fleet.CurrentAttempt(filepath.Join(q.root, "jobs"), job.JobID)
 	if err != nil {
 		return false, false, err
+	}
+	q.store.mu.Lock()
+	defer q.store.mu.Unlock()
+	// A settled idle-wake may have moved during the job or attempt lookup.
+	// Read its current sequence under the same lock as the reservation.
+	if !c.SettledAt.IsZero() {
+		err := q.store.db.QueryRowContext(ctx, `SELECT p.state_change_seq`+pendingQuotaWake+` AND c.event_id=?`, c.EventID).Scan(&c.StateChangeSeq)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, false, nil
+		}
+		if err != nil {
+			return false, false, err
+		}
 	}
 	// A stall examination's candidate keeps its local sequence in the stall wake
 	// row, not in the candidate (job_inactivity.go).
@@ -916,12 +1023,76 @@ func (q *quotaStopManager) recordDecisionFor(ctx context.Context, c idleWakeCand
 	}
 	return n != 0, nil
 }
-func (q *quotaStopManager) tick(ctx context.Context, now time.Time, advanceSettle bool) {
+
+// startPasses enables asynchronous requests before starting the daemon's
+// single consumer. Its done channel follows the daemon context.
+func (q *quotaStopManager) startPasses(ctx context.Context) chan struct{} {
+	wake := make(chan struct{}, 1)
+	q.passMu.Lock()
+	q.passWake = wake
+	q.passMu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wake:
+				q.passMu.Lock()
+				request := q.pendingPass
+				q.pendingPass = nil
+				q.passMu.Unlock()
+				q.tick(ctx, request.at, request.advance)
+			}
+		}
+	}()
+	return done
+}
+
+// requestPass schedules quota work without waiting for an in-flight pass.
+// Without a daemon consumer the same pass runs synchronously.
+func (q *quotaStopManager) requestPass(ctx context.Context, at time.Time, advance bool) {
+	q.passMu.Lock()
+	if q.passWake == nil {
+		q.passMu.Unlock()
+		q.tick(ctx, at, advance)
+		return
+	}
+	if q.pendingPass == nil {
+		q.pendingPass = &quotaPassRequest{at: at, advance: advance}
+		// Only the first request in a batch signals the worker. The worker
+		// consumes the signal before clearing the batch.
+		select {
+		case q.passWake <- struct{}{}:
+		default:
+		}
+	} else {
+		if at.After(q.pendingPass.at) {
+			q.pendingPass.at = at
+		}
+		q.pendingPass.advance = q.pendingPass.advance || advance
+	}
+	q.passMu.Unlock()
+}
+
+func (q *quotaStopManager) tick(ctx context.Context, now time.Time, advance bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if advanceSettle {
+	if ctx.Err() != nil {
+		return
+	}
+	if advance {
 		q.drainBlocked(ctx, now)
 	}
+	q.observePending(ctx, now)
+	if ctx.Err() == nil {
+		q.finishPass(ctx, now)
+	}
+}
+
+// finishPass refreshes waits and clears, then drains the outbox. Caller holds q.mu.
+func (q *quotaStopManager) finishPass(ctx context.Context, now time.Time) {
 	// A pending wait keeps its pane token before the outbox can clear it.
 	q.refreshQuotaWaits(ctx, now)
 	// A clear herdr refused earlier is tried again until the token lapses.

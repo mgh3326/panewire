@@ -274,7 +274,7 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_first_delivery.deliv
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS idle_wake_panes (
 	 pane_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL DEFAULT '', label TEXT NOT NULL DEFAULT '',
 	 agent_status TEXT NOT NULL, state_change_seq INTEGER NOT NULL, upstream_revision INTEGER NOT NULL DEFAULT 0,
-	 upstream_state_change_seq INTEGER NOT NULL DEFAULT 0,
+	 upstream_state_change_seq INTEGER NOT NULL DEFAULT 0, episode_seq INTEGER NOT NULL DEFAULT 0,
 	 upstream_generation INTEGER NOT NULL DEFAULT 1, changed_at INTEGER NOT NULL
 	)`); err != nil {
 		db.Close()
@@ -293,6 +293,10 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_first_delivery.deliv
 	} else if columnErr != nil {
 		db.Close()
 		return nil, columnErr
+	}
+	if err := migrateIdleWakeEpisodes(db); err != nil {
+		db.Close()
+		return nil, err
 	}
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS idle_wake_candidates (
 	 pane_id TEXT NOT NULL, state_change_seq INTEGER NOT NULL, workspace_id TEXT NOT NULL DEFAULT '',
@@ -316,6 +320,30 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_first_delivery.deliv
 	return s, nil
 }
 func (s *Store) Path() string { return s.path }
+
+// migrateIdleWakeEpisodes keeps the exact-sequence match for pre-upgrade
+// observations. The column and its backfill commit together so a failed open
+// can retry both.
+func migrateIdleWakeEpisodes(db *sql.DB) error {
+	var column string
+	err := db.QueryRow(`SELECT name FROM pragma_table_info('idle_wake_panes') WHERE name='episode_seq'`).Scan(&column)
+	if err != sql.ErrNoRows {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`ALTER TABLE idle_wake_panes ADD COLUMN episode_seq INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE idle_wake_panes SET episode_seq=state_change_seq`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) Close() error { return s.db.Close() }
 
 type Event struct {
