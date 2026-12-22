@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode"
@@ -45,6 +46,14 @@ func discoverBackendTests(dir string, tags ...string) ([]string, error) {
 
 // discoverBackendTestFiles maps each backend test to the file that declares it.
 func discoverBackendTestFiles(dir string, tags ...string) (map[string]string, error) {
+	return discoverTestFilesReaching(dir, tags, "forEachLaneInboxBackend", "laneInboxBackends", "forEachHubInboxStorage")
+}
+
+// discoverTestFilesReaching maps each test that reaches one of from to the file
+// that declares it. An entry of from is a function name, or a quoted string,
+// which stands for every function holding that string, as a literal or through
+// a constant.
+func discoverTestFilesReaching(dir string, tags []string, from ...string) (map[string]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -89,7 +98,23 @@ func discoverBackendTestFiles(dir string, tags ...string) (map[string]string, er
 		}
 	}
 
-	// Walk backwards from the backend helpers. Function references count
+	constants := make(map[string]string)
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			if gen, ok := decl.(*ast.GenDecl); ok && gen.Tok == token.CONST {
+				for _, spec := range gen.Specs {
+					value := spec.(*ast.ValueSpec)
+					for i, expr := range value.Values {
+						if quoted, ok := quotedString(expr); ok && i < len(value.Names) {
+							constants[value.Names[i].Name] = quoted
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Walk backwards from the start points. Function references count
 	// because tests can pass helpers as callbacks as well as call them.
 	callers := make(map[string][]string)
 	tests := make(map[string]string)
@@ -119,6 +144,13 @@ func discoverBackendTestFiles(dir string, tags ...string) (map[string]string, er
 					if !selectors[node] && (node.Obj == nil || node.Obj.Kind == ast.Fun) {
 						callers[node.Name] = append(callers[node.Name], name)
 					}
+					if quoted, ok := constants[node.Name]; ok && !selectors[node] && (node.Obj == nil || node.Obj.Kind == ast.Con) {
+						callers[quoted] = append(callers[quoted], name)
+					}
+				case *ast.BasicLit:
+					if quoted, ok := quotedString(node); ok {
+						callers[quoted] = append(callers[quoted], name)
+					}
 				}
 				return true
 			})
@@ -127,7 +159,7 @@ func discoverBackendTestFiles(dir string, tags ...string) (map[string]string, er
 
 	found := make(map[string]string)
 	seen := make(map[string]bool)
-	queue := []string{"forEachLaneInboxBackend", "laneInboxBackends"}
+	queue := slices.Clone(from)
 	for len(queue) > 0 {
 		name := queue[0]
 		queue = queue[1:]
@@ -141,4 +173,14 @@ func discoverBackendTestFiles(dir string, tags ...string) (map[string]string, er
 		queue = append(queue, callers[name]...)
 	}
 	return found, nil
+}
+
+// quotedString returns a string literal in the one quoted form the walk uses.
+func quotedString(expr ast.Expr) (string, bool) {
+	literal, ok := expr.(*ast.BasicLit)
+	if !ok || literal.Kind != token.STRING {
+		return "", false
+	}
+	value, err := strconv.Unquote(literal.Value)
+	return strconv.Quote(value), err == nil
 }

@@ -22,7 +22,10 @@ type ciPRJob struct {
 		Matrix map[string][]string `yaml:"matrix"`
 	} `yaml:"strategy"`
 	Steps []struct {
-		Run string `yaml:"run"`
+		Name string            `yaml:"name"`
+		If   string            `yaml:"if"`
+		Env  map[string]string `yaml:"env"`
+		Run  string            `yaml:"run"`
 	} `yaml:"steps"`
 }
 
