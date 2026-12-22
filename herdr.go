@@ -384,7 +384,7 @@ func (c *HerdrClient) agyEventStatus(ctx context.Context, pane, status string) s
 type HerdrEvent struct {
 	Kind                             string
 	PaneID, WorkspaceID, AgentStatus string
-	Revision                         int64
+	Revision, StateChangeSeq         int64
 	Raw                              json.RawMessage
 	UnknownFields                    json.RawMessage
 	// Agent is pane_agent_detected's agent member verbatim — empty when the
@@ -557,11 +557,12 @@ func decodeHerdrEvent(line []byte) (HerdrEvent, bool) {
 		return HerdrEvent{}, false
 	}
 	var e struct {
-		Type        string `json:"type"`
-		PaneID      string `json:"pane_id"`
-		WorkspaceID string `json:"workspace_id"`
-		AgentStatus string `json:"agent_status"`
-		Revision    int64  `json:"revision"`
+		Type           string `json:"type"`
+		PaneID         string `json:"pane_id"`
+		WorkspaceID    string `json:"workspace_id"`
+		AgentStatus    string `json:"agent_status"`
+		Revision       int64  `json:"revision"`
+		StateChangeSeq int64  `json:"state_change_seq"`
 	}
 	var kind string
 	if json.Unmarshal(env.Event, &kind) != nil {
@@ -575,12 +576,18 @@ func decodeHerdrEvent(line []byte) (HerdrEvent, bool) {
 	if kind == "" {
 		return HerdrEvent{}, false
 	}
-	if e.AgentStatus == "" && len(env.Data) > 0 {
+	if (e.AgentStatus == "" || e.StateChangeSeq == 0) && len(env.Data) > 0 {
 		var d struct {
-			AgentStatus string `json:"agent_status"`
+			AgentStatus    string `json:"agent_status"`
+			StateChangeSeq int64  `json:"state_change_seq"`
 		}
 		_ = json.Unmarshal(env.Data, &d)
-		e.AgentStatus = d.AgentStatus
+		if e.AgentStatus == "" {
+			e.AgentStatus = d.AgentStatus
+		}
+		if e.StateChangeSeq == 0 {
+			e.StateChangeSeq = d.StateChangeSeq
+		}
 	}
 	var object map[string]json.RawMessage
 	payload := env.Data
@@ -590,7 +597,7 @@ func decodeHerdrEvent(line []byte) (HerdrEvent, bool) {
 		_ = json.Unmarshal(env.Data, &object)
 	}
 	known := map[string]bool{
-		"type": true, "pane_id": true, "workspace_id": true, "agent_status": true, "revision": true,
+		"type": true, "pane_id": true, "workspace_id": true, "agent_status": true, "revision": true, "state_change_seq": true,
 		"agent": true, "display_agent": true, "title": true, "state_labels": true, "scroll": true,
 		"matched_line": true, "read": true, "truncated": true, "format": true, "tab_id": true, "text": true,
 		"source": true, "offset_from_bottom": true, "max_offset_from_bottom": true, "viewport_rows": true,
@@ -603,7 +610,7 @@ func decodeHerdrEvent(line []byte) (HerdrEvent, bool) {
 		}
 	}
 	uj, _ := json.Marshal(unknown)
-	ev := HerdrEvent{Kind: kind, PaneID: e.PaneID, WorkspaceID: e.WorkspaceID, AgentStatus: e.AgentStatus, Revision: e.Revision, Raw: append(json.RawMessage(nil), line...), UnknownFields: uj}
+	ev := HerdrEvent{Kind: kind, PaneID: e.PaneID, WorkspaceID: e.WorkspaceID, AgentStatus: e.AgentStatus, Revision: e.Revision, StateChangeSeq: e.StateChangeSeq, Raw: append(json.RawMessage(nil), line...), UnknownFields: uj}
 	if isPaneCreatedEvent(kind) || isAgentDetectedEvent(kind) {
 		var data struct {
 			Pane *struct {

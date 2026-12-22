@@ -68,6 +68,7 @@ type Daemon struct {
 	caps             GuardResult
 	eventDone        chan struct{}
 	idleDone         chan struct{}
+	quotaDone        chan struct{}
 	hubDone          chan struct{}
 	stallDone        chan struct{}
 	stallSafetyDone  chan struct{}
@@ -320,7 +321,6 @@ func (d *Daemon) Start(ctx context.Context) (startErr error) {
 			if err := d.initStallSafety(); err != nil {
 				return err
 			}
-			d.cfg.Hub.Client.SetIdleWakeManager(manager)
 		}
 	}
 	if d.cfg.InboxRoot != "" {
@@ -406,6 +406,10 @@ func (d *Daemon) Start(ctx context.Context) (startErr error) {
 	d.listener = l
 	runCtx, cancel := context.WithCancel(ctx)
 	d.cancel = cancel
+	if d.idleWake != nil {
+		d.startQuotaPasses(runCtx)
+		d.cfg.Hub.Client.SetIdleWakeManager(d.idleWake)
+	}
 	go d.serve(runCtx)
 	d.startGoroutineDumpSignal(runCtx)
 	go d.runStoreLockMonitor(runCtx, storeLockMonitorPoll, storeLockMonitorWarnAfter, storeLockMonitorRewarn)
@@ -614,15 +618,7 @@ func (d *Daemon) eventLoop(ctx context.Context) {
 					// The agy busy check (hk 5241) judges an idle or done agy
 					// pane by its screen before idle-wake sees it.
 					status := client.agyEventStatus(ctx, ev.PaneID, ev.AgentStatus)
-					if err := d.idleWake.Observe(ctx, HerdrAgentState{PaneID: ev.PaneID, WorkspaceID: ev.WorkspaceID, Status: status, Revision: ev.Revision}, time.Now().UTC()); err != nil {
-						d.cfg.Logger.Warn("idle-wake observation rejected")
-					} else if status == "working" && d.stallSafety != nil {
-						if _, state, err := d.stallSafety.sequence(ctx, ev.PaneID); err == nil && state == "working" {
-							if err := d.stallSafety.state.markWorking(ctx, ev.PaneID); err != nil {
-								d.cfg.Logger.Warn("stall safety working state was not recorded", "error", err)
-							}
-						}
-					}
+					d.observeIdleWakeStatus(ctx, ev, status, time.Now().UTC())
 				}
 				// output_matched is a wake signal only: the payload carries no
 				// text, so the detector classifies on its own bounded read.
@@ -834,6 +830,25 @@ func agentDetectionArrival(ev HerdrEvent) bool {
 	}
 	agent := bytes.TrimSpace(ev.Agent)
 	return len(agent) > 0 && !bytes.Equal(agent, []byte("null"))
+}
+
+func (d *Daemon) observeIdleWakeStatus(ctx context.Context, ev HerdrEvent, status string, at time.Time) {
+	if err := d.idleWake.Observe(ctx, HerdrAgentState{
+		PaneID: ev.PaneID, WorkspaceID: ev.WorkspaceID, Status: status, Revision: ev.Revision,
+		SourceStateChangeSeq: ev.StateChangeSeq, SourceUnconfirmed: ev.StateChangeSeq == 0,
+	}, at); err != nil {
+		d.cfg.Logger.Warn("idle-wake observation rejected")
+	} else if status == "working" && d.stallSafety != nil {
+		if _, state, err := d.stallSafety.sequence(ctx, ev.PaneID); err == nil && state == "working" {
+			if err := d.stallSafety.state.markWorking(ctx, ev.PaneID); err != nil {
+				d.cfg.Logger.Warn("stall safety working state was not recorded", "error", err)
+			}
+		}
+	}
+}
+
+func (d *Daemon) startQuotaPasses(ctx context.Context) {
+	d.quotaDone = d.idleWake.quota.startPasses(ctx)
 }
 
 func (d *Daemon) idleWakeRetryLoop(ctx context.Context) {
@@ -1058,6 +1073,10 @@ func (d *Daemon) Stop() error {
 	if d.idleDone != nil {
 		<-d.idleDone
 		d.idleDone = nil
+	}
+	if d.quotaDone != nil {
+		<-d.quotaDone
+		d.quotaDone = nil
 	}
 	if d.hubDone != nil {
 		<-d.hubDone

@@ -160,7 +160,7 @@ func (d *Daemon) runStallSafety(ctx context.Context) {
 	}
 }
 
-func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit time.Duration) (*stallSafetyManager, error) {
+func newStallSafetyManager(q *quotaStopManager, _ *idleWakeManager, limit time.Duration) (*stallSafetyManager, error) {
 	state, err := newStallSafetyState(q.store)
 	if err != nil {
 		return nil, err
@@ -264,8 +264,8 @@ func newStallSafetyManager(q *quotaStopManager, idle *idleWakeManager, limit tim
 	}
 	m.record = q.hk.note
 	m.act = func(ctx context.Context, r stallSafetyExamination, detail stallSafetyDetails, key string, now time.Time) (string, error) {
-		idle.mu.Lock()
-		defer idle.mu.Unlock()
+		q.mu.Lock()
+		defer q.mu.Unlock()
 		current, ok := m.lookup(ctx, r.pane)
 		if !ok {
 			if completed, found, err := m.completedJob(ctx, r.pane); err == nil && found && completed.JobID == r.job {
