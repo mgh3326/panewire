@@ -48,6 +48,9 @@ type HerdrAgentState struct {
 	// declare that herdr's revision or state-change namespace moved backwards;
 	// an older event racing a newer snapshot is ignored instead.
 	Authoritative bool
+	// SourceUnconfirmed marks a stream status event without an upstream
+	// sequence. It can advance delivery, but quota must wait for confirmation.
+	SourceUnconfirmed bool
 }
 
 type idleWakeCandidate struct {
@@ -231,7 +234,7 @@ func (s *Store) idleWakeNamespace(ctx context.Context) (string, error) {
 
 type idleWakePaneState struct {
 	WorkspaceID, Label, Status                                   string
-	StateChangeSeq, EpisodeSeq                                   uint64
+	StateChangeSeq, EpisodeSeq, UpstreamStateLocalSeq            uint64
 	UpstreamRevision, UpstreamStateChangeSeq, UpstreamGeneration int64
 	ChangedAt                                                    time.Time
 }
@@ -239,7 +242,7 @@ type idleWakePaneState struct {
 func scanIdleWakePaneState(row *sql.Row) (idleWakePaneState, bool, error) {
 	var state idleWakePaneState
 	var changedAt int64
-	err := row.Scan(&state.WorkspaceID, &state.Label, &state.Status, &state.StateChangeSeq, &state.EpisodeSeq, &state.UpstreamRevision, &state.UpstreamStateChangeSeq, &state.UpstreamGeneration, &changedAt)
+	err := row.Scan(&state.WorkspaceID, &state.Label, &state.Status, &state.StateChangeSeq, &state.EpisodeSeq, &state.UpstreamStateLocalSeq, &state.UpstreamRevision, &state.UpstreamStateChangeSeq, &state.UpstreamGeneration, &changedAt)
 	if err == sql.ErrNoRows {
 		return idleWakePaneState{}, false, nil
 	}
@@ -275,12 +278,16 @@ func (m *idleWakeManager) Observe(ctx context.Context, observation HerdrAgentSta
 		return err
 	}
 	defer tx.Rollback()
-	state, found, err := scanIdleWakePaneState(tx.QueryRowContext(ctx, `SELECT workspace_id,label,agent_status,state_change_seq,episode_seq,upstream_revision,upstream_state_change_seq,upstream_generation,changed_at FROM idle_wake_panes WHERE pane_id=?`, observation.PaneID))
+	state, found, err := scanIdleWakePaneState(tx.QueryRowContext(ctx, `SELECT workspace_id,label,agent_status,state_change_seq,episode_seq,upstream_state_local_seq,upstream_revision,upstream_state_change_seq,upstream_generation,changed_at FROM idle_wake_panes WHERE pane_id=?`, observation.PaneID))
 	if err != nil {
 		return err
 	}
 	if !found {
-		_, err = tx.ExecContext(ctx, `INSERT INTO idle_wake_panes(pane_id,workspace_id,label,agent_status,state_change_seq,episode_seq,upstream_revision,upstream_state_change_seq,upstream_generation,changed_at) VALUES(?,?,?,?,?,?,?,?,?,?)`, observation.PaneID, observation.WorkspaceID, observation.Label, observation.Status, 1, 1, observation.Revision, observation.SourceStateChangeSeq, 1, at.UnixMilli())
+		confirmedSeq := 1
+		if observation.SourceUnconfirmed {
+			confirmedSeq = 0
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO idle_wake_panes(pane_id,workspace_id,label,agent_status,state_change_seq,episode_seq,upstream_state_local_seq,upstream_revision,upstream_state_change_seq,upstream_generation,changed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, observation.PaneID, observation.WorkspaceID, observation.Label, observation.Status, 1, 1, confirmedSeq, observation.Revision, observation.SourceStateChangeSeq, 1, at.UnixMilli())
 		if err != nil {
 			return err
 		}
@@ -336,20 +343,33 @@ func (m *idleWakeManager) Observe(ctx context.Context, observation HerdrAgentSta
 			return err
 		}
 	}
+	sequence := state.StateChangeSeq
+	if observation.Status != state.Status {
+		sequence++
+	}
+	confirmedSeq := state.UpstreamStateLocalSeq
+	if !observation.SourceUnconfirmed {
+		confirmedSeq = sequence
+	}
+	episode := state.EpisodeSeq
 	if observation.Status == state.Status {
-		_, err = tx.ExecContext(ctx, `UPDATE idle_wake_panes SET workspace_id=?,label=?,upstream_revision=?,upstream_state_change_seq=?,upstream_generation=? WHERE pane_id=?`, workspace, label, nextRevision, nextSourceSequence, generation, observation.PaneID)
+		// The stream may have carried the change before the snapshot exposed
+		// the reset. In that case this state belongs to a new episode.
+		if upstreamReset && eligibleIdleWakeStatus(state.Status) && episode < sequence && state.UpstreamStateLocalSeq != sequence {
+			episode = sequence
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE idle_wake_panes SET workspace_id=?,label=?,upstream_revision=?,upstream_state_change_seq=?,upstream_state_local_seq=?,upstream_generation=?,episode_seq=? WHERE pane_id=?`, workspace, label, nextRevision, nextSourceSequence, int64(confirmedSeq), generation, int64(episode), observation.PaneID)
 		if err != nil {
 			return err
 		}
 		return tx.Commit()
 	}
+
 	if !upstreamReset && eligibleIdleWakeStatus(state.Status) {
 		if _, err = tx.ExecContext(ctx, `UPDATE idle_wake_candidates SET settled_at=due_at WHERE pane_id=? AND decision='' AND settled_at IS NULL AND due_at<=?`, observation.PaneID, at.UnixMilli()); err != nil {
 			return err
 		}
 	}
-	sequence := state.StateChangeSeq + 1
-	episode := state.EpisodeSeq
 	if eligibleIdleWakeStatus(observation.Status) && (upstreamReset || !eligibleIdleWakeStatus(state.Status)) {
 		episode = sequence
 	}
@@ -371,7 +391,7 @@ func (m *idleWakeManager) Observe(ctx context.Context, observation HerdrAgentSta
 			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE idle_wake_panes SET workspace_id=?,label=?,agent_status=?,state_change_seq=?,episode_seq=?,upstream_revision=?,upstream_state_change_seq=?,upstream_generation=?,changed_at=? WHERE pane_id=?`, workspace, label, observation.Status, int64(sequence), int64(episode), nextRevision, nextSourceSequence, generation, at.UnixMilli(), observation.PaneID)
+	_, err = tx.ExecContext(ctx, `UPDATE idle_wake_panes SET workspace_id=?,label=?,agent_status=?,state_change_seq=?,episode_seq=?,upstream_revision=?,upstream_state_change_seq=?,upstream_state_local_seq=?,upstream_generation=?,changed_at=? WHERE pane_id=?`, workspace, label, observation.Status, int64(sequence), int64(episode), nextRevision, nextSourceSequence, int64(confirmedSeq), generation, at.UnixMilli(), observation.PaneID)
 	if err != nil {
 		return err
 	}

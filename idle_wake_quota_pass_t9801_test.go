@@ -328,6 +328,14 @@ func TestT9801T5RetriesAssignedCandidateWithNoJob(t *testing.T) {
 		t.Fatalf("first tick wakes=%+v reads=%d", rig.emitted, reads)
 	}
 	quotaPassDecision(t, rig, route.EventID, 0)
+	d := &Daemon{idleWake: rig.manager}
+	d.observeIdleWakeStatus(t.Context(), HerdrEvent{PaneID: quotaPassPane1, Revision: 3}, "done", at.Add(time.Second))
+	rig.manager.RetrySettled(t.Context(), at.Add(2*time.Second))
+	if err := rig.manager.ObserveSnapshot(t.Context(), []HerdrAgentState{
+		quotaPassObservation(quotaPassPane1, "done", 3),
+	}, at.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	quotaPassJob(t, q, quotaPassPane1, "job-appeared")
 	rig.manager.RetrySettled(t.Context(), at.Add(5*time.Minute-time.Millisecond))
 	if reads != 0 {
@@ -338,7 +346,7 @@ func TestT9801T5RetriesAssignedCandidateWithNoJob(t *testing.T) {
 	if reads != 1 || len(rig.emitted) != 1 {
 		t.Fatalf("after retry: reads=%d wakes=%d", reads, len(rig.emitted))
 	}
-	quotaPassDecision(t, rig, route.EventID, 2)
+	quotaPassDecision(t, rig, route.EventID, 3)
 }
 
 func TestT9801T6StallActionSharesQuotaLockWithoutHoldingDelivery(t *testing.T) {
@@ -410,6 +418,10 @@ func TestT9801T6StallActionSharesQuotaLockWithoutHoldingDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	quotaPassDecision(t, rig, "stall:quota-pass-stall", 2)
+	var observed int64
+	if err := rig.store.db.QueryRow(`SELECT observed_seq FROM quota_stop_decisions WHERE event_id='stall:quota-pass-stall'`).Scan(&observed); err != nil || observed != 2 {
+		t.Fatalf("stall observed_seq=%d err=%v, want 2", observed, err)
+	}
 }
 
 func TestT9801T7EpisodeMigrationBackfillsOnce(t *testing.T) {
@@ -545,4 +557,223 @@ func TestT9801T8ShutdownWaitsForCanceledQuotaRead(t *testing.T) {
 	if len(reads) != 1 || reads[0] != quotaPassPane2 {
 		t.Fatalf("reads after restart = %v, want only %s", reads, quotaPassPane2)
 	}
+}
+
+func TestT9801T3SequenceFromStatusEventOrSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name, frame string
+		snapshotSeq int64
+		wantSeq     int64
+	}{
+		{"event data", `{"event":"pane_agent_status_changed","data":{"pane_id":"workspace:pane-1","agent_status":"done","revision":103,"state_change_seq":103}}`, 0, 103},
+		{"event object", `{"event":{"type":"pane.agent_status_changed","pane_id":"workspace:pane-1","agent_status":"done","revision":103,"state_change_seq":103}}`, 0, 103},
+		{"event object with data", `{"event":{"type":"pane.agent_status_changed","pane_id":"workspace:pane-1","revision":103},"data":{"agent_status":"done","state_change_seq":103}}`, 0, 103},
+		{"confirmed by snapshot", `{"event":"pane_agent_status_changed","data":{"pane_id":"workspace:pane-1","agent_status":"done","revision":103}}`, 103, 103},
+		{"reset confirmed by snapshot", `{"event":"pane_agent_status_changed","data":{"pane_id":"workspace:pane-1","agent_status":"done","revision":103}}`, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig, q := newQuotaPassRig(t)
+			quotaPassJob(t, q, quotaPassPane1, "job-observation")
+			reads := 0
+			q.read = func(context.Context, string) (string, error) { reads++; return "", errQuotaPassScreen }
+			route := quotaPassCandidate(t, rig, quotaPassPane1, 102, rig.now, true)
+			quotaPassAssign(t, rig, route)
+			at := rig.now.Add(2 * time.Second)
+			ev, ok := decodeHerdrEvent([]byte(tc.frame))
+			if !ok {
+				t.Fatalf("could not decode %s", tc.frame)
+			}
+			d := &Daemon{idleWake: rig.manager}
+			d.observeIdleWakeStatus(t.Context(), ev, ev.AgentStatus, at)
+			rig.manager.Tick(t.Context(), at)
+			if len(rig.emitted) != 1 {
+				t.Fatalf("wakes before confirmation = %d, want 1", len(rig.emitted))
+			}
+			if tc.snapshotSeq != 0 {
+				if reads != 0 {
+					t.Errorf("read an unconfirmed status event %d times", reads)
+				}
+				obs := quotaPassObservation(quotaPassPane1, "done", tc.snapshotSeq)
+				obs.Revision = 103
+				if err := rig.manager.ObserveSnapshot(t.Context(), []HerdrAgentState{obs}, at.Add(time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				rig.manager.Tick(t.Context(), at.Add(2*time.Second))
+			}
+			wantReads := 1
+			if tc.wantSeq == 0 {
+				wantReads = 0
+			}
+			if reads != wantReads {
+				t.Errorf("screen reads = %d, want %d", reads, wantReads)
+			}
+			quotaPassDecision(t, rig, route.EventID, tc.wantSeq)
+		})
+	}
+}
+
+func TestT9801T3SnapshotConfirmsStateOnHerdrWithoutSequences(t *testing.T) {
+	rig, q := newQuotaPassRig(t)
+	quotaPassJob(t, q, quotaPassPane1, "job-legacy-source")
+	d := &Daemon{idleWake: rig.manager}
+	if err := rig.manager.ObserveSnapshot(t.Context(), []HerdrAgentState{
+		{PaneID: quotaPassPane1, Label: "worker-synthetic", Status: "working", Revision: 1},
+	}, rig.now); err != nil {
+		t.Fatal(err)
+	}
+	d.observeIdleWakeStatus(t.Context(), HerdrEvent{PaneID: quotaPassPane1, Revision: 2}, "idle", rig.now.Add(time.Second))
+	rig.manager.Tick(t.Context(), rig.now.Add(2*time.Second))
+	if len(rig.requests) != 1 {
+		t.Fatalf("route requests = %d, want 1", len(rig.requests))
+	}
+	rig.route(0, "owner")
+	id := rig.requests[0].EventID
+	quotaPassDecision(t, rig, id, 0)
+	if len(rig.emitted) != 1 {
+		t.Fatalf("delivery waited for snapshot: wakes=%d", len(rig.emitted))
+	}
+	if err := rig.manager.ObserveSnapshot(t.Context(), []HerdrAgentState{
+		{PaneID: quotaPassPane1, Status: "idle", Revision: 2},
+	}, rig.now.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	rig.manager.Tick(t.Context(), rig.now.Add(4*time.Second))
+	var upstream int64
+	err := rig.store.db.QueryRow(`SELECT herdr_seq FROM quota_stop_decisions WHERE event_id=?`, id).Scan(&upstream)
+	if err != nil || upstream != 0 {
+		t.Fatalf("legacy upstream sequence=%d err=%v, want reservation with zero", upstream, err)
+	}
+}
+
+func TestT9801T9ResumeUsesObservedSequence(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		assign     bool
+		moveBefore bool
+		moveAfter  bool
+		legacy     bool
+		blocked    bool
+	}{
+		{name: "assigned done before read", assign: true, moveBefore: true},
+		{name: "suppressed done before read", moveBefore: true},
+		{name: "assigned done after read", assign: true, moveAfter: true},
+		{name: "suppressed done after read", moveAfter: true},
+		{name: "legacy original state", assign: true, legacy: true},
+		{name: "legacy state changed before read", legacy: true, moveBefore: true},
+		{name: "blocked", blocked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The stubbed screen classifies without herdr's optional explain.
+			t.Setenv("PATH", t.TempDir())
+			rig := newRoleStopRig(t, "implementer", time.Hour, roleStopTask)
+			rig.q.recordRung = nil
+			at := rig.now.Add(3 * time.Second)
+			reset := at.Add(29 * time.Second)
+			var wake string
+			switch {
+			case tc.blocked:
+				quotaPassObserve(t, rig.idleWakeTestRig, quotaPassPane1, "working", 101, rig.now)
+				quotaPassObserve(t, rig.idleWakeTestRig, quotaPassPane1, "blocked", 102, rig.now.Add(time.Second))
+				rig.manager.Tick(t.Context(), at)
+				if err := rig.store.db.QueryRow(`SELECT event_id FROM quota_blocked_wakes`).Scan(&wake); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				route := quotaPassCandidate(t, rig.idleWakeTestRig, quotaPassPane1, 102, rig.now, tc.assign)
+				quotaPassAssign(t, rig.idleWakeTestRig, route)
+				wake = route.EventID
+				if tc.moveBefore {
+					quotaPassObserve(t, rig.idleWakeTestRig, quotaPassPane1, "done", 103, at)
+				}
+				rig.manager.Tick(t.Context(), at)
+			}
+
+			var observed int64
+			var decision, reason string
+			if err := rig.store.db.QueryRow(`SELECT observed_seq,decision,reason FROM quota_stop_decisions WHERE event_id=?`, wake).Scan(&observed, &decision, &reason); err != nil {
+				t.Fatal(err)
+			}
+			if tc.blocked {
+				if observed != 0 || decision != "handover" || reason != "blocked_dialog" {
+					t.Fatalf("blocked wake: observed=%d decision=%s reason=%s", observed, decision, reason)
+				}
+			} else {
+				wantObserved := int64(3)
+				if !tc.moveBefore {
+					wantObserved = 2
+				}
+				if observed != wantObserved || decision != "wait" {
+					t.Fatalf("observed=%d decision=%s reason=%s, want observed=%d and wait", observed, decision, reason, wantObserved)
+				}
+			}
+			if tc.legacy {
+				if _, err := rig.store.db.Exec(`UPDATE quota_stop_decisions SET observed_seq=0 WHERE event_id=?`, wake); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.moveAfter {
+				quotaPassObserve(t, rig.idleWakeTestRig, quotaPassPane1, "done", 103, at.Add(time.Second))
+			}
+			rig.manager.Tick(t.Context(), reset.Add(10*time.Second))
+			rig.manager.Tick(t.Context(), reset.Add(30*time.Second))
+
+			var attempted int
+			if err := rig.store.db.QueryRow(`SELECT attempted,decision,reason FROM quota_stop_decisions WHERE event_id=?`, wake).Scan(&attempted, &decision, &reason); err != nil {
+				t.Fatal(err)
+			}
+			wantSends, wantDecision := 1, "wait"
+			if tc.moveAfter || tc.blocked || (tc.legacy && tc.moveBefore) {
+				wantSends, wantDecision = 0, "handover"
+			}
+			if rig.sends != wantSends || attempted != wantSends || decision != wantDecision {
+				t.Fatalf("sends=%d attempted=%d decision=%s reason=%s, want sends=%d decision=%s", rig.sends, attempted, decision, reason, wantSends, wantDecision)
+			}
+			if wantDecision == "handover" && !tc.blocked && reason != "resume_limit_or_state_changed" {
+				t.Fatalf("handover reason=%s", reason)
+			}
+		})
+	}
+}
+
+func TestT9801T9LegacyQuotaStoreAddsObservedSequenceOnce(t *testing.T) {
+	rig, _ := newQuotaPassRig(t)
+	ctx := t.Context()
+	if _, err := rig.store.db.ExecContext(ctx, `ALTER TABLE quota_stop_decisions DROP COLUMN observed_seq`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rig.store.db.ExecContext(ctx, `INSERT INTO quota_stop_decisions(event_id,job,pane,label) VALUES('old','job','pane','worker')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := rig.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	open := func() *Store {
+		t.Helper()
+		store, err := OpenStore(rig.store.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		if _, err := newQuotaStopManager(store, rig.manager.inboxRoot, false, rig.manager.logger); err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	check := func(store *Store, want int64) {
+		t.Helper()
+		var observed int64
+		err := store.db.QueryRowContext(ctx, `SELECT observed_seq FROM quota_stop_decisions WHERE event_id='old'`).Scan(&observed)
+		if err != nil || observed != want {
+			t.Fatalf("observed_seq=%d err=%v, want %d", observed, err, want)
+		}
+	}
+	first := open()
+	check(first, 0)
+	if _, err := first.db.ExecContext(ctx, `UPDATE quota_stop_decisions SET observed_seq=7 WHERE event_id='old'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check(open(), 7)
 }

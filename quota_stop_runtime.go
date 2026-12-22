@@ -88,7 +88,7 @@ type quotaStopManager struct {
 }
 
 func newQuotaStopManager(s *Store, root string, act bool, logger *slog.Logger) (*quotaStopManager, error) {
-	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS quota_stop_decisions (event_id TEXT PRIMARY KEY, job TEXT NOT NULL, pane TEXT NOT NULL, label TEXT NOT NULL, pool TEXT NOT NULL DEFAULT '', reset TEXT NOT NULL DEFAULT '', decision TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', resume_text TEXT NOT NULL DEFAULT '', due INTEGER NOT NULL DEFAULT 0, attempted INTEGER NOT NULL DEFAULT 0, hk_recorded INTEGER NOT NULL DEFAULT 0, action_recorded INTEGER NOT NULL DEFAULT 0, hk_retry INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0, result TEXT NOT NULL DEFAULT '')`)
+	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS quota_stop_decisions (event_id TEXT PRIMARY KEY, job TEXT NOT NULL, pane TEXT NOT NULL, label TEXT NOT NULL, pool TEXT NOT NULL DEFAULT '', reset TEXT NOT NULL DEFAULT '', decision TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', resume_text TEXT NOT NULL DEFAULT '', due INTEGER NOT NULL DEFAULT 0, attempted INTEGER NOT NULL DEFAULT 0, hk_recorded INTEGER NOT NULL DEFAULT 0, action_recorded INTEGER NOT NULL DEFAULT 0, hk_retry INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0, result TEXT NOT NULL DEFAULT '', observed_seq INTEGER NOT NULL DEFAULT 0)`)
 	if err != nil {
 		return nil, err
 	}
@@ -114,6 +114,14 @@ func newQuotaStopManager(s *Store, root string, act bool, logger *slog.Logger) (
 			return nil, err
 		}
 	}
+	// observed_seq fences a resume to the local state that was read. A zero
+	// keeps the original wake fence for decisions reserved by older nodes.
+	if !storeHasColumn(s.db, "quota_stop_decisions", "observed_seq") {
+		if _, err := s.db.Exec(`ALTER TABLE quota_stop_decisions ADD COLUMN observed_seq INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return nil, err
+		}
+	}
+
 	if !storeHasColumn(s.db, "quota_stop_decisions", "credit_exhausted_at") {
 		if _, err := s.db.Exec(`ALTER TABLE quota_stop_decisions ADD COLUMN credit_exhausted_at TEXT NOT NULL DEFAULT ''`); err != nil {
 			return nil, err
@@ -533,6 +541,10 @@ WHERE c.settled_at IS NOT NULL
 AND (c.decision='suppressed' OR (c.decision='assigned' AND c.materialized_at IS NOT NULL))
 AND NOT EXISTS (SELECT 1 FROM quota_stop_decisions d WHERE d.event_id=c.event_id)`
 
+// Keep candidates awaiting confirmation in the scan so that a temporary
+// gap in upstream evidence does not reset their no-job retry interval.
+const confirmedQuotaPane = ` AND p.upstream_state_local_seq=p.state_change_seq`
+
 func (s *Store) pendingQuotaWakeIDs(ctx context.Context) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -555,7 +567,7 @@ func (s *Store) pendingQuotaWakeIDs(ctx context.Context) ([]string, error) {
 func (s *Store) pendingQuotaWake(ctx context.Context, id string) (idleWakeCandidate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return scanIdleWakeCandidate(s.db.QueryRowContext(ctx, `SELECT c.pane_id,p.state_change_seq,c.workspace_id,c.label,p.agent_status,c.changed_at,c.due_at,c.settled_at,c.event_id,c.owner_lane,c.text,c.job_id`+pendingQuotaWake+` AND c.event_id=?`, id))
+	return scanIdleWakeCandidate(s.db.QueryRowContext(ctx, `SELECT c.pane_id,p.state_change_seq,c.workspace_id,c.label,p.agent_status,c.changed_at,c.due_at,c.settled_at,c.event_id,c.owner_lane,c.text,c.job_id`+pendingQuotaWake+confirmedQuotaPane+` AND c.event_id=?`, id))
 }
 
 // observePending reads eligible wakes in settle order. Caller holds q.mu.
@@ -761,7 +773,7 @@ func (q *quotaStopManager) reserveDecision(ctx context.Context, c idleWakeCandid
 	// A settled idle-wake may have moved during the job or attempt lookup.
 	// Read its current sequence under the same lock as the reservation.
 	if !c.SettledAt.IsZero() {
-		err := q.store.db.QueryRowContext(ctx, `SELECT p.state_change_seq`+pendingQuotaWake+` AND c.event_id=?`, c.EventID).Scan(&c.StateChangeSeq)
+		err := q.store.db.QueryRowContext(ctx, `SELECT p.state_change_seq`+pendingQuotaWake+confirmedQuotaPane+` AND c.event_id=?`, c.EventID).Scan(&c.StateChangeSeq)
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, false, nil
 		}
@@ -775,11 +787,26 @@ func (q *quotaStopManager) reserveDecision(ctx context.Context, c idleWakeCandid
 	if local == 0 {
 		_ = q.store.db.QueryRowContext(ctx, `SELECT state_change_seq FROM quota_stall_wakes WHERE event_id=?`, c.EventID).Scan(&local)
 	}
-	// herdr's own sequence for the state this wake observed goes in with the
-	// reservation, in the one statement: a row reserved without it would announce
-	// with no pane state to fence the hub's close with (hk 5690). Zero when the
-	// pane has moved on locally or herdr reported none.
-	result, err := q.store.db.ExecContext(ctx, `INSERT OR IGNORE INTO quota_stop_decisions(event_id,job,pane,label,created,role,owner,attempt,herdr_seq) VALUES(?,?,?,?,?,?,?,?,COALESCE((SELECT upstream_state_change_seq FROM idle_wake_panes WHERE pane_id=? AND state_change_seq=?),0))`, c.EventID, job.JobID, c.PaneID, job.AgentLabel, now.UnixMilli(), job.Role, job.OwnerLane, attempt, c.PaneID, local)
+	// The job's pane may have moved before reservation. Never use the
+	// previous upstream sequence for a stream state awaiting confirmation.
+	var herdrSeq, confirmedSeq int64
+	err = q.store.db.QueryRowContext(ctx, `SELECT upstream_state_change_seq,upstream_state_local_seq FROM idle_wake_panes WHERE pane_id=? AND state_change_seq=?`, c.PaneID, local).Scan(&herdrSeq, &confirmedSeq)
+	if err == nil && confirmedSeq != local {
+		return false, false, errors.New("waiting for upstream pane state confirmation")
+	}
+	if errors.Is(err, sql.ErrNoRows) && local != 0 {
+		return false, false, errors.New("pane state changed before quota reservation")
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, false, err
+	}
+	observedSeq := local
+	if c.Status == "blocked" && c.StateChangeSeq != 0 {
+		// Blocked wakes carry their own sequence. Stall wakes resolve
+		// theirs from quota_stall_wakes, including blocked examinations.
+		observedSeq = 0
+	}
+	result, err := q.store.db.ExecContext(ctx, `INSERT OR IGNORE INTO quota_stop_decisions(event_id,job,pane,label,created,role,owner,attempt,herdr_seq,observed_seq) VALUES(?,?,?,?,?,?,?,?,?,?)`, c.EventID, job.JobID, c.PaneID, job.AgentLabel, now.UnixMilli(), job.Role, job.OwnerLane, attempt, herdrSeq, observedSeq)
 	if err != nil {
 		return false, false, err
 	}
@@ -1243,7 +1270,10 @@ func (q *quotaStopManager) finishPass(ctx context.Context, now time.Time) {
 			}
 		}
 		q.store.mu.Lock()
-		result, e := q.store.db.ExecContext(ctx, `UPDATE quota_stop_decisions SET attempted=1 WHERE event_id=? AND attempted=0 AND NOT EXISTS (SELECT 1 FROM quota_stop_decisions d WHERE d.job=? AND d.attempted=1) AND (EXISTS (SELECT 1 FROM idle_wake_candidates c JOIN idle_wake_panes p ON p.pane_id=c.pane_id AND p.state_change_seq=c.state_change_seq WHERE c.event_id=? AND p.agent_status IN ('idle','done')) OR EXISTS (SELECT 1 FROM quota_stall_wakes c JOIN idle_wake_panes p ON p.pane_id=c.pane_id AND p.state_change_seq=c.state_change_seq WHERE c.event_id=? AND p.agent_status IN ('idle','done')))`, r.id, r.job, r.id, r.id)
+		result, e := q.store.db.ExecContext(ctx, `UPDATE quota_stop_decisions SET attempted=1 WHERE event_id=? AND attempted=0 AND NOT EXISTS (SELECT 1 FROM quota_stop_decisions d WHERE d.job=? AND d.attempted=1) AND (
+			(observed_seq>0 AND EXISTS (SELECT 1 FROM idle_wake_panes p WHERE p.pane_id=quota_stop_decisions.pane AND p.state_change_seq=quota_stop_decisions.observed_seq AND p.agent_status IN ('idle','done')))
+			OR (observed_seq=0 AND (EXISTS (SELECT 1 FROM idle_wake_candidates c JOIN idle_wake_panes p ON p.pane_id=c.pane_id AND p.state_change_seq=c.state_change_seq WHERE c.event_id=? AND p.agent_status IN ('idle','done')) OR EXISTS (SELECT 1 FROM quota_stall_wakes c JOIN idle_wake_panes p ON p.pane_id=c.pane_id AND p.state_change_seq=c.state_change_seq WHERE c.event_id=? AND p.agent_status IN ('idle','done'))))
+		)`, r.id, r.job, r.id, r.id)
 		q.store.mu.Unlock()
 		if e != nil {
 			q.backoffAction(ctx, r.id, now)
@@ -1469,7 +1499,7 @@ func (q *quotaStopManager) backoffAction(ctx context.Context, id string, now tim
 
 func (q *quotaStopManager) drainBlocked(ctx context.Context, now time.Time) {
 	q.store.mu.Lock()
-	rows, err := q.store.db.QueryContext(ctx, `SELECT b.event_id,b.pane_id,b.workspace_id,b.label,b.state_change_seq,b.changed_at FROM quota_blocked_wakes b JOIN idle_wake_panes p ON p.pane_id=b.pane_id AND p.state_change_seq=b.state_change_seq AND p.agent_status='blocked' WHERE b.processed=0 AND b.due_at<=? ORDER BY b.due_at LIMIT 1`, now.UnixMilli())
+	rows, err := q.store.db.QueryContext(ctx, `SELECT b.event_id,b.pane_id,b.workspace_id,b.label,b.state_change_seq,b.changed_at FROM quota_blocked_wakes b JOIN idle_wake_panes p ON p.pane_id=b.pane_id AND p.state_change_seq=b.state_change_seq AND p.upstream_state_local_seq=p.state_change_seq AND p.agent_status='blocked' WHERE b.processed=0 AND b.due_at<=? ORDER BY b.due_at LIMIT 1`, now.UnixMilli())
 	var c idleWakeCandidate
 	var seq, changed int64
 	found := false
