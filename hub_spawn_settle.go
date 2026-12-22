@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -44,6 +45,7 @@ const (
 	spawnLostPaneGone       = "pane_gone"
 	spawnLostNoPane         = "no_pane_launched"
 	spawnLostNoJobRecorded  = "journal_row_without_job"
+	spawnLostCutOff         = "cut_off_before_brief"
 	spawnSettledLandedStamp = "settled after node restart: pane landed"
 )
 
@@ -113,34 +115,54 @@ func (client *HubClient) settleExecutingSpawn(ctx context.Context, journal *node
 	if row.Job == "" {
 		result = lostSpawnResult(result, spawnLostNoJobRecorded, false)
 	} else {
-		spawned, recorded := client.readLocalSpawnRecord(row.Job)
-		if recorded && spawned.NodeRequestID != row.RequestID {
-			// The newest job.spawned is another attempt's, or predates the
-			// request binding: it never proves this row's landing, and no
-			// other answer is provable from it, so the row stays executing
-			// and the replay answers unknown (hk 5829).
-			return nil, false
-		}
-		session := firstNonempty(spawned.HerdrSession, client.nodeSpawnSession())
-		evidence, ok := client.readSpawnEvidence(ctx, session)
-		if !ok {
-			return nil, false // herdr unreachable: the row stays executing.
-		}
-		decided, proven := decideSpawn(evidence, spawned, row.Label)
-		if !proven {
-			// The agent list alone never proves a pane gone, and a label is not
-			// job-unique: an unprovable case leaves the row executing, and the
-			// replay answers unknown for the hub's own pane read to decide.
-			return nil, false
-		}
-		switch decided.state {
-		case spawnLanded:
-			result = landedSpawnResult(result, row, spawned, decided.pane)
-		case spawnPaneGone:
-			result = lostSpawnResult(result, spawnLostPaneGone, false)
-			result.Pane = spawned.PaneID
+		local := client.readLocalSpawnEvents(row.Job)
+		spawnedIsOurs := local.hasSpawned && local.spawned.NodeRequestID == row.RequestID
+		openedIsOurs := local.hasOpened && local.opened.NodeRequestID == row.RequestID && local.opened.PaneID != ""
+		submittingIsOurs := local.hasSubmitting && local.submittingNodeRequestID == row.RequestID
+		proven := false
+		switch {
+		case spawnedIsOurs:
+			// The job's spawn receipt is this request's own: the pane proof
+			// decides, as it always has.
+			result, proven = client.settleWithSpawnRecord(ctx, result, row, local.spawned)
+		case openedIsOurs && !submittingIsOurs:
+			// The spawn opened its pane but no record says the brief was
+			// typed (hk 9755). The recorded pane decides: gone from both
+			// lists it is lost as a recorded pane always was; present it is
+			// closed only when the spawn's own-pane proof accepts it, then
+			// lost as cut off before its brief. Anything unproven — herdr
+			// unreadable, the proof refusing, the close failing — leaves the
+			// row executing for the next pass.
+			session := firstNonempty(local.opened.HerdrSession, client.nodeSpawnSession())
+			evidence, ok := client.readSpawnEvidence(ctx, session)
+			if !ok {
+				return nil, false
+			}
+			if !spawnPaneInEvidence(evidence, local.opened.PaneID) {
+				result = lostSpawnResult(result, spawnLostPaneGone, false)
+				result.Pane = local.opened.PaneID
+				proven = true
+			} else {
+				if !client.closeCutOffSpawnPane(ctx, local.opened) {
+					return nil, false
+				}
+				result = lostSpawnResult(result, spawnLostCutOff, false)
+				result.Pane = local.opened.PaneID
+				proven = true
+			}
 		default:
-			result = lostSpawnResult(result, spawnLostNoPane, false)
+			// No pane record of this request, or the brief may be running:
+			// what herdr shows decides exactly as it did before the pane
+			// records existed. A foreign or unbound job.spawned proves
+			// nothing in either direction (hk 5829), and a label match is
+			// never this job's pane nor proof of absence.
+			if local.hasSpawned && local.spawned.NodeRequestID != row.RequestID {
+				return nil, false
+			}
+			result, proven = client.settleWithSpawnRecord(ctx, result, row, localSpawnRecord{})
+		}
+		if !proven {
+			return nil, false
 		}
 	}
 	now := client.nowUTC()
@@ -290,6 +312,102 @@ func lostSpawnResult(result hubSpawnResult, reason string, retryable bool) hubSp
 	return result
 }
 
+// settleWithSpawnRecord decides a row from what herdr shows, with the job's
+// recorded pane when the spawn receipt is this request's own and with the
+// bare label rules when it is not. proven is false whenever the evidence
+// cannot settle the row: herdr unreachable, the recorded pane only in the
+// pane list, or a label match, which is never this job's pane nor proof of
+// absence.
+func (client *HubClient) settleWithSpawnRecord(ctx context.Context, result hubSpawnResult, row executingSpawn, spawned localSpawnRecord) (hubSpawnResult, bool) {
+	session := firstNonempty(spawned.HerdrSession, client.nodeSpawnSession())
+	evidence, ok := client.readSpawnEvidence(ctx, session)
+	if !ok {
+		return result, false
+	}
+	decided, proven := decideSpawn(evidence, spawned, row.Label)
+	if !proven {
+		return result, false
+	}
+	switch decided.state {
+	case spawnLanded:
+		result = landedSpawnResult(result, row, spawned, decided.pane)
+	case spawnPaneGone:
+		result = lostSpawnResult(result, spawnLostPaneGone, false)
+		result.Pane = spawned.PaneID
+	default:
+		result = lostSpawnResult(result, spawnLostNoPane, false)
+	}
+	return result, true
+}
+
+// spawnPaneInEvidence reports whether herdr shows pane in either list.
+func spawnPaneInEvidence(evidence spawnEvidence, pane string) bool {
+	for _, agent := range evidence.agents {
+		if agent.PaneID == pane {
+			return true
+		}
+	}
+	for _, row := range evidence.panes {
+		if row.PaneID == pane {
+			return true
+		}
+	}
+	return false
+}
+
+// closeCutOffSpawnPane closes the pane a cut-off spawn opened, through the
+// same own-pane proof a failed spawn's cleanup requires (hk 9755): tab and
+// pane still match, no working agent, the same state on two reads across the
+// settle. It reports false — leaving the row executing — whenever the proof
+// refuses or the close fails; a match on the label alone never closes a pane.
+func (client *HubClient) closeCutOffSpawnPane(ctx context.Context, opened localPaneOpened) bool {
+	session := firstNonempty(opened.HerdrSession, client.nodeSpawnSession())
+	sleep := client.spawnSettleSleep
+	if sleep == nil {
+		sleep = spawnSettleSleepContext
+	}
+	app := &fleet.App{
+		Runner:       spawnSettleFleetRunner{run: client.nodeHerdrRunnerForSession(session)},
+		Bins:         map[string]string{},
+		HerdrSession: session,
+		Sleep:        sleep,
+		Now:          time.Now,
+		Out:          io.Discard,
+		Err:          io.Discard,
+	}
+	if err := app.CloseProvenLaunchPane(ctx, opened.Label, opened.CWD, opened.Workspace, opened.TabID, opened.PaneID); err != nil {
+		client.warnMessage(fmt.Sprintf("spawn %s: pane %s not closed; the own-pane proof refused or the close failed: %v", opened.NodeRequestID, opened.PaneID, err))
+		return false
+	}
+	return true
+}
+
+// spawnSettleSleepContext is the proof's settle wait: a wall-clock sleep the
+// context can end.
+func spawnSettleSleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// spawnSettleFleetRunner adapts the node's herdr runner to the fleet process
+// boundary the own-pane proof reads and closes through. Only herdr runs in
+// that path, so the command name is already accounted for in the runner.
+type spawnSettleFleetRunner struct{ run relayCommandRunner }
+
+func (r spawnSettleFleetRunner) Run(ctx context.Context, c fleet.Command) fleet.Result {
+	out, err := r.run(ctx, c.Args...)
+	if err != nil {
+		return fleet.Result{Code: 1, Out: string(out), Err: err.Error()}
+	}
+	return fleet.Result{Code: 0, Out: string(out)}
+}
+
 // localSpawnRecord is the part of a job's newest job.spawned event the settle
 // reads: where the pane is, what the hub's pane check compares, and the node
 // request the record belongs to (hk 5829).
@@ -301,17 +419,40 @@ type localSpawnRecord struct {
 	NodeRequestID                                         string
 }
 
-// readLocalSpawnRecord returns the job's newest job.spawned record and
-// whether one was found at all; the second value tells a missing record from
-// a record that carries no request binding.
-func (client *HubClient) readLocalSpawnRecord(job string) (localSpawnRecord, bool) {
+// localPaneOpened is the job's newest job.pane_opened record (hk 9755): the
+// pane and tab the spawn's tab create returned, with the workspace, session,
+// label, kind and cwd the own-pane proof compares, and the node request the
+// record belongs to.
+type localPaneOpened struct {
+	PaneID, TabID, Workspace, HerdrSession, Label, Kind, CWD string
+	NodeRequestID                                            string
+}
+
+// localSpawnEvents is what the settle reads of a job's ledger: the newest
+// job.spawned, job.pane_opened and job.brief_submitting records, each with
+// whether one was found at all, so a missing record tells apart from one
+// that carries no request binding.
+type localSpawnEvents struct {
+	spawned                 localSpawnRecord
+	hasSpawned              bool
+	opened                  localPaneOpened
+	hasOpened               bool
+	submittingNodeRequestID string
+	hasSubmitting           bool
+}
+
+// readLocalSpawnEvents returns the job's newest spawn records of each kind.
+// Every other kind — a terminal event such as job.revoked after the claim
+// among them — is not the settle's evidence and never stops it.
+func (client *HubClient) readLocalSpawnEvents(job string) localSpawnEvents {
+	var out localSpawnEvents
 	if client.jobsInboxRoot == "" || !hubJobIDPattern.MatchString(job) {
-		return localSpawnRecord{}, false
+		return out
 	}
 	dir := filepath.Join(client.jobsInboxRoot, "jobs", job, "events")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return localSpawnRecord{}, false
+		return out
 	}
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
@@ -320,8 +461,6 @@ func (client *HubClient) readLocalSpawnRecord(job string) (localSpawnRecord, boo
 		}
 	}
 	sort.Strings(names)
-	var record localSpawnRecord
-	found := false
 	for _, name := range names {
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil || len(data) > 16<<10 {
@@ -331,6 +470,10 @@ func (client *HubClient) readLocalSpawnRecord(job string) (localSpawnRecord, boo
 			Type, Kind, Event string
 			Payload           struct {
 				PaneID           string `json:"pane_id"`
+				TabID            string `json:"tab_id"`
+				Workspace        string `json:"workspace"`
+				Kind             string `json:"kind"`
+				Label            string `json:"label"`
 				HerdrSession     string `json:"herdr_session"`
 				Host             string `json:"host"`
 				Profile          string `json:"profile"`
@@ -344,14 +487,23 @@ func (client *HubClient) readLocalSpawnRecord(job string) (localSpawnRecord, boo
 				NodeRequestID    string `json:"node_request_id"`
 			} `json:"payload"`
 		}
-		if json.Unmarshal(data, &event) != nil || firstNonempty(event.Type, event.Kind, event.Event) != "job.spawned" {
+		if json.Unmarshal(data, &event) != nil {
 			continue
 		}
 		p := event.Payload
-		record = localSpawnRecord{PaneID: p.PaneID, HerdrSession: p.HerdrSession, Host: p.Host, Profile: p.Profile, Model: p.Model, Pool: p.Pool, AccountKey: p.AccountKey, Role: p.Role, CWD: p.CWD, LaneUnregistered: p.LaneUnregistered, CheckoutMode: p.CheckoutMode, NodeRequestID: p.NodeRequestID}
-		found = true
+		switch firstNonempty(event.Type, event.Kind, event.Event) {
+		case "job.spawned":
+			out.spawned = localSpawnRecord{PaneID: p.PaneID, HerdrSession: p.HerdrSession, Host: p.Host, Profile: p.Profile, Model: p.Model, Pool: p.Pool, AccountKey: p.AccountKey, Role: p.Role, CWD: p.CWD, LaneUnregistered: p.LaneUnregistered, CheckoutMode: p.CheckoutMode, NodeRequestID: p.NodeRequestID}
+			out.hasSpawned = true
+		case "job.pane_opened":
+			out.opened = localPaneOpened{PaneID: p.PaneID, TabID: p.TabID, Workspace: p.Workspace, HerdrSession: p.HerdrSession, Label: p.Label, Kind: p.Kind, CWD: p.CWD, NodeRequestID: p.NodeRequestID}
+			out.hasOpened = true
+		case "job.brief_submitting":
+			out.submittingNodeRequestID = p.NodeRequestID
+			out.hasSubmitting = true
+		}
 	}
-	return record, found
+	return out
 }
 
 // runSpawnSettle settles at start and retries while a pass leaves rows

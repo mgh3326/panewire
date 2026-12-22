@@ -40,8 +40,9 @@ func newSettleFixture(t *testing.T, herdr relayCommandRunner) *settleFixture {
 	journalRoot := t.TempDir()
 	client := &HubClient{
 		jobsInboxRoot: root, nodeHerdr: herdr, spawnConfigPath: t14SpawnConfig(t, t.TempDir()), spawnJournalDir: journalRoot,
-		rearmStart:  func(id string) error { *started = append(*started, id); return nil },
-		fleetEvents: (&fleetEventRecorder{}).write,
+		rearmStart:       func(id string) error { *started = append(*started, id); return nil },
+		fleetEvents:      (&fleetEventRecorder{}).write,
+		spawnSettleSleep: func(context.Context, time.Duration) error { return nil },
 	}
 	journal, err := client.acquireSpawnJournal()
 	if err != nil {

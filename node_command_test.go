@@ -21,7 +21,9 @@ type nodeFakeHerdr struct {
 	agents    []string // successive `agent list` outputs; the last one repeats
 	panes     string
 	panesErr  error
+	tabs      string
 	closeErr  error
+	onClose   func() // runs on a pane or tab close, for cut-off simulations
 	read      string
 	readErr   error
 	calls     [][]string
@@ -39,7 +41,12 @@ func (fake *nodeFakeHerdr) run(_ context.Context, args ...string) ([]byte, error
 		return []byte(fake.agents[index]), nil
 	case "pane list":
 		return []byte(fake.panes), fake.panesErr
-	case "pane close":
+	case "tab list":
+		return []byte(fake.tabs), nil
+	case "pane close", "tab close":
+		if fake.closeErr == nil && fake.onClose != nil {
+			fake.onClose()
+		}
 		return nil, fake.closeErr
 	case "pane read":
 		return []byte(fake.read), fake.readErr
