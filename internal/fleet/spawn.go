@@ -1658,6 +1658,21 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 		retrySafe = false
 		return fail(exitConfig, "tab create omitted pane_id")
 	}
+	// The first local record of the pane this spawn opened, written before
+	// anything runs in it (hk 9755): a node restarted before job.spawned can
+	// then prove which pane was this spawn's own. When the record cannot be
+	// written the spawn stops here and closes the tab it created, as the
+	// launch cutoff after tab create does.
+	if e = a.recordPaneOpened(ctx, s, seat, pane, tab); e != nil {
+		closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer closeCancel()
+		if closeErr := a.closeCreatedWorkspace(closeCtx, &createdWorkspace{workspace: s.Workspace, tab: tab, rootPane: pane}); closeErr == nil {
+			pane = ""
+		} else {
+			a.warn("tab %s left open after the pane record failed: %v", tab, closeErr)
+		}
+		return e
+	}
 	// The create came back after the launch cutoff: no harness is started, so
 	// the failed-agent cleanup (which needs an agent identity) cannot close this
 	// shell. Close the exact tab this attempt created, and forget the pane once
@@ -1715,13 +1730,24 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	}
 	var initialScreen string
 	markPossiblySent := func() { briefMayHaveBeenSent = true }
+	// job.brief_submitting is written right before the first call that can
+	// type the brief (hk 9755): a node cut off after it may have the brief
+	// running, so the restart settle never closes the pane. If the write
+	// fails nothing is typed and the spawn takes its normal failure path. For
+	// Codex the composer proof runs first, so its write follows that proof.
 	if seat.Kind == "codex" {
 		initialScreen, e = a.codexInitialScreen(launchCtx, s, launch, pane, idleDeadline, &harnessSession)
 		if e != nil {
 			return a.launchBudgetSpent(launchCtx, ctx, e)
 		}
+		if e = a.recordBriefSubmitting(ctx, s, seat, pane, tab); e != nil {
+			return e
+		}
 		e = a.submitInitialBrief(ctx, seat.Kind, pane, pointer, markPossiblySent)
 	} else {
+		if e = a.recordBriefSubmitting(ctx, s, seat, pane, tab); e != nil {
+			return e
+		}
 		initialScreen, e = a.sendBriefTracking(ctx, seat.Kind, pane, pointer, markPossiblySent)
 	}
 	if e != nil {
