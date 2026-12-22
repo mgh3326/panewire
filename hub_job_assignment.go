@@ -82,6 +82,8 @@ func (h *HubServer) seedOwnerAssignment(ctx context.Context, assignment hubOwner
 	return err == nil && supportedWrite
 }
 
+// A failed read leaves the saved assignment live and unconfirmed; that job's
+// next node heartbeat retries the seed.
 func (h *HubServer) sweepOwnerAssignments(ctx context.Context) {
 	if h.ownerTransferDir == "" {
 		return
@@ -100,7 +102,7 @@ func (h *HubServer) sweepOwnerAssignments(ctx context.Context) {
 		job := strings.TrimSuffix(entry.Name(), ".json")
 		assignment, found, err := h.ownerAssignment(job)
 		if err == nil && found {
-			h.scheduleOwnerSeed(assignment)
+			h.scheduleOwnerSweepSeed(ctx, assignment)
 		}
 	}
 }
