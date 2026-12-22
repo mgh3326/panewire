@@ -54,6 +54,12 @@ func TestMain(m *testing.M) {
 	os.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(state, "no-claude-login"))
 	os.Unsetenv("CLAUDE_SECURESTORAGE_CONFIG_DIR")
 	os.Unsetenv(codex.BinaryOverrideEnv)
+	// A detached watcher runs this stand-in, not the test binary, which would run the suite as a watcher (hk 9702).
+	standIn, err := writeWatcherStandIn(state)
+	if err != nil {
+		panic(err)
+	}
+	fleet.SetWatcherExecutable(func() (string, error) { return standIn, nil })
 	// The crash-output child keeps the state dir its parent test chose.
 	if os.Getenv("PANEWIRE_CRASH_CHILD") == "" {
 		os.Setenv("XDG_STATE_HOME", state)
