@@ -434,6 +434,9 @@ func serveHub(ctx context.Context, hub *HubServer, listeners []net.Listener, dra
 			hub.logger.Error("hub stop node checkpoint unavailable", "error", err)
 			return ExitFailure
 		}
+		// Before nodes can report (hk 9735). A failure is logged there and the
+		// artifact pass reads again; the hub serves either way.
+		_ = hub.loadArtifactRollouts(ctx)
 	}
 	server := &http.Server{
 		Handler:           hub.Handler(),

@@ -43,6 +43,7 @@ var storeCopyTables = []storeCopyTable{
 	{"hub_stop_nodes", "machine_id"},
 	{"hub_running_instance", "slot"}, {"hub_stop_checkpoints", "instance_id"}, {"hub_deploy_operations", "operation_id"},
 	{"quota_settlements", "job,node,epoch"},
+	{"artifact_rollouts", "artifact,head"}, {"artifact_lane_heads", "artifact,lane"},
 }
 
 // storeCopyHubKeyTables hold a hub key in event_key, which each backend stores
@@ -65,12 +66,14 @@ var storeCopyNumericKeys = map[string][]string{
 // The copier reads a missing one as empty. supersede_lane_cause is the MySQL
 // lock-row table that old PostgreSQL and SQLite stores predate; the delivery
 // tables came with hk 6384, quota_settlements with hk 9734.
+// The artifact rollout tables came with hk 9735.
 var storeCopyOlderSourceTables = map[string]bool{
 	"supersede_lane_cause": true, "delivery_obligations": true, "delivery_incidents": true,
 	"delivery_notice_slots": true, "delivery_reconciler_state": true, "relay_stale_notice_rows": true,
 	"relay_stale_notice_lanes": true, "launch_fault_episodes": true, "launch_fault_episode_locks": true,
 	"hub_stop_nodes": true, "hub_running_instance": true, "hub_stop_checkpoints": true, "hub_deploy_operations": true,
 	"quota_settlements": true,
+	"artifact_rollouts": true, "artifact_lane_heads": true,
 }
 
 // storeCopyOlderSourceColumns are columns a source's table may lack: a store
