@@ -275,6 +275,7 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_first_delivery.deliv
 	 pane_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL DEFAULT '', label TEXT NOT NULL DEFAULT '',
 	 agent_status TEXT NOT NULL, state_change_seq INTEGER NOT NULL, upstream_revision INTEGER NOT NULL DEFAULT 0,
 	 upstream_state_change_seq INTEGER NOT NULL DEFAULT 0, upstream_state_local_seq INTEGER NOT NULL DEFAULT 0,
+	 upstream_state_status TEXT NOT NULL DEFAULT '', upstream_state_revision INTEGER NOT NULL DEFAULT 0,
 	 episode_seq INTEGER NOT NULL DEFAULT 0,
 	 upstream_generation INTEGER NOT NULL DEFAULT 1, changed_at INTEGER NOT NULL
 	)`); err != nil {
@@ -297,10 +298,16 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_first_delivery.deliv
 	}
 	// Existing rows wait for an observation to associate their upstream
 	// sequence with the current local state.
-	if !storeHasColumn(db, "idle_wake_panes", "upstream_state_local_seq") {
-		if _, err := db.Exec(`ALTER TABLE idle_wake_panes ADD COLUMN upstream_state_local_seq INTEGER NOT NULL DEFAULT 0`); err != nil {
-			db.Close()
-			return nil, err
+	for _, column := range []struct{ name, definition string }{
+		{"upstream_state_local_seq", "INTEGER NOT NULL DEFAULT 0"},
+		{"upstream_state_status", "TEXT NOT NULL DEFAULT ''"},
+		{"upstream_state_revision", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if !storeHasColumn(db, "idle_wake_panes", column.name) {
+			if _, err := db.Exec(`ALTER TABLE idle_wake_panes ADD COLUMN ` + column.name + " " + column.definition); err != nil {
+				db.Close()
+				return nil, err
+			}
 		}
 	}
 

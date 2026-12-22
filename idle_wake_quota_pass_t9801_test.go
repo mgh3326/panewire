@@ -448,12 +448,13 @@ func TestT9801T7EpisodeMigrationBackfillsOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	check := func(store *Store, pane string, want int64) {
+	check := func(store *Store, pane string, want int64, wantStatus string, wantRevision int64) {
 		t.Helper()
-		var episode int64
-		err := store.db.QueryRowContext(t.Context(), `SELECT episode_seq FROM idle_wake_panes WHERE pane_id=?`, pane).Scan(&episode)
-		if err != nil || episode != want {
-			t.Fatalf("pane %s episode=%d err=%v, want %d", pane, episode, err, want)
+		var episode, revision int64
+		var status string
+		err := store.db.QueryRowContext(t.Context(), `SELECT episode_seq,upstream_state_status,upstream_state_revision FROM idle_wake_panes WHERE pane_id=?`, pane).Scan(&episode, &status, &revision)
+		if err != nil || episode != want || status != wantStatus || revision != wantRevision {
+			t.Fatalf("pane %s episode=%d upstream status=%q revision=%d err=%v, want %d, %q, %d", pane, episode, status, revision, err, want, wantStatus, wantRevision)
 		}
 	}
 	store, err := OpenStore(path)
@@ -461,10 +462,10 @@ func TestT9801T7EpisodeMigrationBackfillsOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	check(store, "idle", 7)
-	check(store, "working", 9)
+	check(store, "idle", 7, "", 0)
+	check(store, "working", 9, "", 0)
 	// Simulate the idle -> done transition that leaves episode_seq behind.
-	if _, err := store.db.ExecContext(t.Context(), `UPDATE idle_wake_panes SET state_change_seq=8,agent_status='done' WHERE pane_id='idle'`); err != nil {
+	if _, err := store.db.ExecContext(t.Context(), `UPDATE idle_wake_panes SET state_change_seq=8,agent_status='done',upstream_state_status='done',upstream_state_revision=81 WHERE pane_id='idle'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
@@ -475,8 +476,8 @@ func TestT9801T7EpisodeMigrationBackfillsOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	check(reopened, "idle", 7)
-	check(reopened, "working", 9)
+	check(reopened, "idle", 7, "done", 81)
+	check(reopened, "working", 9, "", 0)
 }
 
 func TestT9801T8ShutdownWaitsForCanceledQuotaRead(t *testing.T) {
@@ -776,4 +777,112 @@ func TestT9801T9LegacyQuotaStoreAddsObservedSequenceOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(open(), 7)
+}
+
+// Settle and deliver a wake while the stream's new idle state still awaits
+// confirmation. The quota read must wait without delaying delivery.
+func quotaPassUnconfirmedIdle(t *testing.T, workingRevision, idleRevision, upstream int64) (*idleWakeTestRig, string) {
+	t.Helper()
+	rig, q := newQuotaPassRig(t)
+	quotaPassJob(t, q, quotaPassPane1, "job-observation")
+	working := quotaPassObservation(quotaPassPane1, "working", upstream)
+	working.Revision = workingRevision
+	if err := rig.manager.ObserveSnapshot(t.Context(), []HerdrAgentState{working}, rig.now); err != nil {
+		t.Fatal(err)
+	}
+	d := &Daemon{idleWake: rig.manager}
+	d.observeIdleWakeStatus(t.Context(), HerdrEvent{PaneID: quotaPassPane1, Revision: idleRevision}, "idle", rig.now.Add(time.Second))
+	rig.manager.Tick(t.Context(), rig.now.Add(2*time.Second))
+	if len(rig.requests) != 1 {
+		t.Fatalf("route requests=%d, want 1", len(rig.requests))
+	}
+	rig.route(0, "owner")
+	id := rig.requests[0].EventID
+	quotaPassDecision(t, rig, id, 0)
+	if len(rig.emitted) != 1 || rig.emitted[0].EventID != id {
+		t.Fatalf("unconfirmed wake deliveries=%+v", rig.emitted)
+	}
+	return rig, id
+}
+
+func TestT9801T3StatusEventCannotConfirmReusedUpstreamSequence(t *testing.T) {
+	rig, id := quotaPassUnconfirmedIdle(t, 102, 103, 102)
+	d := &Daemon{idleWake: rig.manager}
+	d.observeIdleWakeStatus(t.Context(), HerdrEvent{PaneID: quotaPassPane1, Revision: 103, StateChangeSeq: 102}, "idle", rig.now.Add(3*time.Second))
+	rig.manager.Tick(t.Context(), rig.now.Add(4*time.Second))
+	quotaPassDecision(t, rig, id, 0)
+
+	confirmed := quotaPassObservation(quotaPassPane1, "idle", 103)
+	if err := rig.manager.ObserveSnapshot(t.Context(), []HerdrAgentState{confirmed}, rig.now.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	rig.manager.Tick(t.Context(), rig.now.Add(6*time.Second))
+	quotaPassDecision(t, rig, id, 103)
+}
+
+func TestT9801T4DelayedResetDropsUnconfirmedTransition(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		workingSeq   int64
+		snapshotSeq  int64
+		idleRevision int64
+	}{
+		{name: "lower sequence", workingSeq: 102, snapshotSeq: 1, idleRevision: 103},
+		{name: "reused sequence", workingSeq: 102, snapshotSeq: 102, idleRevision: 103},
+		{name: "first sequence after status change", snapshotSeq: 103, idleRevision: 103},
+		{name: "same legacy revision after status change", idleRevision: 102},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig, id := quotaPassUnconfirmedIdle(t, 102, tc.idleRevision, tc.workingSeq)
+			confirmed := quotaPassObservation(quotaPassPane1, "idle", tc.snapshotSeq)
+			confirmed.Revision = tc.idleRevision
+			if err := rig.manager.ObserveSnapshot(t.Context(), []HerdrAgentState{confirmed}, rig.now.Add(3*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			rig.manager.Tick(t.Context(), rig.now.Add(4*time.Second))
+			quotaPassDecision(t, rig, id, 0)
+
+			// The reset preserves delivery already earned, and a later
+			// working-to-idle episode can deliver and observe normally.
+			current := quotaPassCandidate(t, rig, quotaPassPane1, 105, rig.now.Add(6*time.Second), true)
+			quotaPassAssign(t, rig, current)
+			rig.manager.Tick(t.Context(), rig.now.Add(8*time.Second))
+			quotaPassDecision(t, rig, id, 0)
+			quotaPassDecision(t, rig, current.EventID, 105)
+			if len(rig.emitted) != 2 || rig.emitted[0].EventID != id || rig.emitted[1].EventID != current.EventID {
+				t.Fatalf("deliveries=%+v", rig.emitted)
+			}
+		})
+	}
+}
+
+func TestT9801T4SnapshotContradictingStreamDoesNotSettleWake(t *testing.T) {
+	for _, upstream := range []int64{0, 102} {
+		t.Run(fmt.Sprintf("upstream=%d", upstream), func(t *testing.T) {
+			rig, _ := newQuotaPassRig(t)
+			working := quotaPassObservation(quotaPassPane1, "working", upstream)
+			working.Revision = 102
+			if err := rig.manager.ObserveSnapshot(t.Context(), []HerdrAgentState{working}, rig.now); err != nil {
+				t.Fatal(err)
+			}
+			d := &Daemon{idleWake: rig.manager}
+			d.observeIdleWakeStatus(t.Context(), HerdrEvent{PaneID: quotaPassPane1, Revision: 103}, "idle", rig.now.Add(time.Second))
+
+			// No settle tick has verified the stream change. This snapshot
+			// contradicts it after the candidate's due time.
+			working.Revision = 103
+			if err := rig.manager.ObserveSnapshot(t.Context(), []HerdrAgentState{working}, rig.now.Add(3*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			rig.manager.Tick(t.Context(), rig.now.Add(4*time.Second))
+			if len(rig.requests) != 0 {
+				t.Fatalf("route requests after contradiction=%+v", rig.requests)
+			}
+			var reason string
+			err := rig.store.db.QueryRow(`SELECT decision_reason FROM idle_wake_candidates WHERE pane_id=?`, quotaPassPane1).Scan(&reason)
+			if err != nil || reason != "source_namespace_reset" {
+				t.Fatalf("candidate reason=%q err=%v, want source_namespace_reset", reason, err)
+			}
+		})
+	}
 }

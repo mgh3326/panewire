@@ -233,8 +233,9 @@ func (s *Store) idleWakeNamespace(ctx context.Context) (string, error) {
 }
 
 type idleWakePaneState struct {
-	WorkspaceID, Label, Status                                   string
+	WorkspaceID, Label, Status, UpstreamStateStatus              string
 	StateChangeSeq, EpisodeSeq, UpstreamStateLocalSeq            uint64
+	UpstreamStateRevision                                        int64
 	UpstreamRevision, UpstreamStateChangeSeq, UpstreamGeneration int64
 	ChangedAt                                                    time.Time
 }
@@ -242,7 +243,7 @@ type idleWakePaneState struct {
 func scanIdleWakePaneState(row *sql.Row) (idleWakePaneState, bool, error) {
 	var state idleWakePaneState
 	var changedAt int64
-	err := row.Scan(&state.WorkspaceID, &state.Label, &state.Status, &state.StateChangeSeq, &state.EpisodeSeq, &state.UpstreamStateLocalSeq, &state.UpstreamRevision, &state.UpstreamStateChangeSeq, &state.UpstreamGeneration, &changedAt)
+	err := row.Scan(&state.WorkspaceID, &state.Label, &state.Status, &state.StateChangeSeq, &state.EpisodeSeq, &state.UpstreamStateLocalSeq, &state.UpstreamStateStatus, &state.UpstreamStateRevision, &state.UpstreamRevision, &state.UpstreamStateChangeSeq, &state.UpstreamGeneration, &changedAt)
 	if err == sql.ErrNoRows {
 		return idleWakePaneState{}, false, nil
 	}
@@ -278,16 +279,17 @@ func (m *idleWakeManager) Observe(ctx context.Context, observation HerdrAgentSta
 		return err
 	}
 	defer tx.Rollback()
-	state, found, err := scanIdleWakePaneState(tx.QueryRowContext(ctx, `SELECT workspace_id,label,agent_status,state_change_seq,episode_seq,upstream_state_local_seq,upstream_revision,upstream_state_change_seq,upstream_generation,changed_at FROM idle_wake_panes WHERE pane_id=?`, observation.PaneID))
+	state, found, err := scanIdleWakePaneState(tx.QueryRowContext(ctx, `SELECT workspace_id,label,agent_status,state_change_seq,episode_seq,upstream_state_local_seq,upstream_state_status,upstream_state_revision,upstream_revision,upstream_state_change_seq,upstream_generation,changed_at FROM idle_wake_panes WHERE pane_id=?`, observation.PaneID))
 	if err != nil {
 		return err
 	}
 	if !found {
-		confirmedSeq := 1
-		if observation.SourceUnconfirmed {
-			confirmedSeq = 0
+		var confirmedSeq, confirmedRevision int64
+		var confirmedStatus string
+		if !observation.SourceUnconfirmed {
+			confirmedSeq, confirmedStatus, confirmedRevision = 1, observation.Status, observation.Revision
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO idle_wake_panes(pane_id,workspace_id,label,agent_status,state_change_seq,episode_seq,upstream_state_local_seq,upstream_revision,upstream_state_change_seq,upstream_generation,changed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, observation.PaneID, observation.WorkspaceID, observation.Label, observation.Status, 1, 1, confirmedSeq, observation.Revision, observation.SourceStateChangeSeq, 1, at.UnixMilli())
+		_, err = tx.ExecContext(ctx, `INSERT INTO idle_wake_panes(pane_id,workspace_id,label,agent_status,state_change_seq,episode_seq,upstream_state_local_seq,upstream_state_status,upstream_state_revision,upstream_revision,upstream_state_change_seq,upstream_generation,changed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, observation.PaneID, observation.WorkspaceID, observation.Label, observation.Status, 1, 1, confirmedSeq, confirmedStatus, confirmedRevision, observation.Revision, observation.SourceStateChangeSeq, 1, at.UnixMilli())
 		if err != nil {
 			return err
 		}
@@ -305,12 +307,28 @@ func (m *idleWakeManager) Observe(ctx context.Context, observation HerdrAgentSta
 	nextSourceSequence := observation.SourceStateChangeSeq
 	revisionReset := observation.Authoritative && state.UpstreamRevision > 0 && (observation.Revision == 0 || observation.Revision < state.UpstreamRevision)
 	sourceReset := observation.Authoritative && state.UpstreamStateChangeSeq > 0 && (observation.SourceStateChangeSeq == 0 || observation.SourceStateChangeSeq < state.UpstreamStateChangeSeq)
-	sourceCollision := observation.SourceStateChangeSeq > 0 && state.UpstreamStateChangeSeq > 0 && observation.SourceStateChangeSeq == state.UpstreamStateChangeSeq && observation.Status != state.Status
+	// Compare snapshots and sequenced events with the state that actually
+	// supplied the upstream evidence. A sequence-less event can update the
+	// delivery state without changing that baseline.
+	upstreamStatus, upstreamRevision := state.UpstreamStateStatus, state.UpstreamStateRevision
+	if upstreamStatus == "" {
+		upstreamStatus, upstreamRevision = state.Status, state.UpstreamRevision
+	}
+	statusChanged := observation.Status != state.Status
+	statusChangedAtSource := observation.Status != upstreamStatus
+	sameSourceSequence := observation.SourceStateChangeSeq > 0 && observation.SourceStateChangeSeq == state.UpstreamStateChangeSeq
+	sourceUnconfirmed := state.UpstreamStateLocalSeq != state.StateChangeSeq
+	// Also treat a same-sequence snapshot that contradicts the stream
+	// state as a reset so it cannot settle a contradicted wake.
+	sourceCollision := sameSourceSequence && (statusChangedAtSource || statusChanged)
 	// A journal created before the upstream state sequence was persisted has no
 	// comparison point. Rebaseline its first differing authoritative snapshot
 	// instead of manufacturing a cross-version transition.
-	sourceIntroducedAcrossChange := observation.Authoritative && state.UpstreamStateChangeSeq == 0 && observation.SourceStateChangeSeq > 0 && observation.Status != state.Status
-	unsequencedSnapshotConflict := observation.Authoritative && state.UpstreamStateChangeSeq == 0 && observation.SourceStateChangeSeq == 0 && state.UpstreamRevision > 0 && observation.Revision == state.UpstreamRevision && observation.Status != state.Status
+	sourceIntroducedAcrossChange := observation.Authoritative && state.UpstreamStateChangeSeq == 0 && observation.SourceStateChangeSeq > 0 && (statusChangedAtSource || statusChanged)
+	sameObservedRevision := state.UpstreamRevision > 0 && observation.Revision == state.UpstreamRevision
+	sameUpstreamRevision := upstreamRevision > 0 && observation.Revision == upstreamRevision
+	unsequencedSnapshotConflict := observation.Authoritative && state.UpstreamStateChangeSeq == 0 && observation.SourceStateChangeSeq == 0 &&
+		((sameObservedRevision && statusChanged) || (sameUpstreamRevision && statusChangedAtSource))
 	upstreamReset := revisionReset || sourceReset || (observation.Authoritative && sourceCollision) || sourceIntroducedAcrossChange || unsequencedSnapshotConflict
 	if nextRevision == 0 && !revisionReset {
 		// Some event variants omit revision. They may carry state, but must not
@@ -328,10 +346,9 @@ func (m *idleWakeManager) Observe(ctx context.Context, observation HerdrAgentSta
 	if observation.SourceStateChangeSeq > 0 && state.UpstreamStateChangeSeq > 0 && observation.SourceStateChangeSeq < state.UpstreamStateChangeSeq && !observation.Authoritative {
 		return tx.Commit()
 	}
-	if sourceCollision && !observation.Authoritative {
-		// A single herdr state_change_seq cannot prove two different states.
-		// Authoritative conflicts rebaseline below; stale stream conflicts are
-		// ignored rather than inventing a local transition.
+	if sameSourceSequence && (sourceCollision || sourceUnconfirmed) && !observation.Authoritative {
+		// Repeating the last sequence cannot validate a stream transition.
+		// Authoritative snapshots can establish a fresh baseline.
 		return tx.Commit()
 	}
 	if upstreamReset {
@@ -344,21 +361,26 @@ func (m *idleWakeManager) Observe(ctx context.Context, observation HerdrAgentSta
 		}
 	}
 	sequence := state.StateChangeSeq
-	if observation.Status != state.Status {
+	if statusChanged {
 		sequence++
 	}
-	confirmedSeq := state.UpstreamStateLocalSeq
+	confirmedSeq, confirmedStatus, confirmedRevision := state.UpstreamStateLocalSeq, state.UpstreamStateStatus, state.UpstreamStateRevision
 	if !observation.SourceUnconfirmed {
-		confirmedSeq = sequence
+		confirmedSeq, confirmedStatus, confirmedRevision = sequence, observation.Status, nextRevision
 	}
 	episode := state.EpisodeSeq
-	if observation.Status == state.Status {
+	if !statusChanged {
 		// The stream may have carried the change before the snapshot exposed
 		// the reset. In that case this state belongs to a new episode.
-		if upstreamReset && eligibleIdleWakeStatus(state.Status) && episode < sequence && state.UpstreamStateLocalSeq != sequence {
+		if upstreamReset && eligibleIdleWakeStatus(state.Status) && sourceUnconfirmed && state.UpstreamStateLocalSeq != 0 {
 			episode = sequence
+			if state.EpisodeSeq == sequence {
+				// A reset baseline has no quota wake. Keep any
+				// delivery already earned by the unconfirmed wake.
+				episode = 0
+			}
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE idle_wake_panes SET workspace_id=?,label=?,upstream_revision=?,upstream_state_change_seq=?,upstream_state_local_seq=?,upstream_generation=?,episode_seq=? WHERE pane_id=?`, workspace, label, nextRevision, nextSourceSequence, int64(confirmedSeq), generation, int64(episode), observation.PaneID)
+		_, err = tx.ExecContext(ctx, `UPDATE idle_wake_panes SET workspace_id=?,label=?,upstream_revision=?,upstream_state_change_seq=?,upstream_state_local_seq=?,upstream_state_status=?,upstream_state_revision=?,upstream_generation=?,episode_seq=? WHERE pane_id=?`, workspace, label, nextRevision, nextSourceSequence, int64(confirmedSeq), confirmedStatus, confirmedRevision, generation, int64(episode), observation.PaneID)
 		if err != nil {
 			return err
 		}
@@ -391,7 +413,7 @@ func (m *idleWakeManager) Observe(ctx context.Context, observation HerdrAgentSta
 			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE idle_wake_panes SET workspace_id=?,label=?,agent_status=?,state_change_seq=?,episode_seq=?,upstream_revision=?,upstream_state_change_seq=?,upstream_state_local_seq=?,upstream_generation=?,changed_at=? WHERE pane_id=?`, workspace, label, observation.Status, int64(sequence), int64(episode), nextRevision, nextSourceSequence, int64(confirmedSeq), generation, at.UnixMilli(), observation.PaneID)
+	_, err = tx.ExecContext(ctx, `UPDATE idle_wake_panes SET workspace_id=?,label=?,agent_status=?,state_change_seq=?,episode_seq=?,upstream_revision=?,upstream_state_change_seq=?,upstream_state_local_seq=?,upstream_state_status=?,upstream_state_revision=?,upstream_generation=?,changed_at=? WHERE pane_id=?`, workspace, label, observation.Status, int64(sequence), int64(episode), nextRevision, nextSourceSequence, int64(confirmedSeq), confirmedStatus, confirmedRevision, generation, at.UnixMilli(), observation.PaneID)
 	if err != nil {
 		return err
 	}
