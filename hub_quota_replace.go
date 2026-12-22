@@ -633,7 +633,10 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 				owner, _, ownerErr := fleet.JobOwnerFromRecord(record)
 				grant := fleet.JobOwner{Node: assignment.Node, Epoch: assignment.Epoch}
 				if ownerErr == nil && (owner.Node == "" || owner == grant) {
-					lost, reason = true, nodeJobMarkLostLost
+					lost = true
+					if reason != nodeJobMarkLostCompleted {
+						reason = nodeJobMarkLostLost
+					}
 				}
 			}
 		}

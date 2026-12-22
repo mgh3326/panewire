@@ -867,7 +867,7 @@ func (h *HubServer) finishPoolAction(ctx context.Context, action poolAction) err
 	}
 	closed := hubClosedAssignment{job: action.Job, node: action.Node, epoch: action.Epoch}
 	if action.Data.Withdrawn {
-		if _, err := h.settlePredecessor(ctx, closed, action.Data, nil, false); err != nil {
+		if _, err := h.settlePredecessor(ctx, closed, action.Data, nil, false, h.readJobRecord); err != nil {
 			return err
 		}
 		return h.refusePoolAction(ctx, action)
@@ -903,7 +903,7 @@ func (h *HubServer) finishPoolAction(ctx context.Context, action poolAction) err
 	if !moved && action.Data.Kind == poolActionKindHandover && state == "lost" && reason == action.Data.EndReason {
 		// The action remains replayable until the assignment and hub record
 		// have ended, including when the close predates this hub process.
-		assignmentMoved, err := h.settlePredecessor(ctx, closed, action.Data, record, false)
+		assignmentMoved, err := h.settlePredecessor(ctx, closed, action.Data, record, false, h.readJobRecord)
 		if err != nil {
 			return err
 		}

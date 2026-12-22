@@ -79,11 +79,9 @@ func (h *HubServer) quotaMarkLost(ctx context.Context, app *fleet.App, holder hu
 }
 
 func (h *HubServer) finishQuotaSettlement(row quotaSettlement, lost bool, reason string) {
-	if row.Epoch == 0 {
-		return
-	}
-	if reason == nodeJobMarkLostCompleted && !row.Confirmed {
-		h.deleteQuotaSettlement(h.closeCtx, row)
+	// A completed reply only proves a terminal result for the caller's
+	// role decision. Replay compares the terminal result with the pointer.
+	if row.Epoch == 0 || reason == nodeJobMarkLostCompleted {
 		return
 	}
 	if lost || row.Confirmed {
@@ -103,12 +101,15 @@ func (h *HubServer) confirmQuotaSettlement(ctx context.Context, row quotaSettlem
 }
 
 func (h *HubServer) confirmAndSettleQuota(ctx context.Context, row quotaSettlement, record map[string]any) {
-	if !h.confirmQuotaSettlement(ctx, row) {
-		return
+	if h.confirmQuotaSettlement(ctx, row) {
+		h.settleQuotaSettlement(ctx, row, record, nil)
 	}
+}
+
+func (h *HubServer) settleQuotaSettlement(ctx context.Context, row quotaSettlement, record map[string]any, readTransferRecord predecessorRecordReader) {
 	data := poolActionData{Label: row.Data.Label, Owner: row.Data.Owner, SpawnRequest: row.Data.SpawnRequest, EndReason: row.EndReason}
 	closed := hubClosedAssignment{job: row.Job, node: row.Node, epoch: row.Epoch}
-	if _, err := h.settlePredecessor(ctx, closed, data, record, true); err != nil {
+	if _, err := h.settlePredecessor(ctx, closed, data, record, true, readTransferRecord); err != nil {
 		h.logger.Warn("job assignment end unavailable", "job", row.Job)
 		return
 	}
@@ -164,7 +165,11 @@ func (h *HubServer) replayQuotaSettlement(ctx context.Context, app *fleet.App, k
 		return
 	}
 	if row.Confirmed {
-		h.confirmAndSettleQuota(ctx, row, nil)
+		var readTransferRecord predecessorRecordReader
+		if app != nil {
+			readTransferRecord = app.ExistingJob
+		}
+		h.settleQuotaSettlement(ctx, row, nil, readTransferRecord)
 		return
 	}
 	if app == nil {

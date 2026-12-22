@@ -626,11 +626,13 @@ func (h *HubServer) checkClosedAssignment(closed hubClosedAssignment) (job *hubJ
 	return job, found && (assignment.Node != closed.node || assignment.Epoch != closed.epoch), nil
 }
 
+type predecessorRecordReader func(context.Context, string) (map[string]any, bool, error)
+
 // settlePredecessor records the hub's end for a close already settled lost
 // in hk. Durable action data restores a missing hub record. The caller keeps
 // that data on error. The caller holds the job's pool-action lock, which
 // fences changes to its owner assignment.
-func (h *HubServer) settlePredecessor(ctx context.Context, closed hubClosedAssignment, data poolActionData, record map[string]any, quota bool) (moved bool, err error) {
+func (h *HubServer) settlePredecessor(ctx context.Context, closed hubClosedAssignment, data poolActionData, record map[string]any, quota bool, readTransferRecord predecessorRecordReader) (moved bool, err error) {
 	job, moved, err := h.checkClosedAssignment(closed)
 	if moved || err != nil {
 		return moved, err
@@ -651,13 +653,12 @@ func (h *HubServer) settlePredecessor(ctx context.Context, closed hubClosedAssig
 	}
 	if len(transfers) != 0 {
 		if record == nil {
-			if quota {
+			if readTransferRecord == nil {
 				return false, errOwnerTransferPending
 			}
-			// A replayed withdrawal already holds the close proof, but
-			// only a current HK grant can disprove an outstanding CAS.
+			// Only the current hk grant can disprove an outstanding CAS.
 			readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			fresh, exists, err := h.readJobRecord(readCtx, closed.job)
+			fresh, exists, err := readTransferRecord(readCtx, closed.job)
 			cancel()
 			if err != nil || !exists {
 				return false, errOwnerTransferPending
@@ -710,6 +711,13 @@ func (h *HubServer) settlePredecessor(ctx context.Context, closed hubClosedAssig
 			FencedNodes:  make(map[string]uint64),
 		}
 		h.jobs[closed.job] = job
+	} else if quota {
+		if job.OwnerLane == "" {
+			job.OwnerLane = ownerLane
+		}
+		if job.AgentLabel == "" {
+			job.AgentLabel = data.Label
+		}
 	}
 	if !job.LostSettled {
 		h.markJobLostSettledLocked(job, h.now())

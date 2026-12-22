@@ -831,3 +831,195 @@ func TestQuotaSettlementExpiredAgeAndHKReadOutcome(t *testing.T) {
 		})
 	}
 }
+
+func TestQuotaSettlementCompletedReplyUsesTerminalRecord(t *testing.T) {
+	for _, state := range []string{"unavailable", "saved pointer", "completed"} {
+		t.Run(state, func(t *testing.T) {
+			const job, next = "mwr-9740-terminal-p1", "mwr-9740-terminal-p1-q1"
+			f := newQuotaReplaceFixture(t, "reviewer", job)
+			h := f.hub
+			t9656SaveAssignment(t, h, job, "machine-a", 1)
+			t9640PlaceSuccessor(t, f, job, next, t9640Placed)
+			successor, err := h.inbox.store.latestSpawnForJob(t.Context(), next)
+			if err != nil {
+				t.Fatal(err)
+			}
+			app, err := h.newSpawnApp(io.Discard, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan bool, 1)
+			go func() { done <- h.reconcileQuotaReplacement(t.Context(), app, successor, job) }()
+			roleReplyPanes(t, f.node, nodeCommandRead(t, f.node), []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, true)
+			mark := nodeCommandRead(t, f.node)
+			reason := fleet.QuotaStopEndReason("claude", time.Time{}, "replaced_by", next)
+			reads := 0
+			f.jobs.mu.Lock()
+			f.jobs.afterGet = func(string) { reads++ }
+			switch state {
+			case "unavailable":
+				f.jobs.failGets = 2
+			case "saved pointer":
+				f.jobs.records[job]["state"], f.jobs.records[job]["end_reason"] = "lost", reason
+			case "completed":
+				f.jobs.records[job]["state"] = "completed"
+			}
+			f.jobs.mu.Unlock()
+			nodeCommandReplyTo(t, f.node, mark, map[string]any{"result": map[string]any{"outcome": nodeJobMarkLostCompleted}})
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("quota pointer finalizer did not return")
+			}
+			if rows := quotaSettlementRows(t, h); len(rows) != 1 || rows[0].Confirmed {
+				t.Fatalf("settlements immediately after completed reply = %+v, want one unconfirmed row", rows)
+			}
+			f.jobs.mu.Lock()
+			gotReads, pendingFailures := reads, f.jobs.failGets
+			f.jobs.mu.Unlock()
+			if state == "unavailable" {
+				if gotReads != 0 || pendingFailures != 1 {
+					t.Fatalf("completion check made %d successful reads with %d failures left, want one failed lookup", gotReads, pendingFailures)
+				}
+			} else if gotReads != 1 {
+				t.Fatalf("completion check made %d hk reads, want the existing terminal lookup only", gotReads)
+			}
+			if state == "unavailable" {
+				restartPoolActionHub(t, f)
+				h = f.hub
+				if h.jobs[job] != nil {
+					t.Fatal("restart has a predecessor record")
+				}
+				if err := h.replayQuotaSettlements(t.Context(), app); err != nil {
+					t.Fatal(err)
+				}
+				if rows := quotaSettlementRows(t, h); len(rows) != 1 || rows[0].Confirmed {
+					t.Fatalf("settlements after unavailable replay = %+v, want one unconfirmed row", rows)
+				}
+				f.jobs.mu.Lock()
+				f.jobs.records[job]["state"], f.jobs.records[job]["end_reason"] = "lost", reason
+				f.jobs.mu.Unlock()
+			}
+			if err := h.replayQuotaSettlements(t.Context(), app); err != nil {
+				t.Fatal(err)
+			}
+			if state == "completed" {
+				t9656AssertAssignment(t, h, job, "machine-a", 1, false)
+				if rows := quotaSettlementRows(t, h); len(rows) != 0 {
+					t.Fatalf("settlements after a different terminal result = %+v, want none", rows)
+				}
+			} else {
+				assertQuotaSettlementFinished(t, f, 1)
+			}
+		})
+	}
+}
+
+func TestQuotaSettlementFillsRestoredPredecessorMetadata(t *testing.T) {
+	const job, next = "mwr-9740-restore-p1", "mwr-9740-restore-p1-q1"
+	f := newQuotaReplaceFixture(t, "reviewer", job)
+	assignment := hubOwnerAssignment{Job: job, Node: "machine-a", Epoch: 2}
+	if err := f.hub.saveOwnerAssignment(assignment, false); err != nil {
+		t.Fatal(err)
+	}
+	f.jobs.mu.Lock()
+	f.jobs.records[job]["owner_node"], f.jobs.records[job]["owner_epoch"] = assignment.Node, assignment.Epoch
+	f.jobs.mu.Unlock()
+	restartPoolActionHub(t, f)
+	if !f.hub.restoreOwnerAssignment(t.Context(), assignment) {
+		t.Fatal("failed to restore the active grant from disk")
+	}
+	t9640ReconcileWrite(t, f, job, next)
+	assertQuotaSettlementFinished(t, f, 2)
+	f.hub.mu.Lock()
+	label := f.hub.jobs[job].AgentLabel
+	f.hub.mu.Unlock()
+	if label != job {
+		t.Fatalf("restored job label = %q, want %q", label, job)
+	}
+}
+
+func TestQuotaSettlementConfirmedTransferProofSurvivesRestart(t *testing.T) {
+	for _, confirmed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("initially confirmed=%t", confirmed), func(t *testing.T) {
+			const job = "mwr-9740-transfer-p1"
+			f := newQuotaReplaceFixture(t, "reviewer", job)
+			h := f.hub
+			t9656SaveAssignment(t, h, job, "machine-a", 1)
+			intent := hubOwnerTransfer{Job: job, From: "machine-a", To: "offline-node", Epoch: 1}
+			if err := h.saveOwnerTransfer(intent); err != nil {
+				t.Fatal(err)
+			}
+			row := saveTestQuotaSettlement(t, h, job, "machine-a", 1, confirmed)
+			f.jobs.mu.Lock()
+			f.jobs.records[job]["state"], f.jobs.records[job]["end_reason"] = "lost", row.EndReason
+			f.jobs.records[job]["owner_node"], f.jobs.records[job]["owner_epoch"] = row.Node, row.Epoch
+			f.jobs.mu.Unlock()
+			var repair func()
+			if !confirmed {
+				repair = makeQuotaAssignmentEndFail(t, h, job, 1)
+				h.reconcileQuotaReplacements(t.Context())
+				if rows := quotaSettlementRows(t, h); len(rows) != 1 || !rows[0].Confirmed {
+					t.Fatalf("after failed assignment write, settlements = %+v, want one confirmed row", rows)
+				}
+			}
+			restartPoolActionHub(t, f)
+			h = f.hub
+			if h.jobs[job] != nil {
+				t.Fatal("restart has a predecessor record")
+			}
+			if repair != nil {
+				repair()
+			}
+			f.jobs.mu.Lock()
+			f.jobs.failGets = 1
+			f.jobs.mu.Unlock()
+			h.reconcilePoolActions(t.Context())
+			f.jobs.mu.Lock()
+			readMisses := f.jobs.failGets
+			f.jobs.mu.Unlock()
+			if readMisses != 1 {
+				t.Fatal("confirmed-only pass read hk")
+			}
+			h.reconcileQuotaReplacements(t.Context())
+			if rows := quotaSettlementRows(t, h); len(rows) != 1 || !rows[0].Confirmed {
+				t.Fatalf("after temporary hk outage, settlements = %+v, want one confirmed row", rows)
+			}
+			t9656AssertAssignment(t, h, job, "machine-a", 1, false)
+			reads := 0
+			f.jobs.mu.Lock()
+			f.jobs.afterGet = func(string) { reads++ }
+			f.jobs.mu.Unlock()
+			h.reconcileQuotaReplacements(t.Context())
+			f.jobs.mu.Lock()
+			gotReads := reads
+			f.jobs.mu.Unlock()
+			if gotReads != 1 {
+				t.Fatalf("confirmed transfer proof read hk %d times, want one", gotReads)
+			}
+			assertQuotaSettlementFinished(t, f, 1)
+			if found, err := h.hasOwnerTransfer(intent); err != nil || found {
+				t.Fatalf("offline destination transfer remains: found=%v err=%v", found, err)
+			}
+		})
+	}
+}
+
+func TestQuotaSettlementConfirmedWithoutTransferSkipsHK(t *testing.T) {
+	const job = "mwr-9740-offline-hk-p1"
+	f := newQuotaReplaceFixture(t, "reviewer", job)
+	t9656SaveAssignment(t, f.hub, job, "machine-a", 1)
+	saveTestQuotaSettlement(t, f.hub, job, "machine-a", 1, true)
+	restartPoolActionHub(t, f)
+	f.jobs.mu.Lock()
+	f.jobs.failGets = 1
+	f.jobs.mu.Unlock()
+	f.hub.reconcileQuotaReplacements(t.Context())
+	assertQuotaSettlementFinished(t, f, 1)
+	f.jobs.mu.Lock()
+	pendingFailures := f.jobs.failGets
+	f.jobs.mu.Unlock()
+	if pendingFailures != 1 {
+		t.Fatal("hk-enabled pass read hk for a confirmed row without a transfer")
+	}
+}
