@@ -1250,7 +1250,7 @@ func (q *quotaStopManager) finishPass(ctx context.Context, now time.Time) {
 			continue
 		}
 		if r.decision == "handover" && quotaActsOn(r.role, r.pool) {
-			q.handOver(ctx, r.id, r.job, r.pane, r.owner, r.pool, r.reset, r.attempt, r.creditAt, r.window, now)
+			q.handOver(ctx, r.id, r.job, r.pane, r.owner, r.pool, r.reset, r.attempt, r.creditAt, r.window, r.created, now)
 			continue
 		}
 		if r.decision == "handover" {
@@ -1487,7 +1487,7 @@ func (q *quotaStopManager) reviewerWaitStands(job, attempt string, until int64) 
 // and write handed_over_to. See docs/quota-stop.md. A completed author's stop
 // is not announced: its owner gets one blocked lane event, then the row is
 // retired as author_completed.
-func (q *quotaStopManager) handOver(ctx context.Context, id, job, pane, owner, pool, reset, attempt, creditAt, window string, now time.Time) {
+func (q *quotaStopManager) handOver(ctx context.Context, id, job, pane, owner, pool, reset, attempt, creditAt, window string, created int64, now time.Time) {
 	stop := quotastop.Stop{Pool: pool, Window: window, PaneSeq: q.observedSeq(ctx, id)}
 	if at, err := time.Parse(time.RFC3339, reset); err == nil {
 		stop.Reset = at
@@ -1501,7 +1501,7 @@ func (q *quotaStopManager) handOver(ctx context.Context, id, job, pane, owner, p
 	}
 	if err := q.announce(ctx, job, pane, attempt, stop); err != nil {
 		if errors.Is(err, fleet.ErrQuotaStopJobCompleted) {
-			q.notifyCompletedAuthor(ctx, id, job, pane, owner, pool, reset, now)
+			q.notifyCompletedAuthor(ctx, id, job, pane, owner, pool, reset, created, now)
 			return
 		}
 		if errors.Is(err, errQuotaStopPaneReused) {
@@ -1522,7 +1522,7 @@ func (q *quotaStopManager) handOver(ctx context.Context, id, job, pane, owner, p
 // written before the row is retired; a failed write backs the row off so the
 // next pass retries. With no owner, one warning names the job and the row is
 // retired anyway.
-func (q *quotaStopManager) notifyCompletedAuthor(ctx context.Context, id, job, pane, owner, pool, reset string, now time.Time) {
+func (q *quotaStopManager) notifyCompletedAuthor(ctx context.Context, id, job, pane, owner, pool, reset string, created int64, now time.Time) {
 	if owner == "" {
 		q.logger.Warn("quota-stop completed author has no owner", "job", job)
 		q.retireAction(ctx, id, "author_completed")
@@ -1533,7 +1533,7 @@ func (q *quotaStopManager) notifyCompletedAuthor(ctx context.Context, id, job, p
 	}
 	text := fmt.Sprintf("[%s] BLOCKED | stopped on a %s usage limit after READY; nothing resumes or replaces a completed job | pane=%s reset=%s | if its PR still needs work: prompt it after the reset, or spawn a successor on the PR branch", job, pool, pane, reset)
 	eventID := "quota-stop-completed:" + id
-	if err := stallLaneEvent(q.root, q.enqueue, owner, eventID, "blocked", text, pane, now.UTC(), nil); err != nil {
+	if err := stallLaneEvent(q.root, q.enqueue, owner, eventID, "blocked", text, pane, time.UnixMilli(created).UTC(), nil); err != nil {
 		q.logger.Warn("quota-stop completed-author notice was not written", "job", job, "error", err)
 		q.backoffAction(ctx, id, now)
 		return
