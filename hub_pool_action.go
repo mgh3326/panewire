@@ -588,8 +588,13 @@ func (h *HubServer) reconcileWithdrawnPoolAction(ctx context.Context, action poo
 		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		record, exists, err := h.readJobRecord(readCtx, action.Job)
 		cancel()
+		if err != nil {
+			// Not known yet, which is no mismatch: the row stays pending and
+			// the next pass reads again (hk 9669).
+			return fmt.Errorf("withdrawn hand-over job record unavailable: %w", err)
+		}
 		moved, ownerErr := poolActionOwnerMoved(action, record)
-		if err != nil || !exists || ownerErr != nil || moved || record["state"] != "lost" || record["end_reason"] != action.Data.EndReason {
+		if !exists || ownerErr != nil || moved || record["state"] != "lost" || record["end_reason"] != action.Data.EndReason {
 			return h.refusePoolAction(ctx, action)
 		}
 		// Keep the withdrawn phase so an older hub still dispatches the

@@ -135,7 +135,7 @@ func TestPoolHandoverClosedPredecessorKeepsActionOnWriteFailure_T9656(t *testing
 }
 
 func TestPoolHandoverWithdrawnClosedPredecessorSettlesBeforeRefusal_T9656(t *testing.T) {
-	for _, state := range []string{"intended loss", "other reason", "unreadable", "retry"} {
+	for _, state := range []string{"intended loss", "retry", "unreadable", "unreadable then restart", "absent", "bad owner", "moved node", "moved epoch", "not lost", "other reason"} {
 		t.Run(state, func(t *testing.T) {
 			const job, next = "ft9656-withdrawn", "ft9656-withdrawn-q1"
 			f, action := closingOnDowngradedNode(t, job)
@@ -146,37 +146,75 @@ func TestPoolHandoverWithdrawnClosedPredecessorSettlesBeforeRefusal_T9656(t *tes
 			if err := runPoolActionStep(t, h, f.node, action, closingStatus); err != nil {
 				t.Fatal(err)
 			}
+			unreadable := strings.HasPrefix(state, "unreadable")
 			f.jobs.mu.Lock()
-			f.jobs.records[job]["state"] = "lost"
-			f.jobs.records[job]["end_reason"] = action.Data.EndReason
+			record := f.jobs.records[job]
+			record["state"] = "lost"
+			record["end_reason"] = action.Data.EndReason
 			switch state {
-			case "other reason":
-				f.jobs.records[job]["end_reason"] = "another end"
-			case "unreadable":
+			case "unreadable", "unreadable then restart":
 				f.jobs.failGets = 1
+			case "absent":
+				delete(f.jobs.records, job)
+			case "bad owner":
+				record["owner_node"], record["owner_epoch"] = action.Node, "one"
+			case "moved node":
+				record["owner_node"], record["owner_epoch"] = "machine-b", float64(action.Epoch)
+			case "moved epoch":
+				record["owner_node"], record["owner_epoch"] = action.Node, float64(action.Epoch+1)
+			case "not lost":
+				record["state"] = "spawned"
+			case "other reason":
+				record["end_reason"] = "another end"
 			}
 			f.jobs.mu.Unlock()
 			var repair func()
 			if state == "retry" {
 				repair = t9640BreakAssignment(t, h, job)
 			}
-			err := runPoolActionStep(t, h, f.node, readOnlyPoolAction(t, h), statusOf(fleet.CloseOpClosed, false, true))
+			// A pass that could not finish keeps the row, its fence and the live
+			// assignment, and spawns nothing.
+			assertPending := func() {
+				t.Helper()
+				t9656AssertPhase(t, h, job, poolActionPending)
+				if owns, err := h.inbox.store.poolActionOwns(t.Context(), job); err != nil || owns != action.ID {
+					t.Fatalf("the job fence=%q err=%v, want %s", owns, err, action.ID)
+				}
+				if ids := spawnOperations(t, h, next); len(ids) != 0 {
+					t.Fatalf("a pending withdrawal spawned a successor: %v", ids)
+				}
+			}
+			settled := statusOf(fleet.CloseOpClosed, false, true)
+			err := runPoolActionStep(t, h, f.node, readOnlyPoolAction(t, h), settled)
 			if repair != nil {
 				if err == nil {
 					t.Fatal("withdrawal retired despite the failed predecessor end")
 				}
-				t9656AssertPhase(t, h, job, poolActionPending)
-				if owns, _ := h.inbox.store.poolActionOwns(t.Context(), job); owns != action.ID {
-					t.Fatalf("the job fence=%q, want %s", owns, action.ID)
-				}
+				assertPending()
 				repair()
 				h.reconcilePoolActions(t.Context())
 				err = nil
 			}
+			if unreadable {
+				assertPending()
+				if err == nil || !strings.Contains(err.Error(), "hk unavailable") {
+					t.Fatalf("failed read error=%v, want it wrapped", err)
+				}
+				t9656AssertAssignment(t, h, job, action.Node, action.Epoch, false)
+				t9640AssertLive(t, h, job)
+				if state == "unreadable then restart" {
+					restartPoolActionHub(t, f)
+					acceptSuccessorHost(f)
+					h = f.hub
+					assertPending()
+					t9656AssertAssignment(t, h, job, action.Node, action.Epoch, false)
+				}
+				err = runPoolActionStep(t, h, f.node, readOnlyPoolAction(t, h), settled)
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			ended := state == "intended loss" || state == "retry"
+			ended := state == "intended loss" || state == "retry" || unreadable
 			t9656AssertAssignment(t, h, job, action.Node, action.Epoch, ended)
 			if ended {
 				t9640AssertEnded(t, h, job)
