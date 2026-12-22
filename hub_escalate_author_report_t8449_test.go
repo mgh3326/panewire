@@ -88,7 +88,7 @@ func TestQuotaReplacementGrandparentReportStaysAllowed(t *testing.T) {
 	old := escalateHolderRequest(job)
 	// A --parent-job spawn names no --task (the claim refuses both).
 	old.Args = append(withoutEscalateAuthorFlags(old.Args, "report-relative", "parent-job", "task"), "--parent-job", grandparent, "--report-relative", grandparent+"/x.md")
-	next, err := quotaReplacementRequest(old, job, successor, "claude", "claude", "implementer")
+	next, err := quotaReplacementRequest(old, job, successor, "claude", "implementer")
 	if err != nil {
 		t.Fatal(err)
 	}

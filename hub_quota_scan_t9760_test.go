@@ -104,7 +104,7 @@ func addQuotaScanSuccessor(t *testing.T, f *quotaReplaceFixture, old, task strin
 		t.Fatal(err)
 	}
 	next := old + "-q1"
-	replacement, err := quotaReplacementRequest(request, old, next, "claude", "claude", "reviewer")
+	replacement, err := quotaReplacementRequest(request, old, next, "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}

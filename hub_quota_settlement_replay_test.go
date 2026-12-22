@@ -405,16 +405,12 @@ func TestQuotaSettlementExpiresMissingRecordOnHubClock(t *testing.T) {
 	}
 }
 
-func TestQuotaSettlementImplementerUsesDiskGrantAfterRestart(t *testing.T) {
-	testQuotaImplementerLostReply(t, true)
-}
-
 func TestQuotaSettlementReplayKeepsHeartbeatSuccessorAndRole(t *testing.T) {
 	const job, next = "mwr-9740-heartbeat-p1", "mwr-9740-heartbeat-p1-q1"
 	f := newQuotaReplaceFixture(t, "implementer", job)
 	t9656SaveAssignment(t, f.hub, job, "machine-a", 1)
 	store := f.hub.inbox.store
-	request, err := quotaReplacementRequest(f.holder.Request, job, next, "claude", "claude", "implementer")
+	request, err := quotaReplacementRequest(f.holder.Request, job, next, "claude", "implementer")
 	if err != nil {
 		t.Fatal(err)
 	}

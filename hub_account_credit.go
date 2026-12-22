@@ -2,7 +2,6 @@ package panewire
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/mgh3326/panewire/internal/fleet"
@@ -148,41 +147,6 @@ func (h *HubServer) accountCreditMarkHeld(account string, now time.Time) bool {
 	mark, found := h.accountCreditMarks[account]
 	h.mu.Unlock()
 	return found && h.accountCreditMarkActive(account, mark, now)
-}
-
-// handOffAccountCreditStopped starts the quota-stop successor for an
-// implementer whose account ran out of provider credit (hk 5138). It reuses
-// the quota-stop flow's replacement, so the old hk record ends with
-// handed_over_to and the successor carries the same task and brief. No pool is
-// excluded: the account mark keeps the successor off the spent account while
-// the pool's other accounts stay placeable.
-func (h *HubServer) handOffAccountCreditStopped(ctx context.Context, task hubSpawnTask, exhaustion poolExhaustion) bool {
-	machine := spawnHolderHost(task)
-	if machine == "" {
-		h.logger.Warn("account credit exhausted job has no holder", "job", task.Job, "account", exhaustion.Account)
-		return false
-	}
-	if h.spawnGrantDrain || h.spawnRollbackDrain {
-		// The same drain guard startQuotaReplacement applies: no successor may
-		// be created while grant rows drain. The sweep retries after the drain.
-		h.logger.Warn("account credit hand-off skipped while draining grant rows", "job", task.Job, "account", exhaustion.Account)
-		return false
-	}
-	at := h.now().UTC()
-	event := hubJobEventPayload{
-		JobID: task.Job,
-		Epoch: 1,
-		Reason: fmt.Sprintf("quota_stop pool=%s account=%s at=%d credit_exhausted_at=%s",
-			exhaustion.Pool, exhaustion.Account, at.Unix(), at.Format(time.RFC3339Nano)),
-		OwnerLane: task.Owner,
-		Host:      machine,
-	}
-	if next, ok := h.replaceQuotaStopped(ctx, machine, event); ok {
-		h.logger.Info("account credit exhausted job handed over", "job", task.Job, "replacement", next, "pool", exhaustion.Pool, "account", exhaustion.Account)
-		return true
-	}
-	h.logger.Info("account credit exhausted job not handed over", "job", task.Job, "pool", exhaustion.Pool, "account", exhaustion.Account)
-	return false
 }
 
 // snapshotAccountCreditMarks answers the marks still holding at now for the

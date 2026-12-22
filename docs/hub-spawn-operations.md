@@ -1520,7 +1520,7 @@ An older hub's status-filtered queries skip `*_grant` rows (the table above),
 so it never starts one without a grant. Other older-hub paths look a row up
 by job or id and then read its status: `spawnStatusActive` (ladder
 `escalate-author` retries), `spawnMayStillRun` (reviewer quota successors)
-and `replaceQuotaStopped` (quota hand-offs). They would misread a `*_grant`
+and `replaceQuotaStoppedAck` (quota hand-offs). They would misread a `*_grant`
 row as not running. So an older hub starts only once no `*_grant` row is
 left. A rollback is a quiesced drain:
 
@@ -1816,6 +1816,12 @@ other than `final` or `never` is a usage error. Code:
 `hub_spawn_notice_silence.go`, `internal/fleet/owner_notify.go`.
 
 ### Owner info notices
+
+An account-credit sweep can queue a guarded implementer hand-over when the
+holder advertises `close_ops_v1` and `handover_check_v1`. Otherwise the sweep
+records one `pool-exhausted:<job>` owner notice, keeps the job and pane live,
+and releases the sweep claim with `handover_unavailable` so a later pass can
+retry. See [quota-stop.md](quota-stop.md#an-exhausted-pool).
 
 An info `lane.event` about a job (a pool hand-over, wait or exhaustion notice, a
 stuck or missing pool row, a closed or replaced job, a completed author closed

@@ -1196,12 +1196,9 @@ func (q *quotaStopManager) reviewerWaitStands(job, attempt string, until int64) 
 	return ""
 }
 
-// handOver announces job.lost reason quota_stop for an implementer the
-// policy hands over. The hub places the replacement on another pool, closes the
-// pane with a screen capture and writes the hk record lost with
-// handed_over_to=<new job>; it sends the owner the info lane event. When it
-// cannot, the job's watcher ends the job after its grace, without a
-// replacement. A write that fails is retried after a backoff.
+// handOver announces a quota stop to the hub. The hub stores a guarded
+// hand-over row with the successor before asking the node to close the pane
+// and write handed_over_to. See docs/quota-stop.md.
 func (q *quotaStopManager) handOver(ctx context.Context, id, job, pane, pool, reset, attempt, creditAt, window string, now time.Time) {
 	stop := quotastop.Stop{Pool: pool, Window: window, PaneSeq: q.observedSeq(ctx, id)}
 	if at, err := time.Parse(time.RFC3339, reset); err == nil {

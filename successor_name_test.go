@@ -49,7 +49,7 @@ func TestSuccessorLabelRefusesNamesOutsideHerdrCharset(t *testing.T) {
 	}
 	for _, label := range []string{"Mwr-1-p1", "1mwr-p1", "mwr.p1"} {
 		old := fleet.Submission{Args: []string{"--job", label, "-l", label}}
-		if _, err := quotaReplacementRequest(old, label, label+"-q1", "claude", "claude", "reviewer"); err == nil {
+		if _, err := quotaReplacementRequest(old, label, label+"-q1", "claude", "reviewer"); err == nil {
 			t.Fatalf("a successor with label %q was built", label)
 		}
 	}
@@ -61,7 +61,7 @@ func TestQuotaReplaceSuccessorLabelFitsHerdr(t *testing.T) {
 		t.Fatalf("q1 job %q n=%d ok=%v", job, n, ok)
 	}
 	old := fleet.Submission{Args: []string{"--job", mergewakeReviewerLabel, "-l", mergewakeReviewerLabel, "--report-relative", mergewakeReviewerLabel + "/report.md"}}
-	next, err := quotaReplacementRequest(old, mergewakeReviewerLabel, job, "claude", "claude", "reviewer")
+	next, err := quotaReplacementRequest(old, mergewakeReviewerLabel, job, "claude", "reviewer")
 	if err != nil {
 		t.Fatalf("quotaReplacementRequest: %v", err)
 	}
@@ -80,7 +80,7 @@ func TestQuotaReplaceSuccessorLabelFitsHerdr(t *testing.T) {
 	if !ok || n2 != 2 || len(job2) > successorNameMax {
 		t.Fatalf("q2 job %q n=%d ok=%v", job2, n2, ok)
 	}
-	next2, err := quotaReplacementRequest(next, job, job2, "claude", "claude", "reviewer")
+	next2, err := quotaReplacementRequest(next, job, job2, "claude", "reviewer")
 	if err != nil {
 		t.Fatalf("second quotaReplacementRequest: %v", err)
 	}
@@ -94,7 +94,7 @@ func TestQuotaReplaceSuccessorLabelFitsHerdr(t *testing.T) {
 
 func TestQuotaReplaceRequestRefusesAMismatchedJob(t *testing.T) {
 	old := fleet.Submission{Args: []string{"--job", "mwr-9-p1", "-l", "mwr-9-p1"}}
-	if _, err := quotaReplacementRequest(old, "mwr-9-p1", "mwr-9-p1-q2", "claude", "claude", "reviewer"); err == nil {
+	if _, err := quotaReplacementRequest(old, "mwr-9-p1", "mwr-9-p1-q2", "claude", "reviewer"); err == nil {
 		t.Fatal("a successor that is not the next quota replacement was built")
 	}
 }

@@ -63,7 +63,6 @@ type sweepNode struct {
 	panes    map[string]nodeAgentRow // by pane id
 	screens  map[string]string       // pane id -> visible screen tail
 	commands []string                // "<op> <job or pane>"
-	reasons  map[string]string       // job -> end_reason written
 
 }
 
@@ -95,6 +94,15 @@ func (n *sweepNode) answer(op string, raw json.RawMessage) map[string]any {
 			rows = append(rows, row)
 		}
 		return map[string]any{"agents": []nodeAgentRow{}, "panes": rows, "panes_ok": true}
+	case nodeCommandJobResult:
+		return map[string]any{"found": false, "quota_resumes": 0}
+	case nodeCommandHandoverCheck:
+		var args nodeHandoverCheckArgs
+		_ = json.Unmarshal(raw, &args)
+		return handoverReadReply(args.Job)
+	case nodeCommandPaneCloseOp:
+		n.commands = append(n.commands, op)
+		return map[string]any{}
 	case "pane.capture":
 		var args nodePaneCaptureArgs
 		_ = json.Unmarshal(raw, &args)
@@ -118,7 +126,6 @@ func (n *sweepNode) answer(op string, raw json.RawMessage) map[string]any {
 		_ = json.Unmarshal(raw, &args)
 		n.commands = append(n.commands, op+" "+args.Job)
 
-		n.reasons[args.Job] = args.EndReason
 		n.jobs.mu.Lock()
 
 		n.jobs.records[args.Job]["state"] = "lost"
@@ -151,12 +158,6 @@ func (n *sweepNode) setStatus(pane, status string) {
 	n.panes[pane] = row
 }
 
-func (n *sweepNode) reason(job string) string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.reasons[job]
-}
-
 type sweepFixture struct {
 	*quotaReplaceFixture
 	node2 *sweepNode
@@ -171,31 +172,16 @@ type sweepFixture struct {
 // w2:p3, idle: the sweep must never touch it.
 func newSweepFixture(t *testing.T) *sweepFixture {
 	t.Helper()
-	base := newQuotaReplaceFixture(t, "implementer", "seed")
 	logs := &syncBuffer{}
-	base.hub.logger = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	base := newQuotaReplaceFixtureConfigured(t, "implementer", "seed", nil, slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})), nil)
 	base.jobs.records["seed"]["pool"] = "devin"
-	node := &sweepNode{conn: base.node, jobs: base.jobs, reasons: map[string]string{}, screens: map[string]string{}, panes: map[string]nodeAgentRow{
+	node := &sweepNode{conn: base.node, jobs: base.jobs, screens: map[string]string{}, panes: map[string]nodeAgentRow{
 		roleHeldPane: {PaneID: roleHeldPane, Name: "seed", AgentStatus: "idle", Cwd: "/work/project.checkout"},
 	}}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go node.serve(ctx)
-	f := &sweepFixture{quotaReplaceFixture: base, node2: node, logs: logs, owner: "parent"}
-	// The hub places a successor as soon as the sweep claims it; the test is
-	// the placement.
-	go func() {
-		for ctx.Err() == nil {
-			for i := 1; i <= int(f.next.Load()); i++ {
-				successor, err := f.hub.inbox.store.latestSpawnForJob(ctx, "sweep-"+strconv.Itoa(i)+"-q1")
-				if err == nil && successor.Status == "accepted" {
-					_, _ = f.hub.inbox.store.completeSpawn(ctx, successor, hubSpawnOutcome{RC: 0, Stage: "done", Host: quotaPlaced, Pane: "w9:p1", Profile: "sonnet"}, time.Now())
-				}
-			}
-			time.Sleep(5 * time.Millisecond) // placement latency of the fake hub
-		}
-	}()
-	return f
+	return &sweepFixture{quotaReplaceFixture: base, node2: node, logs: logs, owner: "parent"}
 }
 
 // addJob is addJobOn a free-tier rung, devin-swe2.

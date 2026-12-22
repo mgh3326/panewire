@@ -2,6 +2,7 @@ package panewire
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -17,7 +18,7 @@ import (
 
 // hk 5138: a Command Code credit rejection on one job's pane marks that job's
 // own account, never the pool, and the job gets the pool-exhausted treatment
-// (owner notice, and for an implementer the quota-stop successor). The mark is
+// (an owner notice or a guarded implementer hand-over). The mark is
 // durable and lifts at the first reading of the account after it or in 24 h.
 const (
 	ccMarkAccountA = "commandcode:7d279b7dcc317cda"
@@ -77,30 +78,56 @@ func TestCommandcodeCreditRejectionMarksOnlyThatAccount(t *testing.T) {
 	}
 }
 
-// An implementer on the marked account is handed over through the quota-stop
-// flow's successor, and the successor excludes no pool: the account mark keeps
-// it off the spent account while the pool's other accounts stay placeable.
-func TestCommandcodeCreditRejectionHandsOverImplementer(t *testing.T) {
+func TestAccountCreditSweepWaitsForHandoverCapabilities(t *testing.T) {
 	f := newSweepFixture(t)
-	job := f.addNamedJob(t, "cmd-dsflash41", "implementer", "commandcode", ccMarkAccountA, "idle", "sweep-1", 1)
-	f.setScreen(t, job, commandcodeCreditScreen(t))
-
-	f.hub.checkPoolTriggers(t.Context())
-	var successor hubSpawnTask
-	eventually(t, 10*time.Second, "the successor to be claimed", func() bool {
-		var err error
-		successor, err = f.hub.inbox.store.latestSpawnForJob(t.Context(), "sweep-1-q1")
-		return err == nil && f.state(job) == "lost"
-	})
-	if slices.Contains(successor.Request.Args, "--exclude-pool") {
-		t.Fatalf("successor excludes a pool, dropping the account's healthy siblings: %v", successor.Request.Args)
+	job := f.addJobOn(t, "cmd-dsflash41", "implementer", "commandcode", ccMarkAccountA, "idle")
+	if err := f.hub.markAccountCreditExhausted("commandcode", ccMarkAccountA, f.hub.now()); err != nil {
+		t.Fatal(err)
 	}
-	if reason := f.node2.reason(job); !strings.Contains(reason, "handed_over_to=sweep-1-q1") {
-		t.Fatalf("end_reason = %q, want the successor pointer", reason)
+	exhaustion := poolExhaustion{Pool: "commandcode", Account: ccMarkAccountA, Cause: poolCauseCreditExhausted}
+	for range 2 {
+		f.hub.sweepExhaustedPool(t.Context(), exhaustion)
+	}
+	if state := f.state(job); state != "spawned" {
+		t.Fatalf("job state=%s, want spawned", state)
+	}
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), job+"-q1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("successor lookup error=%v, want no successor", err)
+	}
+	if count := f.node2.count(nodeCommandPaneClose+" "+job) + f.node2.count(nodeCommandPaneCloseOp); count != 0 {
+		t.Fatalf("pane close commands=%d, want zero", count)
 	}
 	if counts := noticeJobs(spawnFailedInjections(f.destination)); counts[job] != 1 {
 		t.Fatalf("owner notices=%d, want one: %+v", counts[job], counts)
 	}
+	if skips := strings.Count(f.logs.String(), "handover_unavailable=1"); skips != 2 {
+		t.Fatalf("handover_unavailable passes=%d, want two: %s", skips, f.logs.String())
+	}
+	if rows := handoverRowsOf(t, f.quotaReplaceFixture, job); len(rows) != 0 {
+		t.Fatalf("hand-over rows before capabilities: %+v", rows)
+	}
+
+	f.hub.mu.Lock()
+	f.hub.nodes["machine-a"].capabilities[hubCapabilityCloseOps] = true
+	f.hub.nodes["machine-a"].capabilities[hubCapabilityHandoverCheck] = true
+	f.hub.jobs[job] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: job, Epoch: 1}, Node: "machine-a"}
+	f.hub.mu.Unlock()
+	f.hub.handoverInputs = func(context.Context, string) handoverInputs {
+		return handoverInputs{policy: handoverPolicy(), policyOK: true, priority: 1, expected: time.Hour, bound: job}
+	}
+	acceptSuccessorHost(f.quotaReplaceFixture)
+	f.hub.sweepExhaustedPool(t.Context(), exhaustion)
+	actions, err := f.hub.inbox.store.activePoolActions(t.Context())
+	if err != nil || len(actions) != 1 {
+		t.Fatalf("guarded hand-over actions=%+v err=%v, logs=%s", actions, err, f.logs.String())
+	}
+	action := actions[0]
+	if handover := action.Data.Handover; action.Data.Kind != poolActionKindHandover || handover == nil || handover.Job != job+"-q1" {
+		t.Fatalf("guarded hand-over row: %+v", action)
+	} else if slices.Contains(handover.Successor.Args, "--exclude-pool") {
+		t.Fatalf("account credit stop excluded a pool: %v", handover.Successor.Args)
+	}
+
 }
 
 // The mark is served from the hub store after a restart, lifts at the first
@@ -190,28 +217,6 @@ func TestCommandcodeGeneric400DoesNotMark(t *testing.T) {
 	}
 	if sweeps := f.sweeps(); sweeps != 0 {
 		t.Fatalf("a generic 400 ran %d sweeps", sweeps)
-	}
-}
-
-// hk 5138 review: when the successor cannot be placed (here the pane is still
-// working), the sweep reports the job skipped so the caller releases it and the
-// next pass retries while the account mark holds.
-func TestCommandcodeAccountHandoverRetriesAfterFailure(t *testing.T) {
-	f := newSweepFixture(t)
-	job := f.addNamedJob(t, "cmd-dsflash41", "implementer", "commandcode", ccMarkAccountA, "idle", "sweep-1", 1)
-	f.node2.setStatus("w11:p1", "working")
-	if err := f.hub.markAccountCreditExhausted("commandcode", ccMarkAccountA, f.hub.now()); err != nil {
-		t.Fatal(err)
-	}
-	task, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), job)
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := poolExhaustion{Pool: "commandcode", Account: ccMarkAccountA, Cause: poolCauseCreditExhausted}
-	for pass := 0; pass < 2; pass++ {
-		if result := f.hub.sweepPoolJob(t.Context(), e, task); result.action != poolJobSkipped || result.why != "handover_failed" {
-			t.Fatalf("pass %d = %+v, want skipped/handover_failed so the job is released and retried", pass, result)
-		}
 	}
 }
 
