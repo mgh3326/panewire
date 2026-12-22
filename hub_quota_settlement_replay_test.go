@@ -1163,3 +1163,42 @@ func TestQuotaSettlementLocalPassTriesEveryConfirmedRow(t *testing.T) {
 		t.Fatalf("after one local pass, rows = %+v, want every other row unmoved: %+v", rows, want)
 	}
 }
+
+// slowWarnings delays one warning, to stand for an attempt that fails slowly.
+type slowWarnings struct {
+	slog.Handler
+	message string
+	delay   time.Duration
+}
+
+func (s slowWarnings) Handle(ctx context.Context, record slog.Record) error {
+	if record.Message == s.message {
+		time.Sleep(s.delay) // Simulated latency of the failed write.
+	}
+	return s.Handler.Handle(ctx, record)
+}
+
+// With hk unavailable, a row that keeps failing and uses up a pass's budget
+// must not be the first one tried by every later pass (hk 9765).
+func TestQuotaSettlementLocalPassGetsPastRowsThatUseItsBudget(t *testing.T) {
+	const stuck, local = "m-stuck-9765", "z-local-9765"
+	var ms atomic.Int64
+	ms.Store(quotaSettlementStart.UnixMilli())
+	clock := func() time.Time { return time.UnixMilli(ms.Add(1)) }
+	logger := slog.New(slowWarnings{Handler: slog.NewTextHandler(io.Discard, nil), message: "job assignment end unavailable", delay: 250 * time.Millisecond})
+	f := newQuotaReplaceFixtureConfigured(t, "reviewer", "mwr-9765-budget-p1", nil, logger, clock)
+	h := f.hub
+	makeQuotaAssignmentEndFail(t, h, stuck, 1)
+	saveTestQuotaSettlement(t, h, stuck, "machine-a", 1, true)
+	t9656SaveAssignment(t, h, local, "machine-a", 1)
+	saveTestQuotaSettlement(t, h, local, "machine-a", 1, true)
+	h.quotaRetryBudget = 200 * time.Millisecond
+
+	h.reconcilePoolActions(t.Context())
+	t9656AssertAssignment(t, h, local, "machine-a", 1, false)
+	h.reconcilePoolActions(t.Context())
+	t9656AssertAssignment(t, h, local, "machine-a", 1, true)
+	if rows := quotaSettlementRows(t, h); len(rows) != 1 || rows[0].Job != stuck {
+		t.Fatalf("after two local passes, rows = %+v, want only the stuck one", rows)
+	}
+}

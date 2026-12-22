@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/mgh3326/panewire/internal/fleet"
@@ -142,13 +143,44 @@ func (h *HubServer) replayQuotaSettlements(ctx context.Context, app *fleet.App) 
 	if err != nil {
 		return err
 	}
+	if app == nil {
+		h.orderLocalQuotaReplay(rows)
+	}
 	for _, due := range rows {
 		if ctx.Err() != nil {
 			break
 		}
+		if app == nil {
+			h.noteLocalQuotaReplay(due.quotaSettlementKey)
+		}
 		h.replayQuotaSettlement(ctx, app, due.quotaSettlementKey)
 	}
 	return nil
+}
+
+// orderLocalQuotaReplay puts the rows a pass without hk tried least recently
+// first, so rows that keep failing cannot use up every such pass's budget ahead
+// of one that can finish. The times are kept in memory: no stored row moves.
+func (h *HubServer) orderLocalQuotaReplay(rows []quotaSettlement) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	tried := make(map[quotaSettlementKey]time.Time, len(rows))
+	for _, row := range rows {
+		if at, ok := h.quotaLocalTried[row.quotaSettlementKey]; ok {
+			tried[row.quotaSettlementKey] = at
+		}
+	}
+	h.quotaLocalTried = tried
+	slices.SortStableFunc(rows, func(a, b quotaSettlement) int {
+		return tried[a.quotaSettlementKey].Compare(tried[b.quotaSettlementKey])
+	})
+}
+
+func (h *HubServer) noteLocalQuotaReplay(key quotaSettlementKey) {
+	at := h.now()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.quotaLocalTried[key] = at
 }
 
 func (h *HubServer) replayQuotaSettlement(ctx context.Context, app *fleet.App, key quotaSettlementKey) {
