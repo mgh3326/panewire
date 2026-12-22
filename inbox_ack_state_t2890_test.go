@@ -345,13 +345,16 @@ func TestPostgresAckStateMigrationBackfillsExistingRows(t *testing.T) {
 		"indented": {"  \n{\"job_id\":\"j\",\"event_id\":\"ev-indented\"}", "ev-indented"},
 		"nul-body": {`{"text":"a\u0000b","event_id":"ev-nul-body"}`, "ev-nul-body"},
 		"nul-id":   {`{"event_id":"a\u0000b"}`, ""},
-		// An escaped backslash followed by u0000 is text, not a NUL.
-		"backslash-body": {`{"text":"a\\u0000b","event_id":"ev-backslash-body"}`, "ev-backslash-body"},
-		"backslash-id":   {`{"event_id":"a\\u0000b"}`, ""},
-		"no-id":          {`{"job_id":"j"}`, ""},
-		"array":          {`[1]`, ""},
-		"scalar":         {`"str"`, ""},
-		"not-json":       {`nonsense`, ""},
+		// An escaped backslash followed by u0000 or u0001 is text, not a control
+		// character, and a real U+0001 is storable: only a NUL empties the id.
+		"backslash-body":     {`{"text":"a\\u0000b","event_id":"ev-backslash-body"}`, "ev-backslash-body"},
+		"backslash-id":       {`{"event_id":"a\\u0000b"}`, `a\u0000b`},
+		"backslash-u0001-id": {`{"event_id":"a\\u0001b"}`, `a\u0001b`},
+		"u0001-id":           {`{"event_id":"a\u0001b"}`, "a\x01b"},
+		"no-id":              {`{"job_id":"j"}`, ""},
+		"array":              {`[1]`, ""},
+		"scalar":             {`"str"`, ""},
+		"not-json":           {`nonsense`, ""},
 	}
 	for key, row := range rows {
 		if _, err := store.db.Exec(`INSERT INTO lane_inbox(event_key,lane,kind,class,payload,created_at) VALUES($1,'lane-a','lane.event','inbox',$2,1)`, key, row.payload); err != nil {
