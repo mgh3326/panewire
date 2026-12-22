@@ -5,25 +5,27 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
 
 func TestCIWorkflowDBTestsCoverEveryBackendTest(t *testing.T) {
-	names, err := discoverBackendTests(".")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(names) < 84 {
-		t.Fatalf("found %d backend tests, fewer than the 84 on the base", len(names))
-	}
 	jobs := readCIPRJobs(t)
 	for _, database := range []string{"postgres", "mysql"} {
 		t.Run(database, func(t *testing.T) {
-			pattern := readCIDBTestsPattern(t, ".", database)
-			for _, name := range names {
-				if !pattern.MatchString(name) {
-					t.Errorf("%s misses %s", database, name)
+			// The PR steps run with -race and the main steps without, and
+			// each discovers with its own build tags.
+			for _, tags := range [][]string{nil, {"race"}} {
+				names, err := discoverBackendTests(".", tags...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pattern := readCIDBTestsPattern(t, ".", database, tags...)
+				for _, name := range names {
+					if !pattern.MatchString(name) {
+						t.Errorf("%s %v misses %s", database, tags, name)
+					}
 				}
 			}
 
@@ -56,9 +58,33 @@ func TestCIWorkflowDBTestsCoverEveryBackendTest(t *testing.T) {
 						continue
 					}
 					for log := range storeSteps {
-						if strings.HasSuffix(line, `"$RUNNER_TEMP/`+log+`.log"`) &&
-							strings.Contains(line, ` -run "$pattern" . `) &&
-							i > 0 && lines[i-1] == "pattern=$(scripts/ci-db-tests.sh "+database+")" {
+						logFile := `"$RUNNER_TEMP/` + log + `.log"`
+						if !strings.Contains(line, ` -run "$pattern" . `) ||
+							!strings.HasSuffix(line, "| tee "+logFile+" || status=$?") {
+							continue
+						}
+						tags := ""
+						if strings.Contains(line, " -race ") {
+							tags = " race"
+							// go test's default 10m is too short for two
+							// race runs of this set on a slow runner.
+							if !strings.Contains(line, " -timeout 20m ") {
+								t.Errorf("%s race step has no 20m timeout: %s", database, line)
+							}
+						}
+						const testsFile = `"$RUNNER_TEMP/backend-tests.txt"`
+						before := []string{
+							"pattern=$(scripts/ci-db-tests.sh " + database + tags + ")",
+							"scripts/ci-db-tests.sh names" + tags + " > " + testsFile,
+							"status=0",
+						}
+						after := []string{
+							"scripts/ci-db-results.sh " + database + " " + logFile + " " + testsFile,
+							`exit "$status"`,
+						}
+						if i >= len(before) && i+len(after) < len(lines) &&
+							slices.Equal(lines[i-len(before):i], before) &&
+							slices.Equal(lines[i+1:i+1+len(after)], after) {
 							storeSteps[log]++
 							line = ""
 							break
@@ -71,27 +97,152 @@ func TestCIWorkflowDBTestsCoverEveryBackendTest(t *testing.T) {
 			}
 			for log, count := range storeSteps {
 				if count != 1 {
-					t.Errorf("%s must use ci-db-tests.sh exactly once, found %d", log, count)
+					t.Errorf("%s must discover, run and check exactly once, found %d", log, count)
 				}
 			}
 		})
 	}
 }
 
-func TestDBTestsScriptDiscoversNewTestsAndRejectsEmptySource(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, "scripts"), 0o700); err != nil {
+// The names the finder returned at 032a3982, kept as a file so that this check
+// does not depend on the finder. A renamed or deleted test needs no edit.
+func TestCIWorkflowDBTestsKeepTheBaseBackendTests(t *testing.T) {
+	raw, err := os.ReadFile("testdata/ci_db_backend_tests_032a3982.txt")
+	if err != nil {
 		t.Fatal(err)
 	}
+	names := strings.Fields(string(raw))
+	if len(names) != 85 {
+		t.Fatalf("the fixed list holds %d names, want 85", len(names))
+	}
+
+	files, err := filepath.Glob("*_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	declaration := regexp.MustCompile(`(?m)^func (Test\w*)\(`)
+	declared := make(map[string]bool)
+	for _, file := range files {
+		source, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, match := range declaration.FindAllStringSubmatch(string(source), -1) {
+			declared[match[1]] = true
+		}
+	}
+	missing := func(pattern *regexp.Regexp) []string {
+		var missed []string
+		for _, name := range names {
+			if declared[name] && !pattern.MatchString(name) {
+				missed = append(missed, name)
+			}
+		}
+		return missed
+	}
+
+	// A name only discovery selects, not one of the fixed names of the script.
+	const removed = "TestSpawnQueueRetryable_t6084"
+	if !slices.Contains(names, removed) || !declared[removed] {
+		t.Fatalf("pick another test for the removal check: %s is gone", removed)
+	}
+	for _, database := range []string{"postgres", "mysql"} {
+		for _, tags := range [][]string{nil, {"race"}} {
+			pattern := readCIDBTestsPattern(t, ".", database, tags...)
+			if missed := missing(pattern); len(missed) > 0 {
+				t.Errorf("%s %v misses %v", database, tags, missed)
+			}
+			without := strings.Replace(pattern.String(), "|"+removed+"|", "|", 1)
+			if missed := missing(regexp.MustCompile(without)); !slices.Equal(missed, []string{removed}) {
+				t.Errorf("%s %v without %s: check reported %v", database, tags, removed, missed)
+			}
+		}
+	}
+}
+
+func TestCIWorkflowDBTestsDiscoveryFollowsMethodsAndBuildTags(t *testing.T) {
+	dir := scratchDBTestsTree(t, map[string]string{
+		"backend_test.go": `package panewire
+import "testing"
+func TestThroughMethod(t *testing.T) { var f orchard; f.seed(t) }
+func TestThroughMethodValue(t *testing.T) { var f orchard; t.Run("case", f.seed) }
+func TestThroughTwoMethods(t *testing.T) { (&grove{}).plant(t) }
+func TestSameMethodName(t *testing.T) { var f meadow; f.seed(t) }
+func TestNoMethod(t *testing.T) { var f meadow; f.mow(t) }
+`,
+		"helpers_test.go": `package panewire
+import "testing"
+type orchard struct{}
+func (orchard) seed(t *testing.T) { forEachLaneInboxBackend(t) }
+type grove struct{ trees orchard }
+func (g *grove) plant(t *testing.T) { g.trees.seed(t) }
+type meadow struct{}
+func (meadow) seed(t *testing.T) {}
+func (meadow) mow(t *testing.T) {}
+func forEachLaneInboxBackend(t *testing.T) { laneInboxBackends() }
+func laneInboxBackends() {}
+`,
+		"race_only_test.go": `//go:build race
+
+package panewire
+import "testing"
+func TestRaceOnly(t *testing.T) { laneInboxBackends() }
+`,
+	})
+	// TestSameMethodName calls a seed that reaches no helper: methods are
+	// matched by name, so it is listed too.
+	want := []string{"TestSameMethodName", "TestThroughMethod", "TestThroughMethodValue", "TestThroughTwoMethods"}
+	if got := strings.Fields(runDBTestsScript(t, dir, "names")); !slices.Equal(got, want) {
+		t.Errorf("without tags: %v, want %v", got, want)
+	}
+	want = append([]string{"TestRaceOnly"}, want...)
+	if got := strings.Fields(runDBTestsScript(t, dir, "names", "race")); !slices.Equal(got, want) {
+		t.Errorf("with race: %v, want %v", got, want)
+	}
+	for _, database := range []string{"postgres", "mysql"} {
+		if !readCIDBTestsPattern(t, dir, database, "race").MatchString("TestRaceOnly") {
+			t.Errorf("%s race pattern misses the race-only test", database)
+		}
+		if readCIDBTestsPattern(t, dir, database).MatchString("TestRaceOnly") {
+			t.Errorf("%s pattern without tags lists the race-only test", database)
+		}
+	}
+}
+
+// scratchDBTestsTree is a source tree holding the discovery script and files.
+func scratchDBTestsTree(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
 	for _, path := range []string{"ci_db_tests_discovery_test.go", "scripts/ci-db-tests.sh"} {
 		source, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, path), source, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		writeScratchFile(t, dir, path, string(source))
 	}
+	for path, source := range files {
+		writeScratchFile(t, dir, path, source)
+	}
+	return dir
+}
+
+func writeScratchFile(t *testing.T, dir, path, source string) {
+	t.Helper()
+	full := filepath.Join(dir, path)
+	if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mode := os.FileMode(0o600)
+	if strings.HasSuffix(path, ".sh") {
+		mode = 0o700
+	}
+	if err := os.WriteFile(full, []byte(source), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDBTestsScriptDiscoversNewTestsAndRejectsEmptySource(t *testing.T) {
+	dir := scratchDBTestsTree(t, nil)
 
 	for _, database := range []string{"postgres", "mysql"} {
 		cmd := exec.Command("bash", "scripts/ci-db-tests.sh", database)
@@ -118,9 +269,7 @@ func laneInboxBackends() {}
 `,
 	}
 	for path, source := range fixtures {
-		if err := os.WriteFile(filepath.Join(dir, path), []byte(source), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		writeScratchFile(t, dir, path, source)
 	}
 	for _, database := range []string{"postgres", "mysql"} {
 		pattern := readCIDBTestsPattern(t, dir, database)
@@ -137,15 +286,21 @@ func laneInboxBackends() {}
 	}
 }
 
-func readCIDBTestsPattern(t *testing.T, dir, database string) *regexp.Regexp {
+func runDBTestsScript(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command("bash", "scripts/ci-db-tests.sh", database)
+	cmd := exec.Command("bash", append([]string{"scripts/ci-db-tests.sh"}, args...)...)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("ci-db-tests.sh %s: %v\n%s", database, err, out)
+		t.Fatalf("ci-db-tests.sh %v: %v\n%s", args, err, out)
 	}
-	pattern, err := regexp.Compile(strings.TrimSpace(string(out)))
+	return string(out)
+}
+
+func readCIDBTestsPattern(t *testing.T, dir, database string, tags ...string) *regexp.Regexp {
+	t.Helper()
+	out := runDBTestsScript(t, dir, append([]string{database}, tags...)...)
+	pattern, err := regexp.Compile(strings.TrimSpace(out))
 	if err != nil {
 		t.Fatalf("ci-db-tests.sh %s produced an invalid pattern: %v", database, err)
 	}
