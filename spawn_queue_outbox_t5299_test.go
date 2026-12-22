@@ -528,45 +528,52 @@ func TestSpawnQueueReconcileAfterARollback_t5299(t *testing.T) {
 	})
 }
 
-// The migration's own SQL does the same on either dialect: Postgres re-runs
-// the recorded migration (CI); SQLite runs the embedded file's statements,
-// which are portable, so the file is exercised in the local run too.
+// Postgres re-runs its recorded backfill migration. SQLite exercises the
+// portable statements from that file. MySQL recreates the two tables from
+// its own migrations and backfills them during startup reconciliation.
 func TestSpawnQueueMigrationBackfills_t5299(t *testing.T) {
 	forEachLaneInboxBackend(t, func(t *testing.T, open func() *laneInboxStore) {
 		s := queueTestStore(t, open)
 		now := expiryNow()
 		queued, owed, judged := seedBackfillWorld(t, s, now)
 		checkBackfilled(t, s, queued, owed, judged)
-		for _, statement := range []string{`DELETE FROM spawn_queue`, `DELETE FROM task_fail_notice_outbox`} {
+
+		statements := []string{`DELETE FROM spawn_queue`, `DELETE FROM task_fail_notice_outbox`}
+		switch s.dialect {
+		case dialectPostgres:
+			statements = append(statements, `DELETE FROM panewire_schema_migrations WHERE version='0030_spawn_queue_outbox'`)
+		case dialectMySQL:
+			statements = []string{
+				`DROP TABLE spawn_queue`,
+				`DROP TABLE task_fail_notice_outbox`,
+				`DELETE FROM panewire_schema_migrations WHERE version IN ('0022_spawn_queue','0023_task_fail_notice_outbox')`,
+			}
+		}
+		for _, statement := range statements {
 			if _, err := s.db.Exec(statement); err != nil {
 				t.Fatal(err)
 			}
 		}
-		body, err := hubPostgresMigrations.ReadFile("hub_postgres_migrations/0030_spawn_queue_outbox.sql")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if s.dialect == dialectPostgres {
-			if _, err := s.db.Exec(`DELETE FROM panewire_schema_migrations WHERE version='0030_spawn_queue_outbox'`); err != nil {
+		if s.dialect == dialectSQLite {
+			body, err := hubPostgresMigrations.ReadFile("hub_postgres_migrations/0030_spawn_queue_outbox.sql")
+			if err != nil {
 				t.Fatal(err)
 			}
+			for range 2 {
+				if _, err := s.db.Exec(string(body)); err != nil {
+					t.Fatal(err)
+				}
+				checkBackfilled(t, s, queued, owed, judged)
+			}
+			return
+		}
+		for range 2 {
 			_ = s.close()
-			s = open()
-		} else if _, err := s.db.Exec(string(body)); err != nil {
-			t.Fatal(err)
-		}
-		checkBackfilled(t, s, queued, owed, judged)
-		// Running the migration again copies nothing twice.
-		if s.dialect != dialectPostgres {
-			if _, err := s.db.Exec(string(body)); err != nil {
-				t.Fatal(err)
-			}
+			s = queueTestStore(t, open)
 			checkBackfilled(t, s, queued, owed, judged)
 		}
 	})
 }
-
-// ---- the task-fail outbox, through the hub ----
 
 func taskFailOutboxHub(t *testing.T, path string) (*HubServer, *fakeHandoffkeep) {
 	t.Helper()
