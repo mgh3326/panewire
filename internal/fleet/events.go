@@ -110,21 +110,28 @@ func (a *App) refuseReassigned(j Job) error {
 }
 
 func (a *App) events(id string) ([]Event, error) {
+	out, _, err := a.listEvents(id)
+	return out, err
+}
+
+// listEvents is events that also reports how many entries, of any kind, the
+// one listing of the events directory held.
+func (a *App) listEvents(id string) ([]Event, int, error) {
 	if !validID(id) {
-		return nil, fail(exitUsage, "invalid job id")
+		return nil, 0, fail(exitUsage, "invalid job id")
 	}
 	dir := filepath.Join(a.Jobs, id, "events")
 	if e := noSymlinks(dir); e != nil {
-		return nil, e
+		return nil, 0, e
 	}
 	entries, e := os.ReadDir(dir)
 	if e != nil {
-		return nil, e
+		return nil, 0, e
 	}
 	var out []Event
 	for _, ent := range entries {
 		if ent.Type()&os.ModeSymlink != 0 {
-			return nil, fail(exitStateConflict, "symlink event refused")
+			return nil, 0, fail(exitStateConflict, "symlink event refused")
 		}
 		// A dot name is the ledger writer's unpublished temporary file
 		// (arbiter writeArtifact ".tmp-*.json"), which another process (the
@@ -134,21 +141,21 @@ func (a *App) events(id string) ([]Event, error) {
 		}
 		info, e := ent.Info()
 		if e != nil {
-			return nil, e
+			return nil, 0, e
 		}
 		b, e := os.ReadFile(filepath.Join(dir, ent.Name()))
 		if e != nil {
-			return nil, e
+			return nil, 0, e
 		}
 		var ev Event
 		if e = json.Unmarshal(b, &ev); e != nil {
-			return nil, fail(exitStateConflict, "unreadable job event %s", ent.Name())
+			return nil, 0, fail(exitStateConflict, "unreadable job event %s", ent.Name())
 		}
 		if ev.Kind == "" && ev.Type == "job.revoked" {
 			ev.Kind = ev.Type
 		}
 		if ev.Kind == "" {
-			return nil, fail(exitStateConflict, "event kind missing")
+			return nil, 0, fail(exitStateConflict, "event kind missing")
 		}
 		ev.name = ent.Name()
 		ev.when = info.ModTime()
@@ -170,7 +177,7 @@ func (a *App) events(id string) ([]Event, error) {
 		}
 		return out[i].when.Before(out[j].when)
 	})
-	return out, nil
+	return out, len(entries), nil
 }
 func (a *App) job(id string) (Job, error) {
 	if !validID(id) {

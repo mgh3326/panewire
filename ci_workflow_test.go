@@ -57,10 +57,11 @@ func TestCITiers(t *testing.T) {
 		"post-shard": `${{ github.event_name != 'pull_request' && contains(fromJSON('["all","test"]'), inputs.suite || 'all') }}`,
 		// postgres also runs on a pull request that touches the inbox store
 		// (store-paths), because the production hub keeps its inbox there.
-		"postgres": `${{ !cancelled() && ((github.event_name != 'pull_request' && contains(fromJSON('["all","postgres"]'), inputs.suite || 'all')) || (github.event_name == 'pull_request' && needs.store-paths.outputs.store == 'true')) }}`,
+		// Only an answer of 'false' skips it, so a failed store-paths runs it.
+		"postgres": `${{ !cancelled() && ((github.event_name != 'pull_request' && contains(fromJSON('["all","postgres"]'), inputs.suite || 'all')) || (github.event_name == 'pull_request' && needs.store-paths.outputs.store != 'false')) }}`,
 		// mysql is postgres's twin (hk 4898): the same store contract suite
 		// on a MySQL service container, under the same gate.
-		"mysql": `${{ !cancelled() && ((github.event_name != 'pull_request' && contains(fromJSON('["all","mysql"]'), inputs.suite || 'all')) || (github.event_name == 'pull_request' && needs.store-paths.outputs.store == 'true')) }}`,
+		"mysql": `${{ !cancelled() && ((github.event_name != 'pull_request' && contains(fromJSON('["all","mysql"]'), inputs.suite || 'all')) || (github.event_name == 'pull_request' && needs.store-paths.outputs.store != 'false')) }}`,
 	}
 	for name, job := range w.Jobs {
 		if condition, ok := postOnly[name]; ok && job.If == condition {
