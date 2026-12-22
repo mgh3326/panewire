@@ -22,6 +22,8 @@ type hubOwnerWork struct {
 	mu         sync.Mutex
 	running    sync.WaitGroup
 	closed     bool
+	sweepSlots chan struct{}
+	liveSlots  chan struct{}
 	confirmed  map[string]hubOwnerGrant
 	seeding    map[string]bool
 	recovering map[string]bool
@@ -29,6 +31,13 @@ type hubOwnerWork struct {
 	// backoff passes. A different grant for the job is not held back by it.
 	refused map[string]hubOwnerRefusal
 }
+
+const (
+	// Four sweep slots limit startup bursts against handoffkeep.
+	hubOwnerSweepSeedLimit = 4
+	// Eight live slots leave room for heartbeat and landing recovery during a sweep.
+	hubOwnerLiveSeedLimit = 8
+)
 
 type hubOwnerRefusal struct {
 	grant hubOwnerGrant
@@ -42,6 +51,16 @@ const ownerHostForbiddenCode = "job_host_forbidden"
 // scheduleOwnerSeed keeps HK I/O off the node's heartbeat reader and makes
 // overlapping landings and heartbeats share one attempt per job.
 func (h *HubServer) scheduleOwnerSeed(assignment hubOwnerAssignment) {
+	h.scheduleOwnerSeedWithSlot(assignment, false, nil)
+}
+
+// scheduleOwnerSweepSeed reserves the job before waiting, so a live seed cannot
+// duplicate an attempt queued by the startup sweep.
+func (h *HubServer) scheduleOwnerSweepSeed(ctx context.Context, assignment hubOwnerAssignment) {
+	h.scheduleOwnerSeedWithSlot(assignment, true, ctx)
+}
+
+func (h *HubServer) scheduleOwnerSeedWithSlot(assignment hubOwnerAssignment, sweep bool, sweepCtx context.Context) {
 	if assignment.Ended {
 		return
 	}
@@ -59,24 +78,74 @@ func (h *HubServer) scheduleOwnerSeed(assignment hubOwnerAssignment) {
 	if work.seeding == nil {
 		work.seeding = make(map[string]bool)
 	}
+	var slots chan struct{}
+	if sweep {
+		if work.sweepSlots == nil {
+			work.sweepSlots = make(chan struct{}, hubOwnerSweepSeedLimit)
+		}
+		slots = work.sweepSlots
+	} else {
+		if work.liveSlots == nil {
+			work.liveSlots = make(chan struct{}, hubOwnerLiveSeedLimit)
+		}
+		slots = work.liveSlots
+	}
 	work.seeding[assignment.Job] = true
 	work.running.Add(1)
 	work.mu.Unlock()
-	go func() {
-		defer work.running.Done()
-		ctx, cancel := context.WithTimeout(h.closeCtx, nodeLoopHKTimeout)
-		confirmed := h.seedOwnerAssignment(ctx, assignment)
-		cancel()
-		work.mu.Lock()
-		delete(work.seeding, assignment.Job)
-		if confirmed {
-			if work.confirmed == nil {
-				work.confirmed = make(map[string]hubOwnerGrant)
-			}
-			work.confirmed[assignment.Job] = grant
+	if sweep {
+		select {
+		case slots <- struct{}{}:
+		case <-sweepCtx.Done():
+			h.finishOwnerSeed(assignment.Job, grant, false)
+			work.running.Done()
+			return
+		case <-h.closeCtx.Done():
+			h.finishOwnerSeed(assignment.Job, grant, false)
+			work.running.Done()
+			return
 		}
-		work.mu.Unlock()
+		go h.runOwnerSeed(assignment, grant, slots)
+		return
+	}
+	go func() {
+		select {
+		case slots <- struct{}{}:
+			h.runOwnerSeed(assignment, grant, slots)
+		case <-h.closeCtx.Done():
+			h.finishOwnerSeed(assignment.Job, grant, false)
+			work.running.Done()
+		}
 	}()
+}
+
+func (h *HubServer) runOwnerSeed(assignment hubOwnerAssignment, grant hubOwnerGrant, slots chan struct{}) {
+	work := &h.ownerWork
+	defer func() {
+		<-slots
+		work.running.Done()
+	}()
+	if h.closeCtx.Err() != nil {
+		h.finishOwnerSeed(assignment.Job, grant, false)
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.closeCtx, nodeLoopHKTimeout)
+	confirmed := h.seedOwnerAssignment(ctx, assignment)
+	cancel()
+	h.finishOwnerSeed(assignment.Job, grant, confirmed)
+}
+
+func (h *HubServer) finishOwnerSeed(job string, grant hubOwnerGrant, confirmed bool) {
+	work := &h.ownerWork
+	work.mu.Lock()
+	defer work.mu.Unlock()
+	delete(work.seeding, job)
+	if confirmed {
+		if work.confirmed == nil {
+			work.confirmed = make(map[string]hubOwnerGrant)
+		}
+		work.confirmed[job] = grant
+	}
 }
 
 // noteOwnerSeedOutcome records what hk said about this grant's owner write. A
