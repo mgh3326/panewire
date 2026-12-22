@@ -222,16 +222,28 @@ func TestDrainWakeCountsOnlyDispatchableTasks(t *testing.T) {
 		{ID: 3, Project: "handoffkeep", State: "unstarted"},
 		{ID: 4, Project: "handoffkeep", State: "unstarted"},
 		{ID: 5, Project: "handoffkeep", State: "backlog", Lane: "other-design"},
-		{ID: 6, Project: "handoffkeep", State: "backlog"}, // blocks row must not exclude it
 	}
-	waits := `{"sections":[{"key":"waiting_on","count":1,"rows":[{"key":"wait:2","task_id":2}]},{"key":"needs_operator","count":2,"rows":[{"key":"wait:3","task_id":3},{"key":"decision:4","task_id":4},{"key":"blocks:6","task_id":6}]}]}`
+	waits := `{"sections":[{"key":"waiting_on","count":1,"rows":[{"key":"wait:2","task_id":2}]},{"key":"needs_operator","count":2,"rows":[{"key":"wait:3","task_id":3},{"key":"decision:4","task_id":4}]}]}`
 	rig, _ := t4473RigWith(t, tasks, t4473WaitsServer(0, waits))
 	t4473SetInFlight(rig, t4473Lane, 1)
 	t4473Sweep(rig)
 	t4473SetInFlight(rig, t4473Lane, 0)
 	t4473Sweep(rig)
-	if got := t4473Lines(rig); len(got) != 1 || got[0] != "2 backlog, 0 in work: dispatch the next batch" {
-		t.Fatalf("drain lines=%q, want one line with 2 backlog", got)
+	if got := t4473Lines(rig); len(got) != 1 || got[0] != "1 backlog, 0 in work: dispatch the next batch" {
+		t.Fatalf("drain lines=%q, want one line with 1 backlog", got)
+	}
+}
+
+func TestDrainWakeCountsTaskNamedOnlyByOtherWaitKey(t *testing.T) {
+	tasks := []t4473Task{{ID: 6, Project: "handoffkeep", State: "backlog"}}
+	waits := `{"sections":[{"key":"waiting_on","count":1,"rows":[{"key":"blocks:6","task_id":6}]}]}`
+	rig, _ := t4473RigWith(t, tasks, t4473WaitsServer(0, waits))
+	t4473SetInFlight(rig, t4473Lane, 1)
+	t4473Sweep(rig)
+	t4473SetInFlight(rig, t4473Lane, 0)
+	t4473Sweep(rig)
+	if got := t4473Lines(rig); len(got) != 1 || got[0] != "1 backlog, 0 in work: dispatch the next batch" {
+		t.Fatalf("other-key task lines=%q, want one backlog", got)
 	}
 }
 
