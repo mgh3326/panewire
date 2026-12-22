@@ -326,6 +326,13 @@ func quotaStopPayload(j Job, stop quotastop.Stop) map[string]any {
 	return payload
 }
 
+// ErrQuotaStopJobCompleted is returned by AnnounceQuotaStop when the observed
+// pane and attempt are a completed job's: nothing is announced and the
+// completed author is never resumed or replaced by the quota-stop path. It
+// wraps errQuotaStopSuperseded so other callers still drop the stop as
+// superseded.
+var ErrQuotaStopJobCompleted = fmt.Errorf("quota stop superseded: the job completed: %w", errQuotaStopSuperseded)
+
 // AnnounceQuotaStop records job.lost reason "quota_stop" for job on the node's
 // jobs root without ending its hk record: the quota-stop manager's hand-over of
 // an implementer (hk 3334). The hub replaces the job and closes the pane;
@@ -338,6 +345,11 @@ func quotaStopPayload(j Job, stop quotastop.Stop) map[string]any {
 // before attempts were bound (or without one): it cannot be verified, so it is
 // dropped as superseded rather than announced for whatever attempt runs now.
 //
+// When the current attempt is a completed job on this pane, nothing is written
+// and ErrQuotaStopJobCompleted is returned so the manager can tell its owner
+// once; every other superseded ledger still returns nil. ErrQuotaStopJobCompleted
+// wraps errQuotaStopSuperseded, so other callers keep dropping it as superseded.
+//
 // session is the herdr session the pane lives in. The watcher this starts reads
 // the pane through it, so it must not fall back to the default session (hk 5777).
 func AnnounceQuotaStop(ctx context.Context, jobs, job, pane, session, attempt string, stop quotastop.Stop) error {
@@ -347,9 +359,13 @@ func AnnounceQuotaStop(ctx context.Context, jobs, job, pane, session, attempt st
 	home, _ := os.UserHomeDir()
 	a := &App{Jobs: jobs, Home: home, Now: time.Now, Runner: ExecRunner{}, HerdrSession: session}
 	if e := a.quotaStopAnnounceAttempt(ctx, Job{ID: job, Pane: pane}, stop, attempt); e != nil {
+		if errors.Is(e, ErrQuotaStopJobCompleted) {
+			return ErrQuotaStopJobCompleted
+		}
 		if errors.Is(e, errQuotaStopSuperseded) {
-			// The hub ended the job on its posted result: nothing to announce,
-			// and no watcher to start for an ended job.
+			// The hub ended the job on its posted result or another end won
+			// while it waited: nothing to announce, and no watcher to start
+			// for an ended job.
 			return nil
 		}
 		return e
@@ -479,8 +495,12 @@ func (a *App) quotaStopAnnounceEndLocked(ctx context.Context, j Job, stop quotas
 	// The end lock does not order a hub revocation, which the dispatcher
 	// writes under the events lock alone: the announcement is appended only
 	// if, under that lock, the attempt is still the observed one and nothing
-	// ended it (hk 5224).
+	// ended it (hk 5224). A completed job on this pane and attempt is reported
+	// to AnnounceQuotaStop's caller separately, so its owner is told once.
 	return a.quotaStopEvent(ctx, j, stop, false, func(v ledgerView) error {
+		if v.Completed(j.Pane, attempt) {
+			return ErrQuotaStopJobCompleted
+		}
 		if v.Superseded(j.Pane, attempt) {
 			return errQuotaStopSuperseded
 		}
