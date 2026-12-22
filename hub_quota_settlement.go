@@ -16,11 +16,11 @@ const (
 
 // quotaCloseAssignment captures the holder's assignment under the job lock.
 // See docs/quota-stop.md for the legacy replacement settlement contract.
-func (h *HubServer) quotaCloseAssignment(holder hubSpawnTask, record map[string]any) quotaSettlementKey {
+func (h *HubServer) quotaCloseAssignment(holder hubSpawnTask, record map[string]any) (quotaSettlementKey, error) {
 	job, node := holder.Job, spawnHolderHost(holder)
-	assignment, found, err := h.ownerAssignment(job)
-	if node == "" || err != nil {
-		return quotaSettlementKey{}
+	disk, found, diskErr := h.ownerAssignment(job)
+	if node == "" || errors.Is(diskErr, errOwnerAssignmentStoreUnavailable) {
+		return quotaSettlementKey{}, nil
 	}
 	h.mu.Lock()
 	resident := h.jobs[job]
@@ -33,21 +33,25 @@ func (h *HubServer) quotaCloseAssignment(holder hubSpawnTask, record map[string]
 	h.mu.Unlock()
 	switch {
 	case known:
-		if found && (assignment.Node != grant.Node || assignment.Epoch != grant.Epoch) {
-			return quotaSettlementKey{}
+		if found && (disk.Node != grant.Node || disk.Epoch != grant.Epoch) {
+			return quotaSettlementKey{}, nil
 		}
 	case found:
-		if assignment.Ended {
-			return quotaSettlementKey{}
+		if disk.Ended {
+			return quotaSettlementKey{}, nil
 		}
-		grant = fleet.JobOwner{Node: assignment.Node, Epoch: assignment.Epoch}
+		grant = fleet.JobOwner{Node: disk.Node, Epoch: disk.Epoch}
 	default:
-		grant, _, err = fleet.JobOwnerFromRecord(record)
+		owner, _, err := fleet.JobOwnerFromRecord(record)
+		if err != nil {
+			return quotaSettlementKey{}, diskErr
+		}
+		grant = owner
 	}
-	if err != nil || grant.Node != node || grant.Epoch == 0 {
-		return quotaSettlementKey{}
+	if grant.Node != node || grant.Epoch == 0 {
+		return quotaSettlementKey{}, diskErr
 	}
-	return quotaSettlementKey{Job: job, Node: node, Epoch: grant.Epoch}
+	return quotaSettlementKey{Job: job, Node: node, Epoch: grant.Epoch}, nil
 }
 
 func (h *HubServer) saveQuotaClose(ctx context.Context, key quotaSettlementKey, holder hubSpawnTask, label, successor, request, reason string) (quotaSettlement, error) {
@@ -119,7 +123,7 @@ func (h *HubServer) deleteQuotaSettlement(ctx context.Context, row quotaSettleme
 	return true
 }
 
-func (h *HubServer) replayQuotaSettlements(ctx context.Context, app *fleet.App) {
+func (h *HubServer) replayQuotaSettlements(ctx context.Context, app *fleet.App) error {
 	budget := h.quotaRetryBudget
 	if budget <= 0 {
 		budget = quotaRetryBudget
@@ -128,8 +132,7 @@ func (h *HubServer) replayQuotaSettlements(ctx context.Context, app *fleet.App) 
 	defer cancel()
 	rows, err := h.inbox.store.dueQuotaSettlements(ctx, quotaSettlementLimit, app == nil)
 	if err != nil {
-		h.logger.Warn("quota-stop predecessor settlements unavailable")
-		return
+		return err
 	}
 	for _, due := range rows {
 		if ctx.Err() != nil {
@@ -137,6 +140,7 @@ func (h *HubServer) replayQuotaSettlements(ctx context.Context, app *fleet.App) 
 		}
 		h.replayQuotaSettlement(ctx, app, due.quotaSettlementKey)
 	}
+	return nil
 }
 
 func (h *HubServer) replayQuotaSettlement(ctx context.Context, app *fleet.App, key quotaSettlementKey) {
@@ -166,10 +170,22 @@ func (h *HubServer) replayQuotaSettlement(ctx context.Context, app *fleet.App, k
 	if app == nil {
 		return
 	}
+	closed := hubClosedAssignment{job: key.Job, node: key.Node, epoch: key.Epoch}
+	_, moved, err := h.checkClosedAssignment(closed)
+	if moved {
+		h.deleteQuotaSettlement(ctx, row)
+		return
+	}
+	if err != nil {
+		return
+	}
 	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	record, exists, err := app.ExistingJob(readCtx, key.Job)
 	cancel()
-	if err == nil && exists {
+	if err != nil {
+		return
+	}
+	if exists {
 		owner, _, ownerErr := fleet.JobOwnerFromRecord(record)
 		grant := fleet.JobOwner{Node: key.Node, Epoch: key.Epoch}
 		state, _ := record["state"].(string)
@@ -182,6 +198,8 @@ func (h *HubServer) replayQuotaSettlement(ctx context.Context, app *fleet.App, k
 			return
 		case hkTerminalState(state) && (state != "lost" || record["end_reason"] != row.EndReason):
 			h.deleteQuotaSettlement(ctx, row)
+			return
+		case state != "claimed" && state != "spawned":
 			return
 		}
 	}

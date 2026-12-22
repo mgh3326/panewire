@@ -566,7 +566,10 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	if probe.state == heldPanePresent && role == "reviewer" && !fenced {
 		return retryLater("stop_seq_unknown", "pane", holder.Outcome.Pane)
 	}
-	assignment := h.quotaCloseAssignment(holder, record)
+	assignment, err := h.quotaCloseAssignment(holder, record)
+	if err != nil {
+		return retryLater("predecessor_assignment_unreadable")
+	}
 	settlement, err := h.saveQuotaClose(ctx, assignment, holder, name, newJob, request.RequestID, endReason)
 	if err != nil {
 		return retryLater("predecessor_settlement_unavailable")
@@ -930,6 +933,13 @@ func (h *HubServer) reconcileQuotaReplacements(ctx context.Context) int {
 		return 0
 	}
 	h.loopTick(loopQuotaLadder)
+	var replayApp *fleet.App
+	// Work the pointers before replay. Early exits still replay confirmed rows.
+	defer func() {
+		if err := h.replayQuotaSettlements(ctx, replayApp); err != nil {
+			h.logger.Warn("quota-stop predecessor settlements unavailable", "error", h.inbox.store.loggable("quota settlements", err))
+		}
+	}()
 	// A withdrawal an owner's revocation started that did not finish (a node offline,
 	// a sent successor still settling, a restart) is resumed from the recorded
 	// revocation, not from the newest lineage rows (hk 9016).
@@ -940,17 +950,16 @@ func (h *HubServer) reconcileQuotaReplacements(ctx context.Context) int {
 	}
 	successors, err := h.inbox.store.quotaSuccessorSpawns(ctx)
 	if err != nil {
-		h.replayQuotaSettlements(ctx, nil)
 		h.loopNoteSilentError(loopQuotaLadder, "hub_quota_replace.go:quotaSuccessorSpawns", err)
 		return 0
 	}
 	h.loopClearSilent("hub_quota_replace.go:quotaSuccessorSpawns")
 	app, err := h.newSpawnApp(io.Discard, io.Discard)
 	if err != nil {
-		h.replayQuotaSettlements(ctx, nil)
 		h.loopNoteSilentError(loopQuotaLadder, "hub_quota_replace.go:newSpawnApp", err)
 		return 0
 	}
+	replayApp = app
 	h.loopClearSilent("hub_quota_replace.go:newSpawnApp")
 	written := 0
 	readSites := map[string]bool{}
@@ -1001,8 +1010,6 @@ func (h *HubServer) reconcileQuotaReplacements(ctx context.Context) int {
 			h.loopClearSilent(site)
 		}
 	}
-	// After every pointer write, so these reads delay none of them.
-	h.replayQuotaSettlements(ctx, app)
 	return written
 }
 
@@ -1198,7 +1205,11 @@ func (h *HubServer) settleCommittedQuotaRecord(ctx context.Context, holder, succ
 	if record["state"] != "lost" || record["end_reason"] != reason {
 		return quotaPointerPending
 	}
-	key := h.quotaCloseAssignment(holder, record)
+	key, err := h.quotaCloseAssignment(holder, record)
+	if err != nil {
+		h.logger.Warn("quota-stop predecessor assignment unreadable", "job", holder.Job)
+		return quotaPointerStoreUnavailable
+	}
 	if key.Epoch == 0 {
 		return quotaPointerCommitted
 	}
@@ -1302,7 +1313,11 @@ func (h *HubServer) finishQuotaReplacement(ctx context.Context, app *fleet.App, 
 		(probe.state != heldPanePresent || stopSeq == nil || !quotaPaneStopped(probe.row.AgentStatus, true) || !validNodeCommandPath(probe.row.Cwd)) {
 		return quotaPointerPending
 	}
-	key := h.quotaCloseAssignment(holder, record)
+	key, err := h.quotaCloseAssignment(holder, record)
+	if err != nil {
+		h.logger.Warn("quota-stop predecessor assignment unreadable", "job", old)
+		return quotaPointerPending
+	}
 	settlement, err := h.saveQuotaClose(ctx, key, holder, name, successor.Job, successor.Request.RequestID, endReason)
 	if err != nil {
 		h.logger.Warn("quota-stop predecessor settlement unavailable", "job", old)

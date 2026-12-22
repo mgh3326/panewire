@@ -603,30 +603,37 @@ type hubClosedAssignment struct {
 	epoch     uint64
 }
 
+// checkClosedAssignment compares the captured grant with the local assignment
+// under the job's pool-action lock.
+func (h *HubServer) checkClosedAssignment(closed hubClosedAssignment) (job *hubJobRecord, moved bool, err error) {
+	h.mu.Lock()
+	job = h.jobs[closed.job]
+	moved = job != nil && (job.Node != closed.node || job.Epoch != closed.epoch)
+	reassigning := job != nil && job.Reassigning
+	h.mu.Unlock()
+	if moved {
+		return job, true, nil
+	}
+	if reassigning {
+		return job, false, errOwnerTransferPending
+	}
+	assignment, found, err := h.ownerAssignment(closed.job)
+	if err != nil {
+		return job, false, err
+	}
+	// endOwnerAssignmentAs also fences this write, but returns nil on
+	// mismatch. Do not take that as permission to end the hub record.
+	return job, found && (assignment.Node != closed.node || assignment.Epoch != closed.epoch), nil
+}
+
 // settlePredecessor records the hub's end for a close already settled lost
 // in hk. Durable action data restores a missing hub record. The caller keeps
 // that data on error. The caller holds the job's pool-action lock, which
 // fences changes to its owner assignment.
 func (h *HubServer) settlePredecessor(ctx context.Context, closed hubClosedAssignment, data poolActionData, record map[string]any, quota bool) (moved bool, err error) {
-	h.mu.Lock()
-	job := h.jobs[closed.job]
-	moved = job != nil && (job.Node != closed.node || job.Epoch != closed.epoch)
-	reassigning := job != nil && job.Reassigning
-	h.mu.Unlock()
-	if moved {
-		return moved, nil
-	}
-	if reassigning {
-		return false, errOwnerTransferPending
-	}
-	assignment, found, err := h.ownerAssignment(closed.job)
-	if err != nil {
-		return false, err
-	}
-	// endOwnerAssignmentAs also fences this write, but returns nil on
-	// mismatch. Do not take that as permission to end the hub record.
-	if found && (assignment.Node != closed.node || assignment.Epoch != closed.epoch) {
-		return true, nil
+	job, moved, err := h.checkClosedAssignment(closed)
+	if moved || err != nil {
+		return moved, err
 	}
 	var transfers []hubOwnerTransfer
 	var ownerLane string

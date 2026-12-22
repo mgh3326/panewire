@@ -323,6 +323,59 @@ func TestQuotaSettlementReplayDropsMovedOrDifferentlyEndedAssignment(t *testing.
 	}
 }
 
+func TestQuotaSettlementUnconfirmedMoveSkipsHK(t *testing.T) {
+	for _, source := range []string{"registry", "disk"} {
+		t.Run(source, func(t *testing.T) {
+			const job = "mwr-9740-local-move-p1"
+			f := newQuotaReplaceFixture(t, "reviewer", job)
+			h := f.hub
+			t9656SaveAssignment(t, h, job, "machine-a", 1)
+			saveTestQuotaSettlement(t, h, job, "machine-a", 1, false)
+			if source == "registry" {
+				t9640Seed(f, job, "machine-b", roleHeldPane)
+			} else {
+				t9656SaveAssignment(t, h, job, "machine-b", 2)
+				t9656SaveAssignment(t, h, job, "machine-a", 3)
+			}
+			f.jobs.mu.Lock()
+			f.jobs.failGets = 1
+			f.jobs.mu.Unlock()
+			h.reconcileQuotaReplacements(t.Context())
+			f.jobs.mu.Lock()
+			unusedReads := f.jobs.failGets
+			f.jobs.mu.Unlock()
+			if rows := quotaSettlementRows(t, h); len(rows) != 0 || unusedReads != 1 {
+				t.Fatalf("moved assignment kept %d rows and made %d hk reads, want zero of each", len(rows), 1-unusedReads)
+			}
+			if source == "registry" {
+				t9640AssertLive(t, h, job)
+			} else {
+				t9656AssertAssignment(t, h, job, "machine-a", 3, false)
+			}
+		})
+	}
+}
+
+func TestQuotaSettlementSameEndedGrantRestoresRegistry(t *testing.T) {
+	const job = "mwr-9740-local-ended-p1"
+	f := newQuotaReplaceFixture(t, "reviewer", job)
+	h := f.hub
+	t9656SaveAssignment(t, h, job, "machine-a", 1)
+	row := saveTestQuotaSettlement(t, h, job, "machine-a", 1, false)
+	f.jobs.mu.Lock()
+	f.jobs.records[job]["state"], f.jobs.records[job]["end_reason"] = "lost", row.EndReason
+	f.jobs.mu.Unlock()
+	if err := h.endOwnerAssignmentAs(job, "machine-a", 1, true); err != nil {
+		t.Fatal(err)
+	}
+	restartPoolActionHub(t, f)
+	if f.hub.jobs[job] != nil {
+		t.Fatal("restart already has a predecessor record")
+	}
+	f.hub.reconcileQuotaReplacements(t.Context())
+	assertQuotaSettlementFinished(t, f, 1)
+}
+
 func TestQuotaSettlementExpiresMissingRecordOnHubClock(t *testing.T) {
 	const job = "mwr-9740-expiry-p1"
 	var logs synchronizedBuffer
@@ -510,15 +563,17 @@ func TestQuotaSettlementPassWritesFirstAndReachesEveryRow(t *testing.T) {
 
 func TestQuotaSettlementCapturesTheExactAssignment(t *testing.T) {
 	for _, test := range []struct {
-		name, residentNode, diskNode string
-		resident, disk, hk, want     uint64
-		diskEnded, unreadable        bool
+		name, residentNode, diskNode   string
+		resident, disk, hk, want       uint64
+		diskEnded, unreadable, wantErr bool
 	}{
 		{name: "memory only", residentNode: "machine-a", resident: 3, want: 3},
 		{name: "memory and disk agree", residentNode: "machine-a", diskNode: "machine-a", resident: 3, disk: 3, want: 3},
 		{name: "disk only", diskNode: "machine-a", disk: 3, want: 3},
 		{name: "disk already ended", diskNode: "machine-a", disk: 3, diskEnded: true, hk: 3},
-		{name: "disk is unreadable", residentNode: "machine-a", resident: 3, unreadable: true},
+		{name: "unreadable disk with memory", residentNode: "machine-a", resident: 3, unreadable: true, want: 3},
+		{name: "unreadable disk with hk grant", unreadable: true, hk: 3, want: 3},
+		{name: "unreadable disk without grant", unreadable: true, wantErr: true},
 		{name: "disk names another host", residentNode: "machine-a", diskNode: "machine-b", resident: 3, disk: 3},
 		{name: "memory names another host", residentNode: "machine-b", diskNode: "machine-a", resident: 3, disk: 3},
 		{name: "disk names another epoch", residentNode: "machine-a", diskNode: "machine-a", resident: 3, disk: 4},
@@ -548,8 +603,8 @@ func TestQuotaSettlementCapturesTheExactAssignment(t *testing.T) {
 			if test.want != 0 {
 				want = quotaSettlementKey{Job: job, Node: "machine-a", Epoch: test.want}
 			}
-			if got := h.quotaCloseAssignment(holder, record); got != want {
-				t.Fatalf("captured %+v, want %+v", got, want)
+			if got, err := h.quotaCloseAssignment(holder, record); got != want || (err != nil) != test.wantErr {
+				t.Fatalf("captured %+v, err=%v, want %+v with read error=%v", got, err, want, test.wantErr)
 			}
 		})
 	}
@@ -604,4 +659,175 @@ func TestQuotaSettlementLegacyCommittedPointerOutlivesStartProof(t *testing.T) {
 		t.Fatalf("wrote %d pointers, want none", wrote)
 	}
 	assertQuotaSettlementFinished(t, f, 1)
+}
+
+func TestQuotaSettlementUnreadableAssignmentBeforeClose(t *testing.T) {
+	for _, path := range []struct {
+		name                            string
+		memory, hkGrant, claimed, moved bool
+	}{
+		{name: "memory survives restart", memory: true},
+		{name: "memory followed by a different disk epoch", memory: true, moved: true},
+		{name: "hk grant on claimed successor", hkGrant: true, claimed: true},
+		{name: "no proof"},
+		{name: "no proof on claimed successor", claimed: true},
+	} {
+		t.Run(path.name, func(t *testing.T) {
+			const job, next = "mwr-9740-unreadable-p1", "mwr-9740-unreadable-p1-q1"
+			f := newQuotaReplaceFixture(t, "reviewer", job)
+			h := f.hub
+			if path.memory {
+				t9640Seed(f, job, "machine-a", roleHeldPane)
+			}
+			t9656SaveAssignment(t, h, job, "machine-a", 1)
+			if path.hkGrant {
+				f.jobs.mu.Lock()
+				f.jobs.records[job]["owner_node"], f.jobs.records[job]["owner_epoch"] = "machine-a", 1
+				f.jobs.mu.Unlock()
+			}
+			repair := t9640BreakAssignment(t, h, job)
+			if path.claimed {
+				t9640PlaceSuccessor(t, f, job, next, t9640Placed)
+			}
+			done := make(chan bool, 1)
+			go func() {
+				acked := false
+				h.replaceQuotaStoppedAck(t.Context(), "machine-a", quotaStopEvent(job, "claude"), func() { acked = true }, nil)
+				done <- acked
+			}()
+			roleReplyPanes(t, f.node, nodeCommandRead(t, f.node), []nodeAgentRow{{PaneID: roleHeldPane, Name: job, AgentStatus: "idle", Cwd: "/work/project.checkout"}}, true)
+			if !path.memory && !path.hkGrant {
+				select {
+				case acked := <-done:
+					if acked {
+						t.Fatal("unreadable assignment was acknowledged without an epoch")
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("replacement tried to close the pane without an epoch")
+				}
+				if rows := quotaSettlementRows(t, h); len(rows) != 0 {
+					t.Fatalf("no grant, got settlements %+v", rows)
+				}
+				repair()
+				t9656AssertAssignment(t, h, job, "machine-a", 1, false)
+				return
+			}
+
+			capture := nodeCommandRead(t, f.node)
+			if rows := quotaSettlementRows(t, h); len(rows) != 1 || rows[0].Epoch != 1 || rows[0].Node != "machine-a" || rows[0].Confirmed {
+				t.Fatalf("before pane close, stored settlements = %+v, want an unconfirmed row at machine-a epoch 1", rows)
+			}
+			nodeCommandReplyTo(t, f.node, capture, map[string]any{"result": map[string]any{"outcome": nodeCaptureScreen, "saved": "/jobs/" + job + "/pane-screen.txt"}})
+			nodeCommandReplyTo(t, f.node, nodeCommandRead(t, f.node), map[string]any{"result": map[string]any{"outcome": nodePaneClosed}})
+			if !path.claimed {
+				eventually(t, 2*time.Second, "the successor claim", func() bool {
+					return len(spawnOperations(t, h, next)) == 1
+				})
+				placeSuccessor(t, f, next)
+			}
+			mark := nodeCommandRead(t, f.node)
+			f.jobs.mu.Lock()
+			f.jobs.records[job]["state"] = "lost"
+			f.jobs.records[job]["end_reason"] = fleet.QuotaStopEndReason("claude", time.Time{}, "replaced_by", next)
+			f.jobs.mu.Unlock()
+			nodeCommandReplyTo(t, f.node, mark, map[string]any{"result": map[string]any{"outcome": nodeJobMarkLostLost}})
+			select {
+			case acked := <-done:
+				if !acked {
+					t.Fatal("replacement with a durable settlement kept the stop unacknowledged")
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("replacement did not finish")
+			}
+			if rows := quotaSettlementRows(t, h); len(rows) != 1 || !rows[0].Confirmed {
+				t.Fatalf("unreadable assignment after mark, stored settlements = %+v, want one confirmed row", rows)
+			}
+			restartPoolActionHub(t, f)
+			h = f.hub
+			if h.jobs[job] != nil {
+				t.Fatal("restart has a predecessor record")
+			}
+			h.reconcilePoolActions(t.Context())
+			if rows := quotaSettlementRows(t, h); len(rows) != 1 {
+				t.Fatalf("assignment still unreadable after restart, got %+v", rows)
+			}
+			repair()
+			if path.moved {
+				t9656SaveAssignment(t, h, job, "machine-a", 2)
+			}
+			h.reconcilePoolActions(t.Context())
+			if path.moved {
+				t9656AssertAssignment(t, h, job, "machine-a", 2, false)
+				if h.jobs[job] != nil || len(quotaSettlementRows(t, h)) != 0 {
+					t.Fatal("replay restored a loss for the earlier epoch or kept its settlement")
+				}
+			} else {
+				assertQuotaSettlementFinished(t, f, 1)
+			}
+		})
+	}
+}
+
+func TestQuotaSettlementExpiredAgeAndHKReadOutcome(t *testing.T) {
+	for _, state := range []string{"live", "lost"} {
+		t.Run(state, func(t *testing.T) {
+			const job, next = "mwr-9740-old-pointer-p1", "mwr-9740-old-pointer-p1-q1"
+			var logs synchronizedBuffer
+			var ms atomic.Int64
+			ms.Store(quotaSettlementStart.UnixMilli())
+			clock := func() time.Time { return time.UnixMilli(ms.Load()) }
+			f := newQuotaReplaceFixtureConfigured(t, "reviewer", job, nil, slog.New(slog.NewTextHandler(&logs, nil)), clock)
+			h := f.hub
+			t9656SaveAssignment(t, h, job, "machine-a", 1)
+			row := saveTestQuotaSettlement(t, h, job, "machine-a", 1, false)
+			ms.Add(quotaSettlementMaxAge.Milliseconds() + 1)
+			f.jobs.mu.Lock()
+			f.jobs.failGets = 1
+			f.jobs.mu.Unlock()
+			h.reconcileQuotaReplacements(t.Context())
+			if rows := quotaSettlementRows(t, h); len(rows) != 1 || rows[0].Confirmed {
+				t.Fatalf("after failed hk read, settlements = %+v, want one unconfirmed row", rows)
+			}
+			if state == "lost" {
+				f.jobs.mu.Lock()
+				f.jobs.records[job]["state"], f.jobs.records[job]["end_reason"] = "lost", row.EndReason
+				f.jobs.mu.Unlock()
+				h.reconcileQuotaReplacements(t.Context())
+				assertQuotaSettlementFinished(t, f, 1)
+				return
+			}
+			h.reconcileQuotaReplacements(t.Context())
+			if rows := quotaSettlementRows(t, h); len(rows) != 0 {
+				t.Fatalf("after successful live read, settlements = %+v, want none", rows)
+			}
+			if got := strings.Count(logs.String(), "quota-stop predecessor settlement expired"); got != 1 {
+				t.Fatalf("expiry warnings = %d, want one", got)
+			}
+			t9640PlaceSuccessor(t, f, job, next, t9640Placed)
+			wrote := make(chan int, 1)
+			go func() { wrote <- h.reconcileQuotaReplacements(t.Context()) }()
+			roleReplyPanes(t, f.node, nodeCommandRead(t, f.node), []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, true)
+			mark := nodeCommandRead(t, f.node)
+			var args nodeJobMarkLostArgs
+			if err := json.Unmarshal(mark["args"], &args); err != nil || args.EndReason != row.EndReason {
+				t.Fatalf("later mark reason = %q, err=%v, want %q", args.EndReason, err, row.EndReason)
+			}
+			if rows := quotaSettlementRows(t, h); len(rows) != 1 || rows[0].CreatedMS != ms.Load() || rows[0].Confirmed {
+				t.Fatalf("later mark, settlements = %+v, want a fresh unconfirmed row", rows)
+			}
+			f.jobs.mu.Lock()
+			f.jobs.records[job]["state"], f.jobs.records[job]["end_reason"] = "lost", args.EndReason
+			f.jobs.mu.Unlock()
+			nodeCommandReplyTo(t, f.node, mark, map[string]any{"result": map[string]any{"outcome": nodeJobMarkLostLost}})
+			select {
+			case got := <-wrote:
+				if got != 1 {
+					t.Fatalf("later reconcile wrote %d pointers, want 1", got)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("later quota reconcile did not finish")
+			}
+			assertQuotaSettlementFinished(t, f, 1)
+		})
+	}
 }

@@ -150,7 +150,7 @@ func (h *HubServer) reconcilePoolActions(ctx context.Context) {
 	}
 	defer h.poolActionMu.Unlock()
 	h.loopTick(loopPoolActions)
-	h.replayQuotaSettlements(ctx, nil)
+	replayErr := h.replayQuotaSettlements(ctx, nil)
 	started := h.now().UTC()
 	actions, err := h.inbox.store.activePoolActions(ctx)
 	if err != nil {
@@ -160,6 +160,9 @@ func (h *HubServer) reconcilePoolActions(ctx context.Context) {
 		return
 	}
 	h.loopClearSilent("hub_pool_action.go:activePoolActions")
+	if replayErr != nil {
+		h.logger.Warn("quota-stop predecessor settlements unavailable", "error", h.inbox.store.loggable("quota settlements", replayErr))
+	}
 	for _, action := range actions {
 		h.loopNoteMade(loopPoolActions, action.ID)
 	}
