@@ -21,11 +21,11 @@ func stallDoneRig(t *testing.T) (*roleStopRig, *stallSafetyManager, HerdrAgentSt
 	m := newStallReplayManager(t, rig)
 	agent := HerdrAgentState{PaneID: "workspace:pane-1", WorkspaceID: "workspace", Label: "worker-synthetic", Status: "idle", Harness: "codex"}
 	ctx := context.Background()
-	job, ok := m.lookup(ctx, agent.PaneID)
+	job, ok, _ := m.lookup(ctx, agent.PaneID)
 	if !ok {
 		t.Fatal("job-active is not the pane's active job")
 	}
-	m.lookup = func(context.Context, string) (HubActiveJob, bool) { return job, true }
+	m.lookup = func(context.Context, string) (HubActiveJob, bool, error) { return job, true, nil }
 	if err := m.scan(ctx, []HerdrAgentState{agent}, rig.now); err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +183,7 @@ func TestDoneSecondOverridesExistingCompletion(t *testing.T) {
 				t.Fatal(err)
 			}
 			writeStallCompletedRecord(t, rig, base)
-			if _, active := m.lookup(ctx, agent.PaneID); active {
+			if _, active, _ := m.lookup(ctx, agent.PaneID); active {
 				t.Fatal("completed job is still the active lookup")
 			}
 			completed, found, err := m.completedJob(ctx, agent.PaneID)
@@ -231,7 +231,7 @@ func TestStallDoneUnreadableRecordIsNoCompletion(t *testing.T) {
 			if tc.body != "" {
 				writeStallDoneFile(t, rig, tc.body, rig.now.Add(2*time.Minute))
 			}
-			job, ok := m.lookup(ctx, agent.PaneID)
+			job, ok, _ := m.lookup(ctx, agent.PaneID)
 			if !ok {
 				t.Fatal("pinned job lookup lost the job")
 			}

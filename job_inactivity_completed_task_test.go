@@ -229,7 +229,7 @@ func TestStallCompletedTaskDefersWhenReadBudgetIsExhausted(t *testing.T) {
 	agent := HerdrAgentState{PaneID: "workspace:pane-1", WorkspaceID: "workspace", Label: "worker-synthetic", Status: "idle", Harness: "codex"}
 	agents = append(agents, agent)
 	var oldJobs map[string]HubActiveJob = oldByPane
-	m.lookup = func(context.Context, string) (HubActiveJob, bool) { return HubActiveJob{}, false }
+	m.lookup = func(context.Context, string) (HubActiveJob, bool, error) { return HubActiveJob{}, false, nil }
 	m.sequence = func(context.Context, string) (int64, string, error) { return 1, "idle", nil }
 	m.oldJobs = func(context.Context, time.Time) map[string]HubActiveJob { return oldJobs }
 	m.completedJob = func(_ context.Context, pane string) (HubActiveJob, bool, error) {
@@ -294,7 +294,7 @@ func TestStallCompletedTaskOverdueRefreshGetsReadBudgetPriority(t *testing.T) {
 	}
 	agent := HerdrAgentState{PaneID: "workspace:pane-1", WorkspaceID: "workspace", Label: "worker-synthetic", Status: "idle", Harness: "codex"}
 	agents = append(agents, agent)
-	m.lookup = func(context.Context, string) (HubActiveJob, bool) { return HubActiveJob{}, false }
+	m.lookup = func(context.Context, string) (HubActiveJob, bool, error) { return HubActiveJob{}, false, nil }
 	m.sequence = func(context.Context, string) (int64, string, error) { return 1, "idle", nil }
 	m.oldJobs = func(context.Context, time.Time) map[string]HubActiveJob { return oldJobs }
 	m.completedJob = func(_ context.Context, pane string) (HubActiveJob, bool, error) {
@@ -356,7 +356,7 @@ func TestStallCompletedTaskReadBudgetRotatesAcrossDueCandidates(t *testing.T) {
 		}
 		agents = append(agents, HerdrAgentState{PaneID: pane, WorkspaceID: "workspace", Label: "worker-synthetic", Status: "idle", Harness: harness})
 	}
-	m.lookup = func(context.Context, string) (HubActiveJob, bool) { return HubActiveJob{}, false }
+	m.lookup = func(context.Context, string) (HubActiveJob, bool, error) { return HubActiveJob{}, false, nil }
 	m.completedJob = func(_ context.Context, pane string) (HubActiveJob, bool, error) {
 		job, ok := jobs[pane]
 		return job, ok, nil

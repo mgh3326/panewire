@@ -134,7 +134,7 @@ func TestStallWatermarkReopenedOrderGetsNewEpisodeIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, agent := stallWatermarkRig(t, rig)
-	job, ok := m.lookup(ctx, agent.PaneID)
+	job, ok, _ := m.lookup(ctx, agent.PaneID)
 	if !ok {
 		t.Fatal("job lookup failed")
 	}

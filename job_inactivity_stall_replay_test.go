@@ -105,7 +105,7 @@ func TestStallCompletedTurnReturnsDeliveryAfterOlderDone(t *testing.T) {
 	stallSafetyWatcherJournal(t, rig)
 	ctx := context.Background()
 	m := newStallReplayManager(t, rig)
-	job, ok := rig.q.jobForPane(ctx, "workspace:pane-1")
+	job, ok, _ := rig.q.jobForPane(ctx, "workspace:pane-1")
 	if !ok {
 		t.Fatal("fixture job not found")
 	}

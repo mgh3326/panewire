@@ -78,7 +78,7 @@ type stallSafetyManager struct {
 	limit        time.Duration
 	now          func() time.Time
 	logger       *slog.Logger
-	lookup       func(context.Context, string) (HubActiveJob, bool)
+	lookup       func(context.Context, string) (HubActiveJob, bool, error)
 	oldJobs      func(context.Context, time.Time) map[string]HubActiveJob
 	completedJob func(context.Context, string) (HubActiveJob, bool, error)
 	hkJob        func(context.Context, string) (map[string]any, error)
@@ -259,14 +259,20 @@ func newStallSafetyManager(q *quotaStopManager, _ *idleWakeManager, limit time.D
 		}
 		evidence := devinPaneEvidence(withRelaySession(ctx, q.session(job, agent.PaneID)), agent.PaneID, kind)
 		stop, _, ok := quotastop.Detect(screen, kind, rule, evidence, now, time.Local)
-		_, _, _, profile := q.jobFacts(job, "")
+		_, _, _, profile, _ := q.jobFacts(job, "")
 		return fleet.QuotaStopPool(stop, profile), ok
 	}
 	m.record = q.hk.note
 	m.act = func(ctx context.Context, r stallSafetyExamination, detail stallSafetyDetails, key string, now time.Time) (string, error) {
 		q.mu.Lock()
 		defer q.mu.Unlock()
-		current, ok := m.lookup(ctx, r.pane)
+		current, ok, err := m.lookup(ctx, r.pane)
+		if err != nil {
+			if ctx.Err() == nil {
+				m.logger.Warn("quota-stop job scan failed", "pane", r.pane, "job", r.job, "error", err)
+			}
+			return "", err
+		}
 		if !ok {
 			if completed, found, err := m.completedJob(ctx, r.pane); err == nil && found && completed.JobID == r.job {
 				current, ok = completed, true
@@ -336,16 +342,23 @@ func newStallSafetyManager(q *quotaStopManager, _ *idleWakeManager, limit time.D
 		}
 		if detail.Quota {
 			job := current
-			role, inherited, taskID, _ := q.jobFacts(job.JobID, job.Role)
+			role, inherited, taskID, profile, err := q.jobFacts(job.JobID, job.Role)
+			if err != nil {
+				if ctx.Err() == nil {
+					m.logger.Warn("quota-stop job facts unavailable", "pane", r.pane, "job", job.JobID, "error", err)
+				}
+				return "", err
+			}
 			job.Role = role
 			candidate := idleWakeCandidate{PaneID: r.pane, WorkspaceID: detail.Agent.WorkspaceID, Label: detail.Agent.Label, Status: status, EventID: "stall:" + key, JobID: job.JobID, OwnerLane: job.OwnerLane}
 			q.store.mu.Lock()
-			_, err := q.store.db.ExecContext(ctx, `INSERT OR IGNORE INTO quota_stall_wakes(event_id,pane_id,state_change_seq) VALUES(?,?,?)`, candidate.EventID, r.pane, seq)
+			_, err = q.store.db.ExecContext(ctx, `INSERT OR IGNORE INTO quota_stall_wakes(event_id,pane_id,state_change_seq) VALUES(?,?,?)`, candidate.EventID, r.pane, seq)
 			q.store.mu.Unlock()
 			if err != nil {
 				return "", err
 			}
-			return "quota stop submitted to policy", q.actOnQuotaStop(ctx, candidate, job, inherited, taskID, detail.Stop, "stall-examination", now)
+			stop := fleet.QuotaStopPool(detail.Stop, profile)
+			return "quota stop submitted to policy", q.actOnQuotaStop(ctx, candidate, job, inherited, taskID, stop, "stall-examination", now)
 		}
 		// An unrecognised stall is the design lane's to act on: it gets the
 		// blocked event. The owner gets one info line naming it, unless the owner
@@ -487,9 +500,15 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 	var old map[string]HubActiveJob
 	oldRead := false
 	for _, agent := range agents {
-		job, ok := m.lookup(ctx, agent.PaneID)
+		job, ok, err := m.lookup(ctx, agent.PaneID)
 		completedNewOrder := false
 		completedOrderAt := time.Time{}
+		if err != nil {
+			if ctx.Err() == nil {
+				m.logger.Warn("quota-stop job scan failed", "pane", agent.PaneID, "error", err)
+			}
+			continue
+		}
 		if !ok {
 			// The pane may still host a job that started before the active
 			// window. Only hk can say it is still running; until it does, the
@@ -769,8 +788,17 @@ func (m *stallSafetyManager) drain(ctx context.Context, now time.Time) error {
 // need an hk verdict ahead of other scans that may use the shared read budget.
 func (m *stallSafetyManager) prioritizeCompletedTaskRefreshes(ctx context.Context, agents []HerdrAgentState, now time.Time) []HerdrAgentState {
 	priority := make(map[string]bool)
+	skipped := make(map[string]bool)
 	for _, agent := range agents {
-		if _, ok := m.lookup(ctx, agent.PaneID); ok {
+		_, ok, err := m.lookup(ctx, agent.PaneID)
+		if err != nil {
+			if ctx.Err() == nil {
+				m.logger.Warn("quota-stop job scan failed", "pane", agent.PaneID, "error", err)
+			}
+			skipped[agent.PaneID] = true
+			continue
+		}
+		if ok {
 			continue
 		}
 		job, found, err := m.completedJob(ctx, agent.PaneID)
@@ -789,7 +817,13 @@ func (m *stallSafetyManager) prioritizeCompletedTaskRefreshes(ctx context.Contex
 			priority[agent.PaneID] = true
 		}
 	}
-	ordered := append([]HerdrAgentState(nil), agents...)
+	ordered := make([]HerdrAgentState, 0, len(agents))
+	for _, agent := range agents {
+		if skipped[agent.PaneID] {
+			continue
+		}
+		ordered = append(ordered, agent)
+	}
 	sort.SliceStable(ordered, func(i, j int) bool {
 		return priority[ordered[i].PaneID] && !priority[ordered[j].PaneID]
 	})

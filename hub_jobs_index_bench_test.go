@@ -23,7 +23,7 @@ func BenchmarkNodeHotPathJobScan(b *testing.B) {
 	q := &quotaStopManager{root: f.root}
 	ctx := context.Background()
 	const pane = "w1:p2" // job 2 of the fixture is live and bound to it
-	if job, ok := q.jobForPane(ctx, pane); !ok || job.JobID != f.jobs[2] {
+	if job, ok, _ := q.jobForPane(ctx, pane); !ok || job.JobID != f.jobs[2] {
 		b.Fatalf("fixture pane lookup: %+v %v", job, ok)
 	}
 	heartbeat := func() { client.heartbeatEvent(ctx) }

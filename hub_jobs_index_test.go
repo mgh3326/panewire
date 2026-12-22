@@ -79,7 +79,7 @@ func (f *indexFixture) assertIndexEquivalent(t *testing.T, label string, full bo
 	q := &quotaStopManager{root: f.root}
 	for _, pane := range panes {
 		wantJob, wantOK := legacyJobForPane(ctx, f.root, pane)
-		gotJob, gotOK := q.jobForPane(ctx, pane)
+		gotJob, gotOK, _ := q.jobForPane(ctx, pane)
 		same("job for pane "+pane, []any{wantJob, wantOK}, []any{gotJob, gotOK})
 		wantBinding, wantFound := legacyNodeJobHerdrBindingByPaneFromRoot(f.root, pane)
 		gotBinding, gotFound := nodeJobHerdrBindingByPaneFromRoot(f.root, pane)
