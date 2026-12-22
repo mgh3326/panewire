@@ -35,6 +35,41 @@ see the next section.
     hub's own pane read and orphan rule decide: a pane only in the pane list, a
     label match without a record (labels are not job-unique), herdr or the pane
     list unreadable. The pass repeats every 30 seconds.
+
+  A spawn cut off after `tab create` and before the brief never wrote
+  `job.spawned`, but the launch wrote two earlier records (hk 9755):
+  `job.pane_opened` right after the create answered with the pane id, and
+  `job.brief_submitting` right before the first call that can type the brief,
+  each bound to the attempt by its `node_request_id`. With no `job.spawned`
+  for this request the settle reads them. A record of another request never
+  counts in either direction.
+  - Any `job.brief_submitting` of this request, newest or not, means the brief
+    may be running (hk 9780): nothing is closed and the label rules above are
+    never used. This request's recorded pane gone from both lists ends the row
+    **lost** as `pane_gone`; in every other case it stays `executing`;
+  - neither record of this request: as without the records, above;
+  - `job.pane_opened` alone, and the recorded pane is in neither list: **lost**
+    as `pane_gone`, as for a `job.spawned` pane;
+  - `job.pane_opened` alone, and the recorded pane is present: the node closes
+    it and the row completes **lost** (`tail lost: cut_off_before_brief`), not
+    retryable, only when all of these hold:
+    - the node clock is less than 10 minutes past the time that event records
+      (`created_at`). Later, or with no readable time, or a time ahead of the
+      node clock, nothing is closed (hk 9780): someone may have used the pane;
+    - the job's ledger read whole: the events directory listed and every event
+      file read within the size bound and decoded, since a skipped one could be
+      this request's `job.brief_submitting`. Only closing needs this; a
+      recorded pane already gone still ends the row `pane_gone`;
+    - the pane is proven the spawn's own — the same proof a killed agent start
+      uses: tab and pane still match, no working agent, the same state on two
+      reads across the settle. A label match alone never proves it.
+
+    The close is `herdr pane close` of that pane, never of its tab, so a pane
+    someone added to the tab survives (hk 9780). When any condition fails,
+    herdr is unreadable or the close fails, the row stays `executing` for the
+    next pass. A pane left open past the 10 minutes is the operator's to close;
+    the next pass then ends the row `pane_gone`, as it does when the process
+    died between the close and the completion.
 - **Re-arms completion watchers** for live jobs, as before.
 
 ## The watcher must survive the stop

@@ -298,3 +298,18 @@ func (a *App) failedSpawnPane(ctx context.Context, s Spawn, pane, kind string, e
 	}
 	return matched, nil
 }
+
+// CloseProvenLaunchPane closes the pane a spawn opened but never typed a
+// brief into, for the restart settle (hk 9755): the pane is closed only when
+// the same proof a killed agent start uses — proveKilledAgentStart, tab and
+// pane still matching, no working agent, the same state on two reads across
+// the settle — accepts it as the spawn's own. Anything else is an error and
+// the pane stays open. Only that pane is closed, never its tab: the proof says
+// nothing of a sibling pane someone added there since (hk 9780). label and cwd
+// are the values the spawn's job.pane_opened record carries.
+func (a *App) CloseProvenLaunchPane(ctx context.Context, label, cwd, tab, pane string) error {
+	if err := a.proveKilledAgentStart(ctx, Spawn{Label: label, CWD: cwd}, tab, pane); err != nil {
+		return err
+	}
+	return a.closeCreatedPane(ctx, pane)
+}

@@ -222,13 +222,13 @@ func TestNodeJobResultActivityEvents(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for i, name := range []string{"00001-job.claim.json", "00002-job.placement.json", "00003-lease.acquire.json", "00004-quota_pool.record.json", "00005-job.task_link.json"} {
+	for i, name := range []string{"00001-job.claim.json", "00002-job.placement.json", "00003-lease.acquire.json", "00004-quota_pool.record.json", "00005-job.task_link.json", "00006-job.pane_opened.json", "00007-job.brief_submitting.json"} {
 		write(name)
 		if got := count(t); got != 0 {
 			t.Fatalf("bookkeeping event %d %s counted as activity: %d", i, name, got)
 		}
 	}
-	for want, name := range []string{"00006-lane.event.json", "00007-job.spawned.json", "00008-job.escalate.json", "stray.json", "00010-job.claim.txt", "1-job.claim.json", "-job.claim.json", "000011-job.claim.json", "0001a-job.claim.json", "00012-.json"} {
+	for want, name := range []string{"00008-lane.event.json", "00009-job.spawned.json", "00010-job.escalate.json", "stray.json", "00011-job.claim.txt", "1-job.claim.json", "-job.claim.json", "000011-job.claim.json", "0001a-job.claim.json", "00012-.json"} {
 		write(name)
 		if got := count(t); got != want+1 {
 			t.Fatalf("%s: activity %d, want %d", name, got, want+1)
