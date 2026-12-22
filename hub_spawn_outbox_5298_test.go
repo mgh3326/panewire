@@ -39,7 +39,8 @@ func outboxKeys(t *testing.T, s *laneInboxStore, query string) []string {
 
 func placementOutboxKeys(t *testing.T, s *laneInboxStore) []string {
 	t.Helper()
-	return outboxKeys(t, s, `SELECT request_id||'/'||attempt FROM placement_record_outbox`)
+	key := s.dialect.concat("request_id", "'/'", "attempt")
+	return outboxKeys(t, s, `SELECT `+key+` FROM placement_record_outbox`)
 }
 
 func noticeOutboxKeys(t *testing.T, s *laneInboxStore) []string {
