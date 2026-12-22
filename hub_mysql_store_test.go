@@ -162,13 +162,31 @@ func TestLaneInboxStoreMySQLMigrationWidensStopCheckpoint(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	body, err := hubMySQLMigrations.ReadFile("hub_mysql_migrations/0059_hub_stop_checkpoint_cohort_mediumtext.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	migration, err := parseHubMySQLMigration(string(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	guardCount := func() int {
+		t.Helper()
+		return countRows(t, s.db, migration.appliedIf)
+	}
 	const column = `SELECT count(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='hub_stop_checkpoints' AND column_name='cohort' AND data_type=? AND is_nullable='NO'`
 	if _, err := s.db.Exec(`ALTER TABLE hub_stop_checkpoints MODIFY cohort TEXT NOT NULL`); err != nil {
 		t.Fatal(err)
 	}
+	if n := guardCount(); n != 0 {
+		t.Fatalf("0059 guard count on TEXT cohort = %d, want 0", n)
+	}
 	remigrate()
 	if n := countRows(t, s.db, column, "mediumtext"); n != 1 {
 		t.Fatalf("mediumtext cohort columns = %d, want 1", n)
+	}
+	if n := guardCount(); n <= 0 {
+		t.Fatalf("0059 guard count on MEDIUMTEXT cohort = %d, want positive", n)
 	}
 	before := hubMySQLSchemaState(t, s)
 	remigrate()
