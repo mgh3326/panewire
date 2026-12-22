@@ -220,13 +220,14 @@ jobs:
           PANEWIRE_TEST_HUB_DATABASE_URL: postgres://postgres@localhost:55432/panewire?sslmode=disable
         shell: bash
         # A skip here would mean the Postgres half silently did not run;
-        # scripts/ci-db-results.sh says which skips are expected.
+        # scripts/ci-db-results.sh says which skips are expected. Two race runs
+        # can pass go test's default 10m on a slow runner, hence -timeout.
         run: |
           set -o pipefail
           pattern=$(scripts/ci-db-tests.sh postgres race)
           scripts/ci-db-tests.sh names race > "$RUNNER_TEMP/backend-tests.txt"
           status=0
-          go test -race -count=2 -v -run "$pattern" . 2>&1 | tee "$RUNNER_TEMP/postgres-test.log" || status=$?
+          go test -race -count=2 -timeout 20m -v -run "$pattern" . 2>&1 | tee "$RUNNER_TEMP/postgres-test.log" || status=$?
           scripts/ci-db-results.sh postgres "$RUNNER_TEMP/postgres-test.log" "$RUNNER_TEMP/backend-tests.txt"
           exit "$status"
       # Main stage (r2 §1): the full Postgres integration test, without -race,
@@ -324,13 +325,14 @@ jobs:
           PANEWIRE_TEST_HUB_MYSQL_URL: mysql://root@127.0.0.1:53306/panewire
         shell: bash
         # A skip of the MySQL half would mean it silently did not run;
-        # scripts/ci-db-results.sh says which skips are expected.
+        # scripts/ci-db-results.sh says which skips are expected. Two race runs
+        # can pass go test's default 10m on a slow runner, hence -timeout.
         run: |
           set -o pipefail
           pattern=$(scripts/ci-db-tests.sh mysql race)
           scripts/ci-db-tests.sh names race > "$RUNNER_TEMP/backend-tests.txt"
           status=0
-          go test -race -count=2 -v -run "$pattern" . 2>&1 | tee "$RUNNER_TEMP/mysql-test.log" || status=$?
+          go test -race -count=2 -timeout 20m -v -run "$pattern" . 2>&1 | tee "$RUNNER_TEMP/mysql-test.log" || status=$?
           scripts/ci-db-results.sh mysql "$RUNNER_TEMP/mysql-test.log" "$RUNNER_TEMP/backend-tests.txt"
           exit "$status"
       # Main stage: the full MySQL integration test, without -race, for every

@@ -66,6 +66,11 @@ func TestCIWorkflowDBTestsCoverEveryBackendTest(t *testing.T) {
 						tags := ""
 						if strings.Contains(line, " -race ") {
 							tags = " race"
+							// go test's default 10m is too short for two
+							// race runs of this set on a slow runner.
+							if !strings.Contains(line, " -timeout 20m ") {
+								t.Errorf("%s race step has no 20m timeout: %s", database, line)
+							}
 						}
 						const testsFile = `"$RUNNER_TEMP/backend-tests.txt"`
 						before := []string{

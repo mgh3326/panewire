@@ -13,7 +13,23 @@ merge_base=$(git merge-base "$base" HEAD)
 # --no-renames: a rename is a deletion, judged by its old content, and an addition.
 changed=$(git -c core.quotepath=false diff --no-renames --name-only "$merge_base" HEAD)
 
-if printf '%s\n' "$changed" | grep -Eq '^(lane_inbox|delivery_obligation|delivery_incident|inbox_|hub_inbox|hub_postgres|hub_mysql|hub_database|hub_sql|hub_unconfirmed|hub_spawn_task_store|hub_store|store)[^/]*\.go$|^hub\.go$|^ci_db_tests_discovery_test\.go$|^scripts/ci-db-(tests|results)\.sh$|^hub_(postgres|mysql)_migrations/'; then
+# matches <grep arguments>: only status 1 means no match; any other failure ends
+# the script. Call it with a here-document, not a pipe, which would keep the
+# exit in a subshell.
+matches() {
+	status=0
+	grep -q "$@" || status=$?
+	case "$status" in
+		0) return 0 ;;
+		1) return 1 ;;
+		*) exit "$status" ;;
+	esac
+}
+
+if matches -E '^(lane_inbox|delivery_obligation|delivery_incident|inbox_|hub_inbox|hub_postgres|hub_mysql|hub_database|hub_sql|hub_unconfirmed|hub_spawn_task_store|hub_store|store)[^/]*\.go$|^hub\.go$|^ci_db_tests_discovery_test\.go$|^scripts/ci-db-(tests|results)\.sh$|^hub_(postgres|mysql)_migrations/' <<EOT
+$changed
+EOT
+then
 	echo true
 	exit 0
 fi
@@ -65,7 +81,10 @@ before=$(PANEWIRE_DBTESTS_DIR="$scratch/base" scripts/ci-db-tests.sh files race)
 holders=$(printf '%s\n%s\n' "$after" "$before")
 while IFS= read -r path; do
 	[ -n "$path" ] || continue
-	if printf '%s\n' "$holders" | grep -qxF -e "$path"; then
+	if matches -xF -e "$path" <<HOLDERS
+$holders
+HOLDERS
+	then
 		echo true
 		exit 0
 	fi

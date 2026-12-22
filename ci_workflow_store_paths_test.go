@@ -60,12 +60,12 @@ func TestCIWorkflowStorePathsRunDatabaseJobs(t *testing.T) {
 	git("commit", "-q", "-m", "base")
 	base := git("rev-parse", "HEAD")
 
-	answer := func(t *testing.T, baseSHA string) string {
+	answer := func(t *testing.T, baseSHA string, env ...string) string {
 		t.Helper()
 		output := filepath.Join(t.TempDir(), "output")
 		cmd := exec.Command("bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step)
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "BASE_SHA="+baseSHA, "GITHUB_OUTPUT="+output)
+		cmd.Env = append(append(os.Environ(), "BASE_SHA="+baseSHA, "GITHUB_OUTPUT="+output), env...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("store-paths step: %v\n%s", err, out)
@@ -114,6 +114,32 @@ func TestCIWorkflowStorePathsRunDatabaseJobs(t *testing.T) {
 			git("commit", "-q", "-m", "change")
 			if got, want := answer(t, base), "store="+map[bool]string{true: "true", false: "false"}[tc.run]; got != want {
 				t.Errorf("%s, want %s", got, want)
+			}
+		})
+	}
+
+	// A command that fails says nothing about the change. Each case puts a
+	// stand-in first in PATH that fails on one call and passes the rest on.
+	for _, tc := range []struct{ name, tool, failOn, changed string }{
+		{"a failing name match runs the jobs", "grep", "lane_inbox", "docs/notes.md"},
+		{"a failing backend file match runs the jobs", "grep", "xF", "plain_test.go"},
+		{"a failing backend file list runs the jobs", "awk", "NF == 2", "backend_test.go"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			git("checkout", "-q", "-B", "change", base)
+			edit(tc.changed)()
+			git("commit", "-q", "-am", "change")
+			tool, err := exec.LookPath(tc.tool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bin := t.TempDir()
+			standIn := "#!/bin/sh\nfor arg; do case \"$arg\" in *'" + tc.failOn + "'*) exit 2 ;; esac; done\nexec '" + tool + "' \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(bin, tc.tool), []byte(standIn), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if got := answer(t, base, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH")); got != "store=true" {
+				t.Errorf("%s, want store=true", got)
 			}
 		})
 	}

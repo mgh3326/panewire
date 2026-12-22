@@ -30,7 +30,9 @@ fi
 found=$(printf '%s\n' "$output" | sed -n 's/^backend-test: //p')
 if [ "$mode" = files ]; then
 	# A tree may hold no backend test at all, so an empty answer is fine here.
-	printf '%s\n' "$found" | awk 'NF == 2 { print $2 }' | sort -u
+	# Assigned first: a pipeline would report only its last command's status.
+	files=$(printf '%s\n' "$found" | awk 'NF == 2 { print $2 }')
+	printf '%s\n' "$files" | sort -u
 	exit 0
 fi
 if [ -z "$found" ]; then
@@ -42,4 +44,5 @@ if [ "$mode" = names ]; then
 	printf '%s\n' "$names"
 	exit 0
 fi
-printf '%s|^(%s)$\n' "$legacy" "$(printf '%s\n' "$names" | paste -sd '|' -)"
+joined=$(printf '%s\n' "$names" | paste -sd '|' -)
+printf '%s|^(%s)$\n' "$legacy" "$joined"
