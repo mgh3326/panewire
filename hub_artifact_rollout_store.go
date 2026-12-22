@@ -14,7 +14,7 @@ import (
 // on a node's heartbeat reader.
 
 // artifactRolloutSchema and artifactLaneHeadSchema are also installed by
-// Postgres migration 0061 and MySQL migrations 0058 and 0059.
+// Postgres migration 0062 and MySQL migrations 0059 and 0060.
 const artifactRolloutSchema = `CREATE TABLE IF NOT EXISTS artifact_rollouts (
  artifact TEXT NOT NULL, head TEXT NOT NULL,
  observed_ms BIGINT NOT NULL, installed_ms BIGINT NOT NULL,
