@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/panewire/internal/durable"
+	"github.com/mgh3326/panewire/internal/fleet"
 )
 
 // quotaPredecessorRevoked is the reason a quota-stop successor is withdrawn
@@ -216,7 +217,8 @@ func (h *HubServer) startQuotaSuccessorWithdrawal(machineID string, event hubJob
 // revoked, and follows the replacement chain to its live end (old-q1 replaced by
 // old-q2): a request not yet bound is cancelled, a stopped landed job's pane is
 // closed through the held-pane close and its record ends lost, a working one is
-// ended through the owner's job close (hk 9016). Each hop takes that job's lock,
+// ended through the owner's job close and, for a reviewer, a forced job.reap
+// (hk 9016, hk 9785). Each hop takes that job's lock,
 // the one a replacement holds from its record read through its wait. Only a
 // successor the claim itself recorded as its predecessor's replacement is touched
 // (quotaLineageHolds): a job the owner spawned under the next name in the chain is
@@ -344,12 +346,8 @@ func (h *HubServer) closeLandedQuotaSuccessor(ctx context.Context, old string, s
 	switch probe.state {
 	case heldPanePresent:
 		if !nodePaneClosableStatus[probe.row.AgentStatus] {
-			// pane.close never closes a working pane. The owner's job close ends the
-			// job on its node (a later `panewire done` is job_lost) and its reaper
-			// closes the pane. The job stays unsettled until its record ends, so the
-			// reconcile pass confirms it.
-			h.closeWorkingQuotaSuccessor(ctx, old, successor, warn)
-			return "", false
+			// pane.close never closes a working pane.
+			return h.closeWorkingQuotaSuccessor(ctx, app, old, successor, name, warn)
 		}
 		// No open-question guard: the owner ended the job, nobody waits on it.
 		if closed, reason := h.closeHeldPane(ctx, successor, name, probe.row, ""); !closed {
@@ -369,26 +367,68 @@ func (h *HubServer) closeLandedQuotaSuccessor(ctx context.Context, old string, s
 	return "", true
 }
 
-// closeWorkingQuotaSuccessor ends a working successor through the owner's job
-// close on its node (job.close, outcome superseded): the ledger gets the
-// terminal record, so the worker's `panewire done` is refused and the reaper
-// closes the pane. Only a close receipt, or the node's answer that the job already
-// carries a terminal record, counts: an unknown job or a failure is unconfirmed.
-func (h *HubServer) closeWorkingQuotaSuccessor(ctx context.Context, old string, successor hubSpawnTask, warn func(string, ...any)) {
+// closeWorkingQuotaSuccessor ends a successor pane.close cannot take, one still
+// working. The owner's job close on its node (job.close, outcome superseded)
+// writes job.revoked into the node's ledger and nothing else: the pane works on
+// and `panewire done` still completes the hk record (hk 9785). So a reviewer is
+// then reaped with force and its record ends lost with quotaPredecessorRevoked.
+// Any other role is left running: its worktree can hold unpushed work. Only a
+// close receipt, or the node's refusal naming the terminal record that already
+// stands, counts: an unknown job or a failure is unconfirmed
+// (docs/quota-stop.md, "Withdrawing a successor").
+func (h *HubServer) closeWorkingQuotaSuccessor(ctx context.Context, app hubLostJobApp, old string, successor hubSpawnTask, name string, warn func(string, ...any)) (next string, settled bool) {
+	host, wait := spawnHolderHost(successor), hubNodeWait(h.nodeCommandWait, hubNodeCommandWait)
+	withdrawn := func() {
+		h.logger.Info("quota-stop successor withdrawn", "job", old, "successor", successor.Job, "reason", quotaPredecessorRevoked, "via", "job_close")
+	}
 	req := hubJobCloseRequest{Job: successor.Job, Lane: successor.Owner, Outcome: "superseded", Reason: quotaPredecessorRevoked}
 	var result hubJobCloseResult
-	if !h.nodeCall(ctx, spawnHolderHost(successor), nodeCommandJobClose, req, hubNodeCommandWait, &result) {
+	if !h.nodeCall(ctx, host, nodeCommandJobClose, req, wait, &result) {
 		warn("job_close_unconfirmed")
-		return
+		return "", false
 	}
-	switch {
-	case result.Failure == "" && result.Refusal == "" && result.Name != "":
-		h.logger.Info("quota-stop successor withdrawn", "job", old, "successor", successor.Job, "reason", quotaPredecessorRevoked, "via", "job_close")
-	case strings.Contains(result.Refusal, "already has a terminal record"):
-		// An earlier pass closed it: nothing to say again.
-	default:
+	receipt := result.Failure == "" && result.Refusal == "" && result.Name != ""
+	_, standing, refusedEnded := strings.Cut(result.Refusal, "already has a terminal record (")
+	if !receipt && !refusedEnded {
 		warn("job_close_unconfirmed", "failure", result.Failure, "refusal", result.Refusal)
+		return "", false
 	}
+	if spawn, err := fleet.ValidateSubmission(successor.Request); err != nil || spawn.Role != reviewerRole {
+		if receipt { // an earlier pass's close says nothing again.
+			withdrawn()
+		}
+		return "", false
+	}
+	// standing begins with the terminal record's file name, <seq>-<kind>.json.
+	if file, _, _ := strings.Cut(standing, ")"); refusedEnded && !strings.HasSuffix(file, "-"+jobCloseKind+".json") {
+		return "", false // it completed: a later pass reads the ended record.
+	}
+	commandStart := h.now().UTC()
+	var reaped nodeJobReapResult
+	answered, code := h.nodeCallCode(ctx, host, nodeCommandJobReap, nodeJobReapArgs{Job: successor.Job, Lane: successor.Owner, Force: true}, wait, &reaped, nil)
+	if !answered || reaped.Outcome != nodeJobReapClosed && reaped.Outcome != nodeJobReapPaneGone {
+		warn("pane_not_closed", "pane", successor.Outcome.Pane, "outcome", firstNonempty(reaped.Outcome, code, "no_answer"))
+		return "", false
+	}
+	h.recordJobReaped(host, successor.Job, reaped.Pane, commandStart)
+	lost, why := h.markHolderJobLostBecause(ctx, app, successor, name, quotaPredecessorRevoked)
+	// Otherwise the record says how the job ended: the other successes
+	// ("completed", the hub's own "hk_lost") also cover one that ended another
+	// way first, and a failed or missing answer can hide a write that landed.
+	if !lost || why != nodeJobMarkLostLost {
+		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		record, exists, err := app.ExistingJob(readCtx, successor.Job)
+		cancel()
+		if state, _ := record["state"].(string); err != nil || !exists || !hkTerminalState(state) {
+			warn("record_not_written", "write", why)
+			return "", false
+		}
+		if !quotaRecordWithdrawn(record) {
+			return successor.Job, true // its own end stays; the chain goes on from it.
+		}
+	}
+	withdrawn()
+	return "", true
 }
 
 // quotaRecordWithdrawn reports whether an hk record is a successor the hub

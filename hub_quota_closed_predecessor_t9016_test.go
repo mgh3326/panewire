@@ -193,6 +193,8 @@ func (f *quotaReplaceFixture) serveWithdrawal(t *testing.T, task hubSpawnTask, p
 			nodeCommandReplyTo(t, f.node, command, map[string]any{"result": map[string]any{"outcome": nodeCaptureScreen, "saved": "/jobs/x/pane-screen.txt"}})
 		case "pane.close":
 			nodeCommandReplyTo(t, f.node, command, map[string]any{"result": map[string]any{"outcome": nodePaneClosed}})
+		case "job.reap":
+			nodeCommandReplyTo(t, f.node, command, map[string]any{"result": map[string]any{"outcome": nodeJobReapClosed, "pane": roleHeldPane}})
 		case "job.mark_lost":
 			if reason := endReasonOf(t, command); reason != "predecessor_revoked" {
 				t.Fatalf("end_reason=%q", reason)
@@ -280,14 +282,15 @@ func TestQuotaStopClosedPredecessorRow3RevokedAfterLandingClosesTheSuccessor(t *
 
 // Row 3, successor landed and working (the incident's q1): pane.close refuses a
 // working pane on the real node, so the successor is ended through the owner's
-// job close and the node's own validation accepts every command sent.
+// job close, a forced job.reap (hk 9785) and its record, and the node's own
+// validation accepts every command sent.
 func TestQuotaStopClosedPredecessorRow3RevokedWhileSuccessorWorkingClosesItsJob(t *testing.T) {
 	f, logs := closedPredecessorFixture(t, "mwr-97-p1")
 	f.registerPredecessor(t)
 	task := f.claimQuotaSuccessor(t, false)
 	f.landQuotaSuccessor(t, task)
 	f.revoke(t)
-	if ops := strings.Join(f.serveWithdrawal(t, task, "working", 2, closeReceipt(task.Job)), ","); ops != "agents.list,job.close" {
+	if ops := strings.Join(f.serveWithdrawal(t, task, "working", 4, closeReceipt(task.Job)), ","); ops != "agents.list,job.close,job.reap,job.mark_lost" {
 		t.Fatalf("node commands %v", ops)
 	}
 	if line := requireWithdrawnLine(t, logs, "mwr-97-p1", "mwr-97-p1-q1"); !strings.Contains(line, "via=job_close") {
