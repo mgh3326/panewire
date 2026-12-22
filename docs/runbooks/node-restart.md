@@ -35,6 +35,29 @@ see the next section.
     hub's own pane read and orphan rule decide: a pane only in the pane list, a
     label match without a record (labels are not job-unique), herdr or the pane
     list unreadable. The pass repeats every 30 seconds.
+
+  A spawn cut off after `tab create` and before the brief never wrote
+  `job.spawned`, but the launch wrote two earlier records (hk 9755):
+  `job.pane_opened` right after the create answered with the pane id, and
+  `job.brief_submitting` right before the first call that can type the brief,
+  each bound to the attempt by its `node_request_id`. With no `job.spawned`
+  for this request the settle reads them:
+  - a `job.brief_submitting` of this request means the brief may be running:
+    the pane is never closed and the row follows the unproven path above;
+  - no `job.pane_opened` of this request: as without the records, above;
+  - the recorded pane is in neither list: **lost** as `pane_gone`, as for a
+    `job.spawned` pane;
+  - the recorded pane is present and proven the spawn's own — the same proof a
+    killed agent start uses: tab and pane still match, no working agent, the
+    same state on two reads across the settle — the node closes it and the row
+    completes **lost** (`tail lost: cut_off_before_brief`), not retryable. A
+    process killed between the close and the completion leaves the pane gone,
+    so the next pass ends the row lost as `pane_gone`;
+  - the recorded pane is present but not proven — a working agent runs in it,
+    the tab moved or changed label — or herdr is unreadable: the pane is never
+    closed and the row stays `executing` for the next pass. A label match alone
+    never closes a pane, and a record of another request never counts in either
+    direction.
 - **Re-arms completion watchers** for live jobs, as before.
 
 ## The watcher must survive the stop
