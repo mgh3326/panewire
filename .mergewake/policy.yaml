@@ -20,6 +20,8 @@ blocking:
     reason: Ladder and pane-close authority can close a live author pane, strand a stage or start a second successor before a revert.
   - paths: ['hub_restart_gate*.go', 'hub_deploy_handoff*.go', 'hub_ready*.go']
     reason: The hub restart gate and deploy hand-off decide whether a deploy may stop the running hub; a wrong decision stops or strands the live hub before a revert.
+  - paths: ['hub_mysql_migrations/**', 'hub_postgres_migrations/**']
+    reason: A hub schema migration runs on the live database when the hub starts; a failed or wrong one can need a person to repair the database, which a revert does not do.
   - paths: ['.github/workflows/**']
     reason: Workflow changes can execute privileged automation before a revert.
   - paths: ['.mergewake/**']
