@@ -264,3 +264,78 @@ func TestSpawnSettleKilledBetweenCloseAndCompletionEndsLostNextPass_hk9755(t *te
 		t.Fatalf("next pass settled as %+v, want lost pane_gone", result)
 	}
 }
+
+// The close branch needs a fully read ledger: a job.brief_submitting the
+// settle cannot read — undecodable, unreadable or oversize — must not read as
+// "no brief record", or a pane whose brief may be running would close. The
+// same holds for any other event file that cannot be read: the ledger is not
+// fully read, the branch closes nothing and the row stays executing. The
+// pane-gone branch is unchanged: it closes nothing either way.
+func TestSpawnSettleUnreadableLedgerClosesNothing_hk9755(t *testing.T) {
+	writeCorrupt := func(t *testing.T, f *settleFixture, name string, body []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(f.jobs, "jobs", "job-a", "events", name), body, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oversize := append([]byte(`{"kind":"job.brief_submitting","payload":{"node_request_id":"`), make([]byte, 17<<10)...)
+	for _, tc := range []struct {
+		name  string
+		plant func(t *testing.T, f *settleFixture)
+	}{
+		{"an undecodable brief_submitting", func(t *testing.T, f *settleFixture) {
+			writeCorrupt(t, f, "0003-job.brief_submitting.json", []byte(`{not json`))
+		}},
+		{"an unreadable brief_submitting", func(t *testing.T, f *settleFixture) {
+			// A directory named like the record reads as a read error on every
+			// platform, as root too.
+			if err := os.Mkdir(filepath.Join(f.jobs, "jobs", "job-a", "events", "0003-job.brief_submitting.json"), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"an oversize brief_submitting", func(t *testing.T, f *settleFixture) {
+			writeCorrupt(t, f, "0003-job.brief_submitting.json", oversize)
+		}},
+		{"an unrelated undecodable event", func(t *testing.T, f *settleFixture) {
+			writeCorrupt(t, f, "0003-quota_pool.record.json", []byte(`{not json`))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			herdr := cutOffHerdr()
+			f := newSettleFixture(t, herdr.run)
+			f.recordPaneOpened(t)
+			tc.plant(t, f)
+			if settled, left := f.client.settleExecutingSpawns(t.Context(), f.journal); settled != 0 || left != 1 || f.stored(t) != nil {
+				t.Fatalf("settled=%d left=%d stored=%+v", settled, left, f.stored(t))
+			}
+			if herdr.called("tab", "close")+herdr.called("pane", "close") != 0 {
+				t.Fatalf("a pane was closed although the ledger was not fully read: %v", herdr.calls)
+			}
+		})
+	}
+}
+
+// With the corrupt file repaired the next pass reads a full ledger and closes
+// the proven pane, as before.
+func TestSpawnSettleRepairedLedgerClosesNextPass_hk9755(t *testing.T) {
+	herdr := cutOffHerdr()
+	f := newSettleFixture(t, herdr.run)
+	f.recordPaneOpened(t)
+	corrupt := filepath.Join(f.jobs, "jobs", "job-a", "events", "0003-quota_pool.record.json")
+	if err := os.WriteFile(corrupt, []byte(`{not json`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if settled, left := f.client.settleExecutingSpawns(t.Context(), f.journal); settled != 0 || left != 1 {
+		t.Fatalf("settled=%d left=%d", settled, left)
+	}
+	if err := os.WriteFile(corrupt, []byte(`{"kind":"quota_pool.record","payload":{"pool":"codex"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.client.runSpawnSettle(t.Context())
+	if result := f.stored(t); result == nil || !strings.Contains(result.StdoutTail, "lost: "+spawnLostCutOff) {
+		t.Fatalf("settled as %+v", result)
+	}
+	if herdr.called("tab", "close")+herdr.called("pane", "close") != 1 {
+		t.Fatalf("pane not closed once the ledger read whole: %v", herdr.calls)
+	}
+}

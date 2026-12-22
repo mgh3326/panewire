@@ -143,6 +143,14 @@ func (client *HubClient) settleExecutingSpawn(ctx context.Context, journal *node
 				result.Pane = local.opened.PaneID
 				proven = true
 			} else {
+				// Closing needs the ledger read whole: a record the pass
+				// skipped — an unreadable, oversize or undecodable file —
+				// could be this request's job.brief_submitting, and a pane
+				// whose brief may be running is never closed. Anything else
+				// in the matrix closes nothing either way.
+				if !local.complete {
+					return nil, false
+				}
 				if !client.closeCutOffSpawnPane(ctx, local.opened) {
 					return nil, false
 				}
@@ -439,6 +447,12 @@ type localSpawnEvents struct {
 	hasOpened               bool
 	submittingNodeRequestID string
 	hasSubmitting           bool
+	// complete is whether the ledger read whole: the events directory listed
+	// and every .json entry read within the size bound and decoded. The
+	// branch that closes a pane needs it — a skipped job.brief_submitting
+	// must never read as "no brief record" — while every other branch keeps
+	// its behavior on a partial ledger.
+	complete bool
 }
 
 // readLocalSpawnEvents returns the job's newest spawn records of each kind.
@@ -454,9 +468,10 @@ func (client *HubClient) readLocalSpawnEvents(job string) localSpawnEvents {
 	if err != nil {
 		return out
 	}
+	out.complete = true
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
+		if strings.HasSuffix(entry.Name(), ".json") {
 			names = append(names, entry.Name())
 		}
 	}
@@ -464,6 +479,7 @@ func (client *HubClient) readLocalSpawnEvents(job string) localSpawnEvents {
 	for _, name := range names {
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil || len(data) > 16<<10 {
+			out.complete = false
 			continue
 		}
 		var event struct {
@@ -488,6 +504,7 @@ func (client *HubClient) readLocalSpawnEvents(job string) localSpawnEvents {
 			} `json:"payload"`
 		}
 		if json.Unmarshal(data, &event) != nil {
+			out.complete = false
 			continue
 		}
 		p := event.Payload
