@@ -1023,3 +1023,64 @@ func TestQuotaSettlementConfirmedWithoutTransferSkipsHK(t *testing.T) {
 		t.Fatal("hk-enabled pass read hk for a confirmed row without a transfer")
 	}
 }
+
+func TestQuotaSettlementPoolPassPreservesTransferQueuePosition(t *testing.T) {
+	const job = "mwr-9740-transfer-queue-p1"
+	var ms atomic.Int64
+	ms.Store(quotaSettlementStart.UnixMilli())
+	clock := func() time.Time { return time.UnixMilli(ms.Load()) }
+	f := newQuotaReplaceFixtureConfigured(t, "reviewer", job, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), clock)
+	h := f.hub
+	t9656SaveAssignment(t, h, job, "machine-a", 1)
+	intent := hubOwnerTransfer{Job: job, From: "machine-a", To: "offline-node", Epoch: 1}
+	if err := h.saveOwnerTransfer(intent); err != nil {
+		t.Fatal(err)
+	}
+	transfer := saveTestQuotaSettlement(t, h, job, intent.From, intent.Epoch, true)
+	f.jobs.mu.Lock()
+	f.jobs.records[job]["state"], f.jobs.records[job]["end_reason"] = "lost", transfer.EndReason
+	f.jobs.records[job]["owner_node"], f.jobs.records[job]["owner_epoch"] = transfer.Node, transfer.Epoch
+	f.jobs.failGets = 1
+	f.jobs.mu.Unlock()
+
+	ms.Add(time.Second.Milliseconds())
+	const backlog = quotaSettlementLimit + 10
+	for i := range backlog {
+		pending := fmt.Sprintf("pending-9740-%02d", i)
+		saveTestQuotaSettlement(t, h, pending, "machine-a", 1, false)
+		f.jobs.mu.Lock()
+		f.jobs.records[pending] = map[string]any{"state": "spawned", "pool": "claude"}
+		f.jobs.mu.Unlock()
+	}
+
+	// The first quota pass sees an hk failure for the oldest row and defers
+	// it. It also defers the live records it reaches during that pass.
+	ms.Add(time.Second.Milliseconds())
+	h.reconcileQuotaReplacements(t.Context())
+	deferred, err := h.inbox.store.loadQuotaSettlement(t.Context(), transfer.quotaSettlementKey)
+	if err != nil || !deferred.Confirmed || deferred.UpdatedMS != ms.Load() {
+		t.Fatalf("after the first quota pass, confirmed row = %+v, err=%v", deferred, err)
+	}
+
+	// The local pass has no transfer proof. Repeated local passes must leave
+	// the row ahead of the newer live backlog for the next hk-enabled pass.
+	for range 3 {
+		ms.Add(poolActionInterval.Milliseconds())
+		h.reconcilePoolActions(t.Context())
+	}
+	afterLocal, err := h.inbox.store.loadQuotaSettlement(t.Context(), transfer.quotaSettlementKey)
+	if err != nil || afterLocal.UpdatedMS != deferred.UpdatedMS {
+		t.Errorf("local pass updated transfer row from %d to %d, err=%v", deferred.UpdatedMS, afterLocal.UpdatedMS, err)
+	}
+
+	ms.Add(time.Second.Milliseconds())
+	h.reconcileQuotaReplacements(t.Context())
+	t9656AssertAssignment(t, h, job, "machine-a", 1, true)
+	t9640AssertEnded(t, h, job)
+	if found, err := h.hasOwnerTransfer(intent); err != nil || found {
+		t.Fatalf("offline destination transfer remains: found=%v err=%v", found, err)
+	}
+	if rows := quotaSettlementRows(t, h); len(rows) != backlog {
+		t.Fatalf("remaining rows = %d, want the %d live records only", len(rows), backlog)
+	}
+}

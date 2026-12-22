@@ -158,6 +158,16 @@ func (h *HubServer) replayQuotaSettlement(ctx context.Context, app *fleet.App, k
 		}
 		return
 	}
+	closed := hubClosedAssignment{job: key.Job, node: key.Node, epoch: key.Epoch}
+	if app == nil && row.Confirmed {
+		if pending, _ := h.hasPendingOwnerTransfer(key.Job); pending {
+			// Keep the row's place for the pass that can obtain transfer proof.
+			if _, moved, _ := h.checkClosedAssignment(closed); moved {
+				h.deleteQuotaSettlement(ctx, row)
+			}
+			return
+		}
+	}
 	// Move the row before a read can exhaust the pass's context. A finished
 	// row is deleted; everything still owed goes to the back of the queue.
 	if err := store.deferQuotaSettlement(ctx, key, h.now()); err != nil {
@@ -175,7 +185,6 @@ func (h *HubServer) replayQuotaSettlement(ctx context.Context, app *fleet.App, k
 	if app == nil {
 		return
 	}
-	closed := hubClosedAssignment{job: key.Job, node: key.Node, epoch: key.Epoch}
 	_, moved, err := h.checkClosedAssignment(closed)
 	if moved {
 		h.deleteQuotaSettlement(ctx, row)
