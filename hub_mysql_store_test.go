@@ -155,7 +155,7 @@ func TestLaneInboxStoreMySQLMigrationWidensStopCheckpoint(t *testing.T) {
 	defer s.close()
 	remigrate := func() {
 		t.Helper()
-		if _, err := s.db.Exec(`DELETE FROM panewire_schema_migrations WHERE version='0058_hub_stop_checkpoint_cohort_mediumtext'`); err != nil {
+		if _, err := s.db.Exec(`DELETE FROM panewire_schema_migrations WHERE version='0059_hub_stop_checkpoint_cohort_mediumtext'`); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := migrateHubMySQL(context.Background(), s.db); err != nil {
