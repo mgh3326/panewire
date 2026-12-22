@@ -522,6 +522,9 @@ When the line is sent:
   A lane first seen idle gets no line. When a line is owed, the hub compares
   the sorted set of dispatchable task IDs with the set from the last confirmed
   line; an unchanged set clears the owed line without sending another line.
+  A drain that finds no dispatchable task clears the remembered set, so the
+  same IDs seen again after a hold (a task released) send a line. A late
+  confirmation of a line queued before that drain does not restore the set.
   The set is held in memory, so after a hub restart one repeat per lane is
   accepted. The owed line and the last send are kept in the inbox store
   (`drain_wake_lanes`), so a hub restart keeps a line still owed. A line stays
