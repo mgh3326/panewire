@@ -117,6 +117,8 @@ const (
 	quotaMarkAttempts = 3
 	quotaMarkBackoff  = 5 * time.Second
 	quotaRetryBudget  = 10 * time.Second
+	// One reconcile scan starts no further successor after quotaScanBudget.
+	quotaScanBudget = 60 * time.Second
 )
 
 // quotaReplacePoll is how often the hub looks for the successor's outcome.
@@ -930,7 +932,9 @@ var quotaSuccessorJob = regexp.MustCompile(`^(.+)-q[0-9]+$`)
 // predecessor's pane if one is left and writes the record with replaced_by. A
 // implementer's pointer is written before its successor is claimed, so it
 // needs no pointer recovery. The pass then replays the stored predecessor
-// settlements. It reports how many pointers it wrote.
+// settlements. The successors are visited in orderQuotaScan's order, and a scan
+// that reaches quotaScanBudget leaves the rest to a later pass. It reports how
+// many pointers it wrote.
 func (h *HubServer) reconcileQuotaReplacements(ctx context.Context) int {
 	if h.inbox == nil {
 		return 0
@@ -967,7 +971,20 @@ func (h *HubServer) reconcileQuotaReplacements(ctx context.Context) int {
 	written := 0
 	readSites := map[string]bool{}
 	readFailures := map[string]error{}
-	for _, successor := range successors {
+	budget := h.quotaScanBudget
+	if budget <= 0 {
+		budget = quotaScanBudget
+	}
+	h.orderQuotaScan(successors)
+	// The budget is wall clock and is checked only between successors. It is
+	// never a context, which would cut off a write or a pane close already begun.
+	started := time.Now()
+	for visited, successor := range successors {
+		if time.Since(started) >= budget {
+			h.logger.Warn("quota-stop replacement scan budget ended", "visited", visited, "left", len(successors)-visited)
+			break
+		}
+		h.noteQuotaScanVisit(successor.Job)
 		// The ledger counts only successors whose permanent pointer prerequisites
 		// still hold, read before the pointer is written.
 		state, sites, failedSite, readErr := h.quotaSuccessorPending(ctx, app, successor)

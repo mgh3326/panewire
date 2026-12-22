@@ -581,6 +581,12 @@ type HubServer struct {
 	quotaMarkBackoff time.Duration
 	// quotaRetryBudget bounds one pass over stored quota settlements.
 	quotaRetryBudget time.Duration
+	// quotaScanBudget overrides how long one reconcile scan keeps starting
+	// successors; zero uses quotaScanBudget.
+	quotaScanBudget time.Duration
+	// quotaVisited is when the reconcile scan last started on each successor job
+	// (guarded by mu). It is not stored: a restart starts empty.
+	quotaVisited map[string]time.Time
 	// quotaWait overrides how long a replacement waits for its successor; zero
 	// uses quotaReplaceWait.
 	quotaWait time.Duration
