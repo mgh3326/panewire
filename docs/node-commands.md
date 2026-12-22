@@ -472,7 +472,8 @@ while any close is open: its process-held watcher fence must remain held.
    jobs` and exits 0. Exit 5 lists pending jobs; the running node's settlement
    pass retries them. An unreadable ledger is pending, so repair storage and
    retry rather than treating an incomplete scan as an empty drain (a hub-side
-   placement-only directory is not pending).
+   placement-only directory is not pending, and neither is one whose empty
+   `events` directory holds no close: [Hub close protocol](#hub-close-protocol)).
    Exit 5 also covers a cancelled close the hub has not acknowledged: it
    prints `waiting for the hub to acknowledge cancelled closes of jobs: [...]`.
    The hub acknowledges on its next 10 s pass (see "The hub's acknowledgement"
@@ -700,6 +701,28 @@ without a heartbeat. Tests in
 [hub_pool_action_test.go](../hub_pool_action_test.go) and
 [node_pane_close_epoch_test.go](../node_pane_close_epoch_test.go) exercise the
 fence, terminal races, epoch, and restart rules.
+
+The recovery at node start, the daemon's settlement pass and the rollback drain
+all ask which jobs are *pending*: the ledger holds an open hub-close intent, or
+cannot be read. An open hub close is always an event in the ledger, so an
+`events` directory that was listed empty cannot hold one:
+
+| Job directory | Answer |
+|---|---|
+| no `events` directory | neither pending nor clean |
+| `events` listed without error with no entry of any kind, and `close-ops` absent or listed empty | neither pending nor clean (read again at every scan) |
+| the same, but `close-ops` holds an entry or cannot be listed | pending |
+| `events` holds an entry but yields no readable event, or cannot be listed | pending |
+| anything else | what the ledger's events say: pending with an open intent or a failed fold |
+
+The second row changes only what is pending. Ending such a job still fails
+closed, since its ledger cannot be folded.
+
+A failed recovery is tried again every 30 seconds, and the node offers no close
+capability until one try succeeds. Its readiness answer, and so its log, is then
+`not_recovered job=<id>: <error>` for the first job that failed; before the first
+try ends, and when a try fails without reaching a job, it is plain
+`not_recovered`.
 
 The handoffkeep job record also carries an owner node and hub epoch. A node's
 completion, escalation, usage, model, quota-stop, sweep, reap, and report-pin writes
