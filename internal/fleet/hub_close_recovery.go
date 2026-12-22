@@ -11,6 +11,16 @@ import (
 
 const legacyCloseRecoveryJobBudget = 2 * time.Second
 
+// CloseRecoveryJobError is one job's failure in RecoverLegacyCloseOps.
+type CloseRecoveryJobError struct {
+	Job string
+	Err error
+}
+
+func (e *CloseRecoveryJobError) Error() string { return fmt.Sprintf("job %s: %v", e.Job, e.Err) }
+
+func (e *CloseRecoveryJobError) Unwrap() error { return e.Err }
+
 // RecoverLegacyCloseOps makes pre-epoch operations final without starting a
 // close. The exclusive admission lock waits for any old command to finish;
 // the job end lock then protects the intent and its journal while inspected.
@@ -32,7 +42,7 @@ func RecoverLegacyCloseOps(ctx context.Context, jobs string, now time.Time) erro
 		err := a.recoverLegacyJobClose(step, id, now)
 		cancel()
 		if err != nil {
-			failures = errors.Join(failures, fmt.Errorf("job %s: %w", id, err))
+			failures = errors.Join(failures, &CloseRecoveryJobError{Job: id, Err: err})
 		}
 		if ctx.Err() != nil {
 			return errors.Join(failures, ctx.Err())

@@ -80,7 +80,7 @@ func PendingHubCloseAckJobs(jobs string) ([]string, error) {
 		if !entry.IsDir() || !validID(entry.Name()) {
 			continue
 		}
-		evs, err := a.events(entry.Name())
+		evs, entries, err := a.listEvents(entry.Name())
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -88,7 +88,7 @@ func PendingHubCloseAckJobs(jobs string) ([]string, error) {
 			out = append(out, entry.Name())
 			continue
 		}
-		if hubPlacementOnly(evs) {
+		if a.holdsNoClose(entry.Name(), entries) || hubPlacementOnly(evs) {
 			continue
 		}
 		j, err := foldJob(entry.Name(), ledgerOrder(evs))
