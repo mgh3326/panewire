@@ -80,6 +80,11 @@ func nodeJobTerminal(job *os.Root) (string, error) {
 // name is something the spawner or the quota gate writes around a claim. A
 // file of any other kind, or a name that does not parse, counts as activity,
 // so an unfamiliar record keeps a pane from being released as unworked.
+// job.pane_opened and job.brief_submitting (hk 9755) are the spawner's own
+// records around the launch, written before anything can run in the pane,
+// exactly the class job.brief_sent already is: without them here every spawn
+// new enough to write them would read as worked and the unworked release
+// could never fire.
 func nodeJobBookkeepingEvent(name string) bool {
 	// The ledger names a file by pad5(seq): exactly five digits, a hyphen, a
 	// kind. Any other shape was not written by it and counts as activity.
@@ -97,7 +102,8 @@ func nodeJobBookkeepingEvent(name string) bool {
 	}
 	switch kind {
 	case "job.claim", "job.reclaim", "job.placement", "job.task_link", "job.duplicate_override",
-		"job.spawn_retryable", "job.spawn_aborted", "job.record_failed", "job.cleanup_pending", "job.cleanup_refused", "job.brief_sent":
+		"job.spawn_retryable", "job.spawn_aborted", "job.record_failed", "job.cleanup_pending", "job.cleanup_refused", "job.brief_sent",
+		"job.pane_opened", "job.brief_submitting":
 		return true
 	}
 	return strings.HasPrefix(kind, "lease.") || strings.HasPrefix(kind, "quota_pool.")
