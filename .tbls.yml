@@ -2,7 +2,7 @@ name: panewire_hub
 desc: |
   Built with MySQL ${MYSQL_VERSION:-8.4} in CI (production is MySQL 26.10.0-cloud, CI is 8.4).
 
-  The hub's MySQL store: 38 tables in eight domains (viewpoints). Each table's comment says why it exists, its role, the store functions that read and write it (file.go:function), and its retention rule as the code has it. MySQL has no foreign keys here (hk 6128); the relations below name each join, lookup or sweep the code walks. Store-to-store copy (hub_store_copy.go) is a migration path and is not listed per table.
+  The hub's MySQL store: 40 tables in eight domains (viewpoints). Each table's comment says why it exists, its role, the store functions that read and write it (file.go:function), and its retention rule as the code has it. MySQL has no foreign keys here (hk 6128); the relations below name each join, lookup or sweep the code walks. Store-to-store copy (hub_store_copy.go) is a migration path and is not listed per table.
 
   Roles (one per table):
   - source of record: the row a fact is read from
@@ -20,7 +20,7 @@ desc: |
   | Supersede and pool actions | 4 |
   | Consults and owner notices | 2 |
   | Quota, accounts and operator notices | 3 |
-  | Delivery obligations and incidents | 4 |
+  | Delivery obligations, incidents and rollouts | 6 |
   | Schema ledger | 1 |
 
   Edges between domains:
@@ -33,7 +33,7 @@ desc: |
     supersede["Supersede and pool actions (4)"]
     consults["Consults and owner notices (2)"]
     accounts["Quota, accounts, operator notices (3)"]
-    delivery["Delivery obligations and incidents (4)"]
+    delivery["Delivery obligations, incidents and rollouts (6)"]
     ledger["Schema ledger (1)"]
     notices -.->|"spawn notices become lane events"| inbox
     consults -.->|"consult_requests.request_id"| ops
@@ -488,6 +488,22 @@ comments:
       Write: delivery_obligation_store.go:seedDeliveryReconcilerState (INSERT IGNORE, singleton 1), saveAdoptCursor (upsert).
       Retention: none: one row.
       Relations: none by design. singleton is always 1; nothing joins to it.
+  - table: artifact_rollouts
+    tableComment: |
+      Why: every artifact head the hub has seen, with the observation time its 24 h window counts from and the lanes told, still owed and registered, so a restart continues the rollout instead of starting over (hk 9735).
+      Role: source of record.
+      Read: hub_artifact_rollout_store.go:artifactRolloutState (at hub start, and by the artifact pass until a read works).
+      Write: hub_artifact_rollout_store.go:writeArtifactChanges, called by the artifact pass only (upsert; DELETE when the hub drops the head).
+      Retention: hub_artifact_order.go:pruneArtifactStateLocked drops a settled or expired head 48 h (artifactStateRetention) after observed_ms, and the next write deletes its row.
+      Relations: none declared. artifact_lane_heads.head names a head of the same artifact, which may already be pruned.
+  - table: artifact_lane_heads
+    tableComment: |
+      Why: the last head of an artifact each lane was told, so a restart does not announce an older one to it (hk 9735).
+      Role: lock/fence/cursor.
+      Read: hub_artifact_rollout_store.go:artifactRolloutState (at hub start, and by the artifact pass until a read works).
+      Write: hub_artifact_rollout_store.go:writeArtifactChanges, in one transaction with the lane's result in artifact_rollouts.
+      Retention: a head told more than 48 h (artifactStateRetention) ago is not held (hub_artifact_order.go:pruneArtifactStateLocked, or not read at start) and the next write deletes its row.
+      Relations: none declared. head names an artifact_rollouts row that may already be pruned.
 
   - table: hub_stop_nodes
     tableComment: |
@@ -585,13 +601,15 @@ viewpoints:
       - quota_refresh_attempts
       - one_time_action_notices
   - id: delivery
-    name: "Delivery obligations and incidents"
-    desc: "The relay deliveries the hub still owes a lane, the incidents that group them per host fault, the notice spacing per incident key, and the reconciler's adopt cursor."
+    name: "Delivery obligations, incidents and rollouts"
+    desc: "The relay deliveries the hub still owes a lane, the incidents that group them per host fault, the notice spacing per incident key, the reconciler's adopt cursor, and the artifact rollout notices owed and told."
     tables:
       - delivery_obligations
       - delivery_incidents
       - delivery_notice_slots
       - delivery_reconciler_state
+      - artifact_rollouts
+      - artifact_lane_heads
   - id: ledger
     name: "Schema ledger"
     desc: "The migration ledger the MySQL store records its applied files in."

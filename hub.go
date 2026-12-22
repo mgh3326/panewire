@@ -545,10 +545,16 @@ type HubServer struct {
 	artifactTargets        map[string]*hubArtifactTarget
 	artifactOrders         map[hubArtifactOrderKey]hubArtifactOrder
 	artifactRollouts       map[hubArtifactRolloutKey]*hubArtifactRollout
-	artifactRolloutSeen    map[hubArtifactRolloutKey]time.Time
-	artifactLatestDelivery map[hubArtifactLaneKey]string
+	artifactRolloutSeen    map[hubArtifactRolloutKey]*hubArtifactRollout // settled heads too
+	artifactLatestDelivery map[hubArtifactLaneKey]hubArtifactTold
 	artifactParents        map[hubArtifactRolloutKey]map[string]bool
 	artifactNotify         func(hubJobEventPayload) bool
+	// Rows the artifact pass still has to write, and whether the stored ones
+	// have been read (hub_artifact_rollout_store.go).
+	artifactChanged     map[hubArtifactRolloutKey]bool
+	artifactToldChanged map[hubArtifactLaneKey]bool
+	artifactLoaded      bool
+	artifactLoadFailed  bool
 
 	// replayMu excludes registration changes and report settlement from replay walks.
 	replayMu             sync.RWMutex
