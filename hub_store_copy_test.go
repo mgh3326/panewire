@@ -325,7 +325,7 @@ func seedCopyFixture(t *testing.T, db *sql.DB, names []string) {
 			vals := make([]any, len(cols))
 			for i, col := range cols {
 				switch {
-				case col == "must_ack":
+				case col == "must_ack", col == "confirmed":
 					vals[i] = n % 2
 				case col == "payload" && name == "lane_inbox":
 					vals[i] = "{}"
