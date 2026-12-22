@@ -3,6 +3,7 @@ package panewire
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -344,16 +345,24 @@ func TestPostgresAckStateMigrationBackfillsExistingRows(t *testing.T) {
 		"indented": {"  \n{\"job_id\":\"j\",\"event_id\":\"ev-indented\"}", "ev-indented"},
 		"nul-body": {`{"text":"a\u0000b","event_id":"ev-nul-body"}`, "ev-nul-body"},
 		"nul-id":   {`{"event_id":"a\u0000b"}`, ""},
-		"no-id":    {`{"job_id":"j"}`, ""},
-		"array":    {`[1]`, ""},
-		"scalar":   {`"str"`, ""},
-		"not-json": {`nonsense`, ""},
+		// An escaped backslash followed by u0000 is text, not a NUL.
+		"backslash-body": {`{"text":"a\\u0000b","event_id":"ev-backslash-body"}`, "ev-backslash-body"},
+		"backslash-id":   {`{"event_id":"a\\u0000b"}`, ""},
+		"no-id":          {`{"job_id":"j"}`, ""},
+		"array":          {`[1]`, ""},
+		"scalar":         {`"str"`, ""},
+		"not-json":       {`nonsense`, ""},
 	}
 	for key, row := range rows {
 		if _, err := store.db.Exec(`INSERT INTO lane_inbox(event_key,lane,kind,class,payload,created_at) VALUES($1,'lane-a','lane.event','inbox',$2,1)`, key, row.payload); err != nil {
 			t.Fatal(key, err)
 		}
 	}
+	// Why both casts in 0005 read a rewritten payload: record what -> alone does
+	// with a NUL in another field.
+	var raw sql.NullString
+	probe := store.db.QueryRow(`SELECT ($1::text::json->'event_id')::text`, rows["nul-body"].payload).Scan(&raw)
+	t.Logf("-> on the stored nul-body payload: %q, %v", raw.String, probe)
 	migration, err := hubPostgresMigrations.ReadFile("hub_postgres_migrations/0005_inbox_ack_state.sql")
 	if err != nil {
 		t.Fatal(err)
