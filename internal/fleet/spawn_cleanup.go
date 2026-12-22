@@ -70,7 +70,7 @@ func (a *App) closeUnstartedSpawn(ctx context.Context, s Spawn, tab, pane, kind 
 // started is still that bare shell: no agent runs in it, and ownLaunchPane
 // proves the rest. Anything else may belong to someone else, so it is refused.
 func (a *App) unstartedSpawnPane(ctx context.Context, s Spawn, tab, pane string) error {
-	_, err := a.ownLaunchPane(ctx, s, tab, pane, false)
+	_, err := a.ownLaunchPane(ctx, s, tab, pane, nil)
 	return err
 }
 
@@ -79,11 +79,11 @@ func (a *App) unstartedSpawnPane(ctx context.Context, s Spawn, tab, pane string)
 // create gave it, and that tab still carries the create's label. The label is
 // read from the tab because herdr leaves a bare shell's pane row unlabelled.
 //
-// With halfMade false no agent may be in the pane. With halfMade true, the rows
-// a killed agent start may have left are the attempt's own (ownHalfMadeAgent);
-// any other row refuses. The returned state names those rows, so a caller can
-// compare two reads taken across a settle.
-func (a *App) ownLaunchPane(ctx context.Context, s Spawn, tab, pane string, halfMade bool) (string, error) {
+// With own nil no agent may be in the pane. Otherwise the rows own accepts are
+// the attempt's own (ownHalfMadeAgent, or ownCutOffAgent for the restart
+// settle); any other row refuses. The returned state names those rows, so a
+// caller can compare two reads taken across a settle.
+func (a *App) ownLaunchPane(ctx context.Context, s Spawn, tab, pane string, own func(Agent, Spawn) bool) (string, error) {
 	if tab == "" {
 		return "", fail(exitStateConflict, "failed spawn names no tab; inspect panewire find %s on the executing host before cleanup", s.Label)
 	}
@@ -96,7 +96,7 @@ func (a *App) ownLaunchPane(ctx context.Context, s Spawn, tab, pane string, half
 		if agent.Pane != pane {
 			continue
 		}
-		if !halfMade || !ownHalfMadeAgent(agent, s) {
+		if own == nil || !own(agent, s) {
 			return "", fail(exitStateConflict, "failed spawn pane runs an agent; inspect panewire find %s on the executing host before cleanup", s.Label)
 		}
 		rows = append(rows, fmt.Sprintf("%s|%s|%t|%s", agent.Name, agent.Status, agent.Focused, seqText(agent.StateChangeSeq)))
@@ -156,6 +156,20 @@ func ownHalfMadeAgent(agent Agent, s Spawn) bool {
 	return false
 }
 
+// ownCutOffAgent is the restart settle's form of ownHalfMadeAgent for a launch
+// of kind (hk 9773). devin and cmd panes are named only once the agent is idle
+// (start), so a launch cut off before that leaves a row with no name: it is the
+// spawn's own when it is of that same kind and passes every other check. A row
+// with another name, another kind or no kind is not.
+func ownCutOffAgent(kind string) func(Agent, Spawn) bool {
+	return func(agent Agent, s Spawn) bool {
+		if agent.Name == "" && (kind == "devin" || kind == "cmd") && agent.Kind == kind {
+			agent.Name = s.Label
+		}
+		return ownHalfMadeAgent(agent, s)
+	}
+}
+
 // seqText renders a row's state change sequence for comparing two reads; a row
 // with no sequence renders as "nil".
 func seqText(seq *int64) string {
@@ -184,17 +198,22 @@ func (a *App) closeKilledAgentStart(ctx context.Context, s Spawn, tab, pane, kin
 	return err
 }
 
-// proveKilledAgentStart reads the pane's proof twice across the settle and
-// requires the same state both times.
+// proveKilledAgentStart is proveLaunchPane with a killed agent start's rows.
 func (a *App) proveKilledAgentStart(ctx context.Context, s Spawn, tab, pane string) error {
-	first, err := a.ownLaunchPane(ctx, s, tab, pane, true)
+	return a.proveLaunchPane(ctx, s, tab, pane, ownHalfMadeAgent)
+}
+
+// proveLaunchPane reads the pane's proof twice across the settle and requires
+// the same state both times.
+func (a *App) proveLaunchPane(ctx context.Context, s Spawn, tab, pane string, own func(Agent, Spawn) bool) error {
+	first, err := a.ownLaunchPane(ctx, s, tab, pane, own)
 	if err != nil {
 		return err
 	}
 	if err = a.Sleep(ctx, FailedSpawnCloseSettle); err != nil {
 		return err
 	}
-	second, err := a.ownLaunchPane(ctx, s, tab, pane, true)
+	second, err := a.ownLaunchPane(ctx, s, tab, pane, own)
 	if err != nil {
 		return err
 	}
@@ -301,14 +320,16 @@ func (a *App) failedSpawnPane(ctx context.Context, s Spawn, pane, kind string, e
 
 // CloseProvenLaunchPane closes the pane a spawn opened but never typed a
 // brief into, for the restart settle (hk 9755): the pane is closed only when
-// the same proof a killed agent start uses — proveKilledAgentStart, tab and
-// pane still matching, no working agent, the same state on two reads across
-// the settle — accepts it as the spawn's own. Anything else is an error and
-// the pane stays open. Only that pane is closed, never its tab: the proof says
-// nothing of a sibling pane someone added there since (hk 9780). label and cwd
-// are the values the spawn's job.pane_opened record carries.
-func (a *App) CloseProvenLaunchPane(ctx context.Context, label, cwd, tab, pane string) error {
-	if err := a.proveKilledAgentStart(ctx, Spawn{Label: label, CWD: cwd}, tab, pane); err != nil {
+// the proof a killed agent start uses — tab and pane still matching, no working
+// agent, the same state on two reads across the settle — accepts it as the
+// spawn's own, with one addition: the unnamed row of a devin or cmd harness of
+// the recorded kind is also the spawn's (ownCutOffAgent, hk 9773). Anything
+// else is an error and the pane stays open. Only that pane is closed, never its
+// tab: the proof says nothing of a sibling pane someone added there since (hk
+// 9780). label, cwd and kind are the values the spawn's job.pane_opened record
+// carries.
+func (a *App) CloseProvenLaunchPane(ctx context.Context, label, cwd, kind, tab, pane string) error {
+	if err := a.proveLaunchPane(ctx, Spawn{Label: label, CWD: cwd}, tab, pane, ownCutOffAgent(kind)); err != nil {
 		return err
 	}
 	return a.closeCreatedPane(ctx, pane)

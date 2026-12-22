@@ -3,9 +3,11 @@ package panewire
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -384,9 +386,11 @@ func (client *HubClient) cutOffCloseAllowed(openedAt time.Time) bool {
 }
 
 // closeCutOffSpawnPane closes the pane a cut-off spawn opened, through the
-// same own-pane proof a failed spawn's cleanup requires (hk 9755): tab and
+// own-pane proof a killed agent start's cleanup requires (hk 9755): tab and
 // pane still match, no working agent, the same state on two reads across the
-// settle. It closes that pane only, never its tab. It reports false — leaving
+// settle. Unlike that cleanup it also accepts the unnamed row of a devin or cmd
+// harness the record names (hk 9773; fleet.CloseProvenLaunchPane). It closes
+// that pane only, never its tab. It reports false — leaving
 // the row executing — whenever the proof refuses or the close fails; a match on
 // the label alone never closes a pane.
 func (client *HubClient) closeCutOffSpawnPane(ctx context.Context, opened localPaneOpened) bool {
@@ -404,7 +408,7 @@ func (client *HubClient) closeCutOffSpawnPane(ctx context.Context, opened localP
 		Out:          io.Discard,
 		Err:          io.Discard,
 	}
-	if err := app.CloseProvenLaunchPane(ctx, opened.Label, opened.CWD, opened.TabID, opened.PaneID); err != nil {
+	if err := app.CloseProvenLaunchPane(ctx, opened.Label, opened.CWD, opened.Kind, opened.TabID, opened.PaneID); err != nil {
 		client.warnMessage(fmt.Sprintf("spawn %s: pane %s not closed; the own-pane proof refused or the close failed: %v", opened.NodeRequestID, opened.PaneID, err))
 		return false
 	}
@@ -426,13 +430,20 @@ func spawnSettleSleepContext(ctx context.Context, d time.Duration) error {
 
 // spawnSettleFleetRunner adapts the node's herdr runner to the fleet process
 // boundary the own-pane proof reads and closes through. Only herdr runs in
-// that path, so the command name is already accounted for in the runner.
+// that path, so the command name is already accounted for in the runner. herdr
+// says why it refused on stderr, which the node's runner returns only inside
+// the exit error: the proof reads not_found there, and the warning shows it.
 type spawnSettleFleetRunner struct{ run relayCommandRunner }
 
 func (r spawnSettleFleetRunner) Run(ctx context.Context, c fleet.Command) fleet.Result {
 	out, err := r.run(ctx, c.Args...)
 	if err != nil {
-		return fleet.Result{Code: 1, Out: string(out), Err: err.Error()}
+		message := err.Error()
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
+			message += ": " + strings.TrimSpace(string(exit.Stderr))
+		}
+		return fleet.Result{Code: 1, Out: string(out), Err: message}
 	}
 	return fleet.Result{Code: 0, Out: string(out)}
 }
@@ -449,11 +460,11 @@ type localSpawnRecord struct {
 }
 
 // localPaneOpened is this request's newest job.pane_opened record (hk 9755):
-// the pane and tab the spawn's tab create returned, with the session, label and
-// cwd the own-pane proof compares.
+// the pane and tab the spawn's tab create returned, with the session, label,
+// cwd and harness kind the own-pane proof compares.
 type localPaneOpened struct {
-	PaneID, TabID, HerdrSession, Label, CWD string
-	NodeRequestID                           string
+	PaneID, TabID, HerdrSession, Label, CWD, Kind string
+	NodeRequestID                                 string
 }
 
 // localSpawnEvents is what the settle reads of a job's ledger: the newest
@@ -492,7 +503,10 @@ func (client *HubClient) readLocalSpawnEvents(job, requestID string) localSpawnE
 	out.complete = true
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name(), ".json") {
+		// A dot name is the ledger writer's unpublished temporary file (as
+		// fleet's listEvents skips it): never committed, and nothing is typed
+		// before the writing commit returns (hk 9773).
+		if strings.HasSuffix(entry.Name(), ".json") && !strings.HasPrefix(entry.Name(), ".") {
 			names = append(names, entry.Name())
 		}
 	}
@@ -506,23 +520,24 @@ func (client *HubClient) readLocalSpawnEvents(job, requestID string) localSpawnE
 		var event struct {
 			Type, Kind, Event string
 			// Read only for job.pane_opened, and kept raw so another writer's
-			// form of it never makes an event unreadable.
+			// form of it never makes an event unreadable; so is payload.kind.
 			CreatedAt json.RawMessage `json:"created_at"`
 			Payload   struct {
-				PaneID           string `json:"pane_id"`
-				TabID            string `json:"tab_id"`
-				Label            string `json:"label"`
-				HerdrSession     string `json:"herdr_session"`
-				Host             string `json:"host"`
-				Profile          string `json:"profile"`
-				Model            string `json:"model_id"`
-				Role             string `json:"role"`
-				CWD              string `json:"cwd"`
-				LaneUnregistered bool   `json:"lane_unregistered"`
-				Pool             string `json:"pool"`
-				AccountKey       string `json:"account_key"`
-				CheckoutMode     string `json:"checkout_mode"`
-				NodeRequestID    string `json:"node_request_id"`
+				Kind             json.RawMessage `json:"kind"`
+				PaneID           string          `json:"pane_id"`
+				TabID            string          `json:"tab_id"`
+				Label            string          `json:"label"`
+				HerdrSession     string          `json:"herdr_session"`
+				Host             string          `json:"host"`
+				Profile          string          `json:"profile"`
+				Model            string          `json:"model_id"`
+				Role             string          `json:"role"`
+				CWD              string          `json:"cwd"`
+				LaneUnregistered bool            `json:"lane_unregistered"`
+				Pool             string          `json:"pool"`
+				AccountKey       string          `json:"account_key"`
+				CheckoutMode     string          `json:"checkout_mode"`
+				NodeRequestID    string          `json:"node_request_id"`
 			} `json:"payload"`
 		}
 		if json.Unmarshal(data, &event) != nil {
@@ -538,7 +553,7 @@ func (client *HubClient) readLocalSpawnEvents(job, requestID string) localSpawnE
 			if p.NodeRequestID != requestID {
 				break
 			}
-			out.opened = localPaneOpened{PaneID: p.PaneID, TabID: p.TabID, HerdrSession: p.HerdrSession, Label: p.Label, CWD: p.CWD, NodeRequestID: p.NodeRequestID}
+			out.opened = localPaneOpened{PaneID: p.PaneID, TabID: p.TabID, HerdrSession: p.HerdrSession, Label: p.Label, CWD: p.CWD, Kind: eventText(p.Kind), NodeRequestID: p.NodeRequestID}
 			out.hasOpened = true
 			out.openedAt = eventTime(event.CreatedAt)
 		case "job.brief_submitting":
@@ -550,14 +565,19 @@ func (client *HubClient) readLocalSpawnEvents(job, requestID string) localSpawnE
 	return out
 }
 
+// eventText is a ledger event's string value, or "" when it holds none.
+func eventText(raw json.RawMessage) string {
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		return ""
+	}
+	return text
+}
+
 // eventTime is the time a ledger event records in created_at, or the zero time
 // when it holds none readable.
 func eventTime(raw json.RawMessage) time.Time {
-	var text string
-	if json.Unmarshal(raw, &text) != nil {
-		return time.Time{}
-	}
-	at, err := time.Parse(time.RFC3339, text)
+	at, err := time.Parse(time.RFC3339, eventText(raw))
 	if err != nil {
 		return time.Time{}
 	}
