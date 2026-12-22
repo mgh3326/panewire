@@ -259,7 +259,8 @@ func TestFinalLossClosedPredecessorKeepsAMovedRecord_T9640(t *testing.T) {
 			f.hub.mu.Lock()
 			move(f.hub.jobs[job])
 			f.hub.mu.Unlock()
-			f.hub.settleClosedPredecessor(job, "machine-a", 1)
+			saveTestQuotaSettlement(t, f.hub, job, "machine-a", 1, true)
+			f.hub.reconcilePoolActions(t.Context())
 			t9640AssertLive(t, f.hub, job)
 			if _, found, err := f.hub.ownerAssignment(job); err != nil || found {
 				t.Fatalf("owner assignment found=%v err=%v, want none written", found, err)
@@ -309,7 +310,9 @@ func TestFinalLossClosedPredecessorRetriesAFailedEnd_T9640(t *testing.T) {
 			f := newQuotaReplaceFixture(t, "implementer", job)
 			t9640Seed(f, job, "machine-a", roleHeldPane)
 			t9640Seed(f, next, "machine-b", "w9:p1")
-			repair := t9640BreakAssignment(t, f.hub, job)
+			// Leave the assignment readable during capture, but too large
+			// to persist the terminal flags.
+			repair := makeQuotaAssignmentEndFail(t, f.hub, job, 1)
 			placed := hubSpawnOutcome{RC: 0, Stage: "done", Host: quotaPlaced, Pane: "w9:p1", Profile: "sonnet"}
 			if result, _ := f.run(t, placed, 4); !result.ok || result.job != next {
 				t.Fatalf("replacement=%+v", result)
@@ -324,7 +327,7 @@ func TestFinalLossClosedPredecessorRetriesAFailedEnd_T9640(t *testing.T) {
 			f := newQuotaReplaceFixture(t, "reviewer", job)
 			t9640Seed(f, job, "machine-a", roleHeldPane)
 			t9640Seed(f, next, "machine-b", "w9:p1")
-			repair := t9640BreakAssignment(t, f.hub, job)
+			repair := makeQuotaAssignmentEndFail(t, f.hub, job, 1)
 			t9640ReconcileWrite(t, f, job, next)
 			return f, repair, ""
 		},
@@ -364,7 +367,8 @@ func TestFinalLossClosedPredecessorDropsARetryOfAMovedRecord_T9640(t *testing.T)
 	f := newQuotaReplaceFixture(t, "reviewer", job)
 	t9640Seed(f, job, "machine-a", roleHeldPane)
 	repair := t9640BreakAssignment(t, f.hub, job)
-	f.hub.settleClosedPredecessor(job, "machine-a", 1)
+	saveTestQuotaSettlement(t, f.hub, job, "machine-a", 1, true)
+	f.hub.reconcilePoolActions(t.Context())
 	repair()
 	f.hub.mu.Lock()
 	f.hub.jobs[job].Epoch = 3
@@ -452,9 +456,8 @@ func TestQuotaReplacementCommittedPointerEndsThePredecessorRecord_T9640(t *testi
 }
 
 // A mark_lost whose reply is lost on the first pass is acknowledged, so the hub
-// ends the record itself: at once, or, while hk cannot be read, from a later
-// quota pass that does not need the successor in its scan.
-func TestQuotaReplacementLostMarkReplyEndsThePredecessorAtOnce_T9640(t *testing.T) {
+// ends the record from a later quota pass that can run without the successor.
+func TestQuotaReplacementLostMarkReplyEndsThePredecessorOnReplay_T9640(t *testing.T) {
 	for name, unreadable := range map[string]bool{"hk readable": false, "hk unreadable then": true} {
 		t.Run(name, func(t *testing.T) { t9640LostMarkReply(t, unreadable) })
 	}
@@ -503,14 +506,16 @@ func t9640LostMarkReply(t *testing.T, unreadable bool) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the replacement did not finish")
 	}
-	if unreadable {
-		t9640AssertLive(t, f.hub, job)
-		// The successor has left the rows the quota pass scans.
-		if _, err := f.hub.inbox.store.db.ExecContext(t.Context(), f.hub.inbox.store.q(`UPDATE spawn_operations SET replaced_from=NULL WHERE job=?`), next); err != nil {
-			t.Fatal(err)
-		}
-		f.hub.reconcileQuotaReplacements(t.Context())
+	t9640AssertLive(t, f.hub, job)
+	// The successor has left the rows the quota pass scans.
+	if _, err := f.hub.inbox.store.db.ExecContext(t.Context(), f.hub.inbox.store.q(`UPDATE spawn_operations SET replaced_from=NULL WHERE job=?`), next); err != nil {
+		t.Fatal(err)
 	}
+	if unreadable {
+		f.hub.reconcileQuotaReplacements(t.Context())
+		t9640AssertLive(t, f.hub, job)
+	}
+	f.hub.reconcileQuotaReplacements(t.Context())
 	t9640AssertEnded(t, f.hub, job)
 }
 
@@ -574,7 +579,7 @@ func TestQuotaReplacementFailedWriteConfirmsAfterTheScan_T9640(t *testing.T) {
 	if inline != 0 {
 		t.Fatalf("the failed write read %d records inside the scan, want none", inline)
 	}
-	f.hub.retryClosedPredecessors(t.Context(), app)
+	f.hub.replayQuotaSettlements(t.Context(), app)
 	t9640AssertEnded(t, f.hub, job)
 }
 
@@ -587,7 +592,7 @@ func TestQuotaReplacementQueuedConfirmationsShareABudget_T9640(t *testing.T) {
 		f.jobs.mu.Lock()
 		f.jobs.records[job] = map[string]any{"state": "claimed", "pool": "claude"}
 		f.jobs.mu.Unlock()
-		f.hub.keepUnendedPredecessor(hubClosedAssignment{job: job, node: "machine-a", epoch: 1}, job+"-q1")
+		saveTestQuotaSettlement(t, f.hub, job, "machine-a", 1, false)
 	}
 	app, err := f.hub.newSpawnApp(io.Discard, io.Discard)
 	if err != nil {
@@ -598,11 +603,12 @@ func TestQuotaReplacementQueuedConfirmationsShareABudget_T9640(t *testing.T) {
 	// Simulated hk latency, longer than the whole budget.
 	f.jobs.afterGet = func(string) { reads++; time.Sleep(100 * time.Millisecond) }
 	f.jobs.mu.Unlock()
-	f.hub.retryClosedPredecessors(t.Context(), app)
+	f.hub.replayQuotaSettlements(t.Context(), app)
 	f.jobs.mu.Lock()
 	defer f.jobs.mu.Unlock()
-	if reads != 1 || len(f.hub.unendedPredecessors) != 3 {
-		t.Fatalf("reads=%d kept=%d, want 1 read and all 3 kept", reads, len(f.hub.unendedPredecessors))
+	rows := quotaSettlementRows(t, f.hub)
+	if reads != 1 || len(rows) != 3 {
+		t.Fatalf("reads=%d kept=%d, want 1 read and all 3 kept", reads, len(rows))
 	}
 }
 
@@ -610,10 +616,11 @@ func TestQuotaReplacementQueuedConfirmationsShareABudget_T9640(t *testing.T) {
 // could not read hk.
 func TestQuotaReplacementConfirmedEndStaysConfirmed_T9640(t *testing.T) {
 	f := newQuotaReplaceFixture(t, "reviewer", "mwr-9649-p1")
-	closed := hubClosedAssignment{job: "mwr-9649-p1", node: "machine-a", epoch: 1}
-	f.hub.keepUnendedPredecessor(closed, "")
-	f.hub.keepUnendedPredecessor(closed, "mwr-9649-p1-q1")
-	if successor := f.hub.unendedPredecessors[closed]; successor != "" {
-		t.Fatalf("kept successor=%q, want the confirmed entry", successor)
+	original := saveTestQuotaSettlement(t, f.hub, f.job, "machine-a", 1, true)
+	update := original
+	update.Successor, update.SuccessorRequest = original.Successor+"-q1", "later-request"
+	stored, err := f.hub.inbox.store.saveQuotaSettlement(t.Context(), update, f.hub.now())
+	if err != nil || !stored.Confirmed || stored.Successor != original.Successor {
+		t.Fatalf("stored settlement=%+v err=%v, want original confirmed settlement", stored, err)
 	}
 }
