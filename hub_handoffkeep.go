@@ -401,8 +401,9 @@ func (c *handoffkeepRelayClient) listUndelivered(ctx context.Context, lane, kind
 // handoffkeepTask is the hk task fields the drain-wake count reads: the ID
 // that pages the list, and whether the task waits on the operator.
 type handoffkeepTask struct {
-	ID               int64 `json:"id"`
-	AwaitingDecision bool  `json:"awaiting_decision"`
+	ID               int64  `json:"id"`
+	Lane             string `json:"lane"`
+	AwaitingDecision bool   `json:"awaiting_decision"`
 }
 
 // listTasks reads one page of hk tasks for project in state, in ID order after
@@ -439,6 +440,43 @@ func (c *handoffkeepRelayClient) listTasks(ctx context.Context, project, state s
 		return nil, errors.New("handoffkeep did not apply the task project filter")
 	}
 	return result.Tasks, nil
+}
+
+// openWaitTaskIDs reads the open hand waits and decision requests in one
+// request. hk returns complete rows for every section except idle_started.
+func (c *handoffkeepRelayClient) openWaitTaskIDs(ctx context.Context) (map[int64]struct{}, error) {
+	query := url.Values{}
+	query.Set("open", "true")
+	status, payload, err := c.do(ctx, http.MethodGet, c.endpoint("/v1/waits")+"?"+query.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, errors.New("handoffkeep rejected the open waits query")
+	}
+	var result struct {
+		Sections []struct {
+			Rows *[]struct {
+				Key    string `json:"key"`
+				TaskID int64  `json:"task_id"`
+			} `json:"rows"`
+		} `json:"sections"`
+	}
+	if json.Unmarshal(payload, &result) != nil || result.Sections == nil {
+		return nil, errors.New("handoffkeep returned an unusable open waits list")
+	}
+	ids := make(map[int64]struct{})
+	for _, section := range result.Sections {
+		if section.Rows == nil {
+			return nil, errors.New("handoffkeep returned an unusable open waits section")
+		}
+		for _, row := range *section.Rows {
+			if row.TaskID > 0 && (strings.HasPrefix(row.Key, "wait:") || strings.HasPrefix(row.Key, "decision:")) {
+				ids[row.TaskID] = struct{}{}
+			}
+		}
+	}
+	return ids, nil
 }
 
 // relayEvent reads the one row with this id, in any delivery state. The

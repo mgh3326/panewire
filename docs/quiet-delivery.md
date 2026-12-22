@@ -503,24 +503,32 @@ When the line is sent:
   That line opens the next window. A window end that finds nothing unread
   closes the window instead, so the next item is announced at once.
 - A design lane whose in-flight jobs fall to `relay.drain_wake_threshold`
-  (default 0) while hk lists open backlog for its project gets one line,
+  (default 0) while hk lists dispatchable backlog for its lane gets one line,
   `N backlog, M in work: dispatch the next batch`. The project is the lane
-  name without `-design`; the backlog is the hk tasks in state `backlog` or
-  `unstarted` that do not await an operator decision, counted per state with
-  hk's project and state filters, page by page; an answer that does not echo
-  the project filter counts as an error, never as backlog. The line goes out
-  on the drain and at most once per `relay.drain_wake_interval` (default 1h).
+  name without `-design`; the counted tasks are in state `backlog` or
+  `unstarted`, have that exact hk lane, and do not await an operator decision.
+  After reading every task page, the hub makes one `GET /v1/waits?open=true`
+  with the same hk client. An open row whose key starts with `wait:` or
+  `decision:` excludes its positive `task_id`, regardless of section or
+  source; other row keys do not. A failed, non-200 or unusable waits response
+  leaves the line owed and sends nothing. The line goes out on the drain and
+  at most once per `relay.drain_wake_interval` (default 1h).
   The in-work count is the larger of the heartbeat's active jobs and the hk
   tasks of the project in state `developing` or `reviewing` that do not await
   an operator decision (hk 4631: the heartbeat drops live jobs, so it can read
   zero while hk shows claimed work). The line stays owed while that count is
   above the threshold. The count trusts hk's task states: a row left in
   `developing` or `reviewing` holds the line until hk closes it.
-  A lane first seen idle gets no line. The owed line and the last send are
-  kept in the inbox store (`drain_wake_lanes`), so a hub restart keeps a line
-  still owed. A line stays owed until the writer confirms it was written; a
-  queued line never written is sent again after the interval. No drain is read while a connected host has not heartbeated its
-  active jobs since its hello: the hello empties them until that heartbeat.
+  A lane first seen idle gets no line. When a line is owed, the hub compares
+  the sorted set of dispatchable task IDs with the set from the last confirmed
+  line; an unchanged set clears the owed line without sending another line.
+  The set is held in memory, so after a hub restart one repeat per lane is
+  accepted. The owed line and the last send are kept in the inbox store
+  (`drain_wake_lanes`), so a hub restart keeps a line still owed. A line stays
+  owed until the writer confirms it was written; a queued line never written
+  is sent again after the interval. No drain is read while a connected host
+  has not heartbeated its active jobs since its hello: the hello empties them
+  until that heartbeat.
   This is an interim until the hub-owned queue (hk 4376) replaces the hk read.
 - A line still owed to a [trial](#worker-trial) lane when its trial ends is
   dropped: the lane is a worker lane again.
