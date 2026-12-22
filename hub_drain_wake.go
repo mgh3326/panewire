@@ -10,10 +10,11 @@ import (
 )
 
 // Drain wake (hk 4473, operator decision 233). A design lane whose in-flight
-// work falls to relay.drain_wake_threshold while hk still lists open backlog
-// for its project gets one line typed into its pane: "N backlog, M in work:
+// work falls to relay.drain_wake_threshold while hk still lists dispatchable
+// backlog for its lane gets one line typed into its pane: "N backlog, M in work:
 // dispatch the next batch". The line goes out on the drain edge, and at most
-// once per relay.drain_wake_interval. It is an interim until hk 4376 (a
+// once per relay.drain_wake_interval. Confirmed task IDs suppress unchanged
+// repeats in memory. It is an interim until hk 4376 (a
 // hub-owned queue) replaces the hk read. Policy: docs/quiet-delivery.md.
 
 // drainWakeTaskLimit is the hk page size for the backlog read. The read
@@ -23,13 +24,17 @@ const drainWakeTaskLimit = 1000
 // drainWakeLane is one design lane's drain state. Only the lane-stall sweep
 // goroutine touches it, under laneStallMu.
 type drainWakeLane struct {
-	known    bool      // an observation has been taken
-	drained  bool      // the last observation was at or below the threshold
-	pending  bool      // drained since the last written line and still owed one
-	lastSent time.Time // when the last line was queued; zero before the first
-	unsaved  bool      // the last save of pending or lastSent failed; retried on the next sweep
-	gen      uint64    // generation of the last queued line
-	inflight uint64    // generation of the queued line not yet confirmed written; 0 when none
+	known            bool      // an observation has been taken
+	drained          bool      // the last observation was at or below the threshold
+	pending          bool      // drained since the last written line and still owed one
+	lastSent         time.Time // when the last line was queued; zero before the first
+	unsaved          bool      // the last save of pending or lastSent failed; retried on the next sweep
+	gen              uint64    // generation of the last queued line
+	owedBy           string    // edge, unconfirmed or restored; process memory only
+	pendingGen       uint64    // newest queued generation belonging to the current owed drain
+	lastConfirmedGen uint64    // newest generation confirmed by the writer
+	lastIDs          []int64   // sorted dispatchable IDs from the last confirmed line
+	drainedJobs      []string  // active jobs at the last observation above threshold
 }
 
 // drainWakeDelivery is the writer's confirmation that line gen of lane was
@@ -37,6 +42,7 @@ type drainWakeLane struct {
 type drainWakeDelivery struct {
 	lane string
 	gen  uint64
+	ids  []int64
 }
 
 // sweepDrainWakes runs in the lane-stall sweep goroutine after the stall
@@ -116,12 +122,18 @@ func (h *HubServer) drainWakeSettle(ctx context.Context) {
 		select {
 		case done := <-h.drainWakeDelivered:
 			state := h.drainWake[done.lane]
-			if state == nil || state.inflight != done.gen {
-				// Superseded: the line was dropped, or a newer one is in flight.
+			if state == nil {
 				continue
 			}
-			state.inflight, state.pending = 0, false
-			h.persistDrainWake(ctx, done.lane, state)
+			if done.gen > state.lastConfirmedGen {
+				state.lastConfirmedGen = done.gen
+				state.lastIDs = append([]int64(nil), done.ids...)
+			}
+			if state.pending && state.pendingGen == done.gen {
+				state.pendingGen, state.pending = 0, false
+				state.owedBy = ""
+				h.persistDrainWake(ctx, done.lane, state)
+			}
 		default:
 			settled = true
 		}
@@ -150,11 +162,14 @@ func (h *HubServer) drainWakeLaneStep(ctx context.Context, lane string, state *d
 	interval := h.inbox.policy.Relay.drainWakeInterval
 	inFlight := h.laneActiveJobCount(lane, routes)
 	if inFlight > threshold {
-		state.known, state.drained, state.pending, state.inflight = true, false, false, 0
+		state.known, state.drained, state.pending, state.pendingGen = true, false, false, 0
+		state.owedBy = ""
+		state.drainedJobs = h.laneActiveJobIDs(lane, routes)
 		return
 	}
 	if state.known && !state.drained {
 		state.pending = true
+		state.owedBy = "edge"
 		// The drain edge is durable before any read or enqueue, so a restart
 		// after this point still owes the line.
 		h.persistDrainWake(ctx, lane, state)
@@ -171,14 +186,15 @@ func (h *HubServer) drainWakeLaneStep(ctx context.Context, lane string, state *d
 		// Unrouted: the line stays owed and the next sweep retries.
 		return
 	}
-	backlog, err := h.drainWakeBacklog(ctx, drainWakeProject(lane))
+	backlogIDs, err := h.drainWakeBacklog(ctx, lane, drainWakeProject(lane))
 	if err != nil {
 		h.logger.Warn("drain wake skipped: hk backlog unavailable; retrying on the next sweep", "lane", lane, "error", err)
 		return
 	}
-	if backlog == 0 {
+	if len(backlogIDs) == 0 {
 		// Nothing open for the lane's project: the drain owes no line.
-		state.pending, state.inflight = false, 0
+		state.pending, state.pendingGen, state.owedBy = false, 0, ""
+		h.persistDrainWake(ctx, lane, state)
 		return
 	}
 	// hk 4631: the heartbeat drops live jobs (its 32-entry cap, its idle
@@ -195,6 +211,19 @@ func (h *HubServer) drainWakeLaneStep(ctx context.Context, lane string, state *d
 	if inFlight > threshold {
 		return
 	}
+	if len(state.lastIDs) > 0 && equalInt64s(backlogIDs, state.lastIDs) {
+		state.pending, state.pendingGen, state.owedBy = false, 0, ""
+		h.persistDrainWake(ctx, lane, state)
+		h.emitFleet(fleetEvent{Kind: "drain_wake", Job: lane, Outcome: "skipped", Reason: "unchanged_backlog", Detail: "lane=" + lane})
+		return
+	}
+	owedBy := state.owedBy
+	if state.pendingGen != 0 && state.lastConfirmedGen < state.pendingGen {
+		owedBy = "unconfirmed"
+	}
+	if owedBy == "" {
+		owedBy = "restored"
+	}
 	// The owed state and the queue time are saved before the line is queued, so
 	// a restart after the writer sends it keeps the interval. A failed save keeps
 	// the line owed and queues nothing; the next sweep tries again.
@@ -208,11 +237,11 @@ func (h *HubServer) drainWakeLaneStep(ctx context.Context, lane string, state *d
 	state.gen++
 	gen := state.gen
 	delivered := h.drainWakeDelivered
-	text := drainWakeText(backlog, inFlight)
+	text := drainWakeText(len(backlogIDs), inFlight)
 	event := hubRelayInjectEvent{Type: "relay.inject", JobID: laneEventTransportID(lane, "drain-wake"), Pane: route.Pane, Text: text}
 	event.Delivered = func() {
 		select {
-		case delivered <- drainWakeDelivery{lane: lane, gen: gen}:
+		case delivered <- drainWakeDelivery{lane: lane, gen: gen, ids: append([]int64(nil), backlogIDs...)}:
 		default:
 			// The sweep is behind: the line stays owed and is sent again after the interval.
 		}
@@ -225,8 +254,8 @@ func (h *HubServer) drainWakeLaneStep(ctx context.Context, lane string, state *d
 		return
 	}
 	// Queued, not written: the line stays owed until the writer confirms it.
-	state.inflight = gen
-	h.emitFleet(fleetEvent{Kind: "drain_wake", Job: lane, Outcome: "sent", Reason: "drained", Detail: fmt.Sprintf("lane=%s backlog=%d in_flight=%d pane=%s", lane, backlog, inFlight, route.Pane)})
+	state.pendingGen = gen
+	h.emitFleet(fleetEvent{Kind: "drain_wake", Job: lane, Outcome: "sent", Reason: "drained", Detail: fmt.Sprintf("lane=%s backlog=%d in_flight=%d pane=%s owed_by=%s drained_jobs=%s", lane, len(backlogIDs), inFlight, route.Pane, owedBy, strings.Join(state.drainedJobs, ","))})
 }
 
 // drainWakeReportGrace is how long a connected host may stay unreported after
@@ -312,6 +341,9 @@ func (s *laneInboxStore) drainWakeOwed(ctx context.Context) (map[string]*drainWa
 			return nil, err
 		}
 		state := &drainWakeLane{known: true, drained: true, pending: pending != 0}
+		if pending != 0 {
+			state.owedBy = "restored"
+		}
 		if sentMS > 0 {
 			state.lastSent = time.UnixMilli(sentMS).UTC()
 		}
@@ -344,11 +376,46 @@ var drainWakeOpenStates = []string{"backlog", "unstarted"}
 // a project (hk 4631): a task a job has claimed is developing or reviewing.
 var drainWakeInWorkStates = []string{"developing", "reviewing"}
 
-// drainWakeBacklog counts hk tasks for project in each open state, leaving out
-// the ones awaiting an operator decision. hk filters project and state server
-// side; the awaiting check happens here.
-func (h *HubServer) drainWakeBacklog(ctx context.Context, project string) (int, error) {
-	return h.drainWakeCount(ctx, project, drainWakeOpenStates)
+// drainWakeBacklog returns sorted dispatchable task IDs across both open
+// states. hk filters project and state server side; lane, decision and wait
+// exclusions happen here.
+func (h *HubServer) drainWakeBacklog(ctx context.Context, lane, project string) ([]int64, error) {
+	var tasks []handoffkeepTask
+	for _, state := range drainWakeOpenStates {
+		page, err := h.drainWakeStateTasks(ctx, project, state)
+		if err != nil {
+			return nil, err
+		}
+		tasks = append(tasks, page...)
+	}
+	ids := make([]int64, 0, len(tasks))
+	for _, task := range tasks {
+		if task.Lane == lane && !task.AwaitingDecision {
+			ids = append(ids, task.ID)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	unique := ids[:0]
+	for _, id := range ids {
+		if len(unique) == 0 || unique[len(unique)-1] != id {
+			unique = append(unique, id)
+		}
+	}
+	ids = unique
+	if len(ids) == 0 {
+		return ids, nil
+	}
+	waits, err := h.handoffkeep.openWaitTaskIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dispatchable := ids[:0]
+	for _, id := range ids {
+		if _, held := waits[id]; !held {
+			dispatchable = append(dispatchable, id)
+		}
+	}
+	return dispatchable, nil
 }
 
 // drainWakeInWork counts hk tasks for project in each in-work state, leaving out
@@ -370,31 +437,83 @@ func (h *HubServer) drainWakeCount(ctx context.Context, project string, states [
 	return total, nil
 }
 
-// drainWakeStateCount reads every page of one project and state in ID order and
-// counts the tasks not awaiting an operator decision (decision 233). An
-// unadvancing cursor is an error, not a partial count.
+// drainWakeStateCount counts every task except tasks awaiting an operator
+// decision. The in-work count keeps this established rule.
 func (h *HubServer) drainWakeStateCount(ctx context.Context, project, state string) (int, error) {
+	tasks, err := h.drainWakeStateTasks(ctx, project, state)
+	if err != nil {
+		return 0, err
+	}
 	count := 0
+	for _, task := range tasks {
+		if !task.AwaitingDecision {
+			count++
+		}
+	}
+	return count, nil
+}
+
+// drainWakeStateTasks reads every page in ID order. An unadvancing cursor is
+// an error, not a partial count.
+func (h *HubServer) drainWakeStateTasks(ctx context.Context, project, state string) ([]handoffkeepTask, error) {
+	var all []handoffkeepTask
 	var afterID int64
 	for {
 		tasks, err := h.handoffkeep.listTasks(ctx, project, state, afterID, drainWakeTaskLimit)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
-		for _, task := range tasks {
-			if !task.AwaitingDecision {
-				count++
-			}
-		}
+		all = append(all, tasks...)
 		if len(tasks) < drainWakeTaskLimit {
-			return count, nil
+			return all, nil
 		}
 		next := tasks[len(tasks)-1].ID
 		if next <= afterID {
-			return 0, errors.New("handoffkeep task cursor did not advance")
+			return nil, errors.New("handoffkeep task cursor did not advance")
 		}
 		afterID = next
 	}
+}
+
+func equalInt64s(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *HubServer) laneActiveJobIDs(lane string, routes map[string]reportRelayRoute) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	seen := make(map[string]struct{})
+	for _, record := range h.nodes {
+		for _, job := range record.activeJobs {
+			if job.JobID == "" {
+				continue
+			}
+			if job.OwnerLane != lane {
+				owner, routed := routes[job.OwnerLane]
+				if !routed || owner.Parent != lane {
+					continue
+				}
+			}
+			seen[job.JobID] = struct{}{}
+		}
+	}
+	ids := make([]string, 0, len(seen))
+	for id := range seen {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	if len(ids) > 5 {
+		ids = ids[:5]
+	}
+	return ids
 }
 
 // drainWakeProject maps a design lane to its hk project: the lane name without
