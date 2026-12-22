@@ -182,6 +182,17 @@ func (v ledgerView) Superseded(pane, attempt string) bool {
 	return current != attempt
 }
 
+// Completed reports whether pane and attempt are the current attempt's
+// completed job: ended job.completed, same pane and attempt, and not revoked,
+// reaped or settled. A completed author still owns its PR, so a quota stop on
+// its pane is reported to its owner rather than announced as a hand-over.
+func (v ledgerView) Completed(pane, attempt string) bool {
+	if pane == "" || attempt == "" || v.Pane != pane || v.Attempt != attempt {
+		return false
+	}
+	return v.Ended == "job.completed" && !v.Revoked && !v.Reaped && !v.Settled
+}
+
 // decision is what a watcher decision depends on: it is stale once any of it
 // differs under the end lock (endUnlessHubClose).
 type decisionMark struct {
