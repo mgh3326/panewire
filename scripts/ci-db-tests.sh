@@ -1,5 +1,7 @@
 #!/bin/sh
-# Discover the Go tests that reach a lane inbox backend helper.
+# Discover the Go tests that reach a backend helper: forEachLaneInboxBackend,
+# laneInboxBackends or forEachHubInboxStorage. A database job's pattern also has
+# fixed names, for tests of one database that reach none of them.
 #
 #   ci-db-tests.sh postgres|mysql [race]  the -run pattern for that database job
 #   ci-db-tests.sh names [race]           the discovered tests, one a line
@@ -13,10 +15,10 @@ mode=${1:-}
 tags=${2:-}
 case "$mode" in
 	postgres)
-		legacy='LaneInboxStore|ObligationStoreContract|MustAck|IdleWakeKeepsRead|HubServerOpensPostgresInbox|HubDatabaseURL'
+		legacy='LaneInboxStore|ObligationStoreContract|MustAck|IdleWakeKeepsRead|HubServerOpensPostgresInbox|HubDatabaseURL|^TestPostgresAckStateMigrationBackfillsExistingRows$|^TestHubStoreRetentionPostgresMigrationAddsClocks_t5297$'
 		;;
 	mysql)
-		legacy='LaneInboxStore|ObligationStoreContract|MustAck|IdleWakeKeepsRead|HubServerOpensMySQLInbox|HubDatabaseURL|MySQL'
+		legacy='LaneInboxStore|ObligationStoreContract|MustAck|IdleWakeKeepsRead|HubServerOpensMySQLInbox|HubDatabaseURL|MySQL|^TestHubStoreCopyHighWaterSkipsMissingOlderSourceTables_t6507$'
 		;;
 	names | files) ;;
 	*) echo "usage: ci-db-tests.sh <postgres|mysql|names|files> [race]" >&2; exit 2 ;;

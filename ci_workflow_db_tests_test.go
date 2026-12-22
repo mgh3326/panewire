@@ -1,11 +1,13 @@
 package panewire
 
 import (
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -34,7 +36,7 @@ func TestCIWorkflowDBTestsCoverEveryBackendTest(t *testing.T) {
 			// must both use the discovered pattern.
 			dedicated := map[string]string{
 				"postgres-migrate":    "'HubServerOpensPostgresInbox|HubDatabaseURL'",
-				"store-copy":          "'^TestHubStoreCopy(RoundTrips|MySQLFreshStats|FromOlderSourceWithoutDeliveryTables_t6486|HighWaterSkipsMissingOlderSourceTables_t6507|FromOlderSourceWithoutNoticeColumns_t6821)$'",
+				"store-copy":          "'^TestHubStoreCopy(RoundTrips|MySQLFreshStats|FromOlderSourceWithoutDeliveryTables_t6486|HighWaterSkipsMissingOlderSourceTables_t6507|FromOlderSourceWithoutNoticeColumns_t6821|KeepsBackfilledNoticeMarks_t6326|RefusesUnbackfilledSource_t6326)$|^TestObligationStoreContractCopyCarriesMarking$'",
 				"obligation-contract": "'ObligationStoreContract'",
 			}
 			storeSteps := map[string]int{
@@ -101,6 +103,150 @@ func TestCIWorkflowDBTestsCoverEveryBackendTest(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The variables that hand a test its CI database. They are declared outside any
+// function, and not as constants, so that the check does not find itself.
+var (
+	ciDatabaseURLs = map[string]string{
+		"postgres": "PANEWIRE_TEST_HUB_DATABASE_URL",
+		"mysql":    "PANEWIRE_TEST_HUB_MYSQL_URL",
+	}
+	ciSchemaDocURL = "PANEWIRE_SCHEMA_DOC_MYSQL_URL"
+)
+
+// ciRunStep is one go test -run command of a workflow step.
+type ciRunStep struct {
+	name     string
+	selector *regexp.Regexp
+	env      map[string]string
+}
+
+// ciRunSteps lists a job's unconditional go test commands with a fixed -run
+// selector; the "$pattern" runs are the script's selection.
+func ciRunSteps(t *testing.T, job ciPRJob) []ciRunStep {
+	t.Helper()
+	command := regexp.MustCompile(`(?m)go test .*-run '([^']+)' \.(?: |$)`)
+	var steps []ciRunStep
+	for _, step := range job.Steps {
+		if step.If != "" {
+			continue
+		}
+		for _, match := range command.FindAllStringSubmatch(step.Run, -1) {
+			steps = append(steps, ciRunStep{step.Name, regexp.MustCompile(match[1]), step.Env})
+		}
+	}
+	return steps
+}
+
+func ciTestsReaching(t *testing.T, dir, env string, tags ...string) map[string]string {
+	t.Helper()
+	found, err := discoverTestFilesReaching(dir, tags, strconv.Quote(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
+}
+
+// ciUnrunDBTests lists the tests under dir that open a CI database and that the
+// job for it does not run. A test that reaches both databases without a backend
+// helper may need both at once, so the mysql job's store copy step, which has
+// both, must select it: the postgres job has no MySQL.
+func ciUnrunDBTests(t *testing.T, dir string) []string {
+	t.Helper()
+	postgresURL, mysqlURL := ciDatabaseURLs["postgres"], ciDatabaseURLs["mysql"]
+	var storeCopy []ciRunStep
+	for _, step := range ciRunSteps(t, readCIPRJobs(t)["mysql"]) {
+		if step.name == "store copy round trips" && step.env[postgresURL] != "" && step.env[mysqlURL] != "" {
+			storeCopy = append(storeCopy, step)
+		}
+	}
+	// The store copy and schema doc steps build without tags.
+	untagged := ciTestsReaching(t, dir, postgresURL)
+	unrun := make(map[string]bool)
+	for _, tags := range [][]string{nil, {"race"}} {
+		backend, err := discoverBackendTestFiles(dir, tags...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reached := map[string]map[string]string{
+			"postgres": ciTestsReaching(t, dir, postgresURL, tags...),
+			"mysql":    ciTestsReaching(t, dir, mysqlURL, tags...),
+		}
+		for database, other := range map[string]string{"postgres": "mysql", "mysql": "postgres"} {
+			pattern := readCIDBTestsPattern(t, dir, database, tags...)
+			for name := range reached[database] {
+				_, reachesOther := reached[other][name]
+				if _, isBackend := backend[name]; reachesOther && !isBackend {
+					_, built := untagged[name]
+					if !built || !slices.ContainsFunc(storeCopy, func(step ciRunStep) bool { return step.selector.MatchString(name) }) {
+						unrun[name+" does not run in the store copy step, which has both databases"] = true
+					}
+				} else if !pattern.MatchString(name) {
+					unrun[name+" does not run in the "+database+" job"] = true
+				}
+			}
+		}
+	}
+	// The schema doc workflow has a MySQL of its own.
+	schemaDoc := ciRunSteps(t, readWorkflowJobs(t, ".github/workflows/schema-doc.yml")["schema-doc"])
+	for name := range ciTestsReaching(t, dir, ciSchemaDocURL) {
+		if !slices.ContainsFunc(schemaDoc, func(step ciRunStep) bool {
+			return step.env[ciSchemaDocURL] != "" && step.selector.MatchString(name)
+		}) {
+			unrun[name+" does not run in the schema-doc job"] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(unrun))
+}
+
+func TestCIWorkflowDBTestsRunEveryTestThatOpensADatabase(t *testing.T) {
+	// A renamed variable would leave the check with nothing to look at.
+	for _, env := range []string{ciDatabaseURLs["postgres"], ciDatabaseURLs["mysql"], ciSchemaDocURL} {
+		if len(ciTestsReaching(t, ".", env)) == 0 {
+			t.Errorf("no test reads %s", env)
+		}
+	}
+	if unrun := ciUnrunDBTests(t, "."); len(unrun) > 0 {
+		t.Errorf("add a helper with a subtest per database to discoverBackendTestFiles; else name a one-database test in scripts/ci-db-tests.sh and a two-database test in the store copy step:\n%s", strings.Join(unrun, "\n"))
+	}
+}
+
+func TestCIWorkflowDBTestsCheckNamesTestsNoJobRuns(t *testing.T) {
+	dir := scratchDBTestsTree(t, map[string]string{
+		"helpers_test.go": `package panewire
+import ("os"; "testing")
+const orchardURL = "PANEWIRE_TEST_HUB_DATABASE_URL"
+func hubPostgresTestSchema(t *testing.T) { os.Getenv(orchardURL) }
+func hubMySQLTestDatabase(t *testing.T) { os.Getenv("PANEWIRE_TEST_HUB_MYSQL_URL") }
+func laneInboxBackends(t *testing.T) { hubPostgresTestSchema(t); hubMySQLTestDatabase(t) }
+func orchard(t *testing.T) { hubPostgresTestSchema(t) }
+func grove(t *testing.T) { hubMySQLTestDatabase(t) }
+func meadow(t *testing.T) { os.LookupEnv(orchardURL) }
+`,
+		"backend_test.go": `package panewire
+import "testing"
+func TestBackend(t *testing.T) { laneInboxBackends(t) }
+func TestThroughOrchard(t *testing.T) { orchard(t) }
+func TestThroughGrove(t *testing.T) { grove(t) }
+func TestThroughBoth(t *testing.T) { orchard(t); grove(t) }
+func TestOpensItself(t *testing.T) { meadow(t) }
+func TestHubStoreCopyRoundTrips(t *testing.T) { orchard(t); grove(t) }
+func TestMustAckThroughBoth(t *testing.T) { orchard(t); grove(t) }
+`,
+	})
+	// TestBackend is in both patterns and the copy test in the store copy step.
+	// Both patterns select TestMustAckThroughBoth, but each job has one URL.
+	want := []string{
+		"TestMustAckThroughBoth does not run in the store copy step, which has both databases",
+		"TestOpensItself does not run in the postgres job",
+		"TestThroughBoth does not run in the store copy step, which has both databases",
+		"TestThroughGrove does not run in the mysql job",
+		"TestThroughOrchard does not run in the postgres job",
+	}
+	if got := ciUnrunDBTests(t, dir); !slices.Equal(got, want) {
+		t.Errorf("unrun tests:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
 
@@ -259,6 +405,7 @@ func TestBanana(t *testing.T) { laneInboxBackends() }
 func TestPear(t *testing.T) { t.Run("case", orchard) }
 func TestOrange(t *testing.T) { laneInboxBackends := func() {}; laneInboxBackends() }
 func TestPeach(t *testing.T) { orchard := struct{ laneInboxBackends func() }{}; orchard.laneInboxBackends() }
+func TestKiwi(t *testing.T) { forEachHubInboxStorage(t) }
 `,
 		"helpers_test.go": `package panewire
 import "testing"
@@ -266,6 +413,7 @@ func orchard(t *testing.T) { fruit(t) }
 func fruit(t *testing.T) { forEachLaneInboxBackend(t) }
 func forEachLaneInboxBackend(t *testing.T) { laneInboxBackends() }
 func laneInboxBackends() {}
+func forEachHubInboxStorage(t *testing.T) {}
 `,
 	}
 	for path, source := range fixtures {
@@ -273,7 +421,7 @@ func laneInboxBackends() {}
 	}
 	for _, database := range []string{"postgres", "mysql"} {
 		pattern := readCIDBTestsPattern(t, dir, database)
-		for _, name := range []string{"TestBanana", "TestPear"} {
+		for _, name := range []string{"TestBanana", "TestPear", "TestKiwi"} {
 			if !pattern.MatchString(name) || pattern.MatchString("Before"+name) || pattern.MatchString(name+"After") {
 				t.Errorf("%s fails exact selection for %s: %s", database, name, pattern)
 			}
