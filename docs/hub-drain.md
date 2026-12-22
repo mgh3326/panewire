@@ -140,6 +140,16 @@ health: ["/usr/bin/curl", "-fsS", "http://127.0.0.1:9377/healthz"]
   `/panewire-hub` for a remote store. Use the same store URL as the hub.
   For a SQLite hub, the hook opens the local inbox at
   `~/panewire-hub/var/hub-inbox.sqlite3`.
+- Migration `0058` widens the MySQL `hub_stop_checkpoints.cohort` column when
+  the new binary starts, which is after H5. An incumbent without `0058` cannot
+  store a cohort above 65,535 bytes of JSON (993 machine ids of 63 bytes), so
+  on such a hub the pin fails, the hook stops before its dump and the new binary
+  never starts. Widen the column first, while the incumbent runs: take a backup
+  with the one-argument `predeploy-dump.sh <tag>` and verify it, run the `ALTER`
+  statement in `hub_mysql_migrations/0058_hub_stop_checkpoint_cohort_mediumtext.sql`
+  on the hub database, then deploy as usual. The incumbent writes the wider
+  column unchanged, and `0058` then only records itself. A smaller hub needs no
+  extra step.
 - For operation `<op_id>`, the immutable recovery set is
   `~/panewire-hub/var/pre-op-<op_id>/`. Its manifest records the operation,
   tag, inbox presence and checksums for `mysql.sql.gz` and, when present,
