@@ -8,9 +8,9 @@ leave the old code for a cleanup PR rather than copying its pattern.
 
 - The `panewire` package lives at the repository root; `cmd/panewire` stays a
   thin `main` wrapper.
-- `internal/` holds packages the root imports (`fleet`, `arbiter`,
-  `fleetevent`) and the shared helper packages (`durable`, `textbound`) that
-  both the root and those packages use. An internal package never imports the
+- `internal/` holds packages the root imports (such as `fleet`) and shared
+  helper packages (such as `durable`) that both the root and those packages
+  use. An internal package never imports the
   root, so a helper every package needs goes in its own `internal/` package,
   with a short unexported wrapper in the root if the root uses it often.
 - The rules below apply to `internal/` exactly as to the root.
@@ -99,4 +99,5 @@ go test -race -run '^TestQuiet' .
 go test -race -run '^(TestAsyncSpawn|TestSpawn|TestNodeSpawn)' .
 ```
 
-These are the same checks CI runs (`.github/workflows/ci.yml`).
+`.github/workflows/ci.yml` runs the first three on PRs and on main. The three
+`-race` commands run in `.github/workflows/deploy.yml`, after main's CI passes.
