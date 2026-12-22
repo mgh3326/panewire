@@ -78,6 +78,7 @@ leave the old code for a cleanup PR rather than copying its pattern.
 - The PR `test (ubuntu-latest)` check splits the root package across runners with
   `scripts/ci-test-shard.sh`. It deals out every name from `go test -list .`, so a new test
   needs no CI edit; `ci_workflow_shard_test.go` fails if any test would run in no shard.
+- The Postgres and MySQL store steps use `scripts/ci-db-tests.sh` to discover tests that reach either lane inbox backend helper, so new backend tests need no CI selector edit.
 - Tests must pass on macOS and Linux, as a normal user and as root, and with
   `-count=N`. Skip a case only for a real environment limit, with the reason
   in the `t.Skip` message.
