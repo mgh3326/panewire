@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -305,15 +306,16 @@ func TestArtifactLastToldHeadExpires(t *testing.T) {
 				h = t9735Start(t, path, &clock, "alpha-design")
 				want = t9735Event("c", "alpha-design")
 			}
-			// Refused, so the pass leaves the pruned state for us to read.
-			h.refuse["alpha-design"] = true
+			// c's mark cannot be written, so the pass files nothing and leaves
+			// the pruned state for us to read.
+			t9735Exec(t, h.inbox.store.db, `CREATE TRIGGER stop BEFORE INSERT ON artifact_lane_heads BEGIN SELECT RAISE(ABORT, 'fixture'); END`)
 			h.pass()
 			for _, row := range t9735Rows(t, h.inbox.store.db) {
 				if strings.HasPrefix(row, "told ") || strings.HasPrefix(row, "rollout a ") {
 					t.Fatalf("row kept past 48h: %q", row)
 				}
 			}
-			h.refuse["alpha-design"] = false
+			t9735Exec(t, h.inbox.store.db, `DROP TRIGGER stop`)
 			h.pass()
 			if got := h.told(); got != want {
 				t.Fatalf("told %q, want %q", got, want)
@@ -322,7 +324,7 @@ func TestArtifactLastToldHeadExpires(t *testing.T) {
 	}
 }
 
-func TestArtifactRolloutRowIsStoredBeforeTheFirstLaneIsTold(t *testing.T) {
+func TestArtifactFilingMarkIsStoredBeforeTheNoticeIsFiled(t *testing.T) {
 	clock := time.Now().UTC()
 	h := t9735Start(t, filepath.Join(t.TempDir(), "hub.sqlite3"), &clock, "alpha-design", "beta-design")
 	db := h.inbox.store.db
@@ -339,38 +341,42 @@ func TestArtifactRolloutRowIsStoredBeforeTheFirstLaneIsTold(t *testing.T) {
 	if got, want := h.told(), t9735Event("a", "alpha-design")+","+t9735Event("a", "beta-design"); got != want {
 		t.Fatalf("the next pass told %q, want %q", got, want)
 	}
-	// At the first delivery the row already held both lanes as owed; at the
-	// second, alpha's result and last head were stored.
-	owed := `{"delivered":{"alpha-design":false,"beta-design":false}}`
-	if len(seen) != 2 || len(seen[0]) != 1 || !strings.HasSuffix(seen[0][0], " "+owed) {
+	// At each delivery the lane is still owed, marked, and its last head is this
+	// one; alpha's result was stored before beta's delivery.
+	first := `{"delivered":{"alpha-design":false,"beta-design":false},"filing":{"alpha-design":true}}`
+	if len(seen) != 2 || len(seen[0]) != 2 || !strings.HasSuffix(seen[0][0], " "+first) || !strings.HasPrefix(seen[0][1], "told alpha-design a ") {
 		t.Fatalf("stored before the first delivery: %q", seen)
 	}
-	if len(seen[1]) != 2 || !strings.Contains(seen[1][0], `"alpha-design":true,"beta-design":false`) || !strings.HasPrefix(seen[1][1], "told alpha-design a ") {
+	second := `{"delivered":{"alpha-design":true,"beta-design":false},"filing":{"beta-design":true}}`
+	if len(seen[1]) != 3 || !strings.HasSuffix(seen[1][0], " "+second) || !strings.HasPrefix(seen[1][2], "told beta-design a ") {
 		t.Fatalf("stored before the second delivery: %q", seen[1])
+	}
+	if rows := t9735Rows(t, db); strings.Contains(rows[0], "filing") {
+		t.Fatalf("a told lane kept its mark: %q", rows[0])
 	}
 }
 
-func TestArtifactLaneResultAndLastHeadShareOneTransaction(t *testing.T) {
+func TestArtifactFilingMarkAndLastHeadShareOneTransaction(t *testing.T) {
 	clock := time.Now().UTC()
 	h := t9735Start(t, filepath.Join(t.TempDir(), "hub.sqlite3"), &clock, "alpha-design")
 	db := h.inbox.store.db
 	t9735Exec(t, db, `CREATE TRIGGER fail_told BEFORE INSERT ON artifact_lane_heads BEGIN SELECT RAISE(ABORT, 'fixture'); END`)
+	// The write of the put-back state is refused too, so what is read below is
+	// what the failed transaction left behind.
+	t9735Exec(t, db, `CREATE TRIGGER fail_unmarked BEFORE INSERT ON artifact_rollouts WHEN NEW.lanes NOT LIKE '%"filing"%' BEGIN SELECT RAISE(ABORT, 'fixture'); END`)
 	h.observe(t9735Installed("a", "0", clock))
 	h.pass()
-	rows := t9735Rows(t, db)
-	if h.told() != t9735Event("a", "alpha-design") || len(rows) != 1 || !strings.Contains(rows[0], `settled=0`) || !strings.Contains(rows[0], `"alpha-design":false`) {
-		t.Fatalf("the lane's result was stored without its last head: told %q, rows %q", h.told(), rows)
+	if rows := t9735Rows(t, db); h.told() != "" || len(rows) != 0 {
+		t.Fatalf("one of the two rows was stored alone: told %q, rows %q", h.told(), rows)
 	}
 	t9735Exec(t, db, `DROP TRIGGER fail_told`)
+	t9735Exec(t, db, `DROP TRIGGER fail_unmarked`)
 	// The retry runs from the pass startArtifactPass chooses.
 	h.startArtifactPass(false)
-	eventually(t, 5*time.Second, "both rows are stored", func() bool {
+	eventually(t, 5*time.Second, "the lane is told and both rows are stored", func() bool {
 		rows := t9735Rows(t, db)
-		return len(rows) == 2 && strings.Contains(rows[0], `"alpha-design":true`) && strings.HasPrefix(rows[1], "told alpha-design a ")
+		return h.told() == t9735Event("a", "alpha-design") && len(rows) == 2 && strings.Contains(rows[0], `"alpha-design":true`) && strings.HasPrefix(rows[1], "told alpha-design a ")
 	})
-	if got := h.told(); got != t9735Event("a", "alpha-design") {
-		t.Fatalf("told %q, want one notice", got)
-	}
 }
 
 // The write that settles a rollout fails with no rollout left to deliver. A
@@ -406,7 +412,7 @@ func t9735Filed(t *testing.T, h *t9735Hub, lane string) string {
 		if err := rows.Scan(&key); err != nil {
 			t.Fatal(err)
 		}
-		for _, head := range []string{"a", "b"} {
+		for _, head := range []string{"0", "a", "b", "c"} {
 			if strings.Contains(key, t9735Event(head, lane)) {
 				heads += head
 			}
@@ -428,9 +434,9 @@ func TestArtifactRestartAtEachStopPoint(t *testing.T) {
 		unfiled      bool   // the notice does not reach the inbox either
 		alpha, gamma string // the heads in each inbox afterwards, in filing order
 	}{
-		{name: "before the row is stored", fail: `BEFORE INSERT ON artifact_rollouts`, alpha: "ab", gamma: "ab"},
-		{name: "before the notice is filed", unfiled: true, alpha: "ab", gamma: "ab"},
-		{name: "before the result is stored", fail: `BEFORE INSERT ON artifact_lane_heads`, alpha: "b", gamma: "a"},
+		{name: "before the mark is stored", fail: `BEFORE INSERT ON artifact_rollouts`, alpha: "ab", gamma: "ab"},
+		{name: "before the notice is filed", unfiled: true, alpha: "b", gamma: "ab"},
+		{name: "before the result is stored", fail: `BEFORE INSERT ON artifact_rollouts WHEN NEW.lanes LIKE '%"delivered":{"alpha-design":true%'`, alpha: "b", gamma: "ab"},
 		{name: "before the settlement is stored", fail: `BEFORE INSERT ON artifact_rollouts WHEN NEW.settled=1`, alpha: "b", gamma: "a"},
 		{name: "after everything is stored", alpha: "b", gamma: "a"},
 	} {
@@ -467,68 +473,22 @@ func TestArtifactRestartAtEachStopPoint(t *testing.T) {
 	}
 }
 
-// The older head is already owed when the newer one reaches the lane, and the
-// hub stops before it stores that. An earlier head was recorded in the same
-// millisecond, so the recovered notice has to win a tie.
-func TestArtifactOwedOlderHeadStaysBehindAFiledNewerOne(t *testing.T) {
+// The hub stops after it stored a lane's mark and before the notice was filed.
+// The next one files it once, and the older head the lane was still owed stays
+// behind it.
+func TestArtifactNoticeBeingFiledIsToldOnceAfterRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hub.sqlite3")
 	clock := time.Now().UTC()
 	old := t9735Start(t, path, &clock, "alpha-design")
-	old.artifactNotify = func(event hubJobEventPayload) bool {
-		if event.EventID == t9735Event("a", "alpha-design") {
-			return false
-		}
-		return old.relayLaneEventContext(old.closeCtx, event, nil).ID != 0
-	}
-	old.observe(t9735Installed("9", "0", clock.Add(-2*time.Hour)))
+	old.refuse["alpha-design"] = true // nothing reaches the inbox
+	old.observe(t9735Installed("a", "0", clock.Add(-time.Hour)))
 	old.pass()
-	old.observe(t9735Installed("a", "9", clock.Add(-time.Hour)))
-	old.pass()
-	t9735Exec(t, old.inbox.store.db, `CREATE TRIGGER stop BEFORE INSERT ON artifact_lane_heads BEGIN SELECT RAISE(ABORT, 'fixture'); END`)
 	old.observe(t9735Installed("b", "a", clock))
 	old.pass()
-	if got := t9735Filed(t, old, "alpha-design"); got != "b" {
-		t.Fatalf("before the stop the inbox holds %q, want b", got)
-	}
-	if err := old.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	current := t9735Open(t, path, &clock, "alpha-design")
-	current.artifactNotify = nil
-	t9735Exec(t, current.inbox.store.db, `DROP TRIGGER stop`)
-	if err := current.loadArtifactRollouts(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	current.pass()
-	current.pass()
-	if got := t9735Filed(t, current, "alpha-design"); got != "b" {
-		t.Fatalf("inbox holds %q, want the newer head alone", got)
-	}
-}
-
-// Two notices to one lane filed in the same millisecond, neither result stored:
-// the one filed later is the lane's last head, whichever row is read first. The
-// pass stores a result before it files a later head, so the rows are written
-// here directly.
-func TestArtifactRecoveredNoticesAreOrderedByFiling(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "hub.sqlite3")
-	clock := time.Now().UTC()
-	old := t9735Start(t, path, &clock, "alpha-design")
-	// a descends from b through c. a's row is read first, b's last.
-	row := func(head string, parents ...string) artifactRolloutRow {
-		return artifactRolloutRow{key: hubArtifactRolloutKey{"rstack", t9735Head(head)}, observedMS: clock.UnixMilli(), installedMS: clock.UnixMilli(), parents: parents, lanes: artifactRolloutLanes{Delivered: map[string]bool{"alpha-design": false}}}
-	}
-	rows := []artifactRolloutRow{row("a", t9735Head("b"), t9735Head("c")), row("b")}
-	if err := old.inbox.store.writeArtifactChanges(t.Context(), artifactChanges{rollouts: rows}); err != nil {
-		t.Fatal(err)
-	}
-	for _, head := range []string{"b", "a"} {
-		id := t9735Event(head, "alpha-design")
-		event := hubJobEventPayload{EventID: id, JobID: laneEventTransportID("alpha-design", id), OwnerLane: "alpha-design", NotifyType: "order", Text: "rstack is now " + head, Host: "hub", Epoch: 1}
-		if old.relayLaneEventContext(old.closeCtx, event, nil).ID == 0 {
-			t.Fatal("the notice was not filed")
-		}
+	rows := t9735Rows(t, old.inbox.store.db)
+	mark := `{"delivered":{"alpha-design":false},"filing":{"alpha-design":true}}`
+	if len(rows) != 3 || !strings.HasSuffix(rows[1], " "+mark) || !strings.HasPrefix(rows[2], "told alpha-design b ") {
+		t.Fatalf("before the stop: %q", rows)
 	}
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
@@ -536,81 +496,203 @@ func TestArtifactRecoveredNoticesAreOrderedByFiling(t *testing.T) {
 
 	current := t9735Start(t, path, &clock, "alpha-design")
 	current.artifactNotify = nil
-	current.observe(t9735Installed("c", "b", clock))
 	current.pass()
-	var filed int
-	if err := current.inbox.store.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM lane_inbox WHERE lane='alpha-design'`).Scan(&filed); err != nil {
-		t.Fatal(err)
+	current.pass()
+	if got := t9735Filed(t, current, "alpha-design"); got != "b" || current.pending("a") || current.pending("b") {
+		t.Fatalf("inbox holds %q, pending a=%v b=%v; want the head being filed, once", got, current.pending("a"), current.pending("b"))
 	}
-	if filed != 2 {
-		t.Fatalf("the inbox holds %d notices, want 2: c is older than the last head a", filed)
+	// Told and covered lanes alike keep no mark.
+	if rows := t9735Rows(t, current.inbox.store.db); strings.Contains(strings.Join(rows, "\n"), "filing") {
+		t.Fatalf("a mark is left: %q", rows)
 	}
 }
 
-// A head is installed again after its rollout was pruned, and the hub stops
-// before telling. The inbox still holds the first notice. The lane's last head is
-// still set from this rollout, so an older one stays behind it.
-func TestArtifactEarlierNoticeIsNotTheNextRolloutsReceipt(t *testing.T) {
+// The hub stops after the notice reached the inbox and before that result was
+// stored. The repeat is dropped while the inbox still has the notice, and the
+// older head stays behind it even after the inbox has pruned it.
+func TestArtifactFiledNoticeKeepsItsPlaceAfterRestart(t *testing.T) {
+	for _, pruned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inbox row pruned=%v", pruned), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "hub.sqlite3")
+			clock := time.Now().UTC()
+			old := t9735Start(t, path, &clock, "alpha-design")
+			old.artifactNotify = func(event hubJobEventPayload) bool {
+				if event.EventID == t9735Event("a", "alpha-design") {
+					return false
+				}
+				return old.relayLaneEventContext(old.closeCtx, event, nil).ID != 0
+			}
+			db := old.inbox.store.db
+			old.observe(t9735Installed("a", "0", clock.Add(-time.Hour)))
+			old.pass()
+			t9735Exec(t, db, `CREATE TRIGGER stop BEFORE INSERT ON artifact_rollouts WHEN NEW.lanes LIKE '%"delivered":{"alpha-design":true%' BEGIN SELECT RAISE(ABORT, 'fixture'); END`)
+			old.observe(t9735Installed("b", "a", clock))
+			old.pass()
+			if got := t9735Filed(t, old, "alpha-design"); got != "b" {
+				t.Fatalf("before the stop the inbox holds %q, want b", got)
+			}
+			if pruned {
+				t9735Exec(t, db, `DELETE FROM lane_inbox`)
+			}
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			current := t9735Open(t, path, &clock, "alpha-design")
+			current.artifactNotify = nil
+			t9735Exec(t, current.inbox.store.db, `DROP TRIGGER stop`)
+			if err := current.loadArtifactRollouts(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			current.pass()
+			current.pass()
+			if got := t9735Filed(t, current, "alpha-design"); got != "b" || current.pending("b") {
+				t.Fatalf("inbox holds %q, pending b=%v; want the newer head alone, once", got, current.pending("b"))
+			}
+		})
+	}
+}
+
+// A failed write of the mark files nothing and leaves the lane's last head as it
+// was, so a later pass files the head, of this hub or the next. c lies between a
+// and b: had b stayed the last head, c would count as covered. 0 is older than
+// a: had a been dropped as the last head, 0 would be told.
+func TestArtifactFailedFilingMarkWriteFilesNothing(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "hub.sqlite3")
+			clock := time.Now().UTC()
+			h := t9735Start(t, path, &clock, "alpha-design")
+			h.artifactNotify = nil
+			h.observe(t9735Installed("a", "0", clock.Add(-2*time.Hour)))
+			h.pass()
+			t9735Exec(t, h.inbox.store.db, fmt.Sprintf(`CREATE TRIGGER stop BEFORE INSERT ON artifact_lane_heads WHEN NEW.head='%s' BEGIN SELECT RAISE(ABORT, 'fixture'); END`, t9735Head("b")))
+			h.observe(t9735Installed("b", "a", clock), t9735Installed("b", "c", clock))
+			h.pass()
+			rows := t9735Rows(t, h.inbox.store.db)
+			if got := t9735Filed(t, h, "alpha-design"); got != "a" || strings.Contains(strings.Join(rows, "\n"), "filing") {
+				t.Fatalf("with the mark unwritten: inbox %q, rows %q", got, rows)
+			}
+			if restart {
+				if err := h.Close(); err != nil {
+					t.Fatal(err)
+				}
+				h = t9735Start(t, path, &clock, "alpha-design")
+				h.artifactNotify = nil
+			}
+			t9735Exec(t, h.inbox.store.db, `DROP TRIGGER stop`)
+			h.observe(t9735Installed("0", "9", clock.Add(-3*time.Hour)), t9735Installed("c", "a", clock.Add(-time.Hour)))
+			h.pass()
+			if got := t9735Filed(t, h, "alpha-design"); got != "acb" {
+				t.Fatalf("inbox holds %q, want c and then b", got)
+			}
+		})
+	}
+}
+
+// A head is installed again after its rollout was pruned, while the lane's last
+// head is still that head. Only a marked lane is filed again.
+func TestArtifactUnmarkedLaneIsNotToldItsLastHeadAgain(t *testing.T) {
+	clock := time.Now().UTC()
+	first := clock
+	h := t9735Start(t, filepath.Join(t.TempDir(), "hub.sqlite3"), &clock, "alpha-design")
+	h.refuse["alpha-design"] = true
+	h.observe(t9735Installed("a", "0", clock))
+	h.pass()
+	// Told late, so the last head outlives the rollout.
+	clock = first.Add(23 * time.Hour)
+	h.refuse["alpha-design"] = false
+	h.pass()
+	clock = first.Add(artifactStateRetention + time.Hour)
+	h.pass()
+	h.observe(t9735Installed("a", "0", clock))
+	h.pass()
+	if got := h.told(); got != t9735Event("a", "alpha-design") || h.pending("a") {
+		t.Fatalf("told %q, pending %v; want one notice", got, h.pending("a"))
+	}
+}
+
+// Two heads can share the seven characters a notice id carries. A notice in the
+// inbox under that id says nothing about the other head.
+func TestArtifactSharedNoticePrefixIsNotEvidence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hub.sqlite3")
 	clock := time.Now().UTC()
 	old := t9735Start(t, path, &clock, "alpha-design")
 	old.artifactNotify = nil
-	old.observe(t9735Installed("a", "b", clock))
+	// Unrelated to a, so it stays owed behind it.
+	twin := t9735Installed("9", "8", clock.Add(time.Minute))
+	twin.InstalledHead = strings.Repeat("a", 7) + strings.Repeat("9", 33)
+	old.observe(t9735Installed("a", "0", clock), twin)
 	old.pass()
-	clock = clock.Add(artifactStateRetention + time.Hour)
-	old.pass() // prunes both rows
-	old.artifactNotify = func(hubJobEventPayload) bool { return false }
-	old.observe(t9735Installed("a", "b", clock))
-	old.pass()
+	if got := t9735Filed(t, old, "alpha-design"); got != "a" {
+		t.Fatalf("before the restart the inbox holds %q, want a", got)
+	}
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
 
 	current := t9735Start(t, path, &clock, "alpha-design")
 	current.artifactNotify = nil
+	current.observe(t9735Installed("b", "a", clock))
 	current.pass()
-	current.observe(t9735Installed("b", "0", clock.Add(-time.Hour)))
-	current.pass()
-	if got := t9735Filed(t, current, "alpha-design"); got != "a" {
-		t.Fatalf("inbox holds %q, want the newer head alone", got)
+	if got := t9735Filed(t, current, "alpha-design"); got != "ab" {
+		t.Fatalf("inbox holds %q, want b after a: the twin was never told", got)
 	}
 }
 
 // A lane registers while the stored rows cannot be read, and they are read only
-// after the window has closed.
+// after the older window has closed. The lane stays owed every rollout first
+// seen by then. A head first seen later takes its lanes from the routes, so a
+// route deleted in between does not enroll its lane.
 func TestArtifactLaneRegisteredDuringAFailedLoadIsStillOwed(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "hub.sqlite3")
-	clock := time.Now().UTC()
-	old := t9735Start(t, path, &clock, "alpha-design")
-	old.refuse["alpha-design"] = true
-	old.observe(t9735Installed("a", "0", clock))
-	old.pass()
-	if err := old.Close(); err != nil {
-		t.Fatal(err)
-	}
+	for _, deleted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("route deleted=%v", deleted), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "hub.sqlite3")
+			clock := time.Now().UTC()
+			first := clock
+			old := t9735Start(t, path, &clock, "alpha-design")
+			old.refuse["alpha-design"] = true
+			old.observe(t9735Installed("a", "0", clock))
+			old.pass()
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
 
-	clock = clock.Add(time.Hour)
-	current := t9735Open(t, path, &clock, "alpha-design", "beta-design")
-	db := current.inbox.store.db
-	var lanes string
-	if err := db.QueryRowContext(t.Context(), `SELECT lanes FROM artifact_rollouts`).Scan(&lanes); err != nil {
-		t.Fatal(err)
-	}
-	t9735Exec(t, db, `UPDATE artifact_rollouts SET lanes='{'`)
-	if current.loadArtifactRollouts(t.Context()) == nil {
-		t.Fatal("an unreadable row loaded")
-	}
-	current.enrollArtifactLane("beta-design", clock)
-	// c is first seen after the lane registered, so it had no entry to join.
-	current.observe(t9735Installed("c", "a", clock))
-	current.pass()
-	clock = clock.Add(artifactRolloutRetention)
-	if _, err := db.ExecContext(t.Context(), `UPDATE artifact_rollouts SET lanes=?`, lanes); err != nil {
-		t.Fatal(err)
-	}
-	current.pass()
-	if got, want := current.told(), t9735Event("a", "beta-design")+","+t9735Event("c", "beta-design"); got != want {
-		t.Fatalf("told %q, want both heads to the lane that registered in time: %q", got, want)
+			clock = first.Add(time.Hour)
+			current := t9735Open(t, path, &clock, "alpha-design", "beta-design")
+			db := current.inbox.store.db
+			var lanes string
+			if err := db.QueryRowContext(t.Context(), `SELECT lanes FROM artifact_rollouts`).Scan(&lanes); err != nil {
+				t.Fatal(err)
+			}
+			t9735Exec(t, db, `UPDATE artifact_rollouts SET lanes='{'`)
+			if current.loadArtifactRollouts(t.Context()) == nil {
+				t.Fatal("an unreadable row loaded")
+			}
+			current.enrollArtifactLane("beta-design", clock)
+			if deleted {
+				if err := os.WriteFile(current.reportRelayPath, []byte(`{"lanes":{"alpha-design":{"machine":"machine-b","pane":"w1:p1"}}}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			clock = first.Add(2 * time.Hour)
+			// a is reported again and c for the first time, both after the
+			// registration.
+			current.observe(t9735Installed("a", "0", first), t9735Installed("c", "a", clock))
+			current.pass()
+			clock = first.Add(artifactRolloutRetention + 30*time.Minute)
+			if _, err := db.ExecContext(t.Context(), `UPDATE artifact_rollouts SET lanes=?`, lanes); err != nil {
+				t.Fatal(err)
+			}
+			current.pass()
+			want := t9735Event("a", "beta-design") + "," + t9735Event("c", "alpha-design")
+			if !deleted {
+				want += "," + t9735Event("c", "beta-design")
+			}
+			if got := current.told(); got != want {
+				t.Fatalf("told %q, want %q", got, want)
+			}
+		})
 	}
 }
 
@@ -891,7 +973,7 @@ func TestLaneInboxStoreArtifactRolloutContract(t *testing.T) {
 			observed := time.Now().UnixMilli()
 			upper := artifactRolloutRow{key: hubArtifactRolloutKey{"Rstack", t9735Head("a")}, observedMS: observed, installedMS: observed - 5, text: "", parents: []string{}, settled: true}
 			lower := artifactRolloutRow{key: hubArtifactRolloutKey{"rstack", t9735Head("a")}, observedMS: observed, installedMS: observed + 5, text: "notice 한글", parents: []string{t9735Head("0"), t9735Head("9")},
-				lanes: artifactRolloutLanes{Delivered: map[string]bool{"alpha-design": true, "beta-design": false}, Registered: map[string]int64{"beta-design": observed + 7}}}
+				lanes: artifactRolloutLanes{Delivered: map[string]bool{"alpha-design": true, "beta-design": false}, Registered: map[string]int64{"beta-design": observed + 7}, Filing: map[string]bool{"beta-design": true}}}
 			told := artifactToldRow{key: hubArtifactLaneKey{"rstack", "alpha-design"}, head: t9735Head("a"), toldMS: observed}
 			write := func(changes artifactChanges) {
 				t.Helper()
@@ -911,34 +993,12 @@ func TestLaneInboxStoreArtifactRolloutContract(t *testing.T) {
 				}
 			}
 			check(nil, nil)
-			// The load finds a filed notice by its key; ids grow in filing order.
-			receipt := func(key string) (int64, int64, bool) {
-				t.Helper()
-				id, at, filed, err := s.artifactNoticeReceipt(key)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return id, at.UnixMilli(), filed
-			}
-			var ids []int64
-			for _, key := range []string{"filed-1", "filed-2"} {
-				if _, err := s.put(key, "alpha-design", "lane.event", "inbox", quietEvent(key, "notice"), time.UnixMilli(observed), 0, 0); err != nil {
-					t.Fatal(err)
-				}
-				id, at, filed := receipt(key)
-				if !filed || at != observed {
-					t.Fatalf("receipt of %s: filed=%v at=%d, want at %d", key, filed, at, observed)
-				}
-				ids = append(ids, id)
-			}
-			if _, _, filed := receipt("never-filed"); filed || ids[1] <= ids[0] {
-				t.Fatalf("an unfiled key: filed=%v; ids %v, want growing", filed, ids)
-			}
 			// Names that differ only in case are two keys.
 			write(artifactChanges{rollouts: []artifactRolloutRow{upper, lower}, told: []artifactToldRow{told}})
 			check([]artifactRolloutRow{upper, lower}, []artifactToldRow{told})
 			// A second write updates in place, and a reopened store reads it.
 			lower.settled, lower.lanes.Delivered["beta-design"] = true, true
+			delete(lower.lanes.Filing, "beta-design")
 			told.head, told.toldMS = t9735Head("b"), observed+9
 			write(artifactChanges{rollouts: []artifactRolloutRow{lower}, told: []artifactToldRow{told}})
 			s = open()

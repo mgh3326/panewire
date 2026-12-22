@@ -2401,20 +2401,23 @@ The hub stores this state in its database (`artifact_rollouts`,
 `artifact_lane_heads`), so a restart continues where it stopped: a finished
 rollout stays finished, only the lanes still owed are told, the 24 hours still
 count from the first report, and a lane is not told of a head older than the
-last one it got. A settled or expired head is deleted 48 hours after its first
-report. A lane's last told head is deleted 48 hours after it was told, and
-stops holding back later heads then. A head's row is stored before any lane is
-told of it. The hub reads the state before nodes report; while that read fails
-it sends no rollout notice and writes nothing over the stored rows, and the
-artifact pass reads again. A lane that registers meanwhile is kept for every
-rollout still owed, stored or first seen meanwhile. A head whose 24 hours end
-before a read works is announced only to lanes that registered for it in time.
-If the hub stops between telling a lane and storing the
-result, the next start finds the notice in the lane's inbox and does not send
-it again. A rollout whose recipients were all told is settled, even when the
-hub stopped before storing that. A lane registration that was not yet written
-when the hub crashed is lost. Which head is ordered onto which node is not
-stored.
+last one it got, or was getting when the hub stopped. A settled or expired head
+is deleted 48 hours after its first report. A lane's last head is deleted 48
+hours after the hub last filed it or tried to, and stops holding back later
+heads then. Before each attempt the hub stores, in one transaction, that head as
+the lane's last head and a filing mark for the lane. If that write fails nothing
+is filed and a later pass tries again. While that head stays the lane's last
+head, a lane that still has the mark is filed again under the same event id, so
+a notice still in its inbox is not repeated. The hub reads the state before
+nodes report; while that read fails it sends no rollout notice and writes
+nothing over the stored rows, and the artifact pass reads again. A lane that
+registers meanwhile is kept for every rollout still owed that was first reported
+at or before the registration; a later head takes its lanes from the routes. A
+head whose 24 hours end before a read works is announced only to lanes that
+registered for it in time. A rollout whose recipients were all told is settled,
+even when the hub stopped before storing that. A lane registration that was not
+yet written when the hub crashed is lost. Which head is ordered onto which node
+is not stored.
 
 On the hub's hosts.toml, pause new orders without pausing reports:
 

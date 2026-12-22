@@ -35,6 +35,7 @@ type hubArtifactRollout struct {
 	observed   time.Time            // hub clock at first observation; expiry is observed + retention
 	delivered  map[string]bool      // lane to told; false is still owed
 	registered map[string]time.Time // lanes that registered inside the window
+	filing     map[string]bool      // owed lanes whose notice is being filed, or was refused
 }
 
 // register records a lane's in-time registration and reports whether it is new.
@@ -295,8 +296,8 @@ func (h *HubServer) deliverArtifactRollouts() {
 	if h.inbox == nil {
 		return
 	}
-	// A rollout's row is stored before its first lane is told, and unread rows
-	// are not written over, so nothing is told until the rows are read.
+	// A lane's notice is filed only after its last head is stored, and unread
+	// rows are not written over, so nothing is told until the rows are read.
 	if !h.artifactLoaded && h.loadArtifactRollouts(h.closeCtx) != nil {
 		return
 	}
@@ -374,10 +375,6 @@ func (h *HubServer) deliverArtifactRollout(key hubArtifactRolloutKey, rollout *h
 			h.markArtifactRolloutLocked(key)
 		}
 		h.mu.Unlock()
-		// The row is stored before any lane is told: a failed write tells nobody.
-		if !h.storeArtifactChanges() {
-			return false
-		}
 		sent := false
 		for _, lane := range slices.Sorted(maps.Keys(rollout.delivered)) {
 			if rollout.delivered[lane] || attempted[lane] {
@@ -389,15 +386,48 @@ func (h *HubServer) deliverArtifactRollout(key hubArtifactRolloutKey, rollout *h
 			}
 			attempted[lane] = true
 			laneKey := hubArtifactLaneKey{key.name, lane}
-			switch h.artifactDeliveryOrder(laneKey, key.head) {
-			case -1:
-				rollout.delivered[lane] = true
+			before, held := h.artifactLatestDelivery[laneKey]
+			marked := rollout.filing[lane]
+			// A lane still marked for the head that is its last head was being
+			// told when the hub stopped, or refused the notice. It is filed
+			// again under the same event id.
+			if !marked || before.head != key.head {
+				switch h.artifactDeliveryOrder(laneKey, key.head) {
+				case -1:
+					h.mu.Lock()
+					rollout.delivered[lane] = true
+					delete(rollout.filing, lane)
+					h.markArtifactRolloutLocked(key)
+					h.mu.Unlock()
+					continue
+				case 0:
+					continue
+				}
+			}
+			// The last head and the mark are stored, in one transaction, before
+			// the lane can read the notice, so a restart needs no evidence from
+			// its inbox. A failed write files nothing.
+			h.mu.Lock()
+			h.setArtifactToldLocked(laneKey, hubArtifactTold{head: key.head, at: now.Truncate(time.Millisecond)})
+			if rollout.filing == nil {
+				rollout.filing = make(map[string]bool)
+			}
+			rollout.filing[lane] = true
+			h.markArtifactRolloutLocked(key)
+			h.markArtifactToldLocked(laneKey)
+			h.mu.Unlock()
+			if !h.storeArtifactChanges() {
 				h.mu.Lock()
-				h.markArtifactRolloutLocked(key)
+				if held {
+					h.setArtifactToldLocked(laneKey, before)
+				} else {
+					delete(h.artifactLatestDelivery, laneKey)
+				}
+				if !marked {
+					delete(rollout.filing, lane)
+				}
 				h.mu.Unlock()
-				continue
-			case 0:
-				continue
+				return false
 			}
 			sent = true
 			id := artifactNoticeID(key, lane)
@@ -409,13 +439,11 @@ func (h *HubServer) deliverArtifactRollout(key hubArtifactRolloutKey, rollout *h
 			}
 			if rollout.delivered[lane] {
 				h.mu.Lock()
-				h.setArtifactToldLocked(laneKey, hubArtifactTold{head: key.head, at: now.Truncate(time.Millisecond)})
+				delete(rollout.filing, lane)
 				h.markArtifactRolloutLocked(key)
-				h.markArtifactToldLocked(laneKey)
 				h.mu.Unlock()
-				// The lane's result and its last head, in one transaction. A
-				// failed write is retried; a crash before it sends the same
-				// event id again, which the relay drops.
+				// A failed write is retried. A stop before it leaves the mark,
+				// and the relay drops the repeat.
 				h.storeArtifactChanges()
 			}
 		}
@@ -440,8 +468,7 @@ func (h *HubServer) enrollArtifactLane(lane string, at time.Time) {
 		return
 	}
 	h.mu.Lock()
-	// Kept for the load: an unread row has no entry below, nor has a head that
-	// is not seen yet.
+	// Kept for the load: an unread row has no entry below.
 	if _, kept := h.artifactEarlyLanes[lane]; !h.artifactLoaded && !kept {
 		if h.artifactEarlyLanes == nil {
 			h.artifactEarlyLanes = make(map[string]time.Time)
@@ -452,11 +479,13 @@ func (h *HubServer) enrollArtifactLane(lane string, at time.Time) {
 	h.mu.Unlock()
 }
 
-// registerArtifactLaneLocked records the lane on every pending rollout whose
-// window was still open at at.
+// registerArtifactLaneLocked records the lane on every pending rollout that was
+// observed by at and whose window was still open then. A head first seen later
+// takes its lanes from the live routes, so a route deleted before that head
+// appeared does not enroll its lane.
 func (h *HubServer) registerArtifactLaneLocked(lane string, at time.Time) {
 	for key, rollout := range h.artifactRollouts {
-		if at.Before(rollout.observed.Add(artifactRolloutRetention)) && rollout.register(lane, at) {
+		if !rollout.observed.After(at) && at.Before(rollout.observed.Add(artifactRolloutRetention)) && rollout.register(lane, at) {
 			h.markArtifactRolloutLocked(key)
 		}
 	}
