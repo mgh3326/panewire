@@ -447,36 +447,116 @@ func (c *handoffkeepRelayClient) listTasks(ctx context.Context, project, state s
 func (c *handoffkeepRelayClient) openWaitTaskIDs(ctx context.Context) (map[int64]struct{}, error) {
 	query := url.Values{}
 	query.Set("open", "true")
-	status, payload, err := c.do(ctx, http.MethodGet, c.endpoint("/v1/waits")+"?"+query.Encode(), nil)
+	response, cancel, err := c.send(ctx, http.MethodGet, c.endpoint("/v1/waits")+"?"+query.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}
-	if status != http.StatusOK {
+	defer cancel()
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
 		return nil, errors.New("handoffkeep rejected the open waits query")
 	}
-	var result struct {
-		Sections []struct {
-			Rows *[]struct {
-				Key    string `json:"key"`
-				TaskID int64  `json:"task_id"`
-			} `json:"rows"`
-		} `json:"sections"`
+	dec := json.NewDecoder(response.Body)
+	if err := expectWaitsDelim(dec, '{'); err != nil {
+		return nil, err
 	}
-	if json.Unmarshal(payload, &result) != nil || result.Sections == nil {
-		return nil, errors.New("handoffkeep returned an unusable open waits list")
-	}
+	seenSections := false
 	ids := make(map[int64]struct{})
-	for _, section := range result.Sections {
-		if section.Rows == nil {
-			return nil, errors.New("handoffkeep returned an unusable open waits section")
+	for dec.More() {
+		field, err := dec.Token()
+		if err != nil {
+			return nil, errWaitsReadUnusable
 		}
-		for _, row := range *section.Rows {
-			if row.TaskID > 0 && (strings.HasPrefix(row.Key, "wait:") || strings.HasPrefix(row.Key, "decision:")) {
-				ids[row.TaskID] = struct{}{}
+		if field != "sections" {
+			if err := skipWaitsValue(dec); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if seenSections {
+			return nil, errWaitsReadUnusable
+		}
+		seenSections = true
+		if err := expectWaitsDelim(dec, '['); err != nil {
+			return nil, err
+		}
+		for dec.More() {
+			if err := scanDispatchWaitsSection(dec, ids); err != nil {
+				return nil, err
+			}
+		}
+		if err := expectWaitsDelim(dec, ']'); err != nil {
+			return nil, err
+		}
+	}
+	if err := expectWaitsDelim(dec, '}'); err != nil || !seenSections {
+		return nil, errWaitsReadUnusable
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errWaitsReadUnusable
+	}
+	return ids, nil
+}
+
+func scanDispatchWaitsSection(dec *json.Decoder, ids map[int64]struct{}) error {
+	if err := expectWaitsDelim(dec, '{'); err != nil {
+		return err
+	}
+	var key string
+	var count, rows int
+	var haveKey, haveCount, haveRows bool
+	sectionIDs := make(map[int64]struct{})
+	for dec.More() {
+		field, err := dec.Token()
+		if err != nil {
+			return errWaitsReadUnusable
+		}
+		switch field {
+		case "key":
+			if err := dec.Decode(&key); err != nil {
+				return errWaitsReadUnusable
+			}
+			haveKey = true
+		case "count":
+			if err := dec.Decode(&count); err != nil || count < 0 {
+				return errWaitsReadUnusable
+			}
+			haveCount = true
+		case "rows":
+			if err := expectWaitsDelim(dec, '['); err != nil {
+				return err
+			}
+			haveRows = true
+			for dec.More() {
+				var row waitsReadRow
+				if err := dec.Decode(&row); err != nil {
+					return errWaitsReadUnusable
+				}
+				rows++
+				if row.TaskID > 0 && (strings.HasPrefix(row.Key, "wait:") || strings.HasPrefix(row.Key, "decision:")) {
+					sectionIDs[row.TaskID] = struct{}{}
+				}
+			}
+			if err := expectWaitsDelim(dec, ']'); err != nil {
+				return err
+			}
+		default:
+			if err := skipWaitsValue(dec); err != nil {
+				return err
 			}
 		}
 	}
-	return ids, nil
+	if err := expectWaitsDelim(dec, '}'); err != nil {
+		return err
+	}
+	if !haveKey || key == "" || !haveCount || !haveRows || key != "idle_started" && count != rows {
+		return errWaitsReadUnusable
+	}
+	for id := range sectionIDs {
+		ids[id] = struct{}{}
+	}
+	return nil
 }
 
 // relayEvent reads the one row with this id, in any delivery state. The

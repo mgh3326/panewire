@@ -1,6 +1,7 @@
 package panewire
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -265,6 +266,13 @@ func TestDrainWakeNoDispatchableTasksOwesNone(t *testing.T) {
 	if state := rig.h.drainWake[t4473Lane]; state == nil || state.pending {
 		t.Fatalf("held backlog state=%+v, want no owed line", state)
 	}
+	stored, err := rig.h.inbox.store.drainWakeOwed(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state := stored[t4473Lane]; state == nil || state.pending {
+		t.Fatalf("stored held-backlog state=%+v, want no phantom obligation", state)
+	}
 }
 
 func TestDrainWakeWaitsReadFailureRetriesOwedLine(t *testing.T) {
@@ -275,6 +283,7 @@ func TestDrainWakeWaitsReadFailureRetriesOwedLine(t *testing.T) {
 		{"500", t4473WaitsServer(http.StatusInternalServerError, `{"error":"boom"}`)},
 		{"404", t4473WaitsServer(http.StatusNotFound, `{"error":"missing"}`)},
 		{"no sections", t4473WaitsServer(0, `{"other":[]}`)},
+		{"incomplete section", t4473WaitsServer(0, `{"sections":[{"key":"needs_operator","count":1,"rows":[]}]}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var failed atomic.Bool
@@ -312,6 +321,33 @@ func TestDrainWakeWaitsReadFailureRetriesOwedLine(t *testing.T) {
 	}
 }
 
+func TestDrainWakeStreamsOversizedWaitsResponse(t *testing.T) {
+	padding := strings.Repeat("x", 1<<20)
+	waits := `{"sections":[{"key":"needs_operator","count":1,"rows":[{"key":"blocks:900","task_id":0,"reason":"` + padding + `"}]}]}`
+	rig, _ := t4473RigWith(t, []t4473Task{{ID: 1, Project: "handoffkeep", State: "backlog"}}, t4473WaitsServer(0, waits))
+	t4473SetInFlight(rig, t4473Lane, 1)
+	t4473Sweep(rig)
+	t4473SetInFlight(rig, t4473Lane, 0)
+	t4473Sweep(rig)
+	if got := t4473Lines(rig); len(got) != 1 || got[0] != "1 backlog, 0 in work: dispatch the next batch" {
+		t.Fatalf("oversized waits response lines=%q, want one", got)
+	}
+}
+
+func TestDrainWakeDeduplicatesTaskAcrossOpenStates(t *testing.T) {
+	rig, _ := t4473Rig(t, []t4473Task{
+		{ID: 1, Project: "handoffkeep", State: "backlog"},
+		{ID: 1, Project: "handoffkeep", State: "unstarted"},
+	})
+	t4473SetInFlight(rig, t4473Lane, 1)
+	t4473Sweep(rig)
+	t4473SetInFlight(rig, t4473Lane, 0)
+	t4473Sweep(rig)
+	if got := t4473Lines(rig); len(got) != 1 || got[0] != "1 backlog, 0 in work: dispatch the next batch" {
+		t.Fatalf("cross-state duplicate lines=%q, want one backlog", got)
+	}
+}
+
 func TestDrainWakeSkipsUnchangedDispatchableBacklog(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "inbox.sqlite3")
 	tasks := []t4473Task{{ID: 1, Project: "handoffkeep", State: "backlog"}, {ID: 2, Project: "handoffkeep", State: "unstarted"}}
@@ -335,6 +371,13 @@ func TestDrainWakeSkipsUnchangedDispatchableBacklog(t *testing.T) {
 	if len(events) != 2 || events[1].Outcome != "skipped" || events[1].Reason != "unchanged_backlog" {
 		t.Fatalf("drain events=%+v, want one sent and one unchanged_backlog", events)
 	}
+	stored, err := rig.h.inbox.store.drainWakeOwed(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state := stored[t4473Lane]; state == nil || state.pending {
+		t.Fatalf("stored unchanged-backlog state=%+v, want no phantom obligation", state)
+	}
 
 	// A task set change at the same count deserves a fresh notice.
 	tasks[0].ID = 3
@@ -348,16 +391,136 @@ func TestDrainWakeSkipsUnchangedDispatchableBacklog(t *testing.T) {
 	}
 }
 
+func TestDrainWakeChangedBacklogDuringCooldownRemainsOwed(t *testing.T) {
+	tasks := []t4473Task{{ID: 1, Project: "handoffkeep", State: "backlog"}}
+	var taskReads, waitsReads atomic.Int64
+	wrap := func(next http.Handler) http.Handler {
+		waits := t4473WaitsServer(0, t4473EmptyWaits)(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/v1/tasks" {
+				taskReads.Add(1)
+			}
+			if r.Method == http.MethodGet && r.URL.Path == "/v1/waits" {
+				waitsReads.Add(1)
+			}
+			waits.ServeHTTP(w, r)
+		})
+	}
+	rig, clock := t4473RigWith(t, tasks, wrap)
+	t4473SetInFlight(rig, t4473Lane, 1)
+	t4473Sweep(rig)
+	t4473SetInFlight(rig, t4473Lane, 0)
+	t4473Sweep(rig)
+	if got := t4473Lines(rig); len(got) != 1 {
+		t.Fatalf("first drain lines=%q, want one", got)
+	}
+	t4473SetInFlight(rig, t4473Lane, 1)
+	t4473Sweep(rig)
+	clock.advance(10 * time.Minute)
+	t4473SetInFlight(rig, t4473Lane, 0)
+	t4473Sweep(rig)
+	if state := rig.h.drainWake[t4473Lane]; state == nil || !state.pending {
+		t.Fatalf("changed backlog during cooldown state=%+v, want owed line", state)
+	}
+	readsAtEdge := taskReads.Load()
+	waitsAtEdge := waitsReads.Load()
+	for range 3 {
+		t4473Sweep(rig)
+	}
+	if taskReads.Load() != readsAtEdge || waitsReads.Load() != waitsAtEdge {
+		t.Fatalf("cooldown swept hk reads: tasks %d→%d, waits %d→%d", readsAtEdge, taskReads.Load(), waitsAtEdge, waitsReads.Load())
+	}
+	clock.advance(40 * time.Minute)
+	tasks[0].ID = 2
+	t4473Sweep(rig)
+	if state := rig.h.drainWake[t4473Lane]; state == nil || !state.pending {
+		t.Fatalf("changed backlog during cooldown state=%+v, want owed line", state)
+	}
+	clock.advance(20 * time.Minute)
+	t4473Sweep(rig)
+	if got := t4473Lines(rig); len(got) != 1 {
+		t.Fatalf("changed backlog at cooldown expiry sent %q, want one", got)
+	}
+}
+
+func TestDrainWakeLateConfirmationUpdatesIDsWithoutClearingNewEdge(t *testing.T) {
+	tasks := []t4473Task{{ID: 1, Project: "handoffkeep", State: "backlog"}}
+	rig, clock := t4473Rig(t, tasks)
+	t4473SetInFlight(rig, t4473Lane, 1)
+	t4473Sweep(rig)
+	t4473SetInFlight(rig, t4473Lane, 0)
+	t4473Sweep(rig)
+	var old hubRelayInjectEvent
+	select {
+	case old = <-rig.agent.relays:
+	default:
+		t.Fatal("first drain line was not queued")
+	}
+	t4473SetInFlight(rig, t4473Lane, 1)
+	t4473Sweep(rig) // busy again before the writer confirms the first line
+	clock.advance(10 * time.Minute)
+	tasks[0].ID = 2
+	t4473SetInFlight(rig, t4473Lane, 0)
+	t4473Sweep(rig) // the new edge is owed but still inside the cooldown
+	if state := rig.h.drainWake[t4473Lane]; state == nil || !state.pending {
+		t.Fatalf("new edge state=%+v, want pending", state)
+	}
+	old.Delivered()
+	clock.advance(time.Hour)
+	t4473Sweep(rig)
+	if got := t4473Lines(rig); len(got) != 1 || got[0] != "1 backlog, 0 in work: dispatch the next batch" {
+		t.Fatalf("late confirmation cleared newer edge; lines=%q", got)
+	}
+	events := t4473DrainEvents(rig)
+	if len(events) != 2 || !strings.Contains(events[1].Detail, "owed_by=edge") {
+		t.Fatalf("late confirmation drain events=%+v, want new edge send", events)
+	}
+}
+
+func TestDrainWakeClearedUnconfirmedCauseDoesNotLeakToNewEdge(t *testing.T) {
+	tasks := []t4473Task{{ID: 1, Project: "handoffkeep", State: "backlog"}}
+	rig, clock := t4473Rig(t, tasks)
+	t4473SetInFlight(rig, t4473Lane, 1)
+	t4473Sweep(rig)
+	t4473SetInFlight(rig, t4473Lane, 0)
+	t4473Sweep(rig)
+	var old hubRelayInjectEvent
+	select {
+	case old = <-rig.agent.relays:
+	default:
+		t.Fatal("first drain line was not queued")
+	}
+	t4473SetInFlight(rig, t4473Lane, 1)
+	t4473Sweep(rig)
+	clock.advance(time.Hour + time.Minute)
+	tasks[0].State = "deployed"
+	t4473SetInFlight(rig, t4473Lane, 0)
+	t4473Sweep(rig)
+	if state := rig.h.drainWake[t4473Lane]; state == nil || state.pending {
+		t.Fatalf("empty backlog state=%+v, want cleared obligation", state)
+	}
+	tasks[0].ID, tasks[0].State = 2, "backlog"
+	t4473SetInFlight(rig, t4473Lane, 1)
+	t4473Sweep(rig)
+	t4473SetInFlight(rig, t4473Lane, 0)
+	t4473Sweep(rig)
+	old.Delivered() // late confirmation from the old, cleared obligation
+	if got := t4473Lines(rig); len(got) != 1 {
+		t.Fatalf("new independent drain lines=%q, want one", got)
+	}
+	events := t4473DrainEvents(rig)
+	if len(events) != 2 || !strings.Contains(events[1].Detail, "owed_by=edge") {
+		t.Fatalf("new independent drain events=%+v, want fresh edge cause", events)
+	}
+}
+
 func TestDrainWakeUnconfirmedLineRepeatsAfterInterval(t *testing.T) {
 	rig, clock := t4473Rig(t, []t4473Task{{ID: 1, Project: "handoffkeep", State: "backlog"}})
 	t4473SetInFlight(rig, t4473Lane, 1)
 	t4473Sweep(rig)
 	t4473SetInFlight(rig, t4473Lane, 0)
 	t4473Sweep(rig) // deliberately leave the line buffered and unconfirmed
-	t4473SetInFlight(rig, t4473Lane, 1)
-	t4473Sweep(rig)
 	clock.advance(time.Hour + time.Minute)
-	t4473SetInFlight(rig, t4473Lane, 0)
 	t4473Sweep(rig)
 	if got := t4473Lines(rig); len(got) != 2 {
 		t.Fatalf("unconfirmed line retries=%q, want two queued copies", got)
@@ -535,6 +698,7 @@ func TestDrainWakeOwedLineSurvivesRestart(t *testing.T) {
 	if got := t4473Lines(rig); len(got) != 1 {
 		t.Fatalf("first drain lines=%q, want one", got)
 	}
+	tasks[0].ID = 3
 	t4473SetInFlight(rig, t4473Lane, 1)
 	t4473Sweep(rig)
 	clock.advance(10 * time.Minute)
@@ -542,6 +706,9 @@ func TestDrainWakeOwedLineSurvivesRestart(t *testing.T) {
 	t4473Sweep(rig)
 	if got := t4473Lines(rig); len(got) != 0 {
 		t.Fatalf("a drain inside the interval sent %q", got)
+	}
+	if state := rig.h.drainWake[t4473Lane]; state == nil || !state.pending {
+		t.Fatalf("changed backlog state=%+v, want owed line before restart", state)
 	}
 	hk := rig.h.handoffkeep
 	if err := rig.h.Close(); err != nil {

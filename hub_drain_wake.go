@@ -24,17 +24,17 @@ const drainWakeTaskLimit = 1000
 // drainWakeLane is one design lane's drain state. Only the lane-stall sweep
 // goroutine touches it, under laneStallMu.
 type drainWakeLane struct {
-	known       bool      // an observation has been taken
-	drained     bool      // the last observation was at or below the threshold
-	pending     bool      // drained since the last written line and still owed one
-	lastSent    time.Time // when the last line was queued; zero before the first
-	unsaved     bool      // the last save of pending or lastSent failed; retried on the next sweep
-	gen         uint64    // generation of the last queued line
-	inflight    uint64    // generation of the queued line not yet confirmed written; 0 when none
-	owedBy      string    // edge, unconfirmed or restored; process memory only
-	unconfirmed bool      // a queued line for this drain has not been confirmed
-	lastIDs     []int64   // sorted dispatchable IDs from the last confirmed line
-	drainedJobs []string  // active jobs at the last observation above threshold
+	known            bool      // an observation has been taken
+	drained          bool      // the last observation was at or below the threshold
+	pending          bool      // drained since the last written line and still owed one
+	lastSent         time.Time // when the last line was queued; zero before the first
+	unsaved          bool      // the last save of pending or lastSent failed; retried on the next sweep
+	gen              uint64    // generation of the last queued line
+	owedBy           string    // edge, unconfirmed or restored; process memory only
+	pendingGen       uint64    // newest queued generation belonging to the current owed drain
+	lastConfirmedGen uint64    // newest generation confirmed by the writer
+	lastIDs          []int64   // sorted dispatchable IDs from the last confirmed line
+	drainedJobs      []string  // active jobs at the last observation above threshold
 }
 
 // drainWakeDelivery is the writer's confirmation that line gen of lane was
@@ -122,15 +122,18 @@ func (h *HubServer) drainWakeSettle(ctx context.Context) {
 		select {
 		case done := <-h.drainWakeDelivered:
 			state := h.drainWake[done.lane]
-			if state == nil || state.inflight != done.gen {
-				// Superseded: the line was dropped, or a newer one is in flight.
+			if state == nil {
 				continue
 			}
-			state.inflight, state.pending = 0, false
-			state.lastIDs = append([]int64(nil), done.ids...)
-			state.owedBy = ""
-			state.unconfirmed = false
-			h.persistDrainWake(ctx, done.lane, state)
+			if done.gen > state.lastConfirmedGen {
+				state.lastConfirmedGen = done.gen
+				state.lastIDs = append([]int64(nil), done.ids...)
+			}
+			if state.pending && state.pendingGen == done.gen {
+				state.pendingGen, state.pending = 0, false
+				state.owedBy = ""
+				h.persistDrainWake(ctx, done.lane, state)
+			}
 		default:
 			settled = true
 		}
@@ -159,10 +162,8 @@ func (h *HubServer) drainWakeLaneStep(ctx context.Context, lane string, state *d
 	interval := h.inbox.policy.Relay.drainWakeInterval
 	inFlight := h.laneActiveJobCount(lane, routes)
 	if inFlight > threshold {
-		if state.inflight != 0 {
-			state.unconfirmed = true
-		}
-		state.known, state.drained, state.pending, state.inflight = true, false, false, 0
+		state.known, state.drained, state.pending, state.pendingGen = true, false, false, 0
+		state.owedBy = ""
 		state.drainedJobs = h.laneActiveJobIDs(lane, routes)
 		return
 	}
@@ -177,6 +178,9 @@ func (h *HubServer) drainWakeLaneStep(ctx context.Context, lane string, state *d
 	if !state.pending {
 		return
 	}
+	if !state.lastSent.IsZero() && now.Sub(state.lastSent) < interval {
+		return
+	}
 	route, agent, routed := h.resolveRelayRoute("lane.event", hubJobEventPayload{OwnerLane: lane})
 	if !routed || route.Sink || route.Pane == "" || agent == nil {
 		// Unrouted: the line stays owed and the next sweep retries.
@@ -189,7 +193,8 @@ func (h *HubServer) drainWakeLaneStep(ctx context.Context, lane string, state *d
 	}
 	if len(backlogIDs) == 0 {
 		// Nothing open for the lane's project: the drain owes no line.
-		state.pending, state.inflight, state.owedBy = false, 0, ""
+		state.pending, state.pendingGen, state.owedBy = false, 0, ""
+		h.persistDrainWake(ctx, lane, state)
 		return
 	}
 	// hk 4631: the heartbeat drops live jobs (its 32-entry cap, its idle
@@ -207,15 +212,13 @@ func (h *HubServer) drainWakeLaneStep(ctx context.Context, lane string, state *d
 		return
 	}
 	if len(state.lastIDs) > 0 && equalInt64s(backlogIDs, state.lastIDs) {
-		state.pending, state.inflight, state.owedBy = false, 0, ""
+		state.pending, state.pendingGen, state.owedBy = false, 0, ""
+		h.persistDrainWake(ctx, lane, state)
 		h.emitFleet(fleetEvent{Kind: "drain_wake", Job: lane, Outcome: "skipped", Reason: "unchanged_backlog", Detail: "lane=" + lane})
 		return
 	}
-	if !state.lastSent.IsZero() && now.Sub(state.lastSent) < interval {
-		return
-	}
 	owedBy := state.owedBy
-	if state.unconfirmed || state.inflight != 0 {
+	if state.pendingGen != 0 && state.lastConfirmedGen < state.pendingGen {
 		owedBy = "unconfirmed"
 	}
 	if owedBy == "" {
@@ -251,7 +254,7 @@ func (h *HubServer) drainWakeLaneStep(ctx context.Context, lane string, state *d
 		return
 	}
 	// Queued, not written: the line stays owed until the writer confirms it.
-	state.inflight = gen
+	state.pendingGen = gen
 	h.emitFleet(fleetEvent{Kind: "drain_wake", Job: lane, Outcome: "sent", Reason: "drained", Detail: fmt.Sprintf("lane=%s backlog=%d in_flight=%d pane=%s owed_by=%s drained_jobs=%s", lane, len(backlogIDs), inFlight, route.Pane, owedBy, strings.Join(state.drainedJobs, ","))})
 }
 
@@ -391,6 +394,14 @@ func (h *HubServer) drainWakeBacklog(ctx context.Context, lane, project string) 
 			ids = append(ids, task.ID)
 		}
 	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	unique := ids[:0]
+	for _, id := range ids {
+		if len(unique) == 0 || unique[len(unique)-1] != id {
+			unique = append(unique, id)
+		}
+	}
+	ids = unique
 	if len(ids) == 0 {
 		return ids, nil
 	}
@@ -404,7 +415,6 @@ func (h *HubServer) drainWakeBacklog(ctx context.Context, lane, project string) 
 			dispatchable = append(dispatchable, id)
 		}
 	}
-	sort.Slice(dispatchable, func(i, j int) bool { return dispatchable[i] < dispatchable[j] })
 	return dispatchable, nil
 }
 
