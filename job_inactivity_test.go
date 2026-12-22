@@ -73,7 +73,7 @@ func TestStallSafetyActiveJobExamination(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if job, ok := rig.q.jobForPane(ctx, "workspace:pane-1"); !ok {
+			if job, ok, _ := rig.q.jobForPane(ctx, "workspace:pane-1"); !ok {
 				t.Fatal("fixture job not found")
 			} else if _, _, err := m.signalled(ctx, job); err != nil {
 				t.Fatalf("watcher journal: %v", err)

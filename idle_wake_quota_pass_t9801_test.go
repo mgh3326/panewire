@@ -363,12 +363,12 @@ func TestT9801T6StallActionSharesQuotaLockWithoutHoldingDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	job, ok := q.jobForPane(t.Context(), quotaPassPane1)
+	job, ok, _ := q.jobForPane(t.Context(), quotaPassPane1)
 	if !ok {
 		t.Fatal("missing fixture job")
 	}
 	lookup := make(chan struct{})
-	m.lookup = func(context.Context, string) (HubActiveJob, bool) { close(lookup); return job, true }
+	m.lookup = func(context.Context, string) (HubActiveJob, bool, error) { close(lookup); return job, true, nil }
 	m.signalled = func(context.Context, HubActiveJob) (string, bool, error) { return "test-attempt", false, nil }
 	m.escalated = func(context.Context, HubActiveJob) (bool, error) { return false, nil }
 	exam := stallSafetyExamination{job: jobID, pane: quotaPassPane1, attempt: "test-attempt", since: rig.now.UnixMilli()}
