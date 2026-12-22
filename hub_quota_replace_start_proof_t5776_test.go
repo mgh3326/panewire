@@ -127,7 +127,9 @@ func TestQuotaReplaceWindow1StaleSnapshotOfAParkedSuccessorGetsNoPointer(t *test
 	f.paneClosed = true
 	app := f.spawnApp(t)
 	done := make(chan bool, 1)
-	go func() { done <- f.hub.finishQuotaReplacement(t.Context(), app, sent, f.job, nil) }()
+	go func() {
+		done <- (f.hub.finishQuotaReplacement(t.Context(), app, sent, f.job, nil, false) == quotaPointerWritten)
+	}()
 	f.expectNoNodeCommand(t, done, "window 1")
 	f.requireRecordUntouched(t)
 }
@@ -143,7 +145,9 @@ func TestQuotaReplaceWindow1RefusalDuringThePaneProbeGetsNoPointer(t *testing.T)
 	f.paneClosed = true
 	app := f.spawnApp(t)
 	done := make(chan bool, 1)
-	go func() { done <- f.hub.finishQuotaReplacement(t.Context(), app, sent, f.job, nil) }()
+	go func() {
+		done <- (f.hub.finishQuotaReplacement(t.Context(), app, sent, f.job, nil, false) == quotaPointerWritten)
+	}()
 	probe := nodeCommandRead(t, f.node) // the proof held: the finalizer is at the pane probe
 	f.refuseBeforeClaim(t, sent)
 	roleReplyPanes(t, f.node, probe, []nodeAgentRow{}, true)

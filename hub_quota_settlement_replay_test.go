@@ -1,0 +1,607 @@
+package panewire
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/panewire/internal/fleet"
+)
+
+func TestQuotaSettlementRestartsAfterConfirmedMark(t *testing.T) {
+	const job, next = "mwr-9740-restart-p1", "mwr-9740-restart-p1-q1"
+	f := newQuotaReplaceFixture(t, "reviewer", job)
+	t9656SaveAssignment(t, f.hub, job, "machine-a", 2)
+	repair := breakQuotaAssignmentAfterMark(t, f, next)
+	restartPoolActionHub(t, f)
+	if f.hub.jobs[job] != nil {
+		t.Fatal("restart restored the predecessor before replay")
+	}
+	repair()
+	// The quota pass must still replay confirmed rows if hk setup fails.
+	f.hub.spawnNewApp = func(io.Writer, io.Writer) (*fleet.App, error) {
+		return nil, errors.New("hk unavailable")
+	}
+	f.hub.reconcileQuotaReplacements(t.Context())
+	assertQuotaSettlementFinished(t, f, 2)
+}
+
+func breakQuotaAssignmentAfterMark(t *testing.T, f *quotaReplaceFixture, next string) func() {
+	t.Helper()
+	t9640PlaceSuccessor(t, f, f.job, next, t9640Placed)
+	done := make(chan int, 1)
+	go func() { done <- f.hub.reconcileQuotaReplacements(t.Context()) }()
+	roleReplyPanes(t, f.node, nodeCommandRead(t, f.node), []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, true)
+	command := nodeCommandRead(t, f.node)
+	var args nodeJobMarkLostArgs
+	want := fleet.QuotaStopEndReason("claude", time.Time{}, "replaced_by", next)
+	if err := json.Unmarshal(command["args"], &args); err != nil || args.EndReason != want {
+		t.Fatalf("mark reason = %q, err=%v, want %q", args.EndReason, err, want)
+	}
+	f.jobs.mu.Lock()
+	f.jobs.records[f.job]["state"], f.jobs.records[f.job]["end_reason"] = "lost", args.EndReason
+	f.jobs.mu.Unlock()
+	repair := t9640BreakAssignment(t, f.hub, f.job)
+	nodeCommandReplyTo(t, f.node, command, map[string]any{"result": map[string]any{"outcome": nodeJobMarkLostLost}})
+	select {
+	case got := <-done:
+		if got != 1 {
+			t.Fatalf("wrote %d pointers, want 1", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("quota reconcile did not finish")
+	}
+	return repair
+}
+
+func saveTestQuotaSettlement(t *testing.T, h *HubServer, job, node string, epoch uint64, confirmed bool) quotaSettlement {
+	t.Helper()
+	next := job + "-q1"
+	row, err := h.inbox.store.saveQuotaSettlement(t.Context(), quotaSettlement{
+		quotaSettlementKey: quotaSettlementKey{Job: job, Node: node, Epoch: epoch},
+		Successor:          next, SuccessorRequest: next + "-request",
+		EndReason: fleet.QuotaStopEndReason("claude", time.Time{}, "replaced_by", next),
+		Data:      quotaSettlementData{Label: job, Owner: "parent"},
+	}, h.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if confirmed {
+		ok, err := h.inbox.store.confirmQuotaSettlement(t.Context(), row.quotaSettlementKey, row.SuccessorRequest)
+		if err != nil || !ok {
+			t.Fatalf("confirm settlement: matched=%v err=%v", ok, err)
+		}
+		row.Confirmed = true
+	}
+	return row
+}
+
+func quotaSettlementRows(t *testing.T, h *HubServer) []quotaSettlement {
+	t.Helper()
+	rows, err := h.inbox.store.dueQuotaSettlements(t.Context(), 100, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+// Fill a valid assignment so adding Ended and Lost exceeds the write limit.
+func makeQuotaAssignmentEndFail(t *testing.T, h *HubServer, job string, epoch uint64) func() {
+	t.Helper()
+	assignment := hubOwnerAssignment{Job: job, Node: "machine-a", Epoch: epoch, Fenced: []string{"z"}}
+	body, err := json.Marshal(assignment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range (hubOwnerAssignmentMaxBytes - len(body)) / len(`,"z"`) {
+		assignment.Fenced = append(assignment.Fenced, "z")
+	}
+	if err := h.saveOwnerAssignment(assignment, false); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		assignment.Fenced = []string{"z"}
+		if err := h.saveOwnerAssignment(assignment, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func assertQuotaSettlementFinished(t *testing.T, f *quotaReplaceFixture, epoch uint64) {
+	t.Helper()
+	t9640AssertEnded(t, f.hub, f.job)
+	t9656AssertAssignment(t, f.hub, f.job, "machine-a", epoch, true)
+	if rows := quotaSettlementRows(t, f.hub); len(rows) != 0 {
+		t.Fatalf("finished quota settlements still stored: %+v", rows)
+	}
+}
+
+func TestQuotaSettlementRestartsAfterPaneClose(t *testing.T) {
+	const job, next = "mwr-9740-before-pointer-p1", "mwr-9740-before-pointer-p1-q1"
+	f := newQuotaReplaceFixture(t, "reviewer", job)
+	t9656SaveAssignment(t, f.hub, job, "machine-a", 2)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.hub.replaceQuotaStopped(ctx, "machine-a", quotaStopEvent(job, "claude"))
+	}()
+	roleReplyPanes(t, f.node, nodeCommandRead(t, f.node), []nodeAgentRow{{PaneID: roleHeldPane, Name: job, AgentStatus: "idle", Cwd: "/work/project.checkout"}}, true)
+	capture := nodeCommandRead(t, f.node)
+	rows := quotaSettlementRows(t, f.hub)
+	want := fleet.QuotaStopEndReason("claude", time.Time{}, "replaced_by", next)
+	if len(rows) != 1 || rows[0].Confirmed || rows[0].Job != job || rows[0].Node != "machine-a" || rows[0].Epoch != 2 ||
+		rows[0].Successor != next || rows[0].EndReason != want || rows[0].Data != (quotaSettlementData{Label: job, Owner: "parent", SpawnRequest: f.holder.Request.RequestID}) {
+		t.Fatalf("before pane close, stored settlements = %+v", rows)
+	}
+	nodeCommandReplyTo(t, f.node, capture, map[string]any{"result": map[string]any{"outcome": nodeCaptureScreen, "saved": "/jobs/" + job + "/pane-screen.txt"}})
+	nodeCommandReplyTo(t, f.node, nodeCommandRead(t, f.node), map[string]any{"result": map[string]any{"outcome": nodePaneClosed}})
+	eventually(t, 2*time.Second, "the successor claim before the pointer", func() bool {
+		return len(spawnOperations(t, f.hub, next)) == 1
+	})
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("replacement did not stop at the restart")
+	}
+	restartPoolActionHub(t, f)
+	if f.hub.jobs[job] != nil {
+		t.Fatal("restart has a predecessor record")
+	}
+	task, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+	if err != nil || task.Request.RequestID != rows[0].SuccessorRequest {
+		t.Fatalf("successor claim = %+v, err=%v", task, err)
+	}
+	if _, err := f.hub.inbox.store.completeSpawn(t.Context(), task, t9640Placed, f.hub.now()); err != nil {
+		t.Fatal(err)
+	}
+	wrote := make(chan int, 1)
+	go func() { wrote <- f.hub.reconcileQuotaReplacements(t.Context()) }()
+	roleReplyPanes(t, f.node, nodeCommandRead(t, f.node), []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, true)
+	mark := nodeCommandRead(t, f.node)
+	f.jobs.mu.Lock()
+	f.jobs.records[job]["state"], f.jobs.records[job]["end_reason"] = "lost", want
+	f.jobs.mu.Unlock()
+	nodeCommandReplyTo(t, f.node, mark, map[string]any{"result": map[string]any{"outcome": nodeJobMarkLostLost}})
+	select {
+	case got := <-wrote:
+		if got != 1 {
+			t.Fatalf("wrote %d pointers, want 1", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("quota reconcile did not finish")
+	}
+	assertQuotaSettlementFinished(t, f, 2)
+}
+
+func TestQuotaSettlementRestartsWithUnconfirmedMark(t *testing.T) {
+	for _, successor := range []string{"failed", "removed"} {
+		t.Run(successor, func(t *testing.T) {
+			const job, next = "mwr-9740-lost-reply-p1", "mwr-9740-lost-reply-p1-q1"
+			f := newQuotaReplaceFixture(t, "reviewer", job)
+			t9656SaveAssignment(t, f.hub, job, "machine-a", 2)
+			t9640PlaceSuccessor(t, f, job, next, t9640Placed)
+			wrote := make(chan int, 1)
+			go func() { wrote <- f.hub.reconcileQuotaReplacements(t.Context()) }()
+			roleReplyPanes(t, f.node, nodeCommandRead(t, f.node), []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, true)
+			mark := nodeCommandRead(t, f.node)
+			f.jobs.mu.Lock()
+			f.jobs.records[job]["state"] = "lost"
+			f.jobs.records[job]["end_reason"] = fleet.QuotaStopEndReason("claude", time.Time{}, "replaced_by", next)
+			f.jobs.failGets = 10
+			f.jobs.mu.Unlock()
+			nodeCommandReplyTo(t, f.node, mark, map[string]any{"error": "mark_lost_failed"})
+			select {
+			case got := <-wrote:
+				if got != 0 {
+					t.Fatalf("wrote %d pointers after lost reply, want 0", got)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("quota reconcile did not finish")
+			}
+			restartPoolActionHub(t, f)
+			if f.hub.jobs[job] != nil {
+				t.Fatal("restart has a predecessor record")
+			}
+			store := f.hub.inbox.store
+			query := `UPDATE spawn_operations SET status='failed' WHERE job=?`
+			if successor == "removed" {
+				query = `UPDATE spawn_operations SET replaced_from=NULL WHERE job=?`
+			}
+			if _, err := store.db.ExecContext(t.Context(), store.q(query), next); err != nil {
+				t.Fatal(err)
+			}
+			f.hub.reconcileQuotaReplacements(t.Context())
+			if rows := quotaSettlementRows(t, f.hub); len(rows) != 1 || rows[0].Confirmed {
+				t.Fatalf("during hk outage, stored settlements = %+v", rows)
+			}
+			t9656AssertAssignment(t, f.hub, job, "machine-a", 2, false)
+			f.jobs.mu.Lock()
+			f.jobs.failGets = 0
+			f.jobs.mu.Unlock()
+			f.hub.reconcileQuotaReplacements(t.Context())
+			assertQuotaSettlementFinished(t, f, 2)
+		})
+	}
+}
+
+func TestQuotaSettlementSaveFailureKeepsStopUnacknowledged(t *testing.T) {
+	for _, claimed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("successor claimed=%v", claimed), func(t *testing.T) {
+			const job, next = "mwr-9740-save-failure-p1", "mwr-9740-save-failure-p1-q1"
+			f := newQuotaReplaceFixture(t, "reviewer", job)
+			t9656SaveAssignment(t, f.hub, job, "machine-a", 2)
+			if claimed {
+				t9640PlaceSuccessor(t, f, job, next, t9640Placed)
+			}
+			if _, err := f.hub.inbox.store.db.ExecContext(t.Context(), `DROP TABLE quota_settlements`); err != nil {
+				t.Fatal(err)
+			}
+			type result struct{ placed, acked bool }
+			done := make(chan result, 1)
+			go func() {
+				var got result
+				_, got.placed = f.hub.replaceQuotaStoppedAck(t.Context(), "machine-a", quotaStopEvent(job, "claude"), func() { got.acked = true }, nil)
+				done <- got
+			}()
+			roleReplyPanes(t, f.node, nodeCommandRead(t, f.node), []nodeAgentRow{{PaneID: roleHeldPane, Name: job, AgentStatus: "idle", Cwd: "/work/project.checkout"}}, true)
+			// A capture, close or mark command would block waiting for a reply.
+			select {
+			case got := <-done:
+				if got != (result{}) {
+					t.Fatalf("save failure produced %+v", got)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("replacement did not return before touching the pane")
+			}
+			f.jobs.mu.Lock()
+			state := f.jobs.records[job]["state"]
+			f.jobs.mu.Unlock()
+			if state != "spawned" {
+				t.Fatalf("predecessor state = %v, want spawned", state)
+			}
+			t9656AssertAssignment(t, f.hub, job, "machine-a", 2, false)
+		})
+	}
+}
+
+func TestQuotaSettlementReplayDropsMovedOrDifferentlyEndedAssignment(t *testing.T) {
+	for _, state := range []string{"other node", "other epoch", "back to same node", "hk owner moved", "other end", "completed"} {
+		t.Run(state, func(t *testing.T) {
+			const job = "mwr-9740-moved-p1"
+			f := newQuotaReplaceFixture(t, "reviewer", job)
+			h := f.hub
+			t9656SaveAssignment(t, h, job, "machine-a", 1)
+			confirmed := state == "other node" || state == "other epoch" || state == "back to same node"
+			row := saveTestQuotaSettlement(t, h, job, "machine-a", 1, confirmed)
+			restartPoolActionHub(t, f)
+			h = f.hub
+			if h.jobs[job] != nil {
+				t.Fatal("restart has a predecessor record")
+			}
+			node, epoch := row.Node, row.Epoch
+			switch state {
+			case "other node":
+				node, epoch = "machine-b", 2
+			case "other epoch":
+				epoch = 2
+			case "back to same node":
+				t9656SaveAssignment(t, h, job, "machine-b", 2)
+				epoch = 3
+			}
+			t9656SaveAssignment(t, h, job, node, epoch)
+			f.jobs.mu.Lock()
+			record := f.jobs.records[job]
+			switch state {
+			case "hk owner moved":
+				record["owner_node"], record["owner_epoch"] = "machine-a", 2
+			case "other end":
+				record["state"], record["end_reason"] = "lost", row.EndReason+"-different"
+			case "completed":
+				record["state"] = "completed"
+			}
+			f.jobs.mu.Unlock()
+			h.reconcileQuotaReplacements(t.Context())
+			t9656AssertAssignment(t, h, job, node, epoch, false)
+			if jobs := h.ownJobs("parent"); len(jobs) != 0 {
+				t.Fatalf("replay rebuilt a nonmatching predecessor: %+v", jobs)
+			}
+			if rows := quotaSettlementRows(t, h); len(rows) != 0 {
+				t.Fatalf("replay kept a nonmatching row: %+v", rows)
+			}
+		})
+	}
+}
+
+func TestQuotaSettlementExpiresMissingRecordOnHubClock(t *testing.T) {
+	const job = "mwr-9740-expiry-p1"
+	var logs synchronizedBuffer
+	var ms atomic.Int64
+	ms.Store(quotaSettlementStart.UnixMilli())
+	clock := func() time.Time { return time.UnixMilli(ms.Load()) }
+	f := newQuotaReplaceFixtureConfigured(t, "reviewer", job, nil, slog.New(slog.NewTextHandler(&logs, nil)), clock)
+	h := f.hub
+	f.jobs.mu.Lock()
+	delete(f.jobs.records, job)
+	f.jobs.mu.Unlock()
+	saveTestQuotaSettlement(t, h, job, "machine-a", 1, false)
+	ms.Add(quotaSettlementMaxAge.Milliseconds())
+	h.reconcileQuotaReplacements(t.Context())
+	if rows := quotaSettlementRows(t, h); len(rows) != 1 {
+		t.Fatalf("at 7 days stored rows = %+v, want one", rows)
+	}
+	ms.Add(1)
+	h.reconcileQuotaReplacements(t.Context())
+	h.reconcileQuotaReplacements(t.Context())
+	if rows := quotaSettlementRows(t, h); len(rows) != 0 {
+		t.Fatalf("expired settlements = %+v", rows)
+	}
+	if got := strings.Count(logs.String(), "quota-stop predecessor settlement expired"); got != 1 {
+		t.Fatalf("expiry warnings = %d, want one", got)
+	}
+}
+
+func TestQuotaSettlementImplementerUsesDiskGrantAfterRestart(t *testing.T) {
+	testQuotaImplementerLostReply(t, true)
+}
+
+func TestQuotaSettlementReplayKeepsHeartbeatSuccessorAndRole(t *testing.T) {
+	const job, next = "mwr-9740-heartbeat-p1", "mwr-9740-heartbeat-p1-q1"
+	f := newQuotaReplaceFixture(t, "implementer", job)
+	t9656SaveAssignment(t, f.hub, job, "machine-a", 1)
+	store := f.hub.inbox.store
+	request, err := quotaReplacementRequest(f.holder.Request, job, next, "claude", "claude", "implementer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reason := fleet.QuotaStopEndReason("claude", time.Time{}, "handed_over_to", next)
+	row, err := f.hub.saveQuotaClose(t.Context(), quotaSettlementKey{Job: job, Node: "machine-a", Epoch: 1}, f.holder, job, next, request.RequestID, reason)
+	if err != nil || !f.hub.confirmQuotaSettlement(t.Context(), row) {
+		t.Fatalf("save and confirm settlement: %v", err)
+	}
+	if err := store.releaseCompletedSpawnRole(t.Context(), f.holder.Request.RequestID, "42:implementer"); err != nil {
+		t.Fatal(err)
+	}
+	successor, _, err := store.claimSpawnFrom(t.Context(), request, next, "parent", f.hub.now(), job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	placeSuccessor(t, f, next)
+	t9656SaveAssignment(t, f.hub, next, "machine-b", 1)
+	restartPoolActionHub(t, f)
+	h := f.hub
+	if h.jobs[job] != nil {
+		t.Fatal("restart has a predecessor record")
+	}
+	h.observeActiveJobsContext(t.Context(), "machine-b", []HubActiveJob{{JobID: next, AgentLabel: next, Epoch: 1, OwnerLane: "parent"}}, h.now())
+	t9640AssertLive(t, h, next)
+	role := taskRoleOf(t, h, successor.Request.RequestID)
+	if role == "" {
+		t.Fatal("successor has no role before replay")
+	}
+	// Confirmed replay runs even if the successor scan cannot read the store.
+	if _, err := h.inbox.store.db.ExecContext(t.Context(), `ALTER TABLE spawn_operations RENAME TO unavailable_spawn_operations`); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcileQuotaReplacements(t.Context())
+	if _, err := h.inbox.store.db.ExecContext(t.Context(), `ALTER TABLE unavailable_spawn_operations RENAME TO spawn_operations`); err != nil {
+		t.Fatal(err)
+	}
+	assertQuotaSettlementFinished(t, f, 1)
+	t9640AssertLive(t, h, next)
+	if got := taskRoleOf(t, h, successor.Request.RequestID); role != got {
+		t.Fatalf("replay released successor role %q, got %q", role, got)
+	}
+
+	// A retry after the end already reached the registry emits no second event.
+	saveTestQuotaSettlement(t, h, job, "machine-a", 1, true)
+	h.reconcilePoolActions(t.Context())
+	assertQuotaSettlementFinished(t, f, 1)
+}
+
+type slowQuotaSettlementJobs struct {
+	*quotaJobs
+	mu    sync.Mutex
+	delay time.Duration
+	reads []string
+}
+
+func (s *slowQuotaSettlementJobs) Get(ctx context.Context, id string) (map[string]any, error) {
+	if !strings.HasPrefix(id, "pending-9740-") {
+		return s.quotaJobs.Get(ctx, id)
+	}
+	s.mu.Lock()
+	s.reads = append(s.reads, id)
+	delay := s.delay
+	s.mu.Unlock()
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return s.quotaJobs.Get(ctx, id)
+	}
+}
+
+func (s *slowQuotaSettlementJobs) takeReads() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reads := s.reads
+	s.reads = nil
+	return reads
+}
+
+func TestQuotaSettlementPassWritesFirstAndReachesEveryRow(t *testing.T) {
+	const job, next = "mwr-9740-due-p1", "mwr-9740-due-p1-q1"
+	fixed := func() time.Time { return quotaSettlementStart }
+	f := newQuotaReplaceFixtureConfigured(t, "reviewer", job, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), fixed)
+	h := f.hub
+	h.quotaRetryBudget = 70 * time.Millisecond
+	t9656SaveAssignment(t, h, job, "machine-a", 1)
+	t9640PlaceSuccessor(t, f, job, next, t9640Placed)
+	for i := range 60 {
+		saveTestQuotaSettlement(t, h, fmt.Sprintf("pending-9740-%02d", i), "machine-a", 1, false)
+	}
+	slow := &slowQuotaSettlementJobs{quotaJobs: f.jobs, delay: 25 * time.Millisecond}
+	h.spawnNewApp = func(io.Writer, io.Writer) (*fleet.App, error) {
+		return &fleet.App{JobStore: slow, Out: io.Discard, Err: io.Discard}, nil
+	}
+	wrote := make(chan int, 1)
+	go func() { wrote <- h.reconcileQuotaReplacements(t.Context()) }()
+	roleReplyPanes(t, f.node, nodeCommandRead(t, f.node), []nodeAgentRow{{PaneID: "w2:p9", Cwd: "/work/other"}}, true)
+	mark := nodeCommandRead(t, f.node)
+	if reads := slow.takeReads(); len(reads) != 0 {
+		t.Fatalf("pending settlements read before the due pointer: %v", reads)
+	}
+	f.jobs.mu.Lock()
+	f.jobs.records[job]["state"] = "lost"
+	f.jobs.mu.Unlock()
+	start := time.Now()
+	nodeCommandReplyTo(t, f.node, mark, map[string]any{"result": map[string]any{"outcome": nodeJobMarkLostLost}})
+	select {
+	case got := <-wrote:
+		if got != 1 {
+			t.Fatalf("wrote %d pointers, want 1", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("quota reconcile did not finish")
+	}
+	if elapsed := time.Since(start); elapsed > 10*h.quotaRetryBudget {
+		t.Fatalf("settlement reads took %v, budget %v", elapsed, h.quotaRetryBudget)
+	}
+	first := slow.takeReads()
+	// With 25 ms reads and a 70 ms budget, the pass cannot finish three reads.
+	if len(first) == 0 || len(first) > 3 || first[0] != "pending-9740-00" {
+		t.Fatalf("first budgeted reads = %v", first)
+	}
+	h.quotaRetryBudget = time.Second
+	slow.mu.Lock()
+	slow.delay = 0
+	slow.mu.Unlock()
+	seen := map[string]bool{}
+	for _, id := range first {
+		seen[id] = true
+	}
+	for range 3 {
+		h.reconcileQuotaReplacements(t.Context())
+		reads := slow.takeReads()
+		if len(reads) != 50 {
+			t.Fatalf("read %d settlements, want 50", len(reads))
+		}
+		for _, id := range reads {
+			seen[id] = true
+		}
+	}
+	if len(seen) != 60 {
+		t.Fatalf("passes reached %d distinct rows, want 60", len(seen))
+	}
+}
+
+func TestQuotaSettlementCapturesTheExactAssignment(t *testing.T) {
+	for _, test := range []struct {
+		name, residentNode, diskNode string
+		resident, disk, hk, want     uint64
+		diskEnded, unreadable        bool
+	}{
+		{name: "memory only", residentNode: "machine-a", resident: 3, want: 3},
+		{name: "memory and disk agree", residentNode: "machine-a", diskNode: "machine-a", resident: 3, disk: 3, want: 3},
+		{name: "disk only", diskNode: "machine-a", disk: 3, want: 3},
+		{name: "disk already ended", diskNode: "machine-a", disk: 3, diskEnded: true, hk: 3},
+		{name: "disk is unreadable", residentNode: "machine-a", resident: 3, unreadable: true},
+		{name: "disk names another host", residentNode: "machine-a", diskNode: "machine-b", resident: 3, disk: 3},
+		{name: "memory names another host", residentNode: "machine-b", diskNode: "machine-a", resident: 3, disk: 3},
+		{name: "disk names another epoch", residentNode: "machine-a", diskNode: "machine-a", resident: 3, disk: 4},
+		{name: "hk only", hk: 3, want: 3},
+		{name: "holder host only"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const job = "mwr-9740-capture-p1"
+			h := &HubServer{jobs: make(map[string]*hubJobRecord), ownerTransferDir: t.TempDir()}
+			holder := hubSpawnTask{Job: job, Outcome: hubSpawnOutcome{Host: "machine-a"}}
+			if test.resident != 0 {
+				h.jobs[job] = &hubJobRecord{HubActiveJob: HubActiveJob{Epoch: test.resident}, Node: test.residentNode}
+			}
+			if test.disk != 0 {
+				if err := h.saveOwnerAssignment(hubOwnerAssignment{Job: job, Node: test.diskNode, Epoch: test.disk, Ended: test.diskEnded}, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.unreadable {
+				t9640BreakAssignment(t, h, job)
+			}
+			record := map[string]any{}
+			if test.hk != 0 {
+				record["owner_node"], record["owner_epoch"] = "machine-a", test.hk
+			}
+			want := quotaSettlementKey{}
+			if test.want != 0 {
+				want = quotaSettlementKey{Job: job, Node: "machine-a", Epoch: test.want}
+			}
+			if got := h.quotaCloseAssignment(holder, record); got != want {
+				t.Fatalf("captured %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestQuotaSettlementCommittedPointerSaveFailureKeepsStopUnacknowledged(t *testing.T) {
+	const job, next = "mwr-9740-legacy-save-p1", "mwr-9740-legacy-save-p1-q1"
+	f := newQuotaReplaceFixture(t, "reviewer", job)
+	t9656SaveAssignment(t, f.hub, job, "machine-a", 1)
+	t9640Seed(f, job, "machine-a", roleHeldPane)
+	t9640PlaceSuccessor(t, f, job, next, hubSpawnOutcome{RC: 1, Stage: "failed", Host: quotaPlaced})
+	reason := fleet.QuotaStopEndReason("claude", time.Time{}, "replaced_by", next)
+	f.jobs.mu.Lock()
+	f.jobs.records[job]["state"], f.jobs.records[job]["end_reason"] = "lost", reason
+	f.jobs.mu.Unlock()
+	store := f.hub.inbox.store
+	if _, err := store.db.ExecContext(t.Context(), `ALTER TABLE quota_settlements RENAME TO unavailable_quota_settlements`); err != nil {
+		t.Fatal(err)
+	}
+	acked := false
+	f.hub.replaceQuotaStoppedAck(t.Context(), "machine-a", quotaStopEvent(job, "claude"), func() { acked = true }, nil)
+	if acked {
+		t.Fatal("stop was acknowledged while the committed pointer's settlement could not be stored")
+	}
+	if lines := ownerLines(t, f.hub, "quota-giveup:"); len(lines) != 0 {
+		t.Fatalf("committed replacement generated a give-up notice: %v", lines)
+	}
+	if _, err := store.db.ExecContext(t.Context(), `ALTER TABLE unavailable_quota_settlements RENAME TO quota_settlements`); err != nil {
+		t.Fatal(err)
+	}
+	f.hub.replaceQuotaStoppedAck(t.Context(), "machine-a", quotaStopEvent(job, "claude"), func() { acked = true }, nil)
+	if !acked {
+		t.Fatal("the committed replacement was not acknowledged after storage recovered")
+	}
+	assertQuotaSettlementFinished(t, f, 1)
+}
+
+func TestQuotaSettlementLegacyCommittedPointerOutlivesStartProof(t *testing.T) {
+	const job = "mwr-9740-legacy-proof-p1"
+	f := newQuotaReplaceFixture(t, "reviewer", job)
+	t9640Seed(f, job, "machine-a", roleHeldPane)
+	t9656SaveAssignment(t, f.hub, job, "machine-a", 1)
+	successor := f.bindSuccessor(t, f.quotaClaimedSuccessor(t, "accepted"), true)
+	if _, proven := f.hub.quotaStartProof(t.Context(), successor.Request.RequestID); proven {
+		t.Fatal("the successor already has a start proof")
+	}
+	f.jobs.mu.Lock()
+	f.jobs.records[job]["state"] = "lost"
+	f.jobs.records[job]["end_reason"] = fleet.QuotaStopEndReason("claude", time.Time{}, "replaced_by", successor.Job)
+	f.jobs.mu.Unlock()
+	if wrote := f.hub.reconcileQuotaReplacements(t.Context()); wrote != 0 {
+		t.Fatalf("wrote %d pointers, want none", wrote)
+	}
+	assertQuotaSettlementFinished(t, f, 1)
+}

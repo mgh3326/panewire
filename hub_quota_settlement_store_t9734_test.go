@@ -31,7 +31,7 @@ func quotaSave(t *testing.T, s *laneInboxStore, owed quotaSettlement, at time.Ti
 
 func quotaDue(t *testing.T, s *laneInboxStore, limit int) []quotaSettlement {
 	t.Helper()
-	rows, err := s.dueQuotaSettlements(t.Context(), limit)
+	rows, err := s.dueQuotaSettlements(t.Context(), limit, false)
 	if err != nil {
 		t.Fatal(err)
 	}

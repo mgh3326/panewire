@@ -597,118 +597,90 @@ func (h *HubServer) markJobLostSettledLocked(job *hubJobRecord, received time.Ti
 	}
 }
 
-// jobEpochOn is the epoch of job's record on node, 0 when the hub holds none
-// there. A replacement reads it before its close, under the job's pool-action
-// lock, and ends the record only at that epoch.
-func (h *HubServer) jobEpochOn(jobID, node string) uint64 {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if job := h.jobs[jobID]; job != nil && job.Node == node {
-		return job.Epoch
-	}
-	return 0
-}
-
 // hubClosedAssignment is the assignment a hub close ran against.
 type hubClosedAssignment struct {
 	job, node string
 	epoch     uint64
 }
 
-// settleClosedPredecessor ends a replaced job once hk holds it lost. Quota
-// replacement retries a failed end in memory. The caller holds the job's
-// pool-action lock.
-func (h *HubServer) settleClosedPredecessor(jobID, node string, epoch uint64) {
-	closed := hubClosedAssignment{job: jobID, node: node, epoch: epoch}
-	if _, err := h.settlePredecessor(h.closeCtx, closed, nil, nil); err != nil {
-		h.logger.Warn("job assignment end unavailable", "job", jobID)
-		h.keepUnendedPredecessor(closed, "")
-		return
-	}
-	h.mu.Lock()
-	delete(h.unendedPredecessors, closed)
-	h.mu.Unlock()
-}
-
 // settlePredecessor records the hub's end for a close already settled lost
-// in hk. A pool hand-over supplies its durable action data to restore a
-// missing hub record. Its caller keeps the action active on error. Moved
-// assignments are left alone. The caller holds the job's pool-action lock,
-// which also fences changes to its owner assignment.
-func (h *HubServer) settlePredecessor(ctx context.Context, closed hubClosedAssignment, data *poolActionData, record map[string]any) (moved bool, err error) {
+// in hk. Durable action data restores a missing hub record. The caller keeps
+// that data on error. The caller holds the job's pool-action lock, which
+// fences changes to its owner assignment.
+func (h *HubServer) settlePredecessor(ctx context.Context, closed hubClosedAssignment, data poolActionData, record map[string]any, quota bool) (moved bool, err error) {
 	h.mu.Lock()
 	job := h.jobs[closed.job]
 	moved = job != nil && (job.Node != closed.node || job.Epoch != closed.epoch)
 	reassigning := job != nil && job.Reassigning
-	skip := data == nil && (job == nil || job.LostSettled)
 	h.mu.Unlock()
-	if moved || skip {
+	if moved {
 		return moved, nil
 	}
 	if reassigning {
 		return false, errOwnerTransferPending
 	}
-	if data != nil || h.ownerTransferDir != "" {
-		assignment, found, err := h.ownerAssignment(closed.job)
-		if err != nil {
-			return false, err
-		}
-		// endOwnerAssignmentAs also fences this write, but returns nil on
-		// mismatch. Do not take that as permission to end the hub record.
-		if found && (assignment.Node != closed.node || assignment.Epoch != closed.epoch) {
-			return true, nil
-		}
+	assignment, found, err := h.ownerAssignment(closed.job)
+	if err != nil {
+		return false, err
+	}
+	// endOwnerAssignmentAs also fences this write, but returns nil on
+	// mismatch. Do not take that as permission to end the hub record.
+	if found && (assignment.Node != closed.node || assignment.Epoch != closed.epoch) {
+		return true, nil
 	}
 	var transfers []hubOwnerTransfer
 	var ownerLane string
-	if data != nil {
-		var misplacedIntent bool
-		if err := h.walkJobOwnerTransfers(closed.job, func(intent hubOwnerTransfer, path string) bool {
-			expected, err := h.ownerTransferPath(intent)
-			misplacedIntent = err != nil || expected != path
-			transfers = append(transfers, intent)
-			return !misplacedIntent
-		}); err != nil {
-			return false, err
-		}
-		if misplacedIntent {
-			return false, errOwnerTransferPending
-		}
-		if len(transfers) != 0 {
-			if record == nil {
-				// A replayed withdrawal already holds the close proof, but
-				// only a current HK grant can disprove an outstanding CAS.
-				readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				fresh, exists, err := h.readJobRecord(readCtx, closed.job)
-				cancel()
-				if err != nil || !exists {
-					return false, errOwnerTransferPending
-				}
-				record = fresh
-			}
-			owner, _, err := fleet.JobOwnerFromRecord(record)
-			if err != nil {
-				return false, err
-			}
-			grant := fleet.JobOwner{Node: closed.node, Epoch: closed.epoch}
-			if owner.Node != "" && owner != grant {
-				return true, nil
-			}
-			if owner != grant || record["state"] != "lost" || record["end_reason"] != data.EndReason {
+	var misplacedIntent bool
+	if err := h.walkJobOwnerTransfers(closed.job, func(intent hubOwnerTransfer, path string) bool {
+		expected, err := h.ownerTransferPath(intent)
+		misplacedIntent = err != nil || expected != path
+		transfers = append(transfers, intent)
+		return !misplacedIntent
+	}); err != nil {
+		return false, err
+	}
+	if misplacedIntent {
+		return false, errOwnerTransferPending
+	}
+	if len(transfers) != 0 {
+		if record == nil {
+			if quota {
 				return false, errOwnerTransferPending
 			}
-			for _, intent := range transfers {
-				if intent.Epoch > grant.Epoch || intent.Epoch == grant.Epoch && intent.From != grant.Node {
-					return false, errOwnerTransferPending
-				}
+			// A replayed withdrawal already holds the close proof, but
+			// only a current HK grant can disprove an outstanding CAS.
+			readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			fresh, exists, err := h.readJobRecord(readCtx, closed.job)
+			cancel()
+			if err != nil || !exists {
+				return false, errOwnerTransferPending
+			}
+			record = fresh
+		}
+		owner, _, err := fleet.JobOwnerFromRecord(record)
+		if err != nil {
+			return false, err
+		}
+		grant := fleet.JobOwner{Node: closed.node, Epoch: closed.epoch}
+		if owner.Node != "" && owner != grant {
+			return true, nil
+		}
+		if owner != grant || record["state"] != "lost" || record["end_reason"] != data.EndReason {
+			return false, errOwnerTransferPending
+		}
+		for _, intent := range transfers {
+			if intent.Epoch > grant.Epoch || intent.Epoch == grant.Epoch && intent.From != grant.Node {
+				return false, errOwnerTransferPending
 			}
 		}
-		if job == nil {
-			var err error
-			ownerLane, err = h.poolPredecessorOwnerLane(ctx, closed.job, data.SpawnRequest, record)
-			if err != nil {
-				return false, err
-			}
+	}
+	if quota {
+		ownerLane = data.Owner
+	} else if job == nil {
+		var err error
+		ownerLane, err = h.poolPredecessorOwnerLane(ctx, closed.job, data.SpawnRequest, record)
+		if err != nil {
+			return false, err
 		}
 	}
 	if err := h.endOwnerAssignmentAs(closed.job, closed.node, closed.epoch, true); err != nil {
@@ -724,7 +696,7 @@ func (h *HubServer) settlePredecessor(ctx context.Context, closed hubClosedAssig
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	job = h.jobs[closed.job]
-	if job == nil && data != nil {
+	if job == nil {
 		job = &hubJobRecord{
 			HubActiveJob: HubActiveJob{JobID: closed.job, AgentLabel: data.Label, Epoch: closed.epoch, OwnerLane: ownerLane},
 			Node:         closed.node,
@@ -732,57 +704,10 @@ func (h *HubServer) settlePredecessor(ctx context.Context, closed hubClosedAssig
 		}
 		h.jobs[closed.job] = job
 	}
-	if job != nil && !job.LostSettled {
+	if !job.LostSettled {
 		h.markJobLostSettledLocked(job, h.now())
 	}
 	return false, nil
-}
-
-// keepUnendedPredecessor keeps closed for a retry. successor names the pointer
-// hk has yet to show, "" once it is known to hold the end, which a later
-// attempt that could not read hk does not undo.
-func (h *HubServer) keepUnendedPredecessor(closed hubClosedAssignment, successor string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.unendedPredecessors == nil {
-		h.unendedPredecessors = make(map[hubClosedAssignment]string)
-	}
-	if prior, kept := h.unendedPredecessors[closed]; kept && prior == "" {
-		return
-	}
-	h.unendedPredecessors[closed] = successor
-}
-
-// retryClosedPredecessors retries the ends the hub could not finish. An entry
-// whose pointer is unconfirmed needs app to read hk; without one it waits for
-// the quota pass. A job whose lock is held waits for the next pass, as do the
-// unconfirmed entries left once the pass has used its time for hk reads.
-func (h *HubServer) retryClosedPredecessors(ctx context.Context, app *fleet.App) {
-	h.mu.Lock()
-	unended := maps.Clone(h.unendedPredecessors)
-	h.mu.Unlock()
-	budget := h.quotaRetryBudget
-	if budget == 0 {
-		budget = quotaRetryBudget
-	}
-	ctx, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
-	// Map order is random, so later passes reach what this one leaves.
-	for closed, successor := range unended {
-		if successor != "" && (app == nil || ctx.Err() != nil) {
-			continue
-		}
-		unlock, ok := h.poolActionLocks.tryLock(closed.job)
-		if !ok {
-			continue
-		}
-		if successor == "" {
-			h.settleClosedPredecessor(closed.job, closed.node, closed.epoch)
-		} else {
-			h.settleOnPointer(ctx, app, closed, successor)
-		}
-		unlock()
-	}
 }
 
 // releaseEndedJobRole frees the task role of a job the node settled lost. It

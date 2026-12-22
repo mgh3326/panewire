@@ -91,6 +91,13 @@ func (s *laneInboxStore) saveQuotaSettlement(parent context.Context, owed quotaS
 	return stored, nil
 }
 
+// loadQuotaSettlement rereads a due row after its job lock is held.
+func (s *laneInboxStore) loadQuotaSettlement(parent context.Context, key quotaSettlementKey) (quotaSettlement, error) {
+	ctx, cancel := s.op(parent)
+	defer cancel()
+	return scanQuotaSettlement(s.db.QueryRowContext(ctx, s.q(`SELECT `+quotaSettlementColumns+` FROM quota_settlements WHERE job=? AND node=? AND epoch=?`), key.Job, key.Node, key.Epoch).Scan)
+}
+
 // confirmQuotaSettlement records that hk has shown the end of the row that
 // still names successorRequest. It reports whether a row matched; a repeat
 // matches again.
@@ -107,10 +114,14 @@ func (s *laneInboxStore) confirmQuotaSettlement(parent context.Context, key quot
 
 // dueQuotaSettlements lists up to limit rows, least recently updated first, so
 // a row deferred after a failure goes behind the others.
-func (s *laneInboxStore) dueQuotaSettlements(parent context.Context, limit int) ([]quotaSettlement, error) {
+func (s *laneInboxStore) dueQuotaSettlements(parent context.Context, limit int, confirmedOnly bool) ([]quotaSettlement, error) {
 	ctx, cancel := s.op(parent)
 	defer cancel()
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+quotaSettlementColumns+` FROM quota_settlements ORDER BY updated_ms,job,node,epoch LIMIT ?`), limit)
+	query := `SELECT ` + quotaSettlementColumns + ` FROM quota_settlements`
+	if confirmedOnly {
+		query += ` WHERE confirmed=1`
+	}
+	rows, err := s.db.QueryContext(ctx, s.q(query+` ORDER BY updated_ms,job,node,epoch LIMIT ?`), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -126,11 +137,12 @@ func (s *laneInboxStore) dueQuotaSettlements(parent context.Context, limit int) 
 	return out, rows.Err()
 }
 
-// deferQuotaSettlement moves the row's place in the due order to at.
+// deferQuotaSettlement moves a row back in the due order, including when
+// several rows share the same clock tick.
 func (s *laneInboxStore) deferQuotaSettlement(parent context.Context, key quotaSettlementKey, at time.Time) error {
 	ctx, cancel := s.op(parent)
 	defer cancel()
-	_, err := s.db.ExecContext(ctx, s.q(`UPDATE quota_settlements SET updated_ms=? WHERE job=? AND node=? AND epoch=?`), at.UnixMilli(), key.Job, key.Node, key.Epoch)
+	_, err := s.db.ExecContext(ctx, s.q(`UPDATE quota_settlements SET updated_ms=CASE WHEN updated_ms>=? THEN updated_ms+1 ELSE ? END WHERE job=? AND node=? AND epoch=?`), at.UnixMilli(), at.UnixMilli(), key.Job, key.Node, key.Epoch)
 	return err
 }
 

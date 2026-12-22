@@ -199,19 +199,40 @@ func TestPoolHandoverWithdrawnClosedPredecessorSettlesBeforeRefusal_T9656(t *tes
 }
 
 func TestQuotaReplaceImplementerLostReplyContinuesFromCommittedMark_T9656(t *testing.T) {
+	testQuotaImplementerLostReply(t, false)
+}
+
+func testQuotaImplementerLostReply(t *testing.T, restart bool) {
+	t.Helper()
 	for _, state := range []string{"committed", "matching owner", "moved owner", "moved epoch", "other reason", "unreadable"} {
 		t.Run(state, func(t *testing.T) {
 			const job, next = "mwr-9656-p1", "mwr-9656-p1-q1"
 			f := newQuotaReplaceFixture(t, "implementer", job)
 			h := f.hub
+			epoch := uint64(1)
+			if restart {
+				epoch = 3
+			}
+			t9656SaveAssignment(t, h, job, "machine-a", epoch)
+			if restart {
+				restartPoolActionHub(t, f)
+				h = f.hub
+				if h.jobs[job] != nil {
+					t.Fatal("restart has a predecessor record")
+				}
+				h.quotaReplacePoll, h.quotaMarkBackoff = 5*time.Millisecond, time.Millisecond
+				h.mu.Lock()
+				h.nodes["machine-a"].capabilities[hubCapabilityCloseStopSeq] = true
+				h.mu.Unlock()
+			} else {
+				t9640Seed(f, job, "machine-a", roleHeldPane)
+			}
 			committed := state == "committed" || state == "matching owner"
 			if strings.HasPrefix(state, "moved ") {
 				h.quotaWait = 250 * time.Millisecond
 			}
 			routes := loadReportRelayRoutes(h.reportRelayPath)
-			t9640Seed(f, job, "machine-a", roleHeldPane)
 			t9640Seed(f, next, "machine-b", "w9:p1")
-			t9656SaveAssignment(t, h, job, "machine-a", 1)
 			type result struct {
 				job       string
 				ok, acked bool
@@ -237,12 +258,12 @@ func TestQuotaReplaceImplementerLostReplyContinuesFromCommittedMark_T9656(t *tes
 					f.jobs.records[job]["state"] = "lost"
 					f.jobs.records[job]["end_reason"] = args.EndReason
 					if state == "matching owner" || strings.HasPrefix(state, "moved ") {
-						f.jobs.records[job]["owner_node"], f.jobs.records[job]["owner_epoch"] = "machine-a", 1
+						f.jobs.records[job]["owner_node"], f.jobs.records[job]["owner_epoch"] = "machine-a", epoch
 						if state == "moved owner" {
 							f.jobs.records[job]["owner_node"] = "machine-b"
 						}
 						if state == "moved epoch" {
-							f.jobs.records[job]["owner_epoch"] = 2
+							f.jobs.records[job]["owner_epoch"] = epoch + 1
 						}
 					}
 					if state == "other reason" {
@@ -275,9 +296,13 @@ func TestQuotaReplaceImplementerLostReplyContinuesFromCommittedMark_T9656(t *tes
 			}
 			t9640AssertLive(t, h, next)
 			t9656AssertRoutes(t, h, routes)
-			t9656AssertAssignment(t, h, job, "machine-a", 1, committed)
+			t9656AssertAssignment(t, h, job, "machine-a", epoch, committed)
 			if !committed {
-				t9640AssertLive(t, h, job)
+				if !restart {
+					t9640AssertLive(t, h, job)
+				} else if h.jobs[job] != nil {
+					t.Fatal("mismatched proof registered a predecessor")
+				}
 				if ids := spawnOperations(t, h, next); len(ids) != 0 {
 					t.Fatalf("successor claimed without the committed mark: %v", ids)
 				}
