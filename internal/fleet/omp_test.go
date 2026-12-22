@@ -99,8 +99,12 @@ func TestOMPSpawnLaunchAndProof(t *testing.T) {
 		args := strings.Join(c.Args, " ")
 		if strings.HasPrefix(args, "agent start") {
 			starts++
-			if !strings.Contains(args, "--kind omp") || !strings.HasSuffix(args, "-- --model anthropic/claude-opus-5-5:high") || slices.Contains(c.Args, "--no-mcp") {
+			dash := slices.Index(c.Args, "--")
+			if !strings.Contains(args, "--kind omp") || dash < 0 || !slices.Contains(c.Args, "--config") || slices.Contains(c.Args, "--no-mcp") {
 				t.Fatalf("OMP launch argv: %v", c.Args)
+			}
+			if dash+2 >= len(c.Args) || c.Args[dash+1] != "--model" || c.Args[dash+2] != "anthropic/claude-opus-5-5:high" {
+				t.Fatalf("OMP launch argv before --config changed: %v", c.Args)
 			}
 		}
 		if strings.HasPrefix(args, "agent prompt") {
@@ -141,13 +145,148 @@ func TestOMPReviewerLaunchUsesExtendedContextOverlay(t *testing.T) {
 			if err := a.Spawn(context.Background(), s); err != nil {
 				t.Fatal(err)
 			}
-			if config != "extendedContext: true\n" {
+			if config != "extendedContext: true\ncomposer:\n  predictions: false\n" {
 				t.Fatalf("%s config overlay = %q", role, config)
 			}
 			if _, err := os.Stat(configPath); !os.IsNotExist(err) {
 				t.Fatalf("%s config overlay still exists after launch: %v", role, err)
 			}
 		})
+	}
+}
+
+func TestOMPLaunchConfigOverlayTable(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		omp          bool
+		role         string
+		purpose      string
+		authorFamily string
+		want         string
+	}{
+		{
+			name:         "omp reviewer not director",
+			omp:          true,
+			role:         "reviewer",
+			authorFamily: "openai",
+			want:         "extendedContext: true\ncomposer:\n  predictions: false\n",
+		},
+		{
+			name: "omp implementer not director",
+			omp:  true,
+			role: "implementer",
+			want: "composer:\n  predictions: false\n",
+		},
+		{
+			name:         "omp director reviewer",
+			omp:          true,
+			role:         "reviewer",
+			purpose:      "director",
+			authorFamily: "openai",
+			want:         "extendedContext: true\n",
+		},
+		{
+			name:    "omp director implementer",
+			omp:     true,
+			role:    "implementer",
+			purpose: "director",
+			want:    "",
+		},
+		{
+			name: "claude implementer",
+			omp:  false,
+			role: "implementer",
+			want: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var a *App
+			var s Spawn
+			var fr *fakeRunner
+			if tc.omp {
+				a, s, fr = ompSpawnFixture(t)
+			} else {
+				a, s, fr = claudeSpawnFixture(t)
+			}
+			s.Role = tc.role
+			s.Purpose = tc.purpose
+			s.AuthorFamily = tc.authorFamily
+			base := fr.Do
+			var startArgs []string
+			var configPath, config string
+			fr.Do = func(c Command) Result {
+				if c.Name == "herdr" && strings.HasPrefix(strings.Join(c.Args, " "), "agent start") {
+					startArgs = slices.Clone(c.Args)
+					configPath = ""
+					for i, arg := range c.Args {
+						if arg != "--config" {
+							continue
+						}
+						if i+1 >= len(c.Args) {
+							t.Fatalf("agent start --config has no path: %v", c.Args)
+						}
+						configPath = c.Args[i+1]
+						contents, err := os.ReadFile(configPath)
+						if err != nil {
+							t.Fatalf("read config overlay: %v", err)
+						}
+						config = string(contents)
+					}
+				}
+				return base(c)
+			}
+			if err := a.Spawn(context.Background(), s); err != nil {
+				t.Fatal(err)
+			}
+			if len(startArgs) == 0 {
+				t.Fatal("no herdr agent start call")
+			}
+			configCount := 0
+			for _, arg := range startArgs {
+				if arg == "--config" {
+					configCount++
+				}
+			}
+			if tc.want == "" {
+				if configCount != 0 {
+					t.Fatalf("want no --config, got %v", startArgs)
+				}
+			} else {
+				if configCount != 1 {
+					t.Fatalf("want exactly one --config, got %d in %v", configCount, startArgs)
+				}
+				if config != tc.want {
+					t.Fatalf("config overlay = %q, want %q", config, tc.want)
+				}
+				if _, err := os.Stat(configPath); !os.IsNotExist(err) {
+					t.Fatalf("config overlay still exists after launch: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestOMPLaunchConfigOverlayRemovedWhenAgentStartFails(t *testing.T) {
+	a, s, fr := ompSpawnFixture(t)
+	base := fr.Do
+	var configPath string
+	fr.Do = func(c Command) Result {
+		if strings.HasPrefix(strings.Join(c.Args, " "), "agent start") {
+			if i := slices.Index(c.Args, "--config"); i >= 0 && i+1 < len(c.Args) {
+				configPath = c.Args[i+1]
+			}
+			return Result{Code: 1, Err: "agent start failed: fixture"}
+		}
+		return base(c)
+	}
+	if err := a.Spawn(context.Background(), s); err == nil {
+		t.Fatal("failed agent start launched a pane")
+	}
+	if configPath == "" {
+		t.Fatal("launch had no config overlay")
+	}
+	if _, err := os.Stat(configPath); !os.IsNotExist(err) {
+		t.Fatalf("config overlay still exists after failed agent start: %v", err)
 	}
 }
 
