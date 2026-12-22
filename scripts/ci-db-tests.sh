@@ -13,7 +13,7 @@ case "${1:-}" in
 esac
 
 cd "$(dirname "$0")/.."
-if ! output=$(go test -count=1 -v -run '^TestDBTestsPrintBackendPattern$' ci_db_tests_discovery_test.go); then
+if ! output=$(go test -p 2 -count=1 -v -run '^TestDBTestsPrintBackendPattern$' ci_db_tests_discovery_test.go); then
 	printf '%s\n' "$output" >&2
 	exit 1
 fi
