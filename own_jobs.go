@@ -149,6 +149,18 @@ type hubJobReapResult struct {
 	Released []string `json:"released,omitempty"`
 }
 
+// recordJobReaped is what the hub records once job.reap closed job's pane or
+// found it gone: the job's pane is gone, and the lane rows on the pane the node
+// named are released. It returns the released lanes.
+func (h *HubServer) recordJobReaped(node, job, pane string, commandStart time.Time) []string {
+	// The reap is the recorded end of this job's pane (relay_route_pane.go).
+	h.markJobPaneGone(node, job)
+	if pane == "" {
+		return nil
+	}
+	return h.releasePaneLanes(node, pane, commandStart)
+}
+
 // handleJobReap answers POST /v1/jobs/reap. The hub authorizes the caller's
 // lane, checks that the job's owner lane is that lane, and forwards the close
 // to the node the job runs on; the node re-checks the job's own ledger and
@@ -221,11 +233,7 @@ func (h *HubServer) handleJobReap(writer http.ResponseWriter, request *http.Requ
 	answer := hubJobReapResult{Lane: body.Lane, Job: body.Job, Machine: node, Pane: reaped.Pane, Outcome: reaped.Outcome}
 	switch reaped.Outcome {
 	case nodeJobReapClosed, nodeJobReapPaneGone:
-		// The reap is the recorded end of this job's pane (relay_route_pane.go).
-		h.markJobPaneGone(node, body.Job)
-		if reaped.Pane != "" {
-			answer.Released = h.releasePaneLanes(node, reaped.Pane, commandStart)
-		}
+		answer.Released = h.recordJobReaped(node, body.Job, reaped.Pane, commandStart)
 		h.logger.Info("job reaped", "client", caller.id, "lane", body.Lane, "job", body.Job, "machine", node, "pane", answer.Pane, "outcome", reaped.Outcome, "released", answer.Released)
 		writeJSON(writer, http.StatusOK, answer)
 	default:
