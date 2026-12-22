@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -139,6 +140,72 @@ func TestLaneInboxStoreMySQLRerunAfterAStoppedMigrationIsANoOp(t *testing.T) {
 	}
 	if n := countRows(t, second.db, `SELECT count(*) FROM supersede_fence`); n != 1 {
 		t.Fatalf("supersede_fence rows = %d, want 1", n)
+	}
+}
+
+// A stop cohort above TEXT's 65,535 bytes saves and pins. The migration that
+// widens the column runs on a database that still has TEXT, and its guard then
+// keeps a repeated pass from changing anything.
+func TestLaneInboxStoreMySQLMigrationWidensStopCheckpoint(t *testing.T) {
+	config, _ := hubMySQLTestDatabase(t)
+	s, err := openLaneInboxStoreMySQLConfig(context.Background(), config.Clone())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	remigrate := func() {
+		t.Helper()
+		if _, err := s.db.Exec(`DELETE FROM panewire_schema_migrations WHERE version='0058_hub_stop_checkpoint_cohort_mediumtext'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := migrateHubMySQL(context.Background(), s.db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const column = `SELECT count(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='hub_stop_checkpoints' AND column_name='cohort' AND data_type=? AND is_nullable='NO'`
+	if _, err := s.db.Exec(`ALTER TABLE hub_stop_checkpoints MODIFY cohort TEXT NOT NULL`); err != nil {
+		t.Fatal(err)
+	}
+	remigrate()
+	if n := countRows(t, s.db, column, "mediumtext"); n != 1 {
+		t.Fatalf("mediumtext cohort columns = %d, want 1", n)
+	}
+	before := hubMySQLSchemaState(t, s)
+	remigrate()
+	strip := func(lines []string) []string {
+		return slices.DeleteFunc(lines, func(l string) bool { return strings.HasPrefix(l, "migration ") })
+	}
+	if before, after := strip(before), strip(hubMySQLSchemaState(t, s)); !slices.Equal(before, after) {
+		t.Fatalf("second migration pass changed the schema:\nbefore %v\nafter  %v", before, after)
+	}
+
+	now := time.Now().UTC()
+	h := &HubServer{inbox: &hubInbox{store: s}, now: func() time.Time { return now }, staleAfter: time.Minute, nodes: map[string]*hubNodeRecord{}}
+	if err := h.loadStopNodes(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	const operation = "0123456789abcdef"
+	if err := h.captureDeployInstance(t.Context(), operation); err != nil {
+		t.Fatal(err)
+	}
+	var machines []string
+	for i := range 1000 {
+		machine := fmt.Sprintf("%063d", i)
+		machines = append(machines, machine)
+		h.nodes[machine] = &hubNodeRecord{state: "connected", connectedEnd: now, lastPing: now}
+	}
+	if err := h.saveStopNodes(); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, s.db, `SELECT LENGTH(cohort) FROM hub_stop_checkpoints`); n <= 65535 {
+		t.Fatalf("stored cohort = %d bytes, want above 65535", n)
+	}
+	if err := s.pinDeployCheckpoint(t.Context(), operation); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.readDeployCheckpoint(t.Context(), s.db, operation)
+	if err != nil || !slices.Equal(got, machines) {
+		t.Fatalf("read back %d machines, want %d, error=%v", len(got), len(machines), err)
 	}
 }
 
