@@ -362,8 +362,7 @@ func TestArtifactLaneResultAndLastHeadShareOneTransaction(t *testing.T) {
 		t.Fatalf("the lane's result was stored without its last head: told %q, rows %q", h.told(), rows)
 	}
 	t9735Exec(t, db, `DROP TRIGGER fail_told`)
-	// The retry runs from the pass startArtifactPass chooses, with no rollout
-	// left pending.
+	// The retry runs from the pass startArtifactPass chooses.
 	h.startArtifactPass(false)
 	eventually(t, 5*time.Second, "both rows are stored", func() bool {
 		rows := t9735Rows(t, db)
@@ -371,6 +370,71 @@ func TestArtifactLaneResultAndLastHeadShareOneTransaction(t *testing.T) {
 	})
 	if got := h.told(); got != t9735Event("a", "alpha-design") {
 		t.Fatalf("told %q, want one notice", got)
+	}
+}
+
+// The write that settles a rollout fails with no rollout left to deliver. A
+// later pass still makes it.
+func TestArtifactSettlementIsStoredByALaterPass(t *testing.T) {
+	clock := time.Now().UTC()
+	h := t9735Start(t, filepath.Join(t.TempDir(), "hub.sqlite3"), &clock, "alpha-design")
+	db := h.inbox.store.db
+	t9735Exec(t, db, `CREATE TRIGGER fail_settle BEFORE INSERT ON artifact_rollouts WHEN NEW.settled=1 BEGIN SELECT RAISE(ABORT, 'fixture'); END`)
+	h.observe(t9735Installed("a", "0", clock))
+	h.pass()
+	if rows := t9735Rows(t, db); h.pending("a") || len(rows) != 2 || !strings.Contains(rows[0], `settled=0`) {
+		t.Fatalf("pending %v, rows %q; want a settled rollout whose row is unwritten", h.pending("a"), rows)
+	}
+	t9735Exec(t, db, `DROP TRIGGER fail_settle`)
+	h.startArtifactPass(false)
+	eventually(t, 5*time.Second, "the settlement is stored", func() bool {
+		return strings.Contains(t9735Rows(t, db)[0], `settled=1`)
+	})
+}
+
+// A hub that dies between telling a lane and storing the result leaves the lane
+// owed, so the next one sends the same event id. The relay files it once and
+// answers with the item it holds, which counts as told.
+func TestArtifactNoticeToldAgainAfterACrashIsOneInboxItem(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.sqlite3")
+	clock := time.Now().UTC()
+	filed := func(h *t9735Hub) string {
+		t.Helper()
+		var count int
+		var keys string
+		if err := h.inbox.store.db.QueryRowContext(t.Context(), `SELECT COUNT(*), COALESCE(GROUP_CONCAT(event_key), '') FROM lane_inbox WHERE lane='alpha-design'`).Scan(&count, &keys); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 || !strings.Contains(keys, t9735Event("a", "alpha-design")) {
+			t.Fatalf("inbox holds %d items (%q), want the one notice", count, keys)
+		}
+		return keys
+	}
+	old := t9735Start(t, path, &clock, "alpha-design")
+	old.artifactNotify = nil // the real relay
+	t9735Exec(t, old.inbox.store.db, `CREATE TRIGGER fail_told BEFORE INSERT ON artifact_lane_heads BEGIN SELECT RAISE(ABORT, 'fixture'); END`)
+	old.observe(t9735Installed("a", "0", clock))
+	old.pass()
+	first := filed(old)
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	current := t9735Open(t, path, &clock, "alpha-design")
+	current.artifactNotify = nil
+	db := current.inbox.store.db
+	t9735Exec(t, db, `DROP TRIGGER fail_told`)
+	if err := current.loadArtifactRollouts(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if rows := t9735Rows(t, db); len(rows) != 1 || !strings.Contains(rows[0], `"alpha-design":false`) {
+		t.Fatalf("stored before the second send: %q, want the lane still owed", rows)
+	}
+	current.pass()
+	if second := filed(current); second != first {
+		t.Fatalf("the repeat changed the item: %q then %q", first, second)
+	}
+	if rows := t9735Rows(t, db); len(rows) != 2 || !strings.Contains(rows[0], `settled=1`) || !strings.Contains(rows[0], `"alpha-design":true`) || !strings.HasPrefix(rows[1], "told alpha-design a ") {
+		t.Fatalf("stored after the second send: %q", rows)
 	}
 }
 
@@ -544,7 +608,11 @@ func TestArtifactHeartbeatCompletesWhileStoreIsBlocked(t *testing.T) {
 					t.Fatal(err)
 				}
 				eventually(t, 5*time.Second, "heartbeat "+head+" is handled", func() bool {
-					h.HubServer.mu.Lock()
+					// TryLock: a lock held across the blocked store fails the
+					// wait instead of hanging it.
+					if !h.HubServer.mu.TryLock() {
+						return false
+					}
 					defer h.HubServer.mu.Unlock()
 					reports := h.nodes["machine-a"].artifactReports
 					return len(reports) == 1 && reports[0].InstalledHead == t9735Head(head)
