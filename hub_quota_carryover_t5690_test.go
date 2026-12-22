@@ -375,7 +375,7 @@ func TestStaleResentAnnouncementIsLeftToTheWatcher(t *testing.T) {
 func TestReplacementDropsTheStoppedJobsStartConditions(t *testing.T) {
 	old := quotaHolderRequest("reviewer", "mwr-19-p1")
 	old.StartConditions = []fleet.StartCondition{{Kind: "task_state", TaskID: "42", State: "merged"}}
-	next, err := quotaReplacementRequest(old, "mwr-19-p1", "mwr-19-p1-q1", "claude", "claude", "reviewer")
+	next, err := quotaReplacementRequest(old, "mwr-19-p1", "mwr-19-p1-q1", "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -616,7 +616,7 @@ func TestGiveUpRetriesATransientHkRead(t *testing.T) {
 func TestReplayAfterRestartFinishesAClaimedSuccessor(t *testing.T) {
 	f := newQuotaReplaceFixture(t, "reviewer", "mwr-27-p1")
 	next, _, _ := quotaReplacementJob(f.job)
-	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "claude", "reviewer")
+	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -687,7 +687,7 @@ func (f *quotaReplaceFixture) replaceSendingNothing(t *testing.T, event hubJobEv
 func TestSuccessorNameCollisionIsRefusedWithoutClosingTheTarget(t *testing.T) {
 	f := newQuotaReplaceFixture(t, "reviewer", "mwr-28-p1")
 	next, _, _ := quotaReplacementJob(f.job)
-	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "claude", "reviewer")
+	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -717,7 +717,7 @@ func TestSuccessorNameCollisionIsRefusedWithoutClosingTheTarget(t *testing.T) {
 func TestClaimedSuccessorIsAcknowledgedOnlyOnceItsPointerIsWritten(t *testing.T) {
 	f := newQuotaReplaceFixture(t, "reviewer", "mwr-29-p1")
 	next, _, _ := quotaReplacementJob(f.job)
-	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "claude", "reviewer")
+	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -775,7 +775,7 @@ func TestSpawnOutcomeThatCannotBeReadIsUnknown(t *testing.T) {
 func TestBackfilledLineageIsNotProofOfAReplacement(t *testing.T) {
 	f := newQuotaReplaceFixture(t, "reviewer", "mwr-31-p1")
 	next, _, _ := quotaReplacementJob(f.job)
-	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "claude", "reviewer")
+	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -808,7 +808,7 @@ func TestBackfilledLineageIsNotProofOfAReplacement(t *testing.T) {
 func TestAQueuedSuccessorClaimIsNeverAcknowledgedAsReplaced(t *testing.T) {
 	f := newQuotaReplaceFixture(t, "reviewer", "mwr-32-p1")
 	next, _, _ := quotaReplacementJob(f.job)
-	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "claude", "reviewer")
+	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -830,7 +830,7 @@ func TestAQueuedSuccessorClaimIsNeverAcknowledgedAsReplaced(t *testing.T) {
 func TestReconcilePicksUpAClaimedSuccessorFourMinutesOld(t *testing.T) {
 	f := newQuotaReplaceFixture(t, "reviewer", "mwr-33-p1")
 	next, _, _ := quotaReplacementJob(f.job)
-	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "claude", "reviewer")
+	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -865,7 +865,7 @@ func TestReconcilePicksUpAClaimedSuccessorFourMinutesOld(t *testing.T) {
 func (f *quotaReplaceFixture) quotaClaimedSuccessor(t *testing.T, status string) hubSpawnTask {
 	t.Helper()
 	next, _, _ := quotaReplacementJob(f.job)
-	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "claude", "reviewer")
+	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1124,7 +1124,7 @@ func TestReconcileDoesNotWaitBehindALiveReplacement(t *testing.T) {
 	f.jobs.records[other] = map[string]any{"state": "spawned", "pool": "claude"}
 	f.jobs.mu.Unlock()
 	nextOther, _, _ := quotaReplacementJob(other)
-	request, err := quotaReplacementRequest(holderRequest, other, nextOther, "claude", "claude", "reviewer")
+	request, err := quotaReplacementRequest(holderRequest, other, nextOther, "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}

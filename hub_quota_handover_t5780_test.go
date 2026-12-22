@@ -134,8 +134,7 @@ func TestAnnouncedImplementerScreenStopIsHandedOverThroughTheGuardedPath_t5780(t
 	if action.Data.Kind != poolActionKindHandover || handover == nil || handover.Job != next || handover.Branch != "wk/task" || handover.Submitted {
 		t.Fatalf("row=%+v", action)
 	}
-	// An implementer's pointer, as the requester contract and the legacy
-	// replacement write it (hk 5780 review).
+	// An announced implementer's pointer, as the requester contract reads it.
 	if action.Data.EndReason != "quota_stop pool=claude handed_over_to="+next {
 		t.Fatalf("end_reason=%q", action.Data.EndReason)
 	}

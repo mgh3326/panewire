@@ -33,7 +33,7 @@ func (f *quotaReplaceFixture) claimQuotaSuccessor(t *testing.T, byOwner bool) hu
 	if !ok {
 		t.Fatal("no successor name")
 	}
-	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "claude", "reviewer")
+	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,7 +389,7 @@ func TestQuotaStopClosedPredecessorRow3FollowsTheReplacementChain(t *testing.T) 
 		t.Fatal(err)
 	}
 	q2Job, _, _ := quotaReplacementJob(q1.Job)
-	request, err := quotaReplacementRequest(q1.Request, q1.Job, q2Job, "claude", "claude", "reviewer")
+	request, err := quotaReplacementRequest(q1.Request, q1.Job, q2Job, "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}

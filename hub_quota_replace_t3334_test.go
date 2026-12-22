@@ -96,7 +96,6 @@ type quotaReplaceFixture struct {
 	holder      hubSpawnTask
 	job         string
 	paneStatus  string
-	role        string
 	// stopPool is the pool the relayed job.lost reason names, which carries
 	// the band that stopped. It is the record pool unless a test says
 	// otherwise.
@@ -193,7 +192,7 @@ func newQuotaReplaceFixtureConfigured(t *testing.T, role, job string, mutate fun
 	if err != nil || held.Status != "succeeded" {
 		t.Fatalf("holder %+v %v", held, err)
 	}
-	return &quotaReplaceFixture{hub: hub, relay: fake, node: node, jobs: jobs, destination: destination, holder: held, job: job, paneStatus: "idle", role: role, stopPool: "claude"}
+	return &quotaReplaceFixture{hub: hub, relay: fake, node: node, jobs: jobs, destination: destination, holder: held, job: job, paneStatus: "idle", stopPool: "claude"}
 }
 
 // quotaStopEvent is one relayed job.lost quota stop. Its reason names the
@@ -258,14 +257,6 @@ func (f *quotaReplaceFixture) run(t *testing.T, placed hubSpawnOutcome, nodeComm
 	// The hub closes the old pane (capture, close) before it places anything.
 	serve(nodeCommandRead(t, f.node))
 	serve(nodeCommandRead(t, f.node))
-	served := 3
-	if f.role != "reviewer" && nodeCommands > 3 {
-		// An implementer's record ends (handed_over_to) before the
-		// successor is admitted, because the spawn refuses a task still bound
-		// to a job that is not lost.
-		serve(nodeCommandRead(t, f.node))
-		served++
-	}
 	next, _, _ := quotaReplacementJob(f.job)
 	var successor hubSpawnTask
 	eventually(t, 2*time.Second, "the successor to be claimed", func() bool {
@@ -276,7 +267,7 @@ func (f *quotaReplaceFixture) run(t *testing.T, placed hubSpawnOutcome, nodeComm
 	if _, err := f.hub.inbox.store.completeSpawn(t.Context(), successor, placed, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	for i := served; i < nodeCommands; i++ {
+	for i := 3; i < nodeCommands; i++ {
 		serve(nodeCommandRead(t, f.node))
 	}
 	select {
@@ -418,27 +409,30 @@ func TestQuotaStopReviewerWithNoOtherPoolIsGivenUp(t *testing.T) {
 	}
 }
 
-// A worker the manager handed over is replaced with the same task; its brief
-// names the earlier job's report and branch; its record ends handed_over_to.
-func TestQuotaStopHandedOverWorkerIsReplaced(t *testing.T) {
-	f := newQuotaReplaceFixture(t, "implementer", "pw-task-42")
-	placed := hubSpawnOutcome{RC: 0, Stage: "done", Host: quotaPlaced, Pane: "w9:p1", Profile: "devin-swe2"}
-	result, commands := f.run(t, placed, 4)
-	if !result.ok || result.job != "pw-task-42-q1" {
-		t.Fatalf("replacement=%+v", result)
-	}
-	request := f.successor(t, "pw-task-42-q1")
-	if i := slices.Index(request.Args, "--exclude-pool"); i < 0 || request.Args[i+1] != "claude" {
-		t.Fatalf("the hand-over must exclude the stopped pool: %v", request.Args)
-	}
-	if request.Repository.Worktree != "pw-task-42-checkout" || request.Repository.Checkout.Branch != "wk/task" {
-		t.Fatalf("a worker continues in the same worktree and branch: %+v", request.Repository)
-	}
-	if !strings.HasPrefix(request.Brief, "Review the change") || !strings.Contains(request.Brief, "Continue the earlier job pw-task-42") || !strings.Contains(request.Brief, "pw-task-42/report.md") || !strings.Contains(request.Brief, "wk/task") {
-		t.Fatalf("brief=%q", request.Brief)
-	}
-	if reason := endReasonOf(t, commands[3]); reason != "quota_stop pool=claude handed_over_to=pw-task-42-q1" {
-		t.Fatalf("end_reason=%q", reason)
+// replaceQuotaStopped exercises the reviewer replacement without an announcement.
+func (h *HubServer) replaceQuotaStopped(ctx context.Context, machine string, event hubJobEventPayload) (string, bool) {
+	return h.replaceQuotaStoppedAck(ctx, machine, event, nil, nil)
+}
+
+func TestQuotaStopWithoutAnnouncementRejectsNonReviewerBeforeHK(t *testing.T) {
+	for _, role := range []string{"implementer", "consult"} {
+		t.Run(role, func(t *testing.T) {
+			logs := &syncBuffer{}
+			f := newQuotaReplaceFixtureLogged(t, role, "pw-task-42", nil, logs)
+			node := serveRetiredNode(t, f)
+			f.jobs.afterGet = func(string) { t.Error("read hk for non-reviewer") }
+			acked := false
+			job, ok := f.hub.replaceQuotaStoppedAck(t.Context(), "machine-a", quotaStopEvent(f.job, "claude"), func() { acked = true }, nil)
+			if ok || job != "" || !acked || !strings.Contains(logs.String(), "reason=role") {
+				t.Fatalf("job=%q ok=%t acked=%t logs=%s", job, ok, acked, logs.String())
+			}
+			if commands := node.sent(); len(commands) != 0 {
+				t.Fatalf("node commands=%v", commands)
+			}
+			if jobs := spawnOperations(t, f.hub, f.job+"-q1"); len(jobs) != 0 {
+				t.Fatalf("successor operations=%v", jobs)
+			}
+		})
 	}
 }
 
@@ -457,13 +451,13 @@ func TestQuotaStopRefusesWhatItCannotReplace(t *testing.T) {
 // A pane that is working, not idle, is never replaced or closed: nothing is
 // placed while the old pane could still be doing the work.
 func TestQuotaStopBusyPaneIsNotReplaced(t *testing.T) {
-	f := newQuotaReplaceFixture(t, "implementer", "pw-task-43")
+	f := newQuotaReplaceFixture(t, "reviewer", "mwr-43-p1")
 	f.paneStatus = "working"
 	result, commands := f.run(t, hubSpawnOutcome{}, 1)
 	if result.ok || len(commands) != 1 {
 		t.Fatalf("result=%+v commands=%d", result, len(commands))
 	}
-	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), "pw-task-43-q1"); err == nil {
+	if _, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), "mwr-43-p1-q1"); err == nil {
 		t.Fatal("a successor was placed beside a working pane")
 	}
 }
@@ -510,7 +504,7 @@ func TestQuotaReplaceBudgetFitsTheWatcherGrace(t *testing.T) {
 	}
 	long := quotaHolderRequest("reviewer", "mwr-9-p1")
 	long.DeadlineSeconds = 3600
-	next, err := quotaReplacementRequest(long, "mwr-9-p1", "mwr-9-p1-q1", "claude", "claude", "reviewer")
+	next, err := quotaReplacementRequest(long, "mwr-9-p1", "mwr-9-p1-q1", "claude", "reviewer")
 	if err != nil || time.Duration(next.DeadlineSeconds)*time.Second != quotaReplaceDeadline {
 		t.Fatalf("the successor's spawn deadline is %ds (%v), want %v", next.DeadlineSeconds, err, quotaReplaceDeadline)
 	}
@@ -806,7 +800,7 @@ func TestQuotaStopReplacesAnInheritedReviewerJob(t *testing.T) {
 // (review finding).
 func TestQuotaReplacementIsReconciledAfterAHubRestart(t *testing.T) {
 	f := newQuotaReplaceFixture(t, "reviewer", "mwr-12-p1")
-	request, err := quotaReplacementRequest(f.holder.Request, "mwr-12-p1", "mwr-12-p1-q1", "claude", "claude", "reviewer")
+	request, err := quotaReplacementRequest(f.holder.Request, "mwr-12-p1", "mwr-12-p1-q1", "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}

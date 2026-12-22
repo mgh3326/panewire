@@ -164,31 +164,15 @@ func TestPoolHandoverEndsThePredecessorRecord_T9640(t *testing.T) {
 // (TestWatcherReleasesQuotaWhenTheHubClosedTheHandedOverPane): the node has no
 // final job.lost to send.
 func TestQuotaReplacementEndsThePredecessorRecord_T9640(t *testing.T) {
-	for _, role := range []string{"reviewer", "implementer"} {
-		t.Run(role, func(t *testing.T) {
-			const job, next = "mwr-9640-p1", "mwr-9640-p1-q1"
-			f := newQuotaReplaceFixture(t, role, job)
-			t9640Seed(f, job, "machine-a", roleHeldPane)
-			t9640Seed(f, next, "machine-b", "w9:p1")
-			placed := hubSpawnOutcome{RC: 0, Stage: "done", Host: quotaPlaced, Pane: "w9:p1", Profile: "sonnet"}
-			if result, _ := f.run(t, placed, 4); !result.ok || result.job != next {
-				t.Fatalf("replacement=%+v", result)
-			}
-			t9640AssertEnded(t, f.hub, job)
-			t9640AssertLive(t, f.hub, next)
-			if role != "implementer" {
-				return
-			}
-			successor, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.hub.releaseEndedJobRole(t.Context(), job)
-			if got := taskRoleOf(t, f.hub, successor.Request.RequestID); got != "42:implementer" {
-				t.Fatalf("successor task role=%q, want 42:implementer", got)
-			}
-		})
+	const job, next = "mwr-9640-p1", "mwr-9640-p1-q1"
+	f := newQuotaReplaceFixture(t, "reviewer", job)
+	t9640Seed(f, job, "machine-a", roleHeldPane)
+	t9640Seed(f, next, "machine-b", "w9:p1")
+	if result, _ := f.run(t, t9640Placed, 4); !result.ok || result.job != next {
+		t.Fatalf("replacement=%+v", result)
 	}
+	t9640AssertEnded(t, f.hub, job)
+	t9640AssertLive(t, f.hub, next)
 }
 
 // t9640Placed is a successor that landed.
@@ -198,7 +182,7 @@ var t9640Placed = hubSpawnOutcome{RC: 0, Stage: "done", Host: quotaPlaced, Pane:
 // writing the replacement pointer.
 func t9640PlaceSuccessor(t *testing.T, f *quotaReplaceFixture, job, next string, outcome hubSpawnOutcome) {
 	t.Helper()
-	request, err := quotaReplacementRequest(f.holder.Request, job, next, "claude", "claude", "reviewer")
+	request, err := quotaReplacementRequest(f.holder.Request, job, next, "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,11 +287,10 @@ func t9640BreakAssignment(t *testing.T, hub *HubServer, job string) func() {
 // A quota replacement's failed assignment write is retried by the pool-action
 // loop even after the replacement finished.
 func TestFinalLossClosedPredecessorRetriesAFailedEnd_T9640(t *testing.T) {
-	// Each path runs to its end with job's assignment store broken, and returns
-	// the successor's spawn request, "" where the path holds no task role.
-	paths := map[string]func(t *testing.T, job, next string) (*quotaReplaceFixture, func(), string){
-		"quota replacement": func(t *testing.T, job, next string) (*quotaReplaceFixture, func(), string) {
-			f := newQuotaReplaceFixture(t, "implementer", job)
+	// Each path runs to its end with the predecessor's assignment store broken.
+	paths := map[string]func(t *testing.T, job, next string) (*quotaReplaceFixture, func()){
+		"quota replacement": func(t *testing.T, job, next string) (*quotaReplaceFixture, func()) {
+			f := newQuotaReplaceFixture(t, "reviewer", job)
 			t9640Seed(f, job, "machine-a", roleHeldPane)
 			t9640Seed(f, next, "machine-b", "w9:p1")
 			// Leave the assignment readable during capture, but too large
@@ -317,29 +300,21 @@ func TestFinalLossClosedPredecessorRetriesAFailedEnd_T9640(t *testing.T) {
 			if result, _ := f.run(t, placed, 4); !result.ok || result.job != next {
 				t.Fatalf("replacement=%+v", result)
 			}
-			successor, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return f, repair, successor.Request.RequestID
+			return f, repair
 		},
-		"reconcile": func(t *testing.T, job, next string) (*quotaReplaceFixture, func(), string) {
+		"reconcile": func(t *testing.T, job, next string) (*quotaReplaceFixture, func()) {
 			f := newQuotaReplaceFixture(t, "reviewer", job)
 			t9640Seed(f, job, "machine-a", roleHeldPane)
 			t9640Seed(f, next, "machine-b", "w9:p1")
 			repair := makeQuotaAssignmentEndFail(t, f.hub, job, 1)
 			t9640ReconcileWrite(t, f, job, next)
-			return f, repair, ""
+			return f, repair
 		},
 	}
 	for name, run := range paths {
 		t.Run(name, func(t *testing.T) {
 			const job, next = "mwr-9642-p1", "mwr-9642-p1-q1"
-			f, repair, successor := run(t, job, next)
-			role := ""
-			if successor != "" {
-				role = taskRoleOf(t, f.hub, successor)
-			}
+			f, repair := run(t, job, next)
 			// No pool row is left to run the settle again: only the retry can.
 			if actions, err := f.hub.inbox.store.activePoolActions(t.Context()); err != nil || len(actions) != 0 {
 				t.Fatalf("open pool actions=%+v err=%v, want none", actions, err)
@@ -354,11 +329,27 @@ func TestFinalLossClosedPredecessorRetriesAFailedEnd_T9640(t *testing.T) {
 			if assignment, found, err := f.hub.ownerAssignment(job); err != nil || !found || !assignment.Ended || !assignment.Lost {
 				t.Fatalf("assignment=%+v found=%v err=%v, want ended and lost", assignment, found, err)
 			}
-			if successor != "" && (role == "" || taskRoleOf(t, f.hub, successor) != role) {
-				t.Fatalf("successor task role=%q, was %q before the retry", taskRoleOf(t, f.hub, successor), role)
-			}
 		})
 	}
+}
+
+func TestQuotaReplacementReviewerUsesDiskGrantAfterRestart_T9640(t *testing.T) {
+	const job, next = "mwr-9640-disk-p1", "mwr-9640-disk-p1-q1"
+	f := newQuotaReplaceFixture(t, "reviewer", job)
+	t9656SaveAssignment(t, f.hub, job, "machine-a", 3)
+	restartPoolActionHub(t, f)
+	if f.hub.jobs[job] != nil {
+		t.Fatal("restart already has a resident predecessor")
+	}
+	f.hub.quotaReplacePoll = 5 * time.Millisecond
+	f.hub.mu.Lock()
+	f.hub.nodes["machine-a"].capabilities[hubCapabilityCloseStopSeq] = true
+	f.hub.mu.Unlock()
+	if result, _ := f.run(t, t9640Placed, 4); !result.ok || result.job != next {
+		t.Fatalf("replacement=%+v", result)
+	}
+	t9656AssertAssignment(t, f.hub, job, "machine-a", 3, true)
+	t9640AssertEnded(t, f.hub, job)
 }
 
 // A retry is dropped once the record is no longer the closed assignment's.

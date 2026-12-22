@@ -389,7 +389,7 @@ func TestRetiredOpPoolSweepLeavesAHandedOverJobAlone_t6284(t *testing.T) {
 	node := serveRetiredNode(t, f)
 	store := f.hub.inbox.store
 	next := f.job + "-q1"
-	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "claude", "implementer")
+	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "implementer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -452,7 +452,7 @@ func TestRetiredOpQuotaStopResentAfterTheReplacementRetired_t6284(t *testing.T) 
 	node := serveRetiredNode(t, f)
 	store := f.hub.inbox.store
 	next := f.job + "-q1"
-	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "claude", "reviewer")
+	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -509,7 +509,7 @@ func TestRetiredOpQuotaReconcileWithARetiredPredecessor_t6284(t *testing.T) {
 	node := serveRetiredNode(t, f)
 	store := f.hub.inbox.store
 	next := f.job + "-q1"
-	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "claude", "reviewer")
+	request, err := quotaReplacementRequest(f.holder.Request, f.job, next, "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}

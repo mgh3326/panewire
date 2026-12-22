@@ -492,15 +492,9 @@ func (h *HubServer) sweepPoolJob(ctx context.Context, exhaustion poolExhaustion,
 			return poolJobSkip(role, "owner_not_notified")
 		}
 		if role == "implementer" && exhaustion.accountCredit() {
-			// A commandcode account out of credit is handed over exactly as a
-			// quota stop is: the quota-stop flow's successor (hk 5138). When the
-			// replacement does not place (pane busy, claim refused, …) the job
-			// is released so the next pass retries while the mark holds, rather
-			// than staying claimed on the spent account. The owner notice above
-			// is not repeated: its event id is fixed per job.
-			if !h.handOffAccountCreditStopped(ctx, task, exhaustion) {
-				return poolJobSkip(role, "handover_failed")
-			}
+			// Release the sweep claim so a later pass can use the guarded
+			// hand-over when the node advertises both capabilities.
+			return poolJobSkip(role, "handover_unavailable")
 		}
 		return poolJobResult{action: poolJobNotified, role: role}
 	default:

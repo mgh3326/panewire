@@ -30,7 +30,7 @@ func (f *quotaReplaceFixture) claimSuccessorOf(t *testing.T, old string) hubSpaw
 	if !ok {
 		t.Fatalf("%q has no quota successor name", old)
 	}
-	request, err := quotaReplacementRequest(f.holder.Request, old, next, "claude", "claude", "reviewer")
+	request, err := quotaReplacementRequest(f.holder.Request, old, next, "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestQuotaPendingSuccessorStaysMadeNotDone_t6312(t *testing.T) {
 		if !ok {
 			t.Fatalf("%q has no quota successor name", old)
 		}
-		request, err := quotaReplacementRequest(holderRequest, old, next, "claude", "claude", "reviewer")
+		request, err := quotaReplacementRequest(holderRequest, old, next, "claude", "reviewer")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -279,7 +279,7 @@ func TestQuotaSuccessorMixedProbeFailuresCountOncePerStreak_t6697(t *testing.T) 
 	if !ok {
 		t.Fatalf("%q has no quota successor name", old)
 	}
-	request, err := quotaReplacementRequest(holderRequest, old, next, "claude", "claude", "reviewer")
+	request, err := quotaReplacementRequest(holderRequest, old, next, "claude", "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}

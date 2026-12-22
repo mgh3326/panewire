@@ -23,11 +23,10 @@ import (
 // that close has none of the checks an implementer's worktree needs. The node
 // announces the stop with job.lost reason "quota_stop" and leaves the hk
 // record alone, because hk never rewrites a lost record and the pointer to the
-// successor can only be written with it. The hub places the successor, then
-// closes the old pane with a screen capture and writes the old hk record lost
-// with end_reason "quota_stop pool=<p> replaced_by=<job>" (an implementer:
-// handed_over_to=<job>); a reviewer's requester is told nothing. When no other
-// pool can take a reviewer the hub gives it up at once (giveUpQuotaStop): the
+// successor can only be written with it. For a reviewer the hub captures and
+// closes the old pane, claims the successor and waits for start proof before
+// writing the old hk record lost with "quota_stop pool=<p> replaced_by=<job>".
+// When no other pool can take a reviewer the hub gives it up (giveUpQuotaStop): the
 // record ends with the plain reason and the owner gets one notice. An implementer
 // the guarded hand-over refuses (dirty or unpushed work it cannot snapshot, a
 // pinned host, no other host) is left in its pane with one owner decision.
@@ -202,10 +201,8 @@ func quotaReplacementExcludePool(pool, stopPool, reason, profile string, account
 // task, role, review pass, owner and brief; a new job id, agent label and (for
 // a reviewer) checkout directory; and --exclude-pool for exclude, the band the
 // stop spent (the stop's own pool through fleet.BandKey, not always the record
-// pool). pool names the stopped job in the implementer's continue line. An
-// implementer also gets one line naming the earlier job's report and branch to
-// continue from.
-func quotaReplacementRequest(old fleet.Submission, oldJob, newJob, pool, exclude string, role string) (fleet.Submission, error) {
+// pool). Callers that build a guarded hand-over add its continuation note.
+func quotaReplacementRequest(old fleet.Submission, oldJob, newJob, exclude string, role string) (fleet.Submission, error) {
 	wantJob, n, ok := quotaReplacementJob(oldJob)
 	if !ok || wantJob != newJob {
 		return fleet.Submission{}, fmt.Errorf("%q is not the quota replacement of %q", newJob, oldJob)
@@ -282,26 +279,11 @@ func quotaReplacementRequest(old fleet.Submission, oldJob, newJob, pool, exclude
 			next.Repository.Worktree = newJob + "-checkout"
 			next.Repository.Checkout.Dir = next.Repository.Worktree
 		}
-	} else {
-		line := "\n\nContinue the earlier job " + oldJob + " (stopped on a " + pool + " quota limit)"
-		if report := hubSpawnArg(old.Args, "--report-relative"); report != "" {
-			line += ": its report is " + report
-		}
-		if old.Repository.Checkout != nil && old.Repository.Checkout.Branch != "" {
-			line += ", its branch is " + old.Repository.Checkout.Branch
-		}
-		next.Brief = strings.TrimRight(old.Brief, "\n") + line + ".\n"
 	}
 	return next, nil
 }
 
-// replaceQuotaStopped answers one job.lost reason "quota_stop" from machine.
-// It reports the successor's job id when one was placed and the old job closed.
-func (h *HubServer) replaceQuotaStopped(ctx context.Context, machine string, event hubJobEventPayload) (string, bool) {
-	return h.replaceQuotaStoppedAck(ctx, machine, event, nil, nil)
-}
-
-// replaceQuotaStoppedAck is replaceQuotaStopped that calls ackStop, once, when
+// replaceQuotaStoppedAck calls ackStop, once, when
 // the stop is durably owned: the successor is claimed (the reconcile pass
 // repairs the rest) or the replacement reached a decision that a resend cannot
 // change. Every exit is an explicit outcome: a final one (skip, giveUp) settles
@@ -385,13 +367,13 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	role := prior.Role
 	// An announced reviewer stop is replaced at once. An implementer only
 	// announces job.lost when the quota-stop manager handed it over.
-	if role != "reviewer" && role != "implementer" {
+	if role != "reviewer" && (announced == nil || role != "implementer") {
 		fileLoss()
 		return skip("role", "role", role)
 	}
 	// An announced implementer is handed over by the guarded worktree hand-over
 	// (hk 4633, hk 5780), not by the close below, which has none of its checks.
-	guarded := announced != nil && role == "implementer"
+	guarded := role == "implementer"
 	// A successor already claimed for this job (a replay after a hub restart, or a
 	// second delivery) is finished before anything else, and before the age gate: a
 	// claimed successor that may still run needs its replaced_by write, which the
@@ -444,7 +426,7 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 			}
 			// The claimed successor ended without being placed: no other pool could
 			// take the review, and this delivery finishes the give-up.
-			if predecessor.Status == "succeeded" && role == "reviewer" {
+			if predecessor.Status == "succeeded" {
 				if h.giveUpQuotaStop(ctx, predecessor, prior.Owner, event, "not_placed") {
 					return retryLater("successor_give_up_pending", "replacement", claimed)
 				}
@@ -500,10 +482,8 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	}
 	// A reviewer the hub cannot carry on is given up: its record ends lost now
 	// (not after the watcher's grace) and the owner is told once (hk 5690).
-	// An implementer's record is already written before its successor is
-	// claimed, and a spawn that fails tells its owner itself.
 	giveUp := func(reason string, kv ...any) (string, bool) {
-		if role == "reviewer" && h.giveUpQuotaStop(ctx, holder, prior.Owner, event, reason) {
+		if h.giveUpQuotaStop(ctx, holder, prior.Owner, event, reason) {
 			return retryLater("give_up_"+reason+"_retry", kv...)
 		}
 		return skip(reason, kv...)
@@ -532,10 +512,6 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	exclude := quotaReplacementExcludePool(pool, stopPool, event.Reason, holder.Outcome.Profile, account != "")
 	// The pointer to the successor is written once, with state=lost, so its
 	// whole value must fit hk's limit before anything is closed or placed.
-	key, verb := "replaced_by", "replaced"
-	if role != "reviewer" {
-		key, verb = "handed_over_to", "handed over"
-	}
 	// The carried-on record keeps the pool the job record names (the catalog
 	// pool, devin for both Devin bands, hk 4582) as every hand-over writer does;
 	// the band that stopped is in the stop's job.lost and the carry-over log line.
@@ -543,7 +519,7 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	if stopBand == "" || !spawnargs.ValuePattern.MatchString(stopBand) {
 		stopBand = pool
 	}
-	endReason := fleet.QuotaStopEndReason(pool, time.Time{}, key, newJob)
+	endReason := fleet.QuotaStopEndReason(pool, time.Time{}, "replaced_by", newJob)
 	if !validNodeEndReason(endReason) {
 		return giveUp("end_reason_too_long", "length", len(endReason))
 	}
@@ -554,10 +530,10 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	// (stop_seq); a stop that carries none (a row reserved before the upgrade) never
 	// closes a pane and is left to the watcher's grace (hk 5690 review).
 	stopSeq, fenced := quotaStopSeq(event.Reason)
-	if probe.state == heldPaneUnknown || probe.state == heldPanePresent && (!quotaPaneStopped(probe.row.AgentStatus, role == "reviewer" && fenced) || !validNodeCommandPath(probe.row.Cwd)) {
+	if probe.state == heldPaneUnknown || probe.state == heldPanePresent && (!quotaPaneStopped(probe.row.AgentStatus, fenced) || !validNodeCommandPath(probe.row.Cwd)) {
 		return retryLater("pane_not_idle", "probe", probe.reason, "status", probe.row.AgentStatus)
 	}
-	request, err := quotaReplacementRequest(holder.Request, event.JobID, newJob, pool, exclude, role)
+	request, err := quotaReplacementRequest(holder.Request, event.JobID, newJob, exclude, role)
 	if err != nil {
 		return skip("request_id")
 	}
@@ -565,7 +541,7 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 	if err != nil || !validLaneReference(next.Owner) {
 		return giveUp("invalid_replacement")
 	}
-	if probe.state == heldPanePresent && role == "reviewer" && !fenced {
+	if probe.state == heldPanePresent && !fenced {
 		return retryLater("stop_seq_unknown", "pane", holder.Outcome.Pane)
 	}
 	assignment, err := h.quotaCloseAssignment(holder, record)
@@ -619,51 +595,17 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 				case <-ctx.Done():
 				}
 			}
-			if proven != nil && !proven() {
+			if !proven() {
 				reason, unproven = "start_unproven", true
 				break
 			}
 			lost, reason = h.quotaMarkLost(ctx, app, holder, name, endReason)
-		}
-		if !lost && role != "reviewer" {
-			// A failed reply can follow a committed hand-over. Only the exact
-			// pointer this call wrote permits the successor claim.
-			readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			record, exists, err := app.ExistingJob(readCtx, event.JobID)
-			cancel()
-			if err == nil && exists && record["state"] == "lost" && record["end_reason"] == endReason {
-				owner, _, ownerErr := fleet.JobOwnerFromRecord(record)
-				grant := fleet.JobOwner{Node: assignment.Node, Epoch: assignment.Epoch}
-				if ownerErr == nil && (owner.Node == "" || owner == grant) {
-					lost = true
-					if reason != nodeJobMarkLostCompleted {
-						reason = nodeJobMarkLostLost
-					}
-				}
-			}
 		}
 		if !lost {
 			h.logger.Warn("quota-stop replacement: the stopped job's record was not written", "job", event.JobID, "replacement", newJob, "reason", reason)
 		}
 		h.finishQuotaSettlement(settlement, lost, reason)
 		return lost, unproven
-	}
-	// An implementer is handed over in the order the ticket gives: the
-	// record ends with handed_over_to first, then the task is spawned. The
-	// spawn refuses a task still bound to a job that is not lost, so the old
-	// record must end before the successor is admitted. When the spawn then
-	// fails the pointer names a job that never ran, and the owner is told by
-	// the spawn failure notice.
-	if role != "reviewer" {
-		if lost, _ := mark(nil); !lost {
-			return "", false
-		}
-	}
-	if prior.HoldsTaskRole() {
-		if priorID, _, _, err := store.spawnRoleOwner(ctx, prior.RoleKey()); err == nil && priorID == holder.Request.RequestID {
-			// The stopped job still holds the role; its pane is closed.
-			_ = store.releaseCompletedSpawnRole(ctx, priorID, prior.RoleKey())
-		}
 	}
 	if _, _, err := store.claimSpawnFrom(ctx, request, newJob, next.Owner, h.now().UTC(), event.JobID); err != nil {
 		return giveUp("claim_refused", "error", err.Error())
@@ -685,91 +627,73 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 		return retryLater("successor_state_unknown", "replacement", newJob)
 	}
 	outcome := task.Outcome
-	if role == "reviewer" {
-		// A reviewer is replaced only when the successor is placed (no other
-		// pool: no replacement). An operation still running may yet be
-		// completed by a late node result, and hk cannot repair the old record
-		// after the watcher ends it, so a successor that can still run gets
-		// its pointer too: a pointer to a successor that later fails is a
-		// recoverable chain, a running successor nobody points to is
-		// duplicate work. An operation that was never bound to a node
-		// (accepted) can never place a job, and one that settled as a failure
-		// did not.
-		withdrawn := false
-		if !settled && !spawnMayStillRun(task) && task.Status == "accepted" {
-			// A successor still queued at the wait's end could bind later and
-			// run with no pointer to it. Withdraw it before the review is given
-			// up (hk 5690 review).
-			withdrawn, _ = h.withdrawHandoverSuccessor(ctx, task, "quota_giveup")
-			if !withdrawn {
-				// The withdrawal did not commit: the operation moved on, or is
-				// held. The state read afresh decides, and a successor that can
-				// still run is pointed to (a pointer to one that later fails is a
-				// recoverable chain; a running successor nobody points to is
-				// duplicate work). A given-up review needs the proof that it
-				// cannot.
-				if fresh, err := store.spawnTask(ctx, request.RequestID); err == nil {
-					task = fresh
-					outcome = task.Outcome
-					settled = !spawnStatusActive(task.Status)
-				}
+	// A reviewer is replaced only when the successor is placed (no other
+	// pool: no replacement). An operation still running may yet be
+	// completed by a late node result, and hk cannot repair the old record
+	// after the watcher ends it, so a successor that can still run gets
+	// its pointer too: a pointer to a successor that later fails is a
+	// recoverable chain, a running successor nobody points to is
+	// duplicate work. An operation that was never bound to a node
+	// (accepted) can never place a job, and one that settled as a failure
+	// did not.
+	withdrawn := false
+	if !settled && !spawnMayStillRun(task) && task.Status == "accepted" {
+		// A successor still queued at the wait's end could bind later and
+		// run with no pointer to it. Withdraw it before the review is given
+		// up (hk 5690 review).
+		withdrawn, _ = h.withdrawHandoverSuccessor(ctx, task, "quota_giveup")
+		if !withdrawn {
+			// The withdrawal did not commit: the operation moved on, or is
+			// held. The state read afresh decides, and a successor that can
+			// still run is pointed to (a pointer to one that later fails is a
+			// recoverable chain; a running successor nobody points to is
+			// duplicate work). A given-up review needs the proof that it
+			// cannot.
+			if fresh, err := store.spawnTask(ctx, request.RequestID); err == nil {
+				task = fresh
+				outcome = task.Outcome
+				settled = !spawnStatusActive(task.Status)
 			}
 		}
-		if !withdrawn && !settled && spawnStatusActive(task.Status) {
-			// Still live (accepted or waiting, unwithdrawn): it may yet run, but its
-			// pointer waits for a start proof (below).
-			h.logger.Warn("quota-stop successor could not be withdrawn; its pointer waits for a start proof", "job", event.JobID, "replacement", newJob, "status", task.Status)
-		} else if settled && outcome.RC != 0 || !settled && !spawnMayStillRun(task) {
-			h.logger.Info("quota-stop replacement not placed", "job", event.JobID, "replacement", newJob, "pool", pool, "status", task.Status, "rc", outcome.RC, "reason", outcome.Reason)
-			if h.giveUpQuotaStop(ctx, holder, prior.Owner, event, "not_placed") {
-				retry = true
-			}
-			return "", false
+	}
+	if !withdrawn && !settled && spawnStatusActive(task.Status) {
+		// Still live (accepted or waiting, unwithdrawn): it may yet run, but its
+		// pointer waits for a start proof (below).
+		h.logger.Warn("quota-stop successor could not be withdrawn; its pointer waits for a start proof", "job", event.JobID, "replacement", newJob, "status", task.Status)
+	} else if settled && outcome.RC != 0 || !settled && !spawnMayStillRun(task) {
+		h.logger.Info("quota-stop replacement not placed", "job", event.JobID, "replacement", newJob, "pool", pool, "status", task.Status, "rc", outcome.RC, "reason", outcome.Reason)
+		if h.giveUpQuotaStop(ctx, holder, prior.Owner, event, "not_placed") {
+			retry = true
 		}
-		// The pointer is written only for a successor with a start proof, read
-		// afresh: one still queued, bound, refused, fenced or unbound at the wait's
-		// end has none, and its job may never start (hk 5776). The announcement stays
-		// with its node; a later delivery or the reconcile pass writes the pointer
-		// once the proof exists, or gives the review up when the successor ends.
-		proven := func() bool {
-			_, ok := h.quotaStartProof(ctx, request.RequestID)
-			return ok
+		return "", false
+	}
+	// The pointer is written only for a successor with a start proof, read
+	// afresh: one still queued, bound, refused, fenced or unbound at the wait's
+	// end has none, and its job may never start (hk 5776). The announcement stays
+	// with its node; a later delivery or the reconcile pass writes the pointer
+	// once the proof exists, or gives the review up when the successor ends.
+	proven := func() bool {
+		_, ok := h.quotaStartProof(ctx, request.RequestID)
+		return ok
+	}
+	if !proven() {
+		return retryLater("successor_start_unproven", "replacement", newJob, "status", task.Status)
+	}
+	if !settled {
+		h.logger.Warn("quota-stop replacement undecided; writing its pointer", "job", event.JobID, "replacement", newJob, "status", task.Status)
+	}
+	if lost, unproven := mark(proven); !lost {
+		if unproven {
+			// The proof held at the wait's end and was gone by a write attempt (a
+			// cleaned-up refusal requeued the operation): the stop stays with its
+			// node, and a later delivery finishes, or gives up, the successor.
+			return retryLater("successor_start_unproven", "replacement", newJob)
 		}
-		if !proven() {
-			return retryLater("successor_start_unproven", "replacement", newJob, "status", task.Status)
-		}
-		if !settled {
-			h.logger.Warn("quota-stop replacement undecided; writing its pointer", "job", event.JobID, "replacement", newJob, "status", task.Status)
-		}
-		if lost, unproven := mark(proven); !lost {
-			if unproven {
-				// The proof held at the wait's end and was gone by a write attempt (a
-				// cleaned-up refusal requeued the operation): the stop stays with its
-				// node, and a later delivery finishes, or gives up, the successor.
-				return retryLater("successor_start_unproven", "replacement", newJob)
-			}
-			return "", false
-		}
-	} else if settled && outcome.RC != 0 {
-		h.logger.Warn("quota-stop hand-over not placed; its pointer names a job that never ran", "job", event.JobID, "replacement", newJob, "pool", pool, "rc", outcome.RC, "reason", outcome.Reason)
 		return "", false
 	}
 	h.logger.Info("quota-stop replacement", "job", event.JobID, "replacement", newJob, "role", role, "pool", pool, "host", outcome.Host, "profile", outcome.Profile)
 	h.logger.Info("quota-stop carry-over", "outcome", "carried_on", "job", event.JobID, "successor", newJob, "role", role, "pool", stopBand, "record_pool", pool, "host", outcome.Host, "profile", outcome.Profile)
-	if role == "reviewer" {
-		// The requester resolves the old job to its successor through the old
-		// record's replaced_by and hears nothing else on a carry-over (hk 5690).
-		return newJob, true
-	}
-	to, place := "with", fmt.Sprintf("%s/%s", outcome.Host, outcome.Profile)
-	if role != "reviewer" {
-		to = "to"
-	}
-	if !settled {
-		place = "(placement still pending)"
-	}
-	text := fmt.Sprintf("%s %s (%s quota) %s %s on %s", verb, event.JobID, pool, to, newJob, place)
-	h.relayLaneEventContext(ctx, hubJobEventPayload{EventID: "quota-replace:" + newJob, JobID: newJob, OwnerLane: next.Owner, NotifyType: "info", Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1, Notice: ownerNoticeFor(newJob, "quota_replace", false)}, nil)
+	// The requester follows replaced_by in the old record (hk 5690).
 	return newJob, true
 }
 

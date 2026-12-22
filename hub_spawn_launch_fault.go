@@ -60,14 +60,11 @@ func launchFaultSuccessorRequest(task hubSpawnTask, host string) (fleet.Submissi
 	if !ok {
 		return fleet.Submission{}, "", errors.New("launch fault successor limit reached")
 	}
-	next, err := quotaReplacementRequest(task.Request, task.Job, job, "", "", firstNonEmptyString(hubSpawnArg(task.Request.Args, "--role"), "implementer"))
+	next, err := quotaReplacementRequest(task.Request, task.Job, job, "", firstNonEmptyString(hubSpawnArg(task.Request.Args, "--role"), "implementer"))
 	if err != nil {
 		return fleet.Submission{}, "", err
 	}
 	next.RequestID = launchFaultSuccessorRequestID(task.Request.RequestID)
-	// This attempt never started the requested work. Keep its original brief;
-	// quotaReplacementRequest's continuation note is only valid after quota work.
-	next.Brief = task.Request.Brief
 	for _, flag := range []string{"--task", "--parent-job"} {
 		for i := slices.Index(next.Args, flag); i >= 0 && i+1 < len(next.Args); i = slices.Index(next.Args, flag) {
 			next.Args = slices.Delete(next.Args, i, i+2)

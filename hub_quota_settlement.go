@@ -69,7 +69,7 @@ func (h *HubServer) saveQuotaClose(ctx context.Context, key quotaSettlementKey, 
 }
 
 // quotaMarkLost avoids a hub-local read after a failed pointer write. Replay
-// checks the exact write, and the older implementer path checks before claiming.
+// checks whether the exact pointer committed.
 func (h *HubServer) quotaMarkLost(ctx context.Context, app *fleet.App, holder hubSpawnTask, label, reason string) (bool, string) {
 	if host, known := app.NodeID(); known && host == spawnHolderHost(holder) {
 		if err := app.MarkJobLostBecause(ctx, holder.Job, reason); err != nil {

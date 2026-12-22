@@ -1290,7 +1290,7 @@ func TestHubBuiltSuccessorsNeverArmTheirParentsClose(t *testing.T) {
 	old := quotaHolderRequest("implementer", "mwr-9-p1")
 	old.ParentJobExplicit = true
 	old.Args = append(old.Args, "--parent-job", "grand-parent")
-	replaced, err := quotaReplacementRequest(old, "mwr-9-p1", "mwr-9-p1-q1", "claude", "claude", "implementer")
+	replaced, err := quotaReplacementRequest(old, "mwr-9-p1", "mwr-9-p1-q1", "claude", "implementer")
 	if err != nil {
 		t.Fatal(err)
 	}

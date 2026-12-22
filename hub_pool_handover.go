@@ -719,7 +719,7 @@ func hkRecordTaskID(record map[string]any) string {
 // place of --task (the two are exclusive; the task is inherited) and a
 // continuation note.
 func handoverSuccessorRequest(old fleet.Submission, oldJob, newJob, exclude, host string, exhaustion poolExhaustion, read nodeHandoverCheckResult, snapshot *poolHandoverSnapshot) (fleet.Submission, error) {
-	next, err := quotaReplacementRequest(old, oldJob, newJob, exhaustion.Pool, exclude, "implementer")
+	next, err := quotaReplacementRequest(old, oldJob, newJob, exclude, "implementer")
 	if err != nil {
 		return fleet.Submission{}, err
 	}
@@ -984,8 +984,8 @@ func handoverEndReason(record map[string]any, exhaustion poolExhaustion, newJob 
 	}
 	key := "replaced_by"
 	if exhaustion.Cause == poolCauseQuotaStop {
-		// An announced implementer stop keeps the implementer's pointer, the one
-		// the requester contract and the legacy replacement write (hk 5780).
+		// An announced implementer stop uses the pointer its requester
+		// contract reads (hk 5780).
 		key = "handed_over_to"
 	}
 	return fleet.QuotaStopEndReason(pool, time.Time{}, key, newJob)
