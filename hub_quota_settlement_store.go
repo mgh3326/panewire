@@ -113,12 +113,13 @@ func (s *laneInboxStore) confirmQuotaSettlement(parent context.Context, key quot
 }
 
 // dueQuotaSettlements lists up to limit rows, least recently updated first, so
-// a row deferred after a failure goes behind the others.
-func (s *laneInboxStore) dueQuotaSettlements(parent context.Context, limit int, confirmedOnly bool) ([]quotaSettlement, error) {
+// a row deferred after a failure goes behind the others. Pass true to list
+// only confirmed rows.
+func (s *laneInboxStore) dueQuotaSettlements(parent context.Context, limit int, confirmedOnly ...bool) ([]quotaSettlement, error) {
 	ctx, cancel := s.op(parent)
 	defer cancel()
 	query := `SELECT ` + quotaSettlementColumns + ` FROM quota_settlements`
-	if confirmedOnly {
+	if len(confirmedOnly) != 0 && confirmedOnly[0] {
 		query += ` WHERE confirmed=1`
 	}
 	rows, err := s.db.QueryContext(ctx, s.q(query+` ORDER BY updated_ms,job,node,epoch LIMIT ?`), limit)

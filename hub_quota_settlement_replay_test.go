@@ -86,7 +86,7 @@ func saveTestQuotaSettlement(t *testing.T, h *HubServer, job, node string, epoch
 
 func quotaSettlementRows(t *testing.T, h *HubServer) []quotaSettlement {
 	t.Helper()
-	rows, err := h.inbox.store.dueQuotaSettlements(t.Context(), 100, false)
+	rows, err := h.inbox.store.dueQuotaSettlements(t.Context(), 100)
 	if err != nil {
 		t.Fatal(err)
 	}
