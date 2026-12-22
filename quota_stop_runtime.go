@@ -349,7 +349,7 @@ func (q *quotaStopManager) jobFacts(jobID, scanned string) (role, inherited, tas
 	claimRole, spawnRole := "", ""
 	slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
 		contents, err := os.ReadFile(filepath.Join(dir, entry.Name()))

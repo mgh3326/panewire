@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/quotastop"
 )
 
 // t9821BreakJobs turns the jobs directory into a regular file, so a job scan
@@ -208,6 +210,22 @@ func TestT9821T2JobFactsReadErrors(t *testing.T) {
 		}
 		if role != "reviewer" || inherited != "job-parent" || taskID != "task-7" || profile != "profile-x" {
 			t.Fatalf("facts role=%q inherited=%q task=%q profile=%q", role, inherited, taskID, profile)
+		}
+	})
+
+	t.Run("dot-prefixed temp file skipped", func(t *testing.T) {
+		root := t.TempDir()
+		dir := writeEvents(t, root)
+		if err := os.Symlink("/nonexistent/t9821-temp.json", filepath.Join(dir, ".tmp-00003.json")); err != nil {
+			t.Fatal(err)
+		}
+		q := &quotaStopManager{root: root}
+		role, _, taskID, profile, err := q.jobFacts("job-facts", "implementer")
+		if err != nil {
+			t.Fatalf("dot-prefixed temp file failed the facts read: %v", err)
+		}
+		if role != "reviewer" || taskID != "task-7" || profile != "profile-x" {
+			t.Fatalf("facts role=%q task=%q profile=%q", role, taskID, profile)
 		}
 	})
 }
@@ -664,4 +682,53 @@ func TestT9821T9StallNetLookupErrors(t *testing.T) {
 			t.Fatalf("action_done=%d after next pass, want 1", actionDone)
 		}
 	})
+}
+
+func TestT9821T10StallActPoolUsesRecoveredProfile(t *testing.T) {
+	rig := newRoleStopRigScreen(t, "implementer", time.Hour, roleStopTask, "testdata/quota-stop/devin.txt", "devin-swe2-medium")
+	ctx := context.Background()
+	m := newStallReplayManager(t, rig)
+	const (
+		pane    = "workspace:pane-1"
+		attempt = "attempt-1"
+	)
+	job, ok, err := rig.q.jobForPane(ctx, pane)
+	if err != nil || !ok {
+		t.Fatalf("fixture job: ok=%t err=%v", ok, err)
+	}
+	if _, err := rig.store.db.ExecContext(ctx, `INSERT OR REPLACE INTO idle_wake_panes(pane_id,workspace_id,label,agent_status,state_change_seq,upstream_revision,upstream_state_change_seq,upstream_state_local_seq,upstream_state_status,upstream_state_revision,episode_seq,upstream_generation,changed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, pane, "workspace", "worker-synthetic", "idle", 7, 7, 7, 7, "idle", 7, 7, 7, rig.now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	since := rig.now.UnixMilli()
+	if _, err := rig.store.db.ExecContext(ctx, `INSERT INTO stall_safety_episodes(job,pane,attempt,since_ms,state_seq,examined) VALUES(?,?,?,?,?,?)`, job.JobID, pane, attempt, since, 7, 1); err != nil {
+		t.Fatal(err)
+	}
+	m.lookup = func(context.Context, string) (HubActiveJob, bool, error) { return job, true, nil }
+	m.signalled = func(context.Context, HubActiveJob) (string, bool, error) { return attempt, false, nil }
+	m.escalated = func(context.Context, HubActiveJob) (bool, error) { return false, nil }
+	m.sequence = func(context.Context, string) (int64, string, error) { return 7, "idle", nil }
+	m.lastComplete = func(context.Context, string, string) (time.Time, bool, error) { return time.Time{}, false, nil }
+	m.lastDone = func(context.Context, HubActiveJob) (time.Time, bool) { return time.Time{}, false }
+	m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) { return time.Time{}, nil }
+	m.lastAsk = func(context.Context, string, string) (time.Time, bool, error) { return time.Time{}, false, nil }
+	m.record = func(context.Context, string, string, string) error { return nil }
+	exam := stallSafetyExamination{job: job.JobID, pane: pane, attempt: attempt, since: since}
+	detail := stallSafetyDetails{
+		Job:      job,
+		Agent:    HerdrAgentState{PaneID: pane, WorkspaceID: "workspace", Label: "worker-synthetic", Status: "idle"},
+		Stop:     quotastop.Stop{Pool: "devin", PoolFromProfile: true, Reset: rig.now.Add(30 * time.Second)},
+		Quota:    true,
+		Attempt:  attempt,
+		Observed: rig.now,
+	}
+	if result, err := m.act(ctx, exam, detail, "pool-regression", rig.now); err != nil || result != "quota stop submitted to policy" {
+		t.Fatalf("act result=%q err=%v", result, err)
+	}
+	var pool string
+	if err := rig.store.db.QueryRowContext(ctx, `SELECT pool FROM quota_stop_decisions WHERE event_id=?`, "stall:pool-regression").Scan(&pool); err != nil {
+		t.Fatal(err)
+	}
+	if pool != "devin-free" {
+		t.Fatalf("decision pool=%q, want devin-free from the recovered profile", pool)
+	}
 }

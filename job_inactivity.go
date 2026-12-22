@@ -342,7 +342,7 @@ func newStallSafetyManager(q *quotaStopManager, _ *idleWakeManager, limit time.D
 		}
 		if detail.Quota {
 			job := current
-			role, inherited, taskID, _, err := q.jobFacts(job.JobID, job.Role)
+			role, inherited, taskID, profile, err := q.jobFacts(job.JobID, job.Role)
 			if err != nil {
 				if ctx.Err() == nil {
 					m.logger.Warn("quota-stop job facts unavailable", "pane", r.pane, "job", job.JobID, "error", err)
@@ -357,7 +357,8 @@ func newStallSafetyManager(q *quotaStopManager, _ *idleWakeManager, limit time.D
 			if err != nil {
 				return "", err
 			}
-			return "quota stop submitted to policy", q.actOnQuotaStop(ctx, candidate, job, inherited, taskID, detail.Stop, "stall-examination", now)
+			stop := fleet.QuotaStopPool(detail.Stop, profile)
+			return "quota stop submitted to policy", q.actOnQuotaStop(ctx, candidate, job, inherited, taskID, stop, "stall-examination", now)
 		}
 		// An unrecognised stall is the design lane's to act on: it gets the
 		// blocked event. The owner gets one info line naming it, unless the owner
