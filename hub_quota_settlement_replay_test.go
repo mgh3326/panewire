@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1082,5 +1083,122 @@ func TestQuotaSettlementPoolPassPreservesTransferQueuePosition(t *testing.T) {
 	}
 	if rows := quotaSettlementRows(t, h); len(rows) != backlog {
 		t.Fatalf("remaining rows = %d, want the %d live records only", len(rows), backlog)
+	}
+}
+
+// saveQuotaTransferSettlement stores a confirmed row whose assignment has an open
+// owner transfer: only a pass with hk can prove it and end it.
+func saveQuotaTransferSettlement(t *testing.T, f *quotaReplaceFixture, job string) hubOwnerTransfer {
+	t.Helper()
+	t9656SaveAssignment(t, f.hub, job, "machine-a", 1)
+	intent := hubOwnerTransfer{Job: job, From: "machine-a", To: "offline-node", Epoch: 1}
+	if err := f.hub.saveOwnerTransfer(intent); err != nil {
+		t.Fatal(err)
+	}
+	row := saveTestQuotaSettlement(t, f.hub, job, intent.From, intent.Epoch, true)
+	f.jobs.mu.Lock()
+	defer f.jobs.mu.Unlock()
+	f.jobs.records[job] = map[string]any{"state": "lost", "end_reason": row.EndReason, "owner_node": row.Node, "owner_epoch": row.Epoch}
+	return intent
+}
+
+// The passes without hk must not send a transfer row behind the unconfirmed
+// rows, which a pass with hk reaches 50 at a time (hk 9765).
+func TestQuotaSettlementTransferRowFinishesAtFirstHKPass(t *testing.T) {
+	for _, localPasses := range []int{0, 12} {
+		t.Run(fmt.Sprintf("local passes=%d", localPasses), func(t *testing.T) {
+			const job = "mwr-9765-transfer-p1"
+			f := newQuotaReplaceFixture(t, "reviewer", job)
+			h := f.hub
+			intent := saveQuotaTransferSettlement(t, f, job)
+			for i := range 60 {
+				pending := fmt.Sprintf("pending-9765-%02d", i)
+				saveTestQuotaSettlement(t, h, pending, "machine-a", 1, false)
+				f.jobs.mu.Lock()
+				f.jobs.records[pending] = map[string]any{"state": "spawned", "pool": "claude"}
+				f.jobs.mu.Unlock()
+			}
+			for range localPasses {
+				h.reconcilePoolActions(t.Context())
+			}
+			h.reconcileQuotaReplacements(t.Context())
+			t9656AssertAssignment(t, h, job, "machine-a", 1, true)
+			if found, err := h.hasOwnerTransfer(intent); err != nil || found {
+				t.Fatalf("transfer remains after the first hk pass: found=%v err=%v", found, err)
+			}
+			if rows := quotaSettlementRows(t, h); len(rows) != 60 {
+				t.Fatalf("remaining rows = %d, want the 60 unconfirmed ones", len(rows))
+			}
+		})
+	}
+}
+
+// With hk down, rows that cannot finish must not hide one behind them that needs
+// no hk, and the pass without hk moves none of them (hk 9765).
+func TestQuotaSettlementLocalPassTriesEveryConfirmedRow(t *testing.T) {
+	const stuck, local = "m-stuck-9765", "z-local-9765"
+	var ms atomic.Int64
+	ms.Store(quotaSettlementStart.UnixMilli())
+	clock := func() time.Time { return time.UnixMilli(ms.Add(1)) }
+	f := newQuotaReplaceFixtureConfigured(t, "reviewer", "mwr-9765-local-p1", nil, slog.New(slog.NewTextHandler(io.Discard, nil)), clock)
+	h := f.hub
+	for i := range 55 {
+		saveQuotaTransferSettlement(t, f, fmt.Sprintf("a-transfer-9765-%02d", i))
+	}
+	makeQuotaAssignmentEndFail(t, h, stuck, 1)
+	saveTestQuotaSettlement(t, h, stuck, "machine-a", 1, true)
+	t9656SaveAssignment(t, h, local, "machine-a", 1)
+	saveTestQuotaSettlement(t, h, local, "machine-a", 1, true)
+	before := quotaSettlementRows(t, h)
+	f.jobs.mu.Lock()
+	f.jobs.failGets = 1000
+	f.jobs.mu.Unlock()
+	ms.Add(time.Minute.Milliseconds())
+
+	h.reconcilePoolActions(t.Context())
+
+	t9656AssertAssignment(t, h, local, "machine-a", 1, true)
+	want := slices.DeleteFunc(before, func(row quotaSettlement) bool { return row.Job == local })
+	if rows := quotaSettlementRows(t, h); !slices.Equal(rows, want) {
+		t.Fatalf("after one local pass, rows = %+v, want every other row unmoved: %+v", rows, want)
+	}
+}
+
+// slowWarnings delays one warning, to stand for an attempt that fails slowly.
+type slowWarnings struct {
+	slog.Handler
+	message string
+	delay   time.Duration
+}
+
+func (s slowWarnings) Handle(ctx context.Context, record slog.Record) error {
+	if record.Message == s.message {
+		time.Sleep(s.delay) // Simulated latency of the failed write.
+	}
+	return s.Handler.Handle(ctx, record)
+}
+
+// With hk unavailable, a row that keeps failing and uses up a pass's budget
+// must not be the first one tried by every later pass (hk 9765).
+func TestQuotaSettlementLocalPassGetsPastRowsThatUseItsBudget(t *testing.T) {
+	const stuck, local = "m-stuck-9765", "z-local-9765"
+	var ms atomic.Int64
+	ms.Store(quotaSettlementStart.UnixMilli())
+	clock := func() time.Time { return time.UnixMilli(ms.Add(1)) }
+	logger := slog.New(slowWarnings{Handler: slog.NewTextHandler(io.Discard, nil), message: "job assignment end unavailable", delay: 250 * time.Millisecond})
+	f := newQuotaReplaceFixtureConfigured(t, "reviewer", "mwr-9765-budget-p1", nil, logger, clock)
+	h := f.hub
+	makeQuotaAssignmentEndFail(t, h, stuck, 1)
+	saveTestQuotaSettlement(t, h, stuck, "machine-a", 1, true)
+	t9656SaveAssignment(t, h, local, "machine-a", 1)
+	saveTestQuotaSettlement(t, h, local, "machine-a", 1, true)
+	h.quotaRetryBudget = 200 * time.Millisecond
+
+	h.reconcilePoolActions(t.Context())
+	t9656AssertAssignment(t, h, local, "machine-a", 1, false)
+	h.reconcilePoolActions(t.Context())
+	t9656AssertAssignment(t, h, local, "machine-a", 1, true)
+	if rows := quotaSettlementRows(t, h); len(rows) != 1 || rows[0].Job != stuck {
+		t.Fatalf("after two local passes, rows = %+v, want only the stuck one", rows)
 	}
 }

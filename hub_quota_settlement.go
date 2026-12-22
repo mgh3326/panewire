@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
+	"slices"
 	"time"
 
 	"github.com/mgh3326/panewire/internal/fleet"
@@ -131,17 +133,54 @@ func (h *HubServer) replayQuotaSettlements(ctx context.Context, app *fleet.App) 
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	rows, err := h.inbox.store.dueQuotaSettlements(ctx, quotaSettlementLimit, app == nil)
+	limit := quotaSettlementLimit
+	if app == nil {
+		// The pass without hk moves no row, so a count limit would hide the
+		// rows behind ones that wait for hk. Its time budget bounds it.
+		limit = math.MaxInt32
+	}
+	rows, err := h.inbox.store.dueQuotaSettlements(ctx, limit, app == nil)
 	if err != nil {
 		return err
+	}
+	if app == nil {
+		h.orderLocalQuotaReplay(rows)
 	}
 	for _, due := range rows {
 		if ctx.Err() != nil {
 			break
 		}
+		if app == nil {
+			h.noteLocalQuotaReplay(due.quotaSettlementKey)
+		}
 		h.replayQuotaSettlement(ctx, app, due.quotaSettlementKey)
 	}
 	return nil
+}
+
+// orderLocalQuotaReplay puts the rows a pass without hk tried least recently
+// first, so rows that keep failing cannot use up every such pass's budget ahead
+// of one that can finish. The times are kept in memory: no stored row moves.
+func (h *HubServer) orderLocalQuotaReplay(rows []quotaSettlement) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	tried := make(map[quotaSettlementKey]time.Time, len(rows))
+	for _, row := range rows {
+		if at, ok := h.quotaLocalTried[row.quotaSettlementKey]; ok {
+			tried[row.quotaSettlementKey] = at
+		}
+	}
+	h.quotaLocalTried = tried
+	slices.SortStableFunc(rows, func(a, b quotaSettlement) int {
+		return tried[a.quotaSettlementKey].Compare(tried[b.quotaSettlementKey])
+	})
+}
+
+func (h *HubServer) noteLocalQuotaReplay(key quotaSettlementKey) {
+	at := h.now()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.quotaLocalTried[key] = at
 }
 
 func (h *HubServer) replayQuotaSettlement(ctx context.Context, app *fleet.App, key quotaSettlementKey) {
@@ -161,18 +200,21 @@ func (h *HubServer) replayQuotaSettlement(ctx context.Context, app *fleet.App, k
 	closed := hubClosedAssignment{job: key.Job, node: key.Node, epoch: key.Epoch}
 	if app == nil && row.Confirmed {
 		if pending, _ := h.hasPendingOwnerTransfer(key.Job); pending {
-			// Keep the row's place for the pass that can obtain transfer proof.
+			// Only the pass with hk can obtain transfer proof.
 			if _, moved, _ := h.checkClosedAssignment(closed); moved {
 				h.deleteQuotaSettlement(ctx, row)
 			}
 			return
 		}
 	}
-	// Move the row before a read can exhaust the pass's context. A finished
-	// row is deleted; everything still owed goes to the back of the queue.
-	if err := store.deferQuotaSettlement(ctx, key, h.now()); err != nil {
-		h.logger.Warn("quota-stop predecessor settlement deferral unavailable", "job", key.Job)
-		return
+	// Only the pass with hk moves rows: the order is its queue. It moves the
+	// row before a read can exhaust the pass's context. A finished row is
+	// deleted; everything still owed goes to the back of the queue.
+	if app != nil {
+		if err := store.deferQuotaSettlement(ctx, key, h.now()); err != nil {
+			h.logger.Warn("quota-stop predecessor settlement deferral unavailable", "job", key.Job)
+			return
+		}
 	}
 	if row.Confirmed {
 		var readTransferRecord predecessorRecordReader
