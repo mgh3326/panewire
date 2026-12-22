@@ -186,7 +186,9 @@ because no text has been sent.
 
 omp has a captured composer (hk 5413, `testdata/relay_omp/README.md`): the row
 that opens with `╰─` and holds the typed text after it, plus the rows below it
-when the text wraps. Those rows are indented by three spaces, and blank rows
+when the text wraps. Panewire starts omp with next-message predictions off
+(except a director) because a ghost prediction reads as a draft. Those rows are
+indented by three spaces, and blank rows
 between them are allowed; any other row below the glyph row leaves the composer
 unlocated. The right-aligned placeholder (`⇧⇥ to change thinking effort`) is
 read as an empty composer only when it is the whole of the glyph row with nothing
