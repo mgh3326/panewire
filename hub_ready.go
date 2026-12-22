@@ -33,6 +33,8 @@ type hubReadyNodes struct {
 
 // saveStopNodes checkpoints the pre-stop session evidence before redialNodes
 // disconnects the peers. Reconnecting nodes cannot change the stored cohort.
+// The legacy checkpoint commits first, so a failed operation checkpoint leaves
+// no-operation readiness working. Both writes share one deadline.
 func (h *HubServer) saveStopNodes() error {
 	h.mu.Lock()
 	now := h.now().UTC()
@@ -87,12 +89,24 @@ func (h *HubServer) saveStopNodes() error {
 			return err
 		}
 	}
-	if h.instanceID != "" {
-		if err := s.saveInstanceCheckpoint(ctx, tx, h.instanceID, operationSeen); err != nil {
-			return err
-		}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
-	return tx.Commit()
+	if h.instanceID == "" {
+		return nil
+	}
+	operationTx, err := s.beginTx(ctx)
+	if err != nil {
+		return fmt.Errorf("operation stop checkpoint: %w", err)
+	}
+	defer operationTx.Rollback()
+	if err := s.saveInstanceCheckpoint(ctx, operationTx, h.instanceID, operationSeen); err != nil {
+		return fmt.Errorf("operation stop checkpoint: %w", err)
+	}
+	if err := operationTx.Commit(); err != nil {
+		return fmt.Errorf("operation stop checkpoint: %w", err)
+	}
+	return nil
 }
 
 func (r *hubNodeRecord) connectedThrough(at time.Time, staleAfter time.Duration) time.Time {

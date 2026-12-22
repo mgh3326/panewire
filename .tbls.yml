@@ -518,7 +518,7 @@ comments:
       Why: identifies the node cohort for legacy readiness without an operation ID.
       Role: lock/fence/cursor.
       Read: hub_ready.go:loadStopNodes consumes the prior cohort at startup.
-      Write: hub_ready.go:loadStopNodes marks the active instance; saveStopNodes atomically replaces the marker and node observations after a graceful stop.
+      Write: hub_ready.go:loadStopNodes marks the active instance; saveStopNodes atomically replaces the marker and node observations after a graceful stop, committing before it writes hub_stop_checkpoints.
       Retention: each startup consumes the prior checkpoint.
       Relations: none. The empty machine_id is reserved for the instance marker.
 
@@ -536,7 +536,7 @@ comments:
       Why: stores the committed cohort for one stopped hub. The JSON array may be empty.
       Role: bookkeeping.
       Read: hub_deploy_handoff.go:pinDeployCheckpoint and readDeployCheckpoint.
-      Write: hub_deploy_handoff.go:saveInstanceCheckpoint during drain.
+      Write: hub_deploy_handoff.go:saveInstanceCheckpoint during drain, in its own transaction after hub_stop_nodes commits, so a failed or interrupted write leaves no row for that instance.
       Retention: retained across starts, drains and operation recovery.
       Relations: instance_id matches the incumbent in hub_deploy_operations.
 
