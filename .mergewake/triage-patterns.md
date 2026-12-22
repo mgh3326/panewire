@@ -13,8 +13,8 @@ with an open hub-close intent after the node crashes or restarts (the kernel
 lock on `.panewire-watch.lock` is released), and so re-prompt or end the job
 during a close. PR #662 (hk 4632) round 7 lists 16 such outside-diff ids.
 
-**Disposition: dismiss**, only when the finding needs an older binary to run
-after the close-ops barrier on that host.
+**Disposition: dismiss**, only when the finding assumes, without evidence, that
+an older binary runs after the close-ops barrier on that host.
 
 - **Precondition.** No older binary executes on a host after the close-ops
   barrier. This is the design decision recorded as the panewire-design
@@ -29,5 +29,6 @@ after the close-ops barrier on that host.
   terminal record ("kept") and never writes over one.
 
 **Triage normally when:** the host has no recorded barrier
-(`jobs/.close-ops-enabled`), or the finding shows a violation that does not
-need an older binary to run after the barrier.
+(`jobs/.close-ops-enabled`); the finding shows that an older binary did run
+after the barrier (the marker records one process scan, so it can be present
+then); or it shows a violation that needs no older binary after the barrier.
