@@ -1426,7 +1426,7 @@ func escalateAuthorBrief(old string, request hubEscalateAuthorRequest, args []st
 	}
 	tail := fmt.Sprintf("\n\n## Ladder step (round %d, %s)\n\nThis PR has not passed after %d review rounds. You replace job %s at a higher rung: %s@%s -> %s@%s. You run on the same worktree and branch; continue from the branch as it stands, do not start over.\n\n%sFindings so far (JSON: ref, severity, path, line, title, body):\n%s\n", request.Round, request.PR, request.Round, request.Job, request.FromProfile, firstNonempty(request.FromEffort, "default"), request.Profile, firstNonempty(request.Effort, "default"), reportLine, request.Findings)
 	if request.ConsultSeat != "" {
-		tail += "\nConsult seat: " + request.ConsultSeat + " (one grade above your seat, another family). Ask it for the root cause and give it every finding above.\n"
+		tail += "\nSuggested consult seat: " + request.ConsultSeat + ". If you need a consult, send ESC --type decision to your owner lane, with every finding above as an hk doc key, and ask for the root cause. Do not call the seat yourself.\n"
 	}
 	if len(tail) >= hubSpawnMaxBriefBytes {
 		return utf8PrefixWithin(tail, hubSpawnMaxBriefBytes)
