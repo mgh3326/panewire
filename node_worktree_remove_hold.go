@@ -10,12 +10,12 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/mgh3326/panewire/internal/cmdoutput"
 	"github.com/mgh3326/panewire/internal/durable"
 	"golang.org/x/sys/unix"
 )
@@ -361,15 +361,8 @@ func nodeWorktreeHasSubmodules(ctx context.Context, git relayCommandRunner, dir 
 }
 
 func nodeWorktreeStrictStatus(ctx context.Context, args ...string) ([]byte, error) {
-	cmd := nodeGitCommand(ctx, args...)
-	var warnings bytes.Buffer
-	cmd.Stderr = &warnings
-	output, err := cmd.Output()
-	// As in defaultNodeCommandRunner: git succeeded and a helper kept a pipe.
-	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
-		err = nil
-	}
-	if err == nil && warnings.Len() != 0 {
+	output, warnings, err := cmdoutput.Run(nodeGitCommand(ctx, args...))
+	if err == nil && len(warnings) != 0 {
 		err = errors.New("held status emitted diagnostics")
 	}
 	return output, err
