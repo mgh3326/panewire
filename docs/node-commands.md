@@ -72,7 +72,10 @@ so a caller never mistakes an unreachable node for one with no panes.
 
 `args` may be omitted for `agents.list`. Unknown ops, unknown or missing
 argument fields, and invalid values are rejected with 400 before anything
-reaches the node. The hub waits up to 30 seconds:
+reaches the node. The hub normally waits up to 30 seconds. It waits up to 60
+seconds for `worktree.remove` to cover the checks, detached completion, and
+reply. Callers of `worktree.remove` need an HTTP deadline longer than the hub's
+wait.
 
 | Status | Body | Meaning |
 | --- | --- | --- |
@@ -1519,17 +1522,40 @@ detached, is clean, every ignored file matches `regenerable`, the branch is
 merged into `origin/<base>` or fully pushed to `origin/<branch>` (both judged after a
 `git fetch --prune origin`, whose failure answers `git-failed`; a local `base` ref is never proof, and a
 `base` equal to the branch never counts), and — re-read immediately before
-removal — no pane is live in it (the ignored-file scan and the pane check are the last reads; a non-pane process writing an ignored file between them and the removal is a residual window this op cannot fence). It then runs `git worktree remove` and
-`git branch -d`; never `--force` or `-D`.
+removal — no pane is live in it.
+
+The node atomically moves the checkout under
+`<work_root>/.panewire-removing` (0700) and checks cleanliness, ignored files,
+and directory readability there. A failed check restores the original path
+when possible. After the checks pass, the node directs the original Git
+registration to a vacant private path and runs `git worktree remove` there.
+A late Git lock preserves the checkout for recovery. In branch mode the node
+also runs `git branch -d`. The completion steps have a separate 30-second
+budget. Worktrees with submodules, and moves that fail with a cross-device
+error, use Git's in-place removal with that same separate budget. Neither
+path uses `--force` or `-D`.
+
+The node reserves the holding-directory name and sweeps only entries with
+a matching approval record after replying and on startup. It leaves an
+existing directory without its ownership record untouched. A `.checking`
+suffix means the move is incomplete, and `.keep` indicates a failed
+restore. The sweep logs and preserves both. Inspect and recover any work
+from the logged path before moving the checkout back to a vacant original
+path or manually deleting the held copy. Run `git worktree repair` from the
+main clone with the restored checkout path if its Git registration still
+points at the private path. After other registration failures, a checked
+copy is still swept and the stale registration can be cleared with
+`worktree.prune`.
 
 `disposable` is an optional list of exact basenames at the worktree root (at
 most 16 entries; each entry must be a non-empty exact basename with no `/`, no
 glob characters `*?[`, not `.` or `..`, at most 255 bytes). Any invalid entry
 rejects the command with 400 `invalid_request` naming the entry index.
 Untracked files (porcelain `?? `) whose path is exactly one of those basenames
-at the worktree root do not count as dirty, and are deleted before `git worktree
-remove` runs. Tracked changes, other untracked files, disposable names in
-subdirectories, and untracked directories still cause `dirty`.
+at the worktree root do not count as dirty. They go with the held checkout
+or are deleted just before in-place removal. Tracked changes, other untracked
+files, disposable names in subdirectories, and untracked directories still
+cause `dirty`.
 
 `detached` is an optional boolean, defaulting to false. When true, the
 worktree must be detached and its resolved directory must be a direct child

@@ -297,6 +297,9 @@ type HubClient struct {
 	creditPresenceMu  sync.Mutex
 	creditPresence    *creditPresenceSource // the node's credit pool presence publisher; fixtures set it, a missing one builds the default.
 	nodeCloseSettle   time.Duration         // fixture seam; zero is nodePaneCloseSettle.
+
+	nodeWorktreeHoldRename func(int, string, int, string) error // fixture seam; nil uses renameat.
+
 	// ladderClockBound is a fixture seam for the final ladder-close gate's
 	// clock-lag allowance; nil is ladderActBeforeClockBound. It reports false
 	// when no usable bound is configured, which declines timed admission.
@@ -624,6 +627,7 @@ func (client *HubClient) Run(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	go client.sweepNodeWorktreeHolds(ctx)
 	client.startSpawnRecovery(ctx, processStart)
 	go client.runCreditRejectionRecovery(ctx)
 	go client.runLaneReconcile(ctx)

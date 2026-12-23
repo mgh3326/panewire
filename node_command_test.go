@@ -81,6 +81,9 @@ func nodeRun(t *testing.T, client *HubClient, op string, args any) (map[string]a
 		t.Fatal(err)
 	}
 	result, code := client.runNodeCommand(t.Context(), op, raw)
+	if removal, ok := result.(nodeWorktreeRemoveResult); ok && removal.hold != nil {
+		defer removal.hold.finish(t.Context())
+	}
 	if code != "" {
 		return nil, code
 	}

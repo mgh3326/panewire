@@ -63,6 +63,17 @@ func nodeCommandDecode(t *testing.T, contents []byte) map[string]any {
 
 var nodeCommandCloseBody = map[string]any{"op": "pane.close", "args": map[string]any{"pane_id": "w1:p1", "name": "job-a", "agent_status": "idle", "cwd": "/work/a"}}
 
+func TestHubNodeCommandWorktreeRemoveWaitCoversBothPhases(t *testing.T) {
+	run := nodeCommandRunBudget(nodeCommandWorktreeRemove)
+	required := run + nodeWorktreeRemoveBudget + hubWriteTimeout
+	if wait := hubNodeCommandWaitFor(nodeCommandWorktreeRemove); wait <= required {
+		t.Fatalf("hub waits %v, need more than %v for both node phases and the reply", wait, required)
+	}
+	if wait := hubNodeCommandWaitFor(nodeCommandPaneClose); wait != hubNodeCommandWait {
+		t.Fatalf("pane.close wait=%v, want %v", wait, hubNodeCommandWait)
+	}
+}
+
 func TestHubNodeCommandRoundTrip(t *testing.T) {
 	hub, server := t14Hub(t)
 	connection := t14Node(t, hub, server, false) // commands do not need accepting

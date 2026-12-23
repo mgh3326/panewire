@@ -1143,6 +1143,9 @@ func (client *HubClient) handleNodeCommand(ctx context.Context, peer *hubClientC
 	} else {
 		_ = peer.write(ctx, reply)
 	}
+	if removal, ok := result.(nodeWorktreeRemoveResult); ok && removal.hold != nil {
+		go removal.hold.finish(context.WithoutCancel(ctx))
+	}
 }
 
 // nodeCommandWire is a node command result's wire form on this connection.

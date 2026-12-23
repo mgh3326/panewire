@@ -140,6 +140,7 @@ type nodeWorktreeRemoveResult struct {
 	Files       []string      `json:"files,omitempty"`
 	Disposable  []string      `json:"disposable,omitempty"`
 	RetryAfterS int           `json:"retry_after_s,omitempty"`
+	hold        *nodeWorktreeHold
 }
 
 type nodeQuotaRefreshResult struct {
@@ -609,9 +610,9 @@ func nodeWorktreeClean(ctx context.Context, git relayCommandRunner, path string)
 // basenames at the worktree root does not count as dirty. Tracked changes,
 // other untracked files, a disposable name in a subdirectory, and an untracked
 // directory keep the worktree dirty. Returns whether the worktree is clean,
-// and the list of present disposable root files to delete before removal.
+// and the list of present disposable root files eligible for deletion.
 func nodeWorktreeRemovalCleanliness(ctx context.Context, git relayCommandRunner, dir string, disposable []string) (bool, []string, error) {
-	out, err := git(ctx, "-C", dir, "status", "--porcelain", "-z")
+	out, err := git(ctx, "-C", dir, "status", "--porcelain", "--untracked-files=normal", "-z")
 	if err != nil {
 		return false, nil, err
 	}
@@ -703,7 +704,7 @@ func nodeEnsureHarnessStateExcludes(ctx context.Context, git relayCommandRunner,
 // is never truncated.
 func nodeWorktreeIgnored(ctx context.Context, git relayCommandRunner, path string) ([]string, error) {
 	// -z prints raw paths (no core.quotePath C-quoting), NUL-terminated.
-	out, err := git(ctx, "-C", path, "status", "--porcelain", "--ignored", "-z")
+	out, err := git(ctx, "-C", path, "status", "--porcelain", "--untracked-files=normal", "--ignored", "-z")
 	if err != nil {
 		return nil, err
 	}
@@ -923,6 +924,9 @@ func (client *HubClient) nodeWorktreePrepareRun(ctx context.Context, tracker *no
 		return nodeWorktreePrepareResult{Outcome: nodeOutcomeGitTooOld}, ""
 	}
 	repo := ownerRepo[strings.IndexByte(ownerRepo, '/')+1:]
+	if strings.EqualFold(repo, nodeWorktreeHoldDir) || strings.EqualFold(args.Dir, nodeWorktreeHoldDir) {
+		return nodeWorktreePrepareResult{}, "invalid_args"
+	}
 	clone := filepath.Join(workRoot, repo)
 	// The clone must be a direct child of the work root before anything is
 	// created there.
@@ -2050,25 +2054,8 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 	}
 	// Ignored files, then live panes, are read last, right before removal,
 	// so the window for a new file or a new pane is as short as possible.
-	ignored, err := nodeWorktreeIgnored(ctx, git, worktree.Path)
-	if err != nil {
-		return nodeWorktreeRemoveResult{Outcome: nodeRemoveStatusCheckFailed}, ""
-	}
-	var unsafe []string
-	for _, name := range ignored {
-		if !nodeRegenerable(args.Regenerable, name) {
-			unsafe = append(unsafe, name)
-		}
-	}
-	if len(unsafe) > 0 {
-		// `git worktree remove` deletes ignored files too; only expendable
-		// output the caller named may go with it. files names the refusing
-		// paths, bounded only in what is reported — every path is checked.
-		reported := unsafe
-		if len(reported) > 64 {
-			reported = reported[:64]
-		}
-		return nodeWorktreeRemoveResult{Outcome: nodeRemoveIgnoredFiles, Files: reported}, ""
+	if refusal := nodeWorktreeRemovalIgnored(ctx, git, worktree.Path, args.Regenerable); refusal.Outcome != "" {
+		return refusal, ""
 	}
 	// The pane list is a stale snapshot the moment it is read, so the usage
 	// check re-reads it immediately before the removal itself.
@@ -2079,23 +2066,7 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 	if inUse {
 		return nodeWorktreeRemoveResult{Outcome: nodeRemovePaneInUse}, ""
 	}
-	for _, name := range toDelete {
-		if err := os.Remove(filepath.Join(worktree.Path, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nodeWorktreeRemoveResult{Outcome: nodeOutcomeGitFailed}, ""
-		}
-	}
-	if _, err := git(ctx, "-C", main, "worktree", "remove", worktree.Path); err != nil {
-		return nodeWorktreeRemoveResult{Outcome: nodeOutcomeGitFailed}, ""
-	}
-	if !args.Detached {
-		// -d, never -D: git itself still refuses a branch that never merged. A
-		// branch that survives is logged, not hidden — the worktree is gone and
-		// the receipt reads removed either way.
-		if _, err := git(ctx, "-C", main, "branch", "-d", entry.Branch); err != nil {
-			slog.Warn("worktree.remove: branch delete failed", "branch", entry.Branch)
-		}
-	}
-	return nodeWorktreeRemoveResult{Outcome: nodeRemoveRemoved, Worktree: worktree, Disposable: toDelete}, ""
+	return client.nodeWorktreeRemoveGuarded(ctx, git, workRoot, worktree, entry.Branch, args, toDelete), ""
 }
 
 // nodePaneInUse reports whether any live pane — agent or plain shell — sits
