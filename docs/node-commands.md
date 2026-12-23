@@ -1264,11 +1264,13 @@ worktree.** The other fields then hold only what could be read.
 | `upstream` | the branch's configured upstream as a full `refs/remotes/...` name, else `""` (detached, none, or not a remote ref) |
 | `upstream_head` | the commit that upstream ref points to locally, else `""` |
 | `touched_at` | unix seconds: the newest mtime of the worktree gitdir's `index`, `HEAD`, `logs/HEAD` and the worktree root directory; 0 when one cannot be read |
+| `process_in_use` | boolean included in every evidence object from updated nodes. True when a process with the node's effective UID has its working directory, executable or an open file at or below the resolved worktree path. |
 | `error` | `""` or one fixed code naming the first read that failed |
 
 The codes are `lock-unreadable`, `status-unreadable`, `base-unreadable`,
-`upstream-unreadable`, `mtime-unreadable`, `head-changed` and `timeout`. A
-missing `origin/<base>` ref is `base-unreadable`, never `merged:false`. No
+`upstream-unreadable`, `mtime-unreadable`, `process-scan-incomplete`,
+`head-changed` and `timeout`. A missing `origin/<base>` ref is
+`base-unreadable`, never `merged:false`. No
 configured upstream is not an error. `head-changed` means HEAD no longer read
 as `worktree.head` after the other reads. A git that succeeds but reports that
 it skipped something (an unreadable directory, a broken ref) failed that read,
@@ -1282,6 +1284,37 @@ an `assume-unchanged` entry, or a `skip-worktree` entry whose file is there, is
 **Submodules are not read.** An index that holds any gitlink (mode `160000`),
 whatever its flags and whether the submodule is checked out or not, is
 `status-unreadable` (decision on PR #1166, hk 9993 comment 57901).
+
+The process scan runs after the Git reads and before the final HEAD check.
+It resolves symlinks on the worktree path and matches the whole path or a
+descendant separated by `/`. An open file still counts after deletion.
+The node and any other process of its effective UID count. Scan commands
+run from `/` and are excluded by PID. The scan does not inspect the resources
+of processes with another effective UID, scan inside containers separately,
+or read Linux memory maps. Process IDs, names, paths and command lines from
+the scan never enter the result or the log.
+
+| Process scan outcome | `process_in_use` | Scan error |
+|---|---|---|
+| A readable process uses the worktree | `true` | none, even if other processes could not be read |
+| No process uses it and every eligible process was read | `false` | none |
+| No use was seen and an eligible process could not be read | `false` | `process-scan-incomplete` |
+| A process exited during the scan before its resources could be read | ignored | none for that process |
+| A process has another effective UID | ignored | none for that process |
+| The scanner is unavailable, fails or produces unparseable output | `false` | `process-scan-incomplete` |
+| The shared budget expires during the scan | `false` | `timeout` |
+
+On Linux the node reads `cwd`, `exe` and open descriptor links under
+`/proc`. It tolerates permission denials for these kernel process names:
+`sshd`, `sshd-session`, `(sd-pam)`, `sd-pam`, `ssh-agent`, `gpg-agent`
+and `tailscaled`. Their readable paths still count. On macOS the node lists
+eligible processes with `ps`, excluding zombies, and reads one `lsof` scan
+with a 32 MiB output limit. The scan includes per-thread working directories.
+A process with an unreadable working directory, open file or executable
+makes the scan incomplete if it is still live afterward. A worktree path
+with an ambiguous `lsof` representation also makes the scan incomplete. An earlier
+evidence error keeps its code. Older nodes omit `process_in_use`, so callers
+should treat an omitted field as unknown.
 
 The evidence reads share one 5-second budget. They are read-only: every git
 call of the request's inspection and evidence uses `--no-optional-locks`,

@@ -25,18 +25,20 @@ const nodeWorktreeEvidenceBudget = 5 * time.Second
 
 // The closed set of evidence error codes, each naming the read that failed.
 const (
-	nodeEvidenceLockUnreadable     = "lock-unreadable"
-	nodeEvidenceStatusUnreadable   = "status-unreadable"
-	nodeEvidenceBaseUnreadable     = "base-unreadable"
-	nodeEvidenceUpstreamUnreadable = "upstream-unreadable"
-	nodeEvidenceMtimeUnreadable    = "mtime-unreadable"
-	nodeEvidenceHeadChanged        = "head-changed"
-	nodeEvidenceTimeout            = "timeout"
+	nodeEvidenceLockUnreadable        = "lock-unreadable"
+	nodeEvidenceStatusUnreadable      = "status-unreadable"
+	nodeEvidenceBaseUnreadable        = "base-unreadable"
+	nodeEvidenceUpstreamUnreadable    = "upstream-unreadable"
+	nodeEvidenceMtimeUnreadable       = "mtime-unreadable"
+	nodeEvidenceHeadChanged           = "head-changed"
+	nodeEvidenceTimeout               = "timeout"
+	nodeEvidenceProcessScanIncomplete = "process-scan-incomplete"
 )
 
 var nodeWorktreeEvidenceCodes = map[string]bool{
 	"": true, nodeEvidenceLockUnreadable: true, nodeEvidenceStatusUnreadable: true, nodeEvidenceBaseUnreadable: true,
 	nodeEvidenceUpstreamUnreadable: true, nodeEvidenceMtimeUnreadable: true, nodeEvidenceHeadChanged: true, nodeEvidenceTimeout: true,
+	nodeEvidenceProcessScanIncomplete: true,
 }
 
 type nodeWorktreeEvidenceArgs struct {
@@ -52,7 +54,9 @@ type nodeWorktreeEvidence struct {
 	Upstream         string   `json:"upstream"`
 	UpstreamHead     string   `json:"upstream_head"`
 	TouchedAt        int64    `json:"touched_at"`
-	Error            string   `json:"error"`
+	// Nil preserves an older node's missing field through the hub decoder.
+	ProcessInUse *bool  `json:"process_in_use,omitempty"`
+	Error        string `json:"error"`
 }
 
 // nodeWorktreeEvidenceArgFields holds the evidence object to exactly one
@@ -119,7 +123,7 @@ func nodeGitSkippedSomething(stderr string) bool {
 
 // nodeReadWorktreeEvidence reads tree's evidence against origin/<base> without
 // changing the checkout or its refs. git must be a nodeEvidenceGitRunner.
-func nodeReadWorktreeEvidence(ctx context.Context, git relayCommandRunner, tree *nodeWorktree, base string) *nodeWorktreeEvidence {
+func nodeReadWorktreeEvidence(ctx context.Context, git relayCommandRunner, tree *nodeWorktree, base string, scan nodeWorktreeProcessScanner) *nodeWorktreeEvidence {
 	ctx, cancel := context.WithTimeout(ctx, nodeWorktreeEvidenceBudget)
 	defer cancel()
 	evidence := &nodeWorktreeEvidence{Ignored: []string{}}
@@ -158,6 +162,11 @@ func nodeReadWorktreeEvidence(ctx context.Context, git relayCommandRunner, tree 
 		evidence.TouchedAt = touched
 	} else {
 		fail(nodeEvidenceMtimeUnreadable)
+	}
+	inUse, scanError := nodeWorktreeProcessEvidence(ctx, tree.Path, scan)
+	evidence.ProcessInUse = &inUse
+	if scanError != "" {
+		fail(scanError)
 	}
 	// Last: the reads above describe the inspected commit only if HEAD held.
 	if head, err := git(ctx, "-C", tree.Path, "rev-parse", "HEAD"); err != nil || strings.TrimSpace(string(head)) != tree.Head {

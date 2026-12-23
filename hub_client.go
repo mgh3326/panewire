@@ -298,6 +298,8 @@ type HubClient struct {
 	creditPresence    *creditPresenceSource // the node's credit pool presence publisher; fixtures set it, a missing one builds the default.
 	nodeCloseSettle   time.Duration         // fixture seam; zero is nodePaneCloseSettle.
 
+	nodeWorktreeProcessScan nodeWorktreeProcessScanner // fixture seam; nil scans this host.
+
 	nodeWorktreeHoldRename func(int, string, int, string) error // fixture seam; nil uses renameat.
 
 	// ladderClockBound is a fixture seam for the final ladder-close gate's
