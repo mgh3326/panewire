@@ -11,15 +11,19 @@ import (
 	"github.com/mgh3326/panewire/internal/fleet"
 )
 
-// unrecordedJobStore is an hk with no record of any job.
-type unrecordedJobStore struct{}
+// fixedJobStore is an hk that holds one state for every job, and no record when
+// the state is empty.
+type fixedJobStore struct{ state string }
 
-func (unrecordedJobStore) Claim(context.Context, string, string, string) error { return nil }
+func (fixedJobStore) Claim(context.Context, string, string, string) error { return nil }
 
-func (unrecordedJobStore) Put(context.Context, string, map[string]any) error { return nil }
+func (fixedJobStore) Put(context.Context, string, map[string]any) error { return nil }
 
-func (unrecordedJobStore) Get(context.Context, string) (map[string]any, error) {
-	return nil, fleet.ErrJobNotFound
+func (s fixedJobStore) Get(context.Context, string) (map[string]any, error) {
+	if s.state == "" {
+		return nil, fleet.ErrJobNotFound
+	}
+	return map[string]any{"state": s.state}, nil
 }
 
 // emptyHerdrRunner lists no agent, pane, tab or workspace.
@@ -35,6 +39,27 @@ func (emptyHerdrRunner) Run(_ context.Context, c fleet.Command) fleet.Result {
 // The final job.lost the pane sweep writes for a failed spawn (hk 10039) is one
 // the node's relay sends to the hub, with the job's owner lane.
 func TestFailedSpawnFinalLossReachesTheRelay(t *testing.T) {
+	sent := relayedFailedSpawnLosses(t, fixedJobStore{})
+	if len(sent) != 1 {
+		t.Fatalf("relayed job.lost events = %d", len(sent))
+	}
+	got := sent[0]
+	if got.JobID != "j" || got.OwnerLane != "owner" || got.AgentLabel != "agent-j" || got.Epoch != 1 || !got.Final || got.Reason != fleet.SweepFailedSpawn || got.PaneID != "p-j" {
+		t.Fatalf("relayed = %+v", got)
+	}
+}
+
+// The end of a job hk already holds completed sends the hub no loss.
+func TestFailedSpawnOfACompletedRecordRelaysNoLoss(t *testing.T) {
+	if sent := relayedFailedSpawnLosses(t, fixedJobStore{state: "completed"}); len(sent) != 0 {
+		t.Fatalf("relayed = %+v", sent)
+	}
+}
+
+// relayedFailedSpawnLosses runs one pass over a day-old failed spawn and returns
+// the job.lost events the node's relay would send.
+func relayedFailedSpawnLosses(t *testing.T, jobStore fleet.JobStore) []hubScannedRelayEvent {
+	t.Helper()
 	root := t.TempDir()
 	// No producer may reach the developer's hk.
 	t.Setenv("HOME", root)
@@ -54,7 +79,7 @@ func TestFailedSpawnFinalLossReachesTheRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	app := &fleet.App{
-		Runner: emptyHerdrRunner{}, Policy: policy, Home: root, Jobs: jobs, Arbiter: ledger, JobStore: unrecordedJobStore{},
+		Runner: emptyHerdrRunner{}, Policy: policy, Home: root, Jobs: jobs, Arbiter: ledger, JobStore: jobStore,
 		Now:   func() time.Time { return time.Now().Add(25 * time.Hour) },
 		Sleep: func(context.Context, time.Duration) error { return nil },
 		Out:   io.Discard, Err: io.Discard,
@@ -68,11 +93,5 @@ func TestFailedSpawnFinalLossReachesTheRelay(t *testing.T) {
 			sent = append(sent, event)
 		}
 	}
-	if len(sent) != 1 {
-		t.Fatalf("relayed job.lost events = %d", len(sent))
-	}
-	got := sent[0]
-	if got.JobID != "j" || got.OwnerLane != "owner" || got.AgentLabel != "agent-j" || got.Epoch != 1 || !got.Final || got.Reason != fleet.SweepFailedSpawn || got.PaneID != "p-j" {
-		t.Fatalf("relayed = %+v", got)
-	}
+	return sent
 }

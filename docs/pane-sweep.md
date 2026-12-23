@@ -151,7 +151,7 @@ same agent name, so both rows that close need it.
 | pane listed in its own tab, agent row named as the label, status idle or done | close | end |
 | pane listed, agent row named as the label, any other status | keep | keep |
 | pane listed in its own tab, no agent row, the tab holds only this pane | close | end |
-| the agent list names the pane by the label but the pane list does not | keep | keep |
+| the agent list names the pane by the label, but the pane list does not, or has it in another tab | keep | keep |
 | pane listed, and none of the rows above | keep: not proven ours | end |
 | pane in neither list, or no `pane_id` recorded, and no agent or tab carries the label | none | end |
 | pane in neither list, or no `pane_id` recorded, but an agent or tab carries the label | keep | keep |
@@ -163,16 +163,20 @@ same agent name, so both rows that close need it.
 - A close needs the same proof on two reads across the sweep's settle (2 s), and
   saves the pane's screen first, as the ended-job close does. A failed save or
   close keeps the job for the next pass.
-- Right before the close the pass writes `job.failed_spawn_closing` with the
-  pane. Once that pane is in neither list, a later pass ends the job, whatever
-  else still carries the label, and does not wait another day for this record.
+- Once herdr answers the close, the pass writes `job.failed_spawn_closed` with
+  the pane. With that record, a later pass ends the job once the pane is in
+  neither list, whatever else still carries the label, and does not wait another
+  day for the record. A failed close writes none, so an agent or tab that carries
+  the label still keeps the job: the pane may only have moved to another id.
 - The end runs under the end lock and then the job's operation lock, with the
   ledger re-read there and unchanged. An hk record that is `claimed` or `spawned`
   becomes `lost` with `end_reason` `failed_spawn`; no record, or a record already
   terminal, is left as it is. Then come the final `job.lost` with the same
   reason, the quota lease release and the reap. The `job.lost` names the claim's
   owner lane, the owner epoch and the agent label, without which the node does
-  not relay it to the hub as this job's loss.
+  not relay it to the hub as this job's loss. It names no owner lane, and so is
+  not relayed, when hk holds the job `completed` or its record names a successor,
+  or the job was replaced.
 - hk is written first. A failed write or lease release leaves the rest for a
   later pass, and a repeated pass writes nothing twice. Once hk holds this
   rule's end, or the job's `job.lost` is written, a later pass finishes it

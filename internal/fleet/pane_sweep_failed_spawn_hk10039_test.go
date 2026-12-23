@@ -591,13 +591,26 @@ func (f *failedSpawnFixture) opened(id, pane, tab string) {
 	}
 }
 
-// An agent list that names a pane the pane list does not is judged again later.
+// An agent list that names a pane the pane list does not, or names it in
+// another tab, is judged again later.
 func TestFailedSpawnKeepsBothWhileTheListsDisagree(t *testing.T) {
-	f := newFailedSpawnFixture(t)
-	pane := f.failedSpawn("j", "cleanup_pending")
-	f.agents = []Agent{{Pane: pane, Name: "agent-j", Status: "idle"}}
-	f.passAt("j", 25*time.Hour)
-	f.wantKept("j")
+	for name, list := range map[string]func(f *failedSpawnFixture){
+		"no pane row": func(f *failedSpawnFixture) {
+			f.agents = []Agent{{Pane: "p-j", Name: "agent-j", Status: "idle"}}
+		},
+		"another tab": func(f *failedSpawnFixture) {
+			f.agentOn("p-j", "agent-j", "idle")
+			f.agents[0].Tab = "t-other"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFailedSpawnFixture(t)
+			f.failedSpawn("j", "cleanup_pending")
+			list(f)
+			f.passAt("j", 25*time.Hour)
+			f.wantKept("j")
+		})
+	}
 }
 
 // The relay sends a final loss only with its owner lane, and takes an absent
@@ -699,6 +712,116 @@ func TestFailedSpawnFinishesACloseAfterAFailedHKWrite(t *testing.T) {
 	}
 }
 
+// A close that failed says nothing about a pane that then answers to another id.
+func TestFailedSpawnKeepsBothWhenAFailedCloseLeavesTheAgentElsewhere(t *testing.T) {
+	f := newFailedSpawnFixture(t)
+	pane := f.failedSpawn("j", "cleanup_pending")
+	f.agentOn(pane, "agent-j", "idle")
+	f.fail["pane close"] = true
+	f.passAt("j", 25*time.Hour)
+	f.fail["pane close"] = false
+	f.agents, f.panes, f.tabs = nil, nil, nil
+	f.agentOn("p-moved", "agent-j", "working")
+	f.runner.Calls = nil
+	f.runPass()
+	f.wantKept("j")
+}
+
+// The shared final-loss path announces no loss for work hk holds completed or
+// for a job another took over; this end is announced no differently.
+func TestFailedSpawnAnnouncesNoLossForWorkCompletedOrTakenOver(t *testing.T) {
+	cases := map[string]struct {
+		record   map[string]any
+		replaced bool
+		relayed  bool
+	}{
+		"hk completed":           {record: map[string]any{"state": "completed"}},
+		"hk names a successor":   {record: map[string]any{"state": "lost", "end_reason": "handed_over_to=next"}},
+		"ledger says replaced":   {replaced: true},
+		"hk lost by another end": {record: map[string]any{"state": "lost"}, relayed: true},
+		"hk escalated":           {record: map[string]any{"state": "escalated"}, relayed: true},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFailedSpawnFixture(t)
+			f.failedSpawn("j", "cleanup_pending")
+			if c.record != nil {
+				// hk completes only a spawned record.
+				if err := f.store.Put(t.Context(), "j", map[string]any{"state": "spawned"}); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.store.Put(t.Context(), "j", c.record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.replaced {
+				if err := f.a.event(t.Context(), "j", "job.replaced", map[string]any{"replaced_by": "next"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.passAt("j", 25*time.Hour)
+			lost := f.lost("j")
+			if len(lost) != 1 || f.reaped("j") == nil {
+				t.Fatalf("job.lost = %v, job.reaped = %v", lost, f.reaped("j"))
+			}
+			if got := str(lost[0], "owner_lane"); (got == "owner") != c.relayed || got != "" && got != "owner" {
+				t.Fatalf("owner_lane = %q, relayed want %t", got, c.relayed)
+			}
+		})
+	}
+}
+
+// A successor is recorded without the job's locks, also while the job is being
+// ended.
+func TestFailedSpawnAnnouncesNoLossForAJobReplacedDuringItsEnd(t *testing.T) {
+	f := newFailedSpawnFixture(t)
+	pane := f.failedSpawn("j", "cleanup_pending")
+	f.agentOn(pane, "agent-j", "idle")
+	base := f.runner.Do
+	f.runner.Do = func(c Command) Result {
+		if c.Name == "herdr" && strings.HasPrefix(strings.Join(c.Args, " "), "pane close ") {
+			if err := f.a.event(t.Context(), "j", "job.replaced", map[string]any{"replaced_by": "next"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return base(c)
+	}
+	f.passAt("j", 25*time.Hour)
+	lost := f.lost("j")
+	if len(lost) != 1 || str(lost[0], "owner_lane") != "" || f.reaped("j") == nil {
+		t.Fatalf("job.lost = %v, job.reaped = %v", lost, f.reaped("j"))
+	}
+}
+
+// A pass canceled right after its close still records it, so a later pass
+// finishes the end although the split tab keeps the label.
+func TestFailedSpawnRecordsTheCloseOfACanceledPass(t *testing.T) {
+	f := newFailedSpawnFixture(t)
+	pane := f.failedSpawn("j", "cleanup_pending")
+	f.agentOn(pane, "agent-j", "idle")
+	f.panes = append(f.panes, Pane{Pane: "p-side", Tab: "t-" + pane})
+	ctx, cancel := context.WithCancel(t.Context())
+	base := f.runner.Do
+	f.runner.Do = func(c Command) Result {
+		result := base(c)
+		if c.Name == "herdr" && strings.HasPrefix(strings.Join(c.Args, " "), "pane close ") {
+			cancel()
+		}
+		return result
+	}
+	f.store.putErr = errors.New("hk down")
+	f.now = f.now.Add(26 * time.Hour)
+	if _, err := f.sweeper.pass(ctx, f.a, paneSweepOwnerAge); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.closed(); !slices.Equal(got, []string{pane}) || len(f.lost("j")) != 0 {
+		t.Fatalf("closed=%v lost=%v", got, f.lost("j"))
+	}
+	f.store.putErr = nil
+	f.runPass()
+	f.wantEnded("j", pane, true)
+}
+
 // A failed screen save or pane close keeps the job, and the next pass finishes
 // it with one hk write and one final job.lost.
 func TestFailedSpawnRetriesAFailedScreenSaveOrClose(t *testing.T) {
@@ -730,12 +853,12 @@ func TestFailedSpawnRetriesAFailedScreenSaveOrClose(t *testing.T) {
 			}
 			records := 0
 			for _, ev := range events {
-				if ev.Kind == failedSpawnClosingKind {
+				if ev.Kind == failedSpawnClosedKind {
 					records++
 				}
 			}
 			if records != 1 {
-				t.Fatalf("closing records = %d", records)
+				t.Fatalf("close records = %d", records)
 			}
 		})
 	}

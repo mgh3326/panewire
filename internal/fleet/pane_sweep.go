@@ -1899,6 +1899,18 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 
 var errPaneSweepLedgerUnreadable = errors.New("pane sweep ownership ledger unreadable")
 
+// endReasonNamesSuccessor reports that the job record says another job took
+// this one over.
+func endReasonNamesSuccessor(rec map[string]any) bool {
+	for _, field := range strings.Fields(str(rec, "end_reason")) {
+		key, successor, _ := strings.Cut(field, "=")
+		if successor != "" && (key == "replaced_by" || key == "handed_over_to") {
+			return true
+		}
+	}
+	return false
+}
+
 // settlePaneSweepFinalLoss confirms the shared job record before asking the
 // hub to settle it. The hub uses finality to release the task role.
 func (a *App) settlePaneSweepFinalLoss(ctx context.Context, j Job, markErr error) error {
@@ -1926,11 +1938,8 @@ func (a *App) settlePaneSweepFinalLoss(ctx context.Context, j Job, markErr error
 		}
 		return errors.New("handoffkeep job loss is not confirmed")
 	}
-	for _, field := range strings.Fields(str(rec, "end_reason")) {
-		key, successor, _ := strings.Cut(field, "=")
-		if successor != "" && (key == "replaced_by" || key == "handed_over_to") {
-			return nil
-		}
+	if endReasonNamesSuccessor(rec) {
+		return nil
 	}
 	if state == "completed" {
 		// Row 2b (design-lane decision): completed without done evidence keeps main's no-final behaviour because a final can contradict a completion.
