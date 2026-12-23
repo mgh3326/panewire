@@ -21,6 +21,7 @@ func TestNodeWorktreeProcessLsof(t *testing.T) {
 		err                    error
 	}{
 		{name: "matching file despite missing cwd", out: cwdElsewhere + "f3\x00n" + tree + "/file\x00\n", use: true},
+		{name: "new process holds file", out: cwdElsewhere + "p17\x00\nf3\x00n" + tree + "/file\x00\n", use: true},
 		{name: "complete", out: cwdElsewhere + "p11\x00\nfcwd\x00n" + tree + ".sibling\x00\n"},
 		{name: "live omission", out: cwdElsewhere, after: first, code: nodeEvidenceProcessScanIncomplete},
 		{name: "ended omission", out: cwdElsewhere, after: "10 42 S\n11 42 Z\n"},

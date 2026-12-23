@@ -59,7 +59,7 @@ func TestNodeWorktreeProcessEvidence(t *testing.T) {
 }
 
 func TestNodeWorktreeProcessChildren(t *testing.T) {
-	for _, name := range []string{"cwd", "file", "deleted file", "executable", "sibling", "symlink"} {
+	for _, name := range []string{"cwd", "file", "deleted file", "executable", "sibling", "sibling with deleted suffix", "symlink"} {
 		t.Run(name, func(t *testing.T) {
 			f := newEvidenceFixture(t)
 			const marker = "process-fixture-secret"
@@ -93,8 +93,11 @@ func TestNodeWorktreeProcessChildren(t *testing.T) {
 			case "executable":
 				executable = filepath.Join(f.tree, marker)
 				copyNodeProcessExecutable(t, executable)
-			case "sibling":
+			case "sibling", "sibling with deleted suffix":
 				dir = f.tree + "." + marker
+				if name == "sibling with deleted suffix" {
+					dir = f.tree + " (deleted)"
+				}
 				if err := os.Mkdir(dir, 0700); err != nil {
 					t.Fatal(err)
 				}
@@ -110,7 +113,7 @@ func TestNodeWorktreeProcessChildren(t *testing.T) {
 
 			args := map[string]any{"cwd": cwd, "evidence": map[string]any{"base": "main"}}
 			encoded, result := inspectWith(t, t.Context(), &HubClient{}, args)
-			checkNodeProcessEvidence(t, result.Evidence, name != "sibling", "")
+			checkNodeProcessEvidence(t, result.Evidence, !strings.HasPrefix(name, "sibling"), "")
 			if strings.Contains(string(encoded), marker) || strings.Contains(string(encoded), "\"pid\"") ||
 				strings.Contains(string(encoded), ":"+strconv.Itoa(cmd.Process.Pid)+",") {
 				t.Fatalf("reply contains process details: %s", encoded)

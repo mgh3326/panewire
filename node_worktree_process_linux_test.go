@@ -92,3 +92,15 @@ func TestNodeWorktreeProcessProc(t *testing.T) {
 		})
 	}
 }
+
+func TestNodeWorktreeProcessLegacyKernelThread(t *testing.T) {
+	tree := t.TempDir()
+	proc := fstest.MapFS{
+		"1/status": {Data: []byte("State:\tI (idle)\nUid:\t0\t0\t0\t0\n")},
+		"1/stat":   {Data: []byte("1 (kernel ) thread) I 0 0 0 0 -1 2097152 0")},
+	}
+	use, complete := nodeScanProcWorktree(t.Context(), proc, 0, tree)
+	if use || !complete {
+		t.Fatalf("got (%t, %t), want a complete negative", use, complete)
+	}
+}

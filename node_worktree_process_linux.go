@@ -69,6 +69,53 @@ func nodeProcWorktreeCandidate(proc fs.FS, dir string, uid int) (bool, error) {
 	return got == uid && kernel != "1" && !(strings.HasPrefix(state, "Z ") && threads == "1"), err
 }
 
+func nodeProcWorktreeLegacyKernelThread(proc fs.FS, dir string) bool {
+	// Older kernels expose PF_KTHREAD in stat without a Kthread line in
+	// status. Kernel threads have no userspace paths.
+	stat, err := fs.ReadFile(proc, path.Join(dir, "stat"))
+	if err != nil {
+		return false
+	}
+	const pfKthread = 0x00200000
+	raw := string(stat)
+	end := strings.LastIndexByte(raw, ')')
+	if end < 0 {
+		return false
+	}
+	// comm is parenthesized and can itself contain spaces and parentheses.
+	// Fields after it start at state (3), so flags (9) are at index 6.
+	fields := strings.Fields(raw[end+1:])
+	if len(fields) <= 6 {
+		return false
+	}
+	flags, err := strconv.ParseUint(fields[6], 10, 64)
+	return err == nil && flags&pfKthread != 0
+}
+
+// Procfs appends " (deleted)" to unlinked paths. A deleted descendant
+// still has the worktree's directory prefix. If stripping the suffix changes
+// the match, one interpretation is the worktree directory itself. Check the
+// link's target so a live sibling with that literal suffix stays distinct.
+func nodeProcWorktreeLinkMatches(proc fs.FS, name, target, tree string) (bool, error) {
+	literal := nodeProcessPathInWorktree(target, tree)
+	stripped := nodeProcessPathInWorktree(strings.TrimSuffix(target, " (deleted)"), tree)
+	if literal == stripped {
+		return literal, nil
+	}
+	info, err := fs.Stat(proc, name)
+	if err != nil {
+		return false, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false, fs.ErrInvalid
+	}
+	if stat.Nlink == 0 {
+		return stripped, nil
+	}
+	return literal, nil
+}
+
 func nodeReadProcWorktree(ctx context.Context, proc fs.FS, dir string, uid int, tree string) (bool, bool) {
 	candidate, err := nodeProcWorktreeCandidate(proc, dir, uid)
 	if errors.Is(err, fs.ErrNotExist) || err == nil && !candidate {
@@ -81,10 +128,14 @@ func nodeReadProcWorktree(ctx context.Context, proc fs.FS, dir string, uid int, 
 	denied, failed := false, false
 	readLink := func(name string, transient bool) bool {
 		target, err := fs.ReadLink(proc, name)
+		if err == nil {
+			var matches bool
+			matches, err = nodeProcWorktreeLinkMatches(proc, name, target, tree)
+			if err == nil {
+				return matches
+			}
+		}
 		switch {
-		case err == nil:
-			return nodeProcessPathInWorktree(target, tree) ||
-				nodeProcessPathInWorktree(strings.TrimSuffix(target, " (deleted)"), tree)
 		case errors.Is(err, fs.ErrPermission):
 			denied = true
 		case transient && errors.Is(err, fs.ErrNotExist):
@@ -113,6 +164,9 @@ func nodeReadProcWorktree(ctx context.Context, proc fs.FS, dir string, uid int, 
 		}
 	}
 	if !failed && (!denied || nodeProcWorktreeKnownDaemon(proc, dir)) {
+		return false, true
+	}
+	if uid == 0 && nodeProcWorktreeLegacyKernelThread(proc, dir) {
 		return false, true
 	}
 	// A process may have exited (or become a zombie) during the link reads.
