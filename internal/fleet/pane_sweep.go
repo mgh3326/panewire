@@ -242,6 +242,9 @@ type paneSweepEnd struct {
 	// noPR: a completed author bound to its live task, closed because it
 	// proved to have no PR (pane_sweep_no_pr.go).
 	noPR bool
+	// keepWorktree: the reap leaves the worktree and its hand-over refs alone
+	// (pane_sweep_failed_spawn.go).
+	keepWorktree bool
 }
 
 const paneSweepEndIntentKind = "job.pane_sweep_end_intent"
@@ -532,6 +535,9 @@ type TaskPaneSweeper struct {
 	// endedSince is the first pass each pane's end held: the close deadline of
 	// an end the job record does not date (a task-derived end) starts there.
 	endedSince map[string]time.Time
+	// failedSpawnClosed holds the failed spawns whose pane a pass closed and
+	// whose end is not finished yet (pane_sweep_failed_spawn.go).
+	failedSpawnClosed map[string]bool
 	// failures caches the pending outcome files. settledFailures holds the jobs
 	// whose outcome is final
 	// (outcome_failed.go).
@@ -679,6 +685,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	s.expireEndedJobDirs(ctx, a)
 	now := a.Now()
 	var candidates, abandoned, all []Job
+	var failed []failedSpawn
 	unreadable := ""
 	for _, entry := range entries {
 		if !entry.IsDir() || !validID(entry.Name()) {
@@ -695,6 +702,12 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			continue
 		}
 		all = append(all, j)
+		// A failed spawn first: a reclaimed job can still carry an earlier
+		// attempt's pane, which no other rule of the pass may judge it by.
+		if f, ok := failedSpawnOf(j); ok {
+			failed = append(failed, f)
+			continue
+		}
 		switch {
 		case paneSweepAbandoned(j):
 			abandoned = append(abandoned, j)
@@ -713,7 +726,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	}
 	counts := map[string]int{}
 	defer s.reportEndedPanes(a, counts)
-	if len(candidates) == 0 && len(abandoned) == 0 {
+	if len(candidates) == 0 && len(abandoned) == 0 && len(failed) == 0 {
 		clear(s.idleSince)
 		s.reportStalePanes(0)
 		return nil, nil
@@ -737,6 +750,9 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	// before their panes are judged (hk 4747). Such a job is not one of this
 	// pass's candidates — it is still live until the end above.
 	swept := s.endAbandonedReviews(ctx, a, abandoned, agents, now)
+	// A spawn that failed after its pane opened has no other ender
+	// (pane_sweep_failed_spawn.go, hk 10039).
+	swept = append(swept, s.endFailedSpawns(ctx, a, failed, now)...)
 	if s.idleSince == nil {
 		s.idleSince = map[string]time.Time{}
 	}
@@ -1873,6 +1889,9 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 		// is removed or written to here, and the owner hears once.
 		s.info("task worktree kept", "job", latest.ID, "reason", "replaced")
 		a.announceReplacedClose(ctx, latest, successor)
+		return
+	}
+	if end.keepWorktree {
 		return
 	}
 	// A successor that ended releases the hand-over refs its branch contains,
