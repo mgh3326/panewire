@@ -140,6 +140,39 @@ func (client *HubClient) jobRelayOwed(ctx context.Context, job string) (bool, er
 	return false, nil
 }
 
+// paneDeliveredLast is the newest time a prompt or a relayed order reached, or
+// may have reached, pane: what the relay is typing now, then the node's prompt,
+// typed-pane and relay journals. Without the journals it answers an error,
+// never "none".
+func (client *HubClient) paneDeliveredLast(ctx context.Context, pane string) (time.Time, bool, error) {
+	// The order matters: a delivery leaves the in-flight mark only after its
+	// journal row is written, so a later read sees what that one just missed.
+	inFlight, last := client.paneTyping.read(pane)
+	if inFlight {
+		return client.nowUTC(), true, nil
+	}
+	client.outboxMu.Lock()
+	store := client.outbox
+	client.outboxMu.Unlock()
+	if store == nil {
+		return time.Time{}, false, errors.New("delivery journal unavailable")
+	}
+	found := !last.IsZero()
+	prompted := func(ctx context.Context, pane string) (time.Time, bool, error) {
+		return store.AttemptedDeliveryLastAt(ctx, pane, client.nowUTC())
+	}
+	for _, read := range []func(context.Context, string) (time.Time, bool, error){prompted, store.PaneTypedLastAt, store.RelayFirstDeliveredLastAt} {
+		at, ok, err := read(ctx, pane)
+		if err != nil {
+			return time.Time{}, false, err
+		}
+		if ok && (!found || at.After(last)) {
+			last, found = at, true
+		}
+	}
+	return last, found, nil
+}
+
 // nodeTaskPaneSweeper is the node's one TaskPaneSweeper. The local pass and the
 // hub's pane.sweep command share it: its deferred failure reps and idle times
 // live on it, so both must reach this instance under taskPaneSweepMu.
@@ -151,6 +184,9 @@ func (client *HubClient) nodeTaskPaneSweeper() *fleet.TaskPaneSweeper {
 			// The at-end job dir delete waits for the relay rows it owes
 			// (job_dir_end.go, hk 3704).
 			RelayOwed: client.jobRelayOwed,
+			// A consult report is not completed over a later prompt
+			// (hk 10040).
+			PaneDelivered: client.paneDeliveredLast,
 			Exclusive: func() func() {
 				client.nodeCommandMu.Lock()
 				return client.nodeCommandMu.Unlock

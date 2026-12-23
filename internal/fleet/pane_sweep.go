@@ -560,6 +560,11 @@ type TaskPaneSweeper struct {
 	// job (hk 3704). The at-end job dir delete reads it, and a nil reader
 	// means no at-end delete. The node's own sweeper sets it.
 	RelayOwed func(ctx context.Context, job string) (bool, error)
+	// PaneDelivered is the newest prompt or relayed order the node's delivery
+	// journals show reaching pane; ok is false when they hold none. The
+	// consult report rule reads it (pane_sweep_consult_report.go), and a nil
+	// reader means that rule completes nothing. The node's own sweeper sets it.
+	PaneDelivered func(ctx context.Context, pane string) (at time.Time, ok bool, err error)
 	// endedDirs holds the jobs whose at-end dir delete is still owed, by job
 	// id, with the time the end was recorded (job_dir_end.go).
 	endedDirs map[string]time.Time
@@ -720,6 +725,13 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 		clear(s.idleSince)
 		s.info("task pane sweep kept every pane", "reason", "herdr-unreadable")
 		return nil, nil
+	}
+	// A consult that left its report and never ran `done` is completed from it
+	// (pane_sweep_consult_report.go, hk 10040), before anything is judged.
+	// endAbandonedReviews needs no such filter: it writes only over the ledger
+	// it was handed, and a pane loss before the settle keeps its end.
+	if held := s.completeReportedConsults(ctx, a, all, agents, now); len(held) > 0 {
+		candidates = withoutRevivedJobs(candidates, held)
 	}
 	// The node ends its own reviewer and consult jobs that never ran `done`
 	// before their panes are judged (hk 4747). Such a job is not one of this

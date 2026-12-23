@@ -177,6 +177,8 @@ type HubClient struct {
 	relayAckWaiters   map[string]chan hubOutboundMessage
 	outbox            *Store
 	outboxMu          sync.Mutex
+	// paneTyping is what the relay is typing and has not journaled yet.
+	paneTyping relayPaneTyping
 	// now is the outbox retry clock. Tests pin it; production leaves it nil.
 	now func() time.Time
 	// fleetEvents writes a fleet event. Tests substitute a recorder; production

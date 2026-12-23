@@ -12,16 +12,16 @@ Before it judges any pane, the pass ends a reviewer or consult job that never
 ran `panewire done` (hk 4747). Who owns a posted result differs by role: only a
 reviewer has a second ender, the hub's posted-result pass
 (docs/hub-spawn-operations.md#ending-a-reviewer-job-that-posted-a-result). A
-consult's answer is its `report.md`, no pass completes it, and its consumer
-reads a lost record as a failed consult, so cleanup never stands in for
-completion.
+consult's answer is its `report.md` and its consumer reads a lost record as a
+failed consult, so cleanup never stands in for completion: a consult that left
+its report is completed from it ("A consult that left its report", below).
 
 | Role | Result evidence | Pane proven gone | Pane present |
 |---|---|---|---|
 | reviewer | posted | keep: the hub's end | keep: the hub's end |
 | reviewer | absent | `pane_gone`, reaped | timeout at the limit plus 15 min |
 | reviewer | unjudgeable | `pane_gone`, reaped | keep; retry the read |
-| consult | posted | `pane_gone`, reaped | keep: no timeout |
+| consult | posted | `pane_gone`, reaped | no timeout; completed from `report.md` |
 | consult | absent | `pane_gone`, reaped | timeout at the limit plus 15 min |
 | consult | unjudgeable | `pane_gone`, reaped | keep; retry the read |
 
@@ -57,6 +57,68 @@ the pass waits for the lock cancels a reviewer's end. The hk record is written
 first: the pane sweep never sees a `job.lost` hk does not hold, and a committed
 hk end whose ledger event failed is repaired with hk's own reason. Each end logs
 once with the job and the reason.
+
+### A consult that left its report
+
+A consult that writes `report.md` and stops without `panewire done` would stay
+live, with its quota lease, for good. Before the ends above and before it judges
+any pane, the pass completes such a consult with that report, by the steps of
+`done` (publish, settle, pin, notify), so the owner gets the answer and the
+lease is released (hk 10040, `internal/fleet/pane_sweep_consult_report.go`).
+The pane then closes by the ended-job rule. All of these must hold on the pass:
+
+| # | Condition | Otherwise |
+|---|---|---|
+| 1 | `report.md` in the job folder is a regular file, not a link, not empty, within the size `done` uploads (64 MiB), and its mtime is later than the job's newest spawn, reclaim or re-prompt | not completed by this rule |
+| 2 | its mtime is at least 6 h old (the decision timeout; no flag or setting) | wait |
+| 3 | the pane's row proves this job (the sweep's ownership proof) and is not `working` | wait |
+| 4 | the job has no open question, and no prompt or decision answer was delivered to it after the report's mtime | wait |
+| 5 | no hub close is open on the job, and its hk record is still `claimed` or `spawned` | leave to that owner |
+
+- "Delivered" is read from the job's ledger (re-prompt, answered decision) and
+  from the node store: every prompt whose send was attempted, proven or not,
+  at the time the send ended (one still being sent counts as now, for up to an
+  hour from its request); first relay deliveries; and each pane a relay may
+  have typed into, proven or not (`pane_typed`, kept across restarts). A relay
+  still being typed counts from memory. A node whose store cannot be read
+  completes nothing.
+- An announced quota stop does not block the rule, whether it is older or newer
+  than the report: the report is the answer. The quiet timeout keeps its
+  quota-stop exception.
+- The bytes are read once, through the job folder, and the completion carries
+  exactly those bytes and their digest. Conditions 1, 3, 4 and 5 are proved
+  again (3 from a fresh pane list) under the end lock and the operation lock, so a `panewire done` running at the
+  same time ends in one completion. A report that changed meanwhile waits for a
+  later pass.
+- `job.completed` carries `completed_by:"node"` and
+  `reason:"consult_report_idle"`; the notice to the owner lane is what `done`
+  sends, and a failed upload is handled as `done` handles it (the job completes
+  and the report stays on disk).
+- A failed hk completion is not handled as `done` handles it: until hk has the
+  record `completed`, nothing is announced, the lease is kept and the pane is
+  not closed, and a later pass tries again.
+- The pass writes `job.consult_report_completing`, naming the report's digest,
+  before the first step. Once hk holds the record completed with that report, a
+  later pass finishes the completion from the receipts `done` keeps. It needs
+  neither the pane nor `report.md`, which may be gone or hold other bytes by
+  then: conditions 1 to 4 are not asked again, and a completed record never
+  completes other bytes. A report that was never uploaded and is gone is
+  announced with no document.
+- The ended-job close would take the pane of a stopped consult long before its
+  report is 6 h old. While the report passes condition 1 and is younger than
+  that, and hk has not ended the record and the pane is still listed, the pane
+  is not closed. It is also kept while a completion is unfinished, and on a pass
+  that could not decide because a read, a lock or a step failed.
+- The job's watcher ends an announced quota stop as `lost` after its hand-off
+  grace, hk takes only one terminal write, and that end releases the lease even
+  when its hk write fails. So the watcher leaves the consult to this rule: while
+  the pane is listed, the report passes condition 1 and it is younger than 7 h
+  (the 6 h and an hour of sweep passes); and, at any age, while a completion
+  this rule started is unfinished (hk holds it or cannot be read, or the listed
+  pane's report is still the bytes it named and hk has not ended the record
+  another way).
+- A consult whose pane is gone before the settle step still ends as `pane_gone`.
+  Reviewers and implementers are not judged by this rule.
 
 ## Completed job revived
 
