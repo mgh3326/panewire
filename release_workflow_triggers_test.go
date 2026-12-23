@@ -12,14 +12,22 @@ import (
 
 // checkReleaseTriggers pins the `on:` block of release.yml (docs/releasing.md):
 // a push to main starts no run, a v* tag push publishes, and pull requests and
-// manual dispatch keep their triggers. Any other push filter is rejected, so a
-// branch filter cannot come back through a new key.
+// manual dispatch keep their triggers. Any other trigger key is rejected, so
+// neither a branch filter nor a second run trigger (create, workflow_run, ...)
+// can come back through a new key.
 func checkReleaseTriggers(raw []byte) error {
 	var wf struct {
 		On map[string]any `yaml:"on"`
 	}
 	if err := yaml.Unmarshal(raw, &wf); err != nil {
 		return err
+	}
+	for trigger := range wf.On {
+		switch trigger {
+		case "push", "pull_request", "workflow_dispatch":
+		default:
+			return fmt.Errorf("release.yml on: has unexpected trigger %q: %v", trigger, wf.On)
+		}
 	}
 	push, ok := wf.On["push"].(map[string]any)
 	if !ok {
@@ -80,6 +88,16 @@ func TestReleaseTriggersMutantsFail(t *testing.T) {
 			name:   "tag trigger removed",
 			target: "    tags: ['v*']\n",
 			repl:   "",
+		},
+		{
+			name:   "create trigger added",
+			target: "  pull_request:\n",
+			repl:   "  create:\n  pull_request:\n",
+		},
+		{
+			name:   "workflow_run trigger added",
+			target: "  pull_request:\n",
+			repl:   "  workflow_run:\n    workflows: [CI]\n  pull_request:\n",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

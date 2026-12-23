@@ -42,9 +42,10 @@ Triggers in `release.yml`:
   above, except for test tags `v0.0.0-*`, which publish nothing.
 - **Pull request:** runs `go build ./...` only. It builds no release assets and
   publishes nothing.
-- **Manual `workflow_dispatch`:** with `publish` unset (the default), builds the
-  dry-run tag `v0.0.0-dryrun.<run>` and publishes nothing. With `publish` set,
-  the ref must be a `vMAJOR.MINOR.PATCH` tag.
+- **Manual `workflow_dispatch`:** a tag ref builds under the tag's own name,
+  a branch ref builds the dry-run tag `v0.0.0-dryrun.<run>` (the Resolve
+  release tag step). Nothing is published unless `publish` is set; with
+  `publish` set, the ref must be a `vMAJOR.MINOR.PATCH` tag.
 
 A build without a version argument (`sh scripts/build-release.sh dist/release`)
 still stamps `pw-<first 7 hex of HEAD>`.
