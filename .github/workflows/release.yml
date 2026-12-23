@@ -4,7 +4,9 @@ name: Release
 # (`panewire version` prints it) and attaches them, with SHA256SUMS, to the
 # tag's GitHub Release. A test tag v0.0.0* (e.g. v0.0.0-test.1) runs the
 # same build and checks on the tag but is never published.
-# Main pushes and manual runs build dry-run assets without publishing.
+# A push to main starts no run here: scripts/auto-tag.py reserves the patch tag
+# for that commit and dispatches this workflow on the tag with publish=true.
+# Manual runs build dry-run assets without publishing (publish=false).
 # Pull requests run a fast Go build.
 # Hosts pull published assets themselves (the fleet updater, or
 # docs/runbooks/node-update.md); publishing to nodes stays a separate,
@@ -12,7 +14,6 @@ name: Release
 on:
   push:
     tags: ['v*']
-    branches: [main]
   pull_request:
   workflow_dispatch:
     inputs:
