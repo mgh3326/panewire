@@ -31,10 +31,23 @@
 Pushing a test tag `v0.0.0-<anything>` (for example `v0.0.0-test.1`) runs
 the same build and checks on a real tag and publishes nothing.
 
-Every pull request runs the same build and checks for the dry-run tag
-`v0.0.0-dryrun.<run>`, and publishes nothing. A build without a version
-argument (`sh scripts/build-release.sh dist/release`) still stamps
-`pw-<first 7 hex of HEAD>`.
+Triggers in `release.yml`:
+
+- **Push to `main`:** starts no run of `release.yml`. `scripts/auto-tag.py`
+  reserves the next patch tag for that commit and dispatches the workflow on
+  the tag with `publish=true`; that dispatch is the release described above. A
+  commit that `auto-tag.py` skips (unchanged or docs-only content) gets no
+  release.
+- **Push of a `v*` tag:** runs the release build. It publishes, as described
+  above, except for test tags `v0.0.0-*`, which publish nothing.
+- **Pull request:** runs `go build ./...` only. It builds no release assets and
+  publishes nothing.
+- **Manual `workflow_dispatch`:** with `publish` unset (the default), builds the
+  dry-run tag `v0.0.0-dryrun.<run>` and publishes nothing. With `publish` set,
+  the ref must be a `vMAJOR.MINOR.PATCH` tag.
+
+A build without a version argument (`sh scripts/build-release.sh dist/release`)
+still stamps `pw-<first 7 hex of HEAD>`.
 
 ## How hosts get it
 
