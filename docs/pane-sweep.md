@@ -122,6 +122,76 @@ The pane then closes by the ended-job rule. All of these must hold on the pass:
 - A consult whose pane is gone before the settle step still ends as `pane_gone`.
   Reviewers and implementers are not judged by this rule.
 
+## Failed spawns
+
+A spawn that fails after its pane opened writes `job.cleanup_pending`, and
+usually `job.cleanup_refused`, and never `job.spawned`. Without this rule no
+pass takes such a job: its pane stays open, its hk record stays `claimed` and
+its quota lease is not released (hk 10039,
+`internal/fleet/pane_sweep_failed_spawn.go`).
+
+A job is a **failed spawn** when its ledger has a cleanup record after its newest
+claim, no `job.spawned` after that claim, and no terminal or reaped event after
+it. Every role counts. The pass judges it only when its newest event of any kind
+is at least 24 h old: before that the hub, a retry or a reconciliation may still
+own it. No flag or setting changes the age.
+
+The pane is the newest non-empty `pane_id` of the cleanup records; the label is
+theirs, else the claim's. The lists are the agent, pane and tab lists of the
+herdr session the attempt's records name, else the node's.
+
+The pane is in its **own tab** when the tab list has that tab once, it carries the
+label, and it is the tab the attempt's `job.pane_opened` or
+`job.brief_submitting` record names, if one does. A reused pane id can carry the
+same agent name, so both rows that close need it.
+
+| What the lists show | Pane | Job |
+|---|---|---|
+| a list could not be read | keep | keep, next pass |
+| pane listed in its own tab, agent row named as the label, status idle or done | close | end |
+| pane listed, agent row named as the label, any other status | keep | keep |
+| pane listed in its own tab, no agent row, the tab holds only this pane | close | end |
+| the agent list names the pane by the label, but the pane list does not, or has it in another tab | keep | keep |
+| pane listed, and none of the rows above | keep: not proven ours | end |
+| pane in neither list, or no `pane_id` recorded, and no agent or tab carries the label | none | end |
+| pane in neither list, or no `pane_id` recorded, but an agent or tab carries the label | keep | keep |
+
+- An open question of the pane keeps both (the #563 guard). The pass looks again
+  after the last list read, before it closes or ends anything. The question
+  window starts at the attempt's claim, and a pane that an earlier attempt's
+  `job.spawned` named does not hold this one.
+- A close needs the same proof on two reads across the sweep's settle (2 s), and
+  saves the pane's screen first, as the ended-job close does. A failed save or
+  close keeps the job for the next pass.
+- Once herdr answers the close, the pass writes `job.failed_spawn_closed` with
+  the pane. With that record, a later pass ends the job once the pane is in
+  neither list, whatever else still carries the label, and does not wait another
+  day for the record. A failed close writes none, so an agent or tab that carries
+  the label still keeps the job: the pane may only have moved to another id.
+- The end runs under the end lock and then the job's operation lock, with the
+  ledger re-read there and unchanged. An hk record that is `claimed` or `spawned`
+  becomes `lost` with `end_reason` `failed_spawn`; no record, or a record already
+  terminal, is left as it is. Then come the final `job.lost` with the same
+  reason, the quota lease release and the reap. The `job.lost` names the claim's
+  owner lane, the owner epoch and the agent label, without which the node does
+  not relay it to the hub as this job's loss. It names no owner lane, and so is
+  not relayed, when hk holds the job `completed` or its record names a successor,
+  or the job was replaced. A job whose owner grant or attempt changed by then is
+  kept for a later pass.
+- hk is written first. A failed write or lease release leaves the rest for a
+  later pass, and a repeated pass writes nothing twice. Once hk holds this
+  rule's end, or the job's `job.lost` is written, a later pass finishes it
+  without judging the pane or a question again; a written `job.lost` does not
+  wait another day.
+- This rule removes no worktree; the separate daily checkout sweep still applies
+  its own rules (see Checkout sweep).
+- Each ended job logs one line, `node ended a failed spawn`, with the job, the
+  pane, whether the pane was closed and the reason. A job kept past its day logs
+  `failed spawn kept` with why.
+
+A job with a `job.spawned` after its newest claim is judged by the other rules
+of this document.
+
 ## Completed job revived
 
 Before any close decision, a pass revives a completed job whose pane is busy

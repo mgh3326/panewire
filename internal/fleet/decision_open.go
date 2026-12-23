@@ -80,6 +80,30 @@ func OpenLaneQuestion(inboxRoot, jobID, pane string, now time.Time, timeout time
 	if spawned != "" && spawned != pane {
 		return "", false, ErrJobPaneChanged
 	}
+	return openQuestionSince(inboxRoot, pane, since, resumed, now, timeout)
+}
+
+// noOpenAttemptQuestion is the close guard of an attempt that wrote no
+// job.spawned (pane_sweep_failed_spawn.go). A spawned pane in the ledger is
+// then an earlier attempt's and says nothing about pane, so it is not compared,
+// and the window starts no earlier than claimed. Unreadable records fail closed
+// as OpenLaneQuestion's do.
+func noOpenAttemptQuestion(a *App, jobID, pane string, claimed, now time.Time) bool {
+	inboxRoot := filepath.Dir(a.Jobs)
+	since, resumed, _, err := readJobDecisionLedger(filepath.Join(inboxRoot, "jobs", jobID, "events"))
+	if err != nil {
+		return false
+	}
+	if claimed.After(since) {
+		since = claimed
+	}
+	_, open, err := openQuestionSince(inboxRoot, pane, since, resumed, now, DecisionTimeout())
+	return err == nil && !open
+}
+
+// openQuestionSince is the question pane is still waiting on among its lane
+// events from since on.
+func openQuestionSince(inboxRoot, pane string, since time.Time, resumed map[string]bool, now time.Time, timeout time.Duration) (string, bool, error) {
 	latest, err := newestLaneEventFromPane(filepath.Join(inboxRoot, "events-lane"), pane, since)
 	if err != nil {
 		return "", false, err

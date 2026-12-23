@@ -242,6 +242,9 @@ type paneSweepEnd struct {
 	// noPR: a completed author bound to its live task, closed because it
 	// proved to have no PR (pane_sweep_no_pr.go).
 	noPR bool
+	// keepWorktree: the reap leaves the worktree and its hand-over refs alone
+	// (pane_sweep_failed_spawn.go).
+	keepWorktree bool
 }
 
 const paneSweepEndIntentKind = "job.pane_sweep_end_intent"
@@ -508,6 +511,9 @@ type TaskPaneSweeper struct {
 	// returns after it, so a close never interleaves with another acting node
 	// command (node_command.go nodeCommandMu).
 	Exclusive func() (release func())
+	// BeforeFailedSpawnLoss runs right before a failed spawn's final job.lost is
+	// appended; tests only (pane_sweep_failed_spawn.go).
+	BeforeFailedSpawnLoss func()
 	// EndedOpen receives this pass's count of ended-job panes still open past
 	// paneSweepStaleAge, which the node reports to the hub for its alarm (hk
 	// 4904). It is called once per measured pass, zero included; a pass that
@@ -679,6 +685,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	s.expireEndedJobDirs(ctx, a)
 	now := a.Now()
 	var candidates, abandoned, all []Job
+	var failed []failedSpawn
 	unreadable := ""
 	for _, entry := range entries {
 		if !entry.IsDir() || !validID(entry.Name()) {
@@ -695,6 +702,12 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			continue
 		}
 		all = append(all, j)
+		// A failed spawn first: a reclaimed job can still carry an earlier
+		// attempt's pane, which no other rule of the pass may judge it by.
+		if f, ok := failedSpawnOf(j); ok {
+			failed = append(failed, f)
+			continue
+		}
 		switch {
 		case paneSweepAbandoned(j):
 			abandoned = append(abandoned, j)
@@ -713,7 +726,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	}
 	counts := map[string]int{}
 	defer s.reportEndedPanes(a, counts)
-	if len(candidates) == 0 && len(abandoned) == 0 {
+	if len(candidates) == 0 && len(abandoned) == 0 && len(failed) == 0 {
 		clear(s.idleSince)
 		s.reportStalePanes(0)
 		return nil, nil
@@ -737,6 +750,9 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	// before their panes are judged (hk 4747). Such a job is not one of this
 	// pass's candidates — it is still live until the end above.
 	swept := s.endAbandonedReviews(ctx, a, abandoned, agents, now)
+	// A spawn that failed after its pane opened has no other ender
+	// (pane_sweep_failed_spawn.go, hk 10039).
+	swept = append(swept, s.endFailedSpawns(ctx, a, failed, now)...)
 	if s.idleSince == nil {
 		s.idleSince = map[string]time.Time{}
 	}
@@ -1875,6 +1891,9 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 		a.announceReplacedClose(ctx, latest, successor)
 		return
 	}
+	if end.keepWorktree {
+		return
+	}
 	// A successor that ended releases the hand-over refs its branch contains,
 	// before its worktree goes (sweep_handover_ref.go, hk 5870).
 	s.releaseHandoverRefs(ctx, a, str(latest.Receipt, "cwd"), end)
@@ -1882,6 +1901,18 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 }
 
 var errPaneSweepLedgerUnreadable = errors.New("pane sweep ownership ledger unreadable")
+
+// endReasonNamesSuccessor reports that the job record says another job took
+// this one over.
+func endReasonNamesSuccessor(rec map[string]any) bool {
+	for _, field := range strings.Fields(str(rec, "end_reason")) {
+		key, successor, _ := strings.Cut(field, "=")
+		if successor != "" && (key == "replaced_by" || key == "handed_over_to") {
+			return true
+		}
+	}
+	return false
+}
 
 // settlePaneSweepFinalLoss confirms the shared job record before asking the
 // hub to settle it. The hub uses finality to release the task role.
@@ -1910,11 +1941,8 @@ func (a *App) settlePaneSweepFinalLoss(ctx context.Context, j Job, markErr error
 		}
 		return errors.New("handoffkeep job loss is not confirmed")
 	}
-	for _, field := range strings.Fields(str(rec, "end_reason")) {
-		key, successor, _ := strings.Cut(field, "=")
-		if successor != "" && (key == "replaced_by" || key == "handed_over_to") {
-			return nil
-		}
+	if endReasonNamesSuccessor(rec) {
+		return nil
 	}
 	if state == "completed" {
 		// Row 2b (design-lane decision): completed without done evidence keeps main's no-final behaviour because a final can contradict a completion.
