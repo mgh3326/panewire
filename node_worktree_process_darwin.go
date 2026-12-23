@@ -148,16 +148,18 @@ func nodeParseWorktreeLsof(ctx context.Context, out string, ps, scanner int, tre
 			read.cwd = read.cwd || fd == "cwd" && absolute
 			// lsof can report these failures in the name field and still
 			// exit successfully. A closed or revoked descriptor holds no file.
-			vnodeFailed := strings.HasPrefix(file, "vnode: ") && file != "vnode: FD unavailable"
-			read.failed = read.failed || fd == "err" || fd == "txt" && !absolute ||
-				file == "no more information" || vnodeFailed
+			kind, problem, hasProblem := strings.Cut(file, ": ")
+			lookupFailed := hasProblem && (kind == "vnode" || kind == "socket") && problem != "FD unavailable"
+			threadOrText := fd == "twd" || fd == "txt"
+			read.failed = read.failed || fd == "err" || threadOrText && !absolute ||
+				file == "no more information" || lookupFailed
 			reads[pid] = read
 
 			descriptor, err := strconv.Atoi(fd)
 			isOpenFile := fd == "fp." || err == nil && descriptor >= 0
 			// Trust lsof's effective-UID selection for paths. A process
 			// might have started or changed UID since the ps snapshot.
-			if absolute && (fd == "cwd" || fd == "txt" || isOpenFile) && nodeProcessPathInWorktree(file, tree) {
+			if absolute && (fd == "cwd" || threadOrText || isOpenFile) && nodeProcessPathInWorktree(file, tree) {
 				inUse = true
 			}
 		default:
