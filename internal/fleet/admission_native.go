@@ -19,9 +19,10 @@ const gateModeShadow = "shadow" // retired config value retained for migration d
 
 // Refusals for a named account's stored reading, worded as pacelever words them.
 const (
-	msgAccountStale     = "fresh automatic shared quota unavailable for account"
-	msgAccountMalformed = "shared quota observation unusable for account"
-	msgSharedQuotaDown  = "shared quota unavailable for account"
+	msgAccountStale       = "fresh automatic shared quota unavailable for account"
+	msgLocalRefreshFailed = "; local refresh failed"
+	msgAccountMalformed   = "shared quota observation unusable for account"
+	msgSharedQuotaDown    = "shared quota unavailable for account"
 )
 
 func validateGateMode(quota map[string]any) error {
@@ -320,7 +321,7 @@ func (a *App) loadAccount(ctx context.Context, in *admissionInputs, key string, 
 			// this account, so the plan may differ from it here.
 			a.wouldMeasureLine("", pool)
 		} else if checkQuotaPlain(runQuotaCommand(ctx, a.Runner, refreshCommand(pool, "", true), "quota refresh", 60*time.Second), "quota refresh") != nil {
-			why = msgAccountStale + "; local refresh failed"
+			why = msgAccountStale + msgLocalRefreshFailed
 		} else if latest, err = a.sharedLatest(ctx, key); err != nil {
 			return msgSharedQuotaDown
 		} else {

@@ -27,7 +27,7 @@ type QuotaFull struct {
 // quotaFullReasons are the gate reasons (admission_verdict.go) that say the
 // seat's quota is full. A refusal the request, the catalog or the policy
 // decided ("pool excluded by policy", "e6_arm_required") and an unmeasured
-// reading ("measurement unavailable") are not full quota and stay refusals.
+// reading belong to their own refusal classes.
 var quotaFullReasons = []string{freeLimitReason, "quota exhausted window=", "credit_exhausted balance="}
 
 const (
@@ -61,6 +61,22 @@ func QuotaFullRefusal(text string) (full QuotaFull, ok bool) {
 		}
 	}
 	return QuotaFull{}, false
+}
+
+// QuotaUnreadRefusal reads the reasons loadAccount can return for a reading
+// it could not use. Previous nodes report the same text under spawn_failed.
+func QuotaUnreadRefusal(text string) (string, bool) {
+	for _, line := range strings.Split(text, "\n") {
+		_, reason, found := strings.Cut(line, quotaGateRefusalPrefix)
+		if !found {
+			continue
+		}
+		switch reason = strings.TrimSpace(reason); reason {
+		case msgAccountStale, msgAccountStale + msgLocalRefreshFailed, msgAccountMalformed, msgSharedQuotaDown:
+			return reason, true
+		}
+	}
+	return "", false
 }
 
 // recordRefusedFreeLimit keeps what a free-limit refusal teaches: the limit's

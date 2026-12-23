@@ -285,6 +285,7 @@ hosts' own refusal codes give, and any other refusal is read from its text by
 | a tried host's `not_accepting(override_off)` (the accepting override is off) | `host_not_accepting(override_off)` | needs person (turn the override on) | its next check |
 | a tried host's `not_accepting(memory_pressure)` | `host_not_accepting(memory_pressure)` | self-clearing | its next check |
 | a tried host's `login_missing(<pool>)`: readiness dropped its only host for a missing login | `login_missing(<pool>)` | needs person (sign the pool's agent in) | its next check |
+| node quota readings unread and no candidate left | `quota_unread` | self-clearing | its timer only (earliest unread exclusion expiry, capped at the request's limit) |
 | a free limit ended by a time that fits the request's limit (see [A full quota](#a-full-quota-moves-an-automatic-request-on)) | `quota_reset` | self-clearing | its timer only (the limit's end) |
 | a host-pinned request failed at launch on that host (hk 7321 produces it; hk 7319 defines the code) | `launch_fault(<reason>)` | needs person (fix the host) | a repair of the host |
 
@@ -420,8 +421,8 @@ request and the requester replayed it.
 
 The refusal now has its own code, `quota_full` (reason `spawn_failed:quota_full`;
 the gate's three full-quota reasons: `free limit exceeded until`,
-`quota exhausted window=` and `credit_exhausted balance=`; an unmeasured reading
-or a policy refusal is not one). For an **automatic** request (`-m auto`,
+`quota exhausted window=` and `credit_exhausted balance=`). An unread account
+reading has [its own handling](#an-unread-quota-moves-an-automatic-request-on). For an **automatic** request (`-m auto`,
 `--host auto`) that refuses before the job claim (stage empty, `placement` or
 `checkout`) the hub keeps the request: the same request id, job and attempt stay,
 and `nextHostAfterRefusal` (`hub_spawn_quota_full.go`) unbinds the attempt,
@@ -462,6 +463,29 @@ outcomes in the hub's spawn records are the refusals that still reached a
 requester (before hk 5358 the same refusal read plain `spawn_failed` with the
 `quota gate:` text); the continuations are the hub log's
 `hub spawn refused by node; trying next candidate` lines with that reason.
+
+### An unread quota moves an automatic request on
+
+An older node's `spawn_failed` result with rc 4 identifies this refusal through
+the gate text. The hub applies the same automatic model and host, pre-claim and
+retryable checks as for a full quota. Pinned requests and other results keep
+their existing handling.
+
+| Node gate result | What the hub does |
+|---|---|
+| `fresh automatic shared quota unavailable for account` (with or without `; local refresh failed`), `shared quota observation unusable for account`, or `shared quota unavailable for account` | Saves a request-local exclusion for the account on the refusing host until the host refusal backoff ends. Without an account key, the exclusion covers the refused profile on that host. Placement resumes at once with the same request ID, job and attempt. |
+| No candidate left, including when some seats also refused with full quota | Parks as `quota_unread` until the earliest unread exclusion expires or the request reaches its own time limit. At the time limit the `given_up` outcome names the hosts and accounts that refused. |
+
+The hub stores the reason and expiry with the request, and logs one WARN
+`hub spawn refused by node; trying next candidate` with the gate reason. The
+continuation sends no failure notice, counts no launch fault, cools no pool,
+marks no account and adds no `--exclude-pool`. The hub's own quota refresh wait
+is unchanged.
+
+After rollback, the previous hub reads the unknown park reason as self-clearing
+and honors the saved next check. It treats the unknown exclusion as a generic
+host exclusion in the transport until the stored expiry. Both rows use the
+existing storage format.
 
 ### Parked notice
 

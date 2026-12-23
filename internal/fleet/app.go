@@ -61,6 +61,9 @@ type App struct {
 	// this decision may read the host view, and its release is called once the
 	// decision has told PlacementTry its host (or ended). Nil does not gate.
 	PlacementGate func(context.Context) (release func(), err error)
+	// SpawnSeatExcluded excludes a host's seat for this submission's placement.
+	// The hub supplies it from refusals this request has already received.
+	SpawnSeatExcluded func(host, profile, account string) bool
 	// ScheduleQuotaRefresh is set by the hub coordinator. It queues a node
 	// measurement without waiting and reports whether it queued or joined one:
 	// a caller the scheduler did not admit must not stay pending on it

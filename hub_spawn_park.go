@@ -24,6 +24,7 @@ import (
 // package owns the codes, their classes and the page's filter.
 const (
 	spawnParkQuota            = parkreason.Quota
+	spawnParkQuotaUnread      = parkreason.QuotaUnread
 	spawnParkLaunchBackoff    = parkreason.LaunchBackoff
 	spawnParkPoolCap          = parkreason.PoolCap
 	spawnParkHostFull         = parkreason.HostFull
@@ -213,6 +214,7 @@ var spawnParkRefusalCodes = []struct {
 }{
 	{spawnParkHostFull, []string{"task_slots_full", "active_jobs_max", "lanes_full"}, nil},
 	{spawnParkNodeDisconnected, []string{"disconnected"}, nil},
+	{spawnParkQuotaUnread, []string{"quota_unread"}, nil},
 	{spawnParkQuota, []string{"quota"}, nil},
 	{spawnParkLaunchBackoff, []string{"launch_backoff"}, nil},
 	{spawnParkBranchInUse, []string{"checkout_refused:branch_in_use"}, nil},
@@ -296,6 +298,9 @@ func spawnParkReasonOfRefusals(tried []fleet.PlacementCandidateRecord) string {
 	}
 	var reasons []string
 	for _, reason := range named {
+		if reason == spawnParkQuotaUnread {
+			return reason
+		}
 		if reason != "" {
 			reasons = append(reasons, reason)
 		}
@@ -336,7 +341,14 @@ func spawnParked(task hubSpawnTask, now time.Time) bool {
 // is noted again (not as a new event, and with no kick) for the next tick.
 func (h *HubServer) parkSpawnTask(ctx context.Context, task hubSpawnTask, reason, detail string, tried []hubSpawnTried, before map[string]uint64) (bool, error) {
 	now := h.now().UTC()
-	next := spawnParkUntil(task, now.Add(h.spawnParkRecheck()))
+	next := now.Add(h.spawnParkRecheck())
+	if reason == spawnParkQuotaUnread {
+		next = quotaUnreadNextCheck(task, now)
+		if next.IsZero() {
+			next = now
+		}
+	}
+	next = spawnParkUntil(task, next)
 	parked, err := h.inbox.store.parkSpawn(ctx, task.Request.RequestID, task.Attempt, reason, tried, next, now)
 	if err != nil || !parked {
 		return false, err
@@ -373,9 +385,9 @@ func (h *HubServer) noteSpawnWake(reasons ...string) {
 // markSpawnWakeLocked notes reason pending under spawnWakeMu, counting it as
 // an event when event is set; the pending set and the counts change
 // together, so a park can never miss a drained wake. launch_backoff,
-// quota_reset and branch_in_use are timer-only: no event wakes them.
+// quota_reset, quota_unread and branch_in_use are timer-only: no event wakes them.
 func (h *HubServer) markSpawnWakeLocked(event bool, reason string) {
-	if reason == spawnParkLaunchBackoff || reason == spawnParkQuotaReset || reason == spawnParkBranchInUse {
+	if reason == spawnParkLaunchBackoff || reason == spawnParkQuotaReset || reason == spawnParkQuotaUnread || reason == spawnParkBranchInUse {
 		return
 	}
 	if h.spawnWakes == nil {

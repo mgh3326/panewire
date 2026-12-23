@@ -783,10 +783,10 @@ func (h *HubServer) executeSpawnTask(parent context.Context, task hubSpawnTask) 
 		} else {
 			outcome.Fix = spawnQueueWaitFix(task, h.now())
 		}
-		h.finishSpawnOutcome(task, outcome)
+		finished := h.finishSpawnOutcome(task, outcome)
 		// A parked pass emitted no refusal event (App.Parks): its end at the
 		// limit is the one terminal spawn event (hk 4661).
-		if task.ParkReason != "" {
+		if finished && task.ParkReason != "" {
 			if ended, err := h.inbox.store.spawnTask(parent, task.Request.RequestID); err == nil && ended.Status == "given_up" {
 				h.emitFleet(fleetEvent{Kind: "spawn", Job: task.Job, RequestID: task.Request.RequestID, Outcome: "refused", Reason: "given_up", Detail: "park_reason=" + task.ParkReason})
 			}
@@ -954,7 +954,13 @@ func (h *HubServer) executeSpawnTask(parent context.Context, task hubSpawnTask) 
 	request := task.Request
 	// A seat a refusal found full stays out of this request's later
 	// selections (hk 5358).
-	liveHostExclusions := liveExclusions(task.Exclusions, h.now())
+	now := h.now()
+	liveHostExclusions := liveExclusions(task.Exclusions, now)
+	if !quotaUnreadNextCheck(task, now).IsZero() {
+		app.SpawnSeatExcluded = func(host, profile, account string) bool {
+			return quotaUnreadPlacementSeat(liveHostExclusions, h.now(), host, profile, account)
+		}
+	}
 	request.Args = withQuotaExclusions(request.Args, liveHostExclusions)
 	if spawnPinnedHost(task) == "" {
 		request.Args = withHostRefusalExclusions(request.Args, liveHostExclusions)
@@ -996,18 +1002,25 @@ func (h *HubServer) executeSpawnTask(parent context.Context, task hubSpawnTask) 
 	}
 	// The same test as the park below, so a parked pass emits no terminal
 	// refusal event on every recheck.
-	parks := func(err error) bool {
+	parkReason := func(err error) string {
 		// A claimed request may park on capacity too: at its limit the
 		// timeout ends it with the saved claim refusal (h.completeSpawn).
 		if err == nil || ctx.Err() != nil || task.Expires.IsZero() {
-			return false
+			return ""
 		}
-		if spawnClaimedAnswer(task, err) || len(quotaFullExcluded(task, h.now(), err, currentCandidates())) != 0 {
-			return false
+		now, candidates := h.now(), currentCandidates()
+		if spawnClaimedAnswer(task, err) || len(quotaFullExcluded(task, now, err, candidates)) != 0 {
+			return ""
 		}
-		return spawnParkReasonFor(fleet.ErrorCode(err), err.Error(), currentCandidates()) != ""
+		rc, text := fleet.ErrorCode(err), err.Error()
+		reason := spawnParkReasonFor(rc, text, candidates)
+		wakeRefused := rc == 81 && strings.HasPrefix(text, "wake target did not accept spawn")
+		if errors.Is(err, fleet.ErrQuotaUnreadSeats) || (reason != "" || wakeRefused) && !quotaUnreadNextCheck(task, now).IsZero() {
+			return spawnParkQuotaUnread
+		}
+		return reason
 	}
-	app.Parks = parks
+	app.Parks = func(err error) bool { return parkReason(err) != "" }
 	wakeBefore := h.spawnWakeSnapshot()
 	err = app.ExecuteSubmission(ctx, request)
 	if transport.bound {
@@ -1040,17 +1053,15 @@ func (h *HubServer) executeSpawnTask(parent context.Context, task hubSpawnTask) 
 	quotaRefused := quotaFullExcluded(task, h.now(), err, currentCandidates())
 	// No candidate can take it now: a request with a limit is parked, not
 	// ended, and is placed again on an event or its next check (hk 4661).
-	if !claimedAnswer && len(quotaRefused) == 0 && parks(err) {
-		if reason := spawnParkReasonFor(fleet.ErrorCode(err), err.Error(), currentCandidates()); reason != "" {
-			// A recognised no-candidate refusal never ends the request: a
-			// failed or ambiguous park write leaves it accepted for the next
-			// pass to park again.
-			if _, parkErr := h.parkSpawnTask(parent, task, reason, spawnRefusalLine(err.Error()), spawnParkTried(currentCandidates(), err), wakeBefore); parkErr != nil {
-				h.logger.Warn("hub spawn park not stored; retried next pass", "request_id", task.Request.RequestID, "reason", reason, "error", parkErr)
-			}
-			h.releasePlacementCount(task.Job)
-			return
+	if reason := parkReason(err); reason != "" {
+		// A recognised no-candidate refusal never ends the request: a
+		// failed or ambiguous park write leaves it accepted for the next
+		// pass to park again.
+		if _, parkErr := h.parkSpawnTask(parent, task, reason, spawnRefusalLine(err.Error()), spawnParkTried(currentCandidates(), err), wakeBefore); parkErr != nil {
+			h.logger.Warn("hub spawn park not stored; retried next pass", "request_id", task.Request.RequestID, "reason", reason, "error", parkErr)
 		}
+		h.releasePlacementCount(task.Job)
+		return
 	}
 	outcome.RC = fleet.ErrorCode(err)
 	outcome.Reason = fleet.AdmissionRefusalReason(err)
@@ -1518,7 +1529,19 @@ func (t *directSpawnTransport) Spawn(ctx context.Context, req fleet.HubSpawnRequ
 	// Reapply saved refusals through the existing candidate loop. In particular,
 	// a launch-proof refusal first tries another harness on this same host;
 	// other refusals rule out the host for the rest of this request (hk 4661: across its attempts).
-	for _, excluded := range liveExclusions(t.task.Exclusions, t.h.now()) {
+	now, profile := t.h.now(), hubSpawnArg(req.Args, "-m")
+	account := ""
+	if t.snapshotHost == req.Machine && t.snapshotProfile == profile {
+		account = t.snapshotAccountKey
+	}
+	if excluded, ok := quotaUnreadSeat(t.task.Exclusions, now, req.Machine, profile, account); ok {
+		t.h.releasePlacementCount(t.task.Job)
+		return fleet.HubSpawnReply{RC: excluded.RC, Error: excluded.Reason, NextHost: true}, nil
+	}
+	for _, excluded := range liveExclusions(t.task.Exclusions, now) {
+		if excluded.Reason == quotaUnreadReason {
+			continue
+		}
 		// A full quota rules out the seat, not the host: the host's other
 		// profiles stay candidates (hk 5358).
 		profileOnly := excluded.Reason == "launch_proof_failed" || spawnReasonQuotaFull(excluded.Reason) || t.task.ClaimedHost == excluded.Machine
@@ -1630,14 +1653,19 @@ func (t *directSpawnTransport) nextHostAfterRefusal(ctx context.Context, node hu
 	}
 	quotaFull, quotaFullOK := spawnQuotaFull(result)
 	quotaFullOK = quotaFullOK && spawnStageBeforeJobClaim(result.Stage) && spawnProfileAuto(t.task.Request.Args)
-	movesOn := spawnRefusalMovesOn(spawnResultReason(result), result.Stage) || spawnNotStarted(result) || quotaFullOK
-	if result.RC == 0 || !result.Retryable || !movesOn || !t.h.now().Before(t.task.Deadline) || spawnPinnedHost(t.task) != "" || firstNonEmptyString(hubSpawnArg(t.task.Request.Args, "--host"), "auto") != "auto" {
+	unread, quotaUnreadOK := spawnQuotaUnread(result)
+	quotaUnreadOK = quotaUnreadOK && spawnStageBeforeJobClaim(result.Stage) && spawnProfileAuto(t.task.Request.Args)
+	reason := spawnResultReason(result)
+	movesOn := spawnRefusalMovesOn(reason, result.Stage) || spawnNotStarted(result) || quotaFullOK || quotaUnreadOK
+	// A known pre-claim unread refusal also releases a late binding. The
+	// unbound request can then renew its deadline or give up at expires_at.
+	late := !t.h.now().Before(t.task.Deadline)
+	if result.RC == 0 || !result.Retryable || !movesOn || late && !quotaUnreadOK || pinned {
 		return false, nil
 	}
 	if result.Error == "launch_proof_failed" && result.RC != 70 {
 		return false, nil
 	}
-	reason := spawnResultReason(result)
 	exclusion := hubSpawnExclusion{Machine: node.Machine, Profile: hubSpawnArg(node.Args, "-m"), Reason: reason, RC: result.RC}
 	// A free limit that ends inside the request's time limit is waited out on
 	// the same pool; one that ends later moves the request on at once (hk 5358,
@@ -1651,6 +1679,11 @@ func (t *directSpawnTransport) nextHostAfterRefusal(ctx context.Context, node hu
 		}
 		exclusion.Account = t.refusedAccount(ctx, node, exclusion.Profile, quotaFull)
 		exclusion = t.h.learnQuotaFull(exclusion, quotaFull, band)
+	} else if quotaUnreadOK {
+		exclusion.Reason = quotaUnreadReason
+		exclusion.Account = t.task.PlacedAccountKey
+		exclusion.ExpiresMS = t.h.now().Add(t.h.hostRefusalBackoff()).UnixMilli()
+		reason = quotaUnreadReason + ": " + unread
 	} else if spawnRefusalTriesNextHost(reason) {
 		// A host-local refusal rules the host out for the launch backoff only:
 		// the state that caused it can be cleaned up in minutes, and a host
@@ -1658,7 +1691,7 @@ func (t *directSpawnTransport) nextHostAfterRefusal(ctx context.Context, node hu
 		exclusion.ExpiresMS = t.h.now().Add(t.h.hostRefusalBackoff()).UnixMilli()
 	}
 	var park *spawnUnbindPark
-	if quotaFullOK {
+	if quotaFullOK || quotaUnreadOK {
 		park = &spawnUnbindPark{reason: "", until: time.Time{}}
 		if wait {
 			park = &spawnUnbindPark{reason: spawnParkQuotaReset, until: hold}
@@ -1671,8 +1704,7 @@ func (t *directSpawnTransport) nextHostAfterRefusal(ctx context.Context, node hu
 	t.task, t.bound = task, false
 	// The refused host no longer holds this job; the next candidate counts it.
 	t.h.releasePlacementCount(task.Job)
-	if !quotaFullOK {
-		// A full quota is the seat's state, not a launch fault of the host.
+	if !quotaFullOK && !quotaUnreadOK {
 		t.h.observeLaunchResult(node.Machine, hubSpawnArg(node.Args, "-m"), result, reason, t.h.now().UTC())
 	}
 	t.h.logger.Warn("hub spawn refused by node; trying next candidate", "request_id", task.Request.RequestID, "node_request_id", node.RequestID, "job", task.Job, "host", node.Machine, "profile", hubSpawnArg(node.Args, "-m"), "rc", result.RC, "reason", reason)
@@ -2040,7 +2072,11 @@ func (t *directSpawnTransport) settleNodeResult(ctx context.Context, node hubSpa
 			if err != nil {
 				return fleet.HubSpawnReply{}, &fleet.HubError{Kind: "hub_spawn_pending"}
 			}
-			return fleet.HubSpawnReply{RequestID: result.RequestID, RC: result.RC, JobID: result.JobID, StdoutTail: result.StdoutTail, Error: spawnResultReason(result), NextHost: true, CheckoutMode: result.CheckoutMode}, nil
+			reason := spawnResultReason(result)
+			if _, ok := spawnQuotaUnread(result); ok {
+				reason = quotaUnreadReason
+			}
+			return fleet.HubSpawnReply{RequestID: result.RequestID, RC: result.RC, JobID: result.JobID, StdoutTail: result.StdoutTail, Error: reason, NextHost: true, CheckoutMode: result.CheckoutMode}, nil
 		}
 	}
 	changed, err := h.completeSpawn(h.closeCtx, t.task, outcome)
@@ -2226,14 +2262,16 @@ func (h *HubServer) startSpawnCoordinator(ctx context.Context) {
 	})
 }
 
-func (h *HubServer) finishSpawnOutcome(task hubSpawnTask, outcome hubSpawnOutcome) {
+func (h *HubServer) finishSpawnOutcome(task hubSpawnTask, outcome hubSpawnOutcome) bool {
 	outcome.E6Arm = task.Request.E6Arm
 	if outcome.Host == "" {
 		outcome.Host = spawnPinnedHost(task)
 	}
-	if changed, _ := h.completeSpawn(h.closeCtx, task, outcome); changed {
+	changed, err := h.completeSpawn(h.closeCtx, task, outcome)
+	if changed {
 		h.recordSpawnTrace(task, outcome)
 	}
+	return changed && err == nil
 }
 
 // spawnReceiptCheckoutPath reports whether cwd is where a spawn of checkout dir

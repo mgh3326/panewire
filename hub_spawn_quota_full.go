@@ -106,7 +106,7 @@ func (t *directSpawnTransport) savedPlacementChoice(ctx context.Context, host, p
 // text, where a host named like a reason would pass for one. A pass that
 // recorded no candidates keeps parking as before.
 func quotaFullExcluded(task hubSpawnTask, now time.Time, err error, candidates []fleet.PlacementCandidateRecord) []hubSpawnExclusion {
-	if err == nil || len(candidates) == 0 || strings.Contains(err.Error(), "concurrency cap") {
+	if err == nil || !quotaUnreadNextCheck(task, now).IsZero() || len(candidates) == 0 || strings.Contains(err.Error(), "concurrency cap") {
 		return nil
 	}
 	text := err.Error()

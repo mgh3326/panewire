@@ -28,6 +28,7 @@ const (
 const (
 	Quota          = "quota"
 	QuotaReset     = "quota_reset"
+	QuotaUnread    = "quota_unread"
 	PoolCap        = "pool_cap"
 	HostFull       = "host_full"
 	LaunchBackoff  = "launch_backoff"
