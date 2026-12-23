@@ -3,13 +3,14 @@ package fleet
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/cmdoutput"
 )
 
 // Runner is the process boundary. Arguments never pass through a local shell.
@@ -45,22 +46,24 @@ func (r ExecRunner) Run(ctx context.Context, c Command) Result {
 	cmd.Stdin = strings.NewReader(c.Input)
 	cmd.Dir = c.Dir
 	cmd.Env = append(os.Environ(), c.Env...)
-	var out, err bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &err
+	// Everything the command wrote before it exited is in the Result, however
+	// long this process waited for CPU and whether or not a helper still holds
+	// the descriptors.
+	out, stderr, e := cmdoutput.Run(cmd)
+	err := bytes.NewBuffer(stderr)
 	code := 0
-	if e := cmd.Run(); e != nil && !(errors.Is(e, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success()) {
+	if e != nil {
 		code = 1
 		if x, ok := e.(*exec.ExitError); ok && x.ExitCode() >= 0 {
 			code = x.ExitCode()
 		} else {
-			fmt.Fprintln(&err, e)
+			fmt.Fprintln(err, e)
 		}
 		if ctx.Err() != nil {
 			code = exitTimeout
 		}
 	}
-	return Result{out.String(), err.String(), code}
+	return Result{string(out), err.String(), code}
 }
 
 // Exit statuses are part of the CLI contract; docs/config.md lists them and

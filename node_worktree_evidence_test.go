@@ -305,26 +305,189 @@ func TestNodeWorktreeEvidencePartialCloneDoesNotFetch(t *testing.T) {
 	}
 }
 
+// reflogEntry is a logs/HEAD line as git writes it, without its newline.
+func reflogEntry(seconds int64) string {
+	id := strings.Repeat("a1", 20)
+	return fmt.Sprintf("%s %s fixture <fixture@example.invalid> %d +0900", id, id, seconds)
+}
+
+// touchedPaths returns the four paths touched_at reads: index, HEAD, the
+// worktree root and logs/HEAD.
+func (f evidenceFixture) touchedPaths(t *testing.T) (index, head, root, reflog string) {
+	t.Helper()
+	gitDir := nodeGit(t, f.tree, "rev-parse", "--absolute-git-dir")
+	return filepath.Join(gitDir, "index"), filepath.Join(gitDir, "HEAD"), f.tree, filepath.Join(gitDir, "logs", "HEAD")
+}
+
+func setEvidenceMtime(t *testing.T, at time.Time, paths ...string) {
+	t.Helper()
+	for _, path := range paths {
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// git gc rewrites a linked worktree's logs/HEAD even when it drops nothing, so
+// the file's mtime does not say that the worktree was used.
+func TestNodeWorktreeEvidenceTouchedAtAfterGC(t *testing.T) {
+	// Young enough that gc expires no entry.
+	old := time.Unix(time.Now().Add(-20*24*time.Hour).Unix(), 0)
+	t.Setenv("GIT_COMMITTER_DATE", fmt.Sprintf("@%d +0000", old.Unix()))
+	f := newEvidenceFixture(t)
+	index, head, root, reflog := f.touchedPaths(t)
+	setEvidenceMtime(t, old, index, head, root, reflog)
+
+	nodeGit(t, f.main, "gc", "-q")
+	info, err := os.Stat(reflog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().After(old.Add(time.Hour)) {
+		t.Fatalf("gc did not move the mtime of logs/HEAD: %v", info.ModTime())
+	}
+
+	if got := f.evidence(t, gitOnlyEvidenceClient(), "main"); got.TouchedAt != old.Unix() || got.Error != "" {
+		t.Fatalf("touched_at=%d error=%q, want %d", got.TouchedAt, got.Error, old.Unix())
+	}
+}
+
+// The newest of the three mtimes and the time in the last logs/HEAD entry
+// decides; the mtime of logs/HEAD does not.
 func TestNodeWorktreeEvidenceTouchedAt(t *testing.T) {
 	f := newEvidenceFixture(t)
-	gitDir := nodeGit(t, f.tree, "rev-parse", "--absolute-git-dir")
-	paths := []string{filepath.Join(gitDir, "index"), filepath.Join(gitDir, "HEAD"), filepath.Join(gitDir, "logs", "HEAD"), f.tree}
-	// The second base is before the Unix epoch: every mtime is then negative.
-	for _, old := range []time.Time{time.Unix(1_600_000_000, 0), time.Unix(-1_000_000, 0)} {
-		for i, newest := range paths {
-			for _, path := range paths {
-				if err := os.Chtimes(path, old, old); err != nil {
-					t.Fatal(err)
-				}
-			}
-			want := old.Add(time.Duration(i+1) * time.Hour)
-			if err := os.Chtimes(newest, want, want); err != nil {
+	index, head, root, reflog := f.touchedPaths(t)
+	check := func(t *testing.T, want int64) {
+		t.Helper()
+		if got := f.evidence(t, gitOnlyEvidenceClient(), "main"); got.TouchedAt != want || got.Error != "" {
+			t.Fatalf("touched_at=%d error=%q, want %d", got.TouchedAt, got.Error, want)
+		}
+	}
+	mtimePaths := []string{index, head, root}
+	old := time.Unix(1_600_000_000, 0)
+	newer := old.Add(time.Hour)
+	for _, newest := range mtimePaths {
+		t.Run("mtime of "+filepath.Base(newest), func(t *testing.T) {
+			writeEvidenceFile(t, reflog, reflogEntry(old.Unix())+"\n")
+			setEvidenceMtime(t, old, index, head, root)
+			setEvidenceMtime(t, newer, newest)
+			// Newer than every time that counts.
+			setEvidenceMtime(t, newer.Add(time.Hour), reflog)
+			check(t, newer.Unix())
+		})
+	}
+	t.Run("last entry of logs/HEAD", func(t *testing.T) {
+		// An older mtime than the entry's time, and an entry before the last
+		// one that is newer than it: only the last one is read.
+		writeEvidenceFile(t, reflog, reflogEntry(newer.Unix()+3600)+"\n"+reflogEntry(newer.Unix())+"\n")
+		setEvidenceMtime(t, old, index, head, root, reflog)
+		check(t, newer.Unix())
+	})
+	// Before the Unix epoch every mtime is negative. A reflog cannot hold such
+	// a time, so it is empty here and gives none.
+	before := time.Unix(-1_000_000, 0)
+	for _, base := range []time.Time{old, before} {
+		for _, newest := range mtimePaths {
+			t.Run(fmt.Sprintf("empty logs/HEAD, %s from %d", filepath.Base(newest), base.Unix()), func(t *testing.T) {
+				writeEvidenceFile(t, reflog, "")
+				setEvidenceMtime(t, base, index, head, root)
+				setEvidenceMtime(t, base.Add(time.Hour), newest)
+				setEvidenceMtime(t, base.Add(2*time.Hour), reflog)
+				check(t, base.Add(time.Hour).Unix())
+			})
+		}
+	}
+}
+
+// A last entry that cannot be read leaves the time unknown: neither the file's
+// mtime nor an earlier entry stands in for it.
+func TestNodeWorktreeEvidenceReflogUnreadable(t *testing.T) {
+	f := newEvidenceFixture(t)
+	_, _, _, reflog := f.touchedPaths(t)
+	id := strings.Repeat("a1", 20)
+	entry := func(oldID, newID, when string) string {
+		return oldID + " " + newID + " fixture <fixture@example.invalid> " + when + "\n"
+	}
+	good := reflogEntry(1_600_000_000) + "\n"
+	content := func(last string) func(t *testing.T) {
+		return func(t *testing.T) { writeEvidenceFile(t, reflog, good+last) }
+	}
+	// Exactly the last 64 KiB of a longer entry, and in git's form by itself.
+	inner := reflogEntry(1_600_000_002) + "\t"
+	inner += strings.Repeat("m", 64<<10-len(inner)-1) + "\n"
+	for _, tc := range []struct {
+		name    string
+		arrange func(t *testing.T)
+	}{
+		{"missing", func(*testing.T) {}},
+		{"a directory", func(t *testing.T) {
+			if err := os.Mkdir(reflog, 0700); err != nil {
 				t.Fatal(err)
 			}
-			if got := f.evidence(t, gitOnlyEvidenceClient(), "main"); got.TouchedAt != want.Unix() || got.Error != "" {
-				t.Fatalf("newest %s: touched_at=%d error=%q, want %d", newest, got.TouchedAt, got.Error, want.Unix())
+		}},
+		{"a symlink", func(t *testing.T) {
+			writeEvidenceFile(t, reflog+".real", good)
+			if err := os.Symlink("HEAD.real", reflog); err != nil {
+				t.Fatal(err)
 			}
-		}
+		}},
+		{"no newline", content(reflogEntry(1_600_000_001))},
+		{"an empty last line", content("\n")},
+		{"short old id", content(entry(id[1:], id, "1600000001 +0900"))},
+		{"short new id", content(entry(id, id[1:], "1600000001 +0900"))},
+		{"long id", content(entry(id, id+"a", "1600000001 +0900"))},
+		{"id between the two lengths", content(entry(id+strings.Repeat("a", 12), id, "1600000001 +0900"))},
+		{"id that is not hex", content(entry(id, "g"+id[1:], "1600000001 +0900"))},
+		{"seconds that are not a number", content(entry(id, id, "16000000x1 +0900"))},
+		{"negative seconds", content(entry(id, id, "-1600000001 +0900"))},
+		{"seconds over int64", content(entry(id, id, "9223372036854775808 +0900"))},
+		{"zone missing", content(entry(id, id, "1600000001"))},
+		{"zone without a sign", content(entry(id, id, "1600000001 0900"))},
+		{"zone too short", content(entry(id, id, "1600000001 +900"))},
+		{"no tab before the message", content(entry(id, id, "1600000001 +0900 message"))},
+		{"no email", content(id + " " + id + " fixture 1600000001 +0900\n")},
+		{"last entry over 64 KiB", content(reflogEntry(1_600_000_001) + "\t" + strings.Repeat("m", 64<<10) + "\n")},
+		{"the tail of a long entry", content(reflogEntry(1_600_000_001) + "\t" + inner)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.RemoveAll(reflog); err != nil {
+				t.Fatal(err)
+			}
+			tc.arrange(t)
+			if got := f.evidence(t, gitOnlyEvidenceClient(), "main"); got.TouchedAt != 0 || got.Error != nodeEvidenceMtimeUnreadable {
+				t.Fatalf("touched_at=%d error=%q, want 0 and %q", got.TouchedAt, got.Error, nodeEvidenceMtimeUnreadable)
+			}
+		})
+	}
+}
+
+func TestNodeWorktreeEvidenceReflogReadable(t *testing.T) {
+	f := newEvidenceFixture(t)
+	_, _, _, reflog := f.touchedPaths(t)
+	// Newer than the fixture's mtimes, so the entry decides; a time in the
+	// future is used as it is.
+	const when = 4_000_000_000
+	id := strings.Repeat("a1", 20)
+	long := strings.Repeat("aB", 32)
+	named := func(oldID, newID, name string) string {
+		return fmt.Sprintf("%s %s %s <fixture@example.invalid> %d -0330\n", oldID, newID, name, when)
+	}
+	message := reflogEntry(when) + "\t"
+	for _, tc := range []struct{ name, content string }{
+		{"no message", reflogEntry(when) + "\n"},
+		{"a message that looks like a time", message + "commit: a > b\t1600000000 +0000\n"},
+		{"a name with spaces", named(id, id, "A Fixture  Name")},
+		{"an empty name", named(id, id, "")},
+		{"64-digit ids", named(long, long, "fixture")},
+		{"a large file", strings.Repeat(reflogEntry(1_600_000_000)+"\n", 1000) + reflogEntry(when) + "\n"},
+		{"an entry that is all of the 64 KiB", message + strings.Repeat("m", 64<<10-len(message)-1) + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeEvidenceFile(t, reflog, tc.content)
+			if got := f.evidence(t, gitOnlyEvidenceClient(), "main"); got.TouchedAt != when || got.Error != "" {
+				t.Fatalf("touched_at=%d error=%q, want %d", got.TouchedAt, got.Error, when)
+			}
+		})
 	}
 }
 
