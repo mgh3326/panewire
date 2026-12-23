@@ -265,6 +265,12 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_first_delivery.deliv
 		db.Close()
 		return nil, err
 	}
+	// One row per relay send that has not ended (relay_pane_typing.go). One a
+	// stopped node left behind stays and counts like pane_typed.
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS pane_typing_sends (id INTEGER PRIMARY KEY AUTOINCREMENT, pane TEXT NOT NULL, at_ms INTEGER NOT NULL)`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	// ROB-1353 keeps its observation sequence and settle candidates in the
 	// node journal.  These tables are deliberately separate from relay_sent:
 	// observation is not durable delivery, and only the existing R21 outbox may

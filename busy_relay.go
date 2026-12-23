@@ -1403,7 +1403,7 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 		if staleScreen != "" {
 			ctx = withRelayStaleScreen(ctx, staleScreen)
 		}
-		typed := manager.client.recordPaneTyped(parent, group[0].Pane)
+		sends := manager.client.beginPaneSend(parent, group[0].Pane, nil)
 		result := manager.inject(ctx, group, text)
 		cancel()
 		immediate := relayGroupImmediate(group)
@@ -1418,16 +1418,24 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 			if session != "" {
 				retryContext = withRelaySession(retryContext, session)
 			}
+			sends = manager.client.beginPaneSend(parent, group[0].Pane, sends)
 			result = manager.inject(retryContext, group, text)
 			retryCancel()
 		}
+		// A rejected send that does not prove the pane untouched counts as
+		// typed too. Read the evidence before the stale prefix hides presend:.
+		mayHaveTyped := result.Outcome != relayInjectRetryable || previousUncertain ||
+			(!promptRejectProvesUntyped(result.Harness) && !strings.HasPrefix(result.Evidence, "presend:"))
 		if staleScreen != "" {
 			result.Evidence = relayStaleWorkingEvidence + result.Evidence
 		}
-		if result.Outcome != relayInjectRetryable || previousUncertain {
-			manager.client.recordPaneTyped(parent, group[0].Pane)
-		} else {
-			manager.client.retractPaneTyped(parent, typed)
+		// The sends' rows go only once pane_typed holds what they stood for.
+		var recordErr error
+		if mayHaveTyped {
+			recordErr = manager.client.recordPaneTyped(parent, group[0].Pane)
+		}
+		if recordErr == nil {
+			manager.client.endPaneSends(parent, group[0].Pane, sends)
 		}
 		switch result.Outcome {
 		case relayInjectRetryable:

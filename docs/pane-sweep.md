@@ -79,10 +79,11 @@ The pane then closes by the ended-job rule. All of these must hold on the pass:
   from the node store: every prompt whose send was attempted, proven or not,
   at the time the send ended (one still being sent counts as now, for up to an
   hour from its request); first relay deliveries; and each pane a relay may
-  have typed into, proven or not (`pane_typed`, kept across restarts). A relay
-  is recorded before it types; a rejection that proves nothing was typed
-  retracts that record. A relay still being typed counts from memory. A node
-  whose store cannot be read completes nothing.
+  have typed into, proven or not (`pane_typed`, kept across restarts). Just
+  before each send the relay writes a row of its own (`pane_typing_sends`) and
+  removes it once the outcome is recorded; a row that is left, as by a node
+  stopped in between, counts like `pane_typed`. A relay still being typed counts
+  from memory. A node whose store cannot be read completes nothing.
 - An announced quota stop does not block the rule, whether it is older or newer
   than the report: the report is the answer. The quiet timeout keeps its
   quota-stop exception.
