@@ -1254,7 +1254,7 @@ worktree.** The other fields then hold only what could be read.
 | field | meaning |
 |---|---|
 | `locked` | `git worktree lock` holds it |
-| `modified` | any tracked change or untracked file (`status.showUntrackedFiles=normal`, whatever the user's config says), in the worktree or in a submodule of it |
+| `modified` | any tracked change or untracked file (`status.showUntrackedFiles=normal`, whatever the user's config says) |
 | `ignored` | array (never null) of ignored paths exactly as `git status --porcelain --ignored --untracked-files=normal -z` prints them, a wholly ignored directory as one `dir/` entry |
 | `ignored_truncated` | true when the array was cut to keep the whole result under 28 KiB |
 | `merged` | HEAD is an ancestor of the local `refs/remotes/origin/<base>`; no fetch |
@@ -1272,13 +1272,13 @@ it skipped something (an unreadable directory, a broken ref) failed that read,
 and so does an ignored name that is not UTF-8.
 
 `status` runs with `core.fsmonitor=false` and `core.fileMode=true`. It does not
-compare a file git was told not to compare, so the node also reads the index:
+compare a file git was told not to compare, so the node reads the index first:
 an `assume-unchanged` entry, or a `skip-worktree` entry whose file is there, is
-`status-unreadable` (a file a sparse checkout left out is not). Each checked-out
-submodule is read the same way, with its own `status`, and any file in a
-submodule directory that is not checked out counts as `modified`. Ignored files
-inside a submodule are not in `ignored`, since the worktree's `status` does not
-print them.
+`status-unreadable` (a file a sparse checkout left out is not).
+
+**Submodules are not read.** An index that holds any gitlink (mode `160000`),
+whatever its flags and whether the submodule is checked out or not, is
+`status-unreadable` (decision on PR #1166, hk 9993 comment 57901).
 
 The evidence reads share one 5-second budget. They are read-only: every git
 call of the request's inspection and evidence uses `--no-optional-locks`,

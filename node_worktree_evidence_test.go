@@ -69,35 +69,19 @@ func (f evidenceFixture) commit(t *testing.T) string {
 	return nodeGit(t, f.tree, "rev-parse", "HEAD")
 }
 
-// addSubmodules commits a submodule mod, which has its own submodule leaf, into
-// the worktree and moves origin/main to that commit, so the tree is clean and
-// merged.
-func (f evidenceFixture) addSubmodules(t *testing.T, want *nodeWorktreeEvidence) {
+// addSubmodule commits a checked-out submodule mod into the worktree and moves
+// origin/main to that commit, so the tree is clean and merged.
+func (f evidenceFixture) addSubmodule(t *testing.T) {
 	t.Helper()
-	leaf, mod := filepath.Join(f.root, "leaf"), filepath.Join(f.root, "mod")
-	for _, repo := range []string{leaf, mod} {
-		if err := os.Mkdir(repo, 0700); err != nil {
-			t.Fatal(err)
-		}
-		nodeGit(t, repo, "init", "-q")
-		nodeGit(t, repo, "commit", "-q", "--allow-empty", "-m", "base")
+	mod := filepath.Join(f.root, "mod")
+	if err := os.Mkdir(mod, 0700); err != nil {
+		t.Fatal(err)
 	}
-	const local = "protocol.file.allow=always"
-	nodeGit(t, mod, "-c", local, "submodule", "--quiet", "add", leaf, "leaf")
-	nodeGit(t, mod, "commit", "-q", "-m", "leaf")
-	nodeGit(t, f.tree, "-c", local, "submodule", "--quiet", "add", mod, "mod")
-	nodeGit(t, f.tree, "-c", local, "submodule", "--quiet", "update", "--init", "--recursive")
+	nodeGit(t, mod, "init", "-q")
+	nodeGit(t, mod, "commit", "-q", "--allow-empty", "-m", "base")
+	nodeGit(t, f.tree, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", mod, "mod")
 	nodeGit(t, f.tree, "commit", "-q", "-m", "mod")
-	head := nodeGit(t, f.tree, "rev-parse", "HEAD")
-	nodeGit(t, f.main, "update-ref", "refs/remotes/origin/main", head)
-	want.UpstreamHead = head
-}
-
-func setGlobalGitConfig(t *testing.T, body string) {
-	t.Helper()
-	config := filepath.Join(t.TempDir(), "gitconfig")
-	writeEvidenceFile(t, config, body)
-	t.Setenv("GIT_CONFIG_GLOBAL", config)
+	nodeGit(t, f.main, "update-ref", "refs/remotes/origin/main", "refs/heads/feat/x")
 }
 
 // clean is the evidence of the untouched fixture, without touched_at.
@@ -180,27 +164,6 @@ func TestNodeWorktreeEvidenceStates(t *testing.T) {
 			writeEvidenceFile(t, filepath.Join(f.tree, "new"), "x\n")
 			want.Modified = true
 		}},
-		{"clean submodules", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
-			f.addSubmodules(t, want)
-		}},
-		{"untracked file in a submodule the global config hides", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
-			f.addSubmodules(t, want)
-			writeEvidenceFile(t, filepath.Join(f.tree, "mod", "new"), "x\n")
-			setGlobalGitConfig(t, "[status]\n\tshowUntrackedFiles = no\n")
-			want.Modified = true
-		}},
-		{"untracked file in a submodule its own config hides", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
-			f.addSubmodules(t, want)
-			writeEvidenceFile(t, filepath.Join(f.tree, "mod", "new"), "x\n")
-			nodeGit(t, filepath.Join(f.tree, "mod"), "config", "status.showUntrackedFiles", "no")
-			want.Modified = true
-		}},
-		{"untracked file in a nested submodule the config hides", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
-			f.addSubmodules(t, want)
-			writeEvidenceFile(t, filepath.Join(f.tree, "mod", "leaf", "new"), "x\n")
-			setGlobalGitConfig(t, "[diff]\n\tignoreSubmodules = all\n")
-			want.Modified = true
-		}},
 		{"assume-unchanged edit", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
 			nodeGit(t, f.tree, "update-index", "--assume-unchanged", "tracked")
 			writeEvidenceFile(t, filepath.Join(f.tree, "tracked"), "changed\n")
@@ -238,38 +201,6 @@ func TestNodeWorktreeEvidenceStates(t *testing.T) {
 				t.Skipf("this git does not trust the fsmonitor answer: %q", out)
 			}
 			want.Modified = true
-		}},
-		{"assume-unchanged edit in a submodule", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
-			f.addSubmodules(t, want)
-			mod := filepath.Join(f.tree, "mod")
-			nodeGit(t, mod, "update-index", "--assume-unchanged", ".gitmodules")
-			writeEvidenceFile(t, filepath.Join(mod, ".gitmodules"), "changed\n")
-			want.Error = nodeEvidenceStatusUnreadable
-		}},
-		{"nested submodule its parent's config ignores", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
-			f.addSubmodules(t, want)
-			writeEvidenceFile(t, filepath.Join(f.tree, "mod", "leaf", "new"), "x\n")
-			nodeGit(t, filepath.Join(f.tree, "mod"), "config", "submodule.leaf.ignore", "all")
-			want.Modified = true
-		}},
-		{"file in a submodule that is not checked out", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
-			f.addSubmodules(t, want)
-			nodeGit(t, f.tree, "submodule", "--quiet", "deinit", "-f", "mod")
-			writeEvidenceFile(t, filepath.Join(f.tree, "mod", "stray"), "x\n")
-			want.Modified = true
-		}},
-		{"submodule that is not checked out", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
-			f.addSubmodules(t, want)
-			nodeGit(t, f.tree, "submodule", "--quiet", "deinit", "-f", "mod")
-		}},
-		{"unusable .git in a skipped submodule", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
-			f.addSubmodules(t, want)
-			nodeGit(t, f.tree, "submodule", "--quiet", "deinit", "-f", "mod")
-			nodeGit(t, f.tree, "update-index", "--skip-worktree", "mod")
-			if err := os.Mkdir(filepath.Join(f.tree, "mod", ".git"), 0700); err != nil {
-				t.Fatal(err)
-			}
-			want.Error = nodeEvidenceStatusUnreadable
 		}},
 		{"locked", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
 			nodeGit(t, f.main, "worktree", "lock", "--reason", "held", f.tree)
@@ -393,6 +324,33 @@ func TestNodeWorktreeEvidenceTouchedAt(t *testing.T) {
 				t.Fatalf("newest %s: touched_at=%d error=%q, want %d", newest, got.TouchedAt, got.Error, want.Unix())
 			}
 		}
+	}
+}
+
+// Submodules are out of the evidence: any gitlink in the index is unknown.
+func TestNodeWorktreeEvidenceGitlink(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		arrange func(t *testing.T, f evidenceFixture)
+	}{
+		{"checked out", func(*testing.T, evidenceFixture) {}},
+		{"not checked out", func(t *testing.T, f evidenceFixture) {
+			nodeGit(t, f.tree, "submodule", "--quiet", "deinit", "-f", "mod")
+		}},
+		{"skip-worktree", func(t *testing.T, f evidenceFixture) {
+			// status does not compare the entry, so the new commit is unseen.
+			nodeGit(t, f.tree, "update-index", "--skip-worktree", "mod")
+			nodeGit(t, filepath.Join(f.tree, "mod"), "commit", "-q", "--allow-empty", "-m", "only here")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEvidenceFixture(t)
+			f.addSubmodule(t)
+			tc.arrange(t, f)
+			if got := f.evidence(t, &HubClient{}, "main"); got.Error != nodeEvidenceStatusUnreadable {
+				t.Fatalf("evidence=%+v", got)
+			}
+		})
 	}
 }
 

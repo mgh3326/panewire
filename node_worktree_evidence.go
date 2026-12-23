@@ -183,9 +183,13 @@ func nodeEvidenceLocked(ctx context.Context, git relayCommandRunner, tree *nodeW
 }
 
 // nodeEvidenceStatus reads the tracked, untracked and ignored state of the
-// checkout at path, submodules included. The settings and flags override those
-// under which status would not look at a file.
+// checkout at path. The settings and flags override those under which status
+// would not look at a file. The index is read first: where status could not
+// answer, it does not run.
 func nodeEvidenceStatus(ctx context.Context, git relayCommandRunner, path string) (modified bool, ignored []string, ok bool) {
+	if !nodeEvidenceIndexComparable(ctx, git, path) {
+		return false, nil, false
+	}
 	out, err := git(ctx, "-C", path, "-c", "core.fsmonitor=false", "-c", "core.fileMode=true",
 		"status", "--porcelain", "--ignored", "--untracked-files=normal", "--ignore-submodules=none", "-z")
 	if err != nil {
@@ -215,20 +219,16 @@ func nodeEvidenceStatus(ctx context.Context, git relayCommandRunner, path string
 			i++
 		}
 	}
-	unseen, ok := nodeEvidenceUnseen(ctx, git, path)
-	if !ok {
-		return false, nil, false
-	}
-	return modified || unseen, ignored, true
+	return modified, ignored, true
 }
 
-// nodeEvidenceUnseen reads the index of the checkout at path for what its
-// status does not report. ok is false when git was told not to compare a file
-// that may differ: the answer for it is unknown.
-func nodeEvidenceUnseen(ctx context.Context, git relayCommandRunner, path string) (modified, ok bool) {
+// nodeEvidenceIndexComparable reports whether status can answer for every entry
+// of the index at path. It cannot for a file git was told not to compare, and
+// submodules are not read: any gitlink makes the answer unknown.
+func nodeEvidenceIndexComparable(ctx context.Context, git relayCommandRunner, path string) bool {
 	out, err := git(ctx, "-C", path, "ls-files", "-v", "--stage", "-z")
 	if err != nil {
-		return false, false
+		return false
 	}
 	for _, record := range strings.Split(string(out), "\x00") {
 		if record == "" {
@@ -238,57 +238,22 @@ func nodeEvidenceUnseen(ctx context.Context, git relayCommandRunner, path string
 		meta, name, found := strings.Cut(record, "\t")
 		fields := strings.Fields(meta)
 		if !found || len(fields) != 4 {
-			return false, false
+			return false
 		}
-		tag, mode, file := fields[0], fields[1], filepath.Join(path, name)
-		// A lower-case tag is assume-unchanged.
-		if tag != strings.ToUpper(tag) {
-			return false, false
-		}
-		if mode == "160000" {
-			changed, ok := nodeEvidenceSubmodule(ctx, git, file)
-			if !ok {
-				return false, false
-			}
-			modified = modified || changed
-			continue
+		tag, mode := fields[0], fields[1]
+		// A lower-case tag is assume-unchanged; mode 160000 is a gitlink.
+		if tag != strings.ToUpper(tag) || mode == "160000" {
+			return false
 		}
 		// S is skip-worktree: normal for a file a sparse checkout left out, but
 		// one that is there is not compared.
 		if tag == "S" {
-			if _, err := os.Lstat(file); !errors.Is(err, fs.ErrNotExist) {
-				return false, false
+			if _, err := os.Lstat(filepath.Join(path, name)); !errors.Is(err, fs.ErrNotExist) {
+				return false
 			}
 		}
 	}
-	return modified, true
-}
-
-// nodeEvidenceSubmodule reads one submodule directory itself. The status git
-// runs inside a checked-out submodule follows that repository's settings, and
-// git looks at nothing in one that is not checked out.
-func nodeEvidenceSubmodule(ctx context.Context, git relayCommandRunner, path string) (modified, ok bool) {
-	info, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, true
-	}
-	if err != nil {
-		return false, false
-	}
-	if !info.IsDir() {
-		return true, true
-	}
-	if _, err := os.Lstat(filepath.Join(path, ".git")); errors.Is(err, fs.ErrNotExist) {
-		entries, err := os.ReadDir(path)
-		return len(entries) > 0, err == nil
-	}
-	// From a .git it cannot use, git searches upwards and answers for the parent.
-	up, err := git(ctx, "-C", path, "rev-parse", "--show-cdup")
-	if err != nil || strings.TrimSpace(string(up)) != "" {
-		return false, false
-	}
-	modified, _, ok = nodeEvidenceStatus(ctx, git, path)
-	return modified, ok
+	return true
 }
 
 // nodeEvidenceMerged reports whether the inspected commit is in the local
