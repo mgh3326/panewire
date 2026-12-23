@@ -25,14 +25,15 @@ import (
 // Who owns a posted result differs by role, and that is the rule's centre: only
 // a reviewer has a second ender (the hub's posted-result pass), so a reviewer's
 // valid posted result is never abandoned here. A consult writes its answer as
-// its report, no pass completes it, and its consumer reads a lost record as a
-// failed consult, so a consult whose pane is lost is cleaned up as an
-// abandonment — not accepted. Unjudgeable evidence blocks only the quiet
+// its report and its consumer reads a lost record as a failed consult; a live
+// consult that left one is completed from it first
+// (pane_sweep_consult_report.go), and one whose pane is lost is cleaned up as
+// an abandonment — not accepted. Unjudgeable evidence blocks only the quiet
 // timeout: the pass never claims "no result" it cannot prove, while a pane both
 // lists lost is proof enough to clean the job up.
 //
 // An implementer, a job with an open question (the #563 guard) and an announced
-// quota stop are never touched here. docs/pane-sweep.md states the rule.
+// quota stop are never ended here. docs/pane-sweep.md states the rule.
 
 const (
 	// SweepPaneGone is the hk end_reason, and the final job.lost reason, of a
@@ -145,8 +146,9 @@ func (s *TaskPaneSweeper) endAbandonedReviews(ctx context.Context, a *App, jobs 
 // job, or "" while the job still works or belongs to another owner. A
 // reviewer's valid posted result reserves the end for the hub's posted-result
 // pass and is never abandoned here, whatever its pane shows. A consult's posted
-// result stops the quiet timeout but not a proven pane loss: no other pass ends
-// a consult, and a lost record is how its consumer reads a failed consult.
+// result stops the quiet timeout but not a proven pane loss: the pass that
+// completes a consult from its report needs its pane, and a lost record is how
+// its consumer reads a failed consult.
 // Unjudgeable evidence blocks only the timeout, never a proven pane loss. A pane
 // is gone only when both herdr lists lost it; a live pane is ended only after
 // the request's time limit plus reviewerNoResultGrace. The open-question guard

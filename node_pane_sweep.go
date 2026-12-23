@@ -140,6 +140,30 @@ func (client *HubClient) jobRelayOwed(ctx context.Context, job string) (bool, er
 	return false, nil
 }
 
+// paneDeliveredLast is the newest time the node's journals show a prompt or a
+// relayed order reaching pane: the two delivery sources the stall net reads
+// (job_inactivity.go). Without the journals it answers an error, never "none".
+func (client *HubClient) paneDeliveredLast(ctx context.Context, pane string) (time.Time, bool, error) {
+	client.outboxMu.Lock()
+	store := client.outbox
+	client.outboxMu.Unlock()
+	if store == nil {
+		return time.Time{}, false, errors.New("delivery journal unavailable")
+	}
+	last, found, err := store.ProvenDeliveryLastAt(ctx, pane)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	relayed, ok, err := store.RelayFirstDeliveredLastAt(ctx, pane)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if ok && (!found || relayed.After(last)) {
+		last, found = relayed, true
+	}
+	return last, found, nil
+}
+
 // nodeTaskPaneSweeper is the node's one TaskPaneSweeper. The local pass and the
 // hub's pane.sweep command share it: its deferred failure reps and idle times
 // live on it, so both must reach this instance under taskPaneSweepMu.
@@ -151,6 +175,9 @@ func (client *HubClient) nodeTaskPaneSweeper() *fleet.TaskPaneSweeper {
 			// The at-end job dir delete waits for the relay rows it owes
 			// (job_dir_end.go, hk 3704).
 			RelayOwed: client.jobRelayOwed,
+			// A consult report is not completed over a later prompt
+			// (hk 10040).
+			PaneDelivered: client.paneDeliveredLast,
 			Exclusive: func() func() {
 				client.nodeCommandMu.Lock()
 				return client.nodeCommandMu.Unlock

@@ -40,6 +40,20 @@ type doneInput struct {
 	// noPRReason is --reason of --no-pr: the deliberate no-PR outcome the
 	// completion records (hk 7997). "" when --no-pr was not given.
 	noPRReason string
+	// completedBy and completedReason mark a completion nobody ran `done`
+	// for: the node's consult report rule (pane_sweep_consult_report.go).
+	completedBy, completedReason string
+}
+
+// doneStepHook is a test seam: an error stops doneReport right after the named
+// step's receipt, as a process that died there would.
+var doneStepHook func(job, step string) error
+
+func doneStep(job, step string) error {
+	if doneStepHook == nil {
+		return nil
+	}
+	return doneStepHook(job, step)
 }
 
 // settledReceipt is a job.record_settled receipt: the hk record is terminal
@@ -208,6 +222,9 @@ func (a *App) doneReport(ctx context.Context, j Job, in doneInput) error {
 		} else {
 			doc = key
 			ran = append(ran, "published")
+			if e = doneStep(id, "published"); e != nil {
+				return e
+			}
 		}
 	}
 
@@ -249,6 +266,9 @@ func (a *App) doneReport(ctx context.Context, j Job, in doneInput) error {
 			}
 			receipts.settled = append(receipts.settled, settledReceipt{sha: completing, resultSHA: resultSHA, pinned: pin && holds})
 			ran = append(ran, "settled")
+			if e = doneStep(id, "settled"); e != nil {
+				return e
+			}
 		case isDoneResultFailure(e, "job_reassigned"):
 			return e
 		case in.strict:
@@ -300,6 +320,9 @@ func (a *App) doneReport(ctx context.Context, j Job, in doneInput) error {
 			pinned, refused = res.outcome == pinPinned, res.outcome == pinHeld
 			if pinned {
 				ran = append(ran, "pinned")
+				if e = doneStep(id, "pinned"); e != nil {
+					return e
+				}
 			}
 		}
 	}
@@ -322,7 +345,14 @@ func (a *App) doneReport(ctx context.Context, j Job, in doneInput) error {
 			p["no_pr"] = true
 			p["no_pr_reason"] = in.noPRReason
 		}
+		if in.completedBy != "" {
+			p["completed_by"] = in.completedBy
+			p["reason"] = in.completedReason
+		}
 		if e := a.event(ctx, id, "job.completed", p); e != nil {
+			return e
+		}
+		if e := doneStep(id, "notified"); e != nil {
 			return e
 		}
 		if in.result == nil && j.SpawnRole == "reviewer" {
