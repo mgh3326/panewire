@@ -582,6 +582,190 @@ func TestPaneSweepConsultReportKeepsAReportItCouldNotUpload(t *testing.T) {
 	}
 }
 
+// Once hk holds the job completed, the completion is finished from the
+// receipts. report.md may be gone or hold other bytes by then: the first report
+// stays the completion's, its pane is not closed before it is announced, and
+// the newer bytes are never announced.
+func TestPaneSweepConsultReportFinishesFromReceiptsWithoutTheFile(t *testing.T) {
+	const newer = "# a later draft\n"
+	for name, tc := range map[string]struct{ deleted, quotaStop bool }{
+		"deleted":                 {deleted: true},
+		"deleted, quota stopped":  {deleted: true, quotaStop: true},
+		"replaced":                {},
+		"replaced, quota stopped": {quotaStop: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReportedConsult(t)
+			pane := f.consult()
+			path := f.report("c", consultReportBody, f.minute(reportMinute))
+			if tc.quotaStop {
+				f.now = f.minute(reportMinute + 5)
+				putEvent(t, f.a, "c", "job.lost", map[string]any{"pane_id": pane, "reason": "quota_stop", "pool": "example"})
+			}
+			doneStepHook = func(_, step string) error {
+				if step == "settled" {
+					return errors.New("stopped after " + step)
+				}
+				return nil
+			}
+			t.Cleanup(func() { doneStepHook = nil })
+			f.at(dueMinute)
+			doneStepHook = nil
+			if tc.deleted {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				f.report("c", newer, f.minute(dueMinute))
+			}
+			f.at(dueMinute + 1)
+			f.assertCompleted("c", consultReportBody)
+			f.at(dueMinute + 400)
+			f.assertCompleted("c", consultReportBody)
+			if n := f.notices(); n != 1 {
+				t.Fatalf("notices = %d", n)
+			}
+			if _, ok := storedDoc(f.hk, reportDocumentKey("c", reportDigest([]byte(newer)))); ok {
+				t.Fatal("the newer bytes were published")
+			}
+		})
+	}
+}
+
+// The upload failed, hk recorded the completion, and the process stopped: with
+// the file gone too there is no document to name, but the owner still hears of
+// the completion and the lease is released.
+func TestPaneSweepConsultReportFinishesAnUnuploadedReportThatIsGone(t *testing.T) {
+	f := newReportedConsult(t)
+	f.consult()
+	path := f.report("c", consultReportBody, f.minute(reportMinute))
+	failReportUploads(f.hk)
+	doneStepHook = func(_, step string) error { return errors.New("stopped after " + step) }
+	t.Cleanup(func() { doneStepHook = nil })
+	f.at(dueMinute)
+	doneStepHook = nil
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	f.at(dueMinute + 1)
+	f.at(dueMinute + 2)
+	completed := f.events("c", "job.completed")
+	if len(completed) != 1 || completed[0]["document"] != "" || completed[0]["report_sha256"] != reportDigest([]byte(consultReportBody)) || f.notices() != 1 {
+		t.Fatalf("job.completed = %v, notices = %d", completed, f.notices())
+	}
+	if _, pools := ledgerState(t, f.a, "c"); len(pools) != 0 {
+		t.Fatalf("quota lease held: %v", pools)
+	}
+}
+
+// Nothing is announced, released or closed until hk has the record completed.
+func TestPaneSweepConsultReportWaitsForHKToRecordTheCompletion(t *testing.T) {
+	for name, quotaStop := range map[string]bool{"live": false, "quota stopped": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newReportedConsult(t)
+			pane := f.consult()
+			f.report("c", consultReportBody, f.minute(reportMinute))
+			if quotaStop {
+				f.now = f.minute(reportMinute + 5)
+				putEvent(t, f.a, "c", "job.lost", map[string]any{"pane_id": pane, "reason": "quota_stop", "pool": "example"})
+			}
+			f.store.putErr = errors.New("hk unavailable")
+			f.at(dueMinute)
+			f.at(dueMinute + 120)
+			if completed := f.events("c", "job.completed"); len(completed) != 0 || f.notices() != 0 {
+				t.Fatalf("announced without an hk record: %v, notices = %d", completed, f.notices())
+			}
+			if _, pools := ledgerState(t, f.a, "c"); len(pools) != 1 {
+				t.Fatalf("quota lease = %v", pools)
+			}
+			if got := f.closed(); len(got) != 0 || f.reaped("c") != nil {
+				t.Fatalf("closed %v; info = %q", got, f.info)
+			}
+			f.store.putErr = nil
+			f.at(dueMinute + 121)
+			f.assertCompleted("c", consultReportBody)
+			if n := f.notices(); n != 1 {
+				t.Fatalf("notices = %d", n)
+			}
+		})
+	}
+}
+
+// A quota-stopped consult that is due is not closed by a pass that could not
+// read what the decision needs, and is completed once it can.
+func TestPaneSweepConsultReportKeepsAPaneItCouldNotJudge(t *testing.T) {
+	cases := map[string]func(*reportedConsult) (mend func()){
+		"delivery journal": func(f *reportedConsult) func() {
+			f.journalError = errors.New("journal unreadable")
+			return func() { f.journalError = nil }
+		},
+		"hk record": func(f *reportedConsult) func() {
+			f.store.getErr = errors.New("hk unavailable")
+			return func() { f.store.getErr = nil }
+		},
+	}
+	for name, broken := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newReportedConsult(t)
+			pane := f.consult()
+			f.report("c", consultReportBody, f.minute(reportMinute))
+			f.now = f.minute(reportMinute + 5)
+			putEvent(t, f.a, "c", "job.lost", map[string]any{"pane_id": pane, "reason": "quota_stop", "pool": "example"})
+			mend := broken(f)
+			f.at(dueMinute)
+			f.at(dueMinute + 120)
+			if got := f.closed(); len(got) != 0 || f.reaped("c") != nil {
+				t.Fatalf("closed %v; info = %q", got, f.info)
+			}
+			mend()
+			f.at(dueMinute + 121)
+			f.assertCompleted("c", consultReportBody)
+		})
+	}
+}
+
+// A running watcher ends an announced quota stop after its grace. A consult
+// whose report the sweep can still complete is left to the sweep, until no
+// sweep has used it an hour past its six; a consult without a report is not.
+func TestWatcherLeavesAQuotaStoppedConsultWithAReportToTheSweep(t *testing.T) {
+	for name, tc := range map[string]struct {
+		report     bool
+		age, after time.Duration
+	}{
+		"report":    {report: true, age: 6 * time.Hour, after: 50 * time.Minute},
+		"no report": {age: 6 * time.Hour},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, _, h, report := quotaStopFixture(t, "consult", "idle", "I stopped here.\n")
+			a.QuotaHandOffGrace = 2 * time.Minute
+			announceQuotaStopEvent(t, a, "claude")
+			if tc.report {
+				at := a.Now().Add(time.Minute)
+				if err := os.WriteFile(report, []byte(consultReportBody), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(report, at, at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := a.Sleep(context.Background(), tc.age); err != nil {
+				t.Fatal(err)
+			}
+			started := a.Now()
+			if err := a.watch(context.Background(), []string{"j"}); err != nil {
+				t.Fatal(err)
+			}
+			waited := a.Now().Sub(started)
+			if waited < tc.after || tc.after == 0 && waited > 5*time.Minute {
+				t.Fatalf("the watcher ended the job after %v", waited)
+			}
+			if rec := h.record(t, "j"); str(rec, "state") != "lost" {
+				t.Fatalf("hk record %v", rec)
+			}
+		})
+	}
+}
+
 // An unfinished completion whose job another end took stops holding its pane.
 func TestPaneSweepConsultReportReleasesAPaneAnotherEndTook(t *testing.T) {
 	f := newReportedConsult(t)

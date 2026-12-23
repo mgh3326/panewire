@@ -1364,6 +1364,11 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 	endWork, _ := manager.client.beginWork(false)
 	defer endWork()
 	sort.SliceStable(items, func(i, j int) bool { return items[i].RecvSeq < items[j].RecvSeq })
+	// The pane sweep must not complete a consult over text that is being typed
+	// and not yet journaled: each mark outlives its delivery's journal write.
+	for _, item := range items {
+		defer manager.client.paneTyping.begin(item.Pane)()
+	}
 	now := manager.client.nowUTC()
 	for _, group := range relayBatchGroups(items, expired, now) {
 		// The route observation can move between the release filter and this
@@ -1417,6 +1422,9 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 		}
 		if staleScreen != "" {
 			result.Evidence = relayStaleWorkingEvidence + result.Evidence
+		}
+		if result.Outcome != relayInjectRetryable || previousUncertain {
+			manager.client.paneTyping.mark(group[0].Pane, manager.client.nowUTC())
 		}
 		switch result.Outcome {
 		case relayInjectRetryable:

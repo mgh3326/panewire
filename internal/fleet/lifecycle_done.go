@@ -271,6 +271,11 @@ func (a *App) doneReport(ctx context.Context, j Job, in doneInput) error {
 			}
 		case isDoneResultFailure(e, "job_reassigned"):
 			return e
+		case in.completedBy != "":
+			// The node's own completion announces nothing and releases nothing
+			// until hk has the record completed: nobody reads a warning, and
+			// without this receipt no republish would repair the record.
+			return e
 		case in.strict:
 			if isDoneResultFailure(e, "result_conflict") {
 				a.recordDoneResultConflict(id)

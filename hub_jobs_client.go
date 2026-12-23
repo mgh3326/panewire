@@ -326,6 +326,12 @@ func appendHubJobRelayEvents(events []hubScannedRelayEvent, jobsDir string, job 
 				continue
 			}
 			ownerLane, reportPath = event.lifecycleRouteLane(job.id), event.Payload.Report
+			// The node's own completion (a consult's report, hk 10040) deletes
+			// the local file once hk pins it, so the notice names the hk key,
+			// as the flat record does.
+			if event.Payload.CompletedBy == "node" && event.Payload.Document != "" {
+				reportPath = event.Payload.Document
+			}
 		}
 		if relayEventPathFallbackKinds[kind] && reportPath == "" {
 			// The event is the durable full-question record when no separate
@@ -490,6 +496,8 @@ type hubInboxEvent struct {
 		ReportPath        string `json:"report_path"`
 		ReportLastLine    string `json:"report_last_line"`
 		Reason            string `json:"reason"`
+		CompletedBy       string `json:"completed_by,omitempty"`
+		Document          string `json:"document,omitempty"`
 		Final             bool   `json:"final,omitempty"`
 		Pool              string `json:"pool"`
 		Window            string `json:"window,omitempty"`
