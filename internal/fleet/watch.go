@@ -607,10 +607,18 @@ func (a *App) watch(ctx context.Context, args []string) error {
 		if handOff.active {
 			// A consult's report answers over its quota stop: hk takes one
 			// terminal write, so while the node's sweep may still complete the
-			// listed pane's consult from that report, this end waits.
-			if handOff.expired(a.Now(), paneAgent, present) && !(present && a.consultReportAwaited(j)) {
-				deferred, err := a.endUnlessHubClose(id, j, func(j Job) error { return a.quotaStopLost(ctx, j, handOff.stop, false) })
-				if !deferred {
+			// consult from that report, this end waits.
+			if handOff.expired(a.Now(), paneAgent, present) && !a.consultReportHoldsEnd(ctx, j, present) {
+				// Asked again under the end lock, which the sweep holds while it
+				// records and runs a completion.
+				held := false
+				deferred, err := a.endUnlessHubClose(id, j, func(j Job) error {
+					if held = a.consultReportHoldsEnd(ctx, j, present); held {
+						return nil
+					}
+					return a.quotaStopLost(ctx, j, handOff.stop, false)
+				})
+				if !deferred && !held {
 					return err
 				}
 				continue

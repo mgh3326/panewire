@@ -1424,7 +1424,7 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 			result.Evidence = relayStaleWorkingEvidence + result.Evidence
 		}
 		if result.Outcome != relayInjectRetryable || previousUncertain {
-			manager.client.paneTyping.mark(group[0].Pane, manager.client.nowUTC())
+			manager.client.recordPaneTyped(parent, group[0].Pane)
 		}
 		switch result.Outcome {
 		case relayInjectRetryable:

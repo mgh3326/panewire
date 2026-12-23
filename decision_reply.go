@@ -19,15 +19,23 @@ func (s *Store) DecisionReplyAfter(ctx context.Context, pane, lane string, since
 	return found, err
 }
 
-// UnprovenDeliveryLastAt is the newest request time of a prompt that may be in
-// pane without proof: one still being sent (its row is committed before the
-// submission), or one whose submission was never proven.
-func (s *Store) UnprovenDeliveryLastAt(ctx context.Context, pane string) (time.Time, bool, error) {
+// pendingPromptReach bounds how long after its request a prompt still being
+// sent can reach its pane. A row whose sender died stays pending for good, so
+// it must stop counting as "now" at some point.
+const pendingPromptReach = time.Hour
+
+// AttemptedDeliveryLastAt is the newest time a prompt may have reached pane,
+// proven or not: when a send that was attempted ended (an ambiguous failure
+// included), or now for one still being sent. A prompt refused before it was
+// sent is not one.
+func (s *Store) AttemptedDeliveryLastAt(ctx context.Context, pane string, now time.Time) (time.Time, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var last sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(requested_at_ms) FROM deliveries WHERE resolved_pane_id = ?
-   AND (COALESCE(completed_at_ms,0) = 0 OR submission_result IN ('unproven', 'composer_residue'))`, pane).Scan(&last); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(CASE WHEN COALESCE(completed_at_ms,0) = 0 THEN MIN(?, requested_at_ms + ?) ELSE completed_at_ms END)
+  FROM deliveries WHERE resolved_pane_id = ?
+   AND (COALESCE(completed_at_ms,0) = 0 OR COALESCE(herdr_acceptance,'') <> '' OR COALESCE(submission_result,'') <> '')`,
+		now.UnixMilli(), pendingPromptReach.Milliseconds(), pane).Scan(&last); err != nil {
 		return time.Time{}, false, err
 	}
 	if !last.Valid {

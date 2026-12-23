@@ -50,6 +50,32 @@ func (a *App) consultReportAwaited(j Job) bool {
 	return ok && a.Now().Sub(info.ModTime()) < paneSweepConsultReportAge+consultReportSweepGrace
 }
 
+// consultReportHoldsEnd reports that the watcher's quota hand-off end of j must
+// wait for the node's sweep: hk holds the sweep's completion of it, or could
+// not be read; or the listed pane's completion has started and its report is
+// still those bytes; or the sweep may still start one (consultReportAwaited).
+// The watcher's end releases the lease even when its own hk write fails, so an
+// unfinished completion is not bounded by the report's age.
+func (a *App) consultReportHoldsEnd(ctx context.Context, j Job, present bool) bool {
+	if paneSweepRole(j) != "consult" {
+		return false
+	}
+	if intent := readConsultReportState(j).intentSHA; intent != "" {
+		committed, err := consultCommitted(ctx, a, j, intent)
+		if committed || err != nil {
+			return true
+		}
+		if _, ok := consultReportBytes(a, j.ID, intent); ok && present {
+			switch record, _, _ := consultRecord(ctx, a, j.ID); record {
+			case "lost", "escalated":
+			default:
+				return true
+			}
+		}
+	}
+	return present && a.consultReportAwaited(j)
+}
+
 // paneSweepConsultDecidedHook is a test seam: it runs between the decision and
 // the locks, where a report, prompt, question or hub close can arrive.
 var paneSweepConsultDecidedHook func(job string)
@@ -252,6 +278,16 @@ func (s *TaskPaneSweeper) completeConsultReport(ctx context.Context, a *App, j J
 	}
 	if ok, err := consultEndOpen(ctx, a, latest); !ok { // condition 5 again
 		return false, err
+	}
+	// Condition 3 again: the pane can have been typed into since the snapshot,
+	// which no ledger or journal records. An error keeps the pane of a stopped
+	// consult, which the pass would otherwise judge by the old row.
+	fresh, err := a.agents(ctx)
+	if err != nil {
+		return false, err
+	}
+	if !consultPaneIdle(latest, fresh) {
+		return false, errors.New("pane no longer reads idle")
 	}
 	// Bytes already announced are `done`'s duplicate, which completes nothing.
 	if readDoneReceipts(latest.Events).notified[digest+"\x00"] || a.hubReassigned(latest) {

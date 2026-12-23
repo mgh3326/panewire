@@ -766,6 +766,65 @@ func TestWatcherLeavesAQuotaStoppedConsultWithAReportToTheSweep(t *testing.T) {
 	}
 }
 
+// The watcher does not end a quota-stopped consult whose completion the sweep
+// started and hk has not taken yet, however old the report is by then: that end
+// would release the lease.
+func TestWatcherLeavesAnUnfinishedConsultCompletionToTheSweep(t *testing.T) {
+	a, _, h, report := quotaStopFixture(t, "consult", "idle", "I stopped here.\n")
+	a.QuotaHandOffGrace = 2 * time.Minute
+	announceQuotaStopEvent(t, a, "claude")
+	if err := os.WriteFile(report, []byte(consultReportBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	at := a.Now().Add(time.Minute)
+	if err := os.Chtimes(report, at, at); err != nil {
+		t.Fatal(err)
+	}
+	putEvent(t, a, "j", consultReportIntentKind, map[string]any{"report_sha256": reportDigest([]byte(consultReportBody))})
+	if err := a.Sleep(context.Background(), 8*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	// The poll loop runs until hk ends the record, as the sweep would.
+	started, sleep := a.Now(), a.Sleep
+	a.Sleep = func(ctx context.Context, d time.Duration) error {
+		if a.Now().Sub(started) >= time.Hour {
+			return context.Canceled
+		}
+		return sleep(ctx, d)
+	}
+	if err := a.watch(context.Background(), []string{"j"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the watcher ended the job after %v: %v", a.Now().Sub(started), err)
+	}
+	if rec := h.record(t, "j"); str(rec, "state") == "lost" {
+		t.Fatalf("hk record %v", rec)
+	}
+}
+
+// Text typed into the pane while the pass waits for the locks leaves no journal
+// row. The pane is read again before anything is written.
+func TestPaneSweepConsultReportReadsThePaneAgainBeforeCompleting(t *testing.T) {
+	for name, quotaStop := range map[string]bool{"live": false, "quota stopped": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newReportedConsult(t)
+			pane := f.consult()
+			f.report("c", consultReportBody, f.minute(reportMinute))
+			if quotaStop {
+				f.now = f.minute(reportMinute + 5)
+				putEvent(t, f.a, "c", "job.lost", map[string]any{"pane_id": pane, "reason": "quota_stop", "pool": "example"})
+			}
+			paneSweepConsultDecidedHook = func(string) { f.status[pane] = "working" }
+			t.Cleanup(func() { paneSweepConsultDecidedHook = nil })
+			f.at(dueMinute)
+			if completed := f.events("c", "job.completed"); len(completed) != 0 {
+				t.Fatalf("completed a working consult: %v", completed)
+			}
+			if got := f.closed(); len(got) != 0 || f.reaped("c") != nil {
+				t.Fatalf("closed %v; info = %q", got, f.info)
+			}
+		})
+	}
+}
+
 // An unfinished completion whose job another end took stops holding its pane.
 func TestPaneSweepConsultReportReleasesAPaneAnotherEndTook(t *testing.T) {
 	f := newReportedConsult(t)

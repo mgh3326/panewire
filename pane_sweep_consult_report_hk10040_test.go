@@ -78,18 +78,19 @@ func TestPaneDeliveredLastSeesARelayBeforeItIsJournaled(t *testing.T) {
 	}
 }
 
-// A prompt's row is committed before the submission, so one still being sent,
-// or never proven, counts as a delivery. One refused before it was sent does
-// not.
+// A prompt counts from the time its send ended, proven or not, an ambiguous
+// failure included; one still being sent counts as now, for a bounded time. One
+// refused before it was sent does not count.
 func TestPaneDeliveredLastCountsAPromptWithoutProof(t *testing.T) {
 	ctx := context.Background()
-	client := &HubClient{}
 	store := NewMemoryStore(t)
-	client.outbox = store
 	base := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
-	insert := func(id, pane string, at, completed time.Time, result, code string) {
+	now := base.Add(30 * time.Minute)
+	client := &HubClient{now: func() time.Time { return now }}
+	client.outbox = store
+	insert := func(pane string, at, completed time.Time, acceptance, result string) {
 		t.Helper()
-		d := Delivery{DeliveryID: id, ResolvedPaneID: pane, RequestedAtMS: at.UnixMilli(), SubmissionResult: result, ErrorCode: code}
+		d := Delivery{DeliveryID: pane, ResolvedPaneID: pane, RequestedAtMS: at.UnixMilli(), HerdrAcceptance: acceptance, SubmissionResult: result}
 		if !completed.IsZero() {
 			d.CompletedAtMS = completed.UnixMilli()
 		}
@@ -97,24 +98,46 @@ func TestPaneDeliveredLastCountsAPromptWithoutProof(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	insert("refused", "p1", base, base, "", "preflight_failed")
-	if _, ok, err := client.paneDeliveredLast(ctx, "p1"); err != nil || ok {
+	assertLast := func(pane string, want time.Time) {
+		t.Helper()
+		got, ok, err := client.paneDeliveredLast(ctx, pane)
+		if err != nil || !ok || got.UnixMilli() != want.UnixMilli() {
+			t.Fatalf("%s: %v ok=%t err=%v, want %v", pane, got, ok, err, want)
+		}
+	}
+	insert("refused", base, base, "", "")
+	if _, ok, err := client.paneDeliveredLast(ctx, "refused"); err != nil || ok {
 		t.Fatalf("a refused prompt: ok=%t err=%v", ok, err)
 	}
-	for i, tc := range []struct {
-		pane, result string
-		completed    bool
-	}{{"sending", "", false}, {"unproven", "unproven", true}, {"residue", "composer_residue", true}} {
-		at := base.Add(time.Duration(i+1) * time.Minute)
-		var done time.Time
-		if tc.completed {
-			done = at
-		}
-		insert(tc.pane, tc.pane, at, done, tc.result, "")
-		got, ok, err := client.paneDeliveredLast(ctx, tc.pane)
-		if err != nil || !ok || got.UnixMilli() != at.UnixMilli() {
-			t.Fatalf("%s: %v ok=%t err=%v", tc.pane, got, ok, err)
-		}
+	ended := base.Add(20 * time.Minute)
+	insert("unproven", base, ended, "accepted", "unproven")
+	assertLast("unproven", ended)
+	insert("residue", base, ended, "accepted", "composer_residue")
+	assertLast("residue", ended)
+	insert("reply-lost", base, ended, "rejected", "")
+	assertLast("reply-lost", ended)
+	insert("sending", base, time.Time{}, "", "")
+	assertLast("sending", now)
+	now = base.Add(48 * time.Hour)
+	assertLast("sending", base.Add(time.Hour))
+}
+
+// An unproven relay has no delivery row. That it may have been typed outlives a
+// restart of the node.
+func TestPaneDeliveredLastRemembersAnUnprovenRelayAcrossARestart(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore(t)
+	client := &HubClient{}
+	client.outbox = store
+	client.relayInjectVerdict = func(context.Context, string, string, []string) relayInjectResult {
+		return relayInjectResult{Outcome: relayInjectMaybeInPane, Evidence: "unproven"}
+	}
+	started := time.Now().Add(-time.Second)
+	client.relayBusyManager().deliver(ctx, []relayHeld{{Pane: "p1", JobID: "consult-1", Text: "one more question"}}, false)
+	restarted := &HubClient{}
+	restarted.outbox = store
+	if at, ok, err := restarted.paneDeliveredLast(ctx, "p1"); err != nil || !ok || at.Before(started) {
+		t.Fatalf("after a restart: %v ok=%t err=%v", at, ok, err)
 	}
 }
 

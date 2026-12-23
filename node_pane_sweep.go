@@ -141,12 +141,12 @@ func (client *HubClient) jobRelayOwed(ctx context.Context, job string) (bool, er
 }
 
 // paneDeliveredLast is the newest time a prompt or a relayed order reached, or
-// may have reached, pane: what the relay is typing now, then the node's prompt
-// and relay journals. Without the journals it answers an error, never "none".
+// may have reached, pane: what the relay is typing now, then the node's prompt,
+// typed-pane and relay journals. Without the journals it answers an error,
+// never "none".
 func (client *HubClient) paneDeliveredLast(ctx context.Context, pane string) (time.Time, bool, error) {
 	// The order matters: a delivery leaves the in-flight mark only after its
-	// journal row is written, and a prompt row leaves "unproven" only for
-	// "proven", so a later read sees whatever an earlier one just missed.
+	// journal row is written, so a later read sees what that one just missed.
 	inFlight, last := client.paneTyping.read(pane)
 	if inFlight {
 		return client.nowUTC(), true, nil
@@ -158,7 +158,10 @@ func (client *HubClient) paneDeliveredLast(ctx context.Context, pane string) (ti
 		return time.Time{}, false, errors.New("delivery journal unavailable")
 	}
 	found := !last.IsZero()
-	for _, read := range []func(context.Context, string) (time.Time, bool, error){store.UnprovenDeliveryLastAt, store.ProvenDeliveryLastAt, store.RelayFirstDeliveredLastAt} {
+	prompted := func(ctx context.Context, pane string) (time.Time, bool, error) {
+		return store.AttemptedDeliveryLastAt(ctx, pane, client.nowUTC())
+	}
+	for _, read := range []func(context.Context, string) (time.Time, bool, error){prompted, store.PaneTypedLastAt, store.RelayFirstDeliveredLastAt} {
 		at, ok, err := read(ctx, pane)
 		if err != nil {
 			return time.Time{}, false, err

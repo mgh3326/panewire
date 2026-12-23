@@ -75,18 +75,19 @@ The pane then closes by the ended-job rule. All of these must hold on the pass:
 | 4 | the job has no open question, and no prompt or decision answer was delivered to it after the report's mtime | wait |
 | 5 | no hub close is open on the job, and its hk record is still `claimed` or `spawned` | leave to that owner |
 
-- "Delivered" is read from the job's ledger (re-prompt, answered decision), from
-  the node's two delivery journals (proven prompts, first relay deliveries, the
-  sources the stall net reads), and from what those do not hold yet: a relay
-  the node is typing or has typed without a journal row (in memory), and a
-  prompt still being sent or never proven (its row is committed before the
-  submission). A node whose journals cannot be read completes nothing.
+- "Delivered" is read from the job's ledger (re-prompt, answered decision) and
+  from the node store: every prompt whose send was attempted, proven or not,
+  at the time the send ended (one still being sent counts as now, for up to an
+  hour from its request); first relay deliveries; and each pane a relay may
+  have typed into, proven or not (`pane_typed`, kept across restarts). A relay
+  still being typed counts from memory. A node whose store cannot be read
+  completes nothing.
 - An announced quota stop does not block the rule, whether it is older or newer
   than the report: the report is the answer. The quiet timeout keeps its
   quota-stop exception.
 - The bytes are read once, through the job folder, and the completion carries
-  exactly those bytes and their digest. Conditions 1, 4 and 5 are proved again
-  under the end lock and the operation lock, so a `panewire done` running at the
+  exactly those bytes and their digest. Conditions 1, 3, 4 and 5 are proved
+  again (3 from a fresh pane list) under the end lock and the operation lock, so a `panewire done` running at the
   same time ends in one completion. A report that changed meanwhile waits for a
   later pass.
 - `job.completed` carries `completed_by:"node"` and
@@ -109,9 +110,13 @@ The pane then closes by the ended-job rule. All of these must hold on the pass:
   is not closed. It is also kept while a completion is unfinished, and on a pass
   that could not decide because a read, a lock or a step failed.
 - The job's watcher ends an announced quota stop as `lost` after its hand-off
-  grace, and hk takes only one terminal write. While the pane is listed, the
-  report passes condition 1 and it is younger than 7 h (the 6 h and an hour of
-  sweep passes), the watcher leaves such a consult to this rule.
+  grace, hk takes only one terminal write, and that end releases the lease even
+  when its hk write fails. So the watcher leaves the consult to this rule: while
+  the pane is listed, the report passes condition 1 and it is younger than 7 h
+  (the 6 h and an hour of sweep passes); and, at any age, while a completion
+  this rule started is unfinished (hk holds it or cannot be read, or the listed
+  pane's report is still the bytes it named and hk has not ended the record
+  another way).
 - A consult whose pane is gone before the settle step still ends as `pane_gone`.
   Reviewers and implementers are not judged by this rule.
 
