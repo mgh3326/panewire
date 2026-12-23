@@ -26,7 +26,8 @@
    `ci-ok` check from the main CI workflow for a push to `main` at that exact
    commit. Any other successful gate result, or a skipped gate, leaves the
    `go vet`, non-root-package tests and root-package test shards to the release
-   workflow before publishing.
+   workflow before publishing. A failed gate runs no tests, builds nothing and
+   publishes nothing.
 
 Pushing a test tag `v0.0.0-<anything>` (for example `v0.0.0-test.1`) runs
 the same build and checks on a real tag and publishes nothing.
