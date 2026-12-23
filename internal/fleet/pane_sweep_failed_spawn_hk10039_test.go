@@ -603,10 +603,37 @@ func TestFailedSpawnKeepsBothWhileTheListsDisagree(t *testing.T) {
 			f.agents[0].Tab = "t-other"
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
+		for _, source := range failedSpawnSources {
+			t.Run(name+"/"+source, func(t *testing.T) {
+				f := newFailedSpawnFixture(t)
+				f.failedSpawn("j", source)
+				list(f)
+				f.passAt("j", 25*time.Hour)
+				f.wantKept("j")
+			})
+		}
+	}
+}
+
+// A verdict that closes nothing has no settle, and its two reads still have to
+// agree on the status.
+func TestFailedSpawnKeepsBothWhenAWrongTabAgentChangesBetweenTheReads(t *testing.T) {
+	for _, source := range failedSpawnSources {
+		t.Run(source, func(t *testing.T) {
 			f := newFailedSpawnFixture(t)
-			f.failedSpawn("j", "cleanup_pending")
-			list(f)
+			pane := f.failedSpawn("j", source)
+			f.agentOn(pane, "agent-j", "idle")
+			f.tabs[0].Label = "agent-next"
+			base, reads := f.runner.Do, 0
+			f.runner.Do = func(c Command) Result {
+				result := base(c)
+				if c.Name == "herdr" && strings.Join(c.Args, " ") == "tab list" {
+					if reads++; reads == 1 {
+						f.agents[0].Status = "done"
+					}
+				}
+				return result
+			}
 			f.passAt("j", 25*time.Hour)
 			f.wantKept("j")
 		})

@@ -9,6 +9,7 @@ import (
 
 	"github.com/mgh3326/panewire/internal/arbiter"
 	"github.com/mgh3326/panewire/internal/fleet"
+	"github.com/mgh3326/panewire/internal/jobowner"
 )
 
 // fixedJobStore is an hk that holds one state for every job, and no record when
@@ -39,26 +40,43 @@ func (emptyHerdrRunner) Run(_ context.Context, c fleet.Command) fleet.Result {
 // The final job.lost the pane sweep writes for a failed spawn (hk 10039) is one
 // the node's relay sends to the hub, with the job's owner lane.
 func TestFailedSpawnFinalLossReachesTheRelay(t *testing.T) {
-	sent := relayedFailedSpawnLosses(t, fixedJobStore{})
-	if len(sent) != 1 {
-		t.Fatalf("relayed job.lost events = %d", len(sent))
+	// Epoch 2 as well as 1: the relay takes an absent epoch for 1.
+	for _, epoch := range []uint64{1, 2} {
+		sent := relayedFailedSpawnLosses(t, fixedJobStore{}, epoch, nil)
+		if len(sent) != 1 {
+			t.Fatalf("epoch %d: relayed job.lost events = %d", epoch, len(sent))
+		}
+		got := sent[0]
+		if got.JobID != "j" || got.OwnerLane != "owner" || got.AgentLabel != "agent-j" || got.Epoch != epoch || !got.Final || got.Reason != fleet.SweepFailedSpawn || got.PaneID != "p-j" {
+			t.Fatalf("epoch %d: relayed = %+v", epoch, got)
+		}
 	}
-	got := sent[0]
-	if got.JobID != "j" || got.OwnerLane != "owner" || got.AgentLabel != "agent-j" || got.Epoch != 1 || !got.Final || got.Reason != fleet.SweepFailedSpawn || got.PaneID != "p-j" {
-		t.Fatalf("relayed = %+v", got)
+}
+
+// A hub revocation that lands while the end is being written takes the job: the
+// node sends no loss for it.
+func TestFailedSpawnRevokedDuringItsEndRelaysNoLoss(t *testing.T) {
+	revoke := func(jobs string) {
+		if err := jobowner.Revoke(jobs, "j", 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sent := relayedFailedSpawnLosses(t, fixedJobStore{}, 1, revoke); len(sent) != 0 {
+		t.Fatalf("relayed = %+v", sent)
 	}
 }
 
 // The end of a job hk already holds completed sends the hub no loss.
 func TestFailedSpawnOfACompletedRecordRelaysNoLoss(t *testing.T) {
-	if sent := relayedFailedSpawnLosses(t, fixedJobStore{state: "completed"}); len(sent) != 0 {
+	if sent := relayedFailedSpawnLosses(t, fixedJobStore{state: "completed"}, 1, nil); len(sent) != 0 {
 		t.Fatalf("relayed = %+v", sent)
 	}
 }
 
-// relayedFailedSpawnLosses runs one pass over a day-old failed spawn and returns
-// the job.lost events the node's relay would send.
-func relayedFailedSpawnLosses(t *testing.T, jobStore fleet.JobStore) []hubScannedRelayEvent {
+// relayedFailedSpawnLosses runs one pass over a day-old failed spawn of the
+// given owner epoch and returns the job.lost events the node's relay would send.
+// beforeLoss, if set, runs right before the pass appends its job.lost.
+func relayedFailedSpawnLosses(t *testing.T, jobStore fleet.JobStore, epoch uint64, beforeLoss func(jobs string)) []hubScannedRelayEvent {
 	t.Helper()
 	root := t.TempDir()
 	// No producer may reach the developer's hk.
@@ -74,6 +92,11 @@ func relayedFailedSpawnLosses(t *testing.T, jobStore fleet.JobStore) []hubScanne
 	if _, err := ledger.AppendEvent(t.Context(), "j", "job.cleanup_pending", map[string]any{"pane_id": "p-j"}, nil); err != nil {
 		t.Fatal(err)
 	}
+	if epoch > 1 {
+		if err := jobowner.Assign(jobs, "j", epoch); err != nil {
+			t.Fatal(err)
+		}
+	}
 	policy, err := fleet.LoadPolicy("")
 	if err != nil {
 		t.Fatal(err)
@@ -84,7 +107,11 @@ func relayedFailedSpawnLosses(t *testing.T, jobStore fleet.JobStore) []hubScanne
 		Sleep: func(context.Context, time.Duration) error { return nil },
 		Out:   io.Discard, Err: io.Discard,
 	}
-	if err := (&fleet.TaskPaneSweeper{}).Pass(t.Context(), app); err != nil {
+	sweeper := &fleet.TaskPaneSweeper{}
+	if beforeLoss != nil {
+		sweeper.BeforeFailedSpawnLoss = func() { beforeLoss(jobs) }
+	}
+	if err := sweeper.Pass(t.Context(), app); err != nil {
 		t.Fatal(err)
 	}
 	var sent []hubScannedRelayEvent

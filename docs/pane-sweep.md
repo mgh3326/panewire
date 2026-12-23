@@ -176,13 +176,15 @@ same agent name, so both rows that close need it.
   owner lane, the owner epoch and the agent label, without which the node does
   not relay it to the hub as this job's loss. It names no owner lane, and so is
   not relayed, when hk holds the job `completed` or its record names a successor,
-  or the job was replaced.
+  or the job was replaced. A job whose owner grant or attempt changed by then is
+  kept for a later pass.
 - hk is written first. A failed write or lease release leaves the rest for a
   later pass, and a repeated pass writes nothing twice. Once hk holds this
   rule's end, or the job's `job.lost` is written, a later pass finishes it
   without judging the pane or a question again; a written `job.lost` does not
   wait another day.
-- The worktree is not touched.
+- This rule removes no worktree; the separate daily checkout sweep still applies
+  its own rules (see Checkout sweep).
 - Each ended job logs one line, `node ended a failed spawn`, with the job, the
   pane, whether the pane was closed and the reason. A job kept past its day logs
   `failed spawn kept` with why.

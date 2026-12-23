@@ -143,8 +143,9 @@ const (
 	failedSpawnNoPane
 )
 
-// failedSpawnRead is one read's verdict. proof is what a close rests on, so two
-// reads across the settle can be compared; it is empty for every other verdict.
+// failedSpawnRead is one read's verdict. proof is what the lists showed of the
+// recorded pane, so that two reads across the settle agree only when nothing of
+// it changed, whatever the verdict.
 type failedSpawnRead struct {
 	verdict failedSpawnVerdict
 	proof   string
@@ -165,7 +166,34 @@ func (a *App) readFailedSpawn(ctx context.Context, f failedSpawn) (failedSpawnRe
 	if err != nil {
 		return failedSpawnRead{}, err
 	}
-	return judgeFailedSpawn(f, agents, panes, tabs), nil
+	return failedSpawnRead{verdict: judgeFailedSpawn(f, agents, panes, tabs), proof: f.observed(agents, panes, tabs)}, nil
+}
+
+// observed is every row of the recorded pane in the lists: its agent rows, its
+// pane rows and their tabs' labels.
+func (f failedSpawn) observed(agents []Agent, panes []Pane, tabs []Tab) string {
+	if f.pane == "" {
+		return ""
+	}
+	var rows []string
+	for _, ag := range agents {
+		if ag.Pane == f.pane {
+			rows = append(rows, fmt.Sprintf("agent %q %q %q %s %q", ag.Name, ag.Status, ag.Tab, seqText(ag.StateChangeSeq), ag.SessionID()))
+		}
+	}
+	for _, row := range panes {
+		if row.Pane != f.pane {
+			continue
+		}
+		rows = append(rows, fmt.Sprintf("pane %q %q", row.Tab, row.Label))
+		for _, t := range tabs {
+			if t.ID == row.Tab {
+				rows = append(rows, fmt.Sprintf("tab %q %q", t.ID, t.Label))
+			}
+		}
+	}
+	slices.Sort(rows)
+	return strings.Join(rows, "\n")
 }
 
 // ownTab is the tab of the one listed row of the pane, when it is the tab the
@@ -189,9 +217,8 @@ func (f failedSpawn) ownTab(listed []Pane, tabs []Tab) (string, bool) {
 // judgeFailedSpawn is the table of docs/pane-sweep.md, "Failed spawns". No
 // label proves anything: a row, a tab or a pane is the job's only by a label it
 // recorded.
-func judgeFailedSpawn(f failedSpawn, agents []Agent, panes []Pane, tabs []Tab) failedSpawnRead {
+func judgeFailedSpawn(f failedSpawn, agents []Agent, panes []Pane, tabs []Tab) failedSpawnVerdict {
 	pane, label := f.pane, f.label
-	var rows []string
 	var listed []Pane
 	named := true
 	// The tabs the agent rows of the pane name.
@@ -202,13 +229,12 @@ func judgeFailedSpawn(f failedSpawn, agents []Agent, panes []Pane, tabs []Tab) f
 				continue
 			}
 			agentTabs = append(agentTabs, ag.Tab)
-			rows = append(rows, fmt.Sprintf("%q|%q|%q|%s|%q", ag.Name, ag.Status, ag.Tab, seqText(ag.StateChangeSeq), ag.SessionID()))
 			if label == "" || ag.Name != label {
 				named = false
 				continue
 			}
 			if !slices.Contains(paneSweepIdleStatus, ag.Status) {
-				return failedSpawnRead{verdict: failedSpawnKeep}
+				return failedSpawnKeep
 			}
 		}
 		for _, row := range panes {
@@ -218,21 +244,19 @@ func judgeFailedSpawn(f failedSpawn, agents []Agent, panes []Pane, tabs []Tab) f
 		}
 	}
 	switch {
-	case len(rows) > 0:
+	case len(agentTabs) > 0:
 		if !named {
-			return failedSpawnRead{verdict: failedSpawnNotOurs}
+			return failedSpawnNotOurs
 		}
 		// The two lists disagree, about the pane or its tab: judge again when
 		// they do not.
 		if len(listed) == 0 || slices.ContainsFunc(agentTabs, func(tab string) bool { return tab != listed[0].Tab }) {
-			return failedSpawnRead{verdict: failedSpawnKeep}
+			return failedSpawnKeep
 		}
-		tab, ok := f.ownTab(listed, tabs)
-		if !ok {
-			return failedSpawnRead{verdict: failedSpawnNotOurs}
+		if _, ok := f.ownTab(listed, tabs); !ok {
+			return failedSpawnNotOurs
 		}
-		slices.Sort(rows)
-		return failedSpawnRead{verdict: failedSpawnClose, proof: "agent " + tab + " " + strings.Join(rows, " ")}
+		return failedSpawnClose
 	case len(listed) > 0:
 		// A bare shell: herdr keeps the create's label on the tab, not on the
 		// pane row (spawn_cleanup.go ownLaunchPane).
@@ -244,22 +268,22 @@ func judgeFailedSpawn(f failedSpawn, agents []Agent, panes []Pane, tabs []Tab) f
 			}
 		}
 		if !ok || held != 1 {
-			return failedSpawnRead{verdict: failedSpawnNotOurs}
+			return failedSpawnNotOurs
 		}
-		return failedSpawnRead{verdict: failedSpawnClose, proof: "shell " + tab}
+		return failedSpawnClose
 	}
 	// The close this rule recorded took the pane: what still carries the label
 	// is not it.
 	if f.paneClosed {
-		return failedSpawnRead{verdict: failedSpawnNoPane}
+		return failedSpawnNoPane
 	}
 	// The pane is gone, or none was recorded. An agent or a tab that carries
 	// the label may still be the job's.
 	if label != "" && (slices.ContainsFunc(agents, func(ag Agent) bool { return ag.Name == label }) ||
 		slices.ContainsFunc(tabs, func(t Tab) bool { return t.Label == label })) {
-		return failedSpawnRead{verdict: failedSpawnKeep}
+		return failedSpawnKeep
 	}
-	return failedSpawnRead{verdict: failedSpawnNoPane}
+	return failedSpawnNoPane
 }
 
 // endFailedSpawns ends the failed spawns of this pass whose job has been quiet
@@ -421,23 +445,24 @@ func (s *TaskPaneSweeper) endFailedSpawn(ctx context.Context, a *App, f failedSp
 		// (settlePaneSweepFinalLoss), no loss is announced for work hk holds
 		// completed or for a job another took over; the record stays local, for
 		// a later pass to finish the reap by.
-		reassigned, err := a.checkHubReassignment(latest)
-		if err != nil {
-			return closed, "job_unreadable"
-		}
-		announce := str(rec, "state") != "completed" && !endReasonNamesSuccessor(rec) && !reassigned
-		if announce {
+		if str(rec, "state") != "completed" && !endReasonNamesSuccessor(rec) {
 			lost["owner_lane"] = latest.Owner
 		}
-		// A successor is recorded without the job's locks, so the announced loss
-		// is checked for one under the events lock, as recordPaneSweepFinalLoss
-		// does, and the record that must not be announced is checked there too.
+		if s.BeforeFailedSpawnLoss != nil {
+			s.BeforeFailedSpawnLoss()
+		}
+		// A revocation and a successor are recorded without the job's end and
+		// operation locks, so both are read under the events lock, as
+		// recordPaneSweepFinalLoss does.
 		if _, err := a.ledger().AppendEventIf(ctx, id, "job.lost", lost, nil, func() error {
 			events, err := a.events(id)
 			if err != nil {
 				return err
 			}
-			if paneSweepReplacedBy(Job{Events: events}) != "" {
+			if !a.sameJobOwnerEpoch(latest) || viewLedger(events).Attempt != viewLedger(latest.Events).Attempt {
+				return errors.New("job ownership or attempt changed during its end")
+			}
+			if viewLedger(events).Reassigned || paneSweepReplacedBy(Job{Events: events}) != "" {
 				delete(lost, "owner_lane")
 			}
 			return nil

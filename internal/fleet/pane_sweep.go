@@ -511,6 +511,9 @@ type TaskPaneSweeper struct {
 	// returns after it, so a close never interleaves with another acting node
 	// command (node_command.go nodeCommandMu).
 	Exclusive func() (release func())
+	// BeforeFailedSpawnLoss runs right before a failed spawn's final job.lost is
+	// appended; tests only (pane_sweep_failed_spawn.go).
+	BeforeFailedSpawnLoss func()
 	// EndedOpen receives this pass's count of ended-job panes still open past
 	// paneSweepStaleAge, which the node reports to the hub for its alarm (hk
 	// 4904). It is called once per measured pass, zero included; a pass that
