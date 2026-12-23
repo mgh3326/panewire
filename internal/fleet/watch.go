@@ -764,6 +764,10 @@ func (a *App) StallAttemptSignals(job string) (string, bool, bool, error) {
 // question got back (the same attempt boundaries StallAttemptState uses).
 // ok is false when it has none.
 func (a *App) StallLastDelivery(job string) (time.Time, bool, error) {
+	return a.stallLastDelivery(job, true)
+}
+
+func (a *App) stallLastDelivery(job string, countQuotaResume bool) (time.Time, bool, error) {
 	j, err := a.job(job)
 	if err != nil {
 		return time.Time{}, false, err
@@ -773,6 +777,9 @@ func (a *App) StallLastDelivery(job string) (time.Time, bool, error) {
 	for _, ev := range j.Events {
 		switch ev.Kind {
 		case "job.spawned", "job.reclaim", "job.reprompted", "job.decision_resumed":
+			if !countQuotaResume && ev.Kind == "job.reprompted" && str(ev.Payload, "reason") == "quota_stop_resumed" {
+				continue
+			}
 			if !found || ev.when.After(last) {
 				last, found = ev.when, true
 			}

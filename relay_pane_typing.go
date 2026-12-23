@@ -44,7 +44,9 @@ func (t *relayPaneTyping) mark(pane string, at time.Time) {
 	if t.typed == nil {
 		t.typed = map[string]time.Time{}
 	}
-	t.typed[pane] = at
+	if current, ok := t.typed[pane]; !ok || at.After(current) {
+		t.typed[pane] = at
+	}
 }
 
 func (t *relayPaneTyping) read(pane string) (inFlight bool, typed time.Time) {

@@ -1403,6 +1403,7 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 		if staleScreen != "" {
 			ctx = withRelayStaleScreen(ctx, staleScreen)
 		}
+		manager.client.recordPaneTyped(parent, group[0].Pane)
 		result := manager.inject(ctx, group, text)
 		cancel()
 		immediate := relayGroupImmediate(group)

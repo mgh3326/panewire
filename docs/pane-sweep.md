@@ -69,10 +69,10 @@ The pane then closes by the ended-job rule. All of these must hold on the pass:
 
 | # | Condition | Otherwise |
 |---|---|---|
-| 1 | `report.md` in the job folder is a regular file, not a link, not empty, within the size `done` uploads (64 MiB), and its mtime is later than the job's newest spawn, reclaim or re-prompt | not completed by this rule |
+| 1 | `report.md` in the job folder is a regular file, not a link, not empty, within the size `done` uploads (64 MiB), and its mtime is later than the job's newest spawn, reclaim or re-prompt; a re-prompt whose reason is `quota_stop_resumed` is not counted | not completed by this rule |
 | 2 | its mtime is at least 6 h old (the decision timeout; no flag or setting) | wait |
 | 3 | the pane's row proves this job (the sweep's ownership proof) and is not `working` | wait |
-| 4 | the job has no open question, and no prompt or decision answer was delivered to it after the report's mtime | wait |
+| 4 | the job has no open question, and no prompt or decision answer was delivered to it after the report's mtime; a re-prompt whose reason is `quota_stop_resumed` is not counted | wait |
 | 5 | no hub close is open on the job, and its hk record is still `claimed` or `spawned` | leave to that owner |
 
 - "Delivered" is read from the job's ledger (re-prompt, answered decision) and
@@ -80,8 +80,8 @@ The pane then closes by the ended-job rule. All of these must hold on the pass:
   at the time the send ended (one still being sent counts as now, for up to an
   hour from its request); first relay deliveries; and each pane a relay may
   have typed into, proven or not (`pane_typed`, kept across restarts). A relay
-  still being typed counts from memory. A node whose store cannot be read
-  completes nothing.
+  is recorded before it types. A relay still being typed counts from memory. A
+  node whose store cannot be read completes nothing.
 - An announced quota stop does not block the rule, whether it is older or newer
   than the report: the report is the answer. The quiet timeout keeps its
   quota-stop exception.
