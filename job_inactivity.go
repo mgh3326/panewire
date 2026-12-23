@@ -67,10 +67,18 @@ type stallSafetyConfirmation struct {
 }
 
 type stallSafetyTaskVerdict struct {
-	terminal bool
-	at       time.Time
-	orderAt  time.Time
+	terminal     bool
+	at           time.Time
+	orderAt      time.Time
+	failed       bool
+	failureSince time.Time
+	warned       bool
+	taskID       string
+	state        string
+	bound        bool
 }
+
+const stallSafetyTaskReadGrace = 10 * time.Minute
 
 type stallSafetyManager struct {
 	state        *stallSafetyState
@@ -503,6 +511,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		job, ok, err := m.lookup(ctx, agent.PaneID)
 		completedNewOrder := false
 		completedOrderAt := time.Time{}
+		taskStateUnread := false
 		if err != nil {
 			if ctx.Err() == nil {
 				m.logger.Warn("quota-stop job scan failed", "pane", agent.PaneID, "error", err)
@@ -603,6 +612,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 			if terminal || deferred {
 				continue
 			}
+			taskStateUnread = m.completedTaskReadExpired(job.JobID, orderAt, now)
 		}
 		since, active, err := m.state.episodeStart(ctx, job.JobID, agent.PaneID, attempt)
 		if err != nil {
@@ -647,8 +657,17 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 				}
 			}
 		}
+		if completedNewOrder {
+			m.confirmMu.Lock()
+			task := m.completedTasks[job.JobID]
+			m.confirmMu.Unlock()
+			m.logger.Info("stall safety completed task due examination", "job", job.JobID, "pane", agent.PaneID, "task", task.taskID, "state", task.state, "bound", task.bound)
+		}
 		if expiredShellCount > 0 {
 			screen += fmt.Sprintf("\n[stall reason: %d background shells still running for more than 6h]", expiredShellCount)
+		}
+		if taskStateUnread {
+			screen += "\n[task state unread]"
 		}
 		details, err := json.Marshal(stallSafetyDetails{Job: job, Agent: agent, Stop: stop, Quota: quota, Attempt: attempt, Observed: now})
 		if err != nil {
@@ -659,6 +678,14 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		}
 	}
 	return m.drain(ctx, now)
+}
+
+func (m *stallSafetyManager) completedTaskReadExpired(jobID string, orderAt, now time.Time) bool {
+	m.confirmMu.Lock()
+	defer m.confirmMu.Unlock()
+	entry, ok := m.completedTasks[jobID]
+	return ok && entry.failed && entry.orderAt.Equal(orderAt) &&
+		!entry.failureSince.IsZero() && !now.Before(entry.failureSince.Add(stallSafetyTaskReadGrace))
 }
 
 // claudeRunningShells recognizes complete Claude Code running-shell markers
@@ -787,7 +814,7 @@ func (m *stallSafetyManager) drain(ctx context.Context, now time.Time) error {
 // prioritizeCompletedTaskRefreshes moves due completed-order candidates that
 // need an hk verdict ahead of other scans that may use the shared read budget.
 func (m *stallSafetyManager) prioritizeCompletedTaskRefreshes(ctx context.Context, agents []HerdrAgentState, now time.Time) []HerdrAgentState {
-	priority := make(map[string]bool)
+	priority := make(map[string]int)
 	skipped := make(map[string]bool)
 	for _, agent := range agents {
 		_, ok, err := m.lookup(ctx, agent.PaneID)
@@ -812,9 +839,12 @@ func (m *stallSafetyManager) prioritizeCompletedTaskRefreshes(ctx context.Contex
 		m.confirmMu.Lock()
 		entry, cached := m.completedTasks[job.JobID]
 		m.confirmMu.Unlock()
-		needsRead := !cached || !entry.terminal || !entry.orderAt.Equal(orderAt)
+		needsRead := !cached || entry.failed || !entry.terminal || !entry.orderAt.Equal(orderAt)
 		if needsRead && now.After(orderAt.Add(m.limit)) {
-			priority[agent.PaneID] = true
+			priority[agent.PaneID] = 1
+			if !cached || !entry.orderAt.Equal(orderAt) {
+				priority[agent.PaneID] = 2
+			}
 		}
 	}
 	ordered := make([]HerdrAgentState, 0, len(agents))
@@ -825,53 +855,103 @@ func (m *stallSafetyManager) prioritizeCompletedTaskRefreshes(ctx context.Contex
 		ordered = append(ordered, agent)
 	}
 	sort.SliceStable(ordered, func(i, j int) bool {
-		return priority[ordered[i].PaneID] && !priority[ordered[j].PaneID]
+		return priority[ordered[i].PaneID] > priority[ordered[j].PaneID]
 	})
 	return ordered
 }
 
 // completedTask reports whether hk says the completed job's linked task is
-// terminal, and whether the caller must defer because this pass has no read
-// budget. A missing or unreadable record cannot suppress examination. Reads
-// share the per-pass budget with old-job vouching. A cached nonterminal verdict
-// is refreshed when the examination becomes due. Cached terminal verdicts
-// remain reusable for the same order and are rechecked when a new order arrives.
+// terminal, and whether the caller must defer because its hk read failed or
+// this pass has no read budget. Successful verdicts are cached; failed reads
+// retain only the deferral episode, never a terminal verdict.
 func (m *stallSafetyManager) completedTask(ctx context.Context, job HubActiveJob, now, orderAt time.Time, refreshDue bool) (terminal, deferred bool) {
 	m.confirmMu.Lock()
-	if entry, ok := m.completedTasks[job.JobID]; ok {
+	entry, exists := m.completedTasks[job.JobID]
+	if exists {
 		sameOrder := entry.orderAt.Equal(orderAt)
-		if sameOrder && (entry.terminal || !refreshDue || entry.at.Equal(now)) {
+		if !sameOrder {
+			entry = stallSafetyTaskVerdict{orderAt: orderAt}
+			exists = false
+		}
+		if sameOrder && !entry.failed && (entry.terminal || !refreshDue || entry.at.Equal(now)) {
 			m.confirmMu.Unlock()
 			return entry.terminal, false
 		}
+		if sameOrder && entry.failed && refreshDue && entry.failureSince.IsZero() && now.After(orderAt.Add(m.limit)) {
+			entry.failureSince = now
+			m.completedTasks[job.JobID] = entry
+		}
+		if sameOrder && entry.failed && entry.at.Equal(now) {
+			deferred := refreshDue && (entry.failureSince.IsZero() || now.Before(entry.failureSince.Add(stallSafetyTaskReadGrace)))
+			m.confirmMu.Unlock()
+			return false, deferred
+		}
 	}
 	if m.confirmPass >= stallSafetyConfirmPerPass {
+		if exists && entry.failed && !entry.failureSince.IsZero() &&
+			!now.Before(entry.failureSince.Add(stallSafetyTaskReadGrace)) {
+			m.confirmMu.Unlock()
+			return false, false
+		}
 		m.confirmMu.Unlock()
 		return false, true
 	}
 	m.confirmPass++
 	m.confirmMu.Unlock()
 
-	if record, err := m.hkJob(ctx, job.JobID); err == nil {
-		if task, ok := hkRecordTask(record); ok && task != "" {
-			if body, err := m.hkTask(ctx, task); err == nil {
-				var bound struct {
-					State    string `json:"state"`
-					Category string `json:"category"`
-					Refs     struct {
-						Job string `json:"job_id"`
-					} `json:"refs"`
-				}
-				if json.Unmarshal(body, &bound) == nil && bound.Refs.Job == job.JobID {
-					terminal = fleet.TaskStatus{State: bound.State, Category: bound.Category}.Ended()
-				}
+	result := stallSafetyTaskVerdict{at: now, orderAt: orderAt, state: "no_task"}
+	readFailure := ""
+	if record, err := m.hkJob(ctx, job.JobID); err != nil || record == nil {
+		readFailure, result.state = "hk_job", "unread"
+	} else if task, ok := hkRecordTask(record); !ok {
+		readFailure, result.state = "hk_job", "unread"
+	} else if task != "" {
+		result.taskID = task
+		body, err := m.hkTask(ctx, task)
+		if err != nil {
+			readFailure, result.state = "hk_task", "unread"
+		} else {
+			var bound struct {
+				State    string `json:"state"`
+				Category string `json:"category"`
+				Refs     struct {
+					Job string `json:"job_id"`
+				} `json:"refs"`
+			}
+			if json.Unmarshal(body, &bound) != nil {
+				readFailure, result.state = "hk_task", "unread"
+			} else {
+				result.state = bound.State
+				result.bound = bound.Refs.Job == job.JobID
+				result.terminal = result.bound && fleet.TaskStatus{State: bound.State, Category: bound.Category}.Ended()
 			}
 		}
 	}
 	m.confirmMu.Lock()
-	m.completedTasks[job.JobID] = stallSafetyTaskVerdict{terminal: terminal, at: now, orderAt: orderAt}
+	if readFailure != "" {
+		result.failed = true
+		if exists && entry.orderAt.Equal(orderAt) {
+			result.failureSince = entry.failureSince
+			result.warned = entry.warned
+		}
+		if !result.warned {
+			attrs := []any{"job", job.JobID, "pane", job.Pane, "read", readFailure}
+			if result.taskID != "" {
+				attrs = append(attrs, "task", result.taskID)
+			}
+			m.logger.Warn("stall safety completed task hk read failed", attrs...)
+			result.warned = true
+		}
+		if refreshDue && now.After(orderAt.Add(m.limit)) && result.failureSince.IsZero() {
+			result.failureSince = now
+		}
+		m.completedTasks[job.JobID] = result
+		deferred = refreshDue && (result.failureSince.IsZero() || now.Before(result.failureSince.Add(stallSafetyTaskReadGrace)))
+	} else {
+		m.completedTasks[job.JobID] = result
+	}
 	m.confirmMu.Unlock()
-	return terminal, false
+	return result.terminal, deferred
 }
 
 func (m *stallSafetyManager) mark(ctx context.Context, r stallSafetyExamination, column string) error {

@@ -1,9 +1,11 @@
 package panewire
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -26,8 +28,16 @@ func TestStallCompletedJobNewOrderChecksTaskState(t *testing.T) {
 			wantStall: true,
 		},
 		{
-			name:      "unreadable task",
-			taskErr:   errors.New("hk unavailable"),
+			name:    "unreadable task",
+			taskErr: errors.New("hk unavailable"),
+		},
+		{
+			name:      "task bound to another job",
+			task:      `{"id":42,"state":"merged","refs":{"job_id":"other-job"}}`,
+			wantStall: true,
+		},
+		{
+			name:      "job has no task",
 			wantStall: true,
 		},
 		{
@@ -58,7 +68,11 @@ func TestStallCompletedJobNewOrderChecksTaskState(t *testing.T) {
 				return nil
 			}
 			m.hkJob = func(context.Context, string) (map[string]any, error) {
-				return map[string]any{"state": "completed", "task_id": float64(42)}, nil
+				var taskID any = float64(42)
+				if tc.name == "job has no task" {
+					taskID = nil
+				}
+				return map[string]any{"state": "completed", "task_id": taskID}, nil
 			}
 			m.hkTask = func(context.Context, string) ([]byte, error) {
 				if tc.taskErr != nil {
@@ -85,6 +99,13 @@ func TestStallCompletedJobNewOrderChecksTaskState(t *testing.T) {
 			}
 			if err := m.scan(ctx, []HerdrAgentState{agent}, rig.now.Add(41*time.Minute)); err != nil {
 				t.Fatal(err)
+			}
+			if tc.taskErr != nil {
+				tc.taskErr = nil
+				tc.task = `{"id":42,"state":"merged","refs":{"job_id":"job-active"}}`
+				if err := m.scan(ctx, []HerdrAgentState{agent}, rig.now.Add(42*time.Minute)); err != nil {
+					t.Fatal(err)
+				}
 			}
 			design, _, _ := stallNoticesByLane(rig.owner, "panewire-design", "owner")
 			if got := len(design) > 0; got != tc.wantStall {
@@ -406,5 +427,203 @@ func TestStallCompletedTaskReadBudgetRotatesAcrossDueCandidates(t *testing.T) {
 	}
 	if hkTaskReads != 2*stallSafetyConfirmPerPass || lastPaneScreenReads != 1 {
 		t.Fatalf("rotated pass task reads=%d last-pane screens=%d, want %d/1", hkTaskReads, lastPaneScreenReads, 2*stallSafetyConfirmPerPass)
+	}
+}
+
+func TestStallCompletedTaskUnreadDefersThenReportsOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		read string
+	}{
+		{name: "job read", read: "hk_job"},
+		{name: "task read", read: "hk_task"},
+		{name: "task body parse", read: "hk_task_parse"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newRoleStopRig(t, "implementer", time.Hour, `{"tasks":[{"priority":1,"expected":"4h","refs":{"job_id":"job-active"}}]}`)
+			stallSafetyWatcherJournal(t, rig)
+			rig.observe("idle", 1, rig.now)
+			m := newStallReplayManager(t, rig)
+			var logs bytes.Buffer
+			m.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			m.hkJob = func(context.Context, string) (map[string]any, error) {
+				if tc.read == "hk_job" {
+					return nil, errors.New("private hk error")
+				}
+				return map[string]any{"state": "completed", "task_id": float64(42)}, nil
+			}
+			m.hkTask = func(context.Context, string) ([]byte, error) {
+				if tc.read == "hk_task" {
+					return nil, errors.New("private hk error")
+				}
+				if tc.read == "hk_task_parse" {
+					return []byte(`{"state":`), nil
+				}
+				return []byte(`{"id":42,"state":"merged","refs":{"job_id":"job-active"}}`), nil
+			}
+			m.read = func(context.Context, string) (string, error) { return "idle screen", nil }
+			agent := HerdrAgentState{PaneID: "workspace:pane-1", WorkspaceID: "workspace", Label: "worker-synthetic", Status: "idle", Harness: "codex"}
+			ctx := context.Background()
+			if err := m.scan(ctx, []HerdrAgentState{agent}, rig.now); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writeLaneEmitRecord(rig.q.root, emitRecord{Type: "lane.event", NotifyType: "ready", OwnerLane: "owner", PaneID: agent.PaneID, EventID: "worker-ready", Text: "READY", Epoch: 1, CreatedAt: rig.now.Add(time.Minute).UTC().Format(time.RFC3339Nano)}); err != nil {
+				t.Fatal(err)
+			}
+			writeStallCompletedRecord(t, rig, rig.now.Add(2*time.Minute))
+			if err := rig.store.RecordRelayDelivered(ctx, "owner", 7425, agent.PaneID, "new-order", rig.now.Add(10*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			for _, minute := range []int{41, 50} {
+				if err := m.scan(ctx, []HerdrAgentState{agent}, rig.now.Add(time.Duration(minute)*time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+				design, _, _ := stallNoticesByLane(rig.owner, "panewire-design", "owner")
+				if len(design) != 0 {
+					t.Fatalf("notice before unread grace elapsed at minute %d: %+v", minute, design)
+				}
+			}
+			if err := m.scan(ctx, []HerdrAgentState{agent}, rig.now.Add(51*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			design, _, _ := stallNoticesByLane(rig.owner, "panewire-design", "owner")
+			if len(design) != 1 || !strings.Contains(design[0].Text, "task state unread") {
+				t.Fatalf("expired unread grace notice=%+v, want one unread notice", design)
+			}
+			if got := strings.Count(logs.String(), "stall safety completed task hk read failed"); got != 1 {
+				t.Fatalf("hk failure warnings=%d, want one: %s", got, logs.String())
+			}
+			if got := strings.Count(logs.String(), "stall safety completed task due examination"); got != 1 || !strings.Contains(logs.String(), "state=unread") {
+				t.Fatalf("due examination info count=%d, want one unread state: %s", got, logs.String())
+			}
+			wantRead := tc.read
+			if wantRead == "hk_task_parse" {
+				wantRead = "hk_task"
+			}
+			if !strings.Contains(logs.String(), "read="+wantRead) || strings.Contains(logs.String(), "private hk error") {
+				t.Fatalf("warning did not safely identify the read: %s", logs.String())
+			}
+		})
+	}
+}
+
+func TestStallCompletedTaskSuccessfulReadResetsUnreadGrace(t *testing.T) {
+	var logs bytes.Buffer
+	m := &stallSafetyManager{
+		limit:          30 * time.Minute,
+		logger:         slog.New(slog.NewTextHandler(&logs, nil)),
+		completedTasks: map[string]stallSafetyTaskVerdict{},
+	}
+	readErr := true
+	m.hkJob = func(context.Context, string) (map[string]any, error) {
+		return map[string]any{"task_id": float64(42)}, nil
+	}
+	m.hkTask = func(context.Context, string) ([]byte, error) {
+		if readErr {
+			return nil, errors.New("private hk error")
+		}
+		return []byte(`{"id":42,"state":"reviewing","refs":{"job_id":"job-active"}}`), nil
+	}
+	orderAt := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	job := HubActiveJob{JobID: "job-active", Pane: "workspace:pane-1"}
+	check := func(at time.Time, wantDeferred bool) {
+		t.Helper()
+		m.confirmPass = 0
+		_, deferred := m.completedTask(context.Background(), job, at, orderAt, true)
+		if deferred != wantDeferred {
+			t.Fatalf("completedTask at %s deferred=%t, want %t", at, deferred, wantDeferred)
+		}
+	}
+	check(orderAt.Add(31*time.Minute), true)
+	readErr = false
+	check(orderAt.Add(36*time.Minute), false)
+	readErr = true
+	check(orderAt.Add(37*time.Minute), true)
+	check(orderAt.Add(46*time.Minute), true)
+	check(orderAt.Add(47*time.Minute), false)
+	if got := strings.Count(logs.String(), "stall safety completed task hk read failed"); got != 2 {
+		t.Fatalf("warnings=%d, want one per failure episode: %s", got, logs.String())
+	}
+}
+
+func TestStallCompletedTaskNeverReadPrecedesFailedRead(t *testing.T) {
+	rig := newRoleStopRig(t, "implementer", time.Hour, `{"tasks":[]}`)
+	m := newStallReplayManager(t, rig)
+	now := rig.now.Add(time.Hour)
+	failed := HerdrAgentState{PaneID: "workspace:failed", Status: "idle"}
+	fresh := HerdrAgentState{PaneID: "workspace:fresh", Status: "idle"}
+	jobs := map[string]HubActiveJob{
+		failed.PaneID: {JobID: "failed-job", OwnerLane: "owner"},
+		fresh.PaneID:  {JobID: "fresh-job", OwnerLane: "owner"},
+	}
+	m.lookup = func(context.Context, string) (HubActiveJob, bool, error) { return HubActiveJob{}, false, nil }
+	m.completedJob = func(_ context.Context, pane string) (HubActiveJob, bool, error) {
+		job, ok := jobs[pane]
+		return job, ok, nil
+	}
+	m.lastComplete = func(context.Context, string, string) (time.Time, bool, error) {
+		return now.Add(-2 * time.Hour), true, nil
+	}
+	m.lastDone = func(context.Context, HubActiveJob) (time.Time, bool) { return time.Time{}, false }
+	m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) {
+		return now.Add(-time.Hour), nil
+	}
+	m.completedTasks["failed-job"] = stallSafetyTaskVerdict{
+		failed: true, orderAt: now.Add(-time.Hour), failureSince: now.Add(-time.Minute),
+	}
+	ordered := m.prioritizeCompletedTaskRefreshes(context.Background(), []HerdrAgentState{failed, fresh}, now)
+	if len(ordered) != 2 || ordered[0].PaneID != fresh.PaneID {
+		t.Fatalf("completed-task read order=%+v, want never-read job first", ordered)
+	}
+}
+
+func TestStallCompletedTaskFailedReadRotatesWithCachedNonterminal(t *testing.T) {
+	rig := newRoleStopRig(t, "implementer", time.Hour, `{"tasks":[]}`)
+	m := newStallReplayManager(t, rig)
+	now := rig.now.Add(2 * time.Hour)
+	orderAt := now.Add(-time.Hour)
+	agents := make([]HerdrAgentState, 0, stallSafetyConfirmPerPass+1)
+	jobs := make(map[string]HubActiveJob)
+	for i := 1; i <= stallSafetyConfirmPerPass+1; i++ {
+		pane := fmt.Sprintf("workspace:rotate-%d", i)
+		jobID := fmt.Sprintf("rotate-job-%d", i)
+		agents = append(agents, HerdrAgentState{PaneID: pane, Status: "idle"})
+		jobs[pane] = HubActiveJob{JobID: jobID, OwnerLane: "owner"}
+		m.completedTasks[jobID] = stallSafetyTaskVerdict{
+			at: now.Add(-time.Minute), orderAt: orderAt, failed: i == stallSafetyConfirmPerPass+1,
+		}
+	}
+	m.lookup = func(context.Context, string) (HubActiveJob, bool, error) { return HubActiveJob{}, false, nil }
+	m.completedJob = func(_ context.Context, pane string) (HubActiveJob, bool, error) {
+		job, ok := jobs[pane]
+		return job, ok, nil
+	}
+	m.lastComplete = func(context.Context, string, string) (time.Time, bool, error) {
+		return now.Add(-2 * time.Hour), true, nil
+	}
+	m.lastDone = func(context.Context, HubActiveJob) (time.Time, bool) { return time.Time{}, false }
+	m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) {
+		return orderAt, nil
+	}
+	rotated := append(append([]HerdrAgentState{}, agents[1:]...), agents[0])
+	ordered := m.prioritizeCompletedTaskRefreshes(context.Background(), rotated, now)
+	if len(ordered) <= stallSafetyConfirmPerPass || ordered[stallSafetyConfirmPerPass-1].PaneID != agents[len(agents)-1].PaneID {
+		t.Fatalf("rotated order=%+v, want failed candidate within first %d", ordered, stallSafetyConfirmPerPass)
+	}
+}
+
+func TestStallCompletedTaskGraceExpirySurvivesExhaustedBudget(t *testing.T) {
+	orderAt := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	now := orderAt.Add(41 * time.Minute)
+	m := &stallSafetyManager{
+		limit:       30 * time.Minute,
+		confirmPass: stallSafetyConfirmPerPass,
+		completedTasks: map[string]stallSafetyTaskVerdict{
+			"job-active": {failed: true, orderAt: orderAt, failureSince: now.Add(-stallSafetyTaskReadGrace)},
+		},
+	}
+	terminal, deferred := m.completedTask(context.Background(), HubActiveJob{JobID: "job-active"}, now, orderAt, true)
+	if terminal || deferred {
+		t.Fatalf("expired unread task with exhausted budget: terminal=%t deferred=%t, want false/false", terminal, deferred)
 	}
 }
