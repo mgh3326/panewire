@@ -83,3 +83,67 @@ func TestRelayGoesOnWhenTheTypedPaneRecordFailsBeforeTyping(t *testing.T) {
 		t.Fatalf("the failed record was not logged: %q", logs.String())
 	}
 }
+
+func TestRelayRetryableInjectRetractsThePreTypeMark(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore(t)
+	started := time.Date(2026, 3, 1, 12, 0, 0, 123000000, time.UTC)
+	client := &HubClient{now: func() time.Time { return started }}
+	client.outbox = store
+	client.relayInjectVerdict = func(context.Context, string, string, []string) relayInjectResult {
+		return relayInjectResult{Outcome: relayInjectRetryable, Harness: "claude", Evidence: "prompt_failed"}
+	}
+	client.relayBusyManager().deliver(ctx, []relayHeld{{Pane: "p1", JobID: "consult-1", Text: "one more question"}}, false)
+	if at, ok, err := store.PaneTypedLastAt(ctx, "p1"); err != nil || ok {
+		t.Fatalf("stored typed mark = %v ok=%t err=%v, want none after a rejected send", at, ok, err)
+	}
+	if at, ok, err := client.paneDeliveredLast(ctx, "p1"); err != nil || ok {
+		t.Fatalf("delivery evidence = %v ok=%t err=%v, want none after a rejected send", at, ok, err)
+	}
+}
+
+func TestRelayRetryableImmediateAttemptsRetractThePreTypeMark(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore(t)
+	started := time.Date(2026, 3, 1, 12, 0, 0, 123000000, time.UTC)
+	client := &HubClient{now: func() time.Time { return started }}
+	client.outbox = store
+	attempts := 0
+	client.relayInjectVerdict = func(context.Context, string, string, []string) relayInjectResult {
+		attempts++
+		return relayInjectResult{Outcome: relayInjectRetryable, Harness: "claude", Evidence: "prompt_failed"}
+	}
+	client.relayBusyManager().deliver(ctx, []relayHeld{{Pane: "p1", Lane: "owner", JobID: "consult-1", EventID: 1, Text: "one more question", DeliverPolicy: relayDeliverDirective, HeldSince: started}}, false)
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want the immediate send and its one retry", attempts)
+	}
+	if at, ok, err := store.PaneTypedLastAt(ctx, "p1"); err != nil || ok {
+		t.Fatalf("stored typed mark = %v ok=%t err=%v, want none after two rejected sends", at, ok, err)
+	}
+	if at, ok, err := client.paneDeliveredLast(ctx, "p1"); err != nil || ok {
+		t.Fatalf("delivery evidence = %v ok=%t err=%v, want none after two rejected sends", at, ok, err)
+	}
+}
+
+func TestRelayRetryableInjectRestoresAnEarlierTypedPaneMark(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore(t)
+	started := time.Date(2026, 3, 1, 12, 0, 0, 123000000, time.UTC)
+	earlier := started.Add(-time.Hour)
+	if err := store.RecordPaneTyped(ctx, "p1", earlier); err != nil {
+		t.Fatal(err)
+	}
+	client := &HubClient{now: func() time.Time { return started }}
+	client.outbox = store
+	client.paneTyping.mark("p1", earlier)
+	client.relayInjectVerdict = func(context.Context, string, string, []string) relayInjectResult {
+		return relayInjectResult{Outcome: relayInjectRetryable, Harness: "claude", Evidence: "prompt_failed"}
+	}
+	client.relayBusyManager().deliver(ctx, []relayHeld{{Pane: "p1", JobID: "consult-1", Text: "one more question"}}, false)
+	if at, ok, err := store.PaneTypedLastAt(ctx, "p1"); err != nil || !ok || at.UnixMilli() != earlier.UnixMilli() {
+		t.Fatalf("stored typed mark = %v ok=%t err=%v, want the earlier mark %v", at, ok, err, earlier)
+	}
+	if at, ok, err := client.paneDeliveredLast(ctx, "p1"); err != nil || !ok || at.UnixMilli() != earlier.UnixMilli() {
+		t.Fatalf("delivery evidence = %v ok=%t err=%v, want the earlier mark %v", at, ok, err, earlier)
+	}
+}

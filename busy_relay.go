@@ -1403,7 +1403,7 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 		if staleScreen != "" {
 			ctx = withRelayStaleScreen(ctx, staleScreen)
 		}
-		manager.client.recordPaneTyped(parent, group[0].Pane)
+		typed := manager.client.recordPaneTyped(parent, group[0].Pane)
 		result := manager.inject(ctx, group, text)
 		cancel()
 		immediate := relayGroupImmediate(group)
@@ -1426,6 +1426,8 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 		}
 		if result.Outcome != relayInjectRetryable || previousUncertain {
 			manager.client.recordPaneTyped(parent, group[0].Pane)
+		} else {
+			manager.client.retractPaneTyped(parent, typed)
 		}
 		switch result.Outcome {
 		case relayInjectRetryable:
