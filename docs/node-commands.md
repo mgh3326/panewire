@@ -1569,26 +1569,44 @@ merged into `origin/<base>` or fully pushed to `origin/<branch>` (both judged af
 removal — no pane is live in it.
 
 The node atomically moves the checkout under
-`<work_root>/.panewire-removing` (0700) and checks cleanliness, ignored files,
-and directory readability there. A failed check restores the original path
-when possible. After the checks pass, the node directs the original Git
-registration to a vacant private path and runs `git worktree remove` there.
-A late Git lock preserves the checkout for recovery. In branch mode the node
-also runs `git branch -d`. The completion steps have a separate 30-second
-budget. Worktrees with submodules, and moves that fail with a cross-device
-error, use Git's in-place removal with that same separate budget. Neither
-path uses `--force` or `-D`.
+`<work_root>/.panewire-removing` (0700) as `<name>-<random>.checking` and
+checks cleanliness, ignored files, and directory readability there. `<name>`
+is the checkout's basename, cut so that every name written in the holding
+directory fits 255 bytes. After the checks pass, in this order, the node:
 
-The node reserves the holding-directory name and sweeps only entries with
-a matching approval record after replying and on startup. It leaves an
-existing directory without its ownership record untouched. A `.checking`
-suffix means the move is incomplete, and `.keep` indicates a failed
-restore. The sweep logs and preserves both. Inspect and recover any work
-from the logged path before moving the checkout back to a vacant original
+1. writes the approval record `.approved-<name>-<random>`, keyed on the final
+   name and holding the held directory's inode number;
+2. directs the original Git registration to a vacant private path and runs
+   `git worktree remove` there (in branch mode it also runs `git branch -d`);
+3. renames the checkout to its final name `<name>-<random>`.
+
+A failed check, record write or registration removal (a late Git lock is one)
+withdraws the approval record and restores the original path. If the original
+path cannot be restored, the checkout is renamed `.keep`. A git process that
+exited 0 without diagnostics counts as success for the held checks even when a
+helper of its own kept the output pipe open. The completion steps have a
+separate 30-second budget. Worktrees with submodules, and moves that fail with
+a cross-device error, use Git's in-place removal with that same separate
+budget. Neither path uses `--force` or `-D`.
+
+The node reserves the holding-directory name and marks it with a `.owner`
+record. A removal adopts a directory that lacks the record, left by a node
+stopped while creating it, only when it is a real directory (not a symlink),
+mode 0700, owned by the node's user, and empty apart from temporary files of
+that record. Any other directory is left unchanged and removal answers
+`git-failed`.
+
+After replying and on startup, the node sweeps only entries under a final name
+with a matching approval record: the entry must be on the holding directory's
+device and have the recorded inode (an older `dev:ino` record is matched by
+its inode). A `.checking` suffix means the removal was interrupted or could
+not finish; its registration may be untouched, point at the private path, or
+already be gone. `.keep` indicates a failed restore. The sweep logs and
+preserves both, with or without an approval record. Inspect and recover any
+work from the logged path before moving the checkout back to a vacant original
 path or manually deleting the held copy. Run `git worktree repair` from the
 main clone with the restored checkout path if its Git registration still
-points at the private path. After other registration failures, a checked
-copy is still swept and the stale registration can be cleared with
+points at the private path, or clear a registration with no checkout with
 `worktree.prune`.
 
 `disposable` is an optional list of exact basenames at the worktree root (at

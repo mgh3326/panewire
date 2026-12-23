@@ -406,29 +406,55 @@ func TestNodeWorktreeRemoveHoldFallback(t *testing.T) {
 }
 
 func TestNodeWorktreeRemoveHoldRegistrationFailure(t *testing.T) {
-	fixture := newNodeWorktreeFixture(t)
-	fixture.cloneRepo(t)
-	dir, head := fixture.addWorktree(t, "registration-failure")
-	client := fixture.client()
-	client.nodeGit = func(ctx context.Context, args ...string) ([]byte, error) {
-		if len(args) == 5 && slices.Equal(args[:4], []string{"-C", fixture.clone, "worktree", "remove"}) {
-			return nil, errors.New("registration removal unavailable")
-		}
-		return exec.CommandContext(ctx, "git", args...).Output()
-	}
-	result, code := nodeRun(t, client, nodeCommandWorktreeRemove, fixture.removeArgs(dir, head, nil))
-	if code != "" || result["outcome"] != nodeOutcomeGitFailed {
-		t.Fatalf("result=%v code=%q", result, code)
-	}
-	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
-		t.Fatalf("original path still present: %v", err)
-	}
-	if !strings.Contains(worktreeListing(t, fixture), dir) {
-		t.Fatal("registration should remain for worktree.prune")
-	}
-	entries, err := os.ReadDir(filepath.Join(fixture.workRoot, nodeWorktreeHoldDir))
-	if err != nil || len(entries) != 1 || entries[0].Name() != nodeWorktreeHoldOwner {
-		t.Fatalf("sweep left entries %v, err=%v", entries, err)
+	for _, restore := range []string{"restored", "restore fails"} {
+		t.Run(restore, func(t *testing.T) {
+			fixture := newNodeWorktreeFixture(t)
+			fixture.cloneRepo(t)
+			seedNodeWorktreeHoldFiles(t, fixture)
+			dir, head := fixture.addWorktree(t, "registration-failure")
+			held := filepath.Join(fixture.workRoot, nodeWorktreeHoldDir)
+			client := fixture.client()
+			var approved []string
+			client.nodeGit = func(ctx context.Context, args ...string) ([]byte, error) {
+				if len(args) == 5 && slices.Equal(args[:4], []string{"-C", fixture.clone, "worktree", "remove"}) {
+					var err error
+					if approved, err = filepath.Glob(filepath.Join(held, nodeWorktreeApprovalPrefix+"*")); err != nil {
+						t.Fatal(err)
+					}
+					return nil, errors.New("registration removal unavailable")
+				}
+				return exec.CommandContext(ctx, "git", args...).Output()
+			}
+			client.nodeWorktreeHoldRename = func(from int, name string, to int, target string) error {
+				if target == filepath.Base(dir) && restore == "restore fails" {
+					return unix.EACCES
+				}
+				return unix.Renameat(from, name, to, target)
+			}
+			requireNodeWorktreeRemoval(t, fixture, client, dir, head, nodeOutcomeGitFailed)
+			if len(approved) != 1 {
+				t.Fatalf("approval records at the registration drop: %v", approved)
+			}
+			client.sweepNodeWorktreeHolds(t.Context())
+			names := nodeWorktreeHoldNames(t, held)
+			if restore == "restored" {
+				if !slices.Equal(names, []string{nodeWorktreeHoldOwner}) {
+					t.Fatalf("holding directory has %v", names)
+				}
+				requireNodeWorktreeKept(t, fixture, dir)
+				requireNodeWorktreeRemoval(t, fixture, fixture.client(), dir, head, nodeRemoveRemoved)
+				return
+			}
+			if len(names) != 2 || names[0] != nodeWorktreeHoldOwner || !strings.HasSuffix(names[1], nodeWorktreeHoldKeep) {
+				t.Fatalf("holding directory has %v", names)
+			}
+			if body, err := os.ReadFile(filepath.Join(held, names[1], "tracked")); err != nil || string(body) != "tracked" {
+				t.Fatalf("kept checkout file=%q err=%v", body, err)
+			}
+			if !strings.Contains(worktreeListing(t, fixture), dir) {
+				t.Fatal("registration lost")
+			}
+		})
 	}
 }
 
