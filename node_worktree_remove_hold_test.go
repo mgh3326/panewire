@@ -32,7 +32,7 @@ func TestNodeWorktreeRemoveHoldCancellation(t *testing.T) {
 		return err
 	}
 	client.nodeGit = func(runCtx context.Context, args ...string) ([]byte, error) {
-		if slices.Equal(args, []string{"-C", fixture.clone, "worktree", "remove", dir}) {
+		if len(args) == 5 && slices.Equal(args[:4], []string{"-C", fixture.clone, "worktree", "remove"}) {
 			sawRemove = true
 			if _, err := os.Stat(dir); err == nil {
 				// Model git unlinking one file before its process is killed.
@@ -99,7 +99,7 @@ func TestNodeWorktreeRemoveHoldRechecks(t *testing.T) {
 			client := fixture.client()
 			if tc.file == "" {
 				client.nodeGit = func(ctx context.Context, args ...string) ([]byte, error) {
-					if len(args) > 2 && strings.HasSuffix(args[1], ".checking") && args[2] == "status" {
+					if len(args) > 4 && strings.HasSuffix(args[3], ".checking") && args[4] == "status" {
 						return nil, errors.New("held status unavailable")
 					}
 					return exec.CommandContext(ctx, "git", args...).Output()
@@ -133,6 +133,7 @@ func TestNodeWorktreeRemoveHoldRechecks(t *testing.T) {
 				t.Fatal(err)
 			}
 			restored := dir
+			names = slices.DeleteFunc(names, func(entry os.DirEntry) bool { return entry.Name() == nodeWorktreeHoldOwner })
 			if tc.name == "restore fails" {
 				if len(names) != 1 || !strings.HasSuffix(names[0].Name(), ".keep") {
 					t.Fatalf("wrong preserved entries: %v", names)
@@ -176,6 +177,7 @@ func TestNodeWorktreeRemoveHoldPreexistingMissingFile(t *testing.T) {
 func TestNodeWorktreeRemoveHoldSweepRestart(t *testing.T) {
 	fixture := newNodeWorktreeFixture(t)
 	fixture.cloneRepo(t)
+	seedNodeWorktreeHoldFiles(t, fixture)
 	dir, head := fixture.addWorktree(t, "sweep-restart")
 	client := fixture.client()
 	outside := filepath.Join(fixture.root, "outside")
@@ -183,8 +185,13 @@ func TestNodeWorktreeRemoveHoldSweepRestart(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(dir, "disposable")); err != nil {
 		t.Fatal(err)
 	}
+	readOnly := filepath.Join(dir, "readonly.ignored")
+	if err := os.Mkdir(readOnly, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeNodeWorktreeHoldFile(t, filepath.Join(readOnly, "data"), "regenerable")
 	result, code := client.nodeWorktreeRemove(t.Context(), nodeWorktreeRemoveArgs{
-		Cwd: dir, ExpectHead: head, Base: "main", Disposable: []string{"disposable"},
+		Cwd: dir, ExpectHead: head, Base: "main", Disposable: []string{"disposable"}, Regenerable: []string{"readonly.ignored/"},
 	})
 	removed := result.(nodeWorktreeRemoveResult)
 	if code != "" || removed.Outcome != nodeRemoveRemoved || removed.hold == nil ||
@@ -210,6 +217,9 @@ func TestNodeWorktreeRemoveHoldSweepRestart(t *testing.T) {
 		if err := root.Remove(filepath.Join(name, ".git")); err != nil {
 			t.Fatal(err)
 		}
+		if err := root.Chmod(filepath.Join(name, "readonly.ignored"), 0); err != nil {
+			t.Fatal(err)
+		}
 		stop()
 		return context.Canceled
 	})
@@ -221,7 +231,7 @@ func TestNodeWorktreeRemoveHoldSweepRestart(t *testing.T) {
 	}
 	fixture.client().sweepNodeWorktreeHolds(t.Context())
 	entries, err := os.ReadDir(filepath.Dir(heldPath))
-	if err != nil || len(entries) != 0 {
+	if err != nil || len(entries) != 1 || entries[0].Name() != nodeWorktreeHoldOwner {
 		t.Fatalf("restart left entries %v, err=%v", entries, err)
 	}
 	body, err := os.ReadFile(outside)
@@ -233,9 +243,17 @@ func TestNodeWorktreeRemoveHoldSweepRestart(t *testing.T) {
 func TestNodeWorktreeRemoveHoldSweepPreservesMarkedEntries(t *testing.T) {
 	fixture := newNodeWorktreeFixture(t)
 	dir := filepath.Join(fixture.workRoot, nodeWorktreeHoldDir)
-	if err := os.Mkdir(dir, 0700); err != nil {
+	root, err := os.OpenRoot(fixture.workRoot)
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer root.Close()
+	hold, fd, err := openNodeWorktreeHolds(root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Close()
+	defer fd.Close()
 	var logs bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
@@ -256,12 +274,26 @@ func TestNodeWorktreeRemoveHoldSweepPreservesMarkedEntries(t *testing.T) {
 	if err := os.Chmod(readOnly, 0500); err != nil {
 		t.Fatal(err)
 	}
+	if err := approveNodeWorktreeHold(hold, fd, "read-only", "read-only"); err != nil {
+		t.Fatal(err)
+	}
+	unknown := filepath.Join(dir, "unknown")
+	if err := os.Mkdir(unknown, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeNodeWorktreeHoldFile(t, filepath.Join(unknown, "data"), "foreign")
+	if err := approveNodeWorktreeHold(hold, fd, "read-only", "unknown"); err != nil {
+		t.Fatal(err)
+	}
 	fixture.client().sweepNodeWorktreeHolds(t.Context())
 	for _, name := range marked {
 		body, err := os.ReadFile(filepath.Join(dir, name, "data"))
 		if err != nil || string(body) != name || !strings.Contains(logs.String(), name) {
 			t.Fatalf("marked entry %q was changed or not logged: %q, %v, logs=%s", name, body, err, &logs)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(unknown, "data")); err != nil {
+		t.Fatalf("unapproved data was removed: %v", err)
 	}
 	if _, err := os.Lstat(readOnly); !os.IsNotExist(err) {
 		t.Fatalf("read-only entry survived sweep: %v", err)
@@ -378,7 +410,7 @@ func TestNodeWorktreeRemoveHoldRegistrationFailure(t *testing.T) {
 	dir, head := fixture.addWorktree(t, "registration-failure")
 	client := fixture.client()
 	client.nodeGit = func(ctx context.Context, args ...string) ([]byte, error) {
-		if slices.Equal(args, []string{"-C", fixture.clone, "worktree", "remove", dir}) {
+		if len(args) == 5 && slices.Equal(args[:4], []string{"-C", fixture.clone, "worktree", "remove"}) {
 			return nil, errors.New("registration removal unavailable")
 		}
 		return exec.CommandContext(ctx, "git", args...).Output()
@@ -394,7 +426,143 @@ func TestNodeWorktreeRemoveHoldRegistrationFailure(t *testing.T) {
 		t.Fatal("registration should remain for worktree.prune")
 	}
 	entries, err := os.ReadDir(filepath.Join(fixture.workRoot, nodeWorktreeHoldDir))
-	if err != nil || len(entries) != 0 {
+	if err != nil || len(entries) != 1 || entries[0].Name() != nodeWorktreeHoldOwner {
 		t.Fatalf("sweep left entries %v, err=%v", entries, err)
+	}
+}
+
+func TestNodeWorktreeRemoveHoldForeignDirectory(t *testing.T) {
+	fixture := newNodeWorktreeFixture(t)
+	foreign := filepath.Join(fixture.workRoot, nodeWorktreeHoldDir)
+	nodeGit(t, fixture.workRoot, "clone", "-q", fixture.origin, foreign)
+	fixture.client().sweepNodeWorktreeHolds(t.Context())
+	if _, err := os.Stat(filepath.Join(foreign, ".git", "HEAD")); err != nil {
+		t.Fatalf("foreign clone lost metadata: %v", err)
+	}
+}
+
+func TestNodeWorktreeRemoveHoldReservesDirectory(t *testing.T) {
+	fixture := newNodeWorktreeFixture(t)
+	for _, tc := range []struct{ repo, name string }{
+		{nodeWorktreeHoldDir, "checkout"},
+		{"repo", nodeWorktreeHoldDir},
+	} {
+		origin := filepath.Join(filepath.Dir(fixture.origin), tc.repo)
+		args := fixture.prepareArgs("detached", "", fixture.feat, "pull/1/head", tc.name)
+		args["origin"] = origin
+		if _, code := nodeRun(t, fixture.client(), nodeCommandWorktreePrepare, args); code != "invalid_args" {
+			t.Fatalf("repo=%q dir=%q code=%q", tc.repo, tc.name, code)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(fixture.workRoot, nodeWorktreeHoldDir)); !os.IsNotExist(err) {
+		t.Fatalf("prepare wrote into the reserved holding directory: %v", err)
+	}
+}
+
+func TestNodeWorktreeRemoveHoldReplacement(t *testing.T) {
+	fixture := newNodeWorktreeFixture(t)
+	fixture.cloneRepo(t)
+	seedNodeWorktreeHoldFiles(t, fixture)
+	dir, head := fixture.addWorktree(t, "replacement")
+	client := fixture.client()
+	client.nodeGit = func(ctx context.Context, args ...string) ([]byte, error) {
+		if len(args) == 5 && slices.Equal(args[:4], []string{"-C", fixture.clone, "worktree", "remove"}) {
+			nodeGit(t, fixture.clone, "worktree", "add", "--force", "-qb", "replacement", dir, "main")
+			writeNodeWorktreeHoldFile(t, filepath.Join(dir, "new.ignored"), "replacement")
+		}
+		return exec.CommandContext(ctx, "git", args...).Output()
+	}
+	nodeRun(t, client, nodeCommandWorktreeRemove, fixture.removeArgs(dir, head, nil))
+	body, err := os.ReadFile(filepath.Join(dir, "new.ignored"))
+	if err != nil || string(body) != "replacement" {
+		t.Fatalf("replacement checkout lost its ignored file: %q, %v", body, err)
+	}
+	if !strings.Contains(worktreeListing(t, fixture), dir) {
+		t.Fatal("replacement registration was removed")
+	}
+}
+
+func TestNodeWorktreeRemoveHoldLateLock(t *testing.T) {
+	for _, release := range []string{"locked", "unlocked-after-refusal"} {
+		t.Run(release, func(t *testing.T) {
+			fixture := newNodeWorktreeFixture(t)
+			fixture.cloneRepo(t)
+			dir, head := fixture.addWorktree(t, "late-lock")
+			client := fixture.client()
+			client.nodeGit = func(ctx context.Context, args ...string) ([]byte, error) {
+				if len(args) != 5 || !slices.Equal(args[:4], []string{"-C", fixture.clone, "worktree", "remove"}) {
+					return exec.CommandContext(ctx, "git", args...).Output()
+				}
+				nodeGit(t, fixture.clone, "worktree", "lock", args[4])
+				out, err := nodeGitCommand(ctx, args...).Output()
+				if release == "unlocked-after-refusal" {
+					nodeGit(t, fixture.clone, "worktree", "unlock", args[4])
+				}
+				return out, err
+			}
+			result, code := nodeRun(t, client, nodeCommandWorktreeRemove, fixture.removeArgs(dir, head, nil))
+			if code != "" || result["outcome"] != nodeOutcomeGitFailed {
+				t.Fatalf("result=%v code=%q", result, code)
+			}
+			if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+				t.Fatalf("locked worktree was not restored: %v", err)
+			}
+			listing := worktreeListing(t, fixture)
+			if !strings.Contains(listing, dir) || strings.Contains(listing, "\nlocked") != (release == "locked") {
+				t.Fatalf("unexpected registration after restore: %s", listing)
+			}
+		})
+	}
+}
+
+func TestNodeWorktreeRemoveHoldRelativeLinks(t *testing.T) {
+	fixture := newNodeWorktreeFixture(t)
+	fixture.cloneRepo(t)
+	help, _ := exec.CommandContext(t.Context(), "git", "-C", fixture.clone, "worktree", "add", "-h").CombinedOutput()
+	if !bytes.Contains(help, []byte("relative-paths")) {
+		t.Skip("installed Git does not support relative worktree paths")
+	}
+	dir := filepath.Join(fixture.workRoot, "relative")
+	nodeGit(t, fixture.clone, "worktree", "add", "--relative-paths", "-qb", "relative", dir, "main")
+	head := nodeGit(t, dir, "rev-parse", "HEAD")
+	result, code := nodeRun(t, fixture.client(), nodeCommandWorktreeRemove, fixture.removeArgs(dir, head, nil))
+	if code != "" || result["outcome"] != nodeRemoveRemoved {
+		t.Fatalf("result=%v code=%q", result, code)
+	}
+	if strings.Contains(worktreeListing(t, fixture), dir) {
+		t.Fatal("relative worktree registration survived")
+	}
+}
+
+func TestNodeWorktreeRemoveHoldUnreadable(t *testing.T) {
+	fixture := newNodeWorktreeFixture(t)
+	fixture.cloneRepo(t)
+	seedNodeWorktreeHoldFiles(t, fixture)
+	dir, head := fixture.addWorktree(t, "unreadable")
+	protected := filepath.Join(dir, "protected")
+	t.Cleanup(func() {
+		if err := os.Chmod(protected, 0700); err != nil && !os.IsNotExist(err) {
+			t.Error(err)
+		}
+	})
+	client := fixture.client()
+	client.nodeWorktreeHoldRename = func(from int, name string, to int, target string) error {
+		if strings.HasSuffix(target, ".checking") {
+			if err := os.Mkdir(protected, 0700); err != nil {
+				t.Fatal(err)
+			}
+			writeNodeWorktreeHoldFile(t, filepath.Join(protected, "hidden.ignored"), "hidden")
+			if err := os.Chmod(protected, 0300); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return unix.Renameat(from, name, to, target)
+	}
+	result, code := nodeRun(t, client, nodeCommandWorktreeRemove, fixture.removeArgs(dir, head, []string{"*.ignored"}))
+	if code != "" || result["outcome"] != nodeRemoveStatusCheckFailed {
+		t.Fatalf("result=%v code=%q", result, code)
+	}
+	if body, err := os.ReadFile(filepath.Join(protected, "hidden.ignored")); err != nil || string(body) != "hidden" {
+		t.Fatalf("hidden data was lost: %q, %v", body, err)
 	}
 }

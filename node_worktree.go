@@ -924,6 +924,9 @@ func (client *HubClient) nodeWorktreePrepareRun(ctx context.Context, tracker *no
 		return nodeWorktreePrepareResult{Outcome: nodeOutcomeGitTooOld}, ""
 	}
 	repo := ownerRepo[strings.IndexByte(ownerRepo, '/')+1:]
+	if strings.EqualFold(repo, nodeWorktreeHoldDir) || strings.EqualFold(args.Dir, nodeWorktreeHoldDir) {
+		return nodeWorktreePrepareResult{}, "invalid_args"
+	}
 	clone := filepath.Join(workRoot, repo)
 	// The clone must be a direct child of the work root before anything is
 	// created there.

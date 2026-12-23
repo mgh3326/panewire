@@ -5,22 +5,29 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/mgh3326/panewire/internal/durable"
 	"golang.org/x/sys/unix"
 )
 
 const (
-	nodeWorktreeHoldDir      = ".panewire-removing"
-	nodeWorktreeHoldChecking = ".checking"
-	nodeWorktreeHoldKeep     = ".keep"
-	nodeWorktreeRemoveBudget = 30 * time.Second
+	nodeWorktreeHoldDir        = ".panewire-removing"
+	nodeWorktreeHoldChecking   = ".checking"
+	nodeWorktreeHoldKeep       = ".keep"
+	nodeWorktreeHoldOwner      = ".owner"
+	nodeWorktreeHoldVersion    = "panewire worktree removal v1\n"
+	nodeWorktreeApprovalPrefix = ".approved-"
+	nodeWorktreeRemoveBudget   = 30 * time.Second
 )
 
 // A final name is safe to delete after a restart. In this process it is
@@ -31,9 +38,10 @@ type nodeWorktreeHold struct {
 }
 
 var (
-	nodeWorktreeSweepMu   sync.Mutex
-	nodeWorktreePendingMu sync.Mutex
-	nodeWorktreePending   = map[string]bool{}
+	nodeWorktreeSweepMu    sync.Mutex
+	nodeWorktreeHoldInitMu sync.Mutex
+	nodeWorktreePendingMu  sync.Mutex
+	nodeWorktreePending    = map[string]bool{}
 )
 
 func nodeWorktreeRemovalIgnored(ctx context.Context, git relayCommandRunner, dir string, regenerable []string) nodeWorktreeRemoveResult {
@@ -63,16 +71,13 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 		return failed
 	}
 	defer root.Close()
-	if err := root.Mkdir(nodeWorktreeHoldDir, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
-		slog.Error("worktree.remove: create holding directory failed", "path", workRoot)
-		return failed
-	}
-	holdDir, err := openNodeWorktreeHoldDir(root)
+	holds, holdDir, err := openNodeWorktreeHolds(root, true)
 	if err != nil {
-		slog.Error("worktree.remove: open holding directory failed", "path", workRoot)
+		slog.Error("worktree.remove: open owned holding directory failed", "path", workRoot)
 		return failed
 	}
 	defer holdDir.Close()
+	defer holds.Close()
 
 	submodules, err := nodeWorktreeHasSubmodules(ctx, git, tree.Path)
 	if err != nil {
@@ -82,6 +87,13 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 	if submodules {
 		return nodeWorktreeRemoveInPlace(ctx, git, tree, branch, args.Detached, disposable)
 	}
+
+	admin, gitdir, err := openNodeWorktreeRemovalAdmin(ctx, git, tree)
+	if err != nil {
+		slog.Error("worktree.remove: validate registration failed", "path", tree.Path)
+		return failed
+	}
+	defer admin.Close()
 
 	original := filepath.Join(nodeResolvedPath(filepath.Dir(tree.Path)), filepath.Base(tree.Path))
 	rel, err := filepath.Rel(workRoot, original)
@@ -99,7 +111,7 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 	// Leave room for the random component and the longest state suffix.
 	suffix := "-" + rand.Text()
 	originalName := filepath.Base(rel)
-	name := utf8PrefixWithin(originalName, 255-len(suffix)-len(nodeWorktreeHoldChecking)) + suffix
+	name := utf8PrefixWithin(originalName, 255-len(suffix)-len(nodeWorktreeApprovalPrefix)) + suffix
 	checking := name + nodeWorktreeHoldChecking
 	rename := client.nodeWorktreeHoldRename
 	if rename == nil {
@@ -127,25 +139,40 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), nodeWorktreeRemoveBudget)
 	defer cancel()
 	heldPath := filepath.Join(workRoot, nodeWorktreeHoldDir, checking)
-	disposable, refusal := nodeWorktreeCheckHeld(finishCtx, git, heldPath, args)
+	statusGit := git
+	if client.nodeGit == nil {
+		statusGit = nodeWorktreeStrictStatus
+	}
+	disposable, refusal := nodeWorktreeCheckHeld(finishCtx, statusGit, holdDir, checking, heldPath, admin.Name(), args)
 	if refusal.Outcome == "" {
-		nodeWorktreePendingMu.Lock()
-		err := rename(holdFD, checking, holdFD, name)
-		if err == nil {
-			nodeWorktreePending[name] = true
-		}
-		nodeWorktreePendingMu.Unlock()
-		if err == nil {
-			result := nodeWorktreeDropRegistration(finishCtx, git, tree, branch, args.Detached, disposable)
+		// Git resolves removal by pathname. Redirect only this registration
+		// to a private, vacant path so a replacement at the original name
+		// is never a target of Git's deletion.
+		private := filepath.Join(workRoot, nodeWorktreeHoldDir, ".registration"+suffix)
+		result, recoverable := nodeWorktreeDropHeldRegistration(finishCtx, git, tree, branch, args.Detached, disposable, admin, gitdir, private)
+		if !recoverable {
+			nodeWorktreePendingMu.Lock()
+			err := approveNodeWorktreeHold(holds, holdDir, checking, name)
+			if err == nil {
+				err = rename(holdFD, checking, holdFD, name)
+			}
+			if err == nil {
+				nodeWorktreePending[name] = true
+			}
+			nodeWorktreePendingMu.Unlock()
+			if err != nil {
+				slog.Error("worktree.remove: approve held checkout failed", "path", heldPath)
+				return failed
+			}
 			result.hold = &nodeWorktreeHold{workRoot: workRoot, name: name}
 			return result
 		}
-		slog.Error("worktree.remove: finalize held name failed", "path", heldPath)
-		refusal = failed
+		refusal = result
 	}
 
 	// An occupied original name belongs to another operation. Preserve both.
-	if err := unix.Fstatat(originalFD, originalName, &originalStat, unix.AT_SYMLINK_NOFOLLOW); errors.Is(err, fs.ErrNotExist) {
+	if err := unix.Fstatat(originalFD, originalName, &originalStat, unix.AT_SYMLINK_NOFOLLOW); errors.Is(err, fs.ErrNotExist) &&
+		nodeWorktreeAdminMatches(admin, gitdir) {
 		if err := rename(holdFD, checking, originalFD, originalName); err == nil {
 			return refusal
 		}
@@ -158,15 +185,106 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 	return failed
 }
 
-func openNodeWorktreeHoldDir(root *os.Root) (*os.File, error) {
+func openNodeWorktreeHolds(root *os.Root, create bool) (*os.Root, *os.File, error) {
+	if create {
+		nodeWorktreeHoldInitMu.Lock()
+		defer nodeWorktreeHoldInitMu.Unlock()
+	}
+	created := false
+	if create {
+		err := root.Mkdir(nodeWorktreeHoldDir, 0700)
+		if err != nil && !errors.Is(err, fs.ErrExist) {
+			return nil, nil, err
+		}
+		created = err == nil
+	}
 	parent, err := root.Open(".")
+	if err != nil {
+		return nil, nil, err
+	}
+	defer parent.Close()
+	dir, err := openNodeWorktreeDirectoryAt(parent, nodeWorktreeHoldDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	hold, err := root.OpenRoot(nodeWorktreeHoldDir)
+	if err != nil {
+		dir.Close()
+		return nil, nil, err
+	}
+	if err := verifyNodeWorktreeHoldDir(hold, dir, created); err != nil {
+		hold.Close()
+		dir.Close()
+		return nil, nil, err
+	}
+	return hold, dir, nil
+}
+
+func verifyNodeWorktreeHoldDir(hold *os.Root, dir *os.File, created bool) error {
+	opened, err := dir.Stat()
+	if err != nil {
+		return err
+	}
+	rooted, err := hold.Stat(".")
+	if err != nil {
+		return err
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(dir.Fd()), &stat); err != nil {
+		return err
+	}
+	if !os.SameFile(opened, rooted) || opened.Mode().Perm() != 0700 || stat.Uid != uint32(os.Geteuid()) {
+		return fs.ErrPermission
+	}
+	if created {
+		if err := durable.ReplaceFileAtomicallyInRootSynced(hold, nodeWorktreeHoldOwner, []byte(nodeWorktreeHoldVersion), 0600); err != nil {
+			return err
+		}
+		durable.SyncDirectoryBestEffort(filepath.Dir(hold.Name()))
+		return nil
+	}
+	owner, err := readNodeWorktreeHoldRecord(dir, nodeWorktreeHoldOwner)
+	if err != nil || string(owner) != nodeWorktreeHoldVersion {
+		return fmt.Errorf("unowned holding directory: %w", fs.ErrPermission)
+	}
+	return nil
+}
+
+func readNodeWorktreeHoldRecord(dir *os.File, name string) ([]byte, error) {
+	fd, err := unix.Openat(int(dir.Fd()), name,
+		unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
-	defer parent.Close()
-	// os.Root.OpenFile may resolve an in-root symlink. Use the directory
-	// descriptor directly so the holding name itself must be a directory.
-	return openNodeWorktreeDirectoryAt(parent, nodeWorktreeHoldDir)
+	record := os.NewFile(uintptr(fd), name)
+	defer record.Close()
+	info, err := record.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 128 {
+		return nil, fs.ErrInvalid
+	}
+	return io.ReadAll(io.LimitReader(record, 129))
+}
+
+func nodeWorktreeHoldIdentity(dir *os.File, name string) ([]byte, error) {
+	var info unix.Stat_t
+	if err := unix.Fstatat(int(dir.Fd()), name, &info, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return nil, err
+	}
+	if info.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return nil, fs.ErrInvalid
+	}
+	return fmt.Appendf(nil, "%d:%d\n", info.Dev, info.Ino), nil
+}
+
+func approveNodeWorktreeHold(hold *os.Root, dir *os.File, checking, name string) error {
+	identity, err := nodeWorktreeHoldIdentity(dir, checking)
+	if err != nil {
+		return err
+	}
+	return durable.ReplaceFileAtomicallyInRootSynced(hold, nodeWorktreeApprovalPrefix+name, identity, 0600)
 }
 
 func openNodeWorktreeDirectoryAt(parent *os.File, name string) (*os.File, error) {
@@ -200,8 +318,26 @@ func nodeWorktreeHasSubmodules(ctx context.Context, git relayCommandRunner, dir 
 	return len(entries) > 0, err
 }
 
-func nodeWorktreeCheckHeld(ctx context.Context, git relayCommandRunner, path string, args nodeWorktreeRemoveArgs) ([]string, nodeWorktreeRemoveResult) {
-	clean, disposable, err := nodeWorktreeRemovalCleanliness(ctx, git, path, args.Disposable)
+func nodeWorktreeStrictStatus(ctx context.Context, args ...string) ([]byte, error) {
+	cmd := nodeGitCommand(ctx, args...)
+	var warnings bytes.Buffer
+	cmd.Stderr = &warnings
+	output, err := cmd.Output()
+	if err == nil && warnings.Len() != 0 {
+		err = errors.New("held status emitted diagnostics")
+	}
+	return output, err
+}
+
+func nodeWorktreeCheckHeld(ctx context.Context, git relayCommandRunner, dir *os.File, name, path, admin string, args nodeWorktreeRemoveArgs) ([]string, nodeWorktreeRemoveResult) {
+	if err := nodeWorktreeCheckReadable(ctx, dir, name); err != nil {
+		slog.Error("worktree.remove: held checkout traversal failed", "path", path)
+		return nil, nodeWorktreeRemoveResult{Outcome: nodeRemoveStatusCheckFailed}
+	}
+	status := func(ctx context.Context, argv ...string) ([]byte, error) {
+		return git(ctx, append([]string{"--git-dir=" + admin, "--work-tree=" + path}, argv...)...)
+	}
+	clean, disposable, err := nodeWorktreeRemovalCleanliness(ctx, status, path, args.Disposable)
 	if err != nil {
 		slog.Error("worktree.remove: read held status failed", "path", path)
 		return nil, nodeWorktreeRemoveResult{Outcome: nodeRemoveStatusCheckFailed}
@@ -209,11 +345,131 @@ func nodeWorktreeCheckHeld(ctx context.Context, git relayCommandRunner, path str
 	if !clean {
 		return nil, nodeWorktreeRemoveResult{Outcome: nodeOutcomeDirty}
 	}
-	refusal := nodeWorktreeRemovalIgnored(ctx, git, path, args.Regenerable)
+	refusal := nodeWorktreeRemovalIgnored(ctx, status, path, args.Regenerable)
 	if refusal.Outcome == nodeRemoveStatusCheckFailed {
 		slog.Error("worktree.remove: read held ignored files failed", "path", path)
 	}
 	return disposable, refusal
+}
+
+func nodeWorktreeCheckReadable(ctx context.Context, parent *os.File, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dir, err := openNodeWorktreeDirectoryAt(parent, name)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	info, err := dir.Stat()
+	if err != nil {
+		return err
+	}
+	// Reading and searching must be possible even if this process has root's
+	// permission override or Git considers the subtree ignored.
+	if mode := info.Mode().Perm(); mode&0444 == 0 || mode&0111 == 0 {
+		return fs.ErrPermission
+	}
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			if err := nodeWorktreeCheckReadable(ctx, dir, entry.Name()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func openNodeWorktreeRemovalAdmin(ctx context.Context, git relayCommandRunner, tree *nodeWorktree) (*os.Root, []byte, error) {
+	out, err := git(ctx, "-C", tree.Path, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return nil, nil, err
+	}
+	adminPath := strings.TrimSuffix(string(out), "\n")
+	if !filepath.IsAbs(adminPath) || filepath.Dir(adminPath) != filepath.Join(tree.Common, "worktrees") ||
+		nodeResolvedPath(adminPath) != adminPath {
+		return nil, nil, fs.ErrInvalid
+	}
+	admin, err := os.OpenRoot(adminPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	gitdir, err := admin.ReadFile("gitdir")
+	if err == nil {
+		gitfile := strings.TrimSuffix(string(gitdir), "\n")
+		if !filepath.IsAbs(gitfile) {
+			gitfile = filepath.Join(adminPath, gitfile)
+		}
+		if nodeSamePath(gitfile, filepath.Join(tree.Path, ".git")) {
+			return admin, gitdir, nil
+		}
+	}
+	admin.Close()
+	return nil, nil, fs.ErrInvalid
+}
+
+func nodeWorktreeAdminMatches(admin *os.Root, gitdir []byte) bool {
+	opened, err := admin.Stat(".")
+	if err != nil {
+		return false
+	}
+	live, err := os.Lstat(admin.Name())
+	if err != nil || !os.SameFile(opened, live) {
+		return false
+	}
+	current, err := admin.ReadFile("gitdir")
+	return err == nil && bytes.Equal(current, gitdir)
+}
+
+// The boolean reports that the held copy must be recovered because the
+// registration could not be redirected or Git refused a locked worktree.
+func nodeWorktreeDropHeldRegistration(ctx context.Context, git relayCommandRunner, tree *nodeWorktree, branch string, detached bool, disposable []string, admin *os.Root, gitdir []byte, private string) (nodeWorktreeRemoveResult, bool) {
+	failed := nodeWorktreeRemoveResult{Outcome: nodeOutcomeGitFailed}
+	if !nodeWorktreeAdminMatches(admin, gitdir) {
+		slog.Error("worktree.remove: held registration changed", "path", tree.Path)
+		return failed, true
+	}
+	if _, err := admin.Lstat("locked"); !errors.Is(err, fs.ErrNotExist) {
+		slog.Error("worktree.remove: held registration is locked or unreadable", "path", tree.Path)
+		return failed, true
+	}
+	info, err := admin.Lstat("gitdir")
+	if err != nil || !info.Mode().IsRegular() {
+		slog.Error("worktree.remove: registration path is not a regular file", "path", tree.Path)
+		return failed, true
+	}
+	if _, err := os.Lstat(private); !errors.Is(err, fs.ErrNotExist) {
+		slog.Error("worktree.remove: private registration path is occupied", "path", tree.Path)
+		return failed, true
+	}
+	redirect := []byte(filepath.Join(private, ".git") + "\n")
+	if err := durable.ReplaceFileAtomicallyInRoot(admin, "gitdir", redirect, info.Mode().Perm()); err != nil {
+		slog.Error("worktree.remove: redirect registration failed", "path", tree.Path)
+		return failed, true
+	}
+	result, removeErr := nodeWorktreeDropRegistration(ctx, git, tree, private, branch, detached, disposable)
+	if removeErr == nil {
+		return result, false
+	}
+	_, lockErr := admin.Lstat("locked")
+	var gitExit *exec.ExitError
+	// A lock may have been removed since Git refused it. Production Git
+	// runs with LC_ALL=C, and the diagnostic stays off the wire.
+	locked := !errors.Is(lockErr, fs.ErrNotExist) ||
+		(errors.As(removeErr, &gitExit) && bytes.Contains(gitExit.Stderr, []byte("cannot remove a locked working tree")))
+	if !nodeWorktreeAdminMatches(admin, redirect) {
+		slog.Error("worktree.remove: redirected registration changed", "path", tree.Path)
+		return failed, true
+	}
+	if err := durable.ReplaceFileAtomicallyInRoot(admin, "gitdir", gitdir, info.Mode().Perm()); err != nil {
+		slog.Error("worktree.remove: restore registration failed", "path", tree.Path)
+		return failed, true
+	}
+	return failed, locked
 }
 
 func nodeWorktreeRemoveInPlace(ctx context.Context, git relayCommandRunner, tree *nodeWorktree, branch string, detached bool, disposable []string) nodeWorktreeRemoveResult {
@@ -225,14 +481,15 @@ func nodeWorktreeRemoveInPlace(ctx context.Context, git relayCommandRunner, tree
 			return nodeWorktreeRemoveResult{Outcome: nodeOutcomeGitFailed}
 		}
 	}
-	return nodeWorktreeDropRegistration(ctx, git, tree, branch, detached, disposable)
+	result, _ := nodeWorktreeDropRegistration(ctx, git, tree, tree.Path, branch, detached, disposable)
+	return result
 }
 
-func nodeWorktreeDropRegistration(ctx context.Context, git relayCommandRunner, tree *nodeWorktree, branch string, detached bool, disposable []string) nodeWorktreeRemoveResult {
+func nodeWorktreeDropRegistration(ctx context.Context, git relayCommandRunner, tree *nodeWorktree, target, branch string, detached bool, disposable []string) (nodeWorktreeRemoveResult, error) {
 	main := filepath.Dir(tree.Common)
-	if _, err := git(ctx, "-C", main, "worktree", "remove", tree.Path); err != nil {
+	if _, err := git(ctx, "-C", main, "worktree", "remove", target); err != nil {
 		slog.Error("worktree.remove: git worktree remove failed", "path", tree.Path)
-		return nodeWorktreeRemoveResult{Outcome: nodeOutcomeGitFailed}
+		return nodeWorktreeRemoveResult{Outcome: nodeOutcomeGitFailed}, err
 	}
 	if !detached {
 		// -d preserves Git's own merge guard.
@@ -240,7 +497,7 @@ func nodeWorktreeDropRegistration(ctx context.Context, git relayCommandRunner, t
 			slog.Warn("worktree.remove: branch delete failed", "branch", branch)
 		}
 	}
-	return nodeWorktreeRemoveResult{Outcome: nodeRemoveRemoved, Worktree: tree, Disposable: disposable}
+	return nodeWorktreeRemoveResult{Outcome: nodeRemoveRemoved, Worktree: tree, Disposable: disposable}, nil
 }
 
 func (hold *nodeWorktreeHold) finish(ctx context.Context) {
@@ -270,26 +527,15 @@ func nodeWorktreeSweepHolds(ctx context.Context, workRoot string, remove func(*o
 		return
 	}
 	defer root.Close()
-	dir, err := openNodeWorktreeHoldDir(root)
+	hold, dir, err := openNodeWorktreeHolds(root, false)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
-			slog.Error("worktree.remove: sweep open holding directory failed", "path", workRoot)
+			slog.Error("worktree.remove: sweep open owned holding directory failed", "path", workRoot)
 		}
 		return
 	}
 	defer dir.Close()
-	hold, err := root.OpenRoot(nodeWorktreeHoldDir)
-	if err != nil {
-		slog.Error("worktree.remove: sweep root holding directory failed", "path", dir.Name())
-		return
-	}
 	defer hold.Close()
-	opened, openErr := dir.Stat()
-	rooted, rootErr := hold.Stat(".")
-	if openErr != nil || rootErr != nil || !os.SameFile(opened, rooted) {
-		slog.Error("worktree.remove: sweep holding directory changed", "path", dir.Name())
-		return
-	}
 	names, err := dir.Readdirnames(-1)
 	if err != nil {
 		slog.Error("worktree.remove: sweep list holding directory failed", "path", dir.Name())
@@ -298,6 +544,9 @@ func nodeWorktreeSweepHolds(ctx context.Context, workRoot string, remove func(*o
 	for _, name := range names {
 		if ctx.Err() != nil {
 			return
+		}
+		if name == nodeWorktreeHoldOwner || strings.HasPrefix(name, nodeWorktreeApprovalPrefix) {
+			continue
 		}
 		path := filepath.Join(hold.Name(), name)
 		if strings.HasSuffix(name, nodeWorktreeHoldKeep) || strings.HasSuffix(name, nodeWorktreeHoldChecking) {
@@ -310,12 +559,23 @@ func nodeWorktreeSweepHolds(ctx context.Context, workRoot string, remove func(*o
 		if pending {
 			continue
 		}
-		if err := remove(hold, name); errors.Is(err, fs.ErrPermission) {
-			if err := nodeWorktreeMakeHoldWritable(dir, name); err != nil || remove(hold, name) != nil {
-				slog.Error("worktree.remove: sweep retry failed", "path", path)
+		approval := nodeWorktreeApprovalPrefix + name
+		record, recordErr := readNodeWorktreeHoldRecord(dir, approval)
+		identity, identityErr := nodeWorktreeHoldIdentity(dir, name)
+		if recordErr != nil || identityErr != nil || !bytes.Equal(record, identity) {
+			slog.Warn("worktree.remove: sweep retained unapproved entry", "path", path)
+			continue
+		}
+		err := remove(hold, name)
+		if errors.Is(err, fs.ErrPermission) {
+			if err = nodeWorktreeMakeHoldWritable(dir, name); err == nil {
+				err = remove(hold, name)
 			}
-		} else if err != nil {
+		}
+		if err != nil {
 			slog.Error("worktree.remove: sweep delete failed", "path", path)
+		} else if err := hold.Remove(approval); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			slog.Error("worktree.remove: sweep clear approval failed", "path", path)
 		}
 	}
 }
@@ -334,7 +594,7 @@ func nodeWorktreeMakeHoldWritable(parent *os.File, name string) error {
 	if errors.Is(err, fs.ErrPermission) && mode&0700 != 0700 {
 		// An unreadable directory cannot be opened for descriptor chmod.
 		// Keep the fallback relative to the parent and forbid symlink targets.
-		if err := unix.Fchmodat(parentFD, name, mode|0700, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if err := chmodNodeWorktreeUnreadable(parentFD, name, mode|0700); err != nil {
 			return err
 		}
 		mode |= 0700
