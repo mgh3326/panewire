@@ -24,9 +24,9 @@ func TestRelayPaneTypingMarkKeepsTheLaterTime(t *testing.T) {
 func TestRelayPaneTypedBeforeTypingSurvivesAStopBeforeTheAfterRow(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryStore(t)
-	client := &HubClient{}
+	started := time.Date(2026, 3, 1, 12, 0, 0, 123000000, time.UTC)
+	client := &HubClient{now: func() time.Time { return started }}
 	client.outbox = store
-	started := time.Now().Add(-time.Second)
 	const stop = "stop before the after-typing row"
 	client.relayInject = func(context.Context, string, string) bool {
 		panic(stop)
@@ -48,8 +48,8 @@ func TestRelayPaneTypedBeforeTypingSurvivesAStopBeforeTheAfterRow(t *testing.T) 
 	}
 	defer reopened.Close()
 	at, ok, err := reopened.PaneTypedLastAt(ctx, "p1")
-	if err != nil || !ok || at.Before(started) {
-		t.Fatalf("reopened pane_typed = %v ok=%t err=%v, want a time not before %v", at, ok, err, started)
+	if err != nil || !ok || !at.Equal(started) {
+		t.Fatalf("reopened pane_typed = %v ok=%t err=%v, want %v", at, ok, err, started)
 	}
 	restarted := &HubClient{}
 	restarted.outbox = reopened
