@@ -224,8 +224,8 @@ jobs:
 
   test:
     needs: [gate]
-    # Only a verified main CI check run for this SHA skips the fallback tests.
-    if: ${{ !cancelled() && needs.gate.outputs.reuse_ci_tests != 'true' && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0') }}
+    # A failed gate runs no tests; only a verified main CI check run for this SHA skips the fallback tests.
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.reuse_ci_tests != 'true' && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -243,8 +243,8 @@ jobs:
     # the CI shard jobs (hk 5492). Each shard runs under the default go test
     # timeout; the shards together run every test in `go test -list .`.
     needs: [gate]
-    # Only a verified main CI check run for this SHA skips the fallback tests.
-    if: ${{ !cancelled() && needs.gate.outputs.reuse_ci_tests != 'true' && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0') }}
+    # A failed gate runs no tests; only a verified main CI check run for this SHA skips the fallback tests.
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.reuse_ci_tests != 'true' && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0') }}
     strategy:
       fail-fast: false
       matrix:
