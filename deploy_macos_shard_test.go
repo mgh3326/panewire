@@ -184,7 +184,7 @@ func TestDeployMacOSShardsDroppedShardMutantFails(t *testing.T) {
 	if err := checkDeployMacOSShards(raw); err != nil {
 		t.Fatalf("unmutated deploy.yml is invalid: %v", err)
 	}
-	mutant := strings.Replace(string(raw), "'2/3'", "", 1)
+	mutant := strings.Replace(string(raw), "'2/5'", "", 1)
 	if mutant == string(raw) {
 		t.Fatal("mutant did not apply")
 	}
@@ -203,7 +203,7 @@ func TestDeployMacOSShardsFixedArgumentMutantFails(t *testing.T) {
 	if err := checkDeployMacOSShards(raw); err != nil {
 		t.Fatalf("unmutated deploy.yml is invalid: %v", err)
 	}
-	mutant := strings.Replace(string(raw), "scripts/ci-test-shard.sh ${{ matrix.shard }}", "scripts/ci-test-shard.sh 0/3", 1)
+	mutant := strings.Replace(string(raw), "scripts/ci-test-shard.sh ${{ matrix.shard }}", "scripts/ci-test-shard.sh 0/5", 1)
 	if mutant == string(raw) {
 		t.Fatal("mutant did not apply")
 	}
