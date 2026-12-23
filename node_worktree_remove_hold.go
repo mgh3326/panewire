@@ -159,7 +159,23 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 }
 
 func openNodeWorktreeHoldDir(root *os.Root) (*os.File, error) {
-	return root.OpenFile(nodeWorktreeHoldDir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	parent, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+	// os.Root.OpenFile may resolve an in-root symlink. Use the directory
+	// descriptor directly so the holding name itself must be a directory.
+	return openNodeWorktreeDirectoryAt(parent, nodeWorktreeHoldDir)
+}
+
+func openNodeWorktreeDirectoryAt(parent *os.File, name string) (*os.File, error) {
+	fd, err := unix.Openat(int(parent.Fd()), name,
+		unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), filepath.Join(parent.Name(), name)), nil
 }
 
 func nodeWorktreeHasSubmodules(ctx context.Context, git relayCommandRunner, dir string) (bool, error) {
@@ -295,7 +311,7 @@ func nodeWorktreeSweepHolds(ctx context.Context, workRoot string, remove func(*o
 			continue
 		}
 		if err := remove(hold, name); errors.Is(err, fs.ErrPermission) {
-			if err := nodeWorktreeMakeHoldWritable(hold, name); err != nil || remove(hold, name) != nil {
+			if err := nodeWorktreeMakeHoldWritable(dir, name); err != nil || remove(hold, name) != nil {
 				slog.Error("worktree.remove: sweep retry failed", "path", path)
 			}
 		} else if err != nil {
@@ -304,27 +320,45 @@ func nodeWorktreeSweepHolds(ctx context.Context, workRoot string, remove func(*o
 	}
 }
 
-func nodeWorktreeMakeHoldWritable(hold *os.Root, name string) error {
-	// WalkDir's initial Stat follows links. Only retry permissions on a
-	// directory observed without following the top-level entry.
-	info, err := hold.Lstat(name)
-	if err != nil || !info.IsDir() {
+func nodeWorktreeMakeHoldWritable(parent *os.File, name string) error {
+	parentFD := int(parent.Fd())
+	var info unix.Stat_t
+	if err := unix.Fstatat(parentFD, name, &info, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
 	}
-	return fs.WalkDir(hold.FS(), name, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !entry.IsDir() {
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if info.Mode().Perm()&0700 != 0700 {
-			return hold.Chmod(path, info.Mode().Perm()|0700)
-		}
+	if info.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return nil
-	})
+	}
+	mode := uint32(info.Mode) & 07777
+	dir, err := openNodeWorktreeDirectoryAt(parent, name)
+	if errors.Is(err, fs.ErrPermission) && mode&0700 != 0700 {
+		// An unreadable directory cannot be opened for descriptor chmod.
+		// Keep the fallback relative to the parent and forbid symlink targets.
+		if err := unix.Fchmodat(parentFD, name, mode|0700, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return err
+		}
+		mode |= 0700
+		dir, err = openNodeWorktreeDirectoryAt(parent, name)
+	}
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if mode&0700 != 0700 {
+		if err := unix.Fchmod(int(dir.Fd()), mode|0700); err != nil {
+			return err
+		}
+	}
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			if err := nodeWorktreeMakeHoldWritable(dir, entry.Name()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

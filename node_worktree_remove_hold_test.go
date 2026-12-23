@@ -272,28 +272,46 @@ func TestNodeWorktreeRemoveHoldRejectsSymlinkDirectory(t *testing.T) {
 	fixture := newNodeWorktreeFixture(t)
 	fixture.cloneRepo(t)
 	dir, head := fixture.addWorktree(t, "symlink-hold")
-	outside := filepath.Join(fixture.root, "outside")
-	if err := os.Mkdir(outside, 0700); err != nil {
-		t.Fatal(err)
-	}
-	writeNodeWorktreeHoldFile(t, filepath.Join(outside, "sentinel"), "outside")
-	if err := os.Symlink(outside, filepath.Join(fixture.workRoot, nodeWorktreeHoldDir)); err != nil {
-		t.Fatal(err)
-	}
-	client := fixture.client()
-	result, code := nodeRun(t, client, nodeCommandWorktreeRemove, fixture.removeArgs(dir, head, nil))
-	if code != "" || result["outcome"] != nodeOutcomeGitFailed {
-		t.Fatalf("result=%v code=%q", result, code)
-	}
-	client.sweepNodeWorktreeHolds(t.Context())
-	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 1 || entries[0].Name() != "sentinel" {
-		t.Fatalf("outside directory changed: %v, %v", entries, err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
-		t.Fatalf("checkout changed: %v", err)
-	}
-	if !strings.Contains(worktreeListing(t, fixture), dir) {
-		t.Fatal("registration removed despite symlink")
+	for _, tc := range []struct{ name, target string }{
+		{"outside", filepath.Join(fixture.root, "outside")},
+		{"inside", "inside"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := tc.target
+			dirTarget := target
+			if !filepath.IsAbs(dirTarget) {
+				dirTarget = filepath.Join(fixture.workRoot, target)
+			}
+			if err := os.Mkdir(dirTarget, 0700); err != nil {
+				t.Fatal(err)
+			}
+			writeNodeWorktreeHoldFile(t, filepath.Join(dirTarget, "sentinel"), "outside")
+			hold := filepath.Join(fixture.workRoot, nodeWorktreeHoldDir)
+			if err := os.Symlink(target, hold); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Remove(hold); err != nil {
+					t.Error(err)
+				}
+			})
+			client := fixture.client()
+			result, code := nodeRun(t, client, nodeCommandWorktreeRemove, fixture.removeArgs(dir, head, nil))
+			if code != "" || result["outcome"] != nodeOutcomeGitFailed {
+				t.Fatalf("result=%v code=%q", result, code)
+			}
+			client.sweepNodeWorktreeHolds(t.Context())
+			entries, err := os.ReadDir(dirTarget)
+			if err != nil || len(entries) != 1 || entries[0].Name() != "sentinel" {
+				t.Fatalf("symlink target changed: %v, %v", entries, err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+				t.Fatalf("checkout changed: %v", err)
+			}
+			if !strings.Contains(worktreeListing(t, fixture), dir) {
+				t.Fatal("registration removed despite symlink")
+			}
+		})
 	}
 }
 
