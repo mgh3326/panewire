@@ -96,6 +96,9 @@ func readConsultReportState(j Job) consultReportState {
 	for _, ev := range ledgerOrder(j.Events) {
 		switch ev.Kind {
 		case "job.spawned", "job.reclaim", "job.reprompted":
+			if ev.Kind == "job.reprompted" && str(ev.Payload, "reason") == "quota_stop_resumed" {
+				continue
+			}
 			// An adopted spawn receipt is `done`'s late bookkeeping for the
 			// attempt already running, not a new one (ledgerView).
 			if str(ev.Payload, "adopted_from") != "" {
@@ -134,10 +137,8 @@ func (s *TaskPaneSweeper) completeReportedConsults(ctx context.Context, a *App, 
 		_, stopped := announcedQuotaStop(j)
 		var done bool
 		var err error
-		if j.Ended == "job.completed" {
-			if state.completedSHA != "" {
-				done, err = s.releaseConsultReport(ctx, a, j, state.completedSHA)
-			}
+		if state.completedSHA != "" && (j.Ended == "job.completed" || j.Ended == "") {
+			done, err = s.releaseConsultReport(ctx, a, j, state.completedSHA)
 		} else {
 			var committed bool
 			committed, err = consultCommitted(ctx, a, j, state.intentSHA)
@@ -403,7 +404,7 @@ func (s *TaskPaneSweeper) consultUndisturbed(ctx context.Context, a *App, j Job,
 	if err != nil || open {
 		return false, err
 	}
-	at, ok, err := a.StallLastDelivery(j.ID)
+	at, ok, err := a.stallLastDelivery(j.ID, false)
 	if err != nil || ok && at.After(since) {
 		return false, err
 	}
