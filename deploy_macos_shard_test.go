@@ -39,8 +39,8 @@ func checkDeployMacOSShards(raw []byte) error {
 	if !ok {
 		return errors.New("deploy.yml has no macos job")
 	}
-	if macos.RunsOn != "macos-latest" {
-		return fmt.Errorf("macos job runs on %q, want macos-latest", macos.RunsOn)
+	if macos.RunsOn != "macos-15-intel" {
+		return fmt.Errorf("macos job runs on %q, want macos-15-intel", macos.RunsOn)
 	}
 	packagesStep := false
 	for _, step := range macos.Steps {
@@ -59,8 +59,8 @@ func checkDeployMacOSShards(raw []byte) error {
 	if !ok {
 		return errors.New("deploy.yml has no macos-shard job")
 	}
-	if shardJob.RunsOn != "macos-latest" {
-		return fmt.Errorf("macos-shard job runs on %q, want macos-latest", shardJob.RunsOn)
+	if shardJob.RunsOn != "macos-15-intel" {
+		return fmt.Errorf("macos-shard job runs on %q, want macos-15-intel", shardJob.RunsOn)
 	}
 	for _, step := range shardJob.Steps {
 		if strings.Contains(step.Run, "go test ./...") {
