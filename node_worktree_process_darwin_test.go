@@ -8,6 +8,11 @@ import (
 	"testing"
 )
 
+// lsof supplies the process set as well as the resource paths on Darwin.
+func nodeWorktreeChildScanner(int) nodeWorktreeProcessScanner {
+	return nodeScanWorktreeProcesses
+}
+
 func TestNodeWorktreeProcessLsof(t *testing.T) {
 	tree, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -15,6 +20,8 @@ func TestNodeWorktreeProcessLsof(t *testing.T) {
 	}
 	const first = "10 42 S\n11 42 S\n12 42 Z\n13 0 S\n14 42 R\n"
 	const cwdElsewhere = "p10\x00\nfcwd\x00n/elsewhere\x00\n"
+	const bothRead = cwdElsewhere + "p11\x00\nfcwd\x00n/\x00\n"
+	const fdFailure = "f err\x00nFD info error: Operation not permitted\x00\n"
 	for _, tc := range []struct {
 		name, out, after, code string
 		use                    bool
@@ -25,7 +32,15 @@ func TestNodeWorktreeProcessLsof(t *testing.T) {
 		{name: "complete", out: cwdElsewhere + "p11\x00\nfcwd\x00n" + tree + ".sibling\x00\n"},
 		{name: "live omission", out: cwdElsewhere, after: first, code: nodeEvidenceProcessScanIncomplete},
 		{name: "ended omission", out: cwdElsewhere, after: "10 42 S\n11 42 Z\n"},
-		{name: "excluded processes", out: cwdElsewhere + "p11\x00\nfcwd\x00n/\x00\np13\x00\nfcwd\x00n" + tree + "\x00\np14\x00\nfcwd\x00n" + tree + "\x00\n"},
+		{name: "scan processes excluded", out: bothRead + "p14\x00\nfcwd\x00n" + tree + "\x00\np16\x00\nfcwd\x00n" + tree + "\x00\n"},
+		{name: "process changed effective UID", out: bothRead + "p13\x00\nfcwd\x00n" + tree + "\x00\n", use: true},
+		{name: "live FD enumeration failure", out: bothRead + fdFailure, after: first, code: nodeEvidenceProcessScanIncomplete},
+		{name: "live vnode denial", out: bothRead + "f3\x00nno more information\x00\n", after: first, code: nodeEvidenceProcessScanIncomplete},
+		{name: "closed descriptor", out: bothRead + "f3\x00nvnode: FD unavailable\x00\n"},
+		{name: "revoked descriptor", out: bothRead + "f3\x00n(revoked)\x00\n"},
+		{name: "live text failure", out: bothRead + "ftxt\x00nregion info error: Operation not permitted\x00\n", after: first, code: nodeEvidenceProcessScanIncomplete},
+		{name: "ended after FD failure", out: bothRead + fdFailure, after: "10 42 S\n11 42 Z\n"},
+		{name: "readable use despite FD failure", out: bothRead + fdFailure + "f3\x00n" + tree + "/file\x00\n", use: true},
 		{name: "unreadable cwd", out: cwdElsewhere + "p11\x00\nfcwd\x00nPermission denied\x00\n", after: first, code: nodeEvidenceProcessScanIncomplete},
 		{name: "malformed", out: cwdElsewhere + "p11\x00\nfcwd\x00n/other", code: nodeEvidenceProcessScanIncomplete},
 		{name: "over bound", out: strings.Repeat("x", nodeWorktreeLsofLimit+1), code: nodeEvidenceProcessScanIncomplete},

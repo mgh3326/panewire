@@ -41,7 +41,7 @@ func nodeScanLsofWorktree(ctx context.Context, run nodeProcessCommand, uid int, 
 	if releaseLsofTextName(tree) != "n"+tree || strings.Contains(tree, "^") {
 		return false, false
 	}
-	before, excluded, ok := nodeListPsWorktreeProcesses(ctx, run, uid)
+	before, ps, ok := nodeListPsWorktreeProcesses(ctx, run, uid)
 	if !ok {
 		return false, false
 	}
@@ -50,55 +50,68 @@ func nodeScanLsofWorktree(ctx context.Context, run nodeProcessCommand, uid int, 
 	if err != nil || len(out) > nodeWorktreeLsofLimit {
 		return false, false
 	}
-	read, inUse, ok := nodeParseWorktreeLsof(ctx, out, before, excluded, scanner, tree)
+	reads, inUse, ok := nodeParseWorktreeLsof(ctx, out, ps, scanner, tree)
 	if !ok || inUse {
 		return inUse, ok
 	}
-	if len(read) == len(before) {
+	for pid := range before {
+		if _, seen := reads[pid]; !seen {
+			reads[pid] = nodeLsofProcessRead{}
+		}
+	}
+	for pid, read := range reads {
+		if read.cwd && !read.failed {
+			delete(reads, pid)
+		}
+	}
+	if len(reads) == 0 {
 		return false, true
 	}
-	// A process omitted by lsof might just have exited between the reads.
+	// A missing or failed read may belong to a process that just exited.
 	after, _, ok := nodeListPsWorktreeProcesses(ctx, run, uid)
 	if !ok {
 		return false, false
 	}
-	for pid := range before {
-		if after[pid] && !read[pid] {
+	for pid := range reads {
+		if after[pid] {
 			return false, false
 		}
 	}
 	return false, true
 }
 
-func nodeListPsWorktreeProcesses(ctx context.Context, run nodeProcessCommand, uid int) (eligible, excluded map[int]bool, ok bool) {
+func nodeListPsWorktreeProcesses(ctx context.Context, run nodeProcessCommand, uid int) (map[int]bool, int, bool) {
 	out, scanner, err := run(ctx, nodeWorktreeLsofLimit, "/bin/ps", "-axo", "pid=,uid=,state=")
 	if err != nil || out == "" {
-		return nil, nil, false
+		return nil, 0, false
 	}
-	eligible, excluded = make(map[int]bool), make(map[int]bool)
+	eligible := make(map[int]bool)
 	for line := range strings.SplitSeq(strings.TrimSuffix(out, "\n"), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) != 3 {
-			return nil, nil, false
+			return nil, 0, false
 		}
 		pid, pidErr := strconv.Atoi(fields[0])
 		effectiveUID, uidErr := strconv.Atoi(fields[1])
 		if pidErr != nil || pid < 0 || uidErr != nil || effectiveUID < 0 {
-			return nil, nil, false
+			return nil, 0, false
 		}
 		if pid > 0 && pid != scanner && effectiveUID == uid && !strings.HasPrefix(fields[2], "Z") {
 			eligible[pid] = true
-		} else {
-			excluded[pid] = true
 		}
 	}
-	return eligible, excluded, true
+	return eligible, scanner, true
+}
+
+type nodeLsofProcessRead struct {
+	cwd    bool
+	failed bool
 }
 
 // lsof terminates each field with a NUL and each process/file set with a
 // newline. The requested fields are PID, descriptor and optional name.
-func nodeParseWorktreeLsof(ctx context.Context, out string, before, excluded map[int]bool, scanner int, tree string) (map[int]bool, bool, bool) {
-	read := make(map[int]bool)
+func nodeParseWorktreeLsof(ctx context.Context, out string, ps, scanner int, tree string) (map[int]nodeLsofProcessRead, bool, bool) {
+	reads := make(map[int]nodeLsofProcessRead)
 	pid := 0
 	inUse := false
 	for out != "" {
@@ -118,31 +131,38 @@ func nodeParseWorktreeLsof(ctx context.Context, out string, before, excluded map
 			if err != nil || pid <= 0 {
 				return nil, false, false
 			}
+			if pid != ps && pid != scanner {
+				reads[pid] = nodeLsofProcessRead{}
+			}
 		case strings.HasPrefix(field, "f") && len(field) > 1 && pid > 0:
 			if hasName && (!strings.HasPrefix(name, "n") || strings.ContainsRune(name, 0)) {
 				return nil, false, false
 			}
-			if pid == scanner || excluded[pid] {
+			if pid == ps || pid == scanner {
 				continue
 			}
+			fd := strings.TrimSpace(strings.TrimPrefix(field, "f"))
 			file := strings.TrimPrefix(name, "n")
-			if !strings.HasPrefix(file, "/") {
-				continue
-			}
-			fd := strings.TrimPrefix(field, "f")
+			absolute := strings.HasPrefix(file, "/")
+			read := reads[pid]
+			read.cwd = read.cwd || fd == "cwd" && absolute
+			// lsof can report these failures in the name field and still
+			// exit successfully. A closed or revoked descriptor holds no file.
+			vnodeFailed := strings.HasPrefix(file, "vnode: ") && file != "vnode: FD unavailable"
+			read.failed = read.failed || fd == "err" || fd == "txt" && !absolute ||
+				file == "no more information" || vnodeFailed
+			reads[pid] = read
+
 			descriptor, err := strconv.Atoi(fd)
 			isOpenFile := fd == "fp." || err == nil && descriptor >= 0
-			if fd == "cwd" && before[pid] {
-				read[pid] = true
-			}
-			// A process may have started after ps. lsof selected this UID,
-			// so a matching path still counts even without a ps row.
-			if (fd == "cwd" || fd == "txt" || isOpenFile) && nodeProcessPathInWorktree(file, tree) {
+			// Trust lsof's effective-UID selection for paths. A process
+			// might have started or changed UID since the ps snapshot.
+			if absolute && (fd == "cwd" || fd == "txt" || isOpenFile) && nodeProcessPathInWorktree(file, tree) {
 				inUse = true
 			}
 		default:
 			return nil, false, false
 		}
 	}
-	return read, inUse, true
+	return reads, inUse, true
 }

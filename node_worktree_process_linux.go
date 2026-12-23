@@ -106,6 +106,11 @@ func nodeProcWorktreeLinkMatches(proc fs.FS, name, target, tree string) (bool, e
 	if err != nil {
 		return false, err
 	}
+	// Only a directory can have the worktree root's path. An unlinked
+	// file may still have other hard links even with the suffix present.
+	if !info.IsDir() {
+		return false, nil
+	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return false, fs.ErrInvalid

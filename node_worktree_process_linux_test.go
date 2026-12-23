@@ -3,10 +3,20 @@ package panewire
 import (
 	"context"
 	"io/fs"
+	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"testing/fstest"
 )
+
+// The child has real procfs paths. Limit reads to its PID so unrelated
+// host processes with unreadable resources do not affect fixture assertions.
+func nodeWorktreeChildScanner(pid int) nodeWorktreeProcessScanner {
+	return func(ctx context.Context, tree string) (bool, bool) {
+		return nodeReadProcWorktree(ctx, os.DirFS("/proc"), strconv.Itoa(pid), os.Geteuid(), tree)
+	}
+}
 
 type nodeProcFixture struct {
 	fstest.MapFS
@@ -102,5 +112,25 @@ func TestNodeWorktreeProcessLegacyKernelThread(t *testing.T) {
 	use, complete := nodeScanProcWorktree(t.Context(), proc, 0, tree)
 	if use || !complete {
 		t.Fatalf("got (%t, %t), want a complete negative", use, complete)
+	}
+}
+
+func TestNodeWorktreeProcessDeletedOutsideHardlink(t *testing.T) {
+	dir := t.TempDir()
+	original := filepath.Join(dir, "tree")
+	surviving := filepath.Join(dir, "hardlink")
+	if err := os.WriteFile(original, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(original, surviving); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(original); err != nil {
+		t.Fatal(err)
+	}
+	tree := original + " (deleted)"
+	matches, err := nodeProcWorktreeLinkMatches(os.DirFS(dir), "hardlink", tree, tree)
+	if err != nil || matches {
+		t.Fatalf("deleted file outside the worktree matched: matches=%t err=%v", matches, err)
 	}
 }

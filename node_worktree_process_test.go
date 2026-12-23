@@ -1,3 +1,5 @@
+//go:build linux || darwin
+
 package panewire
 
 import (
@@ -91,7 +93,12 @@ func TestNodeWorktreeProcessChildren(t *testing.T) {
 					}
 				}
 			case "executable":
-				executable = filepath.Join(f.tree, marker)
+				dir := filepath.Join(f.tree, marker)
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				// Multicall coreutils dispatches using the executable basename.
+				executable = filepath.Join(dir, "cat")
 				copyNodeProcessExecutable(t, executable)
 			case "sibling", "sibling with deleted suffix":
 				dir = f.tree + "." + marker
@@ -112,14 +119,15 @@ func TestNodeWorktreeProcessChildren(t *testing.T) {
 			}
 
 			args := map[string]any{"cwd": cwd, "evidence": map[string]any{"base": "main"}}
-			encoded, result := inspectWith(t, t.Context(), &HubClient{}, args)
+			client := &HubClient{nodeWorktreeProcessScan: nodeWorktreeChildScanner(cmd.Process.Pid)}
+			encoded, result := inspectWith(t, t.Context(), client, args)
 			checkNodeProcessEvidence(t, result.Evidence, !strings.HasPrefix(name, "sibling"), "")
 			if strings.Contains(string(encoded), marker) || strings.Contains(string(encoded), "\"pid\"") ||
 				strings.Contains(string(encoded), ":"+strconv.Itoa(cmd.Process.Pid)+",") {
 				t.Fatalf("reply contains process details: %s", encoded)
 			}
 			stop()
-			_, result = inspectWith(t, t.Context(), &HubClient{}, args)
+			_, result = inspectWith(t, t.Context(), client, args)
 			checkNodeProcessEvidence(t, result.Evidence, false, "")
 		})
 	}

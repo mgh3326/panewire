@@ -1309,8 +1309,9 @@ On Linux the node reads `cwd`, `exe` and open descriptor links under
 `sshd`, `sshd-session`, `(sd-pam)`, `sd-pam`, `ssh-agent`, `gpg-agent`
 and `tailscaled`. Their readable paths still count. On macOS the node lists
 eligible processes with `ps`, excluding zombies, and reads one `lsof` scan
-with a 32 MiB output limit. A process with no reported working directory makes
-the scan incomplete if it is still live afterward. A worktree path with an
+with a 32 MiB output limit. A process with an unreadable working directory,
+open file or executable makes the scan incomplete if it is still live
+afterward. A worktree path with an
 ambiguous `lsof` representation also makes the scan incomplete. An earlier
 evidence error keeps its code. Older nodes omit `process_in_use`, so callers
 should treat an omitted field as unknown.
