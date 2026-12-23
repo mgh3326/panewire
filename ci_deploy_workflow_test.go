@@ -175,8 +175,8 @@ func deployShape(raw []byte) error {
 		return errors.New("deploy must have exactly two macOS jobs")
 	}
 	for _, job := range []string{"macos", "macos-shard"} {
-		if w.Jobs[job].RunsOn != "macos-15-intel" {
-			return errors.New("deploy job " + job + " must run on macos-15-intel")
+		if w.Jobs[job].RunsOn != "macos-26-intel" {
+			return errors.New("deploy job " + job + " must run on macos-26-intel")
 		}
 	}
 	if !strings.Contains(text, "gitleaks") {

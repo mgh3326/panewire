@@ -107,7 +107,7 @@ jobs:
   macos:
     needs: candidate
     # arm64 hosted runners were not assigned within 15 minutes (hk 9974); the darwin/arm64 binary is still built by the release job, but its tests do not run on arm64 here.
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -137,7 +137,7 @@ jobs:
   macos-shard:
     name: macos-shard (${{ matrix.shard }})
     needs: candidate
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     strategy:
       fail-fast: false
       matrix:
