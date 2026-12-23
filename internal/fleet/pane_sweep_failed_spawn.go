@@ -24,6 +24,11 @@ const SweepFailedSpawn = "failed_spawn"
 // own the job.
 const failedSpawnQuietAge = 24 * time.Hour
 
+// failedSpawnClosingKind is written under the locks right before this rule
+// closes a pane. Once the pane is out of both lists, a later pass ends the job
+// by it, whatever else still carries the label.
+const failedSpawnClosingKind = "job.failed_spawn_closing"
+
 // failedSpawn is a job whose newest claim ended in a failed spawn, as its
 // ledger names it.
 type failedSpawn struct {
@@ -34,6 +39,15 @@ type failedSpawn struct {
 	// session is the herdr session the attempt's records name, "" when none
 	// does: the node's own then.
 	session string
+	// tab is the tab the attempt's records say pane was opened in, "" when none
+	// does.
+	tab string
+	// claimed is when the attempt was claimed: no earlier question is its.
+	claimed time.Time
+	// hubLane and hubMachine are the lane the attempt registered, if it did.
+	hubLane, hubMachine string
+	// closing: this rule recorded that it was about to close pane.
+	closing bool
 	// lost: this rule's final job.lost is already written, and only the lease
 	// release and the reap are owed.
 	lost bool
@@ -55,13 +69,19 @@ func failedSpawnOf(j Job) (failedSpawn, bool) {
 	if claim < 0 {
 		return failedSpawn{}, false
 	}
-	f := failedSpawn{job: j}
-	cleanup := false
+	f := failedSpawn{claimed: events[claim].when}
+	cleanup, closing, opened := false, "", map[string]string{}
 	for _, ev := range events[claim+1:] {
 		if session := str(ev.Payload, "herdr_session"); session != "" {
 			f.session = session
 		}
 		switch ev.Kind {
+		case eventPaneOpened, eventBriefSubmitting:
+			opened[str(ev.Payload, "pane_id")] = str(ev.Payload, "tab_id")
+		case "job.lane_registered":
+			f.hubLane, f.hubMachine = str(ev.Payload, "hub_lane"), str(ev.Payload, "hub_lane_machine")
+		case failedSpawnClosingKind:
+			closing = str(ev.Payload, "pane_id")
 		case "job.cleanup_pending", "job.cleanup_refused":
 			cleanup = true
 			if pane := str(ev.Payload, "pane_id"); pane != "" {
@@ -83,12 +103,28 @@ func failedSpawnOf(j Job) (failedSpawn, bool) {
 	if f.label == "" {
 		f.label = str(events[claim].Payload, "agent_label")
 	}
+	f.tab, f.closing = opened[f.pane], f.pane != "" && closing == f.pane
+	f.job = f.ofAttempt(j)
 	return f, cleanup
 }
 
-// quiet reports that no event of any kind is younger than failedSpawnQuietAge.
+// ofAttempt is j as the failed attempt's records name it. The fold keeps an
+// earlier attempt's job.spawned fields through a reclaim, and none of them may
+// steer this end.
+func (f failedSpawn) ofAttempt(j Job) Job {
+	j.Pane, j.Label = f.pane, f.label
+	j.Receipt, j.Tab, j.Report = nil, "", ""
+	j.SpawnRole, j.Family, j.Profile, j.Effort = "", "", "", ""
+	j.HubLane, j.Machine = f.hubLane, f.hubMachine
+	return j
+}
+
+// quiet reports that no event is younger than failedSpawnQuietAge. This rule's
+// own record before a close is no sign that the job is in use.
 func (f failedSpawn) quiet(now time.Time) bool {
-	return !slices.ContainsFunc(f.job.Events, func(ev Event) bool { return now.Sub(ev.when) < failedSpawnQuietAge })
+	return !slices.ContainsFunc(f.job.Events, func(ev Event) bool {
+		return ev.Kind != failedSpawnClosingKind && now.Sub(ev.when) < failedSpawnQuietAge
+	})
 }
 
 // failedSpawnVerdict is what the herdr lists say about a failed spawn.
@@ -113,9 +149,9 @@ type failedSpawnRead struct {
 	proof   string
 }
 
-// readFailedSpawn judges pane and label by the agent, pane and tab lists of a's
-// herdr session. A list that cannot be read is an error.
-func (a *App) readFailedSpawn(ctx context.Context, pane, label string) (failedSpawnRead, error) {
+// readFailedSpawn judges f by the agent, pane and tab lists of a's herdr
+// session. A list that cannot be read is an error.
+func (a *App) readFailedSpawn(ctx context.Context, f failedSpawn) (failedSpawnRead, error) {
 	agents, err := a.agents(ctx)
 	if err != nil {
 		return failedSpawnRead{}, err
@@ -128,13 +164,32 @@ func (a *App) readFailedSpawn(ctx context.Context, pane, label string) (failedSp
 	if err != nil {
 		return failedSpawnRead{}, err
 	}
-	return judgeFailedSpawn(pane, label, agents, panes, tabs), nil
+	return judgeFailedSpawn(f, agents, panes, tabs), nil
+}
+
+// ownTab is the tab of the one listed row of the pane, when it is the tab the
+// job's pane was opened in and it carries the label.
+func (f failedSpawn) ownTab(listed []Pane, tabs []Tab) (string, bool) {
+	if len(listed) != 1 || listed[0].Tab == "" || f.label == "" || f.tab != "" && listed[0].Tab != f.tab {
+		return "", false
+	}
+	matched, labelled := 0, 0
+	for _, t := range tabs {
+		if t.ID == listed[0].Tab {
+			matched++
+			if t.Label == f.label {
+				labelled++
+			}
+		}
+	}
+	return listed[0].Tab, matched == 1 && labelled == 1
 }
 
 // judgeFailedSpawn is the table of docs/pane-sweep.md, "Failed spawns". No
 // label proves anything: a row, a tab or a pane is the job's only by a label it
 // recorded.
-func judgeFailedSpawn(pane, label string, agents []Agent, panes []Pane, tabs []Tab) failedSpawnRead {
+func judgeFailedSpawn(f failedSpawn, agents []Agent, panes []Pane, tabs []Tab) failedSpawnRead {
+	pane, label := f.pane, f.label
 	var rows []string
 	var listed []Pane
 	named := true
@@ -163,34 +218,35 @@ func judgeFailedSpawn(pane, label string, agents []Agent, panes []Pane, tabs []T
 		if !named {
 			return failedSpawnRead{verdict: failedSpawnNotOurs}
 		}
+		// The two lists disagree: judge again when they do not.
+		if len(listed) == 0 {
+			return failedSpawnRead{verdict: failedSpawnKeep}
+		}
+		tab, ok := f.ownTab(listed, tabs)
+		if !ok {
+			return failedSpawnRead{verdict: failedSpawnNotOurs}
+		}
 		slices.Sort(rows)
-		return failedSpawnRead{verdict: failedSpawnClose, proof: "agent " + strings.Join(rows, " ")}
+		return failedSpawnRead{verdict: failedSpawnClose, proof: "agent " + tab + " " + strings.Join(rows, " ")}
 	case len(listed) > 0:
 		// A bare shell: herdr keeps the create's label on the tab, not on the
 		// pane row (spawn_cleanup.go ownLaunchPane).
-		tab := listed[0].Tab
-		if len(listed) != 1 || tab == "" || label == "" {
-			return failedSpawnRead{verdict: failedSpawnNotOurs}
-		}
+		tab, ok := f.ownTab(listed, tabs)
 		held := 0
 		for _, row := range panes {
 			if row.Tab == tab {
 				held++
 			}
 		}
-		matched, labelled := 0, 0
-		for _, t := range tabs {
-			if t.ID == tab {
-				matched++
-				if t.Label == label {
-					labelled++
-				}
-			}
-		}
-		if held != 1 || matched != 1 || labelled != 1 {
+		if !ok || held != 1 {
 			return failedSpawnRead{verdict: failedSpawnNotOurs}
 		}
 		return failedSpawnRead{verdict: failedSpawnClose, proof: "shell " + tab}
+	}
+	// The close this rule recorded took the pane: what still carries the label
+	// is not it.
+	if f.closing {
+		return failedSpawnRead{verdict: failedSpawnNoPane}
 	}
 	// The pane is gone, or none was recorded. An agent or a tab that carries
 	// the label may still be the job's.
@@ -236,9 +292,6 @@ func failedSpawnEndRecorded(rec map[string]any) bool {
 func (s *TaskPaneSweeper) endFailedSpawn(ctx context.Context, a *App, f failedSpawn, now time.Time) (closed bool, kept string) {
 	ctx = withJobEpoch(ctx, f.job)
 	id := f.job.ID
-	// The job as its cleanup records name the pane.
-	target := f.job
-	target.Pane, target.Label = f.pane, f.label
 	herdr := *a
 	herdr.HerdrSession = firstNonempty(f.session, a.HerdrSession)
 	store, err := a.jobStore()
@@ -254,13 +307,13 @@ func (s *TaskPaneSweeper) endFailedSpawn(ctx context.Context, a *App, f failedSp
 		decided = failedSpawnEndRecorded(rec)
 	}
 	// A job with no recorded pane has no pane to ask a question.
-	asked := func() bool { return target.Pane != "" && !paneSweepNoOpenQuestion(a, target, now) }
+	asked := func() bool { return f.pane != "" && !noOpenAttemptQuestion(a, id, f.pane, f.claimed, now) }
 	var first failedSpawnRead
 	if !decided {
 		if asked() {
 			return false, "open_question"
 		}
-		if first, err = herdr.readFailedSpawn(ctx, f.pane, f.label); err != nil {
+		if first, err = herdr.readFailedSpawn(ctx, f); err != nil {
 			return false, "herdr_unreadable"
 		}
 		switch first.verdict {
@@ -268,7 +321,7 @@ func (s *TaskPaneSweeper) endFailedSpawn(ctx context.Context, a *App, f failedSp
 			return false, "pane_in_use"
 		case failedSpawnClose:
 			// The screen is saved and the settle waited outside every lock.
-			if _, err := herdr.savePaneScreen(ctx, target, target.Task); err != nil {
+			if _, err := herdr.savePaneScreen(ctx, f.job, f.job.Task); err != nil {
 				return false, "screen_save_failed"
 			}
 			if err := a.Sleep(ctx, FailedSpawnCloseSettle); err != nil {
@@ -298,6 +351,9 @@ func (s *TaskPaneSweeper) endFailedSpawn(ctx context.Context, a *App, f failedSp
 	if err != nil || !sameJobLedger(current, latest) {
 		return false, "job_changed"
 	}
+	// Whether the pane is closed, for the log line: a close this rule recorded
+	// landed unless the lists still showed the pane.
+	gone := f.closing
 	if !f.lost {
 		rec, err := store.Get(ctx, id)
 		if err != nil && !errors.Is(err, errJobNotFound) {
@@ -315,29 +371,33 @@ func (s *TaskPaneSweeper) endFailedSpawn(ctx context.Context, a *App, f failedSp
 			}
 		}
 		if !failedSpawnEndRecorded(rec) {
-			if asked() {
-				return false, "open_question"
-			}
-			second, err := herdr.readFailedSpawn(ctx, f.pane, f.label)
+			second, err := herdr.readFailedSpawn(ctx, f)
 			if err != nil {
 				return false, "herdr_unreadable"
 			}
 			if second != first || second.verdict == failedSpawnKeep {
 				return false, "pane_changed"
 			}
+			// After the last list read: a question sent while the lists were
+			// read is open too.
+			if asked() {
+				return false, "open_question"
+			}
+			gone = f.closing && second.verdict == failedSpawnNoPane
 			if second.verdict == failedSpawnClose {
 				if !a.sameJobOwnerEpoch(latest) {
 					return false, "job_changed"
+				}
+				if !f.closing {
+					if err := a.event(ctx, id, failedSpawnClosingKind, map[string]any{"pane_id": f.pane}); err != nil {
+						a.warn("job %s not ended (%s): %v", id, SweepFailedSpawn, err)
+						return false, "ledger_write_failed"
+					}
 				}
 				if check(herdr.call(ctx, "herdr", "pane", "close", f.pane), "herdr") != nil {
 					return false, "close_failed"
 				}
 				closed = true
-				if s.failedSpawnClosed == nil {
-					s.failedSpawnClosed = map[string]bool{}
-				}
-				// The end's log line says so even when a later pass writes it.
-				s.failedSpawnClosed[id] = true
 			}
 		}
 		if write {
@@ -349,7 +409,12 @@ func (s *TaskPaneSweeper) endFailedSpawn(ctx context.Context, a *App, f failedSp
 				return closed, "hk_write_failed"
 			}
 		}
-		if err := a.event(ctx, id, "job.lost", map[string]any{"pane_id": f.pane, "reason": SweepFailedSpawn, "final": true}); err != nil {
+		// The node relays a final loss to the hub only with its owner lane, and
+		// takes an absent epoch for 1 (hub_jobs_client.go).
+		if err := a.event(ctx, id, "job.lost", map[string]any{
+			"pane_id": f.pane, "reason": SweepFailedSpawn, "final": true,
+			"owner_lane": latest.Owner, "owner_epoch": latest.OwnerEpoch, "agent_label": f.label,
+		}); err != nil {
 			a.warn("job %s not ended (%s): %v", id, SweepFailedSpawn, err)
 			return closed, "ledger_write_failed"
 		}
@@ -364,13 +429,12 @@ func (s *TaskPaneSweeper) endFailedSpawn(ctx context.Context, a *App, f failedSp
 		a.warn("quota retained: %v", err)
 		return closed, "quota_retained"
 	}
-	latest.Pane, latest.Label = f.pane, f.label
+	latest = f.ofAttempt(latest)
 	end := paneSweepEnd{state: "lost", reason: SweepFailedSpawn, byJob: true, keepWorktree: true}
 	s.reapSweptPaneHeld(ctx, a, latest, latest, "", end, jobSession{}, false, now)
 	if reaped, err := a.job(id); err != nil || !reaped.Reaped {
 		return closed, "reap_unfinished"
 	}
-	s.info("node ended a failed spawn", "job", id, "pane", f.pane, "closed", s.failedSpawnClosed[id], "reason", SweepFailedSpawn)
-	delete(s.failedSpawnClosed, id)
+	s.info("node ended a failed spawn", "job", id, "pane", f.pane, "closed", closed || gone, "reason", SweepFailedSpawn)
 	return closed, ""
 }

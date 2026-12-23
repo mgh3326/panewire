@@ -535,9 +535,6 @@ type TaskPaneSweeper struct {
 	// endedSince is the first pass each pane's end held: the close deadline of
 	// an end the job record does not date (a task-derived end) starts there.
 	endedSince map[string]time.Time
-	// failedSpawnClosed holds the failed spawns whose pane a pass closed and
-	// whose end is not finished yet (pane_sweep_failed_spawn.go).
-	failedSpawnClosed map[string]bool
 	// failures caches the pending outcome files. settledFailures holds the jobs
 	// whose outcome is final
 	// (outcome_failed.go).
