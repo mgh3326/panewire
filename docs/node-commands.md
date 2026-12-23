@@ -1245,7 +1245,7 @@ cannot be verified locally is refused as `unpushed`.
 With `evidence:{"base":"<branch>"}` the result also carries `evidence`, what a
 caller needs to judge an orphan worktree. `evidence` is absent when `worktree`
 is null, including on `check:"mismatch"`. `base` is required and is a branch
-name; `evidence:null` or any other key inside it is refused. An older hub or
+name other than `HEAD`; `evidence:null` or any other key inside it is refused. An older hub or
 node refuses the arg.
 
 **A non-empty `error` or `ignored_truncated:true` means unknown: keep the
@@ -1254,7 +1254,7 @@ worktree.** The other fields then hold only what could be read.
 | field | meaning |
 |---|---|
 | `locked` | `git worktree lock` holds it |
-| `modified` | any tracked change or untracked file, submodules included (`--untracked-files=normal`, `--ignore-submodules=none` and the matching `-c` settings, whatever the user's config says) |
+| `modified` | any tracked change or untracked file (`status.showUntrackedFiles=normal`, whatever the user's config says), in the worktree or in a submodule of it |
 | `ignored` | array (never null) of ignored paths exactly as `git status --porcelain --ignored --untracked-files=normal -z` prints them, a wholly ignored directory as one `dir/` entry |
 | `ignored_truncated` | true when the array was cut to keep the whole result under 28 KiB |
 | `merged` | HEAD is an ancestor of the local `refs/remotes/origin/<base>`; no fetch |
@@ -1271,9 +1271,19 @@ as `worktree.head` after the other reads. A git that succeeds but reports that
 it skipped something (an unreadable directory, a broken ref) failed that read,
 and so does an ignored name that is not UTF-8.
 
+`status` runs with `core.fsmonitor=false` and `core.fileMode=true`. It does not
+compare a file git was told not to compare, so the node also reads the index:
+an `assume-unchanged` entry, or a `skip-worktree` entry whose file is there, is
+`status-unreadable` (a file a sparse checkout left out is not). Each checked-out
+submodule is read the same way, with its own `status`, and any file in a
+submodule directory that is not checked out counts as `modified`. Ignored files
+inside a submodule are not in `ignored`, since the worktree's `status` does not
+print them.
+
 The evidence reads share one 5-second budget. They are read-only: every git
 call of the request's inspection and evidence uses `--no-optional-locks`,
-nothing fetches, and no command or clone lock is taken. No git output beyond
+nothing fetches (git is given no transport, so a partial clone cannot either),
+and no command or clone lock is taken. No git output beyond
 these fields reaches the reply or the log.
 
 ### `worktree.list`

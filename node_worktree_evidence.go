@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -71,8 +73,7 @@ func validNodeWorktreeInspectResult(result nodeWorktreeInspectResult) bool {
 var errNodeGitIncomplete = errors.New("git read was incomplete")
 
 // nodeEvidenceGitRunner is the git runner of a request that asks for evidence:
-// every call takes no optional lock, so none writes the index, and a partial
-// clone never fetches a missing object.
+// every call takes no optional lock, so none writes the index.
 func (client *HubClient) nodeEvidenceGitRunner() relayCommandRunner {
 	run := client.nodeGit
 	if run == nil {
@@ -85,11 +86,13 @@ func (client *HubClient) nodeEvidenceGitRunner() relayCommandRunner {
 
 // defaultNodeEvidenceCommandRunner fails a git that exits 0 after reporting
 // that it skipped something: status leaves an unreadable directory out of its
-// answer, which would read as clean. The text itself is dropped.
+// answer, which would read as clean. The text itself is dropped. A partial
+// clone cannot fetch a missing object: no transport is allowed, which also
+// holds for a git too old to read GIT_NO_LAZY_FETCH.
 func defaultNodeEvidenceCommandRunner() relayCommandRunner {
 	return func(ctx context.Context, args ...string) ([]byte, error) {
 		cmd := nodeGitCommand(ctx, args...)
-		cmd.Env = append(cmd.Env, "GIT_NO_LAZY_FETCH=1")
+		cmd.Env = append(cmd.Env, "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=")
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		out, err := cmd.Output()
@@ -179,12 +182,11 @@ func nodeEvidenceLocked(ctx context.Context, git relayCommandRunner, tree *nodeW
 	return false, false
 }
 
-// nodeEvidenceStatus reads the tracked, untracked and ignored state in one
-// status. The flags override the settings that would hide a change. git runs a
-// status of its own inside each submodule without these flags, so the two
-// settings that hide changes there are also given with -c, which it inherits.
+// nodeEvidenceStatus reads the tracked, untracked and ignored state of the
+// checkout at path, submodules included. The settings and flags override those
+// under which status would not look at a file.
 func nodeEvidenceStatus(ctx context.Context, git relayCommandRunner, path string) (modified bool, ignored []string, ok bool) {
-	out, err := git(ctx, "-C", path, "-c", "status.showUntrackedFiles=normal", "-c", "diff.ignoreSubmodules=none",
+	out, err := git(ctx, "-C", path, "-c", "core.fsmonitor=false", "-c", "core.fileMode=true",
 		"status", "--porcelain", "--ignored", "--untracked-files=normal", "--ignore-submodules=none", "-z")
 	if err != nil {
 		return false, nil, false
@@ -213,7 +215,80 @@ func nodeEvidenceStatus(ctx context.Context, git relayCommandRunner, path string
 			i++
 		}
 	}
-	return modified, ignored, true
+	unseen, ok := nodeEvidenceUnseen(ctx, git, path)
+	if !ok {
+		return false, nil, false
+	}
+	return modified || unseen, ignored, true
+}
+
+// nodeEvidenceUnseen reads the index of the checkout at path for what its
+// status does not report. ok is false when git was told not to compare a file
+// that may differ: the answer for it is unknown.
+func nodeEvidenceUnseen(ctx context.Context, git relayCommandRunner, path string) (modified, ok bool) {
+	out, err := git(ctx, "-C", path, "ls-files", "-v", "--stage", "-z")
+	if err != nil {
+		return false, false
+	}
+	for _, record := range strings.Split(string(out), "\x00") {
+		if record == "" {
+			continue
+		}
+		// "<tag> <mode> <object> <stage>\t<name>"
+		meta, name, found := strings.Cut(record, "\t")
+		fields := strings.Fields(meta)
+		if !found || len(fields) != 4 {
+			return false, false
+		}
+		tag, mode, file := fields[0], fields[1], filepath.Join(path, name)
+		// A lower-case tag is assume-unchanged.
+		if tag != strings.ToUpper(tag) {
+			return false, false
+		}
+		if mode == "160000" {
+			changed, ok := nodeEvidenceSubmodule(ctx, git, file)
+			if !ok {
+				return false, false
+			}
+			modified = modified || changed
+			continue
+		}
+		// S is skip-worktree: normal for a file a sparse checkout left out, but
+		// one that is there is not compared.
+		if tag == "S" {
+			if _, err := os.Lstat(file); !errors.Is(err, fs.ErrNotExist) {
+				return false, false
+			}
+		}
+	}
+	return modified, true
+}
+
+// nodeEvidenceSubmodule reads one submodule directory itself. The status git
+// runs inside a checked-out submodule follows that repository's settings, and
+// git looks at nothing in one that is not checked out.
+func nodeEvidenceSubmodule(ctx context.Context, git relayCommandRunner, path string) (modified, ok bool) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, true
+	}
+	if err != nil {
+		return false, false
+	}
+	if !info.IsDir() {
+		return true, true
+	}
+	if _, err := os.Lstat(filepath.Join(path, ".git")); errors.Is(err, fs.ErrNotExist) {
+		entries, err := os.ReadDir(path)
+		return len(entries) > 0, err == nil
+	}
+	// From a .git it cannot use, git searches upwards and answers for the parent.
+	up, err := git(ctx, "-C", path, "rev-parse", "--show-cdup")
+	if err != nil || strings.TrimSpace(string(up)) != "" {
+		return false, false
+	}
+	modified, _, ok = nodeEvidenceStatus(ctx, git, path)
+	return modified, ok
 }
 
 // nodeEvidenceMerged reports whether the inspected commit is in the local
@@ -222,7 +297,8 @@ func nodeEvidenceStatus(ctx context.Context, git relayCommandRunner, path string
 func nodeEvidenceMerged(ctx context.Context, git relayCommandRunner, tree *nodeWorktree, base string) (merged, ok bool) {
 	out, err := git(ctx, "-C", tree.Path, "show-ref", "--verify", "--hash", "refs/remotes/origin/"+base)
 	tip := strings.TrimSpace(string(out))
-	if err != nil || !nodeShaPattern.MatchString(tip) {
+	// The id is 40 or 64 digits, by the repository's object format.
+	if err != nil || tip == "" {
 		return false, false
 	}
 	_, err = git(ctx, "-C", tree.Path, "merge-base", "--is-ancestor", tree.Head, tip)
@@ -272,7 +348,7 @@ func nodeEvidenceTouchedAt(ctx context.Context, git relayCommandRunner, path str
 	if err != nil || !filepath.IsAbs(gitDir) {
 		return 0, false
 	}
-	var newest int64
+	newest := int64(math.MinInt64)
 	for _, name := range []string{filepath.Join(gitDir, "index"), filepath.Join(gitDir, "HEAD"), filepath.Join(gitDir, "logs", "HEAD"), path} {
 		info, err := os.Stat(name)
 		if err != nil {

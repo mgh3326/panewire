@@ -22,7 +22,7 @@ type evidenceFixture struct{ root, main, tree, head string }
 
 const evidenceOrigin = "https://example.invalid/owner/name.git"
 
-func newEvidenceFixture(t *testing.T) evidenceFixture {
+func newEvidenceFixture(t *testing.T, initArgs ...string) evidenceFixture {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
@@ -38,7 +38,7 @@ func newEvidenceFixture(t *testing.T) evidenceFixture {
 	if err := os.Mkdir(f.main, 0700); err != nil {
 		t.Fatal(err)
 	}
-	nodeGit(t, f.main, "init", "-q")
+	nodeGit(t, f.main, append([]string{"init", "-q"}, initArgs...)...)
 	writeEvidenceFile(t, filepath.Join(f.main, ".gitignore"), "*.log\nbuild/\n")
 	writeEvidenceFile(t, filepath.Join(f.main, "tracked"), "base\n")
 	writeEvidenceFile(t, filepath.Join(f.main, "!! odd"), "a name that looks like an ignored record\n")
@@ -201,6 +201,76 @@ func TestNodeWorktreeEvidenceStates(t *testing.T) {
 			setGlobalGitConfig(t, "[diff]\n\tignoreSubmodules = all\n")
 			want.Modified = true
 		}},
+		{"assume-unchanged edit", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
+			nodeGit(t, f.tree, "update-index", "--assume-unchanged", "tracked")
+			writeEvidenceFile(t, filepath.Join(f.tree, "tracked"), "changed\n")
+			want.Error = nodeEvidenceStatusUnreadable
+		}},
+		{"skip-worktree edit", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
+			nodeGit(t, f.tree, "update-index", "--skip-worktree", "tracked")
+			writeEvidenceFile(t, filepath.Join(f.tree, "tracked"), "changed\n")
+			want.Error = nodeEvidenceStatusUnreadable
+		}},
+		{"sparse checkout", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
+			nodeGit(t, f.tree, "sparse-checkout", "set", "--no-cone", "/*", "!/tracked")
+			if _, err := os.Lstat(filepath.Join(f.tree, "tracked")); err == nil {
+				t.Fatal("the sparse checkout kept the excluded file")
+			}
+		}},
+		{"mode change the config hides", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
+			nodeGit(t, f.main, "config", "core.fileMode", "false")
+			if err := os.Chmod(filepath.Join(f.tree, "tracked"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			want.Modified = true
+		}},
+		{"edit an fsmonitor does not report", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
+			hook := filepath.Join(f.root, "fsmonitor")
+			writeEvidenceFile(t, hook, "#!/bin/sh\nprintf 'token\\0'\n")
+			if err := os.Chmod(hook, 0700); err != nil {
+				t.Fatal(err)
+			}
+			nodeGit(t, f.main, "config", "core.fsmonitor", hook)
+			// The first status records in the index that the hook answers.
+			nodeGit(t, f.tree, "status", "--porcelain")
+			writeEvidenceFile(t, filepath.Join(f.tree, "tracked"), "changed\n")
+			if out := nodeGit(t, f.tree, "--no-optional-locks", "status", "--porcelain"); out != "" {
+				t.Skipf("this git does not trust the fsmonitor answer: %q", out)
+			}
+			want.Modified = true
+		}},
+		{"assume-unchanged edit in a submodule", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
+			f.addSubmodules(t, want)
+			mod := filepath.Join(f.tree, "mod")
+			nodeGit(t, mod, "update-index", "--assume-unchanged", ".gitmodules")
+			writeEvidenceFile(t, filepath.Join(mod, ".gitmodules"), "changed\n")
+			want.Error = nodeEvidenceStatusUnreadable
+		}},
+		{"nested submodule its parent's config ignores", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
+			f.addSubmodules(t, want)
+			writeEvidenceFile(t, filepath.Join(f.tree, "mod", "leaf", "new"), "x\n")
+			nodeGit(t, filepath.Join(f.tree, "mod"), "config", "submodule.leaf.ignore", "all")
+			want.Modified = true
+		}},
+		{"file in a submodule that is not checked out", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
+			f.addSubmodules(t, want)
+			nodeGit(t, f.tree, "submodule", "--quiet", "deinit", "-f", "mod")
+			writeEvidenceFile(t, filepath.Join(f.tree, "mod", "stray"), "x\n")
+			want.Modified = true
+		}},
+		{"submodule that is not checked out", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
+			f.addSubmodules(t, want)
+			nodeGit(t, f.tree, "submodule", "--quiet", "deinit", "-f", "mod")
+		}},
+		{"unusable .git in a skipped submodule", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
+			f.addSubmodules(t, want)
+			nodeGit(t, f.tree, "submodule", "--quiet", "deinit", "-f", "mod")
+			nodeGit(t, f.tree, "update-index", "--skip-worktree", "mod")
+			if err := os.Mkdir(filepath.Join(f.tree, "mod", ".git"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			want.Error = nodeEvidenceStatusUnreadable
+		}},
 		{"locked", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
 			nodeGit(t, f.main, "worktree", "lock", "--reason", "held", f.tree)
 			want.Locked = true
@@ -255,23 +325,73 @@ func TestNodeWorktreeEvidenceStates(t *testing.T) {
 	}
 }
 
+func TestNodeWorktreeEvidenceSHA256(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	if out, err := exec.Command("git", "init", "-q", "--object-format=sha256", t.TempDir()).CombinedOutput(); err != nil {
+		t.Skipf("this git has no SHA-256 repositories: %s", out)
+	}
+	f := newEvidenceFixture(t, "--object-format=sha256")
+	got := f.evidence(t, &HubClient{}, "main")
+	got.TouchedAt = 0
+	if want := f.clean(); len(f.head) != 64 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("evidence=%+v, want %+v", got, want)
+	}
+}
+
+// An older git does not read GIT_NO_LAZY_FETCH; the wrapper stands in for one.
+// The evidence runner must still leave a partial clone's missing object
+// missing.
+func TestNodeWorktreeEvidencePartialCloneDoesNotFetch(t *testing.T) {
+	f := newEvidenceFixture(t)
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not installed")
+	}
+	blob := nodeGit(t, f.main, "rev-parse", "HEAD:tracked")
+	nodeGit(t, f.main, "config", "uploadpack.allowFilter", "true")
+	clone := filepath.Join(f.root, "partial")
+	nodeGit(t, f.root, "clone", "-q", "--no-checkout", "--filter=blob:none", "file://"+f.main, clone)
+	missing := func() bool {
+		return slices.Contains(strings.Fields(nodeGit(t, clone, "rev-list", "--objects", "--missing=print", "HEAD")), "?"+blob)
+	}
+	if !missing() {
+		t.Skip("this git did not make a partial clone")
+	}
+	bin := t.TempDir()
+	writeEvidenceFile(t, filepath.Join(bin, "git"), "#!/bin/sh\nunset GIT_NO_LAZY_FETCH\nexec '"+real+"' \"$@\"\n")
+	if err := os.Chmod(filepath.Join(bin, "git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := os.Getenv("PATH")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+path)
+	_, err = defaultNodeEvidenceCommandRunner()(t.Context(), "-C", clone, "cat-file", "-p", blob)
+	t.Setenv("PATH", path)
+	if err == nil || !missing() {
+		t.Fatalf("the object was fetched: err=%v", err)
+	}
+}
+
 func TestNodeWorktreeEvidenceTouchedAt(t *testing.T) {
 	f := newEvidenceFixture(t)
 	gitDir := nodeGit(t, f.tree, "rev-parse", "--absolute-git-dir")
 	paths := []string{filepath.Join(gitDir, "index"), filepath.Join(gitDir, "HEAD"), filepath.Join(gitDir, "logs", "HEAD"), f.tree}
-	old := time.Unix(1_600_000_000, 0)
-	for i, newest := range paths {
-		for _, path := range paths {
-			if err := os.Chtimes(path, old, old); err != nil {
+	// The second base is before the Unix epoch: every mtime is then negative.
+	for _, old := range []time.Time{time.Unix(1_600_000_000, 0), time.Unix(-1_000_000, 0)} {
+		for i, newest := range paths {
+			for _, path := range paths {
+				if err := os.Chtimes(path, old, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := old.Add(time.Duration(i+1) * time.Hour)
+			if err := os.Chtimes(newest, want, want); err != nil {
 				t.Fatal(err)
 			}
-		}
-		want := old.Add(time.Duration(i+1) * time.Hour)
-		if err := os.Chtimes(newest, want, want); err != nil {
-			t.Fatal(err)
-		}
-		if got := f.evidence(t, &HubClient{}, "main"); got.TouchedAt != want.Unix() || got.Error != "" {
-			t.Fatalf("newest %s: touched_at=%d error=%q, want %d", newest, got.TouchedAt, got.Error, want.Unix())
+			if got := f.evidence(t, &HubClient{}, "main"); got.TouchedAt != want.Unix() || got.Error != "" {
+				t.Fatalf("newest %s: touched_at=%d error=%q, want %d", newest, got.TouchedAt, got.Error, want.Unix())
+			}
 		}
 	}
 }
@@ -312,6 +432,7 @@ func TestNodeWorktreeEvidenceErrors(t *testing.T) {
 	}{
 		{"worktree list fails", "main", nodeEvidenceLockUnreadable, func(*testing.T, evidenceFixture) *HubClient { return failingEvidenceGit("list") }},
 		{"status fails", "main", nodeEvidenceStatusUnreadable, func(*testing.T, evidenceFixture) *HubClient { return failingEvidenceGit("status") }},
+		{"ls-files fails", "main", nodeEvidenceStatusUnreadable, func(*testing.T, evidenceFixture) *HubClient { return failingEvidenceGit("ls-files") }},
 		{"ignored name is not UTF-8", "main", nodeEvidenceStatusUnreadable, func(*testing.T, evidenceFixture) *HubClient {
 			return evidenceGit(func(_ context.Context, args []string) ([]byte, error, bool) {
 				return []byte("!! bad\xff.log\x00"), nil, slices.Contains(args, "status")
@@ -464,7 +585,7 @@ func TestNodeWorktreeEvidenceArgsRefused(t *testing.T) {
 	for _, evidence := range []string{
 		`null`, `{}`, `"main"`, `["main"]`, `true`,
 		`{"base":null}`, `{"base":""}`, `{"base":1}`, `{"Base":"main"}`,
-		`{"base":"a..b"}`, `{"base":"-x"}`, `{"base":"a b"}`, `{"base":"a*"}`,
+		`{"base":"HEAD"}`, `{"base":"a..b"}`, `{"base":"-x"}`, `{"base":"a b"}`, `{"base":"a*"}`,
 		`{"base":"main","extra":true}`, `{"base":"main","Base":"other"}`,
 	} {
 		raw := json.RawMessage(`{"cwd":"/w","evidence":` + evidence + `}`)
@@ -521,7 +642,7 @@ func TestNodeWorktreeEvidenceGitCalls(t *testing.T) {
 		t.Fatalf("evidence=%+v", got)
 	}
 	// Every command is one that reads local data only.
-	local := []string{"rev-parse", "branch", "remote get-url", "worktree list", "status", "show-ref", "merge-base", "symbolic-ref", "for-each-ref"}
+	local := []string{"rev-parse", "branch", "remote get-url", "worktree list", "status", "ls-files", "show-ref", "merge-base", "symbolic-ref", "for-each-ref"}
 	for _, command := range calls {
 		if !slices.Contains(local, command) {
 			t.Errorf("unexpected git command %q in %q", command, calls)

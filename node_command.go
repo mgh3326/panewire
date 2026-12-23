@@ -619,7 +619,7 @@ func parseNodeCommandArgs(op string, raw json.RawMessage) (any, bool) {
 	case nodeCommandWorktreeInspect:
 		var args nodeWorktreeInspectArgs
 		return args, decodeNodeCommandStrict(raw, &args) && validNodeCommandPath(args.Cwd) && (args.ExpectedDir == "" || validNodeJobName(args.ExpectedDir)) &&
-			(args.Evidence == nil || validNodeRefName(args.Evidence.Base))
+			(args.Evidence == nil || validNodeRefName(args.Evidence.Base) && args.Evidence.Base != "HEAD")
 	case nodeCommandWorktreeList:
 		var args nodeWorktreeListArgs
 		valid := decodeNodeCommandStrict(raw, &args) && validNodeCommandPath(args.Common) && (args.Limit == nil || (*args.Limit >= 1 && *args.Limit <= 100))
