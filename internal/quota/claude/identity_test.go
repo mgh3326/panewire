@@ -201,26 +201,32 @@ func (r *repeatReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// heapProbeReader records the peak live heap observed at each read boundary,
-// so a test can bound what the consumer holds without depending on timing.
+// heapProbeCheckpoint is the read distance between forced collections.
+const heapProbeCheckpoint = 1 << 20
+
+// heapProbeReader forces a collection at fixed byte checkpoints and records
+// the peak retained heap, so the bound measures what the consumer holds
+// rather than floating garbage between automatic collections.
 type heapProbeReader struct {
 	reader io.Reader
+	read   int64
+	next   int64
 	peak   uint64
 }
 
 func (r *heapProbeReader) Read(p []byte) (int, error) {
-	r.sample()
 	n, err := r.reader.Read(p)
-	r.sample()
-	return n, err
-}
-
-func (r *heapProbeReader) sample() {
-	var stats runtime.MemStats
-	runtime.ReadMemStats(&stats)
-	if stats.HeapAlloc > r.peak {
-		r.peak = stats.HeapAlloc
+	r.read += int64(n)
+	if r.read >= r.next || err == io.EOF {
+		r.next = (r.read/heapProbeCheckpoint + 1) * heapProbeCheckpoint
+		runtime.GC()
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		if stats.HeapAlloc > r.peak {
+			r.peak = stats.HeapAlloc
+		}
 	}
+	return n, err
 }
 
 func (r *heapProbeReader) Close() error { return nil }
@@ -357,6 +363,8 @@ func TestIdentityReaderMatchesRawMessageReference(t *testing.T) {
 		"account not object":                `{"oauthAccount":[1,2]}`,
 		"duplicate keys inside skipped":     `{"pad":{"x":1,"x":2},` + account + `}`,
 		"deep nesting skipped":              `{"pad":{"a":{"b":{"c":[[[{"d":1}]]]}},"e":[{}]},` + account + `}`,
+		"nesting at depth limit":            `{"pad":` + strings.Repeat("[", 9999) + `1` + strings.Repeat("]", 9999) + `,` + account + `}`,
+		"nesting past depth limit":          `{"pad":` + strings.Repeat("[", 10000) + `1` + strings.Repeat("]", 10000) + `,` + account + `}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			wantFP, wantOK := referenceIdentityFP(body)
