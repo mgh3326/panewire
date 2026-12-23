@@ -802,6 +802,9 @@ type hubClientConnection struct {
 	// featuresKnown is set once this connection's hub.features arrived. Until
 	// then, or until the hub answers, a lane.event is held (laneEventsKnown).
 	featuresKnown atomic.Bool
+	// acceptsCloseStatusCompleted is the same for
+	// hubFeatureCloseStatusCompleted (node_pane_close_op.go).
+	acceptsCloseStatusCompleted atomic.Bool
 	// acceptsPaneCaptureDoc is the same for hubFeaturePaneCaptureDoc
 	// (node_command.go).
 	acceptsPaneCaptureDoc atomic.Bool
@@ -2397,6 +2400,7 @@ func (client *HubClient) serveConnection(ctx context.Context, connection *websoc
 				peer.acceptsLaneEventPriority.Store(slices.Contains(message.Features, hubFeatureLaneEventPriority))
 				peer.acceptsLaneEventLong.Store(slices.Contains(message.Features, hubFeatureLaneEventLong))
 				peer.acceptsPaneCaptureDoc.Store(slices.Contains(message.Features, hubFeaturePaneCaptureDoc))
+				peer.acceptsCloseStatusCompleted.Store(slices.Contains(message.Features, hubFeatureCloseStatusCompleted))
 				peer.acceptsWorktreeListDetail.Store(slices.Contains(message.Features, hubFeatureWorktreeListDetail))
 				peer.acceptsWorktreeListFailureDetail.Store(slices.Contains(message.Features, hubFeatureWorktreeListFailureDetail))
 				peer.acceptsHostActivity.Store(slices.Contains(message.Features, hubFeatureHostActivity))

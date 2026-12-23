@@ -164,6 +164,11 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 	exhaustion.StopAttempt = status.Attempt
 	var result poolJobResult
 	if completed {
+		if stopNotOfRevivedAttempt(status.Completed, status.Attempt, event.EventID) {
+			h.logger.Info("quota-stop hand-over skipped", "job", event.JobID, "node", machine, "reason", "stop_not_of_revived_attempt",
+				"completed", status.Completed, "attempt", status.Attempt, "stop", event.EventID)
+			return quotaStopSettled
+		}
 		// hk still records READY. The stop can have an owner decision, but
 		// cannot authorize a close or successor (docs/quota-stop.md).
 		exhaustion.StopEvent = quotaCapabilityStopEventID(event)
@@ -189,6 +194,17 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 		return quotaStopSettled
 	}
 	return quotaStopRetry
+}
+
+// stopNotOfRevivedAttempt reports a stop the ledger proves is not one of the
+// running revived attempt (hk 10201): the three are event file names, and only
+// completion < attempt < stop is such a stop. A name the hub cannot order, or a
+// completion an older node does not send, proves nothing.
+func stopNotOfRevivedAttempt(completed, attempt, stop string) bool {
+	c, completedOK := hubEventSequence(completed)
+	a, attemptOK := hubEventSequence(attempt)
+	s, stopOK := hubEventSequence(stop)
+	return completedOK && attemptOK && stopOK && !(c < a && a < s)
 }
 
 // handoverRowOwns reports whether a hand-over row that is not final owns job and

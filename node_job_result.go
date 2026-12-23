@@ -294,7 +294,7 @@ func (client *HubClient) nodeJobResult(args nodeJobResultArgs) (any, string) {
 	if terminal, err := nodeJobTerminal(root); err == nil {
 		result.TerminalEvent = &terminal
 	}
-	if attempt := currentAttempt(root); attempt != "" {
+	if attempt, _ := currentAttempt(root); attempt != "" {
 		result.Attempt = attempt
 	}
 	return result, ""

@@ -1155,11 +1155,20 @@ func (client *HubClient) handleNodeCommand(ctx context.Context, peer *hubClientC
 // nodeCommandWire is a node command result's wire form on this connection.
 // It is shaped here, at reply time, because the command ran without knowing
 // which hub it answers: pane.capture's doc reaches only a hub that advertised
-// hubFeaturePaneCaptureDoc.
+// hubFeaturePaneCaptureDoc, and a close status or release answer's completed
+// only one that advertised hubFeatureCloseStatusCompleted.
 func (peer *hubClientConnection) nodeCommandWire(result any) any {
-	if capture, ok := result.(nodePaneCaptureResult); ok && !peer.acceptsPaneCaptureDoc.Load() {
-		capture.Doc = ""
-		return capture
+	switch answer := result.(type) {
+	case nodePaneCaptureResult:
+		if !peer.acceptsPaneCaptureDoc.Load() {
+			answer.Doc = ""
+			return answer
+		}
+	case nodeCloseOpStatusResult:
+		if !peer.acceptsCloseStatusCompleted.Load() {
+			answer.Completed = ""
+			return answer
+		}
 	}
 	return result
 }
