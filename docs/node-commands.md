@@ -1509,17 +1509,34 @@ detached, is clean, every ignored file matches `regenerable`, the branch is
 merged into `origin/<base>` or fully pushed to `origin/<branch>` (both judged after a
 `git fetch --prune origin`, whose failure answers `git-failed`; a local `base` ref is never proof, and a
 `base` equal to the branch never counts), and — re-read immediately before
-removal — no pane is live in it (the ignored-file scan and the pane check are the last reads; a non-pane process writing an ignored file between them and the removal is a residual window this op cannot fence). It then runs `git worktree remove` and
-`git branch -d`; never `--force` or `-D`.
+removal — no pane is live in it.
+
+The node atomically moves the checkout to a private (0700) directory under
+`<work_root>/.panewire-removing` and checks cleanliness and ignored files
+again there. A failed check restores the original path. After both checks
+pass, the node runs `git worktree remove` on the original registration and
+`git branch -d` in branch mode. The completion steps have a separate 30-second
+budget. Worktrees with submodules, and moves that fail with a cross-device
+error, use Git's in-place removal with that same separate budget. Neither
+path uses `--force` or `-D`.
+
+The node sweeps held entries after replying and on startup. A `.checking`
+suffix means the post-move checks did not finish, and `.keep` indicates a
+failed restore. The sweep logs and preserves both. Use the logged path to
+inspect and recover any work before moving the checkout back to a vacant
+original path or manually deleting the held copy. If Git registration
+removal fails after the checks pass, the held copy is still swept and the
+remaining registration can be cleared with `worktree.prune`.
 
 `disposable` is an optional list of exact basenames at the worktree root (at
 most 16 entries; each entry must be a non-empty exact basename with no `/`, no
 glob characters `*?[`, not `.` or `..`, at most 255 bytes). Any invalid entry
 rejects the command with 400 `invalid_request` naming the entry index.
 Untracked files (porcelain `?? `) whose path is exactly one of those basenames
-at the worktree root do not count as dirty, and are deleted before `git worktree
-remove` runs. Tracked changes, other untracked files, disposable names in
-subdirectories, and untracked directories still cause `dirty`.
+at the worktree root do not count as dirty. They go with the held checkout
+or are deleted just before in-place removal. Tracked changes, other untracked
+files, disposable names in subdirectories, and untracked directories still
+cause `dirty`.
 
 `detached` is an optional boolean, defaulting to false. When true, the
 worktree must be detached and its resolved directory must be a direct child
