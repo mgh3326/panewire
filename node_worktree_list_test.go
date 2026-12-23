@@ -326,7 +326,7 @@ func TestNodeWorktreeListSlowStatus(t *testing.T) {
 	result, code := nodeWorktreeList(t.Context(), git, nodeWorktreeListArgs{Common: path})
 	page, ok := result.(nodeWorktreeListResult)
 	want := nodeWorktreeStatus{Dirty: true, Untracked: 1, Ignored: 1}
-	if code != "" || !ok || len(page.Worktrees) != 1 || page.Worktrees[0].Status != want {
+	if code != "" || !ok || len(page.Worktrees) != 1 || page.Worktrees[0].Status == nil || *page.Worktrees[0].Status != want {
 		t.Fatalf("code=%q result=%+v, want one worktree with status %+v", code, result, want)
 	}
 }
@@ -357,7 +357,7 @@ func TestNodeWorktreeListIgnoredCountCollapsesDirectories(t *testing.T) {
 	result, code := nodeWorktreeList(t.Context(), git, nodeWorktreeListArgs{Common: path})
 	page, ok := result.(nodeWorktreeListResult)
 	want := nodeWorktreeStatus{Dirty: true, Untracked: 1, Ignored: 2}
-	if code != "" || !ok || len(page.Worktrees) != 1 || page.Worktrees[0].Status != want {
+	if code != "" || !ok || len(page.Worktrees) != 1 || page.Worktrees[0].Status == nil || *page.Worktrees[0].Status != want {
 		t.Fatalf("code=%q result=%+v, want one worktree with status %+v", code, result, want)
 	}
 	if slices.Contains(statusArgs, "--ignored") {
@@ -495,7 +495,7 @@ func TestNodeWorktreeListLateEnumerationLeavesFullFirstProbe(t *testing.T) {
 	}
 	result, code := nodeWorktreeList(ctx, git, nodeWorktreeListArgs{Common: path})
 	page, ok := result.(nodeWorktreeListResult)
-	if code != "" || !ok || len(page.Worktrees) != 1 || page.Worktrees[0].Status != (nodeWorktreeStatus{Ignored: 1}) {
+	if code != "" || !ok || len(page.Worktrees) != 1 || page.Worktrees[0].Status == nil || *page.Worktrees[0].Status != (nodeWorktreeStatus{Ignored: 1}) {
 		t.Fatalf("code=%q result=%+v, want one row with the ignored count", code, result)
 	}
 }

@@ -34,6 +34,10 @@ type nodeWorktreeListArgs struct {
 	Common string `json:"common"`
 	Cursor string `json:"cursor,omitempty"`
 	Limit  *int   `json:"limit,omitempty"`
+	// Status is the optional per-row probe switch: nil and true probe every
+	// row, false returns the rows without a status key and runs no per-row
+	// git or filesystem check.
+	Status *bool `json:"status,omitempty"`
 }
 type nodeWorktreeStatus struct {
 	Dirty     bool   `json:"dirty"`
@@ -42,11 +46,11 @@ type nodeWorktreeStatus struct {
 	Error     string `json:"error,omitempty"`
 }
 type nodeListedWorktree struct {
-	Path     string             `json:"path"`
-	Branch   string             `json:"branch"`
-	Head     string             `json:"head"`
-	Detached bool               `json:"detached"`
-	Status   nodeWorktreeStatus `json:"status"`
+	Path     string              `json:"path"`
+	Branch   string              `json:"branch"`
+	Head     string              `json:"head"`
+	Detached bool                `json:"detached"`
+	Status   *nodeWorktreeStatus `json:"status,omitempty"`
 }
 type nodeWorktreeListResult struct {
 	Worktrees  []nodeListedWorktree `json:"worktrees"`
@@ -63,7 +67,7 @@ func nodeWorktreeListFields(raw json.RawMessage) bool {
 		return false
 	}
 	for k, v := range fields {
-		if (k != "common" && k != "cursor" && k != "limit") || isJSONNull(v) {
+		if (k != "common" && k != "cursor" && k != "limit" && k != "status") || isJSONNull(v) {
 			return false
 		}
 	}
@@ -187,12 +191,19 @@ func nodeWorktreeList(ctx context.Context, git relayCommandRunner, args nodeWork
 		limit = *args.Limit
 	}
 	result := nodeWorktreeListResult{Worktrees: make([]nodeListedWorktree, 0), Total: len(rows)}
+	// status:false skips the per-row probe and its page-budget check: the page
+	// is bounded by limit and the 28 KiB result cap alone, which is what lets a
+	// caller page hundreds of worktrees without the per-row git cost.
+	wantStatus := args.Status == nil || *args.Status
 	for i := start; i < len(rows) && i < start+limit; i++ {
-		if i > start && !pageCutoff.IsZero() && time.Until(pageCutoff) < nodeWorktreeStatusBudget {
-			result.NextCursor = nodeListCursor(snapshot, i)
-			break
+		if wantStatus {
+			if i > start && !pageCutoff.IsZero() && time.Until(pageCutoff) < nodeWorktreeStatusBudget {
+				result.NextCursor = nodeListCursor(snapshot, i)
+				break
+			}
+			status := nodeListStatus(ctx, git, rows[i].Path)
+			rows[i].Status = &status
 		}
-		rows[i].Status = nodeListStatus(ctx, git, rows[i].Path)
 		result.Worktrees = append(result.Worktrees, rows[i])
 		result.NextCursor = ""
 		if i+1 < len(rows) {

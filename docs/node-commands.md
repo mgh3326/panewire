@@ -99,7 +99,7 @@ heartbeat revision and the deploy record.
 
 ## Ops
 
-All validation is shared by hub and node. Except for the optional `worktree.list` cursor and limit, every listed argument is required
+All validation is shared by hub and node. Except for the optional `worktree.list` cursor, limit and status, every listed argument is required
 and must not be null — a zero value such as `write:false` or
 `merged_after:0` has to be stated, never implied by omission. `pane_id` is
 `^[A-Za-z0-9._:-]{1,128}$`; `name` is a single safe path segment (no `/`,
@@ -1244,12 +1244,15 @@ cannot be verified locally is refused as `unpushed`.
 
 ### `worktree.list`
 
-`args: {common, cursor?, limit?}`. `common` is an absolute path to the common
-Git directory or main checkout. `limit` is 1 through 100 and defaults to 50.
-The node sorts worktrees by path and returns `worktrees`, `total`, and
-`next_cursor`. Each row has `path`, `branch`, `head`, `detached`, and `status`.
-Status contains `dirty`, `untracked`, and `ignored`; `error` is present when
-status cannot be read. Dirty includes tracked changes and untracked entries.
+`args: {common, cursor?, limit?, status?}`. `common` is an absolute path to the
+common Git directory or main checkout. `limit` is 1 through 100 and defaults to
+50. `status` is an optional boolean that defaults to true: `status:false`
+returns each row without its `status` key and runs no per-row Git probe or
+filesystem check, so a page costs the one `git worktree list` enumeration
+alone. The node sorts worktrees by path and returns `worktrees`, `total`, and
+`next_cursor`. Each row has `path`, `branch`, `head`, `detached`, and, unless
+`status` is false, `status`. Status contains `dirty`, `untracked`, and
+`ignored`; `error` is present when status cannot be read. Dirty includes tracked changes and untracked entries.
 Untracked counts follow Git's porcelain output; the ignored count is the number
 of entries `git status --ignored` would print, with an ignored directory counted
 once rather than once per file below it. Missing worktrees remain in the list
@@ -1266,6 +1269,10 @@ are upgraded if callers rely on that distinction, and the same dependency holds
 on rollback: rolling a hub back to a build without the feature causes connected
 nodes to fall back to the generic `invalid_args` reply.
 
+A hub or node built before `status` existed refuses the argument: the hub
+answers `invalid_request` and an older node `invalid_args`, and neither reply
+carries the `common_dir_missing` detail.
+
 For hubs advertising `worktree_list_failure_detail`, `herdr_failed` carries a
 one-line detail of at most 240 bytes. A Git exit reports `git worktree list`,
 the exit status and a fixed diagnosis when Git reports a recognized error. A
@@ -1280,11 +1287,14 @@ Status uses Git with optional locks disabled and refuses symlinked paths.
 It reads dirty and untracked from `git status --porcelain=v2` and the ignored
 count from `git ls-files --others --ignored --exclude-standard --directory`,
 counting a listed ignored directory once even when ls-files also names files
-below it; that matches `git status --ignored`'s collapsed count. Each row has up
-to 2 s for its path checks and both Git probes. Enumeration leaves a full budget
-for the first row. When the time remaining before the reply reserve is shorter
-than a full row budget, the node ends the page with a cursor at the next row.
-Use the cursor to continue.
+below it; that matches `git status --ignored`'s collapsed count. Unless
+`status` is false, each row has up to 2 s for its path checks and both Git
+probes; with `status:false` the node runs neither, and the per-row budget check
+that can end a page early does not apply — `limit` and the 28 KiB result cap
+are the page's only bounds. Enumeration leaves a full budget for the first
+row. When the time remaining before the reply reserve is shorter than a full
+row budget, the node ends the page with a cursor at the next row. Use the
+cursor to continue.
 
 `panewire node worktree-list --hub-url <url> --hub-token-env <env> --host <machine> --common <path> [--all]`
 prints one JSON object per worktree. Without `--all`, it prints the first page;
