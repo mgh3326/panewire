@@ -112,8 +112,8 @@ func chooseOAuth(file, keychain map[string]any, now time.Time) map[string]any {
 
 // accountFP is the fingerprint of the account recorded in an identity file;
 // an unrecorded account is "".
-func (c Config) accountFP(identityPath string) string {
-	return fingerprint(str(object(c.readObject(identityPath)["oauthAccount"])["accountUuid"]))
+func (c Config) accountFP(identityPath string) (string, error) {
+	return c.readIdentityAccountFP(identityPath)
 }
 
 // fingerprint is the account fingerprint:

@@ -167,7 +167,9 @@ func (s *nativeQuotaSource) poolMeasurement() (measure shared.Measurer, accountF
 		config := s.Claude
 		config.Now = s.Now
 		return func(ctx context.Context) (quota.Observation, error) { return claude.Measure(ctx, config) },
-			func(context.Context) (string, error) { return claude.AccountFP(config), nil }, shared.DefaultFreshTTL
+			func(context.Context) (string, error) {
+				return claude.AccountFPWithError(config)
+			}, shared.DefaultFreshTTL
 	}
 }
 

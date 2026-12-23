@@ -27,6 +27,7 @@ func expiredThenRefreshed(t *testing.T, api doFunc, runOut string, runErr error)
 	}
 	cfg := testConfig(t, api)
 	cfg.ReadFile = login{files: files}.read
+	cfg.OpenFile = login{files: files}.open
 	cli := new(int)
 	cfg.RunCLI = func(context.Context, string, string, string) (string, error) {
 		*cli++

@@ -46,6 +46,14 @@ func (l login) read(path string) ([]byte, error) {
 	return nil, os.ErrNotExist
 }
 
+func (l login) open(path string) (io.ReadCloser, error) {
+	body, ok := l.files[path]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return io.NopCloser(strings.NewReader(body)), nil
+}
+
 func credentialFile(token string, expiresAt time.Time) string {
 	return `{"claudeAiOauth":{"accessToken":"` + token + `","expiresAt":` + itoa(expiresAt.UnixMilli()) + `}}`
 }
@@ -63,7 +71,7 @@ func testConfig(t *testing.T, client Doer) Config {
 		"/home/u/.claude.json":              `{"oauthAccount":{"accountUuid":"` + testIdentityUUID + `"}}`,
 	}}
 	return Config{
-		HTTP: client, Now: func() time.Time { return testNow }, Home: "/home/u", ReadFile: l.read,
+		HTTP: client, Now: func() time.Time { return testNow }, Home: "/home/u", ReadFile: l.read, OpenFile: l.open,
 		LookupEnv: func(string) (string, bool) { return "", false }, GOOS: "linux",
 		RunCLI: func(context.Context, string, string, string) (string, error) {
 			t.Error("the CLI fallback ran")
@@ -86,6 +94,7 @@ func nonShareableConfig(t *testing.T, files map[string]string, client Doer) Conf
 	return Config{
 		HTTP: client, Now: func() time.Time { return testNow }, Home: "/home/u",
 		ReadFile: login{files: files}.read,
+		OpenFile: login{files: files}.open,
 		LookupEnv: func(name string) (string, bool) {
 			switch name {
 			case "CLAUDE_CONFIG_DIR":
@@ -274,6 +283,7 @@ func TestMissingLoginNeverCallsTheAPI(t *testing.T) {
 				return nil, errors.New("unexpected")
 			}))
 			cfg.ReadFile = login{files: tt.files}.read
+			cfg.OpenFile = login{files: tt.files}.open
 			_, err := Measure(t.Context(), cfg)
 			if quota.KindOf(err) != tt.kind || strings.Contains(err.Error(), secretToken) {
 				t.Fatalf("err = %v, want kind %s", err, tt.kind)
@@ -326,7 +336,9 @@ func TestExpiredTokenWithFailingCLIIsTokenExpired(t *testing.T) {
 				t.Error("API called with a token known to be expired")
 				return nil, errors.New("unexpected")
 			}))
-			cfg.ReadFile = login{files: map[string]string{"/home/u/.claude/.credentials.json": credentialFile(secretToken, testNow.Add(-time.Hour))}}.read
+			files := map[string]string{"/home/u/.claude/.credentials.json": credentialFile(secretToken, testNow.Add(-time.Hour))}
+			cfg.ReadFile = login{files: files}.read
+			cfg.OpenFile = login{files: files}.open
 			calls := 0
 			cfg.RunCLI = func(ctx context.Context, binary, dir, configDir string) (string, error) {
 				calls++
@@ -404,10 +416,12 @@ func TestKeychainReadOnlyOnDarwin(t *testing.T) {
 		return respond(200, `{"five_hour":{"utilization":1}}`, nil), nil
 	})
 	cfg := testConfig(t, ok)
-	cfg.ReadFile = login{files: map[string]string{
+	files := map[string]string{
 		"/home/u/.claude.json":   `{"oauthAccount":{"accountUuid":"` + testIdentityUUID + `"}}`,
 		"/cfg/work/.claude.json": `{"oauthAccount":{"accountUuid":"` + testIdentityUUID + `"}}`,
-	}}.read
+	}
+	cfg.ReadFile = login{files: files}.read
+	cfg.OpenFile = login{files: files}.open
 	cfg.Keychain = keychain
 	if _, err := Measure(t.Context(), cfg); quota.KindOf(err) != quota.ErrKindCredentials || len(services) != 0 {
 		t.Fatalf("keychain read off darwin: err=%v services=%v", err, services)
@@ -462,7 +476,9 @@ func TestAccountFingerprint(t *testing.T) {
 	if got := AccountFP(cfg); got != want {
 		t.Fatalf("fingerprint %q, want %q", got, want)
 	}
-	cfg.ReadFile = login{files: map[string]string{"/home/u/.claude.json": `{"oauthAccount":{}}`}}.read
+	files := map[string]string{"/home/u/.claude.json": `{"oauthAccount":{}}`}
+	cfg.ReadFile = login{files: files}.read
+	cfg.OpenFile = login{files: files}.open
 	if got := AccountFP(cfg); got != "" {
 		t.Fatalf("unrecorded account fingerprint %q", got)
 	}
