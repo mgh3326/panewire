@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -220,7 +221,33 @@ func nodePruneKeptReason(ctx context.Context, git relayCommandRunner, commonDir 
 	if !nodePruneHeadReachable(ctx, git, commonDir, reg.admin) {
 		return nodePruneKeptHeadUnreachable
 	}
+	// The admin index is the only record of paths staged but never committed.
+	// Removing the registration deletes it, so the row stays: git-refused is the
+	// closed reason for a removal that would lose work (as for submodules).
+	if staged, err := nodePruneStagedChanges(ctx, git, commonDir, reg.admin); err != nil || staged {
+		return nodePruneKeptGitRefused
+	}
 	return ""
+}
+
+// nodePruneStagedChanges reports whether a registration's admin index records
+// changes its HEAD commit lacks. A missing index records nothing. An error
+// reading the state counts as staged: the row is kept, not pruned blind.
+func nodePruneStagedChanges(ctx context.Context, git relayCommandRunner, commonDir, admin string) (bool, error) {
+	if _, err := os.Lstat(filepath.Join(admin, "index")); errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	_, err := git(ctx, "--no-optional-locks", "--git-dir="+admin, "--work-tree="+filepath.Dir(commonDir), "diff-index", "--cached", "--quiet", "HEAD")
+	if err == nil {
+		return false, nil
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return true, nil
+	}
+	return false, err
 }
 
 // nodePruneMissing classifies a registration's working-tree path: missing (the
@@ -288,6 +315,11 @@ func (client *HubClient) nodeWorktreePrune(ctx context.Context, args nodeWorktre
 	commonDir, err := nodeGitCommonDir(ctx, git, args.Common)
 	if err != nil {
 		return nodeWorktreePruneOutcome{Outcome: nodeOutcomeGitFailed}, ""
+	}
+	// The registrations live in <commonDir>/worktrees: a symlink there that leads
+	// out of the root would make foreign registrations candidates.
+	if !nodePathWithin(workRoot, filepath.Join(commonDir, "worktrees")) {
+		return nodeWorktreePruneOutcome{Outcome: nodeRemoveOutsideWorkRoot}, ""
 	}
 	// The git directory itself may be a symlink out of the root (a .git link in
 	// a clone under the root): the registrations it names are not ours to prune.

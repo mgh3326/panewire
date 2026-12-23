@@ -613,3 +613,75 @@ func TestNodeWorktreePruneDeadlineIsNotAnAnswer(t *testing.T) {
 		})
 	}
 }
+
+// A symlinked <common>/worktrees that leads out of the root makes foreign
+// registrations candidates: the clone is refused, and nothing outside is touched.
+func TestNodeWorktreePruneRefusesSymlinkedWorktreesDirOutsideRoot(t *testing.T) {
+	fixture := newNodeWorktreeFixture(t)
+	fixture.cloneRepo(t)
+	client := fixture.client()
+	foreign := filepath.Join(fixture.root, "foreign")
+	nodeGit(t, fixture.root, "clone", "-q", fixture.origin, foreign)
+	outside := filepath.Join(fixture.root, "foreign-wt")
+	// Detached at a commit the in-root clone also holds, so the reachability
+	// check cannot keep it: only the symlink guard stands between it and removal.
+	nodeGit(t, foreign, "worktree", "add", "-q", "--detach", outside, "main")
+	if err := os.RemoveAll(outside); err != nil {
+		t.Fatal(err)
+	}
+	foreignAdmin := filepath.Join(foreign, ".git", "worktrees", "foreign-wt")
+	ageAdmin(t, foreignAdmin, pruneAged())
+	inRoot := filepath.Join(fixture.clone, ".git", "worktrees")
+	if err := os.RemoveAll(inRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(foreign, ".git", "worktrees"), inRoot); err != nil {
+		t.Fatal(err)
+	}
+	result, code := nodeRun(t, client, nodeCommandWorktreePrune, pruneArgs(fixture.clone, 86400, false))
+	if code != "" || result["outcome"] != nodeRemoveOutsideWorkRoot {
+		t.Fatalf("outcome=%v code=%q, want outside-work-root", result["outcome"], code)
+	}
+	if _, err := os.Stat(foreignAdmin); err != nil {
+		t.Fatalf("registration reached through the symlink was removed: %v", err)
+	}
+}
+
+// A registration whose admin index stages changes its HEAD lacks is kept: the
+// removal deletes the index, the only record of those staged paths. A clean
+// registration in the same run is still pruned.
+func TestNodeWorktreePruneKeepsRegistrationWithStagedChanges(t *testing.T) {
+	fixture := newNodeWorktreeFixture(t)
+	fixture.cloneRepo(t)
+	client := fixture.client()
+	staged, _ := fixture.addWorktree(t, "staged")
+	if err := os.WriteFile(filepath.Join(staged, "staged.txt"), []byte("work\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	nodeGit(t, staged, "add", "staged.txt")
+	clean, _ := fixture.addWorktree(t, "clean")
+	for _, dir := range []string{staged, clean} {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
+		ageAdmin(t, pruneAdminDir(t, fixture, dir), pruneAged())
+	}
+	for _, dryRun := range []bool{true, false} {
+		result, code := nodeRun(t, client, nodeCommandWorktreePrune, pruneArgs(fixture.clone, 86400, dryRun))
+		if code != "" {
+			t.Fatalf("code=%q", code)
+		}
+		if kept := keptReasons(t, result); kept[staged] != nodePruneKeptGitRefused {
+			t.Fatalf("dry_run=%v kept=%v, want git-refused for the staged registration", dryRun, kept)
+		}
+		if dryRun {
+			continue
+		}
+		if got := prunedPaths(t, result); len(got) != 1 || got[0] != clean {
+			t.Fatalf("pruned=%v, want only the clean registration", got)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(pruneAdminDir(t, fixture, staged), "index")); err != nil {
+		t.Fatalf("staged registration's index was removed: %v", err)
+	}
+}
