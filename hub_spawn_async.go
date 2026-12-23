@@ -1014,11 +1014,22 @@ func (h *HubServer) executeSpawnTask(parent context.Context, task hubSpawnTask) 
 		}
 		rc, text := fleet.ErrorCode(err), err.Error()
 		reason := spawnParkReasonFor(rc, text, candidates)
-		wakeRefused := rc == 81 && strings.HasPrefix(text, "wake target did not accept spawn")
-		if errors.Is(err, fleet.ErrQuotaUnreadSeats) || (reason != "" || wakeRefused) && !quotaUnreadNextCheck(task, now).IsZero() {
+		unread := errors.Is(err, fleet.ErrQuotaUnreadSeats)
+		if !quotaUnreadNextCheck(task, now).IsZero() {
+			if rc == 81 && strings.HasPrefix(text, "wake target did not accept spawn") {
+				reason = spawnParkReasonOfRefusals(candidates)
+				unread = true
+			} else if reason != "" {
+				unread = true
+			}
+		}
+		if !unread || slices.Contains(parkreason.Split(reason), spawnParkQuotaUnread) {
+			return reason
+		}
+		if reason == "" {
 			return spawnParkQuotaUnread
 		}
-		return reason
+		return reason + "," + spawnParkQuotaUnread
 	}
 	app.Parks = func(err error) bool { return parkReason(err) != "" }
 	wakeBefore := h.spawnWakeSnapshot()
@@ -1682,6 +1693,13 @@ func (t *directSpawnTransport) nextHostAfterRefusal(ctx context.Context, node hu
 	} else if quotaUnreadOK {
 		exclusion.Reason = quotaUnreadReason
 		exclusion.Account = t.task.PlacedAccountKey
+		if exclusion.Account == "" && t.task.Status == "deadline_exceeded" {
+			// The deadline write clears in-flight occupancy. The saved
+			// placement still identifies the account of this binding.
+			if choice, ok := t.savedPlacementChoice(ctx, node.Machine, exclusion.Profile); ok {
+				exclusion.Account = choice.AccountKey
+			}
+		}
 		exclusion.ExpiresMS = t.h.now().Add(t.h.hostRefusalBackoff()).UnixMilli()
 		reason = quotaUnreadReason + ": " + unread
 	} else if spawnRefusalTriesNextHost(reason) {

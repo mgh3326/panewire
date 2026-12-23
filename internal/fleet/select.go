@@ -1311,7 +1311,7 @@ func (a *App) selectFor(ctx context.Context, s Spawn, req selReq) (*selPlan, err
 		}
 		selection, err := a.selectionRefused(ctx, s, req, p)
 		if pres.quotaUnread && err != nil && !errors.Is(err, ErrQuotaRefreshPending) {
-			return selection, ErrQuotaUnreadSeats
+			return selection, fmt.Errorf("%w: %w", ErrQuotaUnreadSeats, err)
 		}
 		return selection, err
 	}

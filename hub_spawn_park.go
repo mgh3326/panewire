@@ -6,6 +6,7 @@ import (
 	"errors"
 	"maps"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"time"
 
@@ -269,6 +270,7 @@ func parkCodeOfRefusal(code string) string {
 // parked. With no named refusal the request has no candidate to wait for.
 func spawnParkReasonOfRefusals(tried []fleet.PlacementCandidateRecord) string {
 	named := make([]string, len(spawnParkRefusalCodes))
+candidates:
 	for _, candidate := range tried {
 		if candidate.Outcome == "chosen" {
 			continue
@@ -278,9 +280,6 @@ func spawnParkReasonOfRefusals(tried []fleet.PlacementCandidateRecord) string {
 			return ""
 		}
 		for i, row := range spawnParkRefusalCodes {
-			if named[i] != "" {
-				continue
-			}
 			for _, prefix := range row.prefixes {
 				if !strings.HasPrefix(code, prefix) {
 					continue
@@ -291,16 +290,15 @@ func spawnParkReasonOfRefusals(tried []fleet.PlacementCandidateRecord) string {
 						continue
 					}
 				}
-				named[i] = mapped
-				break
+				if named[i] == "" {
+					named[i] = mapped
+				}
+				continue candidates
 			}
 		}
 	}
 	var reasons []string
 	for _, reason := range named {
-		if reason == spawnParkQuotaUnread {
-			return reason
-		}
 		if reason != "" {
 			reasons = append(reasons, reason)
 		}
@@ -342,10 +340,13 @@ func spawnParked(task hubSpawnTask, now time.Time) bool {
 func (h *HubServer) parkSpawnTask(ctx context.Context, task hubSpawnTask, reason, detail string, tried []hubSpawnTried, before map[string]uint64) (bool, error) {
 	now := h.now().UTC()
 	next := now.Add(h.spawnParkRecheck())
-	if reason == spawnParkQuotaUnread {
-		next = quotaUnreadNextCheck(task, now)
-		if next.IsZero() {
-			next = now
+	if slices.Contains(parkreason.Split(reason), spawnParkQuotaUnread) {
+		unread := quotaUnreadNextCheck(task, now)
+		if unread.IsZero() {
+			unread = now
+		}
+		if reason == spawnParkQuotaUnread || unread.Before(next) {
+			next = unread
 		}
 	}
 	next = spawnParkUntil(task, next)

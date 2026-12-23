@@ -383,3 +383,53 @@ func TestQuotaUnreadMixedWithFull_T10090(t *testing.T) {
 		})
 	}
 }
+
+func TestQuotaUnreadSettlesDeadlineExceeded_T10090(t *testing.T) {
+	f := newQuotaFullFixture(t, quotaFullRequest())
+	bound := quotaUnreadBind(t, f.h, f.stored(t), 10100, "machine-a", "sonnet", quotaUnreadA)
+	if err := f.h.notePlacementTrace(bound, fleet.PlacementTrace{Chosen: "machine-a", Profile: "sonnet", AccountKey: quotaUnreadA}, ""); err != nil {
+		t.Fatal(err)
+	}
+	sent := sentSpawnFixture(t, f.h.inbox.store, bound)
+	*f.clock = sent.Deadline.Add(time.Second)
+	if !f.h.finishSpawnOutcome(sent, hubSpawnOutcome{RC: 124, Stage: "landing", Reason: "timeout"}) {
+		t.Fatal("could not store the deadline outcome")
+	}
+	stale := f.stored(t)
+	if stale.Status != "deadline_exceeded" {
+		t.Fatalf("want deadline_exceeded before reprobe, got %s", stale.Status)
+	}
+	got := quotaUnreadDispatch(t, f.h, stale, f.conn, quotaUnreadAnswer(quotaUnreadStale))
+	if got.Status != "accepted" || got.Node != nil || got.Attempt != sent.Attempt || len(got.Exclusions) != 1 || got.Exclusions[0].Account != quotaUnreadA {
+		t.Fatalf("late unread refusal did not release the binding with its account: status=%s node=%+v exclusions=%+v", got.Status, got.Node, got.Exclusions)
+	}
+	quotaUnreadNoticeCount(t, f.h, sent, 0)
+}
+
+func TestQuotaUnreadParkStillWakesOnHostCapacity_T10090(t *testing.T) {
+	f := newQuotaFullFixture(t, quotaFullRequest())
+	if _, err := f.node(10101, quotaUnreadAnswer(quotaUnreadStale)); err != nil {
+		t.Fatal(err)
+	}
+	task := f.stored(t)
+	tried := []fleet.PlacementCandidateRecord{
+		{Host: "machine-a", Outcome: "skipped", Reason: "hub_quota_unread"},
+		{Host: "machine-b", Outcome: "skipped", Reason: "task_slots_full"},
+	}
+	reason := spawnParkReasonFor(80, "no remote candidate completed", tried)
+	if !strings.Contains(reason, "quota_unread") || !strings.Contains(reason, spawnParkHostFull) || strings.Contains(reason, "quota_unread,quota") {
+		t.Errorf("park reason should name the unread quota and host capacity: %q", reason)
+	}
+	if !parkNow(t, f.h, task, reason) {
+		t.Fatal("park was not stored")
+	}
+	parked := f.stored(t)
+	if !parked.NextCheck.Before(time.UnixMilli(parked.Exclusions[0].ExpiresMS)) {
+		t.Errorf("normal recheck did not beat unread expiry: %v", parked.NextCheck)
+	}
+	f.h.noteSpawnWake(spawnParkHostFull)
+	f.h.wakeParkedSpawns(t.Context(), true)
+	if !scannedSpawn(t, f.h, task.Request.RequestID, *f.clock) {
+		t.Error("freed host capacity did not wake the request")
+	}
+}

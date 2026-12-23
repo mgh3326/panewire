@@ -17,7 +17,7 @@ var ErrHubPlacementDeferred = errors.New("hub_placement_deferred")
 
 // ErrQuotaUnreadSeats means selection ran out of candidates after applying
 // this request's temporary quota unread exclusions.
-var ErrQuotaUnreadSeats = errors.New("quota_unread: no placement candidate accepted")
+var ErrQuotaUnreadSeats = errors.New("quota_unread")
 
 // ExecuteSubmission runs the existing placement and admission engine in the hub.
 // Only provider/node commands remain external; no launcher subprocess or SSH leg

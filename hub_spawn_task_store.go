@@ -1172,7 +1172,10 @@ type spawnUnbindPark struct {
 // unbindRefusedSpawnParked is unbindRefusedSpawn with an optional park; nil
 // keeps the back-off.
 func (s *laneInboxStore) unbindRefusedSpawnParked(parent context.Context, task hubSpawnTask, exclusion hubSpawnExclusion, claimed *hubSpawnOutcome, park *spawnUnbindPark, now time.Time) (hubSpawnTask, error) {
-	if task.Node == nil || (task.Status != "dispatching" && task.Status != "reconciling") {
+	// A completed pre-claim quota unread result can arrive on a reprobe
+	// after the landing wait stored deadline_exceeded.
+	lateUnread := task.Status == "deadline_exceeded" && exclusion.Reason == quotaUnreadReason && claimed == nil
+	if task.Node == nil || (task.Status != "dispatching" && task.Status != "reconciling" && !lateUnread) {
 		return hubSpawnTask{}, errSpawnClaimed
 	}
 	exclusions := append(append([]hubSpawnExclusion(nil), task.Exclusions...), exclusion)

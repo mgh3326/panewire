@@ -476,6 +476,10 @@ their existing handling.
 | `fresh automatic shared quota unavailable for account` (with or without `; local refresh failed`), `shared quota observation unusable for account`, or `shared quota unavailable for account` | Saves a request-local exclusion for the account on the refusing host until the host refusal backoff ends. Without an account key, the exclusion covers the refused profile on that host. Placement resumes at once with the same request ID, job and attempt. |
 | No candidate left, including when some seats also refused with full quota | Parks as `quota_unread` until the earliest unread exclusion expires or the request reaches its own time limit. At the time limit the `given_up` outcome names the hosts and accounts that refused. |
 
+When placement also records another park reason, the request can wake on that
+reason's events. Its timer uses the earlier of the normal recheck and the
+unread exclusion expiry.
+
 The hub stores the reason and expiry with the request, and logs one WARN
 `hub spawn refused by node; trying next candidate` with the gate reason. The
 continuation sends no failure notice, counts no launch fault, cools no pool,
