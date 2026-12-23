@@ -1610,6 +1610,55 @@ running a git op on the clone, then delete the lock file.
 
 The refusal outcomes mirror mergewake's reap receipt reasons verbatim.
 
+### `worktree.prune`
+
+`args: {common, older_than_s, dry_run}` — all three required and non-null.
+`common` is an absolute path to a main checkout or to its git directory;
+`older_than_s` is an integer of at least `86400`; `dry_run` is a boolean. A
+clone outside the node's work root answers `outside-work-root`, checked on
+resolved paths, so a symlink that leads out of the root is refused too. A
+missing or non-git `common` answers `invalid_args`.
+
+The op removes stale registrations: a `<common>/worktrees/<name>` entry git
+still lists whose working-tree directory is gone. Only a registration whose
+path `Lstat`s as not-exist is considered. A path that exists is in neither
+list. A path that fails `Lstat` with any other error is kept as
+`path-unreadable`. A missing registration is kept, with the reason, when:
+
+| Reason | When |
+|---|---|
+| `locked` | its admin directory holds a `locked` file (an unreadable one counts as locked). |
+| `parent-missing` | the parent directory of its path is missing too, for example an unmounted disk. |
+| `too-young` | the newest mtime of its admin files `gitdir`, `HEAD`, `index` and `logs/HEAD` (those that exist) is younger than `older_than_s`. |
+| `age-unreadable` | one of those admin files cannot be stat'ed for a reason other than not-exist. |
+| `head-unreachable` | its HEAD commit is not reachable from any ref of the clone. An attached HEAD names a ref, so it is reachable when that ref exists. A HEAD that cannot be read or checked counts as unreachable. |
+| `path-unreadable` | `Lstat` of its path fails with an error other than not-exist. |
+| `git-refused` | `git worktree remove` refused it. The run goes on with the next registration. |
+
+Each removal is `git worktree remove <path>` on its own, never `--force` and
+never a blanket `git worktree prune`. The directory's absence is checked again
+immediately before each removal, so a directory that reappears since the
+listing is left alone. The op runs under the same per-clone lock as
+`worktree.prepare` and `worktree.remove` and answers `busy` (with
+`retry_after_s`) the same way. It touches no branch and no file outside
+`<common>/worktrees/<name>`.
+
+`dry_run: true` reports the same `pruned` list and changes nothing:
+`<common>/worktrees` stays byte-identical.
+
+Result on success:
+`{"outcome":"ok","pruned":[paths],"kept":[{"path","reason"}],"truncated":false}`.
+Both lists are always present, possibly empty. Other outcomes reuse the node's
+existing vocabulary: `busy`, `outside-work-root`, `git-failed` and `git_too_old`.
+The reply stays under `nodeCommandMaxResultBytes`; when a list is cut,
+`truncated` is `true`. Pruning continues past a cut, and every pruned path is
+still logged at info level. A run that the deadline ends before every
+registration is examined also reports `truncated: true`.
+
+Authorization: the `node.command:worktree.remove@<machine>` scope (or `@*`)
+authorizes `worktree.prune`, as `worktree.inspect` authorizes `worktree.list`.
+No other scope does.
+
 ### `quota.refresh`
 
 `args: {pool}` — `pool` matches `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`. A

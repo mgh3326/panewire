@@ -34,6 +34,7 @@ const (
 	nodeCommandWorktreeList    = "worktree.list"
 	nodeCommandWorktreePrepare = "worktree.prepare"
 	nodeCommandWorktreeRemove  = "worktree.remove"
+	nodeCommandWorktreePrune   = "worktree.prune"
 	nodeCommandQuotaRefresh    = "quota.refresh"
 
 	// nodeCommandMaxResultBytes keeps a reply under the hub's per-message read
@@ -79,7 +80,7 @@ var (
 func knownNodeCommandOp(op string) bool {
 	switch op {
 	case nodeCommandAgentsList, nodeCommandPaneClose, nodeCommandPaneCapture, nodeCommandPaneRead,
-		nodeCommandWorktreeInspect, nodeCommandWorktreeList, nodeCommandWorktreePrepare, nodeCommandWorktreeRemove,
+		nodeCommandWorktreeInspect, nodeCommandWorktreeList, nodeCommandWorktreePrepare, nodeCommandWorktreeRemove, nodeCommandWorktreePrune,
 		nodeCommandQuotaRefresh, nodeCommandJobDone, nodeCommandJobResult, nodeCommandJobMarkLost, nodeCommandPRStatus, nodeCommandJobClose, nodeCommandJobReap,
 		nodeCommandCheckoutPull, nodeCommandPaneSweep, nodeCommandPaneCloseOp, nodeCommandPaneCloseStatus, nodeCommandPaneCloseRelease,
 		nodeCommandCheckoutSweep, nodeCommandHandoverCheck, nodeCommandHandoverSnapshot, nodeCommandLadderClose, nodeCommandLadderFence, nodeCommandArtifactInstall, nodeCommandReleaseOrder:
@@ -268,6 +269,7 @@ var nodeCommandArgFields = map[string][]string{
 	nodeCommandWorktreeList:     {"common"},
 	nodeCommandWorktreePrepare:  {"origin", "mode", "branch", "sha", "fetch", "dir"},
 	nodeCommandWorktreeRemove:   {"cwd", "expect_head", "base", "regenerable"},
+	nodeCommandWorktreePrune:    {"common", "older_than_s", "dry_run"},
 	nodeCommandQuotaRefresh:     {"pool"},
 	nodeCommandPRStatus:         {"repo", "pr", "fresh"},
 	nodeCommandCheckoutPull:     {"checkout", "rev"},
@@ -654,6 +656,10 @@ func parseNodeCommandArgs(op string, raw json.RawMessage) (any, bool) {
 			return args, valid
 		}
 		return nil, false
+	case nodeCommandWorktreePrune:
+		var args nodeWorktreePruneArgs
+		valid := decodeNodeCommandStrict(raw, &args) && validNodeCommandPath(args.Common) && args.OlderThanS >= nodeWorktreePruneMinOlderThanS
+		return args, valid
 	case nodeCommandWorktreeRemove:
 		var args nodeWorktreeRemoveArgs
 		valid := decodeNodeCommandStrict(raw, &args) && validNodeCommandPath(args.Cwd) &&
@@ -772,6 +778,23 @@ func canonicalNodeCommandResult(op string, raw json.RawMessage) (json.RawMessage
 			nodeOutcomeCancelled:
 			valid = result.Worktree == nil && result.RetryAfterS == 0
 		}
+		target = result
+	case nodeCommandWorktreePrune:
+		// An ok reply carries the lists; every other outcome is the outcome alone.
+		var probe struct {
+			Outcome string `json:"outcome"`
+		}
+		if json.Unmarshal(raw, &probe) != nil {
+			break
+		}
+		if probe.Outcome == nodePruneOK {
+			var result nodeWorktreePruneResult
+			valid = decodeNodeCommandStrict(raw, &result) && validNodeWorktreePruneResult(result)
+			target = result
+			break
+		}
+		var result nodeWorktreePruneOutcome
+		valid = decodeNodeCommandStrict(raw, &result) && validNodeWorktreePruneOutcome(result)
 		target = result
 	case nodeCommandWorktreeRemove:
 		var result nodeWorktreeRemoveResult
@@ -1251,6 +1274,8 @@ func (client *HubClient) runNodeCommand(ctx context.Context, op string, raw json
 		return client.nodeWorktreePrepare(ctx, args)
 	case nodeWorktreeRemoveArgs:
 		return client.nodeWorktreeRemove(ctx, args)
+	case nodeWorktreePruneArgs:
+		return client.nodeWorktreePrune(ctx, args)
 	case nodeQuotaRefreshArgs:
 		return client.nodeQuotaRefresh(ctx, args)
 	case nodePRStatusArgs:

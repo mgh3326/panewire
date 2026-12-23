@@ -485,6 +485,10 @@ func (h *HubServer) authorizeNodeCommand(request *http.Request, op, machine stri
 	if op == nodeCommandWorktreeList || op == nodeCommandJobResult {
 		op = nodeCommandWorktreeInspect
 	}
+	if op == nodeCommandWorktreePrune {
+		// worktree.prune is authorized by the worktree.remove scope alone.
+		op = nodeCommandWorktreeRemove
+	}
 	return h.authorize(request, hubScopeNodeCommand+op, machine)
 }
 
