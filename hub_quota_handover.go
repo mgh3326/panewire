@@ -43,8 +43,8 @@ const quotaHandoverRevivedAuthorRefusal = "author_completed_revived"
 // lock for the whole call, so overlapping deliveries of one announcement are
 // serialized: the second finds the first's row or refusal (hk 5780 review).
 //
-// A connected node without the capabilities or sequence to fence the hand-over
-// gets a refusal and an owner decision. A disconnected node keeps the stop.
+// A live author on a connected node without the capabilities or sequence to
+// fence the hand-over gets a refusal. A disconnected node keeps the stop.
 func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine string, event hubJobEventPayload, holder hubSpawnTask, prior fleet.Spawn) quotaStopOutcome {
 	const role = "implementer"
 	if h.spawnGrantDrain || h.spawnRollbackDrain || h.inbox.store.spawnFrozen {
@@ -66,18 +66,6 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 		missing = append(missing, "stop_seq_unfenced")
 	}
 	exhaustion := poolExhaustion{Cause: poolCauseQuotaStop, StopSeq: stopSeq, StopEvent: event.EventID}
-	if len(missing) != 0 {
-		exhaustion.StopEvent = quotaCapabilityStopEventID(event)
-		if pool, _ := quotaStopReasonFields(event.Reason); spawnargs.ValuePattern.MatchString(pool) {
-			exhaustion.Pool = pool
-		}
-		why := quotaHandoverCapabilityRefusal + strings.Join(missing, ", ")
-		result := h.refuseAnnouncedHandover(ctx, exhaustion, holder, role, why)
-		if result.acted() || result.why == handedOverStopWhy {
-			return quotaStopSettled
-		}
-		return quotaStopRetry
-	}
 	app, err := h.newSpawnApp(io.Discard, io.Discard)
 	if err != nil {
 		return quotaStopRetry
@@ -92,6 +80,20 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 	state, _ := record["state"].(string)
 	pool, _ := record["pool"].(string)
 	completed := state == "completed"
+	// A completed author can only get a decision. The close capabilities and
+	// fence are required for the live hand-over, not for that decision.
+	if !completed && len(missing) != 0 {
+		exhaustion.StopEvent = quotaCapabilityStopEventID(event)
+		if pool, _ := quotaStopReasonFields(event.Reason); spawnargs.ValuePattern.MatchString(pool) {
+			exhaustion.Pool = pool
+		}
+		why := quotaHandoverCapabilityRefusal + strings.Join(missing, ", ")
+		result := h.refuseAnnouncedHandover(ctx, exhaustion, holder, role, why)
+		if result.acted() || result.why == handedOverStopWhy {
+			return quotaStopSettled
+		}
+		return quotaStopRetry
+	}
 	if !exists || (state != "claimed" && state != "spawned" && !completed) || !spawnargs.ValuePattern.MatchString(pool) {
 		// The record is no longer live: nothing is left to hand over.
 		h.logger.Info("quota-stop hand-over skipped", "job", event.JobID, "node", machine, "reason", "job_record", "state", state)

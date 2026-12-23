@@ -186,6 +186,9 @@ func TestAnnouncedRevivedAuthorActiveTask(t *testing.T) {
 			seedRevivedAuthor(t, f)
 			event := stopEvent(f.job, "revived-stop")
 			event.OwnerLane = "wrong-lane"
+			if state == "reviewing" {
+				event.Reason = strings.TrimSuffix(event.Reason, " seq=7")
+			}
 			deliverRevivedAuthorStop(t, f, event, taskRead, "00002-job.spawned.json", 1)
 			assertRevivedAuthorOutcome(t, f, event.EventID)
 			deliverRevivedAuthorStop(t, f, event, nil, "", 1)
@@ -254,7 +257,9 @@ func testRevivedAuthorSilentTask(t *testing.T, state, bound string) {
 	f := revivedAuthorFixture(t, filepath.Join(t.TempDir(), "inbox.sqlite3"), hk)
 	connectRevivedAuthorNode(t, f, map[string]any{"state": "completed", "pool": "claude", "task_id": "43"})
 	seedRevivedAuthor(t, f)
-	deliverRevivedAuthorStop(t, f, stopEvent(f.job, "stop"), nil, "", 1)
+	event := stopEvent(f.job, "stop")
+	event.Reason = strings.TrimSuffix(event.Reason, " seq=7")
+	deliverRevivedAuthorStop(t, f, event, nil, "", 1)
 	if len(read) != 1 {
 		t.Fatal("the hub did not read the task before settling")
 	}
