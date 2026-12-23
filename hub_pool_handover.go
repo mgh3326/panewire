@@ -323,9 +323,9 @@ func (h *HubServer) stopHandedOverFailed(ctx context.Context, job string, exhaus
 			continue
 		}
 		if row.Data.Kind == poolActionKindRefusal {
-			// savedStopOutcome matches capability refusals by event identity.
-			// They carry no evidence that a hand-over was tried for this attempt.
-			if strings.HasPrefix(handover.Reason, quotaHandoverCapabilityRefusal) {
+			// These owner decisions are scoped to the announcement. They
+			// carry no evidence that a hand-over was tried for this attempt.
+			if eventScopedQuotaRefusal(handover.Reason) {
 				continue
 			}
 			// Refusal rows written before hk 7367 did not carry account, reset
@@ -398,6 +398,10 @@ func poolStopNoticeID(job, stopEvent string) string {
 	return "pool-exhausted:" + job + ":" + hex.EncodeToString(sum[:8])
 }
 
+func eventScopedQuotaRefusal(why string) bool {
+	return why == quotaHandoverRevivedAuthorRefusal || strings.HasPrefix(why, quotaHandoverCapabilityRefusal)
+}
+
 // refuseAnnouncedHandover is the refusal of a hand-over: the owner's one
 // decision. For an announced stop (exhaustion.StopEvent) the refusal is first
 // stored as a final row keyed by that event, so a resend finds it even when the
@@ -405,7 +409,7 @@ func poolStopNoticeID(job, stopEvent string) string {
 // idempotently until it is owned.
 func (h *HubServer) refuseAnnouncedHandover(ctx context.Context, exhaustion poolExhaustion, task hubSpawnTask, role, why string) poolJobResult {
 	if exhaustion.StopEvent != "" {
-		if !strings.HasPrefix(why, quotaHandoverCapabilityRefusal) {
+		if !eventScopedQuotaRefusal(why) {
 			if failed, err := h.stopHandedOverFailed(ctx, task.Job, exhaustion); err != nil {
 				return poolJobSkip(role, "store_unavailable")
 			} else if failed {
@@ -446,16 +450,24 @@ func poolNoticeOwner(task hubSpawnTask) string {
 func (h *HubServer) notifyPoolExhaustedAs(ctx context.Context, exhaustion poolExhaustion, task hubSpawnTask, role, why, eventID string) poolJobResult {
 	event := hubJobEventPayload{EventID: eventID, Host: "hub", Epoch: 1}
 	var text string
-	if strings.HasPrefix(why, quotaHandoverCapabilityRefusal) {
+	if eventScopedQuotaRefusal(why) {
 		event.OwnerLane = task.Owner
 		event.quotaRefusalJob = task.Job
-		// The hub cannot verify the pane is still at the reported stop.
 		event.NotifyType = "decision"
-		text = "Quota stop reported for job " + task.Job
-		if exhaustion.Pool != "" {
-			text += " in pool " + exhaustion.Pool
+		if why == quotaHandoverRevivedAuthorRefusal {
+			text = "Job " + task.Job + " had reported READY and was working on findings when it stopped on the quota limit for pool " + exhaustion.Pool + "."
+			if !exhaustion.Reset.IsZero() {
+				text += " The pool resets at " + exhaustion.Reset.UTC().Format(time.RFC3339) + "."
+			}
+			text += " The hub started no successor. Start one from the pushed branch or wait for the reset."
+		} else {
+			// The hub cannot verify the pane is still at the reported stop.
+			text = "Quota stop reported for job " + task.Job
+			if exhaustion.Pool != "" {
+				text += " in pool " + exhaustion.Pool
+			}
+			text += ". Hand-over refused (" + why + "). Verify the job is still stopped before closing it."
 		}
-		text += ". Hand-over refused (" + why + "). Verify the job is still stopped before closing it."
 	} else {
 		event.OwnerLane = poolNoticeOwner(task)
 		event.NotifyType = "info"
