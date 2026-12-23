@@ -108,6 +108,8 @@ jobs:
     needs: candidate
     # arm64 hosted runners were not assigned within 15 minutes (hk 9974); the darwin/arm64 binary is still built by the release job, but its tests do not run on arm64 here.
     runs-on: macos-26-intel
+    # A normal run takes 23 to 25 minutes (runs 51262702575, 51285746936); the limit ends a stalled runner (hk 10056).
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -138,6 +140,8 @@ jobs:
     name: macos-shard (${{ matrix.shard }})
     needs: candidate
     runs-on: macos-26-intel
+    # A normal shard takes 10 to 16 minutes and go test stops at 15m; the limit ends a stalled runner (hk 10056).
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:

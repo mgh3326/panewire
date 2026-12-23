@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -247,5 +248,108 @@ func TestDeployMacOSShardsDeployOkScriptMutantFails(t *testing.T) {
 	}
 	if err := checkDeployMacOSShards([]byte(mutant)); err == nil {
 		t.Fatal("dropping MACOS_SHARD_RESULT from deploy-ok went undetected")
+	}
+}
+
+// macOSJobTimeoutLimit is the most minutes a macOS job of deploy.yml may run
+// before GitHub ends it (hk 10056). Without timeout-minutes GitHub applies its
+// six hour default, so one stalled runner holds the repository's deploy queue.
+const macOSJobTimeoutLimit = 60
+
+// checkDeployMacOSTimeouts verifies that every macOS job of deploy.yml sets a
+// timeout-minutes of at most macOSJobTimeoutLimit, and that the macos-shard
+// limit is longer than the go test -timeout its GOFLAGS sets, so go test ends
+// a hung shard before the job does.
+func checkDeployMacOSTimeouts(raw []byte) error {
+	var w struct {
+		Jobs map[string]struct {
+			RunsOn         string `yaml:"runs-on"`
+			TimeoutMinutes *int   `yaml:"timeout-minutes"`
+			Steps          []struct {
+				Env map[string]string `yaml:"env"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(raw, &w); err != nil {
+		return err
+	}
+	macOSJobs := 0
+	for name, job := range w.Jobs {
+		if !strings.Contains(job.RunsOn, "macos") {
+			continue
+		}
+		macOSJobs++
+		if job.TimeoutMinutes == nil {
+			return fmt.Errorf("macOS job %s has no timeout-minutes", name)
+		}
+		if *job.TimeoutMinutes > macOSJobTimeoutLimit {
+			return fmt.Errorf("macOS job %s allows %d minutes, over %d", name, *job.TimeoutMinutes, macOSJobTimeoutLimit)
+		}
+	}
+	if macOSJobs == 0 {
+		return errors.New("deploy.yml has no macOS job")
+	}
+
+	shard := w.Jobs["macos-shard"]
+	if shard.TimeoutMinutes == nil {
+		return errors.New("macos-shard has no timeout-minutes")
+	}
+	goTestLimit := ""
+	for _, step := range shard.Steps {
+		if flags, ok := step.Env["GOFLAGS"]; ok {
+			goTestLimit = flags
+		}
+	}
+	match := regexp.MustCompile(`-timeout=(\S+)`).FindStringSubmatch(goTestLimit)
+	if match == nil {
+		return errors.New("macos-shard sets no go test -timeout in GOFLAGS")
+	}
+	goTest, err := time.ParseDuration(match[1])
+	if err != nil {
+		return fmt.Errorf("macos-shard go test -timeout %q: %w", match[1], err)
+	}
+	if time.Duration(*shard.TimeoutMinutes)*time.Minute <= goTest {
+		return fmt.Errorf("macos-shard allows %d minutes, not longer than its go test -timeout %s", *shard.TimeoutMinutes, goTest)
+	}
+	return nil
+}
+
+// TestDeployMacOSTimeoutsAreSet pins that every macOS job of deploy.yml has a
+// timeout-minutes no longer than 60, and that the shard limit outlasts its
+// 15 minute go test limit (hk 10056).
+func TestDeployMacOSTimeoutsAreSet(t *testing.T) {
+	raw, err := os.ReadFile(".github/workflows/deploy.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDeployMacOSTimeouts(raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDeployMacOSTimeoutsMutantsFail proves each limit is load bearing:
+// removing either line, raising the macOS limit over 60, or setting the shard
+// limit no longer than its go test limit turns the check RED.
+func TestDeployMacOSTimeoutsMutantsFail(t *testing.T) {
+	raw, err := os.ReadFile(".github/workflows/deploy.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDeployMacOSTimeouts(raw); err != nil {
+		t.Fatalf("unmutated deploy.yml is invalid: %v", err)
+	}
+	for _, tc := range []struct{ name, old, new string }{
+		{"macos timeout-minutes line removed", "    timeout-minutes: 60\n", ""},
+		{"macos-shard timeout-minutes line removed", "    timeout-minutes: 40\n", ""},
+		{"macos limit over 60", "timeout-minutes: 60\n", "timeout-minutes: 61\n"},
+		{"shard limit equal to its go test limit", "timeout-minutes: 40\n", "timeout-minutes: 15\n"},
+	} {
+		mutant := strings.Replace(string(raw), tc.old, tc.new, 1)
+		if mutant == string(raw) {
+			t.Fatalf("%s: mutant did not apply", tc.name)
+		}
+		if err := checkDeployMacOSTimeouts([]byte(mutant)); err == nil {
+			t.Errorf("%s went undetected", tc.name)
+		}
 	}
 }

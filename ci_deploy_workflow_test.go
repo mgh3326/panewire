@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -315,6 +317,80 @@ func TestDeployWorkflowForkPullRequestMutantFails(t *testing.T) {
 	}
 	if err := deployShape([]byte(mutant)); err == nil {
 		t.Fatal("a deploy that accepts a pull_request-triggered run went undetected")
+	}
+}
+
+// TestDeployOkIsNotSuccessWhenAMacOSJobEndsCancelledOrFailed proves that the
+// deploy-ok status is not success when a macOS job ends by its time limit,
+// which GitHub reports as cancelled or failure (hk 10056). It reads the
+// result wiring from deploy.yml, then runs the post step with a stub gh that
+// records the posted state.
+func TestDeployOkIsNotSuccessWhenAMacOSJobEndsCancelledOrFailed(t *testing.T) {
+	var w deployWorkflow
+	if err := yaml.Unmarshal(readDeployWorkflow(t), &w); err != nil {
+		t.Fatal(err)
+	}
+	deployOk := w.Jobs["deploy-ok"]
+	for _, job := range []string{"macos", "macos-shard"} {
+		if !slices.Contains(deployOk.Needs, job) {
+			t.Fatalf("deploy-ok does not wait for %s", job)
+		}
+	}
+	var post string
+	for _, step := range deployOk.Steps {
+		if strings.Contains(step.Run, "context=deploy-ok") {
+			post = step.Run
+			if step.Env["MACOS_RESULT"] != "${{ needs.macos.result }}" || step.Env["MACOS_SHARD_RESULT"] != "${{ needs.macos-shard.result }}" {
+				t.Fatalf("deploy-ok post step does not read the macOS job results: %v", step.Env)
+			}
+		}
+	}
+	if post == "" {
+		t.Fatal("no step posts the deploy-ok commit status")
+	}
+
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "gh-args")
+	stub := filepath.Join(dir, "gh")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > '"+argsFile+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, macos, shard string
+		wantSuccess        bool
+	}{
+		{"all green", "success", "success", true},
+		{"macos cancelled", "cancelled", "success", false},
+		{"macos-shard cancelled", "success", "cancelled", false},
+		{"macos failed", "failure", "success", false},
+		{"macos-shard failed", "success", "failure", false},
+	} {
+		cmd := exec.Command("bash", "-e", "-c", post)
+		cmd.Env = []string{
+			"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"GITHUB_STEP_SUMMARY=" + filepath.Join(dir, "summary"),
+			"GH_TOKEN=test", "REPO=owner/repo", "TARGET_SHA=" + strings.Repeat("a", 40),
+			"POLICY_REVISION=test", "ARTIFACT_DIGEST=test", "RUN_ID=1", "RUN_URL=https://example.invalid/run/1",
+			"RACE_RESULT=success", "RELEASE_RESULT=success", "POSTGRES_RESULT=success", "COMPAT_RESULT=success",
+			"MACOS_RESULT=" + tc.macos, "MACOS_SHARD_RESULT=" + tc.shard,
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: post step: %v\n%s", tc.name, err, out)
+		}
+		args, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := ""
+		for _, arg := range strings.Split(strings.TrimSpace(string(args)), "\n") {
+			if v, ok := strings.CutPrefix(arg, "state="); ok {
+				state = v
+			}
+		}
+		t.Logf("%s: posted state %q", tc.name, state)
+		if (state == "success") != tc.wantSuccess {
+			t.Errorf("%s: posted state %q, want success=%t", tc.name, state, tc.wantSuccess)
+		}
 	}
 }
 
