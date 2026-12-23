@@ -30,6 +30,7 @@ leave the old code for a cleanup PR rather than copying its pattern.
 | Same, confined to an `os.Root` | `durable.ReplaceFileAtomicallyInRoot` | `internal/durable` |
 | No-clobber publish via `os.Link` | `durable.WriteSyncedTemporaryFile` + `durable.SyncDirectoryBestEffort` | `internal/durable` |
 | JSON HTTP response | `writeJSON(w, status, value)`; a pinned pre-encoded body: `writeJSONBytes` | `http_json.go` |
+| All output of a child process: stdout and stderr go to unlinked files, so a starved parent loses none | `cmdoutput.Run` | `internal/cmdoutput` |
 | UTF-8-safe cut | `textbound.PrefixWithin` / `SuffixWithin` / `RunePrefix` (root: `utf8PrefixWithin`, `utf8SuffixWithin`) | `internal/textbound` |
 | Bound text for a wire/record/display contract | the named variant | `text_bounds.go` |
 | Mode-0600 env/credential file | `loadMode0600Env` | `env_file.go` |

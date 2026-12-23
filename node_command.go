@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mgh3326/panewire/internal/cmdoutput"
 	"github.com/mgh3326/panewire/internal/fleet"
 	"github.com/mgh3326/panewire/internal/herdrpanes"
 	"github.com/mgh3326/panewire/internal/spawnargs"
@@ -884,13 +885,13 @@ func nodeGitCommand(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
+// defaultNodeCommandRunner and the other node git runners go through
+// cmdoutput.Run: everything git wrote before it exited is in the answer,
+// however long this process waited for CPU and whether or not a helper still
+// holds the descriptors. A short answer here can read as a clean worktree.
 func defaultNodeCommandRunner() relayCommandRunner {
 	return func(ctx context.Context, args ...string) ([]byte, error) {
-		cmd := nodeGitCommand(ctx, args...)
-		out, err := cmd.Output()
-		if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
-			return out, nil
-		}
+		out, _, err := cmdoutput.Run(nodeGitCommand(ctx, args...))
 		return out, err
 	}
 }
@@ -904,10 +905,7 @@ func defaultNodeGitStdinRunner() nodeGitStdinRunner {
 	return func(ctx context.Context, input string, args ...string) ([]byte, error) {
 		cmd := nodeGitCommand(ctx, args...)
 		cmd.Stdin = strings.NewReader(input)
-		out, err := cmd.Output()
-		if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
-			return out, nil
-		}
+		out, _, err := cmdoutput.Run(cmd)
 		return out, err
 	}
 }

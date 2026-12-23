@@ -1,7 +1,6 @@
 package panewire
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/mgh3326/panewire/internal/cmdoutput"
 )
 
 // worktree.inspect evidence (hk 9993): what mergewake's orphan-worktree pass
@@ -99,13 +100,8 @@ func defaultNodeEvidenceCommandRunner() relayCommandRunner {
 	return func(ctx context.Context, args ...string) ([]byte, error) {
 		cmd := nodeGitCommand(ctx, args...)
 		cmd.Env = append(cmd.Env, "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=")
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		out, err := cmd.Output()
-		if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
-			err = nil
-		}
-		if err == nil && nodeGitSkippedSomething(stderr.String()) {
+		out, stderr, err := cmdoutput.Run(cmd)
+		if err == nil && nodeGitSkippedSomething(string(stderr)) {
 			err = errNodeGitIncomplete
 		}
 		return out, err
