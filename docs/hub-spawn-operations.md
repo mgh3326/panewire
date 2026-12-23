@@ -480,6 +480,19 @@ When placement also records another park reason, the request can wake on that
 reason's events. Its timer uses the earlier of the normal recheck and the
 unread exclusion expiry.
 
+One placement pass uses one expiry: the earliest unread exclusion that was live
+when the pass began. The park reason and the next check both use it. If it has
+passed by the time the park is written, the next check is that moment, so the
+request is due at once. A pass that began with no live unread exclusion is
+unaffected.
+
+An unread refusal before the job claim also renews the attempt's deadline as it
+releases the binding, whether the row was `dispatching`, `reconciling` or
+`deadline_exceeded`. The new deadline is the time of the release plus the
+request's per-attempt wait, never later than `expires_at` and never earlier than
+the deadline already stored. The attempt number stays. At or past `expires_at`
+the request ends as above. No other refusal changes the deadline.
+
 The hub stores the reason and expiry with the request, and logs one WARN
 `hub spawn refused by node; trying next candidate` with the gate reason. The
 continuation sends no failure notice, counts no launch fault, cools no pool,

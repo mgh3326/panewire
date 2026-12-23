@@ -90,7 +90,7 @@ func TestNeedsPersonParkDeskNoticeIsOnceAcrossRestartAndSuppressesOwner_t7320(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	parked, err := h.parkSpawnTask(t.Context(), task, spawnParkBranchInUse, "checkout_refused:branch_in_use", []hubSpawnTried{{Host: "machine-a", Reason: "checkout_refused:branch_in_use"}}, h.spawnWakeSnapshot())
+	parked, err := h.parkSpawnTask(t.Context(), task, spawnParkBranchInUse, "checkout_refused:branch_in_use", []hubSpawnTried{{Host: "machine-a", Reason: "checkout_refused:branch_in_use"}}, h.spawnWakeSnapshot(), time.Time{})
 	if err != nil || !parked {
 		t.Fatal("needs-person park was refused")
 	}
@@ -229,7 +229,7 @@ func TestDeskNoticeCursorContinuesPastUnlistedSQLMatches_t7320(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ok, err := h.parkSpawnTask(t.Context(), task, "login_missing()", "", nil, h.spawnWakeSnapshot()); err != nil || !ok {
+		if ok, err := h.parkSpawnTask(t.Context(), task, "login_missing()", "", nil, h.spawnWakeSnapshot(), time.Time{}); err != nil || !ok {
 			t.Fatalf("park false-positive row %d: ok=%v err=%v", n, ok, err)
 		}
 	}
@@ -239,7 +239,7 @@ func TestDeskNoticeCursorContinuesPastUnlistedSQLMatches_t7320(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := h.parkSpawnTask(t.Context(), task, spawnParkBranchInUse, "", nil, h.spawnWakeSnapshot()); err != nil || !ok {
+	if ok, err := h.parkSpawnTask(t.Context(), task, spawnParkBranchInUse, "", nil, h.spawnWakeSnapshot(), time.Time{}); err != nil || !ok {
 		t.Fatalf("park needs-person row: ok=%v err=%v", ok, err)
 	}
 	clock = clock.Add(2 * time.Minute)

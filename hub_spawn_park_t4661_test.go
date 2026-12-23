@@ -56,7 +56,7 @@ func claimParkRequest(t *testing.T, h *HubServer, n int, now time.Time) hubSpawn
 
 func parkNow(t *testing.T, h *HubServer, task hubSpawnTask, reason string) bool {
 	t.Helper()
-	parked, err := h.parkSpawnTask(t.Context(), task, reason, "", nil, h.spawnWakeSnapshot())
+	parked, err := h.parkSpawnTask(t.Context(), task, reason, "", nil, h.spawnWakeSnapshot(), quotaUnreadNextCheck(task, h.now()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -517,10 +517,10 @@ func TestWakeDuringPlacementIsKeptForThePark_t4661(t *testing.T) {
 	h.noteSpawnWake(spawnParkHostFull, spawnParkLaunchBackoff)
 	h.noteSpawnWake(spawnParkQuota)
 	h.wakeParkedSpawns(t.Context(), true) // drained before the parks
-	if parked, err := h.parkSpawnTask(t.Context(), task, spawnParkHostFull, "", nil, before); err != nil || !parked {
+	if parked, err := h.parkSpawnTask(t.Context(), task, spawnParkHostFull, "", nil, before, time.Time{}); err != nil || !parked {
 		t.Fatal(parked, err)
 	}
-	if parked, err := h.parkSpawnTask(t.Context(), other, spawnParkPoolCap, "", nil, before); err != nil || !parked {
+	if parked, err := h.parkSpawnTask(t.Context(), other, spawnParkPoolCap, "", nil, before, time.Time{}); err != nil || !parked {
 		t.Fatal(parked, err)
 	}
 	h.spawnWakeMu.Lock()

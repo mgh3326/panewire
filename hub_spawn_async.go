@@ -956,7 +956,11 @@ func (h *HubServer) executeSpawnTask(parent context.Context, task hubSpawnTask) 
 	// selections (hk 5358).
 	now := h.now()
 	liveHostExclusions := liveExclusions(task.Exclusions, now)
-	if !quotaUnreadNextCheck(task, now).IsZero() {
+	// The pass's one unread value, the earliest expiry live as it began: the
+	// park reason and next check read it, so an exclusion that kept a seat out
+	// and lapses before the park write still counts (hk 10117).
+	unreadNext := quotaUnreadNextCheck(task, now)
+	if !unreadNext.IsZero() {
 		app.SpawnSeatExcluded = func(host, profile, account string) bool {
 			return quotaUnreadPlacementSeat(liveHostExclusions, h.now(), host, profile, account)
 		}
@@ -1009,13 +1013,15 @@ func (h *HubServer) executeSpawnTask(parent context.Context, task hubSpawnTask) 
 			return ""
 		}
 		now, candidates := h.now(), currentCandidates()
-		if spawnClaimedAnswer(task, err) || len(quotaFullExcluded(task, now, err, candidates)) != 0 {
+		// An unread seat of this pass is still to be tried, even if its
+		// exclusion has lapsed by now: full quota does not end the request.
+		if spawnClaimedAnswer(task, err) || unreadNext.IsZero() && len(quotaFullExcluded(task, now, err, candidates)) != 0 {
 			return ""
 		}
 		rc, text := fleet.ErrorCode(err), err.Error()
 		reason := spawnParkReasonFor(rc, text, candidates)
 		unread := errors.Is(err, fleet.ErrQuotaUnreadSeats)
-		if !quotaUnreadNextCheck(task, now).IsZero() {
+		if !unreadNext.IsZero() {
 			if rc == 81 && strings.HasPrefix(text, "wake target did not accept spawn") {
 				reason = spawnParkReasonOfRefusals(candidates)
 				unread = true
@@ -1068,7 +1074,7 @@ func (h *HubServer) executeSpawnTask(parent context.Context, task hubSpawnTask) 
 		// A recognised no-candidate refusal never ends the request: a
 		// failed or ambiguous park write leaves it accepted for the next
 		// pass to park again.
-		if _, parkErr := h.parkSpawnTask(parent, task, reason, spawnRefusalLine(err.Error()), spawnParkTried(currentCandidates(), err), wakeBefore); parkErr != nil {
+		if _, parkErr := h.parkSpawnTask(parent, task, reason, spawnRefusalLine(err.Error()), spawnParkTried(currentCandidates(), err), wakeBefore, unreadNext); parkErr != nil {
 			h.logger.Warn("hub spawn park not stored; retried next pass", "request_id", task.Request.RequestID, "reason", reason, "error", parkErr)
 		}
 		h.releasePlacementCount(task.Job)
