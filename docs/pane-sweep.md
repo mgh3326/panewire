@@ -137,7 +137,9 @@ apply when all of these hold, each proved on the same pass:
 Conditions 1, 2, 4 and 6 and the task state are checked first; the change list
 and origin are read only when those hold. The close is the ordinary one
 (ownership proof, screen saved, close, job record), with conditions 1, 4 and 6
-checked again under the close's lock. The hk task is not changed. The owner
+checked again with the job's events lock held through `herdr pane close`, so no
+join or re-prompt is written between that check and the close; a lock another
+writer holds keeps the pane as `job_changed`. The hk task is not changed. The owner
 lane gets the [completed-author notice](#close), which says
 `no PR recorded, completed 24h ago`. A `--keep` job, a replaced job, a
 reviewer, a consult, a binding moved to another job and a task with any change

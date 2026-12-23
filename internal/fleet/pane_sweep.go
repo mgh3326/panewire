@@ -1628,15 +1628,22 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	if reason := paneOwnershipProof(current, fresh); reason != "" {
 		return s.paneUnlistedHeld(ctx, a, current, task, swept, reason)
 	}
+	release, closeTimeout := func() {}, time.Duration(0)
 	if end.noPR {
-		if reason := s.paneSweepNoPRRecheck(ctx, a, current, task, end, fresh); reason != "" {
+		unlock, reason := s.paneSweepNoPRFence(ctx, tryCtx, a, current, task, end, fresh)
+		if reason != "" {
 			return paneSweepKept(reason)
 		}
+		defer unlock()
+		release, closeTimeout = unlock, paneSweepNoPRCloseTimeout
 	}
 	if !a.sameJobOwnerEpoch(current) {
 		return paneSweepKept("job_changed")
 	}
-	if err := a.must(ctx, "herdr", "pane", "close", j.Pane); err != nil {
+	closed := a.callWithTimeout(ctx, closeTimeout, "herdr", "pane", "close", j.Pane)
+	// The reap writes the ledger, so the events lock goes first.
+	release()
+	if check(closed, "herdr") != nil {
 		return paneSweepKept("close_failed")
 	}
 	s.reapSweptPaneHeld(ctx, a, current, current, task, end, session, haveSession, now)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -47,24 +48,37 @@ func (s *TaskPaneSweeper) paneSweepNoPRKeep(ctx context.Context, a *App, j Job, 
 	return ""
 }
 
-// paneSweepNoPRRecheck reads the job again just before a no-PR close, under the
-// close's lock, and proves again what can change after the decision: the age of
-// the newest completion, a join, a working pane and an open question. It
-// returns "" when the close may go ahead, else the keep reason.
-func (s *TaskPaneSweeper) paneSweepNoPRRecheck(ctx context.Context, a *App, j Job, task string, end paneSweepEnd, agents []Agent) string {
-	latest, err := a.job(j.ID)
+// paneSweepNoPRCloseTimeout bounds `herdr pane close` while the job's events
+// lock is held, under the five seconds `panewire emit` waits for that lock.
+const paneSweepNoPRCloseTimeout = 4 * time.Second
+
+// paneSweepNoPRFence takes the job's events lock, the one every ledger writer
+// takes, then reads the job again and proves what can change after the
+// decision: the age of the newest completion, a join, a working pane and an
+// open question. The caller closes the pane and then calls release, so no
+// join or re-prompt is written between this read and the close. It must release
+// before it writes the ledger. lockCtx is already canceled: the lock is tried
+// once, since the sweep never waits while it holds the node command lock. A
+// non-empty reason keeps the pane, and then nothing is held.
+func (s *TaskPaneSweeper) paneSweepNoPRFence(ctx, lockCtx context.Context, a *App, j Job, task string, end paneSweepEnd, agents []Agent) (release func(), reason string) {
+	unlock, err := a.ledger().LockEvents(lockCtx, j.ID)
 	if err != nil {
-		return "job_unreadable"
+		return nil, "job_changed"
 	}
-	if !s.closeStillEnded(ctx, j, latest, task, end, false) {
-		return "job_changed"
+	latest, err := a.job(j.ID)
+	switch now := a.Now(); {
+	case err != nil:
+		reason = "job_unreadable"
+	case !s.closeStillEnded(ctx, j, latest, task, end, false):
+		reason = "job_changed"
+	case !paneSweepNoPRAged(s.paneSweepEndAt(latest, now), now) || paneSweepJoined(latest) ||
+		!paneSweepNoPRPaneFree(a, latest, agents, now):
+		reason = "task_bound"
+	default:
+		return sync.OnceFunc(unlock), ""
 	}
-	now := a.Now()
-	if !paneSweepNoPRAged(s.paneSweepEndAt(latest, now), now) || paneSweepJoined(latest) ||
-		!paneSweepNoPRPaneFree(a, latest, agents, now) {
-		return "task_bound"
-	}
-	return ""
+	unlock()
+	return nil, reason
 }
 
 func paneSweepNoPRAged(endAt, now time.Time) bool { return now.Sub(endAt) >= paneSweepNoPRAge }

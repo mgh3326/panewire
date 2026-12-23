@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/jobowner"
 )
 
 // hk 10036: a completed author bound to its open task was kept for as long as
@@ -303,6 +305,73 @@ func TestPaneSweepKeepsACompletedAuthorThatChangesBeforeTheNoPRClose_hk10036(t *
 			})
 		}
 	}
+}
+
+// A join or a re-prompt is written under the job's events lock, not the end
+// lock. One that starts after the last re-check, as the pane close runs, must
+// not land before that close; the lock is free again afterwards, for the reap.
+func TestPaneSweepHoldsTheEventsLockAcrossTheNoPRClose_hk10036(t *testing.T) {
+	for _, kind := range []string{"job.joined", "job.reprompted"} {
+		t.Run(kind, func(t *testing.T) {
+			r := newHK10036(t, hk10036Options{})
+			base := r.f.runner.Do
+			var during error
+			var bound time.Duration
+			r.f.runner.Do = func(c Command) Result {
+				if c.Name == "herdr" && strings.HasPrefix(strings.Join(c.Args, " "), "pane close ") {
+					// The writer's own wait, long enough to try the lock.
+					ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+					defer cancel()
+					during, bound = r.f.a.event(ctx, "j", kind, map[string]any{}), c.Timeout
+				}
+				return base(c)
+			}
+			r.passAt(t, r.completedAt(t).Add(paneSweepNoPRAge))
+			r.wantClosed(t)
+			if during == nil || !strings.Contains(during.Error(), "events lock") {
+				t.Fatalf("%s written while the pane closed: %v", kind, during)
+			}
+			if bound != paneSweepNoPRCloseTimeout {
+				t.Fatalf("pane close timeout = %v, want %v", bound, paneSweepNoPRCloseTimeout)
+			}
+		})
+	}
+}
+
+// A writer that holds the events lock when the close comes keeps the pane; the
+// sweep does not wait for it, and the next pass closes.
+func TestPaneSweepKeepsTheNoPRPaneWhileAWriterHoldsTheEventsLock_hk10036(t *testing.T) {
+	r := newHK10036(t, hk10036Options{})
+	base := r.f.runner.Do
+	var release func()
+	held := false
+	r.f.runner.Do = func(c Command) Result {
+		call := c.Name + " " + strings.Join(c.Args, " ")
+		if release == nil && strings.HasPrefix(call, "herdr pane read ") {
+			unlock, ok, err := jobowner.TryLock(r.f.a.Jobs, "j")
+			if err != nil || !ok {
+				t.Fatalf("take the events lock: held=%t err=%v", ok, err)
+			}
+			release, held = unlock, true
+		}
+		if held && strings.HasPrefix(call, "herdr pane close ") {
+			// Release first: the reap writes the ledger and would wait for ever.
+			release()
+			held = false
+			t.Error("the pane was closed while a writer held the events lock")
+		}
+		return base(c)
+	}
+	at := r.completedAt(t).Add(paneSweepNoPRAge)
+	r.passAt(t, at)
+	if !held {
+		t.Fatal("the writer's hold did not last to the end of the pass")
+	}
+	r.wantKept(t, "job_changed")
+	release()
+	held = false
+	r.passAt(t, at.Add(5*time.Minute))
+	r.wantClosed(t)
 }
 
 // A hub-ordered pass with a longer age than a day has no deadline yet, so the
