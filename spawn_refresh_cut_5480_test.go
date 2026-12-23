@@ -46,7 +46,7 @@ func TestSpawnGivenUpAfterAParkNamesWhatTheParkedPassTried_5480(t *testing.T) {
 		{Host: "oci", Pool: "codex", Reason: "refresh_unavailable"},
 		{Host: "mac-dev", Pool: "claude", Reason: "quota exhausted window=7d cutoff=99"},
 	}
-	if _, err := hub.parkSpawnTask(t.Context(), task, spawnParkQuota, "placement refused", tried, hub.spawnWakeSnapshot()); err != nil {
+	if _, err := hub.parkSpawnTask(t.Context(), task, spawnParkQuota, "placement refused", tried, hub.spawnWakeSnapshot(), time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	parked, err := hub.inbox.store.spawnTask(t.Context(), request.RequestID)

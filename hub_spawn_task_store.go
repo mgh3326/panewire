@@ -1170,7 +1170,9 @@ type spawnUnbindPark struct {
 }
 
 // unbindRefusedSpawnParked is unbindRefusedSpawn with an optional park; nil
-// keeps the back-off.
+// keeps the back-off. A pre-claim quota unread refusal also renews the
+// attempt's deadline, so the wait already spent cannot end the attempt
+// (hk 10117); no other refusal moves it.
 func (s *laneInboxStore) unbindRefusedSpawnParked(parent context.Context, task hubSpawnTask, exclusion hubSpawnExclusion, claimed *hubSpawnOutcome, park *spawnUnbindPark, now time.Time) (hubSpawnTask, error) {
 	// A completed pre-claim quota unread result can arrive on a reprobe
 	// after the landing wait stored deadline_exceeded.
@@ -1214,6 +1216,11 @@ func (s *laneInboxStore) unbindRefusedSpawnParked(parent context.Context, task h
 	default:
 		parkReason, retryAt = spawnBackoffPark(s.spawnRetryAt(task, task.FailedAttempts+1, now))
 	}
+	// Zero leaves the stored deadline: it is never earlier than that.
+	renewed := int64(0)
+	if exclusion.Reason == quotaUnreadReason && claimed == nil {
+		renewed = spawnAttemptDeadline(now, task.Request.DeadlineSeconds, task.Expires).UnixMilli()
+	}
 	ctx, done := s.op(parent)
 	defer done()
 	tx, err := s.beginTx(ctx)
@@ -1221,7 +1228,7 @@ func (s *laneInboxStore) unbindRefusedSpawnParked(parent context.Context, task h
 		return hubSpawnTask{}, err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, s.q(`UPDATE spawn_operations SET park_reason_since_ms=CASE WHEN ?='' THEN 0 WHEN park_reason=? AND park_since_ms>0 THEN park_reason_since_ms WHEN park_since_ms=0 THEN `+s.dialect.castInt("?")+` ELSE `+s.dialect.castInt("?")+` END,node_id=NULL,node_payload='',bound_machine='',exclusive=0,status='accepted',exclusions=?,failed_attempts=failed_attempts+1,park_reason=?,next_check_ms=?,park_priority=CASE WHEN park_since_ms=0 THEN -1 ELSE park_priority END,park_priority_failures=CASE WHEN park_since_ms=0 THEN 0 ELSE park_priority_failures END,park_since_ms=CASE WHEN park_since_ms=0 AND ?<>'' THEN `+s.dialect.castInt("?")+` ELSE park_since_ms END,claimed_host=CASE WHEN ?='' THEN claimed_host ELSE ? END,result=CASE WHEN ?='' THEN result ELSE ? END,claim_result=CASE WHEN claim_result='' THEN ? ELSE claim_result END,placed_account_key='',placed_attempt=0 WHERE request_id=? AND attempt=? AND node_id=? AND status=? AND (claimed_host='' OR ?='' OR claimed_host=?)`), parkReason, parkReason, now.UnixMilli(), now.UnixMilli(), string(raw), parkReason, retryAt, parkReason, now.UnixMilli(), claimedHost, claimedHost, claimedResult, claimedResult, claimProof, task.Request.RequestID, task.Attempt, task.Node.RequestID, spawnStoredStatus(task.Status, task.Node), claimedHost, claimedHost)
+	result, err := tx.ExecContext(ctx, s.q(`UPDATE spawn_operations SET park_reason_since_ms=CASE WHEN ?='' THEN 0 WHEN park_reason=? AND park_since_ms>0 THEN park_reason_since_ms WHEN park_since_ms=0 THEN `+s.dialect.castInt("?")+` ELSE `+s.dialect.castInt("?")+` END,node_id=NULL,node_payload='',bound_machine='',exclusive=0,status='accepted',exclusions=?,failed_attempts=failed_attempts+1,park_reason=?,next_check_ms=?,park_priority=CASE WHEN park_since_ms=0 THEN -1 ELSE park_priority END,park_priority_failures=CASE WHEN park_since_ms=0 THEN 0 ELSE park_priority_failures END,park_since_ms=CASE WHEN park_since_ms=0 AND ?<>'' THEN `+s.dialect.castInt("?")+` ELSE park_since_ms END,claimed_host=CASE WHEN ?='' THEN claimed_host ELSE ? END,result=CASE WHEN ?='' THEN result ELSE ? END,claim_result=CASE WHEN claim_result='' THEN ? ELSE claim_result END,deadline_ms=CASE WHEN deadline_ms<? THEN `+s.dialect.castInt("?")+` ELSE deadline_ms END,placed_account_key='',placed_attempt=0 WHERE request_id=? AND attempt=? AND node_id=? AND status=? AND (claimed_host='' OR ?='' OR claimed_host=?)`), parkReason, parkReason, now.UnixMilli(), now.UnixMilli(), string(raw), parkReason, retryAt, parkReason, now.UnixMilli(), claimedHost, claimedHost, claimedResult, claimedResult, claimProof, renewed, renewed, task.Request.RequestID, task.Attempt, task.Node.RequestID, spawnStoredStatus(task.Status, task.Node), claimedHost, claimedHost)
 	if err != nil {
 		return hubSpawnTask{}, err
 	}

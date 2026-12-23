@@ -337,12 +337,14 @@ func spawnParked(task hubSpawnTask, now time.Time) bool {
 // before placement began: an event for one of this park's reasons noted
 // since then may have been drained before the park landed, so that reason
 // is noted again (not as a new event, and with no kick) for the next tick.
-func (h *HubServer) parkSpawnTask(ctx context.Context, task hubSpawnTask, reason, detail string, tried []hubSpawnTried, before map[string]uint64) (bool, error) {
+// unreadNext is the pass's quotaUnreadNextCheck, read as it began; one that
+// has passed by now, or a zero one, makes a quota_unread park due at once.
+func (h *HubServer) parkSpawnTask(ctx context.Context, task hubSpawnTask, reason, detail string, tried []hubSpawnTried, before map[string]uint64, unreadNext time.Time) (bool, error) {
 	now := h.now().UTC()
 	next := now.Add(h.spawnParkRecheck())
 	if slices.Contains(parkreason.Split(reason), spawnParkQuotaUnread) {
-		unread := quotaUnreadNextCheck(task, now)
-		if unread.IsZero() {
+		unread := unreadNext
+		if unread.Before(now) {
 			unread = now
 		}
 		if reason == spawnParkQuotaUnread || unread.Before(next) {
