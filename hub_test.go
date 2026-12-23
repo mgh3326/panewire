@@ -414,7 +414,10 @@ func TestR6HubClientReconnectBackoffWithoutSleep(t *testing.T) {
 		MachineID string `json:"machine_id"`
 		Kind      string `json:"kind"`
 	}
-	readContext, readCancel := context.WithTimeout(t.Context(), time.Second)
+	// The reconnect heartbeat crosses a slow hosted Intel runner (hk 9974 trial
+	// 51278377583): a one-second bound timed out there. The outcome asserted
+	// below is unchanged; only the bound on this read is longer.
+	readContext, readCancel := context.WithTimeout(t.Context(), 10*time.Second)
 	err = wsjson.Read(readContext, subscriber, &event)
 	readCancel()
 	if err != nil {

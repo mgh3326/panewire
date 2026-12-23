@@ -39,8 +39,8 @@ func checkDeployMacOSShards(raw []byte) error {
 	if !ok {
 		return errors.New("deploy.yml has no macos job")
 	}
-	if macos.RunsOn != "macos-latest" {
-		return fmt.Errorf("macos job runs on %q, want macos-latest", macos.RunsOn)
+	if macos.RunsOn != "macos-26-intel" {
+		return fmt.Errorf("macos job runs on %q, want macos-26-intel", macos.RunsOn)
 	}
 	packagesStep := false
 	for _, step := range macos.Steps {
@@ -59,8 +59,8 @@ func checkDeployMacOSShards(raw []byte) error {
 	if !ok {
 		return errors.New("deploy.yml has no macos-shard job")
 	}
-	if shardJob.RunsOn != "macos-latest" {
-		return fmt.Errorf("macos-shard job runs on %q, want macos-latest", shardJob.RunsOn)
+	if shardJob.RunsOn != "macos-26-intel" {
+		return fmt.Errorf("macos-shard job runs on %q, want macos-26-intel", shardJob.RunsOn)
 	}
 	for _, step := range shardJob.Steps {
 		if strings.Contains(step.Run, "go test ./...") {
@@ -184,7 +184,7 @@ func TestDeployMacOSShardsDroppedShardMutantFails(t *testing.T) {
 	if err := checkDeployMacOSShards(raw); err != nil {
 		t.Fatalf("unmutated deploy.yml is invalid: %v", err)
 	}
-	mutant := strings.Replace(string(raw), "'2/3'", "", 1)
+	mutant := strings.Replace(string(raw), "'2/5'", "", 1)
 	if mutant == string(raw) {
 		t.Fatal("mutant did not apply")
 	}
@@ -203,7 +203,7 @@ func TestDeployMacOSShardsFixedArgumentMutantFails(t *testing.T) {
 	if err := checkDeployMacOSShards(raw); err != nil {
 		t.Fatalf("unmutated deploy.yml is invalid: %v", err)
 	}
-	mutant := strings.Replace(string(raw), "scripts/ci-test-shard.sh ${{ matrix.shard }}", "scripts/ci-test-shard.sh 0/3", 1)
+	mutant := strings.Replace(string(raw), "scripts/ci-test-shard.sh ${{ matrix.shard }}", "scripts/ci-test-shard.sh 0/5", 1)
 	if mutant == string(raw) {
 		t.Fatal("mutant did not apply")
 	}
