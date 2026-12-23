@@ -368,6 +368,11 @@ func TestR6HubClientReconnectBackoffWithoutSleep(t *testing.T) {
 		Token:                 r6NodeAToken,
 		AllowInsecureForTests: true,
 		PingInterval:          time.Hour,
+		// Longer than the read bound below: a client that calls the injected
+		// wait and then also sleeps the backoff for real cannot deliver the
+		// heartbeat inside it (hk 10109).
+		InitialBackoff: 30 * time.Second,
+		MaxBackoff:     time.Minute,
 		Dial: func(ctx context.Context, endpoint string, options *websocket.DialOptions) (*websocket.Conn, *http.Response, error) {
 			attempts++
 			if attempts == 1 {
@@ -396,8 +401,8 @@ func TestR6HubClientReconnectBackoffWithoutSleep(t *testing.T) {
 	}()
 	select {
 	case delay := <-waits:
-		if delay != time.Second {
-			t.Fatalf("first backoff=%s, want 1s", delay)
+		if delay != 30*time.Second {
+			t.Fatalf("first backoff=%s, want 30s", delay)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("client did not request injected backoff")
