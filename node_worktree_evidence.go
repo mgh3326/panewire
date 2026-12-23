@@ -180,9 +180,12 @@ func nodeEvidenceLocked(ctx context.Context, git relayCommandRunner, tree *nodeW
 }
 
 // nodeEvidenceStatus reads the tracked, untracked and ignored state in one
-// status. The flags override the settings that would hide a change.
+// status. The flags override the settings that would hide a change. git runs a
+// status of its own inside each submodule without these flags, so the two
+// settings that hide changes there are also given with -c, which it inherits.
 func nodeEvidenceStatus(ctx context.Context, git relayCommandRunner, path string) (modified bool, ignored []string, ok bool) {
-	out, err := git(ctx, "-C", path, "status", "--porcelain", "--ignored", "--untracked-files=normal", "--ignore-submodules=none", "-z")
+	out, err := git(ctx, "-C", path, "-c", "status.showUntrackedFiles=normal", "-c", "diff.ignoreSubmodules=none",
+		"status", "--porcelain", "--ignored", "--untracked-files=normal", "--ignore-submodules=none", "-z")
 	if err != nil {
 		return false, nil, false
 	}

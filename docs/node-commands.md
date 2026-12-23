@@ -1254,7 +1254,7 @@ worktree.** The other fields then hold only what could be read.
 | field | meaning |
 |---|---|
 | `locked` | `git worktree lock` holds it |
-| `modified` | any tracked change or untracked file (`--untracked-files=normal` and `--ignore-submodules=none`, whatever the user's config says) |
+| `modified` | any tracked change or untracked file, submodules included (`--untracked-files=normal`, `--ignore-submodules=none` and the matching `-c` settings, whatever the user's config says) |
 | `ignored` | array (never null) of ignored paths exactly as `git status --porcelain --ignored --untracked-files=normal -z` prints them, a wholly ignored directory as one `dir/` entry |
 | `ignored_truncated` | true when the array was cut to keep the whole result under 28 KiB |
 | `merged` | HEAD is an ancestor of the local `refs/remotes/origin/<base>`; no fetch |

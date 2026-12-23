@@ -69,6 +69,37 @@ func (f evidenceFixture) commit(t *testing.T) string {
 	return nodeGit(t, f.tree, "rev-parse", "HEAD")
 }
 
+// addSubmodules commits a submodule mod, which has its own submodule leaf, into
+// the worktree and moves origin/main to that commit, so the tree is clean and
+// merged.
+func (f evidenceFixture) addSubmodules(t *testing.T, want *nodeWorktreeEvidence) {
+	t.Helper()
+	leaf, mod := filepath.Join(f.root, "leaf"), filepath.Join(f.root, "mod")
+	for _, repo := range []string{leaf, mod} {
+		if err := os.Mkdir(repo, 0700); err != nil {
+			t.Fatal(err)
+		}
+		nodeGit(t, repo, "init", "-q")
+		nodeGit(t, repo, "commit", "-q", "--allow-empty", "-m", "base")
+	}
+	const local = "protocol.file.allow=always"
+	nodeGit(t, mod, "-c", local, "submodule", "--quiet", "add", leaf, "leaf")
+	nodeGit(t, mod, "commit", "-q", "-m", "leaf")
+	nodeGit(t, f.tree, "-c", local, "submodule", "--quiet", "add", mod, "mod")
+	nodeGit(t, f.tree, "-c", local, "submodule", "--quiet", "update", "--init", "--recursive")
+	nodeGit(t, f.tree, "commit", "-q", "-m", "mod")
+	head := nodeGit(t, f.tree, "rev-parse", "HEAD")
+	nodeGit(t, f.main, "update-ref", "refs/remotes/origin/main", head)
+	want.UpstreamHead = head
+}
+
+func setGlobalGitConfig(t *testing.T, body string) {
+	t.Helper()
+	config := filepath.Join(t.TempDir(), "gitconfig")
+	writeEvidenceFile(t, config, body)
+	t.Setenv("GIT_CONFIG_GLOBAL", config)
+}
+
 // clean is the evidence of the untouched fixture, without touched_at.
 func (f evidenceFixture) clean() nodeWorktreeEvidence {
 	return nodeWorktreeEvidence{Ignored: []string{}, Merged: true, Upstream: "refs/remotes/origin/main", UpstreamHead: f.head}
@@ -147,6 +178,27 @@ func TestNodeWorktreeEvidenceStates(t *testing.T) {
 		{"untracked file the config hides", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
 			nodeGit(t, f.main, "config", "status.showUntrackedFiles", "no")
 			writeEvidenceFile(t, filepath.Join(f.tree, "new"), "x\n")
+			want.Modified = true
+		}},
+		{"clean submodules", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
+			f.addSubmodules(t, want)
+		}},
+		{"untracked file in a submodule the global config hides", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
+			f.addSubmodules(t, want)
+			writeEvidenceFile(t, filepath.Join(f.tree, "mod", "new"), "x\n")
+			setGlobalGitConfig(t, "[status]\n\tshowUntrackedFiles = no\n")
+			want.Modified = true
+		}},
+		{"untracked file in a submodule its own config hides", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
+			f.addSubmodules(t, want)
+			writeEvidenceFile(t, filepath.Join(f.tree, "mod", "new"), "x\n")
+			nodeGit(t, filepath.Join(f.tree, "mod"), "config", "status.showUntrackedFiles", "no")
+			want.Modified = true
+		}},
+		{"untracked file in a nested submodule the config hides", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
+			f.addSubmodules(t, want)
+			writeEvidenceFile(t, filepath.Join(f.tree, "mod", "leaf", "new"), "x\n")
+			setGlobalGitConfig(t, "[diff]\n\tignoreSubmodules = all\n")
 			want.Modified = true
 		}},
 		{"locked", func(t *testing.T, f evidenceFixture, want *nodeWorktreeEvidence) {
@@ -450,9 +502,13 @@ func TestNodeWorktreeEvidenceGitCalls(t *testing.T) {
 			t.Errorf("call without --no-optional-locks: %q", args)
 			return nil, nil, false
 		}
-		command := args[3]
+		rest := args[3:]
+		for len(rest) > 2 && rest[0] == "-c" {
+			rest = rest[2:]
+		}
+		command := rest[0]
 		if command == "remote" || command == "worktree" {
-			command += " " + args[4]
+			command += " " + rest[1]
 		}
 		calls = append(calls, command)
 		if deadline, ok := ctx.Deadline(); ok {
