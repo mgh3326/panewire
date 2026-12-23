@@ -78,7 +78,8 @@ still stops it, and each pass that has a completed job to judge logs
 `completed jobs not revived reason=job_unreadable unreadable_job=<id>`.
 
 **Keeping a re-prompted completed author.** A completed author's pane is kept
-past the deadline by its task binding, its open PR (below), or by the revive.
+past the deadline by its task binding (unless it has no PR, below), its open PR
+(below), or by the revive.
 Prompting the pane is enough for the revive: once the pane has been seen idle
 after the completion
 and is then seen `working` on the job's own session and cwd, the job is live
@@ -118,6 +119,29 @@ job's parent or an ancestor in its `--parent-job` chain (a fix author whose
 rebind failed) has not moved: that author waits on its open PR as below, and a
 chain whose records do not prove where it ends keeps it as
 `reason=pr_state_unknown` (hk 7573).
+
+**Completed authors without a PR.** A job that never had a PR (a capture, a
+study) has nothing to wait for, yet its task binding kept its pane for as long
+as nobody closed the task (hk 10036). The `task_bound` keep therefore does not
+apply when all of these hold, each proved on the same pass:
+
+| # | Condition | If it cannot be proved |
+|---|---|---|
+| 1 | 24 h or more since the job's end time (its newest completion; a revival or reprompt restarts it) | keep, `task_bound` |
+| 2 | the ledger holds a `job.report_published` receipt for the newest completion | keep, `task_bound` |
+| 3 | the task's state is not `reviewing`, and hk's change list for the task was read and is empty (open, merged or closed changes all count as a PR) | keep: read failed `pr_state_unknown`, otherwise `task_bound` |
+| 4 | the job has no `job.joined` record | keep, `task_bound` |
+| 5 | no `refs/pull/*/head` on the worktree's origin equals the worktree HEAD or its branch tip on origin (one `git ls-remote`, bounded like the sweep's other git reads; hk can miss a PR link) | match: keep, `task_bound`; read failed or no readable worktree: `pr_state_unknown` |
+| 6 | the pane's row is not `working` and the job has no open question | keep, `task_bound` |
+
+Conditions 1, 2, 4 and 6 and the task state are checked first; the change list
+and origin are read only when those hold. The close is the ordinary one
+(ownership proof, screen saved, close, job record), with conditions 1, 4 and 6
+checked again under the close's lock. The hk task is not changed. The owner
+lane gets the [completed-author notice](#close), which says
+`no PR recorded, completed 24h ago`. A `--keep` job, a replaced job, a
+reviewer, a consult, a binding moved to another job and a task with any change
+keep the rules above and below.
 
 A task-derived end, and a completed author whose task carries no job binding,
 waits while its worktree is on an open PR. The sweep reads the task's handoffkeep
@@ -275,19 +299,21 @@ replaced job's screen is never uploaded: it stays in `<job dir>/pane-screen.txt`
 (see Replaced jobs). A completed author's screen is kept in both: hk's document
 and `<job dir>/pane-screen.txt` (hk 7498); the local copy goes with the job dir.
 
-A completed author's pane closed on its deadline while its task is still live
-tells the job's owner lane once, after `herdr pane close` succeeded: one info
-lane event (event id `completed-author-close-<job>-<pane>`, cause
-`completed_author_close`) naming the job, its task, the pane, the reason and
-where the last screen was saved (only the places it was). The reason names
-what was checked: `no open PR matched its worktree` only when the open-PR
-match ran over the task's changes; a `--keep` pane closed at its day deadline
-says `--keep day deadline, open PRs not checked`, and a job with no worktree or
-no task says `no worktree or task, open PRs not checked` (hk 7510). A close
-after rebinding reports `task bound to another job`. An idle pane's early
-close sends nothing, and a job a successor names gets the replaced close's
-notice instead. It is built with the same owner-notice arguments as
-the replaced close (`ownerInfoEmitArgs`), so the hub applies the job's
+A completed author's pane closed on its deadline, or as one with no PR, while
+its task is still live tells the job's owner lane once, after `herdr pane close`
+succeeded: one info lane event (event id `completed-author-close-<job>-<pane>`,
+cause `completed_author_close`) naming the job, its task, the pane, the reason
+and where the last screen was saved (only the places it was). The reason names
+what was checked: `no PR recorded, completed 24h ago` for a close as a
+completed author without a PR (Candidate selection), even one made on an idle
+pane before the deadline; `no open PR matched its worktree` only when the
+open-PR match ran over the task's changes; a `--keep` pane closed at its day
+deadline says `--keep day deadline, open PRs not checked`, and a job with no
+worktree or no task says `no worktree or task, open PRs not checked` (hk 7510).
+A close after rebinding reports `task bound to another job`. Any other idle
+pane's early close sends nothing, and a job a successor names gets the replaced
+close's notice instead. It is built with the same owner-notice arguments as the
+replaced close (`ownerInfoEmitArgs`), so the hub applies the job's
 `--owner-notify` mode. A close after the task ended sends nothing.
 
 Only a failed pane read, or a failed local write, keeps the pane as
