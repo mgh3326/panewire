@@ -1,10 +1,8 @@
 package panewire
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -19,6 +17,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/mgh3326/panewire/internal/cmdoutput"
 	"github.com/mgh3326/panewire/internal/fleet"
 )
 
@@ -243,16 +242,6 @@ func (client *HubClient) installArtifact(ctx context.Context, args artifactInsta
 	return r
 }
 
-type artifactGitOutput struct{ bytes.Buffer }
-
-func (b *artifactGitOutput) Write(p []byte) (int, error) {
-	const limit = 1 << 20
-	if len(p) > limit-b.Len() {
-		return 0, errors.New("artifact Git output exceeds limit")
-	}
-	return b.Buffer.Write(p)
-}
-
 func artifactAncestors(ctx context.Context, dir, head string) []string {
 	out, err := artifactGit(ctx, dir, "rev-list", fmt.Sprintf("--max-count=%d", artifactAncestorLimit+1), head)
 	heads := strings.Fields(out)
@@ -268,15 +257,15 @@ func artifactGit(ctx context.Context, dir string, args ...string) (string, error
 	return artifactGitCommandOutput(newArtifactGitCommand(ctx, dir, args...))
 }
 
+// artifactGitCommandOutput returns git's whole stdout. The output is read from
+// a file (cmdoutput.Run), so a helper that holds the pipe cannot cost it. The
+// output has no size bound.
 func artifactGitCommandOutput(cmd *exec.Cmd) (string, error) {
-	var output artifactGitOutput
-	cmd.Stdout = &output
-	cmd.WaitDelay = 100 * time.Millisecond
-	err := cmd.Run()
+	stdout, _, err := cmdoutput.Run(cmd)
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSuffix(output.String(), "\n"), nil
+	return strings.TrimSuffix(string(stdout), "\n"), nil
 }
 
 func newArtifactGitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {

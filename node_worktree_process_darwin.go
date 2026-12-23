@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"time"
 )
 
 const nodeWorktreeLsofLimit = 32 << 20
@@ -24,7 +23,7 @@ func runNodeProcessCommand(ctx context.Context, limit int64, binary string, args
 	cmd.Dir = "/"
 	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
 	cmd.Stdout = out
-	cmd.WaitDelay = 100 * time.Millisecond
+	cmd.WaitDelay = boundedOutputWaitDelay
 	if err := cmd.Start(); err != nil {
 		return "", 0, err
 	}

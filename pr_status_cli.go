@@ -272,7 +272,7 @@ func runPRStatusGH(args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), prStatusGHTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, prStatusGHExecutable, args...)
-	cmd.WaitDelay = 100 * time.Millisecond
+	cmd.WaitDelay = boundedOutputWaitDelay
 	stdout := &prStatusLimitedBuffer{max: prStatusGHMaxOutput}
 	cmd.Stdout = stdout
 	if err := cmd.Run(); err != nil {
