@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -314,8 +316,9 @@ func nodeEvidenceRefField(ctx context.Context, git relayCommandRunner, path, ref
 	return "", true
 }
 
-// nodeEvidenceTouchedAt is the newest mtime of the four paths a worktree's use
-// writes. All four must be readable.
+// nodeEvidenceTouchedAt is the newest time a worktree's use wrote: the mtimes
+// of the gitdir's index and HEAD and of the worktree root, and the time in the
+// last entry of its logs/HEAD. All four must be readable.
 func nodeEvidenceTouchedAt(ctx context.Context, git relayCommandRunner, path string) (int64, bool) {
 	out, err := git(ctx, "-C", path, "rev-parse", "--path-format=absolute", "--absolute-git-dir")
 	gitDir := strings.TrimSpace(string(out))
@@ -323,14 +326,72 @@ func nodeEvidenceTouchedAt(ctx context.Context, git relayCommandRunner, path str
 		return 0, false
 	}
 	newest := int64(math.MinInt64)
-	for _, name := range []string{filepath.Join(gitDir, "index"), filepath.Join(gitDir, "HEAD"), filepath.Join(gitDir, "logs", "HEAD"), path} {
+	for _, name := range []string{filepath.Join(gitDir, "index"), filepath.Join(gitDir, "HEAD"), path} {
 		info, err := os.Stat(name)
 		if err != nil {
 			return 0, false
 		}
 		newest = max(newest, info.ModTime().Unix())
 	}
+	logged, written, ok := nodeEvidenceReflogTime(gitDir)
+	if !ok {
+		return 0, false
+	}
+	if written {
+		newest = max(newest, logged)
+	}
 	return newest, true
+}
+
+// nodeEvidenceReflogTail is the most of logs/HEAD that is read, from its end.
+const nodeEvidenceReflogTail = 64 << 10
+
+// nodeEvidenceReflogEntry is git's reflog line: old and new id, name, email,
+// seconds and zone, then nothing or a tab and a message. It captures the
+// seconds and does not look at the message.
+var nodeEvidenceReflogEntry = regexp.MustCompile(`^(?:(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64}) ){2}[^<>]* <[^<>\t]*> ([0-9]+) [+-][0-9]{4}(?:\t|$)`)
+
+// nodeEvidenceReflogTime is the time git wrote in the last entry of gitDir's
+// logs/HEAD. The file's mtime is not used: git gc rewrites every linked
+// worktree's logs/HEAD, even when it drops nothing. written is false for an
+// empty file. ok is false when the last entry cannot be read; no earlier one
+// stands in for it, as a time too old could let a worktree in use be removed.
+func nodeEvidenceReflogTime(gitDir string) (seconds int64, written, ok bool) {
+	logs, err := os.OpenRoot(filepath.Join(gitDir, "logs"))
+	if err != nil {
+		return 0, false, false
+	}
+	defer logs.Close()
+	file, err := openNodeResultFile(logs, "HEAD") // a regular file only
+	if err != nil {
+		return 0, false, false
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return 0, false, false
+	}
+	if info.Size() == 0 {
+		return 0, false, true
+	}
+	offset := max(info.Size()-nodeEvidenceReflogTail, 0)
+	tail := make([]byte, info.Size()-offset)
+	if _, err := file.ReadAt(tail, offset); err != nil {
+		return 0, false, false
+	}
+	line, complete := bytes.CutSuffix(tail, []byte("\n"))
+	start := bytes.LastIndexByte(line, '\n') + 1
+	// With no newline before it in the tail of a longer file, the entry may
+	// have begun before the tail.
+	if !complete || start == 0 && offset > 0 {
+		return 0, false, false
+	}
+	fields := nodeEvidenceReflogEntry.FindSubmatch(line[start:])
+	if fields == nil {
+		return 0, false, false
+	}
+	seconds, err = strconv.ParseInt(string(fields[1]), 10, 64)
+	return seconds, true, err == nil
 }
 
 // nodeBoundWorktreeEvidence cuts the ignored list from its tail until the

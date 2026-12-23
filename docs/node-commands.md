@@ -1263,7 +1263,7 @@ worktree.** The other fields then hold only what could be read.
 | `merged` | HEAD is an ancestor of the local `refs/remotes/origin/<base>`; no fetch |
 | `upstream` | the branch's configured upstream as a full `refs/remotes/...` name, else `""` (detached, none, or not a remote ref) |
 | `upstream_head` | the commit that upstream ref points to locally, else `""` |
-| `touched_at` | unix seconds: the newest mtime of the worktree gitdir's `index`, `HEAD`, `logs/HEAD` and the worktree root directory; 0 when one cannot be read |
+| `touched_at` | unix seconds: the newest of the mtimes of the worktree gitdir's `index` and `HEAD` and of the worktree root directory, and the time git wrote in the last entry of `logs/HEAD` (not that file's mtime: `git gc` rewrites it). An empty `logs/HEAD` gives no time and the other three decide. 0 when one of the four cannot be read; for `logs/HEAD` that is a missing file, one that is not a regular file, or a last entry that does not end with a newline, is not in git's form or does not fit in the file's last 64 KiB |
 | `process_in_use` | boolean included in every evidence object from updated nodes. True when a process with the node's effective UID has its working directory, executable or an open file at or below the resolved worktree path. |
 | `error` | `""` or one fixed code naming the first read that failed |
 
