@@ -2,15 +2,20 @@ package panewire
 
 // Contract: docs/quiet-delivery.md, "Records kept in hk only", and
 // docs/hub-spawn-operations.md, "Notifications and telemetry" (hk 4270,
-// operator decisions 152 and 153).
+// operator decisions 152 and 153; hk 10241).
 //
-// A design lane's inbox lists what the design session must read. The
-// lifecycle of a reviewer a daemon started (SPAWNED, job.completed,
-// job.revoked) needs no one in that lane: the daemon consumes it, and 469 of
-// mergewake-design's 500 listed items on 2026-11-12 were of this kind. The hub
-// files such a record in hk as a relay row it marks delivered with the reason
-// (`filtered:reviewer-lifecycle`) and writes no inbox item, so the lane's list,
-// unread count and wake never see it.
+// Two records are kept in hk only, as a relay row the hub marks delivered
+// with the reason, so the owner lane's inbox list, unread count, wake and
+// pane never see them:
+//
+//   - For every owner lane, a job.lost whose reason is exactly
+//     fleet.SweepFailedSpawn (hk 10241): the node's 24 h pane sweep ends a
+//     failed spawn long after the owner heard SPAWN_FAILED, so the loss is a
+//     record, not a request (`filtered:failed-spawn-ended`).
+//   - For a design lane, the lifecycle of a reviewer a daemon started
+//     (SPAWNED, job.completed, job.revoked) needs no one in that lane: the
+//     daemon consumes it, and 469 of mergewake-design's 500 listed items on
+//     2026-11-12 were of this kind (`filtered:reviewer-lifecycle`).
 //
 // A record is filtered only against an exact durable receipt:
 //
@@ -31,6 +36,8 @@ import (
 	"context"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/fleet"
 )
 
 const (
@@ -42,7 +49,10 @@ const (
 	// filteredReasonReviewerLifecycle follows filteredDeliveryPrefix in the
 	// delivered row's pane field.
 	filteredReasonReviewerLifecycle = "reviewer-lifecycle"
-	filteredDeliveryPrefix          = "filtered:"
+	// filteredReasonFailedSpawnEnded is the delivered-row reason of the
+	// job.lost the node's failed-spawn sweep writes (hk 10241).
+	filteredReasonFailedSpawnEnded = "failed-spawn-ended"
+	filteredDeliveryPrefix         = "filtered:"
 	// relayFilteredMachine is the machine field of a filtered row, beside
 	// relayReplayRetiredMachine and the "sink" and "hub" marks.
 	relayFilteredMachine = "hub"
@@ -80,12 +90,21 @@ func (h *HubServer) daemonStartedJob(ctx context.Context, job string) bool {
 	return daemonStartedReviewer(task.Job, task.Request.Args)
 }
 
-// designFilterReason names why a record for a design lane is kept in hk only,
-// or "" when it is delivered as before. The decision depends only on the
-// record and the hub's saved spawn request, so a retry after a restart or a
-// lost acknowledgement decides the same way.
-func (h *HubServer) designFilterReason(kind string, event hubJobEventPayload, lane string) string {
-	if h.handoffkeep == nil || event.JobID == "" || !h.inbox.policy.designLane(lane) {
+// hkOnlyFilterReason names why a record is kept in hk only, or "" when it is
+// delivered as before. The decision depends only on the record and the hub's
+// saved spawn request, so a retry after a restart or a lost acknowledgement —
+// and an undelivered row replayed from hk — decides the same way.
+func (h *HubServer) hkOnlyFilterReason(kind string, event hubJobEventPayload, lane string) string {
+	if h.handoffkeep == nil || event.JobID == "" {
+		return ""
+	}
+	// The failed-spawn end (hk 10241) is a record for every owner lane, not a
+	// design-lane one: kind and reason only, never `final`, which hk's stored
+	// row may not carry.
+	if kind == "job.lost" && event.Reason == fleet.SweepFailedSpawn {
+		return filteredReasonFailedSpawnEnded
+	}
+	if !h.inbox.policy.designLane(lane) {
 		return ""
 	}
 	if kind != "job.completed" && kind != "job.revoked" {
@@ -121,7 +140,7 @@ func (h *HubServer) fileFilteredInHK(ctx context.Context, kind string, event hub
 			return stored, false, false
 		}
 	}
-	h.logger.Info("design lane record kept in hk only", "kind", kind, "lane", event.OwnerLane, "job", event.JobID, "reason", reason, "event_id", stored.ID)
+	h.logger.Info("filtered record kept in hk only", "kind", kind, "lane", event.OwnerLane, "job", event.JobID, "reason", reason, "event_id", stored.ID)
 	return stored, true, true
 }
 

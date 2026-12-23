@@ -226,7 +226,7 @@ func (h *HubServer) receiveInbox(kind string, event *hubJobEventPayload, sender 
 			return result, true
 		}
 	}
-	if reason := h.designFilterReason(kind, *event, lane); reason != "" {
+	if reason := h.hkOnlyFilterReason(kind, *event, lane); reason != "" {
 		if result, handled := h.receiveFiltered(kind, event, sender, senderID, reason); handled {
 			return result, true
 		}
