@@ -610,9 +610,9 @@ func nodeWorktreeClean(ctx context.Context, git relayCommandRunner, path string)
 // basenames at the worktree root does not count as dirty. Tracked changes,
 // other untracked files, a disposable name in a subdirectory, and an untracked
 // directory keep the worktree dirty. Returns whether the worktree is clean,
-// and the list of present disposable root files to delete before removal.
+// and the list of present disposable root files eligible for deletion.
 func nodeWorktreeRemovalCleanliness(ctx context.Context, git relayCommandRunner, dir string, disposable []string) (bool, []string, error) {
-	out, err := git(ctx, "-C", dir, "status", "--porcelain", "-z")
+	out, err := git(ctx, "-C", dir, "status", "--porcelain", "--untracked-files=normal", "-z")
 	if err != nil {
 		return false, nil, err
 	}
@@ -704,7 +704,7 @@ func nodeEnsureHarnessStateExcludes(ctx context.Context, git relayCommandRunner,
 // is never truncated.
 func nodeWorktreeIgnored(ctx context.Context, git relayCommandRunner, path string) ([]string, error) {
 	// -z prints raw paths (no core.quotePath C-quoting), NUL-terminated.
-	out, err := git(ctx, "-C", path, "status", "--porcelain", "--ignored", "-z")
+	out, err := git(ctx, "-C", path, "status", "--porcelain", "--untracked-files=normal", "--ignored", "-z")
 	if err != nil {
 		return nil, err
 	}

@@ -72,7 +72,10 @@ so a caller never mistakes an unreachable node for one with no panes.
 
 `args` may be omitted for `agents.list`. Unknown ops, unknown or missing
 argument fields, and invalid values are rejected with 400 before anything
-reaches the node. The hub waits up to 30 seconds:
+reaches the node. The hub normally waits up to 30 seconds. It waits up to 60
+seconds for `worktree.remove` to cover the checks, detached completion, and
+reply. Callers of `worktree.remove` need an HTTP deadline longer than the hub's
+wait.
 
 | Status | Body | Meaning |
 | --- | --- | --- |

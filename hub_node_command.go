@@ -62,6 +62,19 @@ func hubNodeWait(configured, fallback time.Duration) time.Duration {
 	return fallback
 }
 
+func hubNodeCommandWaitFor(op string) time.Duration {
+	switch op {
+	case nodeCommandCheckoutSweep:
+		return hubCheckoutSweepWait
+	case nodeCommandWorktreeRemove:
+		// The completion phase starts after the initial run budget. Leave
+		// time for the node's response and its delivery to the HTTP caller.
+		return nodeCommandRunBudget(op) + nodeWorktreeRemoveBudget + 10*time.Second
+	default:
+		return hubNodeCommandWait
+	}
+}
+
 func newHubNodeCommandID() string {
 	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {
@@ -419,14 +432,7 @@ func (h *HubServer) handleNodeCommand(writer http.ResponseWriter, request *http.
 		writeJSON(writer, http.StatusServiceUnavailable, map[string]string{"error": "node_unavailable", "state": state})
 		return
 	}
-	// checkout.sweep's pass can outlast the default wait; its own budget is
-	// longer than the node's run budget, so the node's answer arrives first
-	// (node_checkout_sweep.go).
-	wait := hubNodeCommandWait
-	if body.Op == nodeCommandCheckoutSweep {
-		wait = hubCheckoutSweepWait
-	}
-	timer := time.NewTimer(hubNodeWait(h.nodeCommandWait, wait))
+	timer := time.NewTimer(hubNodeWait(h.nodeCommandWait, hubNodeCommandWaitFor(body.Op)))
 	defer timer.Stop()
 	result := h.awaitNodeCommand(request, requestID, pending, timer.C)
 	logReap(nodeCommandOutcome(result))

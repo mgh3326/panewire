@@ -96,6 +96,7 @@ func TestNodeWorktreeRemoveHoldRechecks(t *testing.T) {
 			fixture.cloneRepo(t)
 			seedNodeWorktreeHoldFiles(t, fixture)
 			dir, head := fixture.addWorktree(t, "late")
+			nodeGit(t, fixture.clone, "config", "status.showUntrackedFiles", "no")
 			client := fixture.client()
 			if tc.file == "" {
 				client.nodeGit = func(ctx context.Context, args ...string) ([]byte, error) {
