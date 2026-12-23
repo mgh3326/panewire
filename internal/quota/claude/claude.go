@@ -370,8 +370,9 @@ func (c Config) readObject(path string) map[string]any {
 // readIdentityAccountFP extracts oauthAccount.accountUuid without loading the
 // identity file. It consumes at most identityLimit+1 bytes and validates the
 // complete JSON object so trailing data and later duplicate keys keep their
-// historical meaning. As with decodeObject, data after the first object is
-// ignored; duplicate oauthAccount keys inside that object are last-wins.
+// historical meaning. Unknown values are skipped token by token, so one large
+// value is never held whole. As with decodeObject, data after the first object
+// is ignored; duplicate oauthAccount keys inside that object are last-wins.
 func (c Config) readIdentityAccountFP(path string) (string, error) {
 	var input io.ReadCloser
 	var err error
@@ -421,8 +422,8 @@ func (c Config) readIdentityAccountFP(path string) (string, error) {
 					}
 					uuid = str(object(value)["accountUuid"])
 				} else {
-					var skipped json.RawMessage
-					if decoder.Decode(&skipped) != nil {
+					token, tokenErr := decoder.Token()
+					if tokenErr != nil || skipIdentityValue(decoder, token) != nil {
 						valid = false
 						break
 					}

@@ -185,12 +185,20 @@ func TestDeployMacOSShardsDroppedShardMutantFails(t *testing.T) {
 	if err := checkDeployMacOSShards(raw); err != nil {
 		t.Fatalf("unmutated deploy.yml is invalid: %v", err)
 	}
-	mutant := strings.Replace(string(raw), "'2/5'", "", 1)
+	mutant := strings.Replace(string(raw), ", '2/5'", "", 1)
 	if mutant == string(raw) {
 		t.Fatal("mutant did not apply")
 	}
-	if err := checkDeployMacOSShards([]byte(mutant)); err == nil {
+	var probe any
+	if err := yaml.Unmarshal([]byte(mutant), &probe); err != nil {
+		t.Fatalf("mutant is not valid YAML, so the coverage check is never reached: %v", err)
+	}
+	err = checkDeployMacOSShards([]byte(mutant))
+	if err == nil {
 		t.Fatal("dropping a root test shard went undetected")
+	}
+	if !strings.Contains(err.Error(), "runs in no shard") {
+		t.Fatalf("dropping a shard failed for the wrong reason: %v", err)
 	}
 }
 
@@ -256,11 +264,50 @@ func TestDeployMacOSShardsDeployOkScriptMutantFails(t *testing.T) {
 // six hour default, so one stalled runner holds the repository's deploy queue.
 const macOSJobTimeoutLimit = 60
 
+// goTestTimeoutFlag matches a go test -timeout in either -timeout=15m or
+// -timeout 15m form. The leading boundary keeps -timeout inside a longer flag
+// or an assignment such as GOFLAGS=-timeout=15m from matching.
+var goTestTimeoutFlag = regexp.MustCompile(`(?:^|\s)-timeout(?:=|\s+)(\S+)`)
+
+// ciTestShardGoTestLimit is the largest go test -timeout on a test-running
+// line of scripts/ci-test-shard.sh. The command line overrides GOFLAGS, so
+// this is the limit the macos-shard job must outlast; a script whose go test
+// lines set no -timeout is an error.
+func ciTestShardGoTestLimit(script []byte) (time.Duration, error) {
+	var limit time.Duration
+	found := false
+	for _, line := range strings.Split(string(script), "\n") {
+		// A # opening a word starts a shell comment.
+		if i := strings.IndexByte(line, '#'); i >= 0 && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			line = line[:i]
+		}
+		if !strings.Contains(line, "go test") || strings.Contains(line, "-list") {
+			continue
+		}
+		match := goTestTimeoutFlag.FindStringSubmatch(line)
+		if match == nil {
+			continue
+		}
+		timeout, err := time.ParseDuration(match[1])
+		if err != nil {
+			return 0, fmt.Errorf("scripts/ci-test-shard.sh go test -timeout %q: %w", match[1], err)
+		}
+		if !found || timeout > limit {
+			limit, found = timeout, true
+		}
+	}
+	if !found {
+		return 0, errors.New("scripts/ci-test-shard.sh go test sets no -timeout")
+	}
+	return limit, nil
+}
+
 // checkDeployMacOSTimeouts verifies that every macOS job of deploy.yml sets a
 // timeout-minutes of at most macOSJobTimeoutLimit, and that the macos-shard
-// limit is longer than the go test -timeout its GOFLAGS sets, so go test ends
-// a hung shard before the job does.
-func checkDeployMacOSTimeouts(raw []byte) error {
+// limit is longer than the go test -timeout the shard runs with — the larger
+// of the -timeout on scripts/ci-test-shard.sh's go test line and a GOFLAGS
+// -timeout — so go test ends a hung shard before the job does.
+func checkDeployMacOSTimeouts(raw, script []byte) error {
 	var w struct {
 		Jobs map[string]struct {
 			RunsOn         string `yaml:"runs-on"`
@@ -294,62 +341,96 @@ func checkDeployMacOSTimeouts(raw []byte) error {
 	if shard.TimeoutMinutes == nil {
 		return errors.New("macos-shard has no timeout-minutes")
 	}
-	goTestLimit := ""
+	limit, err := ciTestShardGoTestLimit(script)
+	if err != nil {
+		return err
+	}
 	for _, step := range shard.Steps {
-		if flags, ok := step.Env["GOFLAGS"]; ok {
-			goTestLimit = flags
+		flags, ok := step.Env["GOFLAGS"]
+		if !ok {
+			continue
+		}
+		match := goTestTimeoutFlag.FindStringSubmatch(flags)
+		if match == nil {
+			continue
+		}
+		timeout, err := time.ParseDuration(match[1])
+		if err != nil {
+			return fmt.Errorf("macos-shard GOFLAGS go test -timeout %q: %w", match[1], err)
+		}
+		if timeout > limit {
+			limit = timeout
 		}
 	}
-	match := regexp.MustCompile(`-timeout=(\S+)`).FindStringSubmatch(goTestLimit)
-	if match == nil {
-		return errors.New("macos-shard sets no go test -timeout in GOFLAGS")
-	}
-	goTest, err := time.ParseDuration(match[1])
-	if err != nil {
-		return fmt.Errorf("macos-shard go test -timeout %q: %w", match[1], err)
-	}
-	if time.Duration(*shard.TimeoutMinutes)*time.Minute <= goTest {
-		return fmt.Errorf("macos-shard allows %d minutes, not longer than its go test -timeout %s", *shard.TimeoutMinutes, goTest)
+	if time.Duration(*shard.TimeoutMinutes)*time.Minute <= limit {
+		return fmt.Errorf("macos-shard allows %d minutes, not longer than its go test -timeout %s", *shard.TimeoutMinutes, limit)
 	}
 	return nil
 }
 
 // TestDeployMacOSTimeoutsAreSet pins that every macOS job of deploy.yml has a
-// timeout-minutes no longer than 60, and that the shard limit outlasts its
-// 15 minute go test limit (hk 10056).
+// timeout-minutes no longer than 60, and that the shard limit outlasts the
+// go test limit of scripts/ci-test-shard.sh (hk 10056, hk 10109).
 func TestDeployMacOSTimeoutsAreSet(t *testing.T) {
 	raw, err := os.ReadFile(".github/workflows/deploy.yml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := checkDeployMacOSTimeouts(raw); err != nil {
+	script, err := os.ReadFile("scripts/ci-test-shard.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDeployMacOSTimeouts(raw, script); err != nil {
 		t.Fatal(err)
 	}
 }
 
 // TestDeployMacOSTimeoutsMutantsFail proves each limit is load bearing:
-// removing either line, raising the macOS limit over 60, or setting the shard
-// limit no longer than its go test limit turns the check RED.
+// removing either line, raising the macOS limit over 60, setting the shard
+// limit no longer than its go test limit, or moving the go test -timeout of
+// the shard script or GOFLAGS past the job limit turns the check RED.
 func TestDeployMacOSTimeoutsMutantsFail(t *testing.T) {
 	raw, err := os.ReadFile(".github/workflows/deploy.yml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := checkDeployMacOSTimeouts(raw); err != nil {
+	script, err := os.ReadFile("scripts/ci-test-shard.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDeployMacOSTimeouts(raw, script); err != nil {
 		t.Fatalf("unmutated deploy.yml is invalid: %v", err)
 	}
-	for _, tc := range []struct{ name, old, new string }{
-		{"macos timeout-minutes line removed", "    timeout-minutes: 60\n", ""},
-		{"macos-shard timeout-minutes line removed", "    timeout-minutes: 40\n", ""},
-		{"macos limit over 60", "timeout-minutes: 60\n", "timeout-minutes: 61\n"},
-		{"shard limit equal to its go test limit", "timeout-minutes: 40\n", "timeout-minutes: 15\n"},
+	for _, tc := range []struct {
+		name, old, new string
+		script         bool
+		wantErr        string
+	}{
+		{"macos timeout-minutes line removed", "    timeout-minutes: 60\n", "", false, ""},
+		{"macos-shard timeout-minutes line removed", "    timeout-minutes: 40\n", "", false, ""},
+		{"macos limit over 60", "timeout-minutes: 60\n", "timeout-minutes: 61\n", false, ""},
+		{"shard limit equal to its go test limit", "timeout-minutes: 40\n", "timeout-minutes: 15\n", false, ""},
+		{"GOFLAGS timeout over the job limit", "GOFLAGS: -timeout=15m", "GOFLAGS: -timeout=45m", false, ""},
+		{"shard script timeout over the job limit", "-timeout 15m", "-timeout 40m", true, ""},
+		{"shard script without -timeout", "-timeout 15m ", "", true, "no -timeout"},
 	} {
-		mutant := strings.Replace(string(raw), tc.old, tc.new, 1)
-		if mutant == string(raw) {
-			t.Fatalf("%s: mutant did not apply", tc.name)
+		deploy, shardScript := raw, script
+		if tc.script {
+			shardScript = []byte(strings.Replace(string(script), tc.old, tc.new, 1))
+			if string(shardScript) == string(script) {
+				t.Fatalf("%s: mutant did not apply", tc.name)
+			}
+		} else {
+			deploy = []byte(strings.Replace(string(raw), tc.old, tc.new, 1))
+			if string(deploy) == string(raw) {
+				t.Fatalf("%s: mutant did not apply", tc.name)
+			}
 		}
-		if err := checkDeployMacOSTimeouts([]byte(mutant)); err == nil {
+		err := checkDeployMacOSTimeouts(deploy, shardScript)
+		if err == nil {
 			t.Errorf("%s went undetected", tc.name)
+		} else if tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("%s failed for the wrong reason: %v", tc.name, err)
 		}
 	}
 }
