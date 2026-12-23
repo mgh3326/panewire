@@ -74,6 +74,12 @@ func TestStallCompletedJobNewOrderUsesDeliveryTime(t *testing.T) {
 	stallSafetyWatcherJournal(t, rig)
 	rig.observe("idle", 1, rig.now)
 	m := newStallReplayManager(t, rig)
+	m.hkJob = func(context.Context, string) (map[string]any, error) {
+		return map[string]any{"state": "completed", "task_id": float64(42)}, nil
+	}
+	m.hkTask = func(context.Context, string) ([]byte, error) {
+		return []byte(`{"id":42,"state":"reviewing","refs":{"job_id":"job-active"}}`), nil
+	}
 	agent := HerdrAgentState{PaneID: "workspace:pane-1", WorkspaceID: "workspace", Label: "worker-synthetic", Status: "idle", Harness: "codex"}
 	ctx := context.Background()
 	if err := m.scan(ctx, []HerdrAgentState{agent}, rig.now); err != nil {
