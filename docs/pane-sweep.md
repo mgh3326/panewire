@@ -178,6 +178,10 @@ same agent name, so both rows that close need it.
   not relayed, when hk holds the job `completed` or its record names a successor,
   or the job was replaced. A job whose owner grant or attempt changed by then is
   kept for a later pass.
+- The hub keeps the relayed `job.lost` in hk only: the owner lane's inbox,
+  unread count, wake and pane never see it, and hk lists the row delivered
+  `hub` / `filtered:failed-spawn-ended`
+  ([quiet delivery](quiet-delivery.md#records-kept-in-hk-only), hk 10241).
 - hk is written first. A failed write or lease release leaves the rest for a
   later pass, and a repeated pass writes nothing twice. Once hk holds this
   rule's end, or the job's `job.lost` is written, a later pass finishes it

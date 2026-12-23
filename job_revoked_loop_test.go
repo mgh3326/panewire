@@ -80,7 +80,7 @@ func TestDesignRevocationReceiptStopsResendLoop(t *testing.T) {
 		}
 	}
 
-	if got := strings.Count(logs.String(), "design lane record kept in hk only"); got != 1 {
+	if got := strings.Count(logs.String(), "filtered record kept in hk only"); got != 1 {
 		t.Fatalf("design revocation was processed %d times, want 1; logs=%s", got, logs.String())
 	}
 	if events := node.jobCompletionEvents(); len(events) != 0 {
@@ -122,7 +122,7 @@ func TestDesignRevocationRetriesAfterPersistFailure(t *testing.T) {
 	if got := node.jobCompletionEvents(); len(got) != 0 {
 		t.Fatalf("event remained after successful retry: %+v", got)
 	}
-	if got := strings.Count(logs.String(), "design lane record kept in hk only"); got != 1 {
+	if got := strings.Count(logs.String(), "filtered record kept in hk only"); got != 1 {
 		t.Fatalf("successful retry logged %d filtered records, want 1; logs=%s", got, logs.String())
 	}
 }

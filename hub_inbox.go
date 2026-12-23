@@ -226,7 +226,7 @@ func (h *HubServer) receiveInbox(kind string, event *hubJobEventPayload, sender 
 			return result, true
 		}
 	}
-	if reason := h.designFilterReason(kind, *event, lane); reason != "" {
+	if reason := h.hkOnlyFilterReason(kind, *event, lane); reason != "" {
 		if result, handled := h.receiveFiltered(kind, event, sender, senderID, reason); handled {
 			return result, true
 		}
@@ -528,6 +528,18 @@ func (h *HubServer) replayInboxAfterAgeGate(record handoffkeepRelayEvent) bool {
 		return false
 	}
 	event := relayEventFromRecord(record)
+	if reason := h.hkOnlyFilterReason(record.Kind, event, h.receivingLane(record.Kind, event)); reason != "" {
+		_, filed, ok := h.fileFilteredInHK(context.Background(), record.Kind, event, record.Machine, reason)
+		if !ok {
+			h.logger.Warn("filtered relay replay could not be marked delivered", "kind", record.Kind, "job", event.JobID, "reason", reason, "event_id", record.ID)
+			return true
+		}
+		if filed {
+			return true
+		}
+		// The idempotency key can return another event's row. Preserve this
+		// event by letting the ordinary replay path file it in the inbox.
+	}
 	// settled is strictly broader than the old injected-only check: a receiver
 	// read — including a must-ack item read before its ack — is evidence the
 	// lane already has the event, so a restart must not inject it again (hk

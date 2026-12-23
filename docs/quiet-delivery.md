@@ -263,18 +263,26 @@ the answerer — is also delivered (hk 3434), from a consult job's pane too: the
 session that asked waits for it in its pane. `job.escalate`, a worker's
 action events above, and the `decision`, `blocked`, `findings` and
 `automation-failed` types from anyone else still interrupt. Lanes that are not
-design lanes, `operator-desk` included, are unchanged, and so are `job.*`
-kinds.
+design lanes, `operator-desk` included, are unchanged by the reviewer-lifecycle
+rule. Other `job.*` kinds are unchanged by both rules.
 
 ### Records kept in hk only
 
-The lifecycle of a reviewer a daemon started is not an inbox item at all (hk
-4270, operator decisions 152 and 153). The daemon consumes it, and 469 of
-`mergewake-design`'s 500 listed items on 2026-11-12 were of this kind. For a
-design lane the hub files `job.completed`, `job.revoked` and the SPAWNED notice
-of such a job in hk as a relay row it marks delivered as `hub` /
-`filtered:reviewer-lifecycle`, and writes no inbox item, so the lane's `inbox
-list`, unread count and wake never see it.
+Two records are kept in hk only, each as a relay row the hub marks delivered
+with the reason, so the owner lane's inbox list, unread count, wake and pane
+never see it (hk 4270, operator decisions 152 and 153; hk 10241):
+
+- For **every** owner lane, a `job.lost` whose reason is exactly `failed_spawn`
+  (hk 10241). The node's 24 h pane sweep ends a failed spawn
+  ([pane sweep](pane-sweep.md#failed-spawns)) long after the owner heard
+  SPAWN_FAILED, so the loss is a record, not a request: the row is delivered
+  as `hub` / `filtered:failed-spawn-ended`. The rule reads kind and reason
+  only, never `final`, which hk's stored row does not carry, so a row the
+  startup replay finds undelivered is decided the same way.
+- For a **design** lane, the lifecycle of a reviewer a daemon started
+  (SPAWNED, `job.completed`, `job.revoked`). The daemon consumes it, and 469
+  of `mergewake-design`'s 500 listed items on 2026-11-12 were of this kind.
+  The row is delivered as `hub` / `filtered:reviewer-lifecycle`.
 
 **Recognised as daemon-started** when the hub's own saved spawn request for the
 job has `--role reviewer` and a job id that starts `mwr-` (mergewake's reviewer
@@ -294,13 +302,16 @@ depends only on the record and the saved spawn request, so a producer's retry
 after a lost acknowledgement or a hub restart decides the same way.
 
 Nothing is dropped: hk lists each filed row with `delivered_to`
-`hub/filtered:reviewer-lifecycle`, and the job's own hk record is unchanged.
-What still reaches a design lane is everything else: READY, BLOCKED, decision,
-findings, `order`, every `job.completed` of a worker (including one after its
-READY, unless it [names that READY](#a-ready-and-its-completion)), a design
-session's own spawn notices and the failures in
+`hub/filtered:<reason>` — `reviewer-lifecycle` or `failed-spawn-ended` — and
+the job's own hk record is unchanged. What still reaches a lane is everything
+else: READY, BLOCKED, decision, findings, `order`, every `job.completed` of a
+worker (including one after its READY, unless it [names that
+READY](#a-ready-and-its-completion)), a design session's own spawn notices and
+the failures in
 [hub spawn operations](hub-spawn-operations.md#notifications-and-telemetry).
-Lanes that are not design lanes are unchanged.
+Every `job.lost` reason but `failed_spawn` is delivered as before on every
+lane; the reviewer rule still covers only a design lane's SPAWNED,
+`job.completed` and `job.revoked` records of a daemon-started reviewer.
 
 **Not done under hk 4270:** hiding a `job.completed` that repeats a READY
 (since done for a completion that names its READY on an inbox-only lane,
