@@ -60,7 +60,8 @@ until their own change.
   429 with `Retry-After` seconds or date capped at a day and a 300 s default,
   `http`, `network`, `parse_error`, `probe_error`, `credentials`,
   `token_expired`, and the shared-store kinds `account_mismatch`,
-  `account_unverified`, `account_unknown`, `probe_failed`, `shared_*`). The
+  `account_unverified`, `account_unknown`, `identity_unreadable`,
+  `probe_failed`, `shared_*`). The
   node's login rule is
   unchanged: Login is missing only for `auth`, `auth_failed`, `credentials`
   and `token_expired`.
@@ -75,7 +76,10 @@ until their own change.
 - **Account key** `claude:<fp>`, `fp = hex(sha256("claude-account|" +
   oauthAccount.accountUuid))[:16]`, from `~/.claude.json` (or
   `$CLAUDE_CONFIG_DIR/.claude.json`), only when the login is shareable (the
-  secure-storage dir is not steered away from the config dir).
+  secure-storage dir is not steered away from the config dir). The identity
+  file is streamed with a 32 MiB bound. If present but oversized, unreadable or
+  invalid JSON, refresh and stored-reading lookup fail as `identity_unreadable`;
+  a missing file or one without an account stays `account_unknown`.
 - **Shared store flow.** The store is the `handoffkeep_env` named in the
   node's `spawn.json`. A fresh reading (valid as of the later of `measured_at`
   and `confirmed_at`, within 900 s, every window still running) is returned

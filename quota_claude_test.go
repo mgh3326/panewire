@@ -150,6 +150,12 @@ func claudeTestSource(spawnConfig string, files map[string]string, api claudeAPI
 				}
 				return nil, os.ErrNotExist
 			},
+			OpenFile: func(path string) (io.ReadCloser, error) {
+				if body, ok := files[path]; ok {
+					return io.NopCloser(strings.NewReader(body)), nil
+				}
+				return nil, os.ErrNotExist
+			},
 			RunCLI: func(context.Context, string, string, string) (string, error) { return "", errors.New("no claude here") },
 		},
 	}
@@ -387,6 +393,90 @@ func TestClaudeQuotaStoreConfiguration(t *testing.T) {
 	noAccount := map[string]string{"/home/u/.claude/.credentials.json": files["/home/u/.claude/.credentials.json"]}
 	if _, err := claudeTestSource(claudeStore(t, hk.server.URL), noAccount, api).Refresh(t.Context()); quota.KindOf(err) != quota.ErrKindAccountUnknown {
 		t.Fatalf("no account identity: %v", err)
+	}
+}
+
+func TestClaudeIdentityUnreadableRefreshAndStoredPaths(t *testing.T) {
+	hk := newClaudeHK(t)
+	spawn := claudeStore(t, hk.server.URL)
+	for _, tt := range []struct {
+		name    string
+		body    string
+		openErr error
+		message string
+	}{
+		{"oversized", `{"padding":"` + strings.Repeat("x", (32<<20)+1) + `"}`, nil, "identity file exceeds 32 MiB"},
+		{"unreadable", "", errors.New("sensitive path details"), "identity file is unreadable"},
+		{"invalid", `{"oauthAccount":`, nil, "identity file is not valid JSON"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			source := claudeTestSource(spawn, claudeLoginFiles(claudeSecret, claudeTestNow.Add(time.Hour)), claudeAPIReply(200, claudeAPIBody))
+			source.Claude.OpenFile = func(string) (io.ReadCloser, error) {
+				if tt.openErr != nil {
+					return nil, tt.openErr
+				}
+				return io.NopCloser(strings.NewReader(tt.body)), nil
+			}
+			for _, path := range []struct {
+				name string
+				call func() error
+			}{
+				{"refresh", func() error { _, err := source.Refresh(t.Context()); return err }},
+				{"stored", func() error { _, err := source.stored(t.Context()); return err }},
+			} {
+				t.Run(path.name, func(t *testing.T) {
+					err := path.call()
+					want := quota.ErrKindIdentityUnreadable + ": " + tt.message
+					if quota.KindOf(err) != quota.ErrKindIdentityUnreadable || err.Error() != want {
+						t.Fatalf("error=%v, want %q", err, want)
+					}
+					if strings.Contains(err.Error(), claudeSecret) || strings.Contains(err.Error(), "/home/u") || strings.Contains(err.Error(), "sensitive path") {
+						t.Fatalf("private identity data reached error: %v", err)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestClaudeMissingIdentityKeepsAccountUnknown(t *testing.T) {
+	hk := newClaudeHK(t)
+	spawn := claudeStore(t, hk.server.URL)
+	for _, tt := range []struct {
+		name string
+		open func(string) (io.ReadCloser, error)
+	}{
+		{"missing", func(string) (io.ReadCloser, error) { return nil, os.ErrNotExist }},
+		{"without account", func(string) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(`{"other":true}`)), nil
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			source := claudeTestSource(spawn, claudeLoginFiles(claudeSecret, claudeTestNow.Add(time.Hour)), claudeAPIReply(200, claudeAPIBody))
+			source.Claude.OpenFile = tt.open
+			for _, call := range []struct {
+				name string
+				run  func() error
+			}{
+				{"refresh", func() error { _, err := source.Refresh(t.Context()); return err }},
+				{"stored", func() error { _, err := source.stored(t.Context()); return err }},
+			} {
+				t.Run(call.name, func(t *testing.T) {
+					if err := call.run(); quota.KindOf(err) != quota.ErrKindAccountUnknown {
+						t.Fatalf("error=%v, want account_unknown", err)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestClaudeIdentityUnreadableRemainsUnknownLogin(t *testing.T) {
+	if got := quotaErrorKind(quota.Fail(quota.ErrKindIdentityUnreadable, "identity file is unreadable")); got != quota.ErrKindIdentityUnreadable {
+		t.Fatalf("status kind=%q", got)
+	}
+	if fleetQuotaLoginMissingKinds[quota.ErrKindIdentityUnreadable] {
+		t.Fatal("an unreadable identity was classified as a missing login")
 	}
 }
 

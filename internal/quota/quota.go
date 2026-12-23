@@ -28,6 +28,7 @@ const (
 	ErrKindAccountMismatch     = "account_mismatch"
 	ErrKindAccountUnverified   = "account_unverified"
 	ErrKindAccountUnknown      = "account_unknown"
+	ErrKindIdentityUnreadable  = "identity_unreadable"
 	ErrKindProbeFailed         = "probe_failed"
 	ErrKindSharedFailed        = "shared_failed" // an in-flight shared measurement ended without a publication
 	ErrKindSharedPending       = "shared_pending"

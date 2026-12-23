@@ -30,6 +30,7 @@ const (
 	apiBodyLimit     = 2 << 20
 	defaultRateWait  = 300 * time.Second
 	credentialsLimit = 1 << 20
+	identityLimit    = 32 << 20
 )
 
 // Doer is the HTTP client the usage request goes through.
@@ -59,8 +60,10 @@ type Config struct {
 	// GOOS is the platform name; empty is runtime.GOOS. The keychain is read
 	// only for "darwin".
 	GOOS string
-	// ReadFile reads a credential or identity file; nil is os.ReadFile.
+	// ReadFile reads a credential file; nil is os.ReadFile.
 	ReadFile func(string) ([]byte, error)
+	// OpenFile opens the identity file for bounded streaming; nil uses os.Open.
+	OpenFile func(string) (io.ReadCloser, error)
 	// Keychain returns the item for a service name (`security
 	// find-generic-password -s <service> -w`); nil runs `security`.
 	Keychain func(ctx context.Context, service string) ([]byte, error)
@@ -129,7 +132,10 @@ func measureShareable(ctx context.Context, cfg Config, loc locations, token stri
 	if err != nil {
 		return quota.Observation{}, err
 	}
-	identityFP := cfg.accountFP(loc.identity)
+	identityFP, err := cfg.accountFP(loc.identity)
+	if err != nil {
+		return quota.Observation{}, err
+	}
 	if identityFP == "" {
 		return quota.Observation{}, quota.Fail(quota.ErrKindAccountUnverified, "account not verified")
 	}
@@ -186,9 +192,16 @@ func (c Config) currentToken(ctx context.Context, loc locations) (string, bool) 
 // AccountFP is this host's claude account fingerprint, "" when the login is
 // not one an account may be shared from or has no recorded account.
 func AccountFP(cfg Config) string {
+	fp, _ := AccountFPWithError(cfg)
+	return fp
+}
+
+// AccountFPWithError returns the stored account fingerprint and reports an
+// existing but unreadable identity file as identity_unreadable.
+func AccountFPWithError(cfg Config) (string, error) {
 	loc := cfg.locations()
 	if !loc.shareable {
-		return ""
+		return "", nil
 	}
 	return cfg.accountFP(loc.identity)
 }
@@ -352,6 +365,144 @@ func (c Config) readObject(path string) map[string]any {
 		return map[string]any{}
 	}
 	return decodeObject(data)
+}
+
+// readIdentityAccountFP extracts oauthAccount.accountUuid without loading the
+// identity file. It consumes at most identityLimit+1 bytes and validates the
+// complete JSON object so trailing data and later duplicate keys keep their
+// historical meaning. As with decodeObject, data after the first object is
+// ignored; duplicate oauthAccount keys inside that object are last-wins.
+func (c Config) readIdentityAccountFP(path string) (string, error) {
+	var input io.ReadCloser
+	var err error
+	if c.OpenFile != nil {
+		input, err = c.OpenFile(path)
+	} else {
+		input, err = os.Open(path)
+	}
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", quota.Fail(quota.ErrKindIdentityUnreadable, "identity file is unreadable")
+	}
+	if input == nil {
+		return "", quota.Fail(quota.ErrKindIdentityUnreadable, "identity file is unreadable")
+	}
+	defer input.Close()
+
+	stream := &identityStream{reader: input}
+	limited := &io.LimitedReader{R: stream, N: identityLimit + 1}
+	decoder := json.NewDecoder(limited)
+	decoder.UseNumber()
+	var uuid string
+	valid := false
+	if first, tokenErr := decoder.Token(); tokenErr == nil {
+		if first != json.Delim('{') {
+			valid = skipIdentityValue(decoder, first) == nil
+		} else {
+			valid = true
+			for decoder.More() {
+				key, keyErr := decoder.Token()
+				if keyErr != nil {
+					valid = false
+					break
+				}
+				name, ok := key.(string)
+				if !ok {
+					valid = false
+					break
+				}
+				if name == "oauthAccount" {
+					var value any
+					if decoder.Decode(&value) != nil {
+						valid = false
+						break
+					}
+					uuid = str(object(value)["accountUuid"])
+				} else {
+					var skipped json.RawMessage
+					if decoder.Decode(&skipped) != nil {
+						valid = false
+						break
+					}
+				}
+			}
+			if valid {
+				closing, tokenErr := decoder.Token()
+				valid = tokenErr == nil && closing == json.Delim('}')
+			}
+		}
+	}
+	// Drain through the sentinel byte even after a syntax error so an oversized
+	// file always receives the size-specific fixed error.
+	_, _ = io.Copy(io.Discard, limited)
+	if limited.N == 0 {
+		return "", quota.Fail(quota.ErrKindIdentityUnreadable, "identity file exceeds 32 MiB")
+	}
+	if stream.err != nil {
+		return "", quota.Fail(quota.ErrKindIdentityUnreadable, "identity file is unreadable")
+	}
+	if !valid {
+		return "", quota.Fail(quota.ErrKindIdentityUnreadable, "identity file is not valid JSON")
+	}
+	return fingerprint(uuid), nil
+}
+
+func skipIdentityValue(decoder *json.Decoder, first json.Token) error {
+	delim, ok := first.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '[':
+		for decoder.More() {
+			token, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			if err := skipIdentityValue(decoder, token); err != nil {
+				return err
+			}
+		}
+		closing, err := decoder.Token()
+		if err != nil || closing != json.Delim(']') {
+			return io.ErrUnexpectedEOF
+		}
+	case '{':
+		for decoder.More() {
+			if _, err := decoder.Token(); err != nil {
+				return err
+			}
+			token, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			if err := skipIdentityValue(decoder, token); err != nil {
+				return err
+			}
+		}
+		closing, err := decoder.Token()
+		if err != nil || closing != json.Delim('}') {
+			return io.ErrUnexpectedEOF
+		}
+	default:
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
+type identityStream struct {
+	reader io.Reader
+	err    error
+}
+
+func (r *identityStream) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if err != nil && err != io.EOF {
+		r.err = err
+	}
+	return n, err
 }
 
 func decodeObject(data []byte) map[string]any {
