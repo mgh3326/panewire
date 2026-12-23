@@ -138,9 +138,10 @@ type nodePaneCaptureArgs struct {
 }
 
 type nodeWorktreeInspectArgs struct {
-	Cwd          string `json:"cwd"`
-	VerifyBranch bool   `json:"verify_branch,omitempty"`
-	ExpectedDir  string `json:"expected_dir,omitempty"`
+	Cwd          string                    `json:"cwd"`
+	VerifyBranch bool                      `json:"verify_branch,omitempty"`
+	ExpectedDir  string                    `json:"expected_dir,omitempty"`
+	Evidence     *nodeWorktreeEvidenceArgs `json:"evidence,omitempty"`
 }
 
 // nodeAgentRow keeps herdr's own field names so a caller that already decodes
@@ -200,8 +201,9 @@ type nodeWorktree struct {
 }
 
 type nodeWorktreeInspectResult struct {
-	Worktree *nodeWorktree `json:"worktree"`
-	Check    string        `json:"check,omitempty"`
+	Worktree *nodeWorktree         `json:"worktree"`
+	Check    string                `json:"check,omitempty"`
+	Evidence *nodeWorktreeEvidence `json:"evidence,omitempty"`
 }
 
 // validNodeJobName is the one name grammar a job id and every directory named
@@ -514,7 +516,10 @@ func nodeWorktreeInspectFields(raw json.RawMessage) bool {
 		return false
 	}
 	for key, value := range fields {
-		if (key != "cwd" && key != "expected_dir" && key != "verify_branch") || isJSONNull(value) {
+		if (key != "cwd" && key != "expected_dir" && key != "verify_branch" && key != "evidence") || isJSONNull(value) {
+			return false
+		}
+		if key == "evidence" && !nodeWorktreeEvidenceArgFields(value) {
 			return false
 		}
 	}
@@ -613,7 +618,8 @@ func parseNodeCommandArgs(op string, raw json.RawMessage) (any, bool) {
 		return args, decodeNodeCommandStrict(raw, &args) && validNodeJobName(args.Job) && validNodeCommandPath(args.Report)
 	case nodeCommandWorktreeInspect:
 		var args nodeWorktreeInspectArgs
-		return args, decodeNodeCommandStrict(raw, &args) && validNodeCommandPath(args.Cwd) && (args.ExpectedDir == "" || validNodeJobName(args.ExpectedDir))
+		return args, decodeNodeCommandStrict(raw, &args) && validNodeCommandPath(args.Cwd) && (args.ExpectedDir == "" || validNodeJobName(args.ExpectedDir)) &&
+			(args.Evidence == nil || validNodeRefName(args.Evidence.Base))
 	case nodeCommandWorktreeList:
 		var args nodeWorktreeListArgs
 		valid := decodeNodeCommandStrict(raw, &args) && validNodeCommandPath(args.Common) && (args.Limit == nil || (*args.Limit >= 1 && *args.Limit <= 100))
@@ -743,7 +749,7 @@ func canonicalNodeCommandResult(op string, raw json.RawMessage) (json.RawMessage
 		target = result
 	case nodeCommandWorktreeInspect:
 		var result nodeWorktreeInspectResult
-		valid = decodeNodeCommandStrict(raw, &result)
+		valid = decodeNodeCommandStrict(raw, &result) && validNodeWorktreeInspectResult(result)
 		target = result
 	case nodeCommandWorktreeList:
 		var result nodeWorktreeListResult
@@ -1212,7 +1218,11 @@ func (client *HubClient) runNodeCommand(ctx context.Context, op string, raw json
 		defer client.nodeCommandMu.Unlock()
 		return client.nodeJobDone(ctx, args)
 	case nodeWorktreeInspectArgs:
-		result := nodeWorktreeInspect(ctx, client.nodeGitRunner(), args.Cwd)
+		git := client.nodeGitRunner()
+		if args.Evidence != nil {
+			git = client.nodeEvidenceGitRunner()
+		}
+		result := nodeWorktreeInspect(ctx, git, args.Cwd)
 		if args.ExpectedDir != "" {
 			root, err := client.nodeWorkRoot()
 			if err != nil || result.Worktree == nil || !nodeSamePath(result.Worktree.Path, filepath.Join(root, args.ExpectedDir)) {
@@ -1221,6 +1231,10 @@ func (client *HubClient) runNodeCommand(ctx context.Context, op string, raw json
 		}
 		if args.VerifyBranch {
 			result.Check = nodeWorktreeVerifyReadOnly(ctx, client.nodeGitRunner(), result.Worktree)
+		}
+		if args.Evidence != nil && result.Worktree != nil {
+			result.Evidence = nodeReadWorktreeEvidence(ctx, git, result.Worktree, args.Evidence.Base)
+			nodeBoundWorktreeEvidence(result)
 		}
 		return result, ""
 	case nodeWorktreeListArgs:

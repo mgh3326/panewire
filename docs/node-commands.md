@@ -1218,7 +1218,7 @@ that changed after the snapshot refuses the close.
 
 ### `worktree.inspect`
 
-`args: {cwd, expected_dir?, verify_branch?}`. Returns `{"worktree":null}` unless `cwd` is inside a linked git
+`args: {cwd, expected_dir?, verify_branch?, evidence?}`. Returns `{"worktree":null}` unless `cwd` is inside a linked git
 worktree (an ordinary directory, a bare repository, a clone's canonical
 checkout, or a path git cannot read is null). The node asks git for absolute
 paths (`rev-parse --path-format=absolute`, git 2.31 or later) rather than
@@ -1241,6 +1241,40 @@ When `expected_dir` is present, the resolved checkout must equal
 `locked`, `unpushed`, or `unreadable`. The node reads Git status and the remote
 branch without fetching or changing the checkout; an origin tip whose ancestry
 cannot be verified locally is refused as `unpushed`.
+
+With `evidence:{"base":"<branch>"}` the result also carries `evidence`, what a
+caller needs to judge an orphan worktree. `evidence` is absent when `worktree`
+is null, including on `check:"mismatch"`. `base` is required and is a branch
+name; `evidence:null` or any other key inside it is refused. An older hub or
+node refuses the arg.
+
+**A non-empty `error` or `ignored_truncated:true` means unknown: keep the
+worktree.** The other fields then hold only what could be read.
+
+| field | meaning |
+|---|---|
+| `locked` | `git worktree lock` holds it |
+| `modified` | any tracked change or untracked file (`--untracked-files=normal` and `--ignore-submodules=none`, whatever the user's config says) |
+| `ignored` | array (never null) of ignored paths exactly as `git status --porcelain --ignored --untracked-files=normal -z` prints them, a wholly ignored directory as one `dir/` entry |
+| `ignored_truncated` | true when the array was cut to keep the whole result under 28 KiB |
+| `merged` | HEAD is an ancestor of the local `refs/remotes/origin/<base>`; no fetch |
+| `upstream` | the branch's configured upstream as a full `refs/remotes/...` name, else `""` (detached, none, or not a remote ref) |
+| `upstream_head` | the commit that upstream ref points to locally, else `""` |
+| `touched_at` | unix seconds: the newest mtime of the worktree gitdir's `index`, `HEAD`, `logs/HEAD` and the worktree root directory; 0 when one cannot be read |
+| `error` | `""` or one fixed code naming the first read that failed |
+
+The codes are `lock-unreadable`, `status-unreadable`, `base-unreadable`,
+`upstream-unreadable`, `mtime-unreadable`, `head-changed` and `timeout`. A
+missing `origin/<base>` ref is `base-unreadable`, never `merged:false`. No
+configured upstream is not an error. `head-changed` means HEAD no longer read
+as `worktree.head` after the other reads. A git that succeeds but reports that
+it skipped something (an unreadable directory, a broken ref) failed that read,
+and so does an ignored name that is not UTF-8.
+
+The evidence reads share one 5-second budget. They are read-only: every git
+call of the request's inspection and evidence uses `--no-optional-locks`,
+nothing fetches, and no command or clone lock is taken. No git output beyond
+these fields reaches the reply or the log.
 
 ### `worktree.list`
 
