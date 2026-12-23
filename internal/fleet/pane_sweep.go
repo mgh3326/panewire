@@ -43,6 +43,10 @@ const paneSweepOwnerAge = time.Hour
 // paneSweepKeepAge is how long a --keep pane stays after its job ended.
 const paneSweepKeepAge = 24 * time.Hour
 
+// paneSweepNoPRAge is how long after its newest completion a completed author
+// with no PR keeps its pane while its task stays open (pane_sweep_no_pr.go).
+const paneSweepNoPRAge = 24 * time.Hour
+
 // paneSweepStaleAge is how old a job's end must be for its still-open, not
 // working pane to count as stale: the count each node reports to the hub, whose
 // alarm means the host is collecting finished panes (hk 4904). A day is well
@@ -235,6 +239,9 @@ type paneSweepEnd struct {
 	// notice may say that no open PR matched (hk 7510).
 	prChecked   bool
 	taskRebound bool
+	// noPR: a completed author bound to its live task, closed because it
+	// proved to have no PR (pane_sweep_no_pr.go).
+	noPR bool
 }
 
 const paneSweepEndIntentKind = "job.pane_sweep_end_intent"
@@ -862,7 +869,8 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 				reason = "pr_state_unknown"
 			case author && status.JobID == j.ID && !status.Ended() &&
 				!slices.Contains([]string{"merged", "deployed", "completed", "dropped", "duplicate"}, status.State):
-				reason = "task_bound"
+				reason = s.paneSweepNoPRKeep(ctx, a, j, task, status, endAt, now, agents, prs)
+				end.noPR = reason == ""
 			case end.byJob && status.JobID != "" && status.JobID != j.ID:
 				// A binding that still names this job's parent or an ancestor
 				// is a failed rebind, not a move: the author waits on its open
@@ -1620,10 +1628,22 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	if reason := paneOwnershipProof(current, fresh); reason != "" {
 		return s.paneUnlistedHeld(ctx, a, current, task, swept, reason)
 	}
+	release, closeTimeout := func() {}, time.Duration(0)
+	if end.noPR {
+		unlock, reason := s.paneSweepNoPRFence(ctx, tryCtx, a, current, task, end, fresh)
+		if reason != "" {
+			return paneSweepKept(reason)
+		}
+		defer unlock()
+		release, closeTimeout = unlock, paneSweepNoPRCloseTimeout
+	}
 	if !a.sameJobOwnerEpoch(current) {
 		return paneSweepKept("job_changed")
 	}
-	if err := a.must(ctx, "herdr", "pane", "close", j.Pane); err != nil {
+	closed := a.callWithTimeout(ctx, closeTimeout, "herdr", "pane", "close", j.Pane)
+	// The reap writes the ledger, so the events lock goes first.
+	release()
+	if check(closed, "herdr") != nil {
 		return paneSweepKept("close_failed")
 	}
 	s.reapSweptPaneHeld(ctx, a, current, current, task, end, session, haveSession, now)
@@ -1634,14 +1654,14 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 }
 
 // paneSweepAuthorCloseNoticed reports that a close is one the job's owner
-// hears about (hk 7498): a completed author's pane, closed on its deadline
-// while its task is still live (the job's own end, not the task's), so the
-// owner may still be talking to it. An idle pane's early close is the
+// hears about (hk 7498): a completed author's pane, closed on its deadline or
+// as one with no PR while its task is still live (the job's own end, not the
+// task's), so the owner may still be talking to it. An idle pane's early close is the
 // ordinary end of a READY, a job a successor names (--keep or not) has the
 // replaced close's notice, and a close
 // after the task ended tells the owner nothing new.
 func paneSweepAuthorCloseNoticed(j Job, end paneSweepEnd) bool {
-	return end.due && end.byJob && paneSweepAwaitsPR(j) && paneSweepReplacedBy(j) == ""
+	return (end.due || end.noPR) && end.byJob && paneSweepAwaitsPR(j) && paneSweepReplacedBy(j) == ""
 }
 
 // closeStillEnded reports that the job's latest record still carries the end
@@ -1957,6 +1977,8 @@ func (a *App) announceReplacedClose(ctx context.Context, j Job, successor string
 // has nothing to check (hk 7510).
 func completedAuthorCloseBasis(j Job, end paneSweepEnd) string {
 	switch {
+	case end.noPR:
+		return fmt.Sprintf("no PR recorded, completed %dh ago", int(paneSweepNoPRAge/time.Hour))
 	case end.prChecked:
 		return "no open PR matched its worktree"
 	case end.taskRebound:
