@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
+	"errors"
 	"io/fs"
 	"net/http"
 	"os"
@@ -470,5 +472,144 @@ func TestNodeWorktreePruneReplyBudgetCutsAndReports(t *testing.T) {
 	}
 	if budget.used > nodeCommandMaxResultBytes {
 		t.Fatalf("used=%d exceeds reply bound %d", budget.used, nodeCommandMaxResultBytes)
+	}
+}
+
+// A huge older_than_s must still keep a registration used a moment ago: the
+// age is compared in whole seconds, so no Duration overflow can wrap it.
+func TestNodeWorktreePruneHugeOlderThanKeepsRegistration(t *testing.T) {
+	fixture := newNodeWorktreeFixture(t)
+	fixture.cloneRepo(t)
+	dir, _ := fixture.addWorktree(t, "huge")
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	ageAdmin(t, pruneAdminDir(t, fixture, dir), pruneAged())
+	result, code := nodeRun(t, fixture.client(), nodeCommandWorktreePrune, pruneArgs(fixture.clone, 10000000000, false))
+	if code != "" {
+		t.Fatalf("code=%q", code)
+	}
+	if got := prunedPaths(t, result); len(got) != 0 {
+		t.Fatalf("pruned=%v with a 317-year age floor", got)
+	}
+	if kept := keptReasons(t, result); kept[dir] != nodePruneKeptTooYoung {
+		t.Fatalf("kept=%v, want too-young for %s", kept, dir)
+	}
+}
+
+// A .git symlink inside the root that leads to a git directory outside it is a
+// clone outside the root: its registrations are refused, not pruned.
+func TestNodeWorktreePruneRefusesSymlinkedGitDirOutsideRoot(t *testing.T) {
+	fixture := newNodeWorktreeFixture(t)
+	fixture.cloneRepo(t)
+	client := fixture.client()
+	foreign := filepath.Join(fixture.root, "foreign")
+	nodeGit(t, fixture.root, "clone", "-q", fixture.origin, foreign)
+	outside := filepath.Join(fixture.root, "foreign-wt")
+	nodeGit(t, foreign, "worktree", "add", "-q", "-b", "job/foreign-wt", outside, "main")
+	if err := os.RemoveAll(outside); err != nil {
+		t.Fatal(err)
+	}
+	foreignAdmin := filepath.Join(foreign, ".git", "worktrees", "foreign-wt")
+	ageAdmin(t, foreignAdmin, pruneAged())
+	linked := filepath.Join(fixture.workRoot, "linked")
+	if err := os.Mkdir(linked, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(foreign, ".git"), filepath.Join(linked, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	result, code := nodeRun(t, client, nodeCommandWorktreePrune, pruneArgs(linked, 86400, false))
+	if code != "" || result["outcome"] != nodeRemoveOutsideWorkRoot {
+		t.Fatalf("outcome=%v code=%q, want outside-work-root", result["outcome"], code)
+	}
+	if _, err := os.Stat(foreignAdmin); err != nil {
+		t.Fatalf("registration outside the root was touched: %v", err)
+	}
+}
+
+// A missing worktree whose admin directory holds submodule git directories is
+// kept, in dry run as well: removing it would delete their unpushed commits.
+func TestNodeWorktreePruneKeepsRegistrationWithSubmodules(t *testing.T) {
+	fixture := newNodeWorktreeFixture(t)
+	fixture.cloneRepo(t)
+	client := fixture.client()
+	dir, _ := fixture.addWorktree(t, "submodule")
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	admin := pruneAdminDir(t, fixture, dir)
+	ageAdmin(t, admin, pruneAged())
+	if err := os.MkdirAll(filepath.Join(admin, "modules", "sub"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, dryRun := range []bool{true, false} {
+		result, code := nodeRun(t, client, nodeCommandWorktreePrune, pruneArgs(fixture.clone, 86400, dryRun))
+		if code != "" {
+			t.Fatalf("code=%q", code)
+		}
+		if got := prunedPaths(t, result); len(got) != 0 {
+			t.Fatalf("dry_run=%v pruned=%v", dryRun, got)
+		}
+		if kept := keptReasons(t, result); kept[dir] != nodePruneKeptGitRefused {
+			t.Fatalf("dry_run=%v kept=%v, want git-refused", dryRun, kept)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(admin, "modules", "sub")); err != nil {
+		t.Fatalf("submodule git directory was removed: %v", err)
+	}
+}
+
+// A git call the deadline kills must not be read as an answer: the run is cut,
+// not reported as a head-unreachable or git-refused row.
+func TestNodeWorktreePruneDeadlineIsNotAnAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		match func(args []string) bool
+	}{
+		{"reachability-check", func(args []string) bool { return slices.Contains(args, "show-ref") }},
+		{"removal", func(args []string) bool { return slices.Contains(args, "worktree") && slices.Contains(args, "remove") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newNodeWorktreeFixture(t)
+			fixture.cloneRepo(t)
+			dir, _ := fixture.addWorktree(t, "cut-"+tc.name)
+			if err := os.RemoveAll(dir); err != nil {
+				t.Fatal(err)
+			}
+			ageAdmin(t, pruneAdminDir(t, fixture, dir), pruneAged())
+			client := fixture.client()
+			real := client.nodeGitRunner()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			client.nodeGit = func(c context.Context, args ...string) ([]byte, error) {
+				if tc.match(args) {
+					cancel() // the deadline fires while this git call runs
+					return nil, errors.New("signal: killed")
+				}
+				return real(c, args...)
+			}
+			raw, err := json.Marshal(pruneArgs(fixture.clone, 86400, false))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, code := client.runNodeCommand(ctx, nodeCommandWorktreePrune, raw)
+			if code != "" {
+				t.Fatalf("code=%q", code)
+			}
+			result, ok := got.(nodeWorktreePruneResult)
+			if !ok {
+				t.Fatalf("result=%#v", got)
+			}
+			if !result.Truncated {
+				t.Fatal("a run the deadline cut must report truncated")
+			}
+			if len(result.Pruned) != 0 || len(result.Kept) != 0 {
+				t.Fatalf("killed git read as an answer: pruned=%v kept=%v", result.Pruned, result.Kept)
+			}
+			if !strings.Contains(pruneListing(t, fixture.clone), dir) {
+				t.Fatal("registration removed by a cut run")
+			}
+		})
 	}
 }

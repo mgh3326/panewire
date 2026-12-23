@@ -206,8 +206,16 @@ func nodePruneKeptReason(ctx context.Context, git relayCommandRunner, commonDir 
 	if err != nil {
 		return nodePruneKeptAgeUnreadable
 	}
-	if now.Sub(newest) < time.Duration(olderThanS)*time.Second {
+	// Whole seconds: a Duration of older_than_s seconds overflows int64 for
+	// large values, which would turn the age guard off.
+	if int64(now.Sub(newest)/time.Second) < olderThanS {
 		return nodePruneKeptTooYoung
+	}
+	// A linked worktree's submodules keep their git directories under its admin
+	// directory. Removing a missing worktree deletes them with it, and the
+	// superproject HEAD does not show what they hold, so the registration stays.
+	if _, err := os.Lstat(filepath.Join(reg.admin, "modules")); !errors.Is(err, fs.ErrNotExist) {
+		return nodePruneKeptGitRefused
 	}
 	if !nodePruneHeadReachable(ctx, git, commonDir, reg.admin) {
 		return nodePruneKeptHeadUnreachable
@@ -281,6 +289,11 @@ func (client *HubClient) nodeWorktreePrune(ctx context.Context, args nodeWorktre
 	if err != nil {
 		return nodeWorktreePruneOutcome{Outcome: nodeOutcomeGitFailed}, ""
 	}
+	// The git directory itself may be a symlink out of the root (a .git link in
+	// a clone under the root): the registrations it names are not ours to prune.
+	if !nodePathWithin(workRoot, commonDir) {
+		return nodeWorktreePruneOutcome{Outcome: nodeRemoveOutsideWorkRoot}, ""
+	}
 	// The per-clone lock is named by the main checkout, as worktree.remove names
 	// it: the parent of the common git directory.
 	main := filepath.Dir(filepath.Clean(commonDir))
@@ -337,7 +350,15 @@ func (client *HubClient) nodeWorktreePrune(ctx context.Context, args nodeWorktre
 		} else if !missing {
 			continue
 		}
-		if reason := nodePruneKeptReason(ctx, git, commonDir, reg, args.OlderThanS, now); reason != "" {
+		reason := nodePruneKeptReason(ctx, git, commonDir, reg, args.OlderThanS, now)
+		if ctx.Err() != nil {
+			// A git call the deadline killed reads as an empty answer, so the
+			// reason above proves nothing: stop and report the run as cut.
+			result.Truncated = true
+			slog.Warn("worktree.prune: run ended during a registration check", "common", args.Common)
+			break
+		}
+		if reason != "" {
 			keep(reg.path, reason)
 			continue
 		}
@@ -355,6 +376,12 @@ func (client *HubClient) nodeWorktreePrune(ctx context.Context, args nodeWorktre
 			continue
 		}
 		if _, err := git(ctx, "-C", commonDir, "worktree", "remove", reg.path); err != nil {
+			if ctx.Err() != nil {
+				// A removal the deadline killed is not git's refusal.
+				result.Truncated = true
+				slog.Warn("worktree.prune: run ended during a removal", "path", reg.path)
+				break
+			}
 			slog.Warn("worktree.prune: git refused to remove missing registration", "path", reg.path)
 			keep(reg.path, nodePruneKeptGitRefused)
 			continue
