@@ -420,7 +420,13 @@ quota stop) dates its new end from that revival, never from the old
 completion. Inside that hour the pane may
 still close the old way: after it stayed `idle` or `done` for
 `--task-pane-sweep-grace` (default `10m`; `blocked` never counts). A working,
-renamed or missing pane resets the grace, as does a daemon restart.
+renamed or missing pane resets the grace, as does a daemon restart. When the
+end is the implementer's own announced quota stop, that idle grace counts
+from the later of the first idle sighting and the `job.lost` event's own
+time — an unreadable event time counts as the pass's now — while the hour
+deadline is unchanged. When the task itself ended, the end stays task-derived
+and keeps the base grace even if the implementer's record is an announced
+quota stop.
 
 The hub's maintenance ticker additionally orders `pane.sweep {"age_s": N}`
 every `--pane-sweep-interval` (default `10m`) with `N` from `--pane-sweep-age`
