@@ -281,6 +281,17 @@ dropped when rechecked under that lock (see the stale-decision rule below).
 intent was cancelled. The operation journal remains unchanged. A cancelled
 intent alone does not prove that its pane or watcher has stopped writing hk.
 
+**`completed`** (hk 10201). An answer that fills `attempt`, from either
+`pane.close_status` or `pane.close_release`, also carries `completed`: the
+ledger file name of the job's newest `job.completed` or `job.completion` event,
+over the whole ledger in numeric sequence order, from the same read of the
+ledger as `attempt`. It is omitted when the job has no completion. A hub before
+hk 10201 decodes the answer strictly and would refuse all of it, so the node
+sends `completed` only on a connection whose hub listed
+`close_status_completed` in `hub.features`; any other hub gets the answer it
+always got. The hub uses it to tell a quota stop of a running revived author
+from an earlier one ([quota-stop.md](quota-stop.md)).
+
 **A missing job** (hk 5296). The close journal lives in the job's directory,
 so a directory the job-dir TTL removed takes its release tombstone with it,
 and a bare "no such directory" answer is not proof: a delayed `pane.close_op`

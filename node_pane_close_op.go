@@ -229,6 +229,12 @@ type nodeCloseOpRefArgs struct {
 // type so the dispatcher can tell release from status.
 type nodeCloseOpReleaseArgs nodeCloseOpRefArgs
 
+// hubFeatureCloseStatusCompleted is listed in hub.features by a hub that reads
+// completed in a close status or release answer. An older hub decodes the
+// answer strictly and would refuse all of it for the unknown field, so the
+// node sends completed only to a hub that listed this (nodeCommandWire).
+const hubFeatureCloseStatusCompleted = "close_status_completed"
+
 type nodeCloseOpStatusResult struct {
 	State    string `json:"state"`
 	Released bool   `json:"released"`
@@ -239,6 +245,10 @@ type nodeCloseOpStatusResult struct {
 	// for it must name; empty when the job has no readable attempt.
 	Attempt string `json:"attempt"`
 	Reason  string `json:"reason,omitempty"`
+	// Completed is the ledger file name of the job's newest completion, by
+	// sequence over the whole ledger, from the same read as Attempt; empty
+	// when the job has none (hk 10201).
+	Completed string `json:"completed,omitempty"`
 	// MissingEpoch is the missing-job proof (hk 5296): the job's directory is
 	// gone, and the node holds a durable tombstone for this request that
 	// fences it, so a delayed pane.close_op under the id can never act on a
@@ -282,13 +292,16 @@ func validNodePaneCloseOpResult(result nodePaneCloseOpResult) bool {
 }
 
 func validNodeCloseOpStatusResult(result nodeCloseOpStatusResult) bool {
-	if result.MissingEpoch != 0 && (result.State != nodeCloseOpNone || result.Attempt != "" || result.Released || result.Settled || result.Reason != "") {
+	if result.MissingEpoch != 0 && (result.State != nodeCloseOpNone || result.Attempt != "" || result.Completed != "" || result.Released || result.Settled || result.Reason != "") {
 		return false
 	}
 	if !validHandoverCloseReason(result.Reason) || result.Reason != "" && result.State != fleet.CloseOpRefused {
 		return false
 	}
 	if result.Attempt != "" && !validNodeAttemptToken(result.Attempt) {
+		return false
+	}
+	if result.Completed != "" && !validNodeAttemptToken(result.Completed) {
 		return false
 	}
 	if result.Settled && result.State != fleet.CloseOpClosed && result.State != fleet.CloseOpGone && result.State != fleet.CloseOpUnknown {
@@ -598,6 +611,9 @@ type nodeCloseTarget struct {
 	// hubClose: a hub-close intent was recorded on this attempt; it keeps
 	// intent set for the rest of the attempt.
 	hubClose bool
+	// completed is the newest completion event of the whole ledger, whatever
+	// attempt it ended; a later claim or re-prompt keeps it.
+	completed string
 }
 
 func readNodeCloseTarget(job *os.Root) (nodeCloseTarget, error) {
@@ -606,7 +622,12 @@ func readNodeCloseTarget(job *os.Root) (nodeCloseTarget, error) {
 		return nodeCloseTarget{}, err
 	}
 	var target nodeCloseTarget
+	var completed string
 	for _, event := range events {
+		// The events are in sequence order, so the last one seen is the newest.
+		if relayLaneJobCompleted(event.kind) {
+			completed = event.name
+		}
 		switch {
 		case nodeJobClaimKind(event.kind):
 			target = nodeCloseTarget{attempt: event.name, role: event.role}
@@ -645,6 +666,7 @@ func readNodeCloseTarget(job *os.Root) (nodeCloseTarget, error) {
 			target.ended = true
 		}
 	}
+	target.completed = completed
 	return target, nil
 }
 
@@ -1383,9 +1405,11 @@ func (client *HubClient) runCloseOpRef(args nodeCloseOpRefArgs, release bool) (a
 			if code := client.cancelUnregisteredIntent(job, jobDir, args); code != "" {
 				return nil, code
 			}
-			return nodeCloseOpStatusResult{State: fleet.CloseOpCancelled, Released: true, Attempt: currentAttempt(job)}, ""
+			attempt, completed := currentAttempt(job)
+			return nodeCloseOpStatusResult{State: fleet.CloseOpCancelled, Released: true, Attempt: attempt, Completed: completed}, ""
 		}
-		return nodeCloseOpStatusResult{State: nodeCloseOpNone, Attempt: currentAttempt(job)}, ""
+		attempt, completed := currentAttempt(job)
+		return nodeCloseOpStatusResult{State: nodeCloseOpNone, Attempt: attempt, Completed: completed}, ""
 	}
 	if release && (op.Final() || op.State == fleet.CloseOpRegistered) && op.Released == nil {
 		now := client.nowUTC()
@@ -1434,7 +1458,7 @@ func (client *HubClient) runCloseOpRef(args nodeCloseOpRefArgs, release bool) (a
 			if err := client.hubCloseLedger().SyncEvents(job); err != nil {
 				return nil, "journal_failed"
 			}
-			return nodeCloseOpStatusResult{State: op.State, Released: op.Released != nil, Settled: true, Attempt: target.attempt}, ""
+			return nodeCloseOpStatusResult{State: op.State, Released: op.Released != nil, Settled: true, Attempt: target.attempt, Completed: target.completed}, ""
 		}
 		if cancelled {
 			if err := client.hubCloseLedger().SyncEvents(job); err != nil {
@@ -1448,13 +1472,13 @@ func (client *HubClient) runCloseOpRef(args nodeCloseOpRefArgs, release bool) (a
 					return nil, "journal_failed"
 				}
 			}
-			return nodeCloseOpStatusResult{State: nodeCloseIntentCancelled, Released: op.Released != nil, Attempt: target.attempt}, ""
+			return nodeCloseOpStatusResult{State: nodeCloseIntentCancelled, Released: op.Released != nil, Attempt: target.attempt, Completed: target.completed}, ""
 		}
 		if target.attempt != "" && target.attempt != op.Attempt {
 			if err := client.hubCloseLedger().SyncEvents(job); err != nil {
 				return nil, "journal_failed"
 			}
-			return nodeCloseOpStatusResult{State: nodeCloseOpSuperseded, Released: op.Released != nil, Attempt: target.attempt}, ""
+			return nodeCloseOpStatusResult{State: nodeCloseOpSuperseded, Released: op.Released != nil, Attempt: target.attempt, Completed: target.completed}, ""
 		}
 	}
 	settled := false
@@ -1494,7 +1518,8 @@ func (client *HubClient) runCloseOpRef(args nodeCloseOpRefArgs, release bool) (a
 			}
 		}
 	}
-	return nodeCloseOpStatusResult{State: op.State, Released: op.Released != nil, Settled: settled, Attempt: currentAttempt(job), Reason: op.Reason}, ""
+	current, completed := currentAttempt(job)
+	return nodeCloseOpStatusResult{State: op.State, Released: op.Released != nil, Settled: settled, Attempt: current, Completed: completed, Reason: op.Reason}, ""
 }
 
 // missingJobAnswer answers a pane.close_status that carries the hub's epoch
@@ -1587,12 +1612,13 @@ func (client *HubClient) cancelUnregisteredIntent(job *os.Root, jobDir string, a
 	return ""
 }
 
-// currentAttempt is the job's current attempt token, or empty when its
-// ledger cannot be read.
-func currentAttempt(job *os.Root) string {
+// currentAttempt is the job's current attempt token and its newest
+// completion, from one read of the ledger; both are empty when it cannot be
+// read.
+func currentAttempt(job *os.Root) (attempt, completed string) {
 	target, err := readNodeCloseTarget(job)
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	return target.attempt
+	return target.attempt, target.completed
 }

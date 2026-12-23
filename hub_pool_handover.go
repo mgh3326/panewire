@@ -458,8 +458,10 @@ func (h *HubServer) notifyPoolExhaustedAs(ctx context.Context, exhaustion poolEx
 			text = "Job " + task.Job + " had reported READY and was working on findings when it stopped on the quota limit for pool " + exhaustion.Pool + "."
 			if !exhaustion.Reset.IsZero() {
 				text += " The pool resets at " + exhaustion.Reset.UTC().Format(time.RFC3339) + "."
+				text += " The hub started no successor. Start one from the pushed branch or wait for the reset."
+			} else {
+				text += " The reset time is unknown. The hub started no successor. Start one from the pushed branch or wait until the pool has quota again."
 			}
-			text += " The hub started no successor. Start one from the pushed branch or wait for the reset."
 		} else {
 			// The hub cannot verify the pane is still at the reported stop.
 			text = "Quota stop reported for job " + task.Job
