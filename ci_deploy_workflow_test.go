@@ -58,10 +58,11 @@ type deployWorkflow struct {
 		Cancel *bool  `yaml:"cancel-in-progress"`
 	} `yaml:"concurrency"`
 	Jobs map[string]struct {
-		If    string    `yaml:"if"`
-		Needs needsList `yaml:"needs"`
-		Uses  string    `yaml:"uses"`
-		Steps []struct {
+		If     string    `yaml:"if"`
+		Needs  needsList `yaml:"needs"`
+		RunsOn string    `yaml:"runs-on"`
+		Uses   string    `yaml:"uses"`
+		Steps  []struct {
 			Name string            `yaml:"name"`
 			Run  string            `yaml:"run"`
 			Env  map[string]string `yaml:"env"`
@@ -170,7 +171,15 @@ func deployShape(raw []byte) error {
 			return errors.New("deploy job missing: " + job)
 		}
 	}
-	if !strings.Contains(text, "runs-on: macos-latest") || !strings.Contains(text, "gitleaks") {
+	if strings.Count(text, "runs-on: macos-") != 2 {
+		return errors.New("deploy must have exactly two macOS jobs")
+	}
+	for _, job := range []string{"macos", "macos-shard"} {
+		if w.Jobs[job].RunsOn != "macos-15-intel" {
+			return errors.New("deploy job " + job + " must run on macos-15-intel")
+		}
+	}
+	if !strings.Contains(text, "gitleaks") {
 		return errors.New("deploy must run the deploy target platform (macOS) with gitleaks")
 	}
 	if !strings.Contains(text, "scripts/build-release.sh") {
