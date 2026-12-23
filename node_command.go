@@ -1259,7 +1259,7 @@ func (client *HubClient) runNodeCommand(ctx context.Context, op string, raw json
 			result.Check = nodeWorktreeVerifyReadOnly(ctx, client.nodeGitRunner(), result.Worktree)
 		}
 		if args.Evidence != nil && result.Worktree != nil {
-			result.Evidence = nodeReadWorktreeEvidence(ctx, git, result.Worktree, args.Evidence.Base)
+			result.Evidence = nodeReadWorktreeEvidence(ctx, git, result.Worktree, args.Evidence.Base, client.nodeWorktreeProcessScan)
 			nodeBoundWorktreeEvidence(result)
 		}
 		return result, ""

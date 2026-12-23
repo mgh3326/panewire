@@ -86,7 +86,8 @@ func (f evidenceFixture) addSubmodule(t *testing.T) {
 
 // clean is the evidence of the untouched fixture, without touched_at.
 func (f evidenceFixture) clean() nodeWorktreeEvidence {
-	return nodeWorktreeEvidence{Ignored: []string{}, Merged: true, Upstream: "refs/remotes/origin/main", UpstreamHead: f.head}
+	inUse := false
+	return nodeWorktreeEvidence{ProcessInUse: &inUse, Ignored: []string{}, Merged: true, Upstream: "refs/remotes/origin/main", UpstreamHead: f.head}
 }
 
 // inspectWith runs worktree.inspect and returns the reply as the node encodes
@@ -132,7 +133,7 @@ func TestNodeWorktreeEvidenceCleanMerged(t *testing.T) {
 	writeEvidenceFile(t, filepath.Join(f.tree, "build", "other.bin"), "x\n")
 
 	before := time.Now().Add(-time.Minute).Unix()
-	got := f.evidence(t, &HubClient{}, "main")
+	got := f.evidence(t, gitOnlyEvidenceClient(), "main")
 	if got.TouchedAt < before {
 		t.Fatalf("touched_at=%d, fixture made after %d", got.TouchedAt, before)
 	}
@@ -247,7 +248,7 @@ func TestNodeWorktreeEvidenceStates(t *testing.T) {
 			f := newEvidenceFixture(t)
 			want := f.clean()
 			tc.arrange(t, f, &want)
-			got := f.evidence(t, &HubClient{}, "main")
+			got := f.evidence(t, gitOnlyEvidenceClient(), "main")
 			got.TouchedAt = 0
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("evidence=%+v, want %+v", got, want)
@@ -264,7 +265,7 @@ func TestNodeWorktreeEvidenceSHA256(t *testing.T) {
 		t.Skipf("this git has no SHA-256 repositories: %s", out)
 	}
 	f := newEvidenceFixture(t, "--object-format=sha256")
-	got := f.evidence(t, &HubClient{}, "main")
+	got := f.evidence(t, gitOnlyEvidenceClient(), "main")
 	got.TouchedAt = 0
 	if want := f.clean(); len(f.head) != 64 || !reflect.DeepEqual(got, want) {
 		t.Fatalf("evidence=%+v, want %+v", got, want)
@@ -320,7 +321,7 @@ func TestNodeWorktreeEvidenceTouchedAt(t *testing.T) {
 			if err := os.Chtimes(newest, want, want); err != nil {
 				t.Fatal(err)
 			}
-			if got := f.evidence(t, &HubClient{}, "main"); got.TouchedAt != want.Unix() || got.Error != "" {
+			if got := f.evidence(t, gitOnlyEvidenceClient(), "main"); got.TouchedAt != want.Unix() || got.Error != "" {
 				t.Fatalf("newest %s: touched_at=%d error=%q, want %d", newest, got.TouchedAt, got.Error, want.Unix())
 			}
 		}
@@ -347,22 +348,32 @@ func TestNodeWorktreeEvidenceGitlink(t *testing.T) {
 			f := newEvidenceFixture(t)
 			f.addSubmodule(t)
 			tc.arrange(t, f)
-			if got := f.evidence(t, &HubClient{}, "main"); got.Error != nodeEvidenceStatusUnreadable {
+			if got := f.evidence(t, gitOnlyEvidenceClient(), "main"); got.Error != nodeEvidenceStatusUnreadable {
 				t.Fatalf("evidence=%+v", got)
 			}
 		})
 	}
 }
 
+// Git evidence tests control the independent process probe so ambient
+// processes and lsof latency do not affect their Git assertions.
+func gitOnlyEvidenceClient() *HubClient {
+	return &HubClient{nodeWorktreeProcessScan: func(context.Context, string) (bool, bool) {
+		return false, true
+	}}
+}
+
 // evidenceGit runs real git, except where intercept answers for a call.
 func evidenceGit(intercept func(ctx context.Context, args []string) ([]byte, error, bool)) *HubClient {
 	real := defaultNodeEvidenceCommandRunner()
-	return &HubClient{nodeGit: func(ctx context.Context, args ...string) ([]byte, error) {
+	client := gitOnlyEvidenceClient()
+	client.nodeGit = func(ctx context.Context, args ...string) ([]byte, error) {
 		if out, err, answered := intercept(ctx, args); answered {
 			return out, err
 		}
 		return real(ctx, args...)
-	}}
+	}
+	return client
 }
 
 func failingEvidenceGit(commands ...string) *HubClient {
@@ -399,14 +410,14 @@ func TestNodeWorktreeEvidenceErrors(t *testing.T) {
 		{"origin base is missing", "release", nodeEvidenceBaseUnreadable, nil},
 		{"a branch spelled like the missing ref", "release", nodeEvidenceBaseUnreadable, func(t *testing.T, f evidenceFixture) *HubClient {
 			nodeGit(t, f.main, "branch", "refs/remotes/origin/release")
-			return &HubClient{}
+			return gitOnlyEvidenceClient()
 		}},
 		{"merge-base fails", "main", nodeEvidenceBaseUnreadable, func(*testing.T, evidenceFixture) *HubClient { return failingEvidenceGit("merge-base") }},
 		{"symbolic-ref fails", "main", nodeEvidenceUpstreamUnreadable, func(*testing.T, evidenceFixture) *HubClient { return failingEvidenceGit("symbolic-ref") }},
 		{"for-each-ref fails", "main", nodeEvidenceUpstreamUnreadable, func(*testing.T, evidenceFixture) *HubClient { return failingEvidenceGit("for-each-ref") }},
 		{"no logs/HEAD", "main", nodeEvidenceMtimeUnreadable, func(t *testing.T, f evidenceFixture) *HubClient {
 			remove(t, f, "logs", "HEAD")
-			return &HubClient{}
+			return gitOnlyEvidenceClient()
 		}},
 		{"git dir is not reported", "main", nodeEvidenceMtimeUnreadable, func(*testing.T, evidenceFixture) *HubClient {
 			return evidenceGit(func(_ context.Context, args []string) ([]byte, error, bool) {
@@ -425,7 +436,7 @@ func TestNodeWorktreeEvidenceErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newEvidenceFixture(t)
-			client := &HubClient{}
+			client := gitOnlyEvidenceClient()
 			if tc.client != nil {
 				client = tc.client(t, f)
 			}
@@ -468,7 +479,7 @@ func TestNodeWorktreeEvidenceUnreadableDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(closed, 0700) })
-	if got := f.evidence(t, &HubClient{}, "main"); got.Error != nodeEvidenceStatusUnreadable {
+	if got := f.evidence(t, gitOnlyEvidenceClient(), "main"); got.Error != nodeEvidenceStatusUnreadable {
 		t.Fatalf("evidence=%+v", got)
 	}
 }
@@ -482,7 +493,7 @@ func TestNodeWorktreeEvidenceIgnoredTruncated(t *testing.T) {
 		writeEvidenceFile(t, filepath.Join(f.tree, name), "")
 		want = append(want, name)
 	}
-	encoded, result := inspectWith(t, t.Context(), &HubClient{}, map[string]any{"cwd": f.tree, "evidence": map[string]any{"base": "main"}})
+	encoded, result := inspectWith(t, t.Context(), gitOnlyEvidenceClient(), map[string]any{"cwd": f.tree, "evidence": map[string]any{"base": "main"}})
 	got := result.Evidence
 	if got == nil || !got.IgnoredTruncated || got.Error != "" || !got.Merged {
 		t.Fatalf("evidence=%+v", got)
@@ -506,7 +517,7 @@ func TestNodeWorktreeEvidenceIgnoredTruncated(t *testing.T) {
 
 func TestNodeWorktreeEvidenceReplyShape(t *testing.T) {
 	f := newEvidenceFixture(t)
-	client := &HubClient{}
+	client := gitOnlyEvidenceClient()
 	// Without the arg the bytes are the ones the node sent before hk 9993.
 	encoded, _ := inspectWith(t, t.Context(), client, map[string]any{"cwd": f.tree})
 	want := fmt.Sprintf(`{"worktree":{"path":%q,"branch":"feat/x","head":%q,"origin_url":%q,"common":%q}}`, f.tree, f.head, evidenceOrigin, filepath.Join(f.main, ".git"))
@@ -524,7 +535,8 @@ func TestNodeWorktreeEvidenceReplyShape(t *testing.T) {
 	}
 	config := filepath.Join(t.TempDir(), "spawn.json")
 	writeEvidenceFile(t, config, string(raw))
-	rooted := &HubClient{spawnConfigPath: config}
+	rooted := gitOnlyEvidenceClient()
+	rooted.spawnConfigPath = config
 	if encoded, _ := inspectWith(t, t.Context(), rooted, map[string]any{"cwd": f.tree, "expected_dir": "other", "evidence": evidence}); string(encoded) != `{"worktree":null,"check":"mismatch"}` {
 		t.Fatalf("mismatch reply=%s", encoded)
 	}
@@ -556,15 +568,22 @@ func TestNodeWorktreeEvidenceArgsRefused(t *testing.T) {
 func TestNodeWorktreeEvidenceResultRefused(t *testing.T) {
 	const tree = `"worktree":{"path":"/w","branch":"b","head":"h","origin_url":"","common":"/c"}`
 	const good = `{"locked":false,"modified":false,"ignored":[],"ignored_truncated":false,"merged":true,"upstream":"","upstream_head":"","touched_at":1,"error":""}`
-	if _, valid := canonicalNodeCommandResult(nodeCommandWorktreeInspect, json.RawMessage(`{`+tree+`,"evidence":`+good+`}`)); !valid {
-		t.Fatal("a documented result was refused")
+	for _, evidence := range []string{
+		good, // An older node never answered the process question.
+		strings.Replace(good, `"error":""`, `"process_in_use":false,"error":"process-scan-incomplete"`, 1),
+	} {
+		raw := json.RawMessage(`{` + tree + `,"evidence":` + evidence + `}`)
+		if canonical, valid := canonicalNodeCommandResult(nodeCommandWorktreeInspect, raw); !valid || string(canonical) != string(raw) {
+			t.Fatalf("hub changed or refused evidence: valid=%t result=%s", valid, canonical)
+		}
 	}
 	for name, raw := range map[string]string{
-		"null ignored":  `{` + tree + `,"evidence":` + strings.Replace(good, `"ignored":[]`, `"ignored":null`, 1) + `}`,
-		"unknown code":  `{` + tree + `,"evidence":` + strings.Replace(good, `"error":""`, `"error":"fatal: /secret"`, 1) + `}`,
-		"unknown field": `{` + tree + `,"evidence":` + strings.Replace(good, `"error":""`, `"error":"","extra":1`, 1) + `}`,
-		"no worktree":   `{"worktree":null,"evidence":` + good + `}`,
-		"mismatch":      `{` + tree + `,"check":"mismatch","evidence":` + good + `}`,
+		"null ignored":             `{` + tree + `,"evidence":` + strings.Replace(good, `"ignored":[]`, `"ignored":null`, 1) + `}`,
+		"unknown code":             `{` + tree + `,"evidence":` + strings.Replace(good, `"error":""`, `"error":"fatal: /secret"`, 1) + `}`,
+		"non-boolean process flag": `{` + tree + `,"evidence":` + strings.Replace(good, `"error":""`, `"process_in_use":"false","error":""`, 1) + `}`,
+		"unknown field":            `{` + tree + `,"evidence":` + strings.Replace(good, `"error":""`, `"error":"","extra":1`, 1) + `}`,
+		"no worktree":              `{"worktree":null,"evidence":` + good + `}`,
+		"mismatch":                 `{` + tree + `,"check":"mismatch","evidence":` + good + `}`,
 	} {
 		if _, valid := canonicalNodeCommandResult(nodeCommandWorktreeInspect, json.RawMessage(raw)); valid {
 			t.Errorf("%s: accepted %s", name, raw)
@@ -576,6 +595,8 @@ func TestNodeWorktreeEvidenceGitCalls(t *testing.T) {
 	f := newEvidenceFixture(t)
 	var calls []string
 	var deadlines []time.Time
+	var scanDeadline time.Time
+	var gitCallsBeforeScan int
 	client := evidenceGit(func(ctx context.Context, args []string) ([]byte, error, bool) {
 		if args[0] != "--no-optional-locks" || args[1] != "-C" {
 			t.Errorf("call without --no-optional-locks: %q", args)
@@ -595,6 +616,11 @@ func TestNodeWorktreeEvidenceGitCalls(t *testing.T) {
 		}
 		return nil, nil, false
 	})
+	client.nodeWorktreeProcessScan = func(ctx context.Context, _ string) (bool, bool) {
+		scanDeadline, _ = ctx.Deadline()
+		gitCallsBeforeScan = len(calls)
+		return false, true
+	}
 	start := time.Now()
 	if got := f.evidence(t, client, "main"); got.Error != "" {
 		t.Fatalf("evidence=%+v", got)
@@ -609,8 +635,11 @@ func TestNodeWorktreeEvidenceGitCalls(t *testing.T) {
 	if !slices.Contains(calls, "status") || !slices.Contains(calls, "merge-base") {
 		t.Fatalf("calls=%q", calls)
 	}
+	if gitCallsBeforeScan != len(calls)-1 || calls[len(calls)-1] != "rev-parse" {
+		t.Fatalf("scan ran after %d of %d git calls: %v", gitCallsBeforeScan, len(calls), calls)
+	}
 	// The evidence reads share one deadline, at most the budget away.
-	if len(deadlines) == 0 || !deadlines[0].Equal(deadlines[len(deadlines)-1]) || deadlines[0].After(start.Add(nodeWorktreeEvidenceBudget+time.Second)) {
+	if len(deadlines) == 0 || !deadlines[0].Equal(scanDeadline) || !scanDeadline.Equal(deadlines[len(deadlines)-1]) || deadlines[0].After(start.Add(nodeWorktreeEvidenceBudget+time.Second)) {
 		t.Fatalf("deadlines=%v start=%v", deadlines, start)
 	}
 }
