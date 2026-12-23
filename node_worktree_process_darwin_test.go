@@ -89,3 +89,13 @@ func TestNodeWorktreeProcessLsofEscapedRoot(t *testing.T) {
 		t.Fatalf("got (%t, %t), want an incomplete scan", use, complete)
 	}
 }
+
+func TestNodeWorktreeProcessCommandKeepsStdoutAHelperCloses(t *testing.T) {
+	// The child exits 0 and a helper holds stdout for half a second: the
+	// output arrives within the bound, so the run succeeds (hk 10180).
+	binary := standInExecutable(t, "lsof", "printf 'p1\\n'\nsleep 0.5 &\nexit 0")
+	out, pid, err := runNodeProcessCommand(t.Context(), 1<<20, binary)
+	if err != nil || out != "p1\n" || pid <= 0 {
+		t.Fatalf("out=%q pid=%d err=%v", out, pid, err)
+	}
+}

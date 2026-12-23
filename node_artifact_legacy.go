@@ -9,7 +9,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
+
+	"github.com/mgh3326/panewire/internal/cmdoutput"
 )
 
 // Give Git the real index and worktree with private repository metadata and
@@ -97,19 +98,11 @@ func artifactLegacyClean(ctx context.Context, dir, head, scratchParent string) (
 	return err == nil && !dirty, err
 }
 
-type artifactOutputPresent bool
-
-func (p *artifactOutputPresent) Write(data []byte) (int, error) {
-	*p = *p || len(data) > 0
-	return len(data), nil
-}
-
+// artifactGitHasOutput reports whether git wrote anything to stdout. Like
+// artifactGitCommandOutput it reads the output from a file (cmdoutput.Run).
 func artifactGitHasOutput(cmd *exec.Cmd) (bool, error) {
-	var present artifactOutputPresent
-	cmd.Stdout = &present
-	cmd.WaitDelay = 100 * time.Millisecond
-	err := cmd.Run()
-	return bool(present), err
+	stdout, _, err := cmdoutput.Run(cmd)
+	return len(stdout) > 0, err
 }
 
 func artifactScratchGit(ctx context.Context, dir string, options []string, args ...string) *exec.Cmd {

@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/cmdoutput"
 )
 
 // checkout.pull is the node half of `panewire fleet checkout-pull`
@@ -178,9 +180,9 @@ func runNodeCheckoutGit(ctx context.Context, dir string, timeout time.Duration, 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), nodeCheckoutGitTerminalPrompt)
-	cmd.WaitDelay = 100 * time.Millisecond
 	nodeSetProcessGroup(cmd)
-	return cmd.Output()
+	stdout, _, err := cmdoutput.Run(cmd)
+	return stdout, err
 }
 
 // nodeCheckoutHead reads a checkout's revision for the heartbeat. A failed

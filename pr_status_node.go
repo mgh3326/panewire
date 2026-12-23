@@ -439,7 +439,7 @@ func readNodePRStatusMergewake(ctx context.Context, args nodePRStatusArgs) nodeP
 	}
 	cmd := exec.CommandContext(runContext, nodeMergewakeExecutable, argv...)
 	cmd.Env = nodeMergewakeEnvironment()
-	cmd.WaitDelay = 100 * time.Millisecond
+	cmd.WaitDelay = boundedOutputWaitDelay
 	cmd.Stdin = nil
 	stdout := &prStatusLimitedBuffer{max: prStatusMaxMergewakeOutput}
 	stderr := &prStatusLimitedBuffer{max: prStatusMaxStderr}
