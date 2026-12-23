@@ -577,6 +577,41 @@ func TestStallCompletedTaskNeverReadPrecedesFailedRead(t *testing.T) {
 	}
 }
 
+func TestStallCompletedTaskFailedReadRotatesWithCachedNonterminal(t *testing.T) {
+	rig := newRoleStopRig(t, "implementer", time.Hour, `{"tasks":[]}`)
+	m := newStallReplayManager(t, rig)
+	now := rig.now.Add(2 * time.Hour)
+	orderAt := now.Add(-time.Hour)
+	agents := make([]HerdrAgentState, 0, stallSafetyConfirmPerPass+1)
+	jobs := make(map[string]HubActiveJob)
+	for i := 1; i <= stallSafetyConfirmPerPass+1; i++ {
+		pane := fmt.Sprintf("workspace:rotate-%d", i)
+		jobID := fmt.Sprintf("rotate-job-%d", i)
+		agents = append(agents, HerdrAgentState{PaneID: pane, Status: "idle"})
+		jobs[pane] = HubActiveJob{JobID: jobID, OwnerLane: "owner"}
+		m.completedTasks[jobID] = stallSafetyTaskVerdict{
+			at: now.Add(-time.Minute), orderAt: orderAt, failed: i == stallSafetyConfirmPerPass+1,
+		}
+	}
+	m.lookup = func(context.Context, string) (HubActiveJob, bool, error) { return HubActiveJob{}, false, nil }
+	m.completedJob = func(_ context.Context, pane string) (HubActiveJob, bool, error) {
+		job, ok := jobs[pane]
+		return job, ok, nil
+	}
+	m.lastComplete = func(context.Context, string, string) (time.Time, bool, error) {
+		return now.Add(-2 * time.Hour), true, nil
+	}
+	m.lastDone = func(context.Context, HubActiveJob) (time.Time, bool) { return time.Time{}, false }
+	m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) {
+		return orderAt, nil
+	}
+	rotated := append(append([]HerdrAgentState{}, agents[1:]...), agents[0])
+	ordered := m.prioritizeCompletedTaskRefreshes(context.Background(), rotated, now)
+	if len(ordered) <= stallSafetyConfirmPerPass || ordered[stallSafetyConfirmPerPass-1].PaneID != agents[len(agents)-1].PaneID {
+		t.Fatalf("rotated order=%+v, want failed candidate within first %d", ordered, stallSafetyConfirmPerPass)
+	}
+}
+
 func TestStallCompletedTaskGraceExpirySurvivesExhaustedBudget(t *testing.T) {
 	orderAt := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
 	now := orderAt.Add(41 * time.Minute)

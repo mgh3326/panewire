@@ -842,7 +842,7 @@ func (m *stallSafetyManager) prioritizeCompletedTaskRefreshes(ctx context.Contex
 		needsRead := !cached || entry.failed || !entry.terminal || !entry.orderAt.Equal(orderAt)
 		if needsRead && now.After(orderAt.Add(m.limit)) {
 			priority[agent.PaneID] = 1
-			if !cached || !entry.orderAt.Equal(orderAt) || !entry.failed {
+			if !cached || !entry.orderAt.Equal(orderAt) {
 				priority[agent.PaneID] = 2
 			}
 		}
