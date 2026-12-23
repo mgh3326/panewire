@@ -141,7 +141,7 @@ func (sp *selPresence) hasHost(seat *Seat) bool {
 // copies of the same quota. Admission ranks hosts across these accounts. An
 // account binds only through a placeable host; its restricted holders may
 // still measure it.
-func (sp *selPresence) bindings(seat *Seat, pool string) []accountBinding {
+func (sp *selPresence) bindings(seat *Seat, profile, pool string) []accountBinding {
 	var bindings []accountBinding
 	if sp.presErr {
 		return bindings
@@ -164,6 +164,10 @@ func (sp *selPresence) bindings(seat *Seat, pool string) []accountBinding {
 				// stays a holder (it can still measure the account) but is not
 				// offered this seat.
 				if code := sp.readinessDrop(h, seat); code != "" {
+					continue
+				}
+				if sp.a.SpawnSeatExcluded != nil && sp.a.SpawnSeatExcluded(h.name, profile, key) {
+					sp.quotaUnread = true
 					continue
 				}
 				bindings[i].hosts = append(bindings[i].hosts, h)

@@ -71,10 +71,17 @@ func spawnExpiresAt(task hubSpawnTask) string {
 // (hk 5456).
 func spawnGivenUpOutcome(task hubSpawnTask, host string, tried []hubSpawnTried) hubSpawnOutcome {
 	reason := fmt.Sprintf("expires_at %s passed after %d attempt(s)", spawnExpiresAt(task), task.Attempt)
+	unread := quotaUnreadTried(task.Exclusions)
+	if list := spawnTriedText(unread); list != "" {
+		reason += "; quota unread on " + list
+	}
 	if list := spawnTriedText(tried); list != "" {
 		reason += "; no candidate could take it (tried: " + list + ")"
 	} else {
 		reason += "; it never found a candidate that could take it"
+	}
+	if len(unread) != 0 {
+		tried = mergeTried(unread, tried)
 	}
 	return hubSpawnOutcome{
 		RC: 84, Stage: "queue", Host: host,

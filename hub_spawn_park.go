@@ -6,6 +6,7 @@ import (
 	"errors"
 	"maps"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 // package owns the codes, their classes and the page's filter.
 const (
 	spawnParkQuota            = parkreason.Quota
+	spawnParkQuotaUnread      = parkreason.QuotaUnread
 	spawnParkLaunchBackoff    = parkreason.LaunchBackoff
 	spawnParkPoolCap          = parkreason.PoolCap
 	spawnParkHostFull         = parkreason.HostFull
@@ -213,6 +215,7 @@ var spawnParkRefusalCodes = []struct {
 }{
 	{spawnParkHostFull, []string{"task_slots_full", "active_jobs_max", "lanes_full"}, nil},
 	{spawnParkNodeDisconnected, []string{"disconnected"}, nil},
+	{spawnParkQuotaUnread, []string{"quota_unread"}, nil},
 	{spawnParkQuota, []string{"quota"}, nil},
 	{spawnParkLaunchBackoff, []string{"launch_backoff"}, nil},
 	{spawnParkBranchInUse, []string{"checkout_refused:branch_in_use"}, nil},
@@ -267,6 +270,7 @@ func parkCodeOfRefusal(code string) string {
 // parked. With no named refusal the request has no candidate to wait for.
 func spawnParkReasonOfRefusals(tried []fleet.PlacementCandidateRecord) string {
 	named := make([]string, len(spawnParkRefusalCodes))
+candidates:
 	for _, candidate := range tried {
 		if candidate.Outcome == "chosen" {
 			continue
@@ -276,9 +280,6 @@ func spawnParkReasonOfRefusals(tried []fleet.PlacementCandidateRecord) string {
 			return ""
 		}
 		for i, row := range spawnParkRefusalCodes {
-			if named[i] != "" {
-				continue
-			}
 			for _, prefix := range row.prefixes {
 				if !strings.HasPrefix(code, prefix) {
 					continue
@@ -289,8 +290,10 @@ func spawnParkReasonOfRefusals(tried []fleet.PlacementCandidateRecord) string {
 						continue
 					}
 				}
-				named[i] = mapped
-				break
+				if named[i] == "" {
+					named[i] = mapped
+				}
+				continue candidates
 			}
 		}
 	}
@@ -336,7 +339,17 @@ func spawnParked(task hubSpawnTask, now time.Time) bool {
 // is noted again (not as a new event, and with no kick) for the next tick.
 func (h *HubServer) parkSpawnTask(ctx context.Context, task hubSpawnTask, reason, detail string, tried []hubSpawnTried, before map[string]uint64) (bool, error) {
 	now := h.now().UTC()
-	next := spawnParkUntil(task, now.Add(h.spawnParkRecheck()))
+	next := now.Add(h.spawnParkRecheck())
+	if slices.Contains(parkreason.Split(reason), spawnParkQuotaUnread) {
+		unread := quotaUnreadNextCheck(task, now)
+		if unread.IsZero() {
+			unread = now
+		}
+		if reason == spawnParkQuotaUnread || unread.Before(next) {
+			next = unread
+		}
+	}
+	next = spawnParkUntil(task, next)
 	parked, err := h.inbox.store.parkSpawn(ctx, task.Request.RequestID, task.Attempt, reason, tried, next, now)
 	if err != nil || !parked {
 		return false, err
@@ -373,9 +386,9 @@ func (h *HubServer) noteSpawnWake(reasons ...string) {
 // markSpawnWakeLocked notes reason pending under spawnWakeMu, counting it as
 // an event when event is set; the pending set and the counts change
 // together, so a park can never miss a drained wake. launch_backoff,
-// quota_reset and branch_in_use are timer-only: no event wakes them.
+// quota_reset, quota_unread and branch_in_use are timer-only: no event wakes them.
 func (h *HubServer) markSpawnWakeLocked(event bool, reason string) {
-	if reason == spawnParkLaunchBackoff || reason == spawnParkQuotaReset || reason == spawnParkBranchInUse {
+	if reason == spawnParkLaunchBackoff || reason == spawnParkQuotaReset || reason == spawnParkQuotaUnread || reason == spawnParkBranchInUse {
 		return
 	}
 	if h.spawnWakes == nil {

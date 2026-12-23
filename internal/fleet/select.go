@@ -5,6 +5,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -886,6 +887,7 @@ type selPresence struct {
 	degraded       []string
 	refreshed      map[string]accountRefresh
 	refreshPending bool
+	quotaUnread    bool
 	// unreachable names hosts a refresh could not reach this round;
 	// host-first admission skips them (a holder that completed a refresh is
 	// known reachable, one that failed is not).
@@ -1202,7 +1204,7 @@ func (a *App) selectFor(ctx context.Context, s Spawn, req selReq) (*selPlan, err
 			continue
 		}
 		// A candidate is a profile/rung/account, never a provider-level pool.
-		bindings := pres.bindings(c.seat, row.Pool)
+		bindings := pres.bindings(c.seat, c.seatName, row.Pool)
 		p.addExcludedBindings(row.Pool, pres.excludedOnlyBindings(c.seat, row.Pool, bindings))
 		if len(bindings) == 0 {
 			c.reason, c.code = "no_presence", outcomeAuthUnavailable
@@ -1307,7 +1309,11 @@ func (a *App) selectFor(ctx context.Context, s Spawn, req selReq) (*selPlan, err
 			}
 			return retry, err
 		}
-		return a.selectionRefused(ctx, s, req, p)
+		selection, err := a.selectionRefused(ctx, s, req, p)
+		if pres.quotaUnread && err != nil && !errors.Is(err, ErrQuotaRefreshPending) {
+			return selection, fmt.Errorf("%w: %w", ErrQuotaUnreadSeats, err)
+		}
+		return selection, err
 	}
 	return p, nil
 }

@@ -32,6 +32,7 @@ func TestClassOfNamesWhoClearsEachCodeT7319(t *testing.T) {
 		{NodeDisconnected, old, NeedsPerson},
 		{Quota, old, SelfClearing},
 		{QuotaReset, old, SelfClearing},
+		{QuotaUnread, old, SelfClearing},
 		{PoolCap, old, SelfClearing},
 		{HostFull, old, SelfClearing},
 		{LaunchBackoff, old, SelfClearing},
