@@ -631,6 +631,26 @@ func (s *TaskPaneSweeper) paneSweepEndAt(j Job, now time.Time) time.Time {
 	return s.endedSince[key]
 }
 
+// announcedQuotaStopEventTime is the ledger time of the job's announced quota
+// stop. An event without a readable created_at or ts counts as now for the
+// idle grace, so only the close deadline ends that pane.
+func announcedQuotaStopEventTime(j Job, now time.Time) time.Time {
+	events := sequenceGroups(j.Events)
+	for i := len(events) - 1; i >= 0; i-- {
+		ev := events[i]
+		if ev.Kind != "job.lost" || str(ev.Payload, "reason") != "quota_stop" || payloadBool(ev.Payload, "final") {
+			continue
+		}
+		for _, raw := range []string{ev.CreatedAt, ev.TS} {
+			if at, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+				return at
+			}
+		}
+		return now
+	}
+	return now
+}
+
 // paneSweepMatches reports that herdr's row is the job's pane: the job's pane
 // id and tab, and its name. A row whose name was lost matches by the job's
 // worktree instead, so a nameless row in another worktree is not the job's.
@@ -853,6 +873,14 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 		}
 		key := paneSweepKey(j)
 		since, idle := s.idleSince[key]
+		graceSince := since
+		if end.byJob && paneSweepTaskRole(j) {
+			if _, stopped := announcedQuotaStop(j); stopped {
+				if announcedAt := announcedQuotaStopEventTime(j, now); announcedAt.After(graceSince) {
+					graceSince = announcedAt
+				}
+			}
+		}
 		// Past the deadline the pane closes whatever it shows; before it, an
 		// idle pane may still close once its grace ran. A --keep pane has only
 		// the day deadline (decision 268), never the idle early close.
@@ -881,8 +909,8 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 		case !idle:
 			s.info("task pane kept", "job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", s.notIdleReason(j, agents))
 			continue
-		case now.Sub(since) < s.Grace:
-			s.info("task pane kept", "job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", "grace", "idle_seconds", int(now.Sub(since).Seconds()))
+		case now.Sub(graceSince) < s.Grace:
+			s.info("task pane kept", "job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", "grace", "idle_seconds", int(now.Sub(graceSince).Seconds()))
 			continue
 		}
 		// A completed author can wait on its task binding beyond both timing
