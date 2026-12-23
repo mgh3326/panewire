@@ -263,8 +263,8 @@ the answerer — is also delivered (hk 3434), from a consult job's pane too: the
 session that asked waits for it in its pane. `job.escalate`, a worker's
 action events above, and the `decision`, `blocked`, `findings` and
 `automation-failed` types from anyone else still interrupt. Lanes that are not
-design lanes, `operator-desk` included, are unchanged, and so are `job.*`
-kinds.
+design lanes, `operator-desk` included, are unchanged by the reviewer-lifecycle
+rule. Other `job.*` kinds are unchanged by both rules.
 
 ### Records kept in hk only
 
