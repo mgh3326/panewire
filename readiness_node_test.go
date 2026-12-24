@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -512,5 +513,349 @@ func TestFailedCommandcodeMeasurementKeepsTheCmdLoginMark(t *testing.T) {
 	client.refreshFleetQuota(t.Context(), "commandcode", map[string]fleetQuotaSent{})
 	if cmd := client.collectReadiness(t.Context()).Harnesses["cmd"]; cmd.Login != fleet.ReadinessLoginMissing {
 		t.Fatalf("a failed measurement cleared the cmd login mark: cmd=%+v", cmd)
+	}
+}
+
+// readinessVersionProbe fakes the probe's external reads with real files in
+// a temp dir, so every probed path has a readable executable identity, and
+// counts the commands that run. installed maps a name find answers to the
+// path it returns; outputs maps a path to the text its version command
+// prints. A name whose path has no outputs entry fails its command, and herdr
+// always answers the shared status fixture.
+type readinessVersionProbe struct {
+	dir       string
+	deps      nodeReadinessDeps
+	mu        sync.Mutex
+	runs      map[string]int
+	installed map[string]string
+	outputs   map[string]string
+}
+
+func newReadinessVersionProbe(t *testing.T) *readinessVersionProbe {
+	t.Helper()
+	p := &readinessVersionProbe{
+		dir:       t.TempDir(),
+		runs:      map[string]int{},
+		installed: map[string]string{},
+		outputs:   map[string]string{},
+	}
+	p.deps = nodeReadinessDeps{
+		lookPath: func(name string) (string, error) {
+			if path, ok := p.installed[name]; ok {
+				return path, nil
+			}
+			return "", errors.New("not found")
+		},
+		run: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			p.mu.Lock()
+			p.runs[name+"\x00"+strings.Join(args, "\x00")]++
+			p.mu.Unlock()
+			if name == "herdr" {
+				return []byte(readinessHerdrStatus), nil
+			}
+			out, ok := p.outputs[name]
+			if !ok {
+				return nil, errors.New("probe failed")
+			}
+			return []byte(out), nil
+		},
+		listDir:     func(string) []string { return nil },
+		envReadable: func(string) bool { return true },
+	}
+	return p
+}
+
+// add writes a real file for name and registers it as installed, printing
+// output for its version command.
+func (p *readinessVersionProbe) add(t *testing.T, name, output string) {
+	t.Helper()
+	path := filepath.Join(p.dir, name)
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p.installed[name] = path
+	p.outputs[path] = output
+}
+
+// addAll installs every harness and toolchain the probe reports on.
+func (p *readinessVersionProbe) addAll(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{"claude", "codex", "omp", "agy", "devin", "go", "node", "bun"} {
+		p.add(t, name, name+" version 1.2.3")
+	}
+}
+
+// count answers how often the command at path ran with args.
+func (p *readinessVersionProbe) count(path string, args ...string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.runs[path+"\x00"+strings.Join(args, "\x00")]
+}
+
+// versionRuns totals every version command run, excluding herdr's status
+// probe, which is not a version and is never cached.
+func (p *readinessVersionProbe) versionRuns() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	total := 0
+	for key, n := range p.runs {
+		if !strings.HasPrefix(key, "herdr\x00") {
+			total += n
+		}
+	}
+	return total
+}
+
+// readinessVersionClient builds a client on the probe with a clock the test
+// moves between rounds.
+func readinessVersionClient(t *testing.T, probe *readinessVersionProbe) (*HubClient, *time.Time) {
+	t.Helper()
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	client := readinessClient(t, `{"cwd_map":{},"workspace":"w","herdr_session":"s","enabled":true}`, probe.deps)
+	client.now = func() time.Time { return now }
+	return client, &now
+}
+
+// hk 10320: a second round five minutes later reuses every version token
+// while the executables are unchanged, so no version command runs again.
+func TestReadinessVersionCacheReusesUnchangedExecutables(t *testing.T) {
+	probe := newReadinessVersionProbe(t)
+	probe.addAll(t)
+	client, now := readinessVersionClient(t, probe)
+
+	first := client.collectReadiness(t.Context())
+	if got := probe.versionRuns(); got != 8 {
+		t.Fatalf("first round ran %d version commands, want 8", got)
+	}
+	*now = now.Add(nodeReadinessInterval)
+	second := client.collectReadiness(t.Context())
+	if got := probe.versionRuns(); got != 8 {
+		t.Fatalf("second round ran %d version commands in all, want no rerun", got)
+	}
+	if got := probe.count("herdr", "integration", "status"); got != 2 {
+		t.Fatalf("herdr integration status ran %d times, want 2: only versions are cached", got)
+	}
+	for _, kind := range fleet.ReadinessKinds {
+		want, got := first.Harnesses[kind], second.Harnesses[kind]
+		if want.Version != got.Version || want.Installed != got.Installed {
+			t.Errorf("%s: version %q→%q installed %t→%t", kind, want.Version, got.Version, want.Installed, got.Installed)
+		}
+	}
+	for tool, want := range first.Toolchains {
+		if got := second.Toolchains[tool]; got != want {
+			t.Errorf("toolchain %s: version %q→%q", tool, want, got)
+		}
+	}
+}
+
+// A changed executable identity — size, modification time or symlink target —
+// makes the next round run that command only.
+func TestReadinessVersionCacheRerunsOnlyAChangedExecutable(t *testing.T) {
+	t.Run("size", func(t *testing.T) {
+		probe := newReadinessVersionProbe(t)
+		probe.addAll(t)
+		client, _ := readinessVersionClient(t, probe)
+		client.collectReadiness(t.Context())
+		codexPath := probe.installed["codex"]
+		if err := os.WriteFile(codexPath, []byte("changed"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		client.collectReadiness(t.Context())
+		if got := probe.count(codexPath, "--version"); got != 2 {
+			t.Errorf("the changed executable ran %d times, want 2", got)
+		}
+		if got := probe.count(probe.installed["claude"], "--version"); got != 1 {
+			t.Errorf("an unchanged executable ran %d times, want 1", got)
+		}
+		if got := probe.versionRuns(); got != 9 {
+			t.Errorf("version runs=%d, want 9 (one rerun)", got)
+		}
+	})
+	t.Run("mtime", func(t *testing.T) {
+		probe := newReadinessVersionProbe(t)
+		probe.addAll(t)
+		client, _ := readinessVersionClient(t, probe)
+		client.collectReadiness(t.Context())
+		goPath := probe.installed["go"]
+		info, err := os.Stat(goPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(goPath, info.ModTime(), info.ModTime().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		client.collectReadiness(t.Context())
+		if got := probe.count(goPath, "version"); got != 2 {
+			t.Errorf("the touched executable ran %d times, want 2", got)
+		}
+		if got := probe.versionRuns(); got != 9 {
+			t.Errorf("version runs=%d, want 9 (one rerun)", got)
+		}
+	})
+	t.Run("symlink", func(t *testing.T) {
+		probe := newReadinessVersionProbe(t)
+		for _, name := range []string{"claude", "codex", "omp", "devin", "go", "node", "bun"} {
+			probe.add(t, name, name+" version 1.2.3")
+		}
+		targetA := filepath.Join(probe.dir, "agy-real-a")
+		targetB := filepath.Join(probe.dir, "agy-real-b")
+		for _, target := range []string{targetA, targetB} {
+			if err := os.WriteFile(target, []byte("agy"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		link := filepath.Join(probe.dir, "agy")
+		if err := os.Symlink(targetA, link); err != nil {
+			t.Fatal(err)
+		}
+		probe.installed["agy"] = link
+		probe.outputs[link] = "agy version 1.2.3"
+		client, _ := readinessVersionClient(t, probe)
+		client.collectReadiness(t.Context())
+		if got := probe.versionRuns(); got != 8 {
+			t.Fatalf("version runs=%d, want 8", got)
+		}
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetB, link); err != nil {
+			t.Fatal(err)
+		}
+		client.collectReadiness(t.Context())
+		if got := probe.count(link, "--version"); got != 2 {
+			t.Errorf("the retargeted symlink ran %d times, want 2", got)
+		}
+		if got := probe.versionRuns(); got != 9 {
+			t.Errorf("version runs=%d, want 9 (one rerun)", got)
+		}
+	})
+}
+
+// A token older than nodeReadinessVersionMaxAge is read again even when the
+// executable's identity is unchanged.
+func TestReadinessVersionCacheExpiresAfterSixHours(t *testing.T) {
+	probe := newReadinessVersionProbe(t)
+	probe.addAll(t)
+	client, now := readinessVersionClient(t, probe)
+	client.collectReadiness(t.Context())
+	*now = now.Add(nodeReadinessVersionMaxAge - time.Minute)
+	client.collectReadiness(t.Context())
+	if got := probe.versionRuns(); got != 8 {
+		t.Fatalf("under the max age ran %d version commands in all, want no rerun", got)
+	}
+	*now = now.Add(time.Minute)
+	client.collectReadiness(t.Context())
+	if got := probe.versionRuns(); got != 16 {
+		t.Fatalf("at the max age ran %d version commands in all, want 8 more", got)
+	}
+}
+
+// A command that fails or prints no version is never stored: it runs again
+// on the next round and the report says what it always said — installed,
+// empty version, the toolchain key present.
+func TestReadinessVersionCacheNeverStoresAFailedProbe(t *testing.T) {
+	probe := newReadinessVersionProbe(t)
+	probe.add(t, "claude", "claude version 2.0.0")
+	codexPath := filepath.Join(probe.dir, "codex")
+	if err := os.WriteFile(codexPath, []byte("codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	probe.installed["codex"] = codexPath // no outputs entry: the command fails
+	bunPath := filepath.Join(probe.dir, "bun")
+	if err := os.WriteFile(bunPath, []byte("bun"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	probe.installed["bun"] = bunPath
+	probe.outputs[bunPath] = "bun has no version"
+	client, now := readinessVersionClient(t, probe)
+
+	first := client.collectReadiness(t.Context())
+	if codex := first.Harnesses["codex"]; !codex.Installed || codex.Version != "" {
+		t.Fatalf("codex=%+v", codex)
+	}
+	if version, ok := first.Toolchains["bun"]; !ok || version != "" {
+		t.Fatalf("bun toolchain=%q present=%t", version, ok)
+	}
+	*now = now.Add(nodeReadinessInterval)
+	second := client.collectReadiness(t.Context())
+	if codex := second.Harnesses["codex"]; codex.Version != first.Harnesses["codex"].Version {
+		t.Errorf("codex version changed across rounds: %q then %q", first.Harnesses["codex"].Version, codex.Version)
+	}
+	if version, ok := second.Toolchains["bun"]; !ok || version != "" {
+		t.Errorf("bun toolchain=%q present=%t after the second round", version, ok)
+	}
+	if got := probe.count(codexPath, "--version"); got != 2 {
+		t.Errorf("the failed command ran %d times, want 2", got)
+	}
+	if got := probe.count(bunPath, "--version"); got != 2 {
+		t.Errorf("the versionless command ran %d times, want 2", got)
+	}
+	if got := probe.count(probe.installed["claude"], "--version"); got != 1 {
+		t.Errorf("the healthy command ran %d times, want 1 (cached)", got)
+	}
+}
+
+// An identity that cannot be read — the path does not resolve or stat fails
+// — runs the command every round and stores nothing.
+func TestReadinessVersionCacheSkipsAnUnreadableIdentity(t *testing.T) {
+	probe := newReadinessVersionProbe(t)
+	probe.add(t, "claude", "claude version 2.0.0")
+	ghost := filepath.Join(probe.dir, "ghost")
+	probe.installed["codex"] = ghost     // find answers it; nothing is there
+	probe.outputs[ghost] = "codex 3.3.3" // the fake still prints a version
+	client, now := readinessVersionClient(t, probe)
+
+	if got := client.collectReadiness(t.Context()).Harnesses["codex"].Version; got != "3.3.3" {
+		t.Fatalf("codex version=%q", got)
+	}
+	*now = now.Add(nodeReadinessInterval)
+	client.collectReadiness(t.Context())
+	if got := probe.count(ghost, "--version"); got != 2 {
+		t.Errorf("the unreadable identity ran %d times, want 2", got)
+	}
+	if got := probe.count(probe.installed["claude"], "--version"); got != 1 {
+		t.Errorf("the healthy command ran %d times, want 1 (cached)", got)
+	}
+}
+
+// A dirty cache still refreshes the whole report at once — dialogs and
+// logins included — while the version commands are reused by the same rule.
+func TestReadinessDirtyRefreshReusesVersionTokens(t *testing.T) {
+	probe := newReadinessVersionProbe(t)
+	probe.addAll(t)
+	client, now := readinessVersionClient(t, probe)
+	client.collectReadiness(t.Context())
+
+	client.noteLaunchResult(hubOutboundMessage{Args: []string{"-m", "builder-sol-low"}}, hubSpawnResult{RC: 90, StdoutTail: "stderr: HOOKS_REVIEW_REQUIRED"})
+	client.noteQuotaAccount("claude", "claude:aaa111")
+	*now = now.Add(time.Minute)
+	report := client.collectReadiness(t.Context())
+	if got := probe.versionRuns(); got != 8 {
+		t.Fatalf("the dirty refresh ran %d version commands in all, want no rerun", got)
+	}
+	if codex := report.Harnesses["codex"]; codex.Dialog != fleet.DialogCodexHooksReview {
+		t.Errorf("dialog=%q, want the launch's dialog", codex.Dialog)
+	}
+	if claude := report.Harnesses["claude"]; claude.Login != fleet.ReadinessLoginPresent || claude.Account != "claude:aaa111" {
+		t.Errorf("login=%q account=%q, want the refreshed login", claude.Login, claude.Account)
+	}
+}
+
+// An executable that leaves PATH is reported as not installed on the next
+// round; the other versions are still reused.
+func TestReadinessVersionCacheHarnessThatDisappears(t *testing.T) {
+	probe := newReadinessVersionProbe(t)
+	probe.addAll(t)
+	client, now := readinessVersionClient(t, probe)
+	if got := client.collectReadiness(t.Context()).Harnesses["claude"].Installed; !got {
+		t.Fatal("claude not installed on the first round")
+	}
+	delete(probe.installed, "claude")
+	*now = now.Add(nodeReadinessInterval)
+	if got := client.collectReadiness(t.Context()).Harnesses["claude"].Installed; got {
+		t.Error("claude still installed after it left PATH")
+	}
+	if got := probe.versionRuns(); got != 8 {
+		t.Errorf("version runs=%d, want no rerun of the survivors", got)
 	}
 }
