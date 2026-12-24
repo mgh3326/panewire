@@ -52,11 +52,11 @@ func newHKClientWithin(timeout time.Duration) (client.Client, error) {
 	}
 	u, err := url.Parse(creds.URL)
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return client.Client{}, errors.New("invalid hk endpoint")
+		return client.Client{}, hkEndpointRefused{"invalid hk endpoint"}
 	}
 	plain := u.Scheme == "http"
 	if u.Scheme != "https" && !(plain && (isLoopbackHost(u.Hostname()) || isTailnetHost(u.Hostname()))) {
-		return client.Client{}, errors.New("hk endpoint requires HTTPS off loopback and the tailnet")
+		return client.Client{}, hkEndpointRefused{"hk endpoint requires HTTPS off loopback and the tailnet"}
 	}
 	h := &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	if plain {
@@ -93,16 +93,29 @@ func hkTaskID(task string) (int64, error) {
 	return id, nil
 }
 
+// hkEndpointRefused is newHKClientWithin's refusal of the hk endpoint before
+// any request is sent: a URL that is not a plain endpoint, or plain HTTP off
+// loopback and the tailnet. Its text names no URL.
+type hkEndpointRefused struct{ reason string }
+
+func (e hkEndpointRefused) Error() string { return e.reason }
+
 // HKReadErrorKind names why an hk job-record or task read failed, as a bare
-// kind for a log line: not_found, timeout, canceled, http_<status>, bad_record
-// or other. It never returns the error's text, a URL or a body.
+// kind for a log line: config, not_found, timeout, canceled, http_<status>,
+// bad_record or other. config is an error raised before any request: no usable
+// svc-panewire credential, or a refused endpoint. It never returns the error's
+// text, a URL or a body.
 func HKReadErrorKind(err error) string {
 	var timeout hkTimeoutError
 	var backend *BackendError
 	var httpErr *client.HTTPError
+	var unconfigured *hkcred.UnconfiguredError
+	var refused hkEndpointRefused
 	switch {
 	case err == nil:
 		return "other"
+	case errors.As(err, &unconfigured), errors.As(err, &refused):
+		return "config"
 	case errors.Is(err, context.Canceled):
 		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout), hkRequestTimedOut(err):
