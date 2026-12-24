@@ -46,7 +46,7 @@ func TestT10310InboxWakeAckReadsNothing(t *testing.T) {
 	rig := newT3602Rig(t, "default")
 	got := rig.fileQuiet(t, t3602Event(t3602Design, "decision", "ESC hk 10310: which order do we ship?"), rig.agent)
 	t3602OneWake(t, got, "w1:design", t3602Wake(t3602Design, 1, "decision"))
-	if want := laneEventTransportID(t3602Design, "inbox-wake"); got[0].JobID != want {
+	if want := wakeLineTransportID(t3602Design, "inbox-wake"); got[0].JobID != want {
 		t.Fatalf("wake job_id=%q, want the lane's fixed inbox-wake id %q", got[0].JobID, want)
 	}
 	reads, unknown := t10310Ack(t, rig.h, rig.fake, rig.agent, "w1:design", got[0].JobID)
@@ -67,7 +67,7 @@ func TestT10310DrainWakeAckReadsNothing(t *testing.T) {
 	t4473SetInFlight(rig, t4473Lane, 0)
 	t4473Sweep(rig)
 	directive := t10310NextRelay(t, rig.agent)
-	if want := laneEventTransportID(t4473Lane, "drain-wake"); directive.JobID != want || !strings.HasPrefix(directive.Text, "2 backlog") {
+	if want := wakeLineTransportID(t4473Lane, "drain-wake"); directive.JobID != want || !strings.HasPrefix(directive.Text, "2 backlog") {
 		t.Fatalf("drain line job_id=%q text=%q, want the fixed drain-wake id and the 2-backlog line", directive.JobID, directive.Text)
 	}
 	reads, unknown := t10310Ack(t, rig.h, rig.fake, rig.agent, t4473Pane, directive.JobID)
@@ -124,7 +124,7 @@ func TestT10310WakeLineAckExpiresAfterADay(t *testing.T) {
 	if reads != 1 || unknown != 1 {
 		t.Fatalf("expired wake line ack ran %d reads and counted %d unknown, want today's path: 1 and 1", reads, unknown)
 	}
-	rig.h.rememberWakeLine(laneEventTransportID("other-design", "drain-wake"))
+	rig.h.rememberWakeLine(wakeLineTransportID("other-design", "drain-wake"))
 	rig.h.wakeLinesMu.Lock()
 	_, kept := rig.h.wakeLines[got[0].JobID]
 	rig.h.wakeLinesMu.Unlock()
@@ -137,8 +137,56 @@ func TestT10310WakeLineAckExpiresAfterADay(t *testing.T) {
 // today's path.
 func TestT10310WakeIDAckedBeforeAnyQueueTakesTodaysPath(t *testing.T) {
 	rig := newT3602Rig(t, "default")
-	reads, unknown := t10310Ack(t, rig.h, rig.fake, rig.agent, "w1:design", laneEventTransportID(t3602Design, "inbox-wake"))
+	reads, unknown := t10310Ack(t, rig.h, rig.fake, rig.agent, "w1:design", wakeLineTransportID(t3602Design, "inbox-wake"))
 	if reads != 1 || unknown != 1 {
 		t.Fatalf("wake id acked before any queue ran %d reads and counted %d unknown, want today's path: 1 and 1", reads, unknown)
+	}
+}
+
+// (7) A producer's lane.event whose event_id is "inbox-wake" owns a row whose
+// transport id is the lane's old wake id. A wake line queued for that lane
+// must not make that row's id-less ack vanish: the row still closes.
+func TestT10310ProducerRowNamedLikeAWakeLineIsStillClosed(t *testing.T) {
+	rig := newT3602Rig(t, "default")
+	producerJob := laneEventTransportID(t3602Design, "inbox-wake")
+	rig.fake.seedUndelivered(handoffkeepRelayEvent{ID: 920, Kind: "lane.event", JobID: producerJob, Epoch: 1, OwnerLane: t3602Design, Machine: "host-a", PaneID: "w1:design", EventID: "inbox-wake"})
+	got := rig.fileQuiet(t, t3602Event(t3602Design, "decision", "ESC hk 10310: a wake line for the same lane"), rig.agent)
+	t3602OneWake(t, got, "w1:design", t3602Wake(t3602Design, 1, "decision"))
+	t10310Ack(t, rig.h, rig.fake, rig.agent, "w1:design", producerJob)
+	if rig.fake.deliveredToFor(920) == "" {
+		t.Fatal("an id-less ack for a producer row named like a wake line left the row undelivered")
+	}
+}
+
+// (8) A wake line whose enqueue is refused is not remembered, and a refused
+// attempt does not refresh the time of an earlier successful queue.
+func TestT10310RefusedEnqueueIsNotRemembered(t *testing.T) {
+	rig := newT3602Rig(t, "default")
+	refused := &hubAgent{relays: make(chan hubRelayInjectEvent)}
+	line := hubRelayInjectEvent{Type: "relay.inject", JobID: wakeLineTransportID(t3602Design, "inbox-wake"), Pane: "w1:design", Text: "[inbox] x"}
+	if rig.h.queueWakeLine(refused, line) {
+		t.Fatal("an unbuffered relay with no reader accepted a line")
+	}
+	reads, unknown := t10310Ack(t, rig.h, rig.fake, rig.agent, "w1:design", line.JobID)
+	if reads != 1 || unknown != 1 {
+		t.Fatalf("ack for a never-queued wake line ran %d reads and counted %d unknown, want today's path: 1 and 1", reads, unknown)
+	}
+}
+
+// (9) A refused attempt after a successful queue leaves the successful time
+// alone: the entry expires 24h after the successful queue, not after the retry.
+func TestT10310RefusedRetryDoesNotExtendTheEntry(t *testing.T) {
+	rig := newT3602Rig(t, "default")
+	got := rig.fileQuiet(t, t3602Event(t3602Design, "decision", "ESC hk 10310: retry"), rig.agent)
+	t3602OneWake(t, got, "w1:design", t3602Wake(t3602Design, 1, "decision"))
+	rig.clock.advance(wakeLineAckTTL - time.Hour)
+	refused := &hubAgent{relays: make(chan hubRelayInjectEvent)}
+	if rig.h.queueWakeLine(refused, got[0]) {
+		t.Fatal("an unbuffered relay with no reader accepted a line")
+	}
+	rig.clock.advance(2 * time.Hour)
+	reads, unknown := t10310Ack(t, rig.h, rig.fake, rig.agent, "w1:design", got[0].JobID)
+	if reads != 1 || unknown != 1 {
+		t.Fatalf("ack 25h after the last successful queue ran %d reads and counted %d unknown, want today's path: 1 and 1", reads, unknown)
 	}
 }

@@ -83,7 +83,7 @@ func wakeLaneIn(message hubOutboundMessage, lanes []string) string {
 		return ""
 	}
 	for _, lane := range lanes {
-		if message.JobID != laneEventTransportID(lane, "inbox-wake") {
+		if message.JobID != wakeLineTransportID(lane, "inbox-wake") {
 			continue
 		}
 		head := "[inbox] " + lane + ": "
