@@ -430,7 +430,8 @@ func (client *HubClient) runLadderClose(ctx context.Context, store *ladderStore,
 			release()
 		}
 	}()
-	result, code := client.nodePaneCloseWith(ctx, closeArgs, nil, client.ladderFenceCheck(args, &release))
+	fence := client.ladderFenceCheck(args, &release)
+	result, code := client.nodePaneCloseWith(ctx, closeArgs, nil, func(func() error) error { return fence() })
 	if code != "" {
 		// A failure after the intent: a close may have run.
 		return finish(nodeLadderUnknown, code)

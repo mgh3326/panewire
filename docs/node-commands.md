@@ -1162,15 +1162,42 @@ worktree root, branch and pushed commit. No worktree content is uploaded.
 The hub sends the saved branch, origin and commit with `pane.close_op`. The
 node reads the remote tip before the final pane and open-question checks,
 then repeats the local worktree check against that tip with a two-second
-deadline immediately before closing. A timeout refuses the close. A refusal
-and its reason are journalled, so status and replay retain them across
-restart. A writer racing the close itself is handled by the ordinary
-worktree and abandoned-worktree patch lifecycle. For a snapshot hand-over
+deadline immediately before closing. A refusal and its reason are journalled,
+so status and replay retain them across restart. A writer racing the close
+itself is handled by the ordinary worktree and abandoned-worktree patch
+lifecycle. For a snapshot hand-over
 (hk 5324) the guard also carries `snapshot` (`tree` and `parent`, with
 `commit` the snapshot commit): the remote read then proves the hand-over ref
 still names the commit, and the final local check requires HEAD to still be
 the parent and `git diff` against the commit to read clean — anything the
 snapshot does not hold refuses the close the same way.
+
+`git_failed` covers two things here, in `worktree.handover_check` and in the
+`pane.close_op` guard: a git read that answered with something the check
+refuses (another origin or worktree root; for a snapshot hand-over, a ref line
+that does not name the commit), and a git read that failed (hk 10328). A read
+failed when its command returned an error or its context ended. Two errors are
+answers instead: `symbolic-ref` failing within its context is
+`branch_mismatch` (a detached HEAD), and `git diff` exiting 1 is
+`dirty_worktree`. An answer is final on the first read. A failed read runs its
+whole half once more at once, while the command's own context is still alive:
+the `prepare` half (the worktree identity reads and `ls-remote`) or the `local`
+half (the last local check, under a new two-second deadline in
+`pane.close_op`; `worktree.handover_check` has only the command's run budget).
+Before `pane.close_op` runs the `local` half again it takes the final pane and
+open-question look again, so a question asked or a pane resumed during the
+failed read still holds the close (`question_open` or `pane_changed`). A look
+that cannot be read leaves `git_failed`, and so does one that finds the pane
+gone: a `gone` close would settle a hand-over whose worktree no read has proved.
+The `local` half does not run again when the command's context ended during
+that look.
+A half that passes on its second try has passed. When the second try fails too,
+or the command's context has ended, the outcome is `git_failed`, and
+`pane.close_op` leaves the pane open with `refused` / `git_failed`, which is
+final. Each failed read logs one WARN, `hand-over git read failed`, with
+`job`, `half` (`prepare` or `local`), `git` (the subcommand name only; no
+argument, URL or output), `elapsed_ms`, `timeout` (a deadline ended the read)
+and `try` (1 or 2).
 
 ### `worktree.handover_snapshot`
 

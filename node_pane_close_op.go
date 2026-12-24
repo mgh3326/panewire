@@ -510,13 +510,16 @@ func (client *HubClient) runPaneCloseOp(ctx context.Context, args nodePaneCloseO
 			}
 			var reason string
 			check := nodeHandoverCheckArgs{Job: args.Job, Cwd: args.Cwd, Origin: guard.Origin, Branch: guard.Branch}
-			if bound := guard.Snapshot; bound != nil {
-				prepared, reason = client.handoverSnapshotGuardPrepare(ctx, args.Job, guard, check, &again)
-			} else {
-				prepared, reason = client.handoverPrepare(ctx, check, &again)
-				if reason == "" && prepared.tip != guard.Commit {
-					reason = handoverUnpushed
+			handoverTries(ctx, args.Job, handoverHalfPrepare, nil, func() (failed *handoverReadFailure) {
+				if guard.Snapshot != nil {
+					prepared, reason, failed = client.handoverSnapshotGuardPrepare(ctx, args.Job, guard, check, &again)
+				} else {
+					prepared, reason, failed = client.handoverPrepare(ctx, check, &again)
 				}
+				return failed
+			})
+			if reason == "" && guard.Snapshot == nil && prepared.tip != guard.Commit {
+				reason = handoverUnpushed
 			}
 			if reason != "" {
 				op.Reason = reason
@@ -525,16 +528,34 @@ func (client *HubClient) runPaneCloseOp(ctx context.Context, args nodePaneCloseO
 		}
 		op.State, op.Updated = fleet.CloseOpClosing, client.nowUTC()
 		return fleet.WriteCloseOp(job, op)
-	}, func() error {
+	}, func(lookAgain func() error) error {
 		if guard := args.Handover; guard != nil {
-			localCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			var check nodeHandoverCheckResult
-			if guard.Snapshot != nil {
-				check = client.handoverSnapshotBoundLocal(localCtx, prepared, guard)
-			} else {
-				check = client.handoverCheckLocal(localCtx, prepared)
+			var looked error
+			// The final look was taken before the first try: a question asked or
+			// a pane resumed during a failed one must still hold the close.
+			beforeRetry := func() bool {
+				looked = lookAgain()
+				return looked == nil
 			}
-			cancel()
+			handoverTries(ctx, args.Job, handoverHalfLocal, beforeRetry, func() (failed *handoverReadFailure) {
+				localCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				defer cancel()
+				if guard.Snapshot != nil {
+					check, failed = client.handoverSnapshotBoundLocal(localCtx, prepared, guard)
+				} else {
+					check, failed = client.handoverCheckLocal(localCtx, prepared)
+				}
+				return failed
+			})
+			// A look that answered with a refusal is the close's outcome. One that
+			// could not be read leaves the failed read's refusal, and so does a
+			// pane that is gone: a gone close settles the hand-over, and no
+			// read has proved the worktree.
+			var stop nodeCloseHookStop
+			if errors.As(looked, &stop) && stop.outcome != "" && stop.outcome != nodePaneGone && !stop.unread {
+				return stop
+			}
 			if check.Outcome != handoverCheckOK {
 				op.Reason = check.Outcome
 				return nodeCloseHookStop{outcome: fleet.CloseOpRefused}
@@ -594,7 +615,12 @@ func handoverPaneRefusalReason(outcome string) string {
 // a quota stop announced for the hub's hand-over — marks it ended.
 // nodeCloseHookStop is a close hook's decision not to close: answered as the
 // outcome, or as the error code when one is set.
-type nodeCloseHookStop struct{ outcome, code string }
+type nodeCloseHookStop struct {
+	outcome, code string
+	// unread: the outcome is the fail-closed answer for a pane that could not
+	// be read, not something the pane showed.
+	unread bool
+}
 
 func (stop nodeCloseHookStop) Error() string { return "close stopped: " + stop.outcome }
 
