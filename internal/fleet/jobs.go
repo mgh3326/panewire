@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/handoffkeep/client"
 )
 
 // JobStore is the hk /v1/jobs surface panewire uses: claim the job id on the
@@ -97,13 +99,22 @@ func (a *App) jobStore() (JobStore, error) {
 // ReadJobRecord reads one hk job record over the shared svc-panewire
 // credential. It is the node daemon's read path for a record whose local
 // journal is older than the active window: stall safety asks hk whether such a
-// job still runs before it examines the pane (hk 4836).
+// job still runs before it examines the pane (hk 4836). The endpoint, bearer,
+// transport and timeout are newHKClientWithin's, the rule every other hk call
+// follows, so a plain-HTTP tailnet endpoint reads without a [quota] setting
+// (hk 10434). Its errors are hkJobs.Get's; HKReadErrorKind reads them.
 func ReadJobRecord(ctx context.Context, job string) (map[string]any, error) {
-	store, err := (&App{Now: time.Now}).jobStore()
+	c, err := newHKClientWithin(hkCallTimeout)
 	if err != nil {
 		return nil, err
 	}
-	return store.Get(ctx, job)
+	return newHKJobs(hkQuotaOf(c), time.Now).Get(ctx, job)
+}
+
+// hkQuotaOf is the hkQuota over an hk client: the same endpoint, bearer, CF
+// Access pair and HTTP settings, so its requests follow newHKClientWithin.
+func hkQuotaOf(c client.Client) *hkQuota {
+	return &hkQuota{base: c.URL, token: c.Token, cfID: c.CFAccessClientID, cfSecret: c.CFAccessClientSecret, client: c.HTTP}
 }
 
 // NewJobStore returns the hk /v1/jobs client for an explicit handoffkeep

@@ -715,9 +715,10 @@ unread`. A readable job with no task, or a task bound to another job, is
 examined immediately.
 An unreadable hk job or task record also logs one WARN `stall safety completed
 task hk read failed` with `read` (`hk_job` or `hk_task`) and `error_kind`:
-`not_found`, `timeout`, `canceled`, `http_<status>`, `bad_record` (the task id
-cannot be read) or `other`. The WARN never carries the error text, a URL or a
-body.
+`config` (no usable svc-panewire credential, or a refused endpoint: raised
+before any request), `not_found`, `timeout`, `canceled`, `http_<status>`,
+`bad_record` (the task id cannot be read) or `other`. The WARN never carries
+the error text, a URL or a body.
 When a completed job has a new order and its author pushed since that order,
 the pane is not examined until `stallPushedOrderLimit` (4 hours) after the
 order's first delivery. The push test reads only the local worktree at the
