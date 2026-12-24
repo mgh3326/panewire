@@ -234,8 +234,13 @@ a hosts.toml boolean is only an override
 The report is cached on the node. It is refreshed every 5 minutes and after
 every failed launch, probed in the background so a probe never delays a
 heartbeat, and re-sent every 45 seconds while unchanged so the hub's value
-stays fresh. The hub drops a stored report that was not re-sent for 5 minutes
-(the node reads `readiness_unknown` until the next one). A node sends it only to a hub that advertised the `readiness`
+stays fresh. A probed `version` is reused while its executable is unchanged —
+the path after resolving symlinks, its size and its modification time — and
+the token is under 6 hours old; it is read again when the executable changes
+or after 6 hours, since a launcher script's package can change while the
+script file does not. The node keeps the tokens in memory only. The hub drops
+a stored report that was not re-sent for 5 minutes (the node reads
+`readiness_unknown` until the next one). A node sends it only to a hub that advertised the `readiness`
 feature in `hub.features` (an older hub rejects a heartbeat with an unknown
 field), and starts over on every connection.
 

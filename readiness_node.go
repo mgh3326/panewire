@@ -30,7 +30,12 @@ const (
 	nodeReadinessResend = 45 * time.Second
 	// nodeReadinessProbeTimeout bounds one probe command.
 	nodeReadinessProbeTimeout = 5 * time.Second
-	nodeReadinessMaxRepos     = 256
+	// nodeReadinessVersionMaxAge bounds how long a probed version token is
+	// reused: a launcher script's package can change while the script file
+	// does not, so an unchanged identity still re-reads the version after
+	// this long (hk 10320).
+	nodeReadinessVersionMaxAge = 6 * time.Hour
+	nodeReadinessMaxRepos      = 256
 	// nodeDialogTTL is how long a launch's first-run dialog stays reported. A
 	// pair the dialog dropped is not launched again, so nothing else could
 	// clear it once the host owner has dealt with it; after the TTL the pair
@@ -115,6 +120,23 @@ func versionToken(output string) string {
 	return nodeVersionToken.FindString(output)
 }
 
+// nodeExecutableIdentityOf reads the identity a cached token is tied to:
+// path with its symlinks resolved, then that file's size and modification
+// time. The second return is false when the identity cannot be read — a
+// dangling symlink, a missing or non-regular file — and the caller runs the
+// command and stores nothing.
+func nodeExecutableIdentityOf(path string) (nodeExecutableIdentity, bool) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nodeExecutableIdentity{}, false
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() {
+		return nodeExecutableIdentity{}, false
+	}
+	return nodeExecutableIdentity{path: resolved, size: info.Size(), mod: info.ModTime()}, true
+}
+
 // parseHerdrIntegrations reads `herdr integration status`: the names whose
 // line says "current". The line's path is dropped.
 func parseHerdrIntegrations(output string) map[string]bool {
@@ -153,6 +175,35 @@ type nodeReadinessState struct {
 	sentPeer      *hubClientConnection
 	sentAt        time.Time
 	sentCheckedAt time.Time
+	// versions is the in-memory version-token cache collectReadiness reuses
+	// while a command's executable identity is unchanged (hk 10320). It is
+	// never written to disk.
+	versions map[nodeVersionKey]nodeVersionEntry
+}
+
+// nodeVersionKey is one probed command: the path find returned and the
+// arguments it ran with.
+type nodeVersionKey struct {
+	path string
+	args string
+}
+
+// nodeExecutableIdentity is what a cached version token is tied to: the
+// executable's path after resolving symlinks, and that file's size and
+// modification time.
+type nodeExecutableIdentity struct {
+	path string
+	size int64
+	mod  time.Time
+}
+
+// nodeVersionEntry is a command's last non-empty version token, the
+// executable identity it was read from, and when it was read (the client's
+// clock).
+type nodeVersionEntry struct {
+	token    string
+	identity nodeExecutableIdentity
+	at       time.Time
 }
 
 type dialogMark struct {
@@ -418,6 +469,39 @@ func (client *HubClient) readinessLogin(ctx context.Context, kind string, accoun
 	return fleet.ReadinessLoginUnknown, ""
 }
 
+// readinessVersion answers one probed command's version token. The token is
+// reused while the executable's identity is unchanged and it was read less
+// than nodeReadinessVersionMaxAge ago on the client's clock; a token stamped
+// after now (the clock stepped back) is not fresh, so the command runs as
+// before. A run that fails, times out or prints no version is never stored
+// and does not drop a stored token of another identity; an identity that
+// cannot be read runs the command and stores nothing.
+func (client *HubClient) readinessVersion(ctx context.Context, deps nodeReadinessDeps, path string, args ...string) string {
+	key := nodeVersionKey{path: path, args: strings.Join(args, "\x00")}
+	identity, ok := nodeExecutableIdentityOf(path)
+	now := client.nowUTC()
+	if ok {
+		client.readiness.mu.Lock()
+		entry, found := client.readiness.versions[key]
+		client.readiness.mu.Unlock()
+		age := now.Sub(entry.at)
+		if found && age >= 0 && age < nodeReadinessVersionMaxAge && entry.identity == identity {
+			return entry.token
+		}
+	}
+	token := versionToken(deps.output(ctx, path, args...))
+	if token == "" || !ok {
+		return token
+	}
+	client.readiness.mu.Lock()
+	if client.readiness.versions == nil {
+		client.readiness.versions = map[nodeVersionKey]nodeVersionEntry{}
+	}
+	client.readiness.versions[key] = nodeVersionEntry{token: token, identity: identity, at: now}
+	client.readiness.mu.Unlock()
+	return token
+}
+
 // collectReadiness probes the node. It never fails: a probe that cannot run
 // reports the thing as absent.
 func (client *HubClient) collectReadiness(ctx context.Context) *fleet.Readiness {
@@ -446,7 +530,7 @@ func (client *HubClient) collectReadiness(ctx context.Context) *fleet.Readiness 
 		} else {
 			if path, ok := deps.find(nodeHarnessBinaries[kind]); ok {
 				h.Installed = true
-				h.Version = versionToken(deps.output(ctx, path, "--version"))
+				h.Version = client.readinessVersion(ctx, deps, path, "--version")
 			}
 			h.HerdrIntegration = integrations[nodeHerdrIntegrations[kind]]
 		}
@@ -455,7 +539,7 @@ func (client *HubClient) collectReadiness(ctx context.Context) *fleet.Readiness 
 	}
 	for tool, argv := range nodeToolchains {
 		if path, ok := deps.find(argv[0]); ok {
-			out.Toolchains[tool] = versionToken(deps.output(ctx, path, argv[1:]...))
+			out.Toolchains[tool] = client.readinessVersion(ctx, deps, path, argv[1:]...)
 		}
 	}
 	config, defaults, err := client.resolveHubSpawnConfig()
