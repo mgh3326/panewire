@@ -471,10 +471,11 @@ func (client *HubClient) readinessLogin(ctx context.Context, kind string, accoun
 
 // readinessVersion answers one probed command's version token. The token is
 // reused while the executable's identity is unchanged and it was read less
-// than nodeReadinessVersionMaxAge ago; otherwise the command runs as before.
-// A run that fails, times out or prints no version is never stored and does
-// not drop a stored token of another identity; an identity that cannot be
-// read runs the command and stores nothing.
+// than nodeReadinessVersionMaxAge ago on the client's clock; a token stamped
+// after now (the clock stepped back) is not fresh, so the command runs as
+// before. A run that fails, times out or prints no version is never stored
+// and does not drop a stored token of another identity; an identity that
+// cannot be read runs the command and stores nothing.
 func (client *HubClient) readinessVersion(ctx context.Context, deps nodeReadinessDeps, path string, args ...string) string {
 	key := nodeVersionKey{path: path, args: strings.Join(args, "\x00")}
 	identity, ok := nodeExecutableIdentityOf(path)
@@ -483,7 +484,8 @@ func (client *HubClient) readinessVersion(ctx context.Context, deps nodeReadines
 		client.readiness.mu.Lock()
 		entry, found := client.readiness.versions[key]
 		client.readiness.mu.Unlock()
-		if found && now.Sub(entry.at) < nodeReadinessVersionMaxAge && entry.identity == identity {
+		age := now.Sub(entry.at)
+		if found && age >= 0 && age < nodeReadinessVersionMaxAge && entry.identity == identity {
 			return entry.token
 		}
 	}

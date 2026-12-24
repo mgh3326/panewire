@@ -750,6 +750,20 @@ func TestReadinessVersionCacheExpiresAfterSixHours(t *testing.T) {
 	}
 }
 
+// A client clock that steps back past a token's read time does not make the
+// token fresh: the command runs again.
+func TestReadinessVersionCacheRereadsAfterTheClockStepsBack(t *testing.T) {
+	probe := newReadinessVersionProbe(t)
+	probe.addAll(t)
+	client, now := readinessVersionClient(t, probe)
+	client.collectReadiness(t.Context())
+	*now = now.Add(-time.Hour)
+	client.collectReadiness(t.Context())
+	if got := probe.versionRuns(); got != 16 {
+		t.Fatalf("after the clock stepped back ran %d version commands in all, want 8 more", got)
+	}
+}
+
 // A command that fails or prints no version is never stored: it runs again
 // on the next round and the report says what it always said — installed,
 // empty version, the toolchain key present.
