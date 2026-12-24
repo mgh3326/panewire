@@ -108,9 +108,9 @@ const (
 // handoverTries runs one half of a hand-over check and, when a git read in it
 // failed while ctx, the command's own context, is still alive, runs the whole
 // half once more (hk 10328; docs/node-commands.md). run stores the half's
-// answer, so the last run's is the one that counts. Each failed read logs one
-// WARN.
-func handoverTries(ctx context.Context, job, half string, run func() *handoverReadFailure) {
+// answer, so the last run's is the one that counts. beforeRetry, when set, runs
+// ahead of the second run and can refuse it. Each failed read logs one WARN.
+func handoverTries(ctx context.Context, job, half string, beforeRetry func() bool, run func() *handoverReadFailure) {
 	warn := func(failed *handoverReadFailure, try int) {
 		slog.Warn("hand-over git read failed", "job", job, "half", half, "git", failed.subcommand,
 			"elapsed_ms", failed.elapsed.Milliseconds(), "timeout", errors.Is(failed.ctxErr, context.DeadlineExceeded), "try", try)
@@ -120,7 +120,7 @@ func handoverTries(ctx context.Context, job, half string, run func() *handoverRe
 		return
 	}
 	warn(failed, 1)
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || beforeRetry != nil && !beforeRetry() {
 		return
 	}
 	if failed = run(); failed != nil {
@@ -303,7 +303,7 @@ func (client *HubClient) handoverCheckTarget(ctx context.Context, args nodeHando
 func (client *HubClient) handoverCheckBoth(ctx context.Context, args nodeHandoverCheckArgs, target *nodeCloseTarget) nodeHandoverCheckResult {
 	var prepared nodeHandoverPrepared
 	var reason string
-	handoverTries(ctx, args.Job, handoverHalfPrepare, func() (failed *handoverReadFailure) {
+	handoverTries(ctx, args.Job, handoverHalfPrepare, nil, func() (failed *handoverReadFailure) {
 		prepared, reason, failed = client.handoverPrepare(ctx, args, target)
 		return failed
 	})
@@ -311,7 +311,7 @@ func (client *HubClient) handoverCheckBoth(ctx context.Context, args nodeHandove
 		return nodeHandoverCheckResult{Outcome: reason}
 	}
 	var check nodeHandoverCheckResult
-	handoverTries(ctx, args.Job, handoverHalfLocal, func() (failed *handoverReadFailure) {
+	handoverTries(ctx, args.Job, handoverHalfLocal, nil, func() (failed *handoverReadFailure) {
 		check, failed = client.handoverCheckLocal(ctx, prepared)
 		return failed
 	})

@@ -1184,6 +1184,10 @@ whole half once more at once, while the command's own context is still alive:
 the `prepare` half (the worktree identity reads and `ls-remote`) or the `local`
 half (the last local check, under a new two-second deadline in
 `pane.close_op`; `worktree.handover_check` has only the command's run budget).
+Before `pane.close_op` runs the `local` half again it takes the final pane and
+open-question look again, so a question asked or a pane resumed during the
+failed read still holds the close (`question_open`, `pane_changed`, or `gone`);
+a look that cannot be read leaves `git_failed`.
 A half that passes on its second try has passed. When the second try fails too,
 or the command's context has ended, the outcome is `git_failed`, and
 `pane.close_op` leaves the pane open with `refused` / `git_failed`, which is

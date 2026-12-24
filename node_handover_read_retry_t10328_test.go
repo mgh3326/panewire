@@ -177,6 +177,16 @@ func gitCalls(calls []string) []string {
 	return slices.DeleteFunc(slices.Clone(calls), func(call string) bool { return !strings.HasPrefix(call, "git ") })
 }
 
+// lookBeforeRetry is what a close reads again before it retries that half: the
+// final pane look ahead of a local one, nothing ahead of a prepare half, which
+// the final look follows anyway.
+func lookBeforeRetry(half string) []string {
+	if half != handoverHalfLocal {
+		return nil
+	}
+	return []string{"herdr agent list", "herdr pane read"}
+}
+
 // cleanCloseCalls is the call list of a close no read of which failed.
 func cleanCloseCalls(t *testing.T, snapshot bool) []string {
 	t.Helper()
@@ -230,8 +240,9 @@ func TestHandoverCloseRetriesOneFailedRead_t10328(t *testing.T) {
 			if result["outcome"] != fleet.CloseOpClosed || result["reason"] != nil || rig.fake.called("pane", "close") != 1 {
 				t.Fatalf("close=%v calls=%v", result, rig.calls)
 			}
-			// The whole half runs once more and nothing else is added.
-			want := append(slices.Clone(clean[:at+1]), clean[start:]...)
+			// The whole half runs once more; ahead of a local one only the final
+			// pane look is repeated.
+			want := slices.Concat(clean[:at+1], lookBeforeRetry(tc.halfNamed), clean[start:])
 			if !slices.Equal(rig.calls, want) {
 				t.Fatalf("calls=%v\nwant %v", rig.calls, want)
 			}
@@ -256,12 +267,12 @@ func TestHandoverCloseRefusesAfterTwoFailedReads_t10328(t *testing.T) {
 			clean := cleanCloseCalls(t, tc.snapshot)
 			rig := newHandoverReadRig(t, tc.snapshot)
 			start, at := position(t, clean, tc.half, "git "+tc.git, 1)
-			rig.replace[at], rig.replace[at+1+at-start] = tc.fault, tc.fault
+			rig.replace[at], rig.replace[at+1+len(lookBeforeRetry(tc.halfNamed))+at-start] = tc.fault, tc.fault
 			result := rig.close(t)
 			if result["outcome"] != fleet.CloseOpRefused || result["reason"] != handoverGitFailed || rig.fake.called("pane", "close") != 0 {
 				t.Fatalf("close=%v calls=%v", result, rig.calls)
 			}
-			want := append(slices.Clone(clean[:at+1]), clean[start:at+1]...)
+			want := slices.Concat(clean[:at+1], lookBeforeRetry(tc.halfNamed), clean[start:at+1])
 			if !slices.Equal(rig.calls, want) {
 				t.Fatalf("calls=%v\nwant %v", rig.calls, want)
 			}
@@ -460,6 +471,65 @@ func TestHandoverCloseReadsNothingMoreAfterARetriedCheck_t10328(t *testing.T) {
 			if got := rig.calls[halves[len(halves)-1][1]:]; !slices.Equal(got, tc.after) {
 				t.Fatalf("after the check: %v want %v (calls %v)", got, tc.after, rig.calls)
 			}
+		})
+	}
+}
+
+// The retried local check is not judged against the look taken before its first
+// try: what happened during the failed read still holds the close.
+func TestHandoverCloseLooksAgainBeforeARetriedLocalCheck_t10328(t *testing.T) {
+	ask := func(t *testing.T, rig *handoverReadRig) {
+		writeLaneEventFile(t, rig.client.jobsInboxRoot, "0001.json", time.Now(), map[string]any{"kind": "lane.event", "pane_id": "w1:p1",
+			"event_id": "q1", "notify_type": "decision", "text": "Which finding should I keep?"})
+	}
+	resume := func(_ *testing.T, rig *handoverReadRig) {
+		rig.fake.agents = []string{nodeAgentList(nodeAgentJSON("w1:p1", "job-a", "working", rig.work))}
+		rig.fake.agentRead = 0
+	}
+	leave := func(_ *testing.T, rig *handoverReadRig) {
+		rig.fake.agents = []string{nodeAgentList()}
+		rig.fake.agentRead = 0
+		rig.fake.panes = `{"result":{"panes":[]}}`
+	}
+	for _, tc := range []struct {
+		name           string
+		snapshot       bool
+		git            string
+		fault          func(context.Context) ([]byte, error)
+		during         func(*testing.T, *handoverReadRig) // during the failed read
+		herdrFails     bool                               // the repeated look cannot be read
+		outcome        string
+		reason         any
+		timeoutWarning bool
+	}{
+		{name: "a question asked", git: "status", fault: failRead, during: ask, outcome: fleet.CloseOpRefused, reason: handoverQuestionOpen},
+		{name: "a question asked during a read past the limit", git: "status", fault: hangRead, during: ask, outcome: fleet.CloseOpRefused, reason: handoverQuestionOpen, timeoutWarning: true},
+		{name: "a question asked under a snapshot", snapshot: true, git: "diff", fault: failRead, during: ask, outcome: fleet.CloseOpRefused, reason: handoverQuestionOpen},
+		{name: "a pane resumed", git: "status", fault: failRead, during: resume, outcome: fleet.CloseOpRefused, reason: handoverPaneChanged},
+		{name: "a pane gone", git: "status", fault: failRead, during: leave, outcome: fleet.CloseOpGone},
+		{name: "a look that cannot be read", git: "status", fault: failRead, herdrFails: true, outcome: fleet.CloseOpRefused, reason: handoverGitFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clean := cleanCloseCalls(t, tc.snapshot)
+			rig := newHandoverReadRig(t, tc.snapshot)
+			_, at := position(t, clean, 1, "git "+tc.git, 1)
+			rig.replace[at] = func(ctx context.Context) ([]byte, error) {
+				if tc.during != nil {
+					tc.during(t, rig)
+				}
+				return tc.fault(ctx)
+			}
+			if tc.herdrFails {
+				rig.replace[at+1] = failRead
+			}
+			result := rig.close(t)
+			if result["outcome"] != tc.outcome || result["reason"] != tc.reason || rig.fake.called("pane", "close") != 0 {
+				t.Fatalf("close=%v want %s/%v calls=%v", result, tc.outcome, tc.reason, rig.calls)
+			}
+			if got, want := gitCalls(rig.calls), gitCalls(clean[:at+1]); !slices.Equal(got, want) {
+				t.Fatalf("git calls=%v want %v", got, want)
+			}
+			rig.wantWarnings(t, handoverHalfLocal, tc.git, tc.timeoutWarning, 1)
 		})
 	}
 }

@@ -1436,8 +1436,9 @@ func (client *HubClient) nodePaneClose(ctx context.Context, args nodePaneCloseAr
 // nodePaneCloseWith is nodePaneClose with beforeClose run after the first
 // guarded look and the settle, before the final look and `herdr pane close`;
 // an error from it leaves the pane open and answers close_failed. A close operation records its
-// closing state there (node_pane_close_op.go).
-func (client *HubClient) nodePaneCloseWith(ctx context.Context, args nodePaneCloseArgs, beforeClose, lastCheck func() error) (nodePaneCloseResult, string) {
+// closing state there (node_pane_close_op.go). lastCheck runs after the final
+// look and is handed it, to run again before repeating a check of its own.
+func (client *HubClient) nodePaneCloseWith(ctx context.Context, args nodePaneCloseArgs, beforeClose func() error, lastCheck func(lookAgain func() error) error) (nodePaneCloseResult, string) {
 	// A blocked pane may be a worker waiting on an ESC answer, so the node
 	// closes one only when the job's own ledger names the reviewer role; the
 	// operator-credential command path cannot widen that (hk 3315).
@@ -1519,40 +1520,48 @@ func (client *HubClient) nodePaneCloseWith(ctx context.Context, args nodePaneClo
 	if result, code, stop := runHook(beforeClose); stop {
 		return result, code
 	}
-	outcome, second, err := client.nodePaneMatchInSession(ctx, session, args.PaneID, args.Name, args.AgentStatus, args.Cwd, true, args.AllowUnnamed)
-	if err != nil {
-		return nodePaneCloseResult{}, "herdr_failed"
-	}
-	if outcome != "" {
-		return nodePaneCloseResult{Outcome: outcome}, ""
-	}
-	if first.StateChangeSeq != nil && second.StateChangeSeq != nil && *first.StateChangeSeq != *second.StateChangeSeq {
-		return nodePaneCloseResult{Outcome: nodePaneChanged}, ""
-	}
-	if !blockedAtStop && !composerEmpty(second) {
-		return nodePaneCloseResult{Outcome: nodePaneChanged}, ""
-	}
-	// A pane that asked a question and is idle is waiting for an answer, not
-	// finished. The node decides from its own records after the last pane
-	// read, so a question the watcher has not copied yet still holds the pane.
-	if args.QuestionJob != "" {
-		if client.jobsInboxRoot == "" {
-			return nodePaneCloseResult{}, "jobs_root_unset"
+	finalLook := func() error {
+		outcome, second, err := client.nodePaneMatchInSession(ctx, session, args.PaneID, args.Name, args.AgentStatus, args.Cwd, true, args.AllowUnnamed)
+		if err != nil {
+			return nodeCloseHookStop{code: "herdr_failed"}
 		}
-		_, open, err := fleet.OpenLaneQuestion(client.jobsInboxRoot, args.QuestionJob, args.PaneID, client.nowUTC(), fleet.DecisionTimeout())
-		switch {
-		case errors.Is(err, fleet.ErrJobPaneChanged):
-			return nodePaneCloseResult{Outcome: nodePaneChanged}, ""
-		case err != nil:
-			return nodePaneCloseResult{}, "close_failed"
-		case open:
-			return nodePaneCloseResult{Outcome: nodePaneQuestionOpen}, ""
+		if outcome != "" {
+			return nodeCloseHookStop{outcome: outcome}
 		}
+		if first.StateChangeSeq != nil && second.StateChangeSeq != nil && *first.StateChangeSeq != *second.StateChangeSeq {
+			return nodeCloseHookStop{outcome: nodePaneChanged}
+		}
+		if !blockedAtStop && !composerEmpty(second) {
+			return nodeCloseHookStop{outcome: nodePaneChanged}
+		}
+		// A pane that asked a question and is idle is waiting for an answer, not
+		// finished. The node decides from its own records after the last pane
+		// read, so a question the watcher has not copied yet still holds the pane.
+		if args.QuestionJob != "" {
+			if client.jobsInboxRoot == "" {
+				return nodeCloseHookStop{code: "jobs_root_unset"}
+			}
+			_, open, err := fleet.OpenLaneQuestion(client.jobsInboxRoot, args.QuestionJob, args.PaneID, client.nowUTC(), fleet.DecisionTimeout())
+			switch {
+			case errors.Is(err, fleet.ErrJobPaneChanged):
+				return nodeCloseHookStop{outcome: nodePaneChanged}
+			case err != nil:
+				return nodeCloseHookStop{code: "close_failed"}
+			case open:
+				return nodeCloseHookStop{outcome: nodePaneQuestionOpen}
+			}
+		}
+		return nil
+	}
+	if result, code, stop := runHook(finalLook); stop {
+		return result, code
 	}
 	// The hand-over's worktree check is the last step before the close: a
 	// write during the final pane and question checks must still be seen.
-	if result, code, stop := runHook(lastCheck); stop {
-		return result, code
+	if lastCheck != nil {
+		if result, code, stop := runHook(func() error { return lastCheck(finalLook) }); stop {
+			return result, code
+		}
 	}
 	if args.StopSeq != nil {
 		// The worktree check above can take seconds: a pane that resumed during it
