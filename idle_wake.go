@@ -51,6 +51,9 @@ type HerdrAgentState struct {
 	// SourceUnconfirmed marks a stream status event without an upstream
 	// sequence. It can advance delivery, but quota must wait for confirmation.
 	SourceUnconfirmed bool
+	// CWD is the pane's working directory from agent.list. Stall safety reads
+	// the git state of that worktree; empty when herdr reports none.
+	CWD string
 }
 
 type idleWakeCandidate struct {

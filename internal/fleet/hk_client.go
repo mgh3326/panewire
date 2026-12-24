@@ -93,6 +93,43 @@ func hkTaskID(task string) (int64, error) {
 	return id, nil
 }
 
+// HKReadErrorKind names why an hk job-record or task read failed, as a bare
+// kind for a log line: not_found, timeout, canceled, http_<status>, bad_record
+// or other. It never returns the error's text, a URL or a body.
+func HKReadErrorKind(err error) string {
+	var timeout hkTimeoutError
+	var backend *BackendError
+	var httpErr *client.HTTPError
+	switch {
+	case err == nil:
+		return "other"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout), hkRequestTimedOut(err):
+		return "timeout"
+	case errors.Is(err, errJobNotFound), errors.Is(err, errHKNotFound):
+		return "not_found"
+	case errors.Is(err, errHKTaskID):
+		return "bad_record"
+	case errors.As(err, &backend):
+		return hkStatusKind(backend.Status)
+	case errors.As(err, &httpErr):
+		return hkStatusKind(httpErr.Status)
+	}
+	return "other"
+}
+
+// hkStatusKind is the error kind of an hk HTTP status.
+func hkStatusKind(status int) string {
+	switch {
+	case status == 404:
+		return "not_found"
+	case status > 0:
+		return "http_" + strconv.Itoa(status)
+	}
+	return "other"
+}
+
 // HKDocumentMissing reports whether a failed document read means hk has no
 // document under the key, as opposed to an outage or unreadable answer a
 // later read may answer.

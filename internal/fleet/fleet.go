@@ -150,7 +150,7 @@ func (c *hkQuota) request(ctx context.Context, method, path string, body, out an
 			return ctx.Err()
 		}
 		if errors.Is(callCtx.Err(), context.DeadlineExceeded) || hkRequestTimedOut(e) {
-			return fmt.Errorf("handoffkeep request timed out after %s", hkCallTimeout)
+			return hkTimeoutError{}
 		}
 		return fmt.Errorf("%w", errHKTransport)
 	}
@@ -176,12 +176,20 @@ func (c *hkQuota) request(ctx context.Context, method, path string, body, out an
 				return ctx.Err()
 			}
 			if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
-				return fmt.Errorf("handoffkeep request timed out after %s", hkCallTimeout)
+				return hkTimeoutError{}
 			}
 			return fmt.Errorf("handoffkeep response is not valid JSON")
 		}
 	}
 	return nil
+}
+
+// hkTimeoutError is a handoffkeep request that outlived hkCallTimeout. Its text
+// is the one the call has always returned; HKReadErrorKind finds it by type.
+type hkTimeoutError struct{}
+
+func (hkTimeoutError) Error() string {
+	return fmt.Sprintf("handoffkeep request timed out after %s", hkCallTimeout)
 }
 
 func hkRequestTimedOut(err error) bool {

@@ -1,0 +1,357 @@
+package panewire
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/panewire/internal/fleet"
+	"github.com/mgh3326/panewire/internal/quotastop"
+)
+
+// pushedOrderFixture is a completed job whose pane was idle after an order. The
+// order is delivered ten minutes after the rig's start; tests add the commits
+// and scan times they need.
+type pushedOrderFixture struct {
+	t     *testing.T
+	rig   *roleStopRig
+	m     *stallSafetyManager
+	agent HerdrAgentState
+	logs  *bytes.Buffer
+	notes int
+}
+
+func newPushedOrderFixture(t *testing.T) *pushedOrderFixture {
+	t.Helper()
+	rig := newRoleStopRig(t, "implementer", time.Hour, `{"tasks":[{"priority":1,"expected":"4h","refs":{"job_id":"job-active"}}]}`)
+	stallSafetyWatcherJournal(t, rig)
+	rig.observe("idle", 1, rig.now)
+	f := &pushedOrderFixture{t: t, rig: rig, logs: &bytes.Buffer{}}
+	f.m = newStallReplayManager(t, rig)
+	f.m.logger = slog.New(slog.NewTextHandler(f.logs, nil))
+	f.m.record = func(context.Context, string, string, string) error {
+		f.notes++
+		return nil
+	}
+	f.m.hkJob = func(context.Context, string) (map[string]any, error) {
+		return map[string]any{"state": "completed", "task_id": nil}, nil
+	}
+	f.agent = HerdrAgentState{PaneID: "workspace:pane-1", WorkspaceID: "workspace", Label: "worker-synthetic", Status: "idle", Harness: "codex"}
+	ctx := context.Background()
+	if err := f.m.scan(ctx, []HerdrAgentState{f.agent}, rig.now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeLaneEmitRecord(rig.q.root, emitRecord{Type: "lane.event", NotifyType: "ready", OwnerLane: "owner", PaneID: f.agent.PaneID, EventID: "worker-ready", Text: "READY", Epoch: 1, CreatedAt: rig.now.Add(time.Minute).UTC().Format(time.RFC3339Nano)}); err != nil {
+		t.Fatal(err)
+	}
+	writeStallCompletedRecord(t, rig, rig.now.Add(2*time.Minute))
+	f.order(1, "first-order", rig.now.Add(10*time.Minute))
+	return f
+}
+
+// order records a new order first delivered to the pane at at.
+func (f *pushedOrderFixture) order(eventID int64, payloadSHA string, at time.Time) {
+	f.t.Helper()
+	if err := f.rig.store.RecordRelayDelivered(context.Background(), "owner", 7425+eventID, f.agent.PaneID, payloadSHA, at); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *pushedOrderFixture) scan(at time.Time) {
+	f.t.Helper()
+	if err := f.m.scan(context.Background(), []HerdrAgentState{f.agent}, at); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// blockedNotices counts the design lane's events: a stall that was examined
+// raises one blocked event there.
+func (f *pushedOrderFixture) blockedNotices() int {
+	design, _, _ := stallNoticesByLane(f.rig.owner, "panewire-design", "owner")
+	return len(design)
+}
+
+// examinations counts the examination rows the pane has recorded.
+func (f *pushedOrderFixture) examinations() int {
+	f.t.Helper()
+	var n int
+	if err := f.rig.store.db.QueryRow(`SELECT count(*) FROM stall_safety_examinations`).Scan(&n); err != nil {
+		f.t.Fatal(err)
+	}
+	return n
+}
+
+func (f *pushedOrderFixture) pushedInfoLines() int {
+	return strings.Count(f.logs.String(), "reason=pushed_since_order")
+}
+
+// pushedOrderRepo makes a worktree for the pane. With upstream, it has a bare
+// origin as its remote; without, it has no remote at all.
+func pushedOrderRepo(t *testing.T, upstream bool) string {
+	t.Helper()
+	root := t.TempDir()
+	dir := filepath.Join(root, "work")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	pushedOrderGit(t, dir, nil, "init", "-q", "-b", "main")
+	if upstream {
+		origin := filepath.Join(root, "origin.git")
+		pushedOrderGit(t, dir, nil, "init", "-q", "--bare", origin)
+		pushedOrderGit(t, dir, nil, "remote", "add", "origin", origin)
+	}
+	return dir
+}
+
+// pushedOrderCommit commits one file with committer and author time at, then
+// pushes the branch when push is set; the first push sets the upstream.
+func pushedOrderCommit(t *testing.T, dir string, at time.Time, push bool) {
+	t.Helper()
+	name := fmt.Sprintf("change-%d.txt", at.Unix())
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("change\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	when := fmt.Sprintf("@%d +0000", at.Unix())
+	env := []string{"GIT_AUTHOR_DATE=" + when, "GIT_COMMITTER_DATE=" + when}
+	pushedOrderGit(t, dir, env, "add", "-A")
+	pushedOrderGit(t, dir, env, "commit", "-q", "-m", name)
+	if push {
+		pushedOrderGit(t, dir, nil, "push", "-q", "-u", "origin", "HEAD")
+	}
+}
+
+// pushedOrderGit runs git in dir with the test identity and no user or system
+// git configuration.
+func pushedOrderGit(t *testing.T, dir string, env []string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "commit.gpgsign=false"}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1",
+		"GIT_AUTHOR_NAME=stall-test", "GIT_AUTHOR_EMAIL=stall-test@example.invalid",
+		"GIT_COMMITTER_NAME=stall-test", "GIT_COMMITTER_EMAIL=stall-test@example.invalid")
+	cmd.Env = append(cmd.Env, env...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+func TestStallPushedOrderSkipsUntilLimit(t *testing.T) {
+	f := newPushedOrderFixture(t)
+	dir := pushedOrderRepo(t, true)
+	pushedOrderCommit(t, dir, f.rig.now.Add(20*time.Minute), true)
+	f.agent.CWD = dir
+
+	// Thirty-one minutes idle after the order, with the push: no examination.
+	f.scan(f.rig.now.Add(41 * time.Minute))
+	if f.blockedNotices() != 0 || f.examinations() != 0 {
+		t.Fatalf("pushed order examined at 31 minutes: blocked=%d examinations=%d", f.blockedNotices(), f.examinations())
+	}
+	// Later passes inside the limit stay quiet and log the skip once.
+	for _, at := range []time.Duration{50 * time.Minute, 2 * time.Hour, 3*time.Hour + 59*time.Minute} {
+		f.scan(f.rig.now.Add(at))
+	}
+	if f.blockedNotices() != 0 || f.examinations() != 0 {
+		t.Fatalf("pushed order examined inside the limit: blocked=%d examinations=%d", f.blockedNotices(), f.examinations())
+	}
+	if got := f.pushedInfoLines(); got != 1 {
+		t.Fatalf("pushed_since_order INFO lines = %d, want 1:\n%s", got, f.logs.String())
+	}
+	// Four hours after the order the pane is examined as before.
+	f.scan(f.rig.now.Add(10*time.Minute + 4*time.Hour + time.Minute))
+	if f.blockedNotices() != 1 || f.examinations() != 1 {
+		t.Fatalf("after the limit: blocked=%d examinations=%d, want 1 and 1", f.blockedNotices(), f.examinations())
+	}
+}
+
+func TestStallPushedOrderExaminedAtUsualLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, f *pushedOrderFixture)
+	}{
+		{
+			name: "commit older than the order",
+			setup: func(t *testing.T, f *pushedOrderFixture) {
+				dir := pushedOrderRepo(t, true)
+				pushedOrderCommit(t, dir, f.rig.now.Add(5*time.Minute), true)
+				f.agent.CWD = dir
+			},
+		},
+		{
+			name: "newer commit not pushed",
+			setup: func(t *testing.T, f *pushedOrderFixture) {
+				dir := pushedOrderRepo(t, true)
+				pushedOrderCommit(t, dir, f.rig.now.Add(5*time.Minute), true)
+				pushedOrderCommit(t, dir, f.rig.now.Add(20*time.Minute), false)
+				f.agent.CWD = dir
+			},
+		},
+		{
+			name: "no upstream",
+			setup: func(t *testing.T, f *pushedOrderFixture) {
+				dir := pushedOrderRepo(t, false)
+				pushedOrderCommit(t, dir, f.rig.now.Add(20*time.Minute), false)
+				f.agent.CWD = dir
+			},
+		},
+		{
+			name: "cwd is no repository",
+			setup: func(t *testing.T, f *pushedOrderFixture) {
+				f.agent.CWD = t.TempDir()
+			},
+		},
+		{
+			name: "git reads hang",
+			setup: func(t *testing.T, f *pushedOrderFixture) {
+				dir := pushedOrderRepo(t, true)
+				pushedOrderCommit(t, dir, f.rig.now.Add(20*time.Minute), true)
+				f.agent.CWD = dir
+				f.m.pushedGitTimeout = 20 * time.Millisecond
+				// A read that never finishes: only the timeout ends it.
+				f.m.gitRead = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPushedOrderFixture(t)
+			tc.setup(t, f)
+			f.scan(f.rig.now.Add(41 * time.Minute))
+			if f.blockedNotices() != 1 {
+				t.Fatalf("blocked notices = %d, want the usual examination: %+v", f.blockedNotices(), f.rig.owner)
+			}
+			if f.pushedInfoLines() != 0 {
+				t.Fatalf("pushed_since_order logged for an order that was not pushed:\n%s", f.logs.String())
+			}
+		})
+	}
+}
+
+func TestStallPushedOrderQuotaStopTakesQuotaPath(t *testing.T) {
+	f := newPushedOrderFixture(t)
+	dir := pushedOrderRepo(t, true)
+	pushedOrderCommit(t, dir, f.rig.now.Add(20*time.Minute), true)
+	f.agent.CWD = dir
+	f.m.detect = func(context.Context, string, HerdrAgentState, string, string, time.Time) (quotastop.Stop, bool) {
+		return quotastop.Stop{Pool: "codex", Reset: f.rig.now.Add(35 * time.Minute)}, true
+	}
+	f.scan(f.rig.now.Add(41 * time.Minute))
+	if f.examinations() != 1 {
+		t.Fatalf("quota stop with a pushed commit examinations = %d, want 1 (not skipped)", f.examinations())
+	}
+	if f.pushedInfoLines() != 0 {
+		t.Fatalf("quota stop logged the pushed-order skip:\n%s", f.logs.String())
+	}
+}
+
+func TestStallPushedOrderSecondOrderWithoutCommitIsExamined(t *testing.T) {
+	f := newPushedOrderFixture(t)
+	dir := pushedOrderRepo(t, true)
+	pushedOrderCommit(t, dir, f.rig.now.Add(20*time.Minute), true)
+	f.agent.CWD = dir
+	f.scan(f.rig.now.Add(41 * time.Minute))
+	if f.examinations() != 0 {
+		t.Fatalf("first order examined after its push: %d", f.examinations())
+	}
+	// A second order after the push, with no new commit, is judged on its own.
+	f.order(2, "second-order", f.rig.now.Add(60*time.Minute))
+	f.scan(f.rig.now.Add(80 * time.Minute))
+	if f.examinations() != 0 {
+		t.Fatalf("second order examined before its usual limit: %d", f.examinations())
+	}
+	f.scan(f.rig.now.Add(91 * time.Minute))
+	if f.blockedNotices() != 1 || f.examinations() != 1 {
+		t.Fatalf("second order at its usual limit: blocked=%d examinations=%d, want 1 and 1", f.blockedNotices(), f.examinations())
+	}
+}
+
+func TestStallPushedOrderInfoOncePerOrder(t *testing.T) {
+	f := newPushedOrderFixture(t)
+	dir := pushedOrderRepo(t, true)
+	pushedOrderCommit(t, dir, f.rig.now.Add(20*time.Minute), true)
+	f.agent.CWD = dir
+	// Many passes over the first order: one INFO line for it.
+	f.scan(f.rig.now.Add(41 * time.Minute))
+	f.scan(f.rig.now.Add(50 * time.Minute))
+	f.scan(f.rig.now.Add(2 * time.Hour))
+	if got := f.pushedInfoLines(); got != 1 {
+		t.Fatalf("first order's INFO lines = %d, want 1:\n%s", got, f.logs.String())
+	}
+	// A newer order, pushed after its delivery, gets its own line.
+	f.order(2, "second-order", f.rig.now.Add(2*time.Hour+5*time.Minute))
+	pushedOrderCommit(t, dir, f.rig.now.Add(2*time.Hour+10*time.Minute), true)
+	f.scan(f.rig.now.Add(2*time.Hour + 40*time.Minute))
+	f.scan(f.rig.now.Add(3 * time.Hour))
+	if got := f.pushedInfoLines(); got != 2 {
+		t.Fatalf("after a second pushed order: INFO lines = %d, want 2:\n%s", got, f.logs.String())
+	}
+	if f.blockedNotices() != 0 || f.examinations() != 0 {
+		t.Fatalf("pushed orders were examined: blocked=%d examinations=%d", f.blockedNotices(), f.examinations())
+	}
+}
+
+func TestStallCompletedTaskReadWarnCarriesErrorKind(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hk   func(context.Context, string) (map[string]any, error)
+		kind string
+	}{
+		{
+			name: "404",
+			hk: func(context.Context, string) (map[string]any, error) {
+				return nil, &fleet.BackendError{Status: 404}
+			},
+			kind: "not_found",
+		},
+		{
+			name: "timeout",
+			hk: func(context.Context, string) (map[string]any, error) {
+				return nil, context.DeadlineExceeded
+			},
+			kind: "timeout",
+		},
+		{
+			name: "canceled",
+			hk: func(context.Context, string) (map[string]any, error) {
+				return nil, context.Canceled
+			},
+			kind: "canceled",
+		},
+		{
+			name: "500",
+			hk: func(context.Context, string) (map[string]any, error) {
+				return nil, &fleet.BackendError{Status: 500}
+			},
+			kind: "http_500",
+		},
+		{
+			name: "unreadable task id",
+			hk: func(context.Context, string) (map[string]any, error) {
+				return map[string]any{"state": "completed", "task_id": "not-a-task"}, nil
+			},
+			kind: "bad_record",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPushedOrderFixture(t)
+			f.m.hkJob = tc.hk
+			f.scan(f.rig.now.Add(41 * time.Minute))
+			logs := f.logs.String()
+			if !strings.Contains(logs, "stall safety completed task hk read failed") || !strings.Contains(logs, "error_kind="+tc.kind) {
+				t.Fatalf("WARN without error_kind=%s:\n%s", tc.kind, logs)
+			}
+			for _, leak := range []string{"handoffkeep", "http://", "https://", "response withheld", "context deadline", "context canceled"} {
+				if strings.Contains(logs, leak) {
+					t.Fatalf("WARN carries error text %q:\n%s", leak, logs)
+				}
+			}
+		})
+	}
+}
