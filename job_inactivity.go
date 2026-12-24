@@ -123,6 +123,12 @@ type stallSafetyManager struct {
 	completedTasks  map[string]stallSafetyTaskVerdict
 	confirmPass     int
 	confirmRotation int
+	// gitRead runs the local git reads of a pushed-order check, and
+	// pushedGitTimeout bounds them; pushedLogged holds, per job, the order whose
+	// pushed-order INFO line was written (guarded by confirmMu).
+	gitRead          func(context.Context, string, ...string) ([]byte, error)
+	pushedGitTimeout time.Duration
+	pushedLogged     map[string]time.Time
 }
 
 func (d *Daemon) initStallSafety() error {
@@ -176,7 +182,7 @@ func newStallSafetyManager(q *quotaStopManager, _ *idleWakeManager, limit time.D
 	if limit <= 0 {
 		limit = 30 * time.Minute
 	}
-	m := &stallSafetyManager{state: state, root: q.root, limit: limit, now: time.Now, logger: q.logger, confirmed: map[string]stallSafetyConfirmation{}, completedTasks: map[string]stallSafetyTaskVerdict{}, designLane: defaultStallDesignLane}
+	m := &stallSafetyManager{state: state, root: q.root, limit: limit, now: time.Now, logger: q.logger, confirmed: map[string]stallSafetyConfirmation{}, completedTasks: map[string]stallSafetyTaskVerdict{}, designLane: defaultStallDesignLane, gitRead: stallGitRead, pushedGitTimeout: stallPushedOrderGitTimeout, pushedLogged: map[string]time.Time{}}
 	m.lookup = q.jobForPane
 	m.lastAsk = func(_ context.Context, pane, owner string) (time.Time, bool, error) {
 		return laneOwnerAskAt(q.root, pane, owner)
@@ -657,6 +663,12 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 				}
 			}
 		}
+		// A completed job whose author pushed since the order is left alone
+		// until the pushed-order limit; a recognised quota stop never waits.
+		if completedNewOrder && !quota && now.Before(orderAt.Add(stallPushedOrderLimit)) && m.pushedSinceOrder(ctx, agent.CWD, orderAt) {
+			m.logPushedOrderSkip(job.JobID, agent.PaneID, orderAt)
+			continue
+		}
 		if completedNewOrder {
 			m.confirmMu.Lock()
 			task := m.completedTasks[job.JobID]
@@ -900,16 +912,16 @@ func (m *stallSafetyManager) completedTask(ctx context.Context, job HubActiveJob
 	m.confirmMu.Unlock()
 
 	result := stallSafetyTaskVerdict{at: now, orderAt: orderAt, state: "no_task"}
-	readFailure := ""
+	readFailure, errorKind := "", ""
 	if record, err := m.hkJob(ctx, job.JobID); err != nil || record == nil {
-		readFailure, result.state = "hk_job", "unread"
+		readFailure, errorKind, result.state = "hk_job", fleet.HKReadErrorKind(err), "unread"
 	} else if task, ok := hkRecordTask(record); !ok {
-		readFailure, result.state = "hk_job", "unread"
+		readFailure, errorKind, result.state = "hk_job", "bad_record", "unread"
 	} else if task != "" {
 		result.taskID = task
 		body, err := m.hkTask(ctx, task)
 		if err != nil {
-			readFailure, result.state = "hk_task", "unread"
+			readFailure, errorKind, result.state = "hk_task", fleet.HKReadErrorKind(err), "unread"
 		} else {
 			var bound struct {
 				State    string `json:"state"`
@@ -919,7 +931,7 @@ func (m *stallSafetyManager) completedTask(ctx context.Context, job HubActiveJob
 				} `json:"refs"`
 			}
 			if json.Unmarshal(body, &bound) != nil {
-				readFailure, result.state = "hk_task", "unread"
+				readFailure, errorKind, result.state = "hk_task", "other", "unread"
 			} else {
 				result.state = bound.State
 				result.bound = bound.Refs.Job == job.JobID
@@ -935,7 +947,7 @@ func (m *stallSafetyManager) completedTask(ctx context.Context, job HubActiveJob
 			result.warned = entry.warned
 		}
 		if !result.warned {
-			attrs := []any{"job", job.JobID, "pane", job.Pane, "read", readFailure}
+			attrs := []any{"job", job.JobID, "pane", job.Pane, "read", readFailure, "error_kind", errorKind}
 			if result.taskID != "" {
 				attrs = append(attrs, "task", result.taskID)
 			}

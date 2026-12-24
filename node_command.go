@@ -869,14 +869,25 @@ func canonicalNodeCommandResult(op string, raw json.RawMessage) (json.RawMessage
 var nodeGitLocationEnv = map[string]bool{"GIT_DIR": true, "GIT_WORK_TREE": true, "GIT_INDEX_FILE": true, "GIT_OBJECT_DIRECTORY": true,
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES": true, "GIT_COMMON_DIR": true, "GIT_NAMESPACE": true, "GIT_PREFIX": true}
 
+// withoutGitLocationEnv returns environ without the repository-location
+// variables. -C names the repository: an inherited one must not redirect a git
+// call to another repository.
+func withoutGitLocationEnv(environ []string) []string {
+	env := make([]string, 0, len(environ))
+	for _, value := range environ {
+		name, _, _ := strings.Cut(value, "=")
+		if !nodeGitLocationEnv[name] {
+			env = append(env, value)
+		}
+	}
+	return env
+}
+
 func nodeGitCommand(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	env := make([]string, 0, len(os.Environ())+1)
-	for _, value := range os.Environ() {
-		name, _, _ := strings.Cut(value, "=")
-		// -C names the repository: an inherited repository-location
-		// variable must not redirect a node command to another one.
-		if name != "LC_ALL" && !nodeGitLocationEnv[name] {
+	for _, value := range withoutGitLocationEnv(os.Environ()) {
+		if name, _, _ := strings.Cut(value, "="); name != "LC_ALL" {
 			env = append(env, value)
 		}
 	}

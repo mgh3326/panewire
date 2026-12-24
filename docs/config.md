@@ -713,6 +713,24 @@ period once the examination is due; a successful read resets it. After the
 grace period, the examination proceeds and its stall notice says `task state
 unread`. A readable job with no task, or a task bound to another job, is
 examined immediately.
+An unreadable hk job or task record also logs one WARN `stall safety completed
+task hk read failed` with `read` (`hk_job` or `hk_task`) and `error_kind`:
+`not_found`, `timeout`, `canceled`, `http_<status>`, `bad_record` (the task id
+cannot be read) or `other`. The WARN never carries the error text, a URL or a
+body.
+When a completed job has a new order and its author pushed since that order,
+the pane is not examined until `stallPushedOrderLimit` (4 hours) after the
+order's first delivery. The push test reads only the local worktree at the
+agent row's cwd, with `core.fsmonitor=false`: `rev-parse HEAD`, `rev-parse
+--verify --quiet @{upstream}` and `log -1 --format=%ct HEAD`. There is no fetch
+and no network. The pane counts as pushed when HEAD equals its upstream
+tracking ref and HEAD's committer time, at whole seconds, is at or after the order's first
+delivery. Any other state, a missing cwd or upstream, or a git read that fails
+or takes longer than 5 seconds in all examines the pane as before. The skip
+writes one INFO line per order with reason `pushed_since_order`, records no
+examination, leaves the episode's start unchanged and does not count as
+activity. A newer order starts the rule again with its own delivery time. A
+recognised quota stop keeps its quota path whatever was pushed.
 Each examination records
 bounded, redacted screen and herdr state excerpts in hk. A recognised quota stop uses
 the role's quota-stop path. Any other stall goes to the design lane named by
