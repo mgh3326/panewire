@@ -582,7 +582,7 @@ func TestWakeLaneInMatchesBothNewAndOldTails(t *testing.T) {
 	}
 	oldWake := hubOutboundMessage{
 		Type:  "relay.inject",
-		JobID: wakeLineTransportID(lane, "inbox-wake"),
+		JobID: laneEventTransportID(lane, "inbox-wake"),
 		Text:  "[inbox] routing-policy: 3 unread (most urgent: order) | panewire inbox list --lane routing-policy",
 	}
 

@@ -190,3 +190,20 @@ func TestT10310RefusedRetryDoesNotExtendTheEntry(t *testing.T) {
 		t.Fatalf("ack 25h after the last successful queue ran %d reads and counted %d unknown, want today's path: 1 and 1", reads, unknown)
 	}
 }
+
+// (10) During a rollout a hub built before the wake key change still sends the
+// old transport id. A node on the new build must still hand that wake line to
+// the lane's session, and the desk's no-pane line with the old id must not
+// match.
+func TestT10310SessionWakeMatchesTheOldTransportIDDuringRollout(t *testing.T) {
+	const lane = "routing-policy"
+	lanes := []string{lane}
+	oldWake := hubOutboundMessage{Type: "relay.inject", JobID: laneEventTransportID(lane, "inbox-wake"), Text: "[inbox] routing-policy: 3 unread (most urgent: order) | panewire inbox list --lane routing-policy --unread"}
+	if got := wakeLaneIn(oldWake, lanes); got != lane {
+		t.Fatalf("wakeLaneIn(old id, exact wake text) = %q, want %q", got, lane)
+	}
+	deskLine := hubOutboundMessage{Type: "relay.inject", JobID: laneEventTransportID(lane, "inbox-wake"), Text: "[inbox] routing-policy: 3 unread (most urgent: order) | no pane: desk takes it | panewire inbox list --lane routing-policy --unread"}
+	if got := wakeLaneIn(deskLine, lanes); got != "" {
+		t.Fatalf("wakeLaneIn(old id, desk no-pane line) = %q, want empty", got)
+	}
+}
