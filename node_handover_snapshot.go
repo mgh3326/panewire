@@ -194,7 +194,7 @@ func (client *HubClient) nodeHandoverSnapshot(ctx context.Context, args nodeHand
 	if err != nil || !target.receipt || target.ended {
 		return outcome(handoverGitFailed)
 	}
-	prepared, reason := client.handoverIdentity(ctx, nodeHandoverCheckArgs{Job: args.Job, Cwd: args.Cwd, Origin: args.Origin, Branch: args.Branch}, &target)
+	prepared, reason, _ := client.handoverIdentity(ctx, nodeHandoverCheckArgs{Job: args.Job, Cwd: args.Cwd, Origin: args.Origin, Branch: args.Branch}, &target)
 	if reason != "" {
 		return outcome(reason)
 	}
@@ -599,21 +599,20 @@ func handoverSnapshotLocalOnly(ctx context.Context, top string) ([]string, error
 // makes, then one ls-remote proving the ref still names the stored commit on
 // origin. The worktree side is bound by handoverSnapshotBoundLocal, run last
 // before the close.
-func (client *HubClient) handoverSnapshotGuardPrepare(ctx context.Context, job string, guard *nodeHandoverCloseGuard, check nodeHandoverCheckArgs, target *nodeCloseTarget) (nodeHandoverPrepared, string) {
-	prepared, reason := client.handoverIdentity(ctx, check, target)
+func (client *HubClient) handoverSnapshotGuardPrepare(ctx context.Context, job string, guard *nodeHandoverCloseGuard, check nodeHandoverCheckArgs, target *nodeCloseTarget) (nodeHandoverPrepared, string, *handoverReadFailure) {
+	prepared, reason, failed := client.handoverIdentity(ctx, check, target)
 	if reason != "" {
-		return nodeHandoverPrepared{}, reason
+		return nodeHandoverPrepared{}, reason, failed
 	}
 	ref := handoverSnapshotRef(job, guard.Commit)
-	git := client.nodeGitRunner()
-	out, err := git(ctx, "-C", prepared.top, "ls-remote", "origin", ref)
-	if err != nil || ctx.Err() != nil {
-		return nodeHandoverPrepared{}, handoverGitFailed
+	out, failed := handoverRead(ctx, client.nodeGitRunner(), "-C", prepared.top, "ls-remote", "origin", ref)
+	if failed != nil {
+		return nodeHandoverPrepared{}, handoverGitFailed, failed
 	}
-	if strings.TrimSpace(string(out)) != guard.Commit+"\t"+ref {
-		return nodeHandoverPrepared{}, handoverGitFailed
+	if strings.TrimSpace(out) != guard.Commit+"\t"+ref {
+		return nodeHandoverPrepared{}, handoverGitFailed, nil
 	}
-	return prepared, ""
+	return prepared, "", nil
 }
 
 // handoverSnapshotBoundLocal is the fast local half of a snapshot-bound close
@@ -622,47 +621,67 @@ func (client *HubClient) handoverSnapshotGuardPrepare(ctx context.Context, job s
 // against the snapshot commit reads clean — a new commit or any tracked edit
 // since then is work the snapshot does not hold. Untracked paths never
 // entered the snapshot, so they do not refuse the close.
-func (client *HubClient) handoverSnapshotBoundLocal(ctx context.Context, prepared nodeHandoverPrepared, guard *nodeHandoverCloseGuard) nodeHandoverCheckResult {
-	refuse := func(reason string) nodeHandoverCheckResult { return nodeHandoverCheckResult{Outcome: reason} }
+func (client *HubClient) handoverSnapshotBoundLocal(ctx context.Context, prepared nodeHandoverPrepared, guard *nodeHandoverCloseGuard) (nodeHandoverCheckResult, *handoverReadFailure) {
+	refuse := func(reason string) (nodeHandoverCheckResult, *handoverReadFailure) {
+		return nodeHandoverCheckResult{Outcome: reason}, nil
+	}
+	unread := func(failed *handoverReadFailure) (nodeHandoverCheckResult, *handoverReadFailure) {
+		return nodeHandoverCheckResult{Outcome: handoverGitFailed}, failed
+	}
 	git := client.nodeGitRunner()
-	read := func(dir string, gitArgs ...string) (string, bool) {
-		out, err := git(ctx, append([]string{"-C", dir, "-c", "core.fsmonitor=false"}, gitArgs...)...)
-		return string(out), err == nil && ctx.Err() == nil
+	read := func(dir string, gitArgs ...string) (string, *handoverReadFailure) {
+		return handoverRead(ctx, git, append([]string{"-C", dir, "-c", "core.fsmonitor=false"}, gitArgs...)...)
 	}
 	args, top, bound := prepared.args, prepared.top, guard.Snapshot
-	current, ok := read(args.Cwd, "rev-parse", "--show-toplevel")
-	if !ok || strings.TrimSpace(current) != top {
+	current, failed := read(args.Cwd, "rev-parse", "--show-toplevel")
+	if failed != nil {
+		return unread(failed)
+	}
+	if strings.TrimSpace(current) != top {
 		return refuse(handoverGitFailed)
 	}
 	if prepared.receiptCwd != "" {
-		current, ok = read(prepared.receiptCwd, "rev-parse", "--show-toplevel")
-		if !ok || strings.TrimSpace(current) != top {
+		current, failed = read(prepared.receiptCwd, "rev-parse", "--show-toplevel")
+		if failed != nil {
+			return unread(failed)
+		}
+		if strings.TrimSpace(current) != top {
 			return refuse(handoverGitFailed)
 		}
 	}
-	branch, ok := read(top, "symbolic-ref", "--quiet", "--short", "HEAD")
-	if !ok || strings.TrimSpace(branch) != args.Branch {
+	branch, failed := read(top, "symbolic-ref", "--quiet", "--short", "HEAD")
+	if failed != nil && failed.ctxErr != nil {
+		return unread(failed)
+	}
+	if failed != nil || strings.TrimSpace(branch) != args.Branch {
 		return refuse(handoverBranchMismatch)
 	}
-	if origin, ok := read(top, "remote", "get-url", "origin"); !ok || strings.TrimSpace(origin) != args.Origin {
+	origin, failed := read(top, "remote", "get-url", "origin")
+	if failed != nil {
+		return unread(failed)
+	}
+	if strings.TrimSpace(origin) != args.Origin {
 		return refuse(handoverGitFailed)
 	}
-	head, ok := read(top, "rev-parse", "--verify", "HEAD^{commit}")
+	head, failed := read(top, "rev-parse", "--verify", "HEAD^{commit}")
+	if failed != nil {
+		return unread(failed)
+	}
 	head = strings.ToLower(strings.TrimSpace(head))
-	if !ok || !nodeShaPattern.MatchString(head) {
+	if !nodeShaPattern.MatchString(head) {
 		return refuse(handoverGitFailed)
 	}
 	if head != bound.Parent {
 		return refuse(handoverUnpushed)
 	}
-	if _, err := git(ctx, "-C", top, "-c", "core.fsmonitor=false", "diff", "--quiet", "--exit-code", guard.Commit); err != nil {
-		if ctx.Err() != nil {
-			return refuse(handoverGitFailed)
-		}
-		if code, _ := extractGitExitAndStderr(err); code == 1 {
+	if _, failed := read(top, "diff", "--quiet", "--exit-code", guard.Commit); failed != nil {
+		// Exit status 1 is git's answer that the tree differs. A command that
+		// never exited has no status: it failed.
+		var exit interface{ ExitCode() int }
+		if failed.ctxErr == nil && errors.As(failed.err, &exit) && exit.ExitCode() == 1 {
 			return refuse(handoverDirty)
 		}
-		return refuse(handoverGitFailed)
+		return unread(failed)
 	}
-	return nodeHandoverCheckResult{Outcome: handoverCheckOK, Top: top, Branch: args.Branch, Pushed: guard.Commit}
+	return nodeHandoverCheckResult{Outcome: handoverCheckOK, Top: top, Branch: args.Branch, Pushed: guard.Commit}, nil
 }

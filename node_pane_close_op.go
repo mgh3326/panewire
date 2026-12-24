@@ -510,13 +510,16 @@ func (client *HubClient) runPaneCloseOp(ctx context.Context, args nodePaneCloseO
 			}
 			var reason string
 			check := nodeHandoverCheckArgs{Job: args.Job, Cwd: args.Cwd, Origin: guard.Origin, Branch: guard.Branch}
-			if bound := guard.Snapshot; bound != nil {
-				prepared, reason = client.handoverSnapshotGuardPrepare(ctx, args.Job, guard, check, &again)
-			} else {
-				prepared, reason = client.handoverPrepare(ctx, check, &again)
-				if reason == "" && prepared.tip != guard.Commit {
-					reason = handoverUnpushed
+			handoverTries(ctx, args.Job, handoverHalfPrepare, func() (failed *handoverReadFailure) {
+				if guard.Snapshot != nil {
+					prepared, reason, failed = client.handoverSnapshotGuardPrepare(ctx, args.Job, guard, check, &again)
+				} else {
+					prepared, reason, failed = client.handoverPrepare(ctx, check, &again)
 				}
+				return failed
+			})
+			if reason == "" && guard.Snapshot == nil && prepared.tip != guard.Commit {
+				reason = handoverUnpushed
 			}
 			if reason != "" {
 				op.Reason = reason
@@ -527,14 +530,17 @@ func (client *HubClient) runPaneCloseOp(ctx context.Context, args nodePaneCloseO
 		return fleet.WriteCloseOp(job, op)
 	}, func() error {
 		if guard := args.Handover; guard != nil {
-			localCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			var check nodeHandoverCheckResult
-			if guard.Snapshot != nil {
-				check = client.handoverSnapshotBoundLocal(localCtx, prepared, guard)
-			} else {
-				check = client.handoverCheckLocal(localCtx, prepared)
-			}
-			cancel()
+			handoverTries(ctx, args.Job, handoverHalfLocal, func() (failed *handoverReadFailure) {
+				localCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				defer cancel()
+				if guard.Snapshot != nil {
+					check, failed = client.handoverSnapshotBoundLocal(localCtx, prepared, guard)
+				} else {
+					check, failed = client.handoverCheckLocal(localCtx, prepared)
+				}
+				return failed
+			})
 			if check.Outcome != handoverCheckOK {
 				op.Reason = check.Outcome
 				return nodeCloseHookStop{outcome: fleet.CloseOpRefused}
