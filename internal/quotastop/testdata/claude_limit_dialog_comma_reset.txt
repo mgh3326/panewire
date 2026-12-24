@@ -1,0 +1,40 @@
+
+
+  Ran 1 shell command
+
+● the sample step checks one more value and then writes its note for the next reader the sample step checks one mo
+  the sample s
+
+  Ran 2 shell commands
+
+● the sample step checks one more value and then writes its note for the next reader the sample step checks one more
+  the sample s
+
+  Ran 2 shell commands
+
+● the sample step checks one more value and then writes its note for the next reader the sample step checks one more v
+
+  the sample step checks on
+
+● the sample step checks one more value and then writes its note for the next reader the sam
+
+  Ran 2 shell commands
+
+● the sample step checks one more value and then writes its note for the next reader the sample step
+
+  Ran 1 shell command
+
+● the sample step checks one more value and then writes its note for the next reader the sample step checks o
+
+  Ran 1 shell command
+  ⎿  You've hit your weekly limit · resets Dec 27, 2am (Asia/Seoul)
+     You have a limit reset to use by Dec 24: clau.de/reset
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  What do you want to do?
+
+  ❯ 1. Stop and wait for limit to reset
+    2. Wait here, then continue automatically at Dec 27, 2am
+    3. Switch to usage credits
+    4. Upgrade your plan
+
+  enter to confirm · esc to cancel

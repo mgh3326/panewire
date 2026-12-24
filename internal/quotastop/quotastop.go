@@ -80,7 +80,9 @@ var (
 	// message wraps across rows, so only the first row is matched here;
 	// statusBlock joins the continuation.
 	devinRequest = regexp.MustCompile(`(?i)reached request rate limit(?:\s|[·.…:]|$)`)
-	claude       = regexp.MustCompile(`(?i)^you've hit your (?:(?:weekly|session) )?limit(?:\s|[·.:]|$)`)
+	// claude allows one no-break space before its text: Claude Code draws the
+	// corner of a limit row as "⎿", a space and U+00A0 (hk 10462).
+	claude = regexp.MustCompile(`(?i)^\x{a0}?you've hit your (?:(?:weekly|session) )?limit(?:\s|[·.:]|$)`)
 	// claudeUsage is Claude Code's usage-limit row (hk 8445): the transcript
 	// mark ● or the footer mark ⚠ (the footer mark is trimmed by statusPrefixes
 	// before the match), then the literal "Usage limit reached ·". Claude
@@ -120,7 +122,7 @@ var (
 	codexFooterStatus = regexp.MustCompile(`^(?:←\s+for agents\s+·\s+)?\?\s+for shortcuts(?:\s+⚠\S*\s+\d+\s+warnings?\s+·\s+f2 to view)?$`)
 	atClock           = regexp.MustCompile(`(?i)\bat\s+([0-9]{1,2}:[0-9]{2}\s*(?:AM|PM)?)(?:\s+(UTC|GMT|Z))?`)
 	relative          = regexp.MustCompile(`(?i)reset(?:s)? in\s+(\d+)\s*(seconds?|minutes?|hours?)(?:\s*(?:and\s+|,\s*)?(\d+)\s*(seconds?|minutes?))?`)
-	dateReset         = regexp.MustCompile(`(?i)resets?\s+([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm))(?:\s+(UTC|GMT|Z)|\s*\(([A-Za-z_]+/[A-Za-z_]+)\))?`)
+	dateReset         = regexp.MustCompile(`(?i)resets?\s+([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(?:at\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm))(?:\s+(UTC|GMT|Z)|\s*\(([A-Za-z_]+/[A-Za-z_]+)\))?`)
 	// The provider's own credit-exhausted rejection: Anthropic's "Your credit
 	// balance is too low to access the Anthropic API" and OpenAI's
 	// insufficient_quota / "You exceeded your current quota" (the errors
@@ -173,8 +175,12 @@ func ClassifyAgent(screen, agent string, now time.Time, local *time.Location) (S
 	if local == nil {
 		local = time.Local
 	}
-	if block, ok := statusBlock(screen); ok {
-		return classifyStatus(block, now, local)
+	if _, block, dialog, ok := statusBlockOf(screen, limitRow); ok {
+		out, ok := classifyStatus(block, now, local)
+		// The dialog's rows are not in the block, so no option or offer date
+		// is read as the reset.
+		out.Choice = out.Choice || dialog
+		return out, ok
 	}
 	if agent != "devin" {
 		return Stop{}, false
@@ -404,14 +410,15 @@ const statusPrefixes = "│┃•⚠️■⎿ "
 // injected text, so a reset time or an "upgrade" mentioned in a directive
 // cannot change the stop.
 func statusBlock(screen string) (string, bool) {
-	_, block, ok := statusBlockOf(screen, limitRow)
+	_, block, _, ok := statusBlockOf(screen, limitRow)
 	return block, ok
 }
 
 // statusBlockOf is statusBlock for any status row isStatus accepts, and also
-// returns the status row itself. CreditExhausted reads the same activity rule,
+// returns the status row itself, and whether Claude's limit dialog is drawn
+// under it (claudeLimitChrome). CreditExhausted reads the same activity rule,
 // so a credit rejection quoted by an answer is not a stop.
-func statusBlockOf(screen string, isStatus func(string) bool) (string, string, bool) {
+func statusBlockOf(screen string, isStatus func(string) bool) (string, string, bool, bool) {
 	var status, retry string
 	var tail []string
 	found, later, open, gap := false, false, false, false
@@ -425,12 +432,27 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 	// right under that rule is boxed. Claude's continue footer under a boxed
 	// usage row starts the status area: every row below it is chrome.
 	afterPrompt, afterEdge, boxed, statusArea := false, false, false, false
-	for _, raw := range strings.Split(strings.ReplaceAll(screen, "\r", ""), "\n") {
+	// dialog marks the rows after Claude's limit dialog (hk 10462).
+	dialog := false
+	rows := strings.Split(strings.ReplaceAll(screen, "\r", ""), "\n")
+	for i := 0; i < len(rows); i++ {
+		raw := rows[i]
 		line := strings.TrimSpace(raw)
 		indent := len(raw) - len(strings.TrimLeft(raw, " \t"))
 		prevEdge := afterEdge
 		afterEdge = ruleLine(line) && afterPrompt
 		afterPrompt = promptChrome(line)
+		// chrome counts the rows under a Claude limit row that belong to it, and
+		// menu reports the dialog among them.
+		chrome, menu := 0, false
+		if stripped := strings.TrimLeft(line, statusPrefixes); claude.MatchString(stripped) && isStatus(stripped) {
+			chrome, menu = claudeLimitChrome(rows[i+1:])
+		}
+		// The dialog closes the screen: any row under it is later output, except
+		// a new limit row, which starts a new status.
+		if dialog && line != "" && !isStatus(strings.TrimLeft(line, statusPrefixes)) {
+			later = true
+		}
 		switch {
 		case statusArea && indent == 0 && line != "" && !isStatus(strings.TrimLeft(line, statusPrefixes)):
 			// Flush-left rows under the continue footer are not Claude's status area
@@ -464,13 +486,16 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 			// guidance below it (hk 8566). Only the banner's own words join, and
 			// only directly under it; any other row is output.
 			status += " " + line
-		case open && !promptChrome(line) && !userTurn(line) && !freshLimitAfterTurn(raw, line, gap, isStatus):
+		case open && !menu && !promptChrome(line) && !userTurn(line) && !freshLimitAfterTurn(raw, line, gap, isStatus):
 			// Under a user turn with no rule yet: agent output or a message
 			// row of unknown ownership. A flush-left status after a blank row
 			// is the exception: it is how a new limit follows a user turn. The
 			// two-row paid anchor is indented like every Devin banner, so it is
 			// the second exception: the weekly sentence still has to follow in
 			// the joined text, and every other limit row stays gated (hk 7922).
+			// A Claude limit row with its complete dialog is the other one: the
+			// dialog is drawn where the composer would be, so the row is Claude's
+			// answer to that turn (hk 10462).
 			later = true
 		case promptChrome(line) || !open && footerLine(line) &&
 			(!devinModelFooterHintRow(line) || prevEdge) && (!devinModelFooterGaugeRow(line) || prevEdge):
@@ -500,6 +525,8 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 				tail = append(tail, line)
 			} else if isStatus(line) && (!devinDailyPaidRow(line) || dailyRow) {
 				status, tail, found, later, open = line, nil, true, false, false
+				dialog = menu
+				i += chrome
 				statusArea = false
 				boxed = prevEdge
 				retry = ""
@@ -550,9 +577,9 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 		}
 	}
 	if !found || later {
-		return "", "", false
+		return "", "", false, false
 	}
-	return status, status + "\n" + strings.Join(tail, "\n"), true
+	return status, status + "\n" + strings.Join(tail, "\n"), dialog, true
 }
 
 // freshLimitAfterTurn reports whether line is a new limit row following a
@@ -651,7 +678,7 @@ func limitCommandcodeRow(line string) bool {
 // followed by ordinary agent output, is not a stop. A screen that names no
 // provider credit text reports false.
 func CreditExhausted(screen string) (string, bool) {
-	line, _, ok := statusBlockOf(screen, creditRow)
+	line, _, _, ok := statusBlockOf(screen, creditRow)
 	if !ok {
 		return "", false
 	}
