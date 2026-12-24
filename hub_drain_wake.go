@@ -244,7 +244,7 @@ func (h *HubServer) drainWakeLaneStep(ctx context.Context, lane string, state *d
 	gen := state.gen
 	delivered := h.drainWakeDelivered
 	text := drainWakeText(len(backlogIDs), inFlight)
-	event := hubRelayInjectEvent{Type: "relay.inject", JobID: laneEventTransportID(lane, "drain-wake"), Pane: route.Pane, Text: text}
+	event := hubRelayInjectEvent{Type: "relay.inject", JobID: wakeLineTransportID(lane, "drain-wake"), Pane: route.Pane, Text: text}
 	event.Delivered = func() {
 		select {
 		case delivered <- drainWakeDelivery{lane: lane, gen: gen, ids: append([]int64(nil), backlogIDs...)}:
@@ -252,7 +252,7 @@ func (h *HubServer) drainWakeLaneStep(ctx context.Context, lane string, state *d
 			// The sweep is behind: the line stays owed and is sent again after the interval.
 		}
 	}
-	if !agent.queueRelay(event) {
+	if !h.queueWakeLine(agent, event) {
 		// Not queued: the queue time is not a send, so restore it and let the next sweep retry.
 		state.lastSent = prevSent
 		h.persistDrainWake(ctx, lane, state)

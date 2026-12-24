@@ -83,7 +83,11 @@ func wakeLaneIn(message hubOutboundMessage, lanes []string) string {
 		return ""
 	}
 	for _, lane := range lanes {
-		if message.JobID != laneEventTransportID(lane, "inbox-wake") {
+		// The old id is accepted for one release: a hub built before the
+		// wake key change still sends it, and a node on the new build must
+		// still deliver that line to the session. The exact text below keeps
+		// the old id from matching anything but the lane's own wake line.
+		if message.JobID != wakeLineTransportID(lane, "inbox-wake") && message.JobID != laneEventTransportID(lane, "inbox-wake") {
 			continue
 		}
 		head := "[inbox] " + lane + ": "

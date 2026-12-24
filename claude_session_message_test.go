@@ -138,7 +138,7 @@ func registerClaudeSocketWithSession(t *testing.T, root, lane, socket, sessionID
 }
 
 func wakeInject(lane string, unread int, urgent string) hubOutboundMessage {
-	return hubOutboundMessage{Type: "relay.inject", JobID: laneEventTransportID(lane, "inbox-wake"), Pane: "w:p4", Text: inboxWakeText(lane, unread, urgent)}
+	return hubOutboundMessage{Type: "relay.inject", JobID: wakeLineTransportID(lane, "inbox-wake"), Pane: "w:p4", Text: inboxWakeText(lane, unread, urgent)}
 }
 
 // captureSlog routes slog to a buffer for the test.
@@ -577,7 +577,7 @@ func TestWakeLaneInMatchesBothNewAndOldTails(t *testing.T) {
 
 	newWake := hubOutboundMessage{
 		Type:  "relay.inject",
-		JobID: laneEventTransportID(lane, "inbox-wake"),
+		JobID: wakeLineTransportID(lane, "inbox-wake"),
 		Text:  "[inbox] routing-policy: 3 unread (most urgent: order) | panewire inbox list --lane routing-policy --unread",
 	}
 	oldWake := hubOutboundMessage{
@@ -596,7 +596,7 @@ func TestWakeLaneInMatchesBothNewAndOldTails(t *testing.T) {
 	// Desk's no pane line must not match
 	deskLine := hubOutboundMessage{
 		Type:  "relay.inject",
-		JobID: laneEventTransportID(lane, "inbox-wake"),
+		JobID: wakeLineTransportID(lane, "inbox-wake"),
 		Text:  "[inbox] routing-policy: 3 unread (most urgent: order) | no pane: desk takes it | panewire inbox list --lane routing-policy --unread",
 	}
 	if got := wakeLaneIn(deskLine, lanes); got != "" {
@@ -606,7 +606,7 @@ func TestWakeLaneInMatchesBothNewAndOldTails(t *testing.T) {
 	// Suffix with wrong lane must not match
 	wrongLaneTail := hubOutboundMessage{
 		Type:  "relay.inject",
-		JobID: laneEventTransportID(lane, "inbox-wake"),
+		JobID: wakeLineTransportID(lane, "inbox-wake"),
 		Text:  "[inbox] routing-policy: 3 unread (most urgent: order) | panewire inbox list --lane other-lane --unread",
 	}
 	if got := wakeLaneIn(wrongLaneTail, lanes); got != "" {
