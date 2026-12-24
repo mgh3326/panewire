@@ -190,7 +190,9 @@ window is therefore checked against the row itself: its `original_event_id`
 names the row, its `job_id` must be that row's transport id, and it must come
 from the row's destination or the owner lane's current route. If all three
 hold, the hub sets `delivered_at`. Otherwise it is counted as an unknown
-message, as before.
+message, as before. The ack of a wake line (the inbox and drain lines, whose
+`job_id` is a fixed transport id that has no row) is dropped without a read,
+for the 24 hours after the hub last queued that line.
 
 **Replay retires rows that must not reach a pane (#650).** Before a replay
 spends an attempt, the hub closes these rows. Each gets a `delivered_to` of

@@ -367,7 +367,8 @@ func (h *HubServer) sendInboxWakeWithRoutes(routes map[string]reportRelayRoute, 
 			detail += " startup=true"
 		}
 	}
-	if !routed || route.Sink || route.Pane == "" || !agent.queueRelay(hubRelayInjectEvent{Type: "relay.inject", JobID: laneEventTransportID(lane, "inbox-wake"), Pane: route.Pane, Text: text}) {
+	event := hubRelayInjectEvent{Type: "relay.inject", JobID: laneEventTransportID(lane, "inbox-wake"), Pane: route.Pane, Text: text}
+	if !routed || route.Sink || route.Pane == "" || !h.queueWakeLine(agent, event) {
 		h.logger.Info("inbox wake not sent: lane pane unreachable; retrying at the window's end or the next node hello", "lane", lane)
 		h.emitFleet(fleetEvent{Kind: "inbox_wake", Job: lane, Outcome: "skipped", Reason: "unrouted", Detail: detail})
 		return inboxWakeUnrouted

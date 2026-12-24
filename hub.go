@@ -914,6 +914,10 @@ type HubServer struct {
 	// drainWake is each design lane's drain-wake state (hub_drain_wake.go),
 	// owned by the lane-stall sweep goroutine under laneStallMu.
 	drainWake map[string]*drainWakeLane
+	// wakeLines maps the transport id of each wake line this hub queued to
+	// when it was last queued (wake_line_ack.go); guarded by wakeLinesMu.
+	wakeLinesMu sync.Mutex
+	wakeLines   map[string]time.Time
 	// drainWakeDelivered carries the writer's confirmation of a drain line back
 	// to the sweep goroutine. Created by the first sweep.
 	drainWakeDelivered chan drainWakeDelivery
@@ -2091,6 +2095,11 @@ func (h *HubServer) handleRelayAckContext(ctx context.Context, machineID string,
 	}
 	pending, acknowledged := h.acknowledgeRelayPending(machineID, ack)
 	if !acknowledged {
+		// A wake line has no row, so its ack is dropped without a read
+		// (wake_line_ack.go). A live window above always wins.
+		if h.isWakeLineAck(ack) {
+			return
+		}
 		// A delivery that outlived its window (unconfirmed first, a restart,
 		// a late ack) is still a delivery, and handoffkeep must hear it or
 		// replay re-sends it.

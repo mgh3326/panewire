@@ -252,7 +252,7 @@ func (h *HubServer) drainWakeLaneStep(ctx context.Context, lane string, state *d
 			// The sweep is behind: the line stays owed and is sent again after the interval.
 		}
 	}
-	if !agent.queueRelay(event) {
+	if !h.queueWakeLine(agent, event) {
 		// Not queued: the queue time is not a send, so restore it and let the next sweep retry.
 		state.lastSent = prevSent
 		h.persistDrainWake(ctx, lane, state)
