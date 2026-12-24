@@ -548,10 +548,12 @@ func (client *HubClient) runPaneCloseOp(ctx context.Context, args nodePaneCloseO
 				}
 				return failed
 			})
-			// A look that answered is the close's outcome. One that could not be
-			// read leaves the failed read's refusal.
+			// A look that answered with a refusal is the close's outcome. One that
+			// could not be read leaves the failed read's refusal, and so does a
+			// pane that is gone: a gone close settles the hand-over, and no
+			// read has proved the worktree.
 			var stop nodeCloseHookStop
-			if errors.As(looked, &stop) && stop.outcome != "" {
+			if errors.As(looked, &stop) && stop.outcome != "" && stop.outcome != nodePaneGone && !stop.unread {
 				return stop
 			}
 			if check.Outcome != handoverCheckOK {
@@ -613,7 +615,12 @@ func handoverPaneRefusalReason(outcome string) string {
 // a quota stop announced for the hub's hand-over — marks it ended.
 // nodeCloseHookStop is a close hook's decision not to close: answered as the
 // outcome, or as the error code when one is set.
-type nodeCloseHookStop struct{ outcome, code string }
+type nodeCloseHookStop struct {
+	outcome, code string
+	// unread: the outcome is the fail-closed answer for a pane that could not
+	// be read, not something the pane showed.
+	unread bool
+}
 
 func (stop nodeCloseHookStop) Error() string { return "close stopped: " + stop.outcome }
 

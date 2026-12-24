@@ -1472,9 +1472,9 @@ func (client *HubClient) nodePaneCloseWith(ctx context.Context, args nodePaneClo
 	if outcome != "" {
 		return nodePaneCloseResult{Outcome: outcome}, ""
 	}
-	composerEmpty := func(row nodeHerdrRow) bool {
+	composerEmpty := func(row nodeHerdrRow) (bool, error) {
 		screen, err := client.nodeHerdrRunnerForSession(session)(ctx, "pane", "read", args.PaneID, "--source", "visible", "--format", "ansi")
-		return err == nil && nodeComposerState(row.Agent, string(screen)) == nodeComposerEmpty
+		return err == nil && nodeComposerState(row.Agent, string(screen)) == nodeComposerEmpty, err
 	}
 	// The stop's pane state is checked against this first look, which happens
 	// after the hub's screen capture: a pane that left the stopped state at any
@@ -1486,8 +1486,10 @@ func (client *HubClient) nodePaneCloseWith(ctx context.Context, args nodePaneClo
 	// "Choose an option" menu has no composer to read): the sequence fence is the
 	// proof, so the empty-composer proof is not asked of it (hk 5690).
 	blockedAtStop := args.AgentStatus == "blocked" && args.StopSeq != nil
-	if !blockedAtStop && !composerEmpty(first) {
-		return nodePaneCloseResult{Outcome: nodePaneChanged}, ""
+	if !blockedAtStop {
+		if empty, _ := composerEmpty(first); !empty {
+			return nodePaneCloseResult{Outcome: nodePaneChanged}, ""
+		}
 	}
 	settle := client.nodeCloseSettle
 	if settle == 0 {
@@ -1531,8 +1533,10 @@ func (client *HubClient) nodePaneCloseWith(ctx context.Context, args nodePaneClo
 		if first.StateChangeSeq != nil && second.StateChangeSeq != nil && *first.StateChangeSeq != *second.StateChangeSeq {
 			return nodeCloseHookStop{outcome: nodePaneChanged}
 		}
-		if !blockedAtStop && !composerEmpty(second) {
-			return nodeCloseHookStop{outcome: nodePaneChanged}
+		if !blockedAtStop {
+			if empty, err := composerEmpty(second); !empty {
+				return nodeCloseHookStop{outcome: nodePaneChanged, unread: err != nil}
+			}
 		}
 		// A pane that asked a question and is idle is waiting for an answer, not
 		// finished. The node decides from its own records after the last pane

@@ -1186,8 +1186,11 @@ half (the last local check, under a new two-second deadline in
 `pane.close_op`; `worktree.handover_check` has only the command's run budget).
 Before `pane.close_op` runs the `local` half again it takes the final pane and
 open-question look again, so a question asked or a pane resumed during the
-failed read still holds the close (`question_open`, `pane_changed`, or `gone`);
-a look that cannot be read leaves `git_failed`.
+failed read still holds the close (`question_open` or `pane_changed`). A look
+that cannot be read leaves `git_failed`, and so does one that finds the pane
+gone: a `gone` close would settle a hand-over whose worktree no read has proved.
+The `local` half does not run again when the command's context ended during
+that look.
 A half that passes on its second try has passed. When the second try fails too,
 or the command's context has ended, the outcome is `git_failed`, and
 `pane.close_op` leaves the pane open with `refused` / `git_failed`, which is

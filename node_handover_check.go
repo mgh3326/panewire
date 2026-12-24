@@ -123,6 +123,10 @@ func handoverTries(ctx context.Context, job, half string, beforeRetry func() boo
 	if ctx.Err() != nil || beforeRetry != nil && !beforeRetry() {
 		return
 	}
+	// beforeRetry reads for itself, so ctx may have ended during it.
+	if ctx.Err() != nil {
+		return
+	}
 	if failed = run(); failed != nil {
 		warn(failed, 2)
 	}
