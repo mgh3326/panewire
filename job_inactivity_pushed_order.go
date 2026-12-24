@@ -2,6 +2,7 @@ package panewire
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -20,10 +21,13 @@ const stallPushedOrderLimit = 4 * time.Hour
 const stallPushedOrderGitTimeout = 5 * time.Second
 
 // stallGitRead runs one read-only git command in dir and returns its stdout.
-// core.fsmonitor is off so a repository's fsmonitor hook never runs.
+// core.fsmonitor is off so a repository's fsmonitor hook never runs, and the
+// repository-location variables are dropped so -C names the only repository read.
 func stallGitRead(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	full := append([]string{"-C", dir, "-c", "core.fsmonitor=false"}, args...)
-	out, _, err := cmdoutput.Run(exec.CommandContext(ctx, "git", full...))
+	cmd := exec.CommandContext(ctx, "git", full...)
+	cmd.Env = withoutGitLocationEnv(os.Environ())
+	out, _, err := cmdoutput.Run(cmd)
 	return out, err
 }
 
@@ -45,15 +49,18 @@ func (m *stallSafetyManager) pushedSinceOrder(ctx context.Context, dir string, o
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	head, err := gitRead(ctx, dir, "rev-parse", "HEAD")
+	headOut, err := gitRead(ctx, dir, "rev-parse", "HEAD")
 	if err != nil {
 		return false
 	}
+	// The comparison and the commit time both name this one commit: a HEAD
+	// that moves between the reads must not be dated as if it were compared.
+	head := strings.TrimSpace(string(headOut))
 	upstream, err := gitRead(ctx, dir, "rev-parse", "--verify", "--quiet", "@{upstream}")
-	if err != nil || strings.TrimSpace(string(upstream)) != strings.TrimSpace(string(head)) {
+	if err != nil || strings.TrimSpace(string(upstream)) != head {
 		return false
 	}
-	stamp, err := gitRead(ctx, dir, "log", "-1", "--format=%ct", "HEAD")
+	stamp, err := gitRead(ctx, dir, "log", "-1", "--format=%ct", head)
 	if err != nil {
 		return false
 	}

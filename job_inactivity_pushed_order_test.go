@@ -132,7 +132,9 @@ func pushedOrderCommit(t *testing.T, dir string, at time.Time, push bool) {
 func pushedOrderGit(t *testing.T, dir string, env []string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "commit.gpgsign=false"}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1",
+	// An inherited repository-location variable would point the fixture's git
+	// calls at a developer's repository, so it is dropped first.
+	cmd.Env = append(withoutGitLocationEnv(os.Environ()), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1",
 		"GIT_AUTHOR_NAME=stall-test", "GIT_AUTHOR_EMAIL=stall-test@example.invalid",
 		"GIT_COMMITTER_NAME=stall-test", "GIT_COMMITTER_EMAIL=stall-test@example.invalid")
 	cmd.Env = append(cmd.Env, env...)
@@ -231,6 +233,44 @@ func TestStallPushedOrderExaminedAtUsualLimit(t *testing.T) {
 				t.Fatalf("pushed_since_order logged for an order that was not pushed:\n%s", f.logs.String())
 			}
 		})
+	}
+}
+
+// TestStallPushedOrderIgnoresInheritedGitLocation: a GIT_DIR inherited from the
+// environment names another, pushed repository. The pane's own directory is no
+// repository, so the check must not read the other one and skip the pane.
+func TestStallPushedOrderIgnoresInheritedGitLocation(t *testing.T) {
+	f := newPushedOrderFixture(t)
+	pushed := pushedOrderRepo(t, true)
+	pushedOrderCommit(t, pushed, f.rig.now.Add(20*time.Minute), true)
+	f.agent.CWD = t.TempDir()
+	t.Setenv("GIT_DIR", filepath.Join(pushed, ".git"))
+	f.scan(f.rig.now.Add(41 * time.Minute))
+	if f.examinations() != 1 || f.pushedInfoLines() != 0 {
+		t.Fatalf("pane skipped on another repository's push: examinations=%d pushed INFO=%d", f.examinations(), f.pushedInfoLines())
+	}
+}
+
+// TestStallPushedOrderReadsTimeFromTheCheckedCommit: HEAD moves to an unpushed
+// commit after the upstream comparison. The commit time must come from the
+// commit that was compared (pushed, before the order), so the pane is examined.
+func TestStallPushedOrderReadsTimeFromTheCheckedCommit(t *testing.T) {
+	f := newPushedOrderFixture(t)
+	dir := pushedOrderRepo(t, true)
+	pushedOrderCommit(t, dir, f.rig.now.Add(5*time.Minute), true)
+	f.agent.CWD = dir
+	moved := false
+	f.m.gitRead = func(ctx context.Context, d string, args ...string) ([]byte, error) {
+		out, err := stallGitRead(ctx, d, args...)
+		if !moved && args[len(args)-1] == "@{upstream}" {
+			moved = true
+			pushedOrderCommit(t, d, f.rig.now.Add(20*time.Minute), false)
+		}
+		return out, err
+	}
+	f.scan(f.rig.now.Add(41 * time.Minute))
+	if f.examinations() != 1 || f.pushedInfoLines() != 0 {
+		t.Fatalf("time read from a commit after the comparison: examinations=%d pushed INFO=%d", f.examinations(), f.pushedInfoLines())
 	}
 }
 
