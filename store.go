@@ -248,15 +248,24 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_last_delivery.delive
 		return nil, err
 	}
 	// relay_pane_first_delivery preserves the newest first-delivery timestamp
-	// per pane after the bounded per-event replay ledger prunes old rows.
+	// per pane after the bounded per-event replay ledger prunes old rows. Its
+	// blocked_head and other_at columns tell a blocked-head notice apart from
+	// other deliveries (job_inactivity_blocked_notice.go); the migration adds
+	// them to a store created before them, and the seed below gives a pane it
+	// adds an other_at, since the seeded rows do not say what they were.
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS relay_pane_first_delivery (
-	 pane TEXT PRIMARY KEY, delivered_at INTEGER NOT NULL
+	 pane TEXT PRIMARY KEY, delivered_at INTEGER NOT NULL,
+	 blocked_head TEXT NOT NULL DEFAULT '', other_at INTEGER NOT NULL DEFAULT 0
 	)`); err != nil {
 		db.Close()
 		return nil, err
 	}
-	if _, err := db.Exec(`INSERT INTO relay_pane_first_delivery(pane,delivered_at)
-SELECT pane, MAX(delivered_at) FROM relay_delivered WHERE 1 GROUP BY pane
+	if err := migrateRelayPaneFirstDeliveryNotice(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if _, err := db.Exec(`INSERT INTO relay_pane_first_delivery(pane,delivered_at,other_at)
+SELECT pane, MAX(delivered_at), MAX(delivered_at) FROM relay_delivered WHERE 1 GROUP BY pane
 ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_first_delivery.delivered_at, excluded.delivered_at)`); err != nil {
 		db.Close()
 		return nil, err

@@ -1525,7 +1525,7 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 				// answer, never a lost event or an orphaned held row. A
 				// record failure is logged but never stalls delivery.
 				if item.Lane != "" {
-					if err := store.RecordRelayDelivered(parent, item.Lane, item.EventID, item.Pane, relayPayloadFingerprint(item.Text), now); err != nil {
+					if err := store.RecordRelayDeliveredText(parent, item.Lane, item.EventID, item.Pane, item.Text, now); err != nil {
 						manager.client.warnMessage("relay delivery was not recorded for dedupe")
 					}
 				} else {

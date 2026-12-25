@@ -732,6 +732,25 @@ writes one INFO line per order with reason `pushed_since_order`, records no
 examination, leaves the episode's start unchanged and does not count as
 activity. A newer order starts the rule again with its own delivery time. A
 recognised quota stop keeps its quota path whatever was pushed.
+The same limit also covers a blocked-head notice for an older commit. A relay
+delivery is a blocked-head notice when its text is one line with exactly one
+`[mergewake]` marker, `[mergewake] BLOCKED <owner>/<repo>#<n> head=<7 to 40
+lowercase hex> |`; the node records the head with the first delivery to the
+pane (`blocked_head` in `relay_pane_first_delivery`), and every other delivery
+records it empty. The pane is left alone, when the push test does not hold, only
+if all of these hold: the order's first delivery is the pane's newest relay
+delivery and that delivery is a blocked-head notice; HEAD equals the upstream
+tracking ref of the worktree at the agent row's cwd; the named head resolves to
+one local commit that is not HEAD and is an ancestor of HEAD; and HEAD's
+committer time, at whole seconds, is at or after the newest other delivery to
+the pane. The newest other delivery is the largest of `other_at`
+(`relay_pane_first_delivery`, the store's record of other deliveries), the job's
+own prompts and the proven prompt submissions, so findings delivered after
+HEAD's commit and never answered are still examined. The skip writes one INFO
+line per order with reason `blocked_notice_for_older_head` and has the same
+effects as the pushed-order skip. The git reads are local and read-only, and
+they share the pushed check's 5-second budget; any failed or slow read examines
+the pane as before.
 Each examination records
 bounded, redacted screen and herdr state excerpts in hk. A recognised quota stop uses
 the role's quota-stop path. Any other stall goes to the design lane named by
