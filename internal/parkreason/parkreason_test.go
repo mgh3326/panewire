@@ -19,7 +19,8 @@ func TestClassOfNamesWhoClearsEachCodeT7319(t *testing.T) {
 	}{
 		{HostNotAcceptingCode(OnBattery), young, NeedsPerson},
 		{HostNotAcceptingCode(PowerUnknown), young, NeedsPerson},
-		{HostNotAcceptingCode(OverrideOff), young, NeedsPerson},
+		// hk 10779: a person turned the accepting override off on purpose.
+		{HostNotAcceptingCode(OverrideOff), young, SelfClearing},
 		{HostNotAcceptingCode(MemoryPressure), old, SelfClearing},
 		// A sub-reason outside the closed set is not a label the page has.
 		{HostNotAcceptingCode("frobnicated"), old, SelfClearing},
@@ -89,7 +90,7 @@ func TestSplitBaseAndDetailT7319(t *testing.T) {
 func TestNeedsPersonPatternsCoverTheListedCodesT7319(t *testing.T) {
 	patterns := NeedsPersonPatterns()
 	for _, code := range []string{
-		HostNotAcceptingCode(OnBattery), HostNotAcceptingCode(PowerUnknown), HostNotAcceptingCode(OverrideOff),
+		HostNotAcceptingCode(OnBattery), HostNotAcceptingCode(PowerUnknown),
 		LoginMissingCode("claude"), BranchInUse, LaunchFaultCode("x"),
 	} {
 		found := false

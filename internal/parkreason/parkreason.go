@@ -46,8 +46,12 @@ const (
 	LaunchFault = "launch_fault"
 )
 
-// The sub-reasons a host can be not_accepting for. on_battery, power_unknown
-// and override_off need a person; memory_pressure clears by itself.
+// The sub-reasons a host can be not_accepting for. on_battery and
+// power_unknown need a person; memory_pressure clears by itself. override_off
+// is self-clearing (hk 10779): the accepting override is turned off by a
+// person's own decision, so the park asks nobody for anything. It stays a named
+// code, so the stored reason, the status answer and the owner's SPAWN_PARKED
+// line still show it, but it is never listed as needing a person.
 const (
 	OnBattery      = "on_battery"
 	PowerUnknown   = "power_unknown"
@@ -110,8 +114,6 @@ func Clears(code string) string {
 			return "power_connected_or_battery_switch_on"
 		case PowerUnknown:
 			return "node_reports_power"
-		case OverrideOff:
-			return "accepting_override_on"
 		}
 	case LoginMissing:
 		if pool := Detail(code); pool != "" {
@@ -137,8 +139,9 @@ func ClassOf(code string, age time.Duration) Class {
 	detail := Detail(code)
 	switch Base(code) {
 	case HostNotAccepting:
+		// override_off is self-clearing: a person turned it off (see OverrideOff).
 		switch detail {
-		case OnBattery, PowerUnknown, OverrideOff:
+		case OnBattery, PowerUnknown:
 			return NeedsPerson
 		}
 	case LoginMissing:
@@ -181,7 +184,6 @@ func Listed(reason string, age time.Duration) string {
 var needsPersonPatterns = []string{
 	HostNotAcceptingCode(OnBattery),
 	HostNotAcceptingCode(PowerUnknown),
-	HostNotAcceptingCode(OverrideOff),
 	LoginMissing + "(",
 	BranchInUse,
 	LaunchFault + "(",
