@@ -162,11 +162,19 @@ func (client *HubClient) spawnStartupError() error {
 		return errors.New("node startup refused: remove retired runtug_path from spawn.json before starting this in-process node; preserve cwd_map, workspace, herdr_session and work_root")
 	}
 	if err == nil {
-		if _, err := client.acquireSpawnJournal(); err != nil {
-			return fmt.Errorf("node startup refused: spawn journal unavailable: %w; configure a private writable node state directory and preserve existing journal records", err)
-		}
-		client.releaseSpawnJournal()
+		return client.spawnJournalStartError()
 	}
+	return nil
+}
+
+// spawnJournalStartError proves the spawn journal opens. spawnStartupError
+// skips it when spawn.json does not resolve, so a retry must not rely on that
+// nil (hk 10682).
+func (client *HubClient) spawnJournalStartError() error {
+	if _, err := client.acquireSpawnJournal(); err != nil {
+		return fmt.Errorf("node startup refused: spawn journal unavailable: %w; configure a private writable node state directory and preserve existing journal records", err)
+	}
+	client.releaseSpawnJournal()
 	return nil
 }
 
@@ -197,8 +205,13 @@ func (client *HubClient) awaitSpawnJournalAtStart(ctx context.Context) bool {
 	started := client.nowUTC()
 	delay := spawnJournalStartRetryFirst
 	var lastWarn time.Time
+	openFailed := false
 	for tries := 1; ; tries++ {
 		err := client.spawnStartupError()
+		if err == nil && openFailed {
+			// Once an open has failed, only a successful open passes the gate.
+			err = client.spawnJournalStartError()
+		}
 		if err == nil {
 			if tries > 1 {
 				slog.Info("spawn journal opened after retry", "tries", tries, "elapsed", client.nowUTC().Sub(started).Round(time.Millisecond))
@@ -210,6 +223,7 @@ func (client *HubClient) awaitSpawnJournalAtStart(ctx context.Context) bool {
 			client.warnMessage(err.Error())
 			return false
 		}
+		openFailed = true
 		if now := client.nowUTC(); tries == 1 || now.Sub(lastWarn) >= spawnJournalStartWarnEvery {
 			client.warnMessage(err.Error() + "; retrying")
 			lastWarn = now

@@ -358,6 +358,73 @@ func TestSpawnJournalStartKeepsJournalUsersBalanced(t *testing.T) {
 	}
 }
 
+// After an open has failed, an unreadable spawn.json must not pass the gate:
+// spawnStartupError skips the journal when the config does not resolve, so
+// only a successful open proves the journal (hk 10682 review).
+func TestSpawnJournalStartConfigBreakAfterOpenFailureDoesNotPass(t *testing.T) {
+	config := t14SpawnConfig(t, t.TempDir())
+	root, _ := t10682BlockedJournal(t)
+	waits := 0
+	client := &HubClient{spawnConfigPath: config, spawnJournalDir: root,
+		now: time.Now,
+		wait: func(context.Context, time.Duration) error {
+			waits++
+			if waits == 1 {
+				// The config stops resolving while the journal still cannot open.
+				if err := os.WriteFile(config, []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if waits == 4 {
+				return errors.New("stop after four tries")
+			}
+			return nil
+		},
+		warn: func(string) {},
+	}
+	if client.awaitSpawnJournalAtStart(t.Context()) {
+		t.Fatal("the gate passed with the journal never opened")
+	}
+	if waits != 4 {
+		t.Fatalf("waits = %d, want the gate to keep retrying until the stop", waits)
+	}
+}
+
+// The same config break is fine once the journal opens: the gate passes with
+// the journal present and no user held.
+func TestSpawnJournalStartConfigBreakThenJournalOpensPasses(t *testing.T) {
+	config := t14SpawnConfig(t, t.TempDir())
+	root, blocker := t10682BlockedJournal(t)
+	waits := 0
+	client := &HubClient{spawnConfigPath: config, spawnJournalDir: root,
+		now: time.Now,
+		wait: func(context.Context, time.Duration) error {
+			waits++
+			switch waits {
+			case 1:
+				if err := os.WriteFile(config, []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case 2:
+				if err := os.Remove(blocker); err != nil {
+					t.Errorf("unblock journal: %v", err)
+				}
+			}
+			return nil
+		},
+		warn: func(string) {},
+	}
+	if !client.awaitSpawnJournalAtStart(t.Context()) {
+		t.Fatal("the gate did not pass once the journal opened")
+	}
+	if _, err := os.Stat(filepath.Join(root, "spawn-inbox.sqlite3")); err != nil {
+		t.Fatalf("the gate passed without the journal file: %v", err)
+	}
+	if client.spawnJournalUsers != 0 || client.spawnJournal != nil {
+		t.Fatalf("after the gate users=%d journal=%v; want none held", client.spawnJournalUsers, client.spawnJournal != nil)
+	}
+}
+
 func equalDurations(a, b []time.Duration) bool {
 	if len(a) != len(b) {
 		return false
