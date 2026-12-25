@@ -17,10 +17,12 @@ func (f *pushedOrderFixture) blockedNoticeLines() int {
 }
 
 // notice records a relay delivery whose text is text, first delivered to the
-// pane at at.
+// pane at at. text is the notice body; the record holds the typed line the relay
+// sends for a lane.event, built by the same function the relay uses.
 func (f *pushedOrderFixture) notice(eventID int64, text string, at time.Time) {
 	f.t.Helper()
-	if err := f.rig.store.RecordRelayDeliveredText(context.Background(), "owner", 7425+eventID, f.agent.PaneID, text, at); err != nil {
+	typed := laneEventRelayText(hubJobEventPayload{OwnerLane: "owner", Text: text})
+	if err := f.rig.store.RecordRelayDeliveredText(context.Background(), "owner", 7425+eventID, f.agent.PaneID, typed, at); err != nil {
 		f.t.Fatal(err)
 	}
 }

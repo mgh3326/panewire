@@ -18,14 +18,30 @@ var blockedHeadNoticeLine = regexp.MustCompile(`^\[mergewake\] BLOCKED [A-Za-z0-
 // blockedHeadHex is the shape a head must have before it is passed to git.
 var blockedHeadHex = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
 
+// laneEventBody is the notice part of a delivered text: the text after the exact
+// lane.event prefix (laneEventRelayPrefix) the node types in front of it. A text
+// without that prefix is returned as it is.
+func laneEventBody(text string) string {
+	rest, ok := strings.CutPrefix(text, laneEventRelayHint+"[event] ")
+	if !ok {
+		return text
+	}
+	_, body, found := strings.Cut(rest, " :: ")
+	if !found {
+		return text
+	}
+	return body
+}
+
 // blockedHeadNotice returns the head a relay text names when the text is one
-// blocked-head notice, and "" for every other text. The text must be a single
-// line with exactly one [mergewake] marker, and that line must match
-// blockedHeadNoticeLine. A FINDINGS or REVIEW BLOCKED notice, a batch of
+// blocked-head notice, and "" for every other text. The notice is read after the
+// lane.event prefix the node types in front of it (laneEventBody). The notice
+// must be a single line with exactly one [mergewake] marker, and that line must
+// match blockedHeadNoticeLine. A FINDINGS or REVIEW BLOCKED notice, a batch of
 // several events, an order from a lane and a non-hex head are all other
 // deliveries.
 func blockedHeadNotice(text string) string {
-	line := strings.TrimSpace(text)
+	line := strings.TrimSpace(laneEventBody(text))
 	if strings.ContainsAny(line, "\r\n") || strings.Count(line, "[mergewake]") != 1 {
 		return ""
 	}

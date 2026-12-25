@@ -30,7 +30,7 @@ func laneEventIngressTooLong(text string, sinkRoute bool) bool {
 // line stays within laneEventTextLimit. Without an inbox row the marker alone
 // says the line was cut.
 func laneEventRelayText(event hubJobEventPayload) string {
-	prefix := "(같은 내용이 두 번 보이면 재실행 금지) [event] " + event.OwnerLane + " :: "
+	prefix := laneEventRelayPrefix(event.OwnerLane)
 	if len(event.Text) <= laneEventTextLimit {
 		return prefix + event.Text
 	}
@@ -126,7 +126,17 @@ func laneEventPayloadForOldHub(payload []byte, sink bool) []byte {
 // lane.event: the whole stored text. The typed head is for a pane line only; the
 // pointer names this command, so it must not print the head again.
 func laneEventReadText(event hubJobEventPayload) string {
-	return "(같은 내용이 두 번 보이면 재실행 금지) [event] " + event.OwnerLane + " :: " + event.Text
+	return laneEventRelayPrefix(event.OwnerLane) + event.Text
+}
+
+// laneEventRelayHint opens every lane.event line a pane or `inbox read` shows.
+// laneEventRelayPrefix is the whole start of a lane.event's typed line; the stall
+// net strips the same prefix to read the notice in a delivered text
+// (laneEventBody, job_inactivity_blocked_notice.go), so the two cannot drift.
+const laneEventRelayHint = "(같은 내용이 두 번 보이면 재실행 금지) "
+
+func laneEventRelayPrefix(ownerLane string) string {
+	return laneEventRelayHint + "[event] " + ownerLane + " :: "
 }
 
 // inboxItemPrintText is the text `inbox read` and `inbox wait` print for an item.

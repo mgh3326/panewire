@@ -7,9 +7,15 @@ import (
 	"time"
 )
 
-const (
-	testBlockedNotice = "[mergewake] BLOCKED owner/repo#12 head=abc1234 | review stalled"
-	testFindingsText  = "[mergewake] FINDINGS owner/repo#12 head=abc1234 | 2 findings"
+// typedLaneEvent is the text the node records for a lane.event whose notice is
+// body: the typed line, built by the same function the relay uses.
+func typedLaneEvent(body string) string {
+	return laneEventRelayText(hubJobEventPayload{OwnerLane: "lane-a", Text: body})
+}
+
+var (
+	testBlockedNotice = typedLaneEvent("[mergewake] BLOCKED owner/repo#12 head=abc1234 | review stalled")
+	testFindingsText  = typedLaneEvent("[mergewake] FINDINGS owner/repo#12 head=abc1234 | 2 findings")
 )
 
 // TestBlockedHeadNotice: the pure function that decides a relay text is a
@@ -24,7 +30,10 @@ func TestBlockedHeadNotice(t *testing.T) {
 		{name: "review stalled blocked notice", text: testBlockedNotice, want: "abc1234"},
 		{name: "full 40 hex head", text: "[mergewake] BLOCKED o/r#1 head=0123456789abcdef0123456789abcdef01234567 | x", want: "0123456789abcdef0123456789abcdef01234567"},
 		{name: "trailing newline is still one line", text: testBlockedNotice + "\n", want: "abc1234"},
+		{name: "bare notice without the lane.event prefix", text: "[mergewake] BLOCKED owner/repo#12 head=abc1234 | please fix", want: "abc1234"},
 		{name: "findings", text: testFindingsText},
+		{name: "findings with the lane.event prefix", text: typedLaneEvent("[mergewake] FINDINGS owner/repo#12 head=abc1234 | 2 findings")},
+		{name: "prefix without the separator", text: "(같은 내용이 두 번 보이면 재실행 금지) [event] lane-a [mergewake] BLOCKED owner/repo#12 head=abc1234 | x"},
 		{name: "review blocked", text: "[mergewake] REVIEW BLOCKED owner/repo#12 head=abc1234 | x"},
 		{name: "batch of blocked and findings", text: testBlockedNotice + "\n" + testFindingsText},
 		{name: "batch of two blocked notices", text: testBlockedNotice + "\n[mergewake] BLOCKED owner/repo#13 head=def5678 | x"},
@@ -101,7 +110,7 @@ func TestRelayFirstDeliveryNoticeRecording(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("late older other", at(2*time.Minute), "abc1234", at(time.Minute))
-	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 5, pane, "[mergewake] BLOCKED owner/repo#12 head=fff0000 | x", at(90*time.Second)); err != nil {
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 5, pane, typedLaneEvent("[mergewake] BLOCKED owner/repo#12 head=fff0000 | x"), at(90*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	check("late older notice", at(2*time.Minute), "abc1234", at(time.Minute))
@@ -119,7 +128,7 @@ func TestRelayFirstDeliveryNoticeRecording(t *testing.T) {
 	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 7, paneB, testBlockedNotice, same); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 8, paneB, "[mergewake] BLOCKED owner/repo#13 head=def5678 | x", same); err != nil {
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 8, paneB, typedLaneEvent("[mergewake] BLOCKED owner/repo#13 head=def5678 | x"), same); err != nil {
 		t.Fatal(err)
 	}
 	if got, _, _ := store.RelayFirstDeliveryNotice(ctx, paneB); got.BlockedHead != "" || !got.OtherAt.IsZero() {
