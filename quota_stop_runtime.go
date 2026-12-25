@@ -554,11 +554,23 @@ const quotaRetryDelay = 30 * time.Second
 // failed job scan before it is handed over.
 const quotaResumeScanGrace = 5 * time.Minute
 
-// pendingQuotaWake is shared by the ordered scan and the check before each
-// observation. Reservation rows count even if they have no decision yet.
-const pendingQuotaWake = ` FROM idle_wake_candidates c
-JOIN idle_wake_panes p ON p.pane_id=c.pane_id AND p.episode_seq=c.state_change_seq AND p.agent_status IN ('idle','done')
-WHERE c.settled_at IS NOT NULL
+// pendingQuotaFromPane starts the ordered scan at the panes. CROSS JOIN keeps
+// idle_wake_panes as the outer table, so the scan visits only the few panes
+// that are idle or done and finds each one's candidates by the primary key
+// (pane_id, state_change_seq), not by every candidate ever kept.
+const pendingQuotaFromPane = ` FROM idle_wake_panes p CROSS JOIN idle_wake_candidates c
+ON p.pane_id=c.pane_id AND p.episode_seq=c.state_change_seq`
+
+// pendingQuotaFromCandidate starts a lookup at the candidate. It finds the pane
+// by its primary key, so a lookup by event_id stays on the unique index.
+const pendingQuotaFromCandidate = ` FROM idle_wake_candidates c
+JOIN idle_wake_panes p ON p.pane_id=c.pane_id AND p.episode_seq=c.state_change_seq`
+
+// pendingQuotaWake holds the WHERE conditions shared by the ordered scan and
+// the check before each observation. Each query names its own FROM, because
+// the join order differs. Reservation rows count even if they have no decision yet.
+const pendingQuotaWake = ` WHERE p.agent_status IN ('idle','done')
+AND c.settled_at IS NOT NULL
 AND (c.decision='suppressed' OR (c.decision='assigned' AND c.materialized_at IS NOT NULL))
 AND NOT EXISTS (SELECT 1 FROM quota_stop_decisions d WHERE d.event_id=c.event_id)`
 
@@ -566,10 +578,16 @@ AND NOT EXISTS (SELECT 1 FROM quota_stop_decisions d WHERE d.event_id=c.event_id
 // gap in upstream evidence does not reset their no-job retry interval.
 const confirmedQuotaPane = ` AND p.upstream_state_local_seq=p.state_change_seq`
 
+// pendingQuotaWakeIDsSQL is the ordered scan's list query.
+const pendingQuotaWakeIDsSQL = `SELECT c.event_id` + pendingQuotaFromPane + pendingQuotaWake + ` ORDER BY c.settled_at,c.pane_id,c.state_change_seq`
+
+// pendingQuotaWakeOneSQL reads one wake by its event_id (one placeholder).
+const pendingQuotaWakeOneSQL = `SELECT c.pane_id,p.state_change_seq,c.workspace_id,c.label,p.agent_status,c.changed_at,c.due_at,c.settled_at,c.event_id,c.owner_lane,c.text,c.job_id` + pendingQuotaFromCandidate + pendingQuotaWake + confirmedQuotaPane + ` AND c.event_id=?`
+
 func (s *Store) pendingQuotaWakeIDs(ctx context.Context) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT c.event_id`+pendingQuotaWake+` ORDER BY c.settled_at,c.pane_id,c.state_change_seq`)
+	rows, err := s.db.QueryContext(ctx, pendingQuotaWakeIDsSQL)
 	if err != nil {
 		return nil, err
 	}
@@ -588,7 +606,7 @@ func (s *Store) pendingQuotaWakeIDs(ctx context.Context) ([]string, error) {
 func (s *Store) pendingQuotaWake(ctx context.Context, id string) (idleWakeCandidate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return scanIdleWakeCandidate(s.db.QueryRowContext(ctx, `SELECT c.pane_id,p.state_change_seq,c.workspace_id,c.label,p.agent_status,c.changed_at,c.due_at,c.settled_at,c.event_id,c.owner_lane,c.text,c.job_id`+pendingQuotaWake+confirmedQuotaPane+` AND c.event_id=?`, id))
+	return scanIdleWakeCandidate(s.db.QueryRowContext(ctx, pendingQuotaWakeOneSQL, id))
 }
 
 // quotaObserveOutcome is what one observation did: it read the wake (done),
@@ -846,7 +864,7 @@ func (q *quotaStopManager) reserveDecision(ctx context.Context, c idleWakeCandid
 	// A settled idle-wake may have moved during the job or attempt lookup.
 	// Read its current sequence under the same lock as the reservation.
 	if !c.SettledAt.IsZero() {
-		err := q.store.db.QueryRowContext(ctx, `SELECT p.state_change_seq`+pendingQuotaWake+confirmedQuotaPane+` AND c.event_id=?`, c.EventID).Scan(&c.StateChangeSeq)
+		err := q.store.db.QueryRowContext(ctx, `SELECT p.state_change_seq`+pendingQuotaFromCandidate+pendingQuotaWake+confirmedQuotaPane+` AND c.event_id=?`, c.EventID).Scan(&c.StateChangeSeq)
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, false, nil
 		}
