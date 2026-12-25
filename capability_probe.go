@@ -16,13 +16,25 @@ import (
 
 // Capability probes (hk 7574, docs/placement.md#capability-probes). A node runs
 // each command in its [local.capability_probes] table at start and every
-// capabilityProbeEvery, and reports each result on its heartbeat as
-// host_signals.capability_probes. Exit status 0 means the capability works. The
-// probe's output is never sent: the node log keeps the first
-// capabilityProbeLogBytes of a failing probe's output, and nothing more.
+// capabilityProbeEvery, and reports each capability's latest answer on its
+// heartbeat as host_signals.capability_probes. An answer is an exit status other
+// than capabilityProbeNoAnswer: 0 means the capability works, anything else that
+// it does not. A probe that gives no answer keeps the report it had, and is run
+// again every capabilityProbeStreakEvery until it answers (hk 10590). The probe's
+// output is never sent: the node log keeps the first capabilityProbeLogBytes of a
+// failing probe's output, and nothing more.
 
 const (
 	capabilityProbeEvery = 30 * time.Minute
+	// capabilityProbeStreakEvery is how often a capability in a no-answer streak is
+	// probed again, until it answers. Only the capabilities in a streak run on it.
+	capabilityProbeStreakEvery = 5 * time.Minute
+	// capabilityProbeStreakBound is how long a no-answer streak runs before the
+	// node reports the capability failed. It is shorter than the hub's two-hour
+	// fleet.ProbeMaxAge on purpose, so a kept failure never ages out into unknown
+	// while the probe stays silent: each silent run past the bound sends the
+	// failure again with its own time, which the hub reads as a new result.
+	capabilityProbeStreakBound = time.Hour
 	// capabilityProbeLogBytes bounds the output a failing probe leaves in the node log.
 	capabilityProbeLogBytes = 512
 	// capabilityProbeOutputLimit bounds the output a probe is read for at all.
@@ -30,8 +42,11 @@ const (
 	// capabilityProbeWaitDelay lets a probe's pipes close after its shell exits,
 	// so a background child cannot hold the pass open.
 	capabilityProbeWaitDelay = 2 * time.Second
+	// capabilityProbeNoAnswer is the exit status of a probe that could not tell
+	// (EX_TEMPFAIL). It is no answer, not a failure.
+	capabilityProbeNoAnswer = 75
 	// capabilityProbeNoStatus is the rc of a probe with no exit status: it timed
-	// out, could not start, or was killed by a signal.
+	// out, could not start, or was killed by a signal. It is no answer too.
 	capabilityProbeNoStatus = -1
 )
 
@@ -52,6 +67,38 @@ type HubCapabilityProbe struct {
 // capabilityProbeRunner runs one probe command and answers its exit status and
 // its leading output.
 type capabilityProbeRunner func(ctx context.Context, command string) (int, string)
+
+// capabilityProbeState is one capability's state on this node. report is what
+// the heartbeat sends for it, nil while it has none. streak is set while the
+// probe gives no answer. command is the text the state belongs to, so a changed
+// command starts over.
+type capabilityProbeState struct {
+	command string
+	report  *HubCapabilityProbe
+	streak  *capabilityProbeStreak
+}
+
+// capabilityProbeStreak is a run of no answers since the probe last answered.
+type capabilityProbeStreak struct {
+	since     time.Time // the time of the first no answer
+	noAnswers int
+	failed    bool // the bound has passed, and the failure is being reported
+}
+
+// capabilityProbeRun is one finished probe run, settled once its pass completes.
+type capabilityProbeRun struct {
+	name    string
+	command string
+	rc      int
+	output  string
+	at      time.Time
+}
+
+// capabilityProbeAnswered reports whether an exit status is an answer. Status 75
+// and no status are not: the probe could not tell.
+func capabilityProbeAnswered(rc int) bool {
+	return rc != capabilityProbeNoAnswer && rc != capabilityProbeNoStatus
+}
 
 // validHubCapabilityProbe reports whether a wire report names a capability in
 // the tag form and carries a time. A report without a time cannot be aged.
@@ -110,15 +157,22 @@ func (client *HubClient) capabilityProbeRunnerFor() capabilityProbeRunner {
 	return runCapabilityProbeCommand
 }
 
-// runCapabilityProbes runs one pass at start and one every capabilityProbeEvery
-// until ctx ends. A pass runs its probes one at a time, so a slow probe delays
-// only the next pass.
+// runCapabilityProbes runs one pass at start, one pass every capabilityProbeEvery,
+// and one streak pass every capabilityProbeStreakEvery, until ctx ends. A streak
+// pass runs only the capabilities in a no-answer streak. Every run is on this
+// goroutine, one at a time, so a slow probe delays only the runs after it.
 func (client *HubClient) runCapabilityProbes(ctx context.Context) {
 	ticks := client.probeTicks
 	if ticks == nil {
 		ticker := time.NewTicker(capabilityProbeEvery)
 		defer ticker.Stop()
 		ticks = ticker.C
+	}
+	streakTicks := client.probeStreakTicks
+	if streakTicks == nil {
+		ticker := time.NewTicker(capabilityProbeStreakEvery)
+		defer ticker.Stop()
+		streakTicks = ticker.C
 	}
 	client.runCapabilityProbePass(ctx)
 	for {
@@ -127,32 +181,115 @@ func (client *HubClient) runCapabilityProbes(ctx context.Context) {
 			return
 		case <-ticks:
 			client.runCapabilityProbePass(ctx)
+		case <-streakTicks:
+			client.runCapabilityStreakPass(ctx)
 		}
 	}
 }
 
-// runCapabilityProbePass runs every configured probe and replaces the reports
-// the heartbeat sends. A probe that fails is logged once per pass, with its
-// output cut to capabilityProbeLogBytes; the report itself carries no output.
+// runCapabilityProbePass runs every configured probe and settles the results.
 func (client *HubClient) runCapabilityProbePass(ctx context.Context) {
+	client.runCapabilityProbeRuns(ctx, false)
+}
+
+// runCapabilityStreakPass runs only the probes of the capabilities in a
+// no-answer streak, and settles the results.
+func (client *HubClient) runCapabilityStreakPass(ctx context.Context) {
+	client.runCapabilityProbeRuns(ctx, true)
+}
+
+// runCapabilityProbeRuns runs the due probes in name order, then settles their
+// results together. A pass cut off because the node is stopping changes nothing
+// and logs nothing: its runs are settled only once every probe it set out to run
+// has run.
+func (client *HubClient) runCapabilityProbeRuns(ctx context.Context, streakOnly bool) {
 	commands := client.capabilityProbeCommands()
-	reports := make([]HubCapabilityProbe, 0, len(commands))
 	run := client.capabilityProbeRunnerFor()
+	var runs []capabilityProbeRun
 	for _, name := range slices.Sorted(maps.Keys(commands)) {
 		if ctx.Err() != nil {
 			return
 		}
+		command := commands[name]
+		if streakOnly {
+			if state := client.probeStates[name]; state == nil || state.command != command || state.streak == nil {
+				continue
+			}
+		}
 		at := client.nowUTC()
-		rc, output := run(ctx, commands[name])
-		ok := rc == 0
-		reports = append(reports, HubCapabilityProbe{Capability: name, OK: ok, RC: rc, At: at})
-		if !ok {
-			client.warnMessage(fmt.Sprintf("capability probe failed capability=%s rc=%d output=%q", name, rc, utf8PrefixWithin(output, capabilityProbeLogBytes)))
+		rc, output := run(ctx, command)
+		if ctx.Err() != nil {
+			return
+		}
+		runs = append(runs, capabilityProbeRun{name: name, command: command, rc: rc, output: output, at: at})
+	}
+	client.settleCapabilityProbes(commands, runs)
+}
+
+// settleCapabilityProbes drops the state of each capability the table no longer
+// lists, or lists with another command, then folds each run into its
+// capability's state, and publishes the reports the heartbeat sends. Only the
+// probe goroutine calls it, so probeStates needs no lock.
+func (client *HubClient) settleCapabilityProbes(commands map[string]string, runs []capabilityProbeRun) {
+	if client.probeStates == nil {
+		client.probeStates = map[string]*capabilityProbeState{}
+	}
+	for name, state := range client.probeStates {
+		if command, ok := commands[name]; !ok || command != state.command {
+			delete(client.probeStates, name)
+		}
+	}
+	for _, run := range runs {
+		state := client.probeStates[run.name]
+		if state == nil {
+			state = &capabilityProbeState{command: run.command}
+			client.probeStates[run.name] = state
+		}
+		client.settleCapabilityProbe(state, run)
+	}
+	var reports []HubCapabilityProbe
+	for _, name := range slices.Sorted(maps.Keys(client.probeStates)) {
+		if report := client.probeStates[name].report; report != nil {
+			reports = append(reports, *report)
 		}
 	}
 	client.probeMu.Lock()
 	client.probeReports = reports
 	client.probeMu.Unlock()
+}
+
+// settleCapabilityProbe folds one run into its capability's state. An answer
+// replaces the report at once, pass or fail, and ends any streak. A no answer
+// starts a streak and leaves the report as it is, until the streak is
+// capabilityProbeStreakBound old. From then on each further no answer reports a
+// failure with its own rc and time, until an answer comes.
+func (client *HubClient) settleCapabilityProbe(state *capabilityProbeState, run capabilityProbeRun) {
+	if capabilityProbeAnswered(run.rc) {
+		ok := run.rc == 0
+		if streak := state.streak; streak != nil {
+			client.infoMessage(fmt.Sprintf("capability probe answered after a no-answer streak capability=%s length=%s no_answers=%d ok=%t", run.name, run.at.Sub(streak.since), streak.noAnswers, ok))
+			state.streak = nil
+		}
+		state.report = &HubCapabilityProbe{Capability: run.name, OK: ok, RC: run.rc, At: run.at}
+		if !ok {
+			client.warnMessage(fmt.Sprintf("capability probe failed capability=%s rc=%d output=%q", run.name, run.rc, utf8PrefixWithin(run.output, capabilityProbeLogBytes)))
+		}
+		return
+	}
+	if state.streak == nil {
+		state.streak = &capabilityProbeStreak{since: run.at}
+		client.warnMessage(fmt.Sprintf("capability probe gave no answer capability=%s rc=%d output=%q; probing again every %s until it answers", run.name, run.rc, utf8PrefixWithin(run.output, capabilityProbeLogBytes), capabilityProbeStreakEvery))
+	}
+	streak := state.streak
+	streak.noAnswers++
+	if run.at.Sub(streak.since) < capabilityProbeStreakBound {
+		return
+	}
+	if !streak.failed {
+		streak.failed = true
+		client.warnMessage(fmt.Sprintf("capability probe gave no answer for %s; reporting it failed capability=%s rc=%d", capabilityProbeStreakBound, run.name, run.rc))
+	}
+	state.report = &HubCapabilityProbe{Capability: run.name, OK: false, RC: run.rc, At: run.at}
 }
 
 // capabilityProbeReports is the latest pass's reports for the heartbeat, nil

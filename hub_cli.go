@@ -616,6 +616,7 @@ func buildHubDaemonClient(rawURL, tokenEnvPath, cfEnvPath string, checks []HubCh
 		Version:               deps.Version,
 		AllowInsecureForTests: deps.AllowInsecureForTests,
 		Warn:                  func(message string) { logger.Warn(message) },
+		Info:                  func(message string) { logger.Info(message) },
 	})
 	if err != nil {
 		return nil, errors.New("hub client configuration is invalid")

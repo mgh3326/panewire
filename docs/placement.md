@@ -1077,11 +1077,13 @@ unity = "<command that exits 0 when unity works on this host>"
 ```
 
 The node runs each command under `/bin/sh -c` at start and every 30 minutes,
-with a 60 s timeout. Exit status `0` means the capability is usable; any other
-status, or a timeout, means it is not. The output is never sent off the node.
-The node log keeps the first 512 bytes of a failing probe's output. Each pass
-replaces the reports. A probe removed from the table stops being reported at
-the next pass, and the hub keeps its last report until that report ages out.
+with a 60 s timeout. Exit status `0` means the capability is usable, and any
+other status means it is not, except the no-answer cases below. The output is
+never sent off the node. The node log keeps the first 512 bytes of a failing
+probe's output. An answer replaces that capability's report at once, pass or
+fail. A probe removed from the table stops being reported at the next pass, and
+the hub keeps its last report until that report ages out. A changed command
+drops the report and the no-answer streak of the old command.
 
 The node sends each result on its heartbeat, in `host_signals.capability_probes`
 as `{capability, ok, rc, at}`, to a hub that accepts `host_signals`. Placement
@@ -1092,6 +1094,7 @@ reads a report this way:
 | Failed, at most 2 hours old | The capability is missing for the host. A `--tags` query that names it skips the host, and the placement trace shows `probe_failed:<capability> rc=<n> at=<time>`. The host stays accepting for work that does not need the capability. |
 | Passing, or no report | The declared tag stands, as before. |
 | Failed, more than 2 hours old | Unknown, so the declared tag stands. |
+| No answer: exit status 75, a timeout, a kill, or a command that could not start. The node sends no new report; it keeps sending its last answer's report unchanged, and sends none if it has none. | The row for that last answer applies, or the declared tag stands if there was none. After an hour of no answers the node sends a failure with the latest no answer's rc and time, and the first row applies. |
 
 Unknown keeps the declared tag because a host that has no probes, a node older
 than this change, and a hub that has not yet heard from a node must all place
@@ -1099,6 +1102,19 @@ as they did before. A refusal needs a failure the hub has seen recently. A
 missing or old report is not evidence of one. The 2-hour limit is four passes,
 so one missed pass is not a refusal, and a node whose probes stop running reads
 as unknown rather than keeping a stale failure.
+
+A no answer is not a failure and not a pass. A probe whose status is `75`, or
+that times out, is killed, or cannot start, gives no answer. Such a capability
+keeps the report it had, and runs again every 5 minutes until it answers; the
+other capabilities keep the 30-minute pass. The streak starts at the first no
+answer after an answer, or after the node starts. Once the streak is an hour
+old, the node reports the capability failed, with the rc and time of the no
+answer that reached the hour, and sends that failure again with each further
+no answer until an answer comes. The hour is shorter than the hub's 2-hour
+limit on purpose, so a failure the node keeps sending never ages into unknown
+while the probe stays silent. An answer ends the streak at once: pass or fail,
+it is the report from then on. A pass cut off because the node is stopping
+changes nothing.
 
 When a capability's probe changes between pass and fail, the hub files one
 `info` lane event to `panewire-design`, naming the host, the capability, the
@@ -1110,7 +1126,8 @@ Scope: probes apply to host-first spawn placement (`spawn --tags`, and the
 placement policy's own `tags` and does not read probe reports yet.
 
 The probe commands belong to each host's operator and are not listed here. The
-contract is only that exit status `0` means usable.
+contract is only that exit status `0` means usable and `75` means the probe
+could not tell.
 
 ## Machine power weights
 
