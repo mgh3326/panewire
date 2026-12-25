@@ -20,6 +20,16 @@ see the next section.
 
 ## What a start does
 
+A start checks the spawn journal first. If the journal fails to open, which a
+loaded host can cause by missing the 5-second SQLite limit, the node retries the
+open itself: 5 s, doubling to 60 s. It re-arms watchers, settles rows and dials
+the hub only after the open succeeds. The first failure logs the usual WARN with
+`; retrying`, later ones at most every 10 minutes, and one INFO records the tries
+and elapsed time after a success. The other refusals (a retired `runtug_path`,
+no state directory, a legacy journal beside `spawn.json`) still end startup at
+once, because they need a person (`hub_spawn_node.go`,
+`awaitSpawnJournalAtStart`).
+
 - **Settles `executing` spawn journal rows** (`hub_spawn_settle.go`). A row is
   `executing` while a node process runs the spawn; a restart leaves it behind.
   The new process reads the job's local `job.spawned` record and asks herdr

@@ -619,8 +619,7 @@ func validHubRequestID(value string) bool { return hubRequestIDPattern.MatchStri
 
 func (client *HubClient) Run(ctx context.Context) {
 	processStart := client.nowUTC()
-	if err := client.spawnStartupError(); err != nil {
-		client.warn(err.Error())
+	if !client.awaitSpawnJournalAtStart(ctx) {
 		return
 	}
 	client.rearmWatchers()

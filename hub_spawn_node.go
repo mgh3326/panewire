@@ -170,6 +170,57 @@ func (client *HubClient) spawnStartupError() error {
 	return nil
 }
 
+// spawnJournalOpenError marks a failure of openNodeSpawnJournal itself. It is
+// the only start refusal a later try can cure, so awaitSpawnJournalAtStart
+// retries it; the checks before the open still end startup (hk 10682).
+type spawnJournalOpenError struct{ err error }
+
+func (e spawnJournalOpenError) Error() string { return e.err.Error() }
+
+func (e spawnJournalOpenError) Unwrap() error { return e.err }
+
+const (
+	// spawnJournalStartRetryFirst and spawnJournalStartRetryMax pace the start
+	// retries: 5 s, doubling to 60 s (hk 10682).
+	spawnJournalStartRetryFirst = 5 * time.Second
+	spawnJournalStartRetryMax   = time.Minute
+	// spawnJournalStartWarnEvery spaces the WARN for a journal that stays
+	// unavailable, so a long outage does not flood the log.
+	spawnJournalStartWarnEvery = 10 * time.Minute
+)
+
+// awaitSpawnJournalAtStart runs the start checks and retries only a journal
+// that failed to open. It reports whether Run may go on. Any other refusal is
+// logged once and ends Run, as before; a canceled context ends it without a
+// dial (docs/runbooks/node-restart.md, "What a start does").
+func (client *HubClient) awaitSpawnJournalAtStart(ctx context.Context) bool {
+	started := client.nowUTC()
+	delay := spawnJournalStartRetryFirst
+	var lastWarn time.Time
+	for tries := 1; ; tries++ {
+		err := client.spawnStartupError()
+		if err == nil {
+			if tries > 1 {
+				slog.Info("spawn journal opened after retry", "tries", tries, "elapsed", client.nowUTC().Sub(started).Round(time.Millisecond))
+			}
+			return true
+		}
+		var openErr spawnJournalOpenError
+		if !errors.As(err, &openErr) {
+			client.warnMessage(err.Error())
+			return false
+		}
+		if now := client.nowUTC(); tries == 1 || now.Sub(lastWarn) >= spawnJournalStartWarnEvery {
+			client.warnMessage(err.Error() + "; retrying")
+			lastWarn = now
+		}
+		if client.wait(ctx, delay) != nil {
+			return false
+		}
+		delay = nextHubBackoff(delay, spawnJournalStartRetryMax)
+	}
+}
+
 // Admission and replay semantics are documented in docs/hub-spawn-operations.md.
 func (client *HubClient) handleHubSpawn(ctx context.Context, peer *hubClientConnection, message hubOutboundMessage) {
 	deadline := time.Now().Add(time.Duration(message.WaitSeconds)*time.Second + client.spawnTimeoutExtra)
@@ -1265,7 +1316,7 @@ func (client *HubClient) acquireSpawnJournal() (*nodeSpawnJournal, error) {
 		}
 		journal, err := openNodeSpawnJournal(root)
 		if err != nil {
-			return nil, err
+			return nil, spawnJournalOpenError{err: err}
 		}
 		client.spawnJournal = journal
 	}
