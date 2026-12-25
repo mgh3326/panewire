@@ -162,12 +162,77 @@ func (client *HubClient) spawnStartupError() error {
 		return errors.New("node startup refused: remove retired runtug_path from spawn.json before starting this in-process node; preserve cwd_map, workspace, herdr_session and work_root")
 	}
 	if err == nil {
-		if _, err := client.acquireSpawnJournal(); err != nil {
-			return fmt.Errorf("node startup refused: spawn journal unavailable: %w; configure a private writable node state directory and preserve existing journal records", err)
-		}
-		client.releaseSpawnJournal()
+		return client.spawnJournalStartError()
 	}
 	return nil
+}
+
+// spawnJournalStartError proves the spawn journal opens. spawnStartupError
+// skips it when spawn.json does not resolve, so a retry must not rely on that
+// nil (hk 10682).
+func (client *HubClient) spawnJournalStartError() error {
+	if _, err := client.acquireSpawnJournal(); err != nil {
+		return fmt.Errorf("node startup refused: spawn journal unavailable: %w; configure a private writable node state directory and preserve existing journal records", err)
+	}
+	client.releaseSpawnJournal()
+	return nil
+}
+
+// spawnJournalOpenError marks a failure of openNodeSpawnJournal itself. It is
+// the only start refusal a later try can cure, so awaitSpawnJournalAtStart
+// retries it; the checks before the open still end startup (hk 10682).
+type spawnJournalOpenError struct{ err error }
+
+func (e spawnJournalOpenError) Error() string { return e.err.Error() }
+
+func (e spawnJournalOpenError) Unwrap() error { return e.err }
+
+const (
+	// spawnJournalStartRetryFirst and spawnJournalStartRetryMax pace the start
+	// retries: 5 s, doubling to 60 s (hk 10682).
+	spawnJournalStartRetryFirst = 5 * time.Second
+	spawnJournalStartRetryMax   = time.Minute
+	// spawnJournalStartWarnEvery spaces the WARN for a journal that stays
+	// unavailable, so a long outage does not flood the log.
+	spawnJournalStartWarnEvery = 10 * time.Minute
+)
+
+// awaitSpawnJournalAtStart runs the start checks and retries only a journal
+// that failed to open. It reports whether Run may go on. Any other refusal is
+// logged once and ends Run, as before; a canceled context ends it without a
+// dial (docs/runbooks/node-restart.md, "What a start does").
+func (client *HubClient) awaitSpawnJournalAtStart(ctx context.Context) bool {
+	started := client.nowUTC()
+	delay := spawnJournalStartRetryFirst
+	var lastWarn time.Time
+	openFailed := false
+	for tries := 1; ; tries++ {
+		err := client.spawnStartupError()
+		if err == nil && openFailed {
+			// Once an open has failed, only a successful open passes the gate.
+			err = client.spawnJournalStartError()
+		}
+		if err == nil {
+			if tries > 1 {
+				slog.Info("spawn journal opened after retry", "tries", tries, "elapsed", client.nowUTC().Sub(started).Round(time.Millisecond))
+			}
+			return true
+		}
+		var openErr spawnJournalOpenError
+		if !errors.As(err, &openErr) {
+			client.warnMessage(err.Error())
+			return false
+		}
+		openFailed = true
+		if now := client.nowUTC(); tries == 1 || now.Sub(lastWarn) >= spawnJournalStartWarnEvery {
+			client.warnMessage(err.Error() + "; retrying")
+			lastWarn = now
+		}
+		if client.wait(ctx, delay) != nil {
+			return false
+		}
+		delay = nextHubBackoff(delay, spawnJournalStartRetryMax)
+	}
 }
 
 // Admission and replay semantics are documented in docs/hub-spawn-operations.md.
@@ -1265,7 +1330,7 @@ func (client *HubClient) acquireSpawnJournal() (*nodeSpawnJournal, error) {
 		}
 		journal, err := openNodeSpawnJournal(root)
 		if err != nil {
-			return nil, err
+			return nil, spawnJournalOpenError{err: err}
 		}
 		client.spawnJournal = journal
 	}
