@@ -123,12 +123,15 @@ type stallSafetyManager struct {
 	completedTasks  map[string]stallSafetyTaskVerdict
 	confirmPass     int
 	confirmRotation int
-	// gitRead runs the local git reads of a pushed-order check, and
+	// gitRead runs the local git reads of a handled-order check, and
 	// pushedGitTimeout bounds them; pushedLogged holds, per job, the order whose
-	// pushed-order INFO line was written (guarded by confirmMu).
+	// skip INFO line was written (guarded by confirmMu).
 	gitRead          func(context.Context, string, ...string) ([]byte, error)
 	pushedGitTimeout time.Duration
 	pushedLogged     map[string]time.Time
+	// relayNotice reads the pane's newest relay delivery for the blocked-notice
+	// rule (job_inactivity_blocked_notice.go).
+	relayNotice func(context.Context, HubActiveJob, string) (stallRelayNotice, error)
 }
 
 func (d *Daemon) initStallSafety() error {
@@ -219,6 +222,7 @@ func newStallSafetyManager(q *quotaStopManager, _ *idleWakeManager, limit time.D
 		}
 		return last, nil
 	}
+	m.relayNotice = relayNoticeReader(q)
 	m.oldJobs = q.oldJobsByPane
 	m.completedJob = func(ctx context.Context, pane string) (HubActiveJob, bool, error) {
 		jobs, err := hubIndexFor(q.root).completedJobsByPane(ctx)
@@ -663,11 +667,15 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 				}
 			}
 		}
-		// A completed job whose author pushed since the order is left alone
-		// until the pushed-order limit; a recognised quota stop never waits.
-		if completedNewOrder && !quota && now.Before(orderAt.Add(stallPushedOrderLimit)) && m.pushedSinceOrder(ctx, agent.CWD, orderAt) {
-			m.logPushedOrderSkip(job.JobID, agent.PaneID, orderAt)
-			continue
+		// A completed job whose author already handled the order (it pushed since
+		// the order, or the order's notice names a commit it has moved past) is
+		// left alone until the pushed-order limit; a recognised quota stop never
+		// waits.
+		if completedNewOrder && !quota && now.Before(orderAt.Add(stallPushedOrderLimit)) {
+			if reason := m.handledOrderReason(ctx, job, agent, orderAt); reason != "" {
+				m.logOrderSkip(job.JobID, agent.PaneID, orderAt, reason)
+				continue
+			}
 		}
 		if completedNewOrder {
 			m.confirmMu.Lock()
