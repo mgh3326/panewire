@@ -282,7 +282,7 @@ hosts' own refusal codes give, and any other refusal is read from its text by
 | `role_no_candidate` (no profile passes), `NO_ELIGIBLE_HOST`, a bare `not_accepting` (the node's own acceptance) | `no_eligible_host` | self-clearing | a node connect |
 | a tried host's `not_accepting(on_battery)` (a listed laptop on battery) | `host_not_accepting(on_battery)` | needs person (connect power, or turn on its battery switch) | a battery switch turned on |
 | a tried host's `not_accepting(power_unknown)` (no power report for 3 min) | `host_not_accepting(power_unknown)` | needs person (check the node) | its next check |
-| a tried host's `not_accepting(override_off)` (the accepting override is off) | `host_not_accepting(override_off)` | needs person (turn the override on) | its next check |
+| a tried host's `not_accepting(override_off)` (the accepting override is off) | `host_not_accepting(override_off)` | self-clearing: off by a person's decision, looked at again at its next check (hk 10779) | its next check |
 | a tried host's `not_accepting(memory_pressure)` | `host_not_accepting(memory_pressure)` | self-clearing | its next check |
 | a tried host's `login_missing(<pool>)`: readiness dropped its only host for a missing login | `login_missing(<pool>)` | needs person (sign the pool's agent in) | its next check |
 | node quota readings unread and no candidate left | `quota_unread` | self-clearing | its timer only (earliest unread exclusion expiry, capped at the request's limit) |

@@ -51,9 +51,9 @@ identical.
 `parked` lists the spawn requests parked for a reason a person must clear
 (hk 7319, decision 554 A): the codes of [Parked](hub-spawn-operations.md#parked)
 whose class is `needs_person`. Self-clearing parks (quota, pool cap, host full,
-a back-off, a node down under ten minutes, a host's memory pressure) are never
-listed. `GET /v1/state` carries the same `parked` array and `parked_truncated`
-at its top level. Each entry:
+a back-off, a node down under ten minutes, a host's memory pressure, a host
+whose accepting override is off) are never listed. `GET /v1/state` carries the
+same `parked` array and `parked_truncated` at its top level. Each entry:
 
 ```json
 {"request_id":"6a3f…","job":"athk7274-aside-runner","task_id":7274,
@@ -77,7 +77,6 @@ to `true`. The codes that need a person, and what clears each:
 |---|---|
 | `host_not_accepting(on_battery)` | the laptop is on power, or its battery switch is on |
 | `host_not_accepting(power_unknown)` | the node reports its power source again (no report for 3 min) |
-| `host_not_accepting(override_off)` | the host's accepting override is turned on |
 | `login_missing(<pool>)` | the host's `<pool>` agent is signed in |
 | `node_disconnected` | the node is back (down 10 min or more) |
 | `branch_in_use` | the holding job frees the branch |

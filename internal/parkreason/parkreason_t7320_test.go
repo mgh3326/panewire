@@ -6,7 +6,6 @@ func TestNeedsPersonClearsVocabulary_t7320(t *testing.T) {
 	for _, code := range []string{
 		HostNotAcceptingCode(OnBattery),
 		HostNotAcceptingCode(PowerUnknown),
-		HostNotAcceptingCode(OverrideOff),
 		LoginMissingCode("claude"),
 		NodeDisconnected,
 		BranchInUse,

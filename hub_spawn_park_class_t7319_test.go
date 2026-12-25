@@ -173,7 +173,6 @@ func TestParkReasonNamesHostCauseAndLoginT7319(t *testing.T) {
 	}{
 		{"on battery", []fleet.PlacementCandidateRecord{{Host: "mac-work", Outcome: "skipped", Reason: "not_accepting(on_battery)"}}, "host_not_accepting(on_battery)", "mac-work"},
 		{"no power report", []fleet.PlacementCandidateRecord{{Host: "mac-work", Outcome: "skipped", Reason: "not_accepting(power_unknown)"}}, "host_not_accepting(power_unknown)", "mac-work"},
-		{"override off", []fleet.PlacementCandidateRecord{{Host: "mac-work", Outcome: "skipped", Reason: "not_accepting(override_off)"}}, "host_not_accepting(override_off)", "mac-work"},
 		{"memory pressure", []fleet.PlacementCandidateRecord{{Host: "mac-work", Outcome: "skipped", Reason: "not_accepting(memory_pressure)"}}, "host_not_accepting(memory_pressure)", ""},
 		{"bare refusal clears itself", []fleet.PlacementCandidateRecord{{Host: "mac-work", Outcome: "skipped", Reason: "not_accepting"}}, spawnParkNoEligibleHost, ""},
 		{"login missing names the pool", []fleet.PlacementCandidateRecord{{Host: "mac-work", Outcome: "skipped", Reason: "login_missing(claude)"}}, "login_missing(claude)", "mac-work"},

@@ -290,7 +290,10 @@ candidates:
 						continue
 					}
 				}
-				if named[i] == "" {
+				// Inside one row a code that needs a person replaces a kept code
+				// that clears itself: an off host tried before a laptop on battery
+				// must not hide the battery (hk 10779). Otherwise the first code stays.
+				if named[i] == "" || (parkreason.ClassOf(mapped, 0) == parkreason.NeedsPerson && parkreason.ClassOf(named[i], 0) != parkreason.NeedsPerson) {
 					named[i] = mapped
 				}
 				continue candidates
