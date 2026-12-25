@@ -62,6 +62,7 @@ type HubClientConfig struct {
 	Dial                  HubDial
 	Wait                  HubWait
 	Warn                  func(string)
+	Info                  func(string)
 	// SpawnConfigPath is the local, operator-provisioned job.spawn policy.
 	// It is injectable so tests never consult a user's real configuration.
 	SpawnConfigPath     string
@@ -156,6 +157,7 @@ type HubClient struct {
 	dial                  HubDial
 	wait                  HubWait
 	warn                  func(string)
+	info                  func(string)
 	rearmStart            func(string) error
 	unparsedMu            sync.Mutex
 	unparsedWarnedAt      time.Time
@@ -353,14 +355,17 @@ type HubClient struct {
 	artifacts            map[string]*nodeArtifact
 	hostSignalsCollector func(context.Context) *HubHostSignals // fixture seam; nil collects
 	// The node's capability probes (capability_probe.go): probeMu guards the
-	// latest pass's reports; probeConfig, probeRun and probeTicks are fixture
-	// seams (nil reads [local.capability_probes], runs /bin/sh, and ticks every
-	// capabilityProbeEvery).
-	probeMu      sync.Mutex
-	probeReports []HubCapabilityProbe
-	probeConfig  func() map[string]string
-	probeRun     capabilityProbeRunner
-	probeTicks   <-chan time.Time
+	// reports the heartbeat sends; probeStates is each capability's state, kept by
+	// the probe goroutine alone. probeConfig, probeRun, probeTicks and
+	// probeStreakTicks are fixture seams (nil reads [local.capability_probes], runs
+	// /bin/sh, and ticks every capabilityProbeEvery and capabilityProbeStreakEvery).
+	probeMu          sync.Mutex
+	probeReports     []HubCapabilityProbe
+	probeStates      map[string]*capabilityProbeState
+	probeConfig      func() map[string]string
+	probeRun         capabilityProbeRunner
+	probeTicks       <-chan time.Time
+	probeStreakTicks <-chan time.Time
 	// userIdleSwitch and userIdleProbe are the host_activity seams: nil reads the
 	// node's [local] report_user_idle and runs the platform probe. The warn
 	// throttle is userIdleWarnedAt (host_activity.go).
@@ -485,7 +490,7 @@ func NewHubClient(config HubClientConfig) (*HubClient, error) {
 		relayControl:    newClientRelayControlState(config),
 		checks:          cloneHubChecks(config.Checks), execute: config.Execute,
 		pingInterval: config.PingInterval, initialBackoff: config.InitialBackoff, maxBackoff: config.MaxBackoff, preferRetry: config.PreferRetry, version: config.Version,
-		dial: config.Dial, wait: config.Wait, warn: config.Warn, relayInject: config.relayInject, relayCommand: config.relayCommand, hostLoadCollector: config.hostLoadCollector, hostMemoryCollector: config.hostMemoryCollector, sessionCollector: config.sessionCollector, events: make(chan hubClientEvent, 64), completedJobs: make(map[string]uint64), completedReports: make(map[string]struct{}), assignedJobs: make(map[string]uint64),
+		dial: config.Dial, wait: config.Wait, warn: config.Warn, info: config.Info, relayInject: config.relayInject, relayCommand: config.relayCommand, hostLoadCollector: config.hostLoadCollector, hostMemoryCollector: config.hostMemoryCollector, sessionCollector: config.sessionCollector, events: make(chan hubClientEvent, 64), completedJobs: make(map[string]uint64), completedReports: make(map[string]struct{}), assignedJobs: make(map[string]uint64),
 		jobSessions: make(map[string]sessionCacheEntry),
 	}
 	client.initArtifacts(fleet.LocalArtifactInstalls())
@@ -3348,6 +3353,13 @@ func (client *HubClient) EnqueueIdleWakeRouteRequest(request idleWakeRouteReques
 func (client *HubClient) warnMessage(message string) {
 	if client.warn != nil {
 		client.warn(message)
+	}
+}
+
+// infoMessage is warnMessage's INFO twin: a fixture without an info sink is silent.
+func (client *HubClient) infoMessage(message string) {
+	if client.info != nil {
+		client.info(message)
 	}
 }
 
