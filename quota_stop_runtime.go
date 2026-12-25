@@ -554,7 +554,14 @@ const quotaRetryDelay = 30 * time.Second
 // failed job scan before it is handed over.
 const quotaResumeScanGrace = 5 * time.Minute
 
-// pendingQuotaFromCandidate starts a query at the candidate. It finds the pane
+// pendingQuotaFromPane starts the ordered scan at the panes. CROSS JOIN keeps
+// idle_wake_panes as the outer table, so the scan visits only the few panes
+// that are idle or done and finds each one's candidates by the primary key
+// (pane_id, state_change_seq), not by every candidate ever kept.
+const pendingQuotaFromPane = ` FROM idle_wake_panes p CROSS JOIN idle_wake_candidates c
+ON p.pane_id=c.pane_id AND p.episode_seq=c.state_change_seq`
+
+// pendingQuotaFromCandidate starts a lookup at the candidate. It finds the pane
 // by its primary key, so a lookup by event_id stays on the unique index.
 const pendingQuotaFromCandidate = ` FROM idle_wake_candidates c
 JOIN idle_wake_panes p ON p.pane_id=c.pane_id AND p.episode_seq=c.state_change_seq`
@@ -572,7 +579,7 @@ AND NOT EXISTS (SELECT 1 FROM quota_stop_decisions d WHERE d.event_id=c.event_id
 const confirmedQuotaPane = ` AND p.upstream_state_local_seq=p.state_change_seq`
 
 // pendingQuotaWakeIDsSQL is the ordered scan's list query.
-const pendingQuotaWakeIDsSQL = `SELECT c.event_id` + pendingQuotaFromCandidate + pendingQuotaWake + ` ORDER BY c.settled_at,c.pane_id,c.state_change_seq`
+const pendingQuotaWakeIDsSQL = `SELECT c.event_id` + pendingQuotaFromPane + pendingQuotaWake + ` ORDER BY c.settled_at,c.pane_id,c.state_change_seq`
 
 // pendingQuotaWakeOneSQL reads one wake by its event_id (one placeholder).
 const pendingQuotaWakeOneSQL = `SELECT c.pane_id,p.state_change_seq,c.workspace_id,c.label,p.agent_status,c.changed_at,c.due_at,c.settled_at,c.event_id,c.owner_lane,c.text,c.job_id` + pendingQuotaFromCandidate + pendingQuotaWake + confirmedQuotaPane + ` AND c.event_id=?`
