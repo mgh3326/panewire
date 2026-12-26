@@ -120,6 +120,14 @@ func Pct(v float64) *float64 {
 	return &v
 }
 
+// Validated is p when it is a measured percentage in 0..100, or nil.
+func Validated(p *float64) *float64 {
+	if !ValidPct(p) {
+		return nil
+	}
+	return p
+}
+
 // ParseFinite parses a decimal number and refuses NaN and ±Inf.
 func ParseFinite(s string) (float64, bool) {
 	n, err := strconv.ParseFloat(s, 64)

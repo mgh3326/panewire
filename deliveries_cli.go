@@ -126,7 +126,7 @@ func listDeliveries(ctx context.Context, store *Store, to string, limit int, std
 			uptake = d.UptakeMode + ":" + d.UptakeResult
 		}
 		fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", shortDeliveryID(d.DeliveryID), formatDeliveryMS(d.RequestedAtMS), d.Sender, d.TargetInput, d.ResolvedPaneID,
-			dash(d.SubmissionResult), dash(d.SubmissionEvidence), dash(uptake), dash(d.ErrorCode))
+			orDash(d.SubmissionResult), orDash(d.SubmissionEvidence), orDash(uptake), orDash(d.ErrorCode))
 	}
 	return ExitOK
 }
@@ -192,11 +192,4 @@ func formatDeliveryMS(ms int64) string {
 		return "-"
 	}
 	return time.UnixMilli(ms).UTC().Format(time.RFC3339Nano)
-}
-
-func dash(s string) string {
-	if s == "" {
-		return "-"
-	}
-	return s
 }

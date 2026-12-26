@@ -235,7 +235,7 @@ func (w apiWindow) bucket(scope quota.Scope, now time.Time) quota.Bucket {
 	case w.ResetAfter > 0:
 		reset = now.Add(time.Duration(w.ResetAfter) * time.Second).UTC().Format(time.RFC3339Nano)
 	}
-	return quota.Bucket{Window: windowLabel(w.Seconds), UsedPct: validated(w.Used), ResetsAt: reset, Scope: scope}
+	return quota.Bucket{Window: windowLabel(w.Seconds), UsedPct: quota.Validated(w.Used), ResetsAt: reset, Scope: scope}
 }
 
 // windowLabel names a window by its length: >=28d is 30d, >=6d 7d, >=20h 1d,
@@ -268,7 +268,7 @@ func parseAPI(o *quota.Observation, raw map[string]json.RawMessage, header http.
 	for i, w := range []*apiWindow{limit.Primary, limit.Secondary} {
 		if w != nil {
 			b := w.bucket(quota.Scope{Kind: quota.ScopeAccount}, now)
-			if pct := validated(headerFloat(header, headerNames[i])); pct != nil {
+			if pct := quota.Validated(headerFloat(header, headerNames[i])); pct != nil {
 				b.UsedPct = pct
 			}
 			o.Buckets = append(o.Buckets, b)
@@ -304,13 +304,6 @@ func parseAPI(o *quota.Observation, raw map[string]json.RawMessage, header http.
 			o.Buckets = append(o.Buckets, quota.Bucket{Window: "credit", UsedPct: quota.Pct(used), Scope: quota.Scope{Kind: quota.ScopeAccount}})
 		}
 	}
-}
-
-func validated(p *float64) *float64 {
-	if !quota.ValidPct(p) {
-		return nil
-	}
-	return p
 }
 
 // headerFloat parses a numeric response header; absent or unparsable is nil.

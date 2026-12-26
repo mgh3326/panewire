@@ -305,7 +305,7 @@ func parseAPI(raw map[string]json.RawMessage) []quota.Bucket {
 			ResetsAt    string   `json:"resets_at"`
 		}
 		if json.Unmarshal(raw[axis.key], &w) == nil {
-			buckets = append(buckets, quota.AccountBucket(axis.window, validated(w.Utilization), w.ResetsAt))
+			buckets = append(buckets, quota.AccountBucket(axis.window, quota.Validated(w.Utilization), w.ResetsAt))
 		}
 	}
 	var limits []struct {
@@ -320,7 +320,7 @@ func parseAPI(raw map[string]json.RawMessage) []quota.Bucket {
 	_ = json.Unmarshal(raw["limits"], &limits)
 	for _, w := range limits {
 		if w.Scope.Model.DisplayName != "" {
-			buckets = append(buckets, modelBucket(w.Scope.Model.DisplayName, "7d", validated(w.Utilization), w.ResetsAt))
+			buckets = append(buckets, modelBucket(w.Scope.Model.DisplayName, "7d", quota.Validated(w.Utilization), w.ResetsAt))
 		}
 	}
 	return buckets
@@ -328,13 +328,6 @@ func parseAPI(raw map[string]json.RawMessage) []quota.Bucket {
 
 func modelBucket(name, window string, used *float64, reset string) quota.Bucket {
 	return quota.Bucket{Window: window, UsedPct: used, ResetsAt: reset, Scope: quota.Scope{Kind: quota.ScopeModel, Name: name}}
-}
-
-func validated(p *float64) *float64 {
-	if !quota.ValidPct(p) {
-		return nil
-	}
-	return p
 }
 
 // readObject reads a JSON object file; anything unreadable is an empty object.

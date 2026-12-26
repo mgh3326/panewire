@@ -33,11 +33,20 @@ leave the old code for a cleanup PR rather than copying its pattern.
 | All output of a child process: stdout and stderr go to unlinked files, so a starved parent loses none | `cmdoutput.Run` | `internal/cmdoutput` |
 | UTF-8-safe cut | `textbound.PrefixWithin` / `SuffixWithin` / `RunePrefix` (root: `utf8PrefixWithin`, `utf8SuffixWithin`) | `internal/textbound` |
 | Bound text for a wire/record/display contract | the named variant | `text_bounds.go` |
-| Mode-0600 env/credential file | `loadMode0600Env` | `env_file.go` |
+| ASCII control byte in a name, origin or glob | `textbound.HasControlByte` | `internal/textbound` |
+| Mode-0600 env/credential file | `envfile.Load` (root: `loadMode0600Env`) | `internal/envfile` |
+| Wait that a context can end | `ctxwait.Sleep` | `internal/ctxwait` |
+| Sentry `BeforeSend` scrub | `sentrybound.ScrubEvent` | `internal/sentrybound` |
+| Quota bucket, percentage and decoded-JSON helpers | `quota.AccountBucket`, `quota.Validated`, `quota.JSONNumber`, … | `internal/quota` |
 | CLI exit status | the `Exit*` constants (`internal/arbiter` keeps its own frozen set) | `wait.go` |
 | A test run's temp state dir: name, sweep stale ones, remove read-only trees | `teststate.StatePrefix` / `SweepStale` / `RemoveAll` | `internal/teststate` |
 | Pin the go toolchain env before a `TestMain` moves HOME or `XDG_CACHE_HOME` | `teststate.PinGoToolchainEnv` | `internal/teststate` |
 
+- `conventions_test.go` fails on what a syntax tree can decide: a direct
+  `os.WriteFile` of a persisted file, a hand-written `[]rune(s)[:n]`, two
+  functions with the same signature and body, and a `Cleanup` that waits on
+  `t.Context()`. Fix the code; add a `directWriteAllowed` entry only for a
+  throwaway file. The other rules here are for review.
 - Never slice a string with `s[:n]` or `[]rune(s)[:n]` inline where `n` can
   cut text; use the `textbound` cuts. The truncation variants in
   `text_bounds.go` are wire/record contracts — reuse the one whose contract

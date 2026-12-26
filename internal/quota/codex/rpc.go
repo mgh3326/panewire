@@ -143,7 +143,7 @@ func (w rpcWindow) bucket(scope quota.Scope) quota.Bucket {
 	if w.ResetsAt > 0 {
 		reset = time.Unix(int64(w.ResetsAt), 0).UTC().Format(time.RFC3339Nano)
 	}
-	return quota.Bucket{Window: windowLabel(w.Mins * 60), UsedPct: validated(w.UsedPct), ResetsAt: reset, Scope: scope}
+	return quota.Bucket{Window: windowLabel(w.Mins * 60), UsedPct: quota.Validated(w.UsedPct), ResetsAt: reset, Scope: scope}
 }
 
 // limitName trims the codex prefix from a per-limit name: "codex_x" becomes
