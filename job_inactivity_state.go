@@ -35,6 +35,9 @@ func newStallSafetyState(store *Store) (*stallSafetyState, error) {
 	if err := migrateStallExaminationWatermarks(store.db); err != nil {
 		return nil, err
 	}
+	if err := ensureStallAccountLookTable(store.db); err != nil {
+		return nil, err
+	}
 	return &stallSafetyState{store: store}, nil
 }
 
@@ -170,10 +173,16 @@ func (s *stallSafetyState) observeFrom(ctx context.Context, job, pane, attempt s
 	return examined == 0 && now.After(time.UnixMilli(since).Add(limit)), nil
 }
 
+// markWorking ends the pane's episodes on a confirmed working event, so the
+// next idle stretch starts a new episode. It also drops the account look: a
+// look that outlived a brief working spell would hide the new episode's notice.
 func (s *stallSafetyState) markWorking(ctx context.Context, pane string) error {
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
-	_, err := s.store.db.ExecContext(ctx, `DELETE FROM stall_safety_episodes WHERE pane=?`, pane)
+	if _, err := s.store.db.ExecContext(ctx, `DELETE FROM stall_safety_episodes WHERE pane=?`, pane); err != nil {
+		return err
+	}
+	_, err := s.store.db.ExecContext(ctx, `DELETE FROM stall_account_looks WHERE pane=?`, pane)
 	return err
 }
 

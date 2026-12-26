@@ -63,7 +63,14 @@ func stallExaminationExcerpt(value string) string { return utf8SuffixWithin(valu
 // lane: the job, pane, owner lane, idle minutes and examination key (hk
 // stall-examination/<key>), then the end of the visible screen.
 func stallDesignText(job, pane, owner string, idleMinutes int, key, screen string) string {
-	prefix := "[stall] job " + job + " pane " + pane + " owner " + owner + " idle " + strconv.Itoa(idleMinutes) + " min examination stall-examination/" + key + ": "
+	return stallDesignTextCaused("", job, pane, owner, idleMinutes, key, screen)
+}
+
+// stallDesignTextCaused is stallDesignText with a cause in front when the
+// examined screen shows the account choice (job_inactivity_account_prompt.go).
+// The cause shares the bound with the rest of the text.
+func stallDesignTextCaused(cause, job, pane, owner string, idleMinutes int, key, screen string) string {
+	prefix := cause + "[stall] job " + job + " pane " + pane + " owner " + owner + " idle " + strconv.Itoa(idleMinutes) + " min examination stall-examination/" + key + ": "
 	screen = strings.Map(func(r rune) rune {
 		if r <= 0x1f || (r >= 0x7f && r <= 0x9f) {
 			return ' '
