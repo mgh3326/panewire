@@ -72,7 +72,10 @@ the at-end pass and every dry run send nothing.
 condition, so nothing is sent from a directory that is young, watched,
 protected, live, not a job, or whose job has not ended, nor from one kept as
 `report-path-unreadable`. Evidence does not decide whether a file is sent: the
-evidence gate runs after the upload and still keeps the directory.
+evidence gate runs after the upload and still keeps the directory. The
+directory is judged once more, with a fresh pane list, right before its files
+are read, and each send first looks at the directory again: one that changed
+since (a job respawned in it writes there) sends nothing more in this pass.
 
 **What is sent**, each file by its exact bytes:
 
@@ -98,8 +101,8 @@ stop the others.
 
 **Draft receipt.** A top-level `report.draft.md` of a job with `events/` that no
 `job.completed` announced also needs `job.report_published` (`archived: true`).
-The pass writes it under the job's operation lock, after a re-check that the
-gate still reaches the artifacts, the draft holds the same bytes and hk holds
+The pass writes it, after the directory's last send, under the job's operation
+lock and after a re-check that the gate still reaches the artifacts, the draft holds the same bytes and hk holds
 them. It does not restart the quiet period. A draft that hk already holds gets
 the receipt with no second upload. An announced draft needs none, and no other
 file gets one: hk's document is the proof. A hub-side or submitter-side
@@ -107,7 +110,8 @@ directory and a leftover never gain an event from the upload.
 
 **Refusals and limits.** A 4xx answer to an upload, other than 408 and 429, is
 hk refusing the content (the secret guard, the document size bound of 512 KiB
-for a result file). The path and sha256 are remembered while the process lives
+for a result file). A 401 or 403 on the upload counts too, so a credential that
+reads but cannot write is remembered until the node restarts. The path and sha256 are remembered while the process lives
 and are not sent again, the directory is listed as `report-refused` (for a
 result file too), and one WARN names the job, the file name and the status,
 never the content or hk's message. A changed file is new bytes and is sent. Any

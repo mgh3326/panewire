@@ -473,6 +473,79 @@ func TestJobDirArchiveDoesNotReadThroughASwappedDir_10971(t *testing.T) {
 	}
 }
 
+// A pane that appeared after the scan listed panes: nothing of its job is sent,
+// though the scan's list, taken for an earlier dir, does not name it.
+func TestJobDirArchiveListsPanesAfreshBeforeSending_10971(t *testing.T) {
+	r := newTTLRig(t)
+	first, second := []byte("first job's draft\n"), []byte("second job's draft\n")
+	for id, body := range map[string][]byte{"j1": first, "j2": second} {
+		r.seedJob(id)
+		r.write(id, "report.draft.md", body)
+		r.age(id)
+	}
+	onPut(r.hk, sha(first), func(hkRequest) (int, string, bool) {
+		r.panes = `{"result":{"panes":[{"pane_id":"w:j2","tab_id":"w:t1","label":"j2"}]}}`
+		return 0, "", false
+	})
+	out := r.run(archivePass())
+	wantDelete(t, r, out, "j1", "confirmed")
+	wantKeep(t, r, out, "j2", "pane-live")
+	if got := putsTo(t, r.hk, reportDocumentKey("j2", sha(second))); got != 0 {
+		t.Fatalf("puts of the live job's draft = %d, want none", got)
+	}
+}
+
+// A dir that changes while an earlier file is being sent sends nothing more.
+func TestJobDirArchiveStopsSendingWhenTheDirChanges_10971(t *testing.T) {
+	first := []byte("round one\n")
+	cases := map[string]func(r *ttlRig){
+		"job respawned": func(r *ttlRig) {
+			putEvent(r.t, r.a, "j1", "job.spawned", map[string]any{"pane_id": "w:new", "tab_id": "w:t1", "herdr_session": "default", "label": "j1"})
+			r.write("j1", "findings.json", []byte(`{"findings":["half`))
+		},
+		"a later report rewritten": func(r *ttlRig) {
+			r.write("j1", "report-r2.md", []byte("round two, being rewritten\n"))
+		},
+	}
+	for name, change := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newTTLRig(t)
+			r.seedJob("j1")
+			r.write("j1", "report-r1.md", first)
+			r.write("j1", "report-r2.md", []byte("round two\n"))
+			r.write("j1", "findings.json", []byte(`{"findings":[]}`))
+			r.age("j1")
+			onPut(r.hk, sha(first), func(hkRequest) (int, string, bool) {
+				change(r)
+				return 0, "", false
+			})
+			out := r.run(archivePass())
+			if !r.exists("j1") {
+				t.Fatalf("a dir that changed during the step was deleted\n%s", out)
+			}
+			if got := puts(r.hk); got != 1 {
+				t.Fatalf("puts = %d, want only the one in hand: %v", got, putKeys(t, r.hk))
+			}
+		})
+	}
+}
+
+// The reader refuses a symlink anywhere in the path, not only as the file.
+func TestJobDirArchiveReaderRefusesASymlinkedParent_10971(t *testing.T) {
+	r := newTTLRig(t)
+	body := []byte("behind a link\n")
+	r.write("real", "report.md", body)
+	if err := os.Symlink(r.dir("real"), r.dir("link")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readArchiveDraft(filepath.Join(r.dir("real"), "report.md"), sha(body)); err != nil {
+		t.Fatalf("plain path refused: %v", err)
+	}
+	if _, err := readArchiveDraft(filepath.Join(r.dir("link"), "report.md"), sha(body)); err == nil {
+		t.Fatal("a file read through a symlinked directory")
+	}
+}
+
 // The locked re-check before a delete reads the bytes again.
 func TestJobDirArchiveRecheckReadsTheBytesAgain_10971(t *testing.T) {
 	for _, name := range []string{"report-r1.md", "findings.json"} {
