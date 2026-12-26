@@ -218,7 +218,7 @@ func recordCrashSends(dir string, now time.Time, n int) error {
 }
 
 func writeCrashSendLog(dir string, kept []string) error {
-	return os.WriteFile(filepath.Join(dir, "sent"), []byte(strings.Join(kept, "\n")+"\n"), 0o600)
+	return replaceFileAtomically(filepath.Join(dir, "sent"), ".sent-*", []byte(strings.Join(kept, "\n")+"\n"), 0o600)
 }
 
 // uploadCrashReports sends one Sentry event per crash file and deletes a file

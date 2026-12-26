@@ -423,7 +423,7 @@ func (q *quotaStopManager) loadPolicy(ctx context.Context, now time.Time) (quota
 				q.policy = p
 				q.policyOK = true
 				_ = os.MkdirAll(q.root, 0700)
-				_ = os.WriteFile(cache, []byte(doc.Body), 0600)
+				_ = replaceFileAtomically(cache, ".quota-stop-policy-cache-*", []byte(doc.Body), 0600)
 				return p, true
 			}
 		}

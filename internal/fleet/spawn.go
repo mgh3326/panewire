@@ -19,6 +19,7 @@ import (
 	"github.com/mgh3326/handoffkeep/client"
 
 	"github.com/mgh3326/panewire/internal/arbiter"
+	"github.com/mgh3326/panewire/internal/durable"
 	"github.com/mgh3326/panewire/internal/jobowner"
 )
 
@@ -2160,7 +2161,7 @@ func (a *App) writeDeliveredBrief(job, payload string) (string, error) {
 		return "", e
 	}
 	path := filepath.Join(dir, "brief-delivered.md")
-	if e := os.WriteFile(path, []byte(payload), 0600); e != nil {
+	if e := durable.ReplaceFileAtomically(path, ".brief-delivered-*", []byte(payload), 0600); e != nil {
 		return "", e
 	}
 	sum := sha256.Sum256([]byte(payload))
