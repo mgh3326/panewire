@@ -2527,6 +2527,15 @@ for ownership and distribution.
 Legacy periodic prune environment switches are not read. Panewire never
 silently enables automatic pruning.
 
+## Hub CI runner seats
+
+`panewire hub --ci-runner-seats FILE` names a JSON file of self-hosted CI runner
+seats that the hub decides once a minute, dry run only: it writes no label and
+makes no GitHub call. Without the flag, or with an empty value, the feature is
+off. The file is read at start, and a refused one logs one ERROR and leaves the
+feature off. The settings, the rule and the record are in
+[runner-seats.md](runner-seats.md).
+
 ## Delivery policy relay keys
 
 The hub's delivery policy (`--delivery-policy`, `PANEWIRE_DELIVERY_POLICY`,
