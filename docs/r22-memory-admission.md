@@ -22,6 +22,7 @@ omitted when unavailable; neither reports an invented zero.
 | `free_pct` | number or null | free-memory percentage was unavailable | Darwin: `memory_pressure`, then `vm_stat`; Linux: `/proc/meminfo` |
 | `compressed_mb` | number or null | compressor measurement was unavailable | Darwin: compressor pages from `memory_pressure` or `vm_stat`; Linux: null because it has no macOS-compressor equivalent |
 | `swap_used_mb` | number or null | swap-use measurement was unavailable | Darwin: `sysctl -n vm.swapusage`; Linux: `/proc/meminfo` |
+| `swap_total_mb` | number, optional | not a `null` field: the field is omitted when the swap total was unreadable, and `null` is refused. A host with no swap reports `0` | Darwin: `total` on the same `sysctl -n vm.swapusage` line as `swap_used_mb`; Linux: `SwapTotal` in the same `/proc/meminfo` read (hk 10941) |
 | `psi_some_avg10` | number or null | pressure-stall metric is unavailable | Linux: `/proc/pressure/memory`; null on Darwin and on Linux systems without PSI |
 | `swap_in_per_s` | number or null | no sample interval or swap-in counter is unavailable | Linux: delta of `/proc/vmstat` `pswpin` pages; Darwin: delta of `Swapins` pages from `vm_stat` |
 | `pressure` | number or null | pressure signal is unavailable | Linux: PSI `some avg10` percent; Darwin: `kern.memorystatus_vm_pressure_level` normalized from kernel levels 1/2/4 to 0 normal, 1 warn, 2 critical |
@@ -30,6 +31,16 @@ omitted when unavailable; neither reports an invented zero.
 The hub rejects a present `host_memory` object with an unknown `source`, an
 out-of-range `free_pct`, a negative non-null measurement, or NaN/Infinity.
 An absent `host_memory` remains valid for older nodes.
+
+`swap_total_mb` (hk 10941) is the swap capacity in MB, read in the same call as
+`swap_used_mb`. A node sends it only to a hub that lists
+`host_memory_swap_total` in `hub.features` (`hubFeatureHostMemorySwapTotal`),
+because the heartbeat is a closed payload and an older hub refuses an unknown
+name; hub and nodes deploy in either order. The hub accepts an absent field and
+a finite number of 0 or more. It refuses a `null`, a non-number, a negative
+value, and a total below a present `swap_used_mb`. `GET /v1/nodes` shows
+`memory.swap_total_mb` for a node that reports it and omits the key otherwise.
+No placement score, exclusion or threshold reads it.
 
 ## Admission thresholds
 

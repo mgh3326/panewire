@@ -2278,9 +2278,14 @@ func decodeHubHeartbeatPayload(payload []byte) (hubHeartbeatPayload, bool) {
 			}
 		}
 		for name := range memoryFields {
-			if name != "free_pct" && name != "compressed_mb" && name != "swap_used_mb" && name != "psi_some_avg10" && name != "source" && name != "swap_in_per_s" && name != "swap_out_per_s" && name != "pressure" {
+			if name != "free_pct" && name != "compressed_mb" && name != "swap_used_mb" && name != "swap_total_mb" && name != "psi_some_avg10" && name != "source" && name != "swap_in_per_s" && name != "swap_out_per_s" && name != "pressure" {
 				return hubHeartbeatPayload{}, false
 			}
+		}
+		// swap_total_mb is optional (absent: not reported), but null must never
+		// read as a zero total, so it is refused rather than left nil.
+		if rawTotal, exists := memoryFields["swap_total_mb"]; exists && isJSONNull(rawTotal) {
+			return hubHeartbeatPayload{}, false
 		}
 		var memory HubHostMemory
 		if json.Unmarshal(rawMemory, &memory) != nil || !memory.valid() {

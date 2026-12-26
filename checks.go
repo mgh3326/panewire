@@ -60,6 +60,12 @@ func cloneHubHostLoad(load *HubHostLoad) *HubHostLoad {
 	return &copy
 }
 
+// hubFeatureHostMemorySwapTotal is listed in hub.features by a hub that reads
+// the heartbeat's host_memory.swap_total_mb (hk 10941). The heartbeat is a
+// closed payload, so a node sends the field only to a hub that advertised it,
+// as with hubFeatureHostDisk (host_disk.go).
+const hubFeatureHostMemorySwapTotal = "host_memory_swap_total"
+
 // HubHostMemory is bounded memory telemetry used by placement admission. It
 // intentionally contains measurements, never command output. A nil numeric
 // value means that individual signal could not be measured.
@@ -67,6 +73,10 @@ type HubHostMemory struct {
 	FreePct      *float64 `json:"free_pct"`
 	CompressedMB *float64 `json:"compressed_mb"`
 	SwapUsedMB   *float64 `json:"swap_used_mb"`
+	// SwapTotalMB is the host's swap capacity, read in the same call as
+	// SwapUsedMB. It is sent only to a hub that advertised
+	// hubFeatureHostMemorySwapTotal. Nil means not reported, never zero.
+	SwapTotalMB  *float64 `json:"swap_total_mb,omitempty"`
 	PSISomeAvg10 *float64 `json:"psi_some_avg10"`
 	SwapInPerS   *float64 `json:"swap_in_per_s,omitempty"`
 	// SwapOutPerS is sent only to a hub that advertised hubFeatureHostActivity
@@ -87,10 +97,19 @@ func (memory HubHostMemory) valid() bool {
 	return validOptionalMemoryFloat(memory.FreePct, 0, 100) &&
 		validOptionalMemoryFloat(memory.CompressedMB, 0, math.Inf(1)) &&
 		validOptionalMemoryFloat(memory.SwapUsedMB, 0, math.Inf(1)) &&
+		validOptionalMemoryFloat(memory.SwapTotalMB, 0, math.Inf(1)) &&
+		(memory.SwapTotalMB == nil || memory.SwapUsedMB == nil || *memory.SwapUsedMB <= *memory.SwapTotalMB) &&
 		validOptionalMemoryFloat(memory.PSISomeAvg10, 0, 100) &&
 		validOptionalMemoryFloat(memory.SwapInPerS, 0, math.Inf(1)) &&
 		validOptionalMemoryFloat(memory.SwapOutPerS, 0, math.Inf(1)) &&
 		validOptionalMemoryFloat(memory.Pressure, 0, pressureMax)
+}
+
+// swapTotalPeerAccepted is whether this connection's hub advertised
+// hubFeatureHostMemorySwapTotal.
+func (client *HubClient) swapTotalPeerAccepted() bool {
+	peer := client.signalsPeer.Load()
+	return peer != nil && peer.acceptsHostMemorySwapTotal.Load()
 }
 
 func validOptionalMemoryFloat(value *float64, minimum, maximum float64) bool {
@@ -105,6 +124,7 @@ func cloneHubHostMemory(memory *HubHostMemory) *HubHostMemory {
 	copy.FreePct = cloneMemoryFloat(memory.FreePct)
 	copy.CompressedMB = cloneMemoryFloat(memory.CompressedMB)
 	copy.SwapUsedMB = cloneMemoryFloat(memory.SwapUsedMB)
+	copy.SwapTotalMB = cloneMemoryFloat(memory.SwapTotalMB)
 	copy.PSISomeAvg10 = cloneMemoryFloat(memory.PSISomeAvg10)
 	copy.SwapInPerS = cloneMemoryFloat(memory.SwapInPerS)
 	copy.Pressure = cloneMemoryFloat(memory.Pressure)
@@ -119,6 +139,7 @@ func equalHubHostMemory(left, right *HubHostMemory) bool {
 		equalMemoryFloat(left.FreePct, right.FreePct) &&
 		equalMemoryFloat(left.CompressedMB, right.CompressedMB) &&
 		equalMemoryFloat(left.SwapUsedMB, right.SwapUsedMB) &&
+		equalMemoryFloat(left.SwapTotalMB, right.SwapTotalMB) &&
 		equalMemoryFloat(left.PSISomeAvg10, right.PSISomeAvg10) &&
 		equalMemoryFloat(left.SwapInPerS, right.SwapInPerS) &&
 		equalMemoryFloat(left.SwapOutPerS, right.SwapOutPerS) &&
@@ -416,6 +437,11 @@ func setDarwinMemorySwap(memory *HubHostMemory, swap []byte) {
 	if used, ok := parseDarwinSwapUsedMB(string(swap)); ok {
 		memory.SwapUsedMB = memoryFloat(used)
 	}
+	// A total below the used amount is a broken reading: it is dropped, so the
+	// node never sends a heartbeat the hub refuses (hub.go, valid()).
+	if total, ok := parseDarwinSwapTotalMB(string(swap)); ok && (memory.SwapUsedMB == nil || *memory.SwapUsedMB <= total) {
+		memory.SwapTotalMB = memoryFloat(total)
+	}
 }
 
 func collectLinuxHostMemory(read func(string) ([]byte, error)) (*HubHostMemory, error) {
@@ -580,6 +606,7 @@ func parseLinuxHostMemory(meminfo, psi string) (HubHostMemory, bool) {
 		}
 	}
 	if swapTotal, totalOK := values["SwapTotal"]; totalOK {
+		memory.SwapTotalMB = memoryFloat(swapTotal / 1024)
 		if swapFree, freeOK := values["SwapFree"]; freeOK && swapFree >= 0 && swapFree <= swapTotal {
 			memory.SwapUsedMB = memoryFloat((swapTotal - swapFree) / 1024)
 		}
@@ -626,27 +653,40 @@ func parsePositiveOrZeroFloat(value string) (float64, bool) {
 	return parsed, err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) && parsed >= 0
 }
 
-var darwinSwapUsageRE = regexp.MustCompile(`(?i)used\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMG])`)
+var (
+	darwinSwapUsageRE = regexp.MustCompile(`(?i)used\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMG])`)
+	darwinSwapTotalRE = regexp.MustCompile(`(?i)total\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMG])`)
+)
 
 func parseDarwinSwapUsedMB(swap string) (float64, bool) {
-	match := darwinSwapUsageRE.FindStringSubmatch(swap)
+	return parseDarwinSwapMB(swap, darwinSwapUsageRE)
+}
+
+// parseDarwinSwapTotalMB reads the swap capacity from the same vm.swapusage
+// line as the used amount; a "total = 0.00M" line is a host with no swap.
+func parseDarwinSwapTotalMB(swap string) (float64, bool) {
+	return parseDarwinSwapMB(swap, darwinSwapTotalRE)
+}
+
+func parseDarwinSwapMB(swap string, re *regexp.Regexp) (float64, bool) {
+	match := re.FindStringSubmatch(swap)
 	if len(match) != 3 {
 		return 0, false
 	}
-	used, err := strconv.ParseFloat(match[1], 64)
-	if err != nil || math.IsNaN(used) || math.IsInf(used, 0) || used < 0 {
+	amount, err := strconv.ParseFloat(match[1], 64)
+	if err != nil || math.IsNaN(amount) || math.IsInf(amount, 0) || amount < 0 {
 		return 0, false
 	}
 	switch strings.ToUpper(match[2]) {
 	case "K":
-		used /= 1024
+		amount /= 1024
 	case "M":
 	case "G":
-		used *= 1024
+		amount *= 1024
 	default:
 		return 0, false
 	}
-	return used, true
+	return amount, true
 }
 
 func parseLinuxMeminfo(meminfo string) map[string]float64 {
