@@ -476,13 +476,13 @@ func (a *App) jobDirOwners(dir, id string) []string {
 		}
 	}
 	marks := jobDirRecordMarks(dir)
-	if j, err := a.job(id); err == nil {
-		add(str(j.Receipt, "owner_lane"), j.Owner)
-	} else {
-		for _, ev := range marks.events {
-			add(str(ev.Payload, "owner_lane"))
-		}
+	j, err := a.job(id)
+	if err != nil {
+		// Even without a task or receipt, foldJob has folded the latest
+		// readable claim in ledger sequence order.
+		j, _ = foldJob(id, marks.events)
 	}
+	add(str(j.Receipt, "owner_lane"), j.Owner)
 	if _, s, err := readSubmissionSpawn(dir); err == nil {
 		add(s.Owner)
 	} else {

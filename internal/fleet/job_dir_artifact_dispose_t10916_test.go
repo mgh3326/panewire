@@ -1753,3 +1753,26 @@ func TestJobDirDisposePlanInspectsWatchLock(t *testing.T) {
 		t.Fatalf("apply exit=%d: %s", code, out)
 	}
 }
+
+func TestJobDirDisposeLatestReadableOwners(t *testing.T) {
+	for _, receipt := range []string{"other", "owner"} {
+		t.Run("receipt-"+receipt, func(t *testing.T) {
+			r := newTTLRig(t)
+			r.seedEvidence("j1", nil)
+			putEvent(t, r.a, "j1", "job.spawned", map[string]any{"owner_lane": "owner"})
+			putEvent(t, r.a, "j1", "job.reclaim", map[string]any{"owner_lane": "other"})
+			putEvent(t, r.a, "j1", "job.spawned", map[string]any{"owner_lane": receipt})
+			r.write("j1", "events/9999-job.note.json", []byte("{"))
+			r.age("j1")
+			wantRefused(t, r, "j1", "owner-mismatch", "--no-owner")
+			if receipt != "other" {
+				wantRefused(t, r, "j1", "owner-mismatch", "--lane", "other", "--no-owner")
+				return
+			}
+			_, id := r.planOf("j1", "--lane", "other")
+			if out, code := r.apply(id, "j1", "--lane", "other"); code != 0 || r.exists("j1") {
+				t.Fatalf("apply exit=%d: %s", code, out)
+			}
+		})
+	}
+}
