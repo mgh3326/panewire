@@ -51,18 +51,19 @@ func writeQuotaStatusTable(out io.Writer, now time.Time, host quotaStatusHost, c
 			}
 			rows = append(rows, row)
 		} else {
-			windows := make([]fleet.StatusWindow, 0, len(r.Buckets))
-			for _, b := range r.Buckets {
-				windows = append(windows, fleet.StatusWindow{Window: b.Window, UsedPct: b.UsedPct, ResetsAt: b.ResetsAt, Scope: b.Scope.Kind, Model: b.Scope.Name})
-			}
-			band = fleet.StatusBand(policy, r.Pool, classes[r.Pool], r.Stale, windows, now)
-			for _, b := range r.Buckets {
+			windows := r.statusWindows()
+			band = fleet.StatusBand(policy, r.Pool, classes[r.Pool], r.Stale, windows, now, r.AnnouncedReset.Standing())
+			announcedRow := fleet.AnnouncedResetWindow(windows)
+			for i, b := range r.Buckets {
 				row := quotaStatusRow{window: b.Window, used: "-", resets: "-"}
 				if b.UsedPct != nil {
 					row.used = fmt.Sprintf("%.1f%%", *b.UsedPct)
 				}
 				if reset, err := time.Parse(time.RFC3339Nano, b.ResetsAt); err == nil {
 					row.resets = quotaResetsIn(reset.Sub(now))
+				}
+				if a := r.AnnouncedReset; a != nil && i == announcedRow {
+					row.resets += " " + quotaAnnounced(a, now)
 				}
 				rows = append(rows, row)
 			}
@@ -75,6 +76,18 @@ func writeQuotaStatusTable(out io.Writer, now time.Time, host quotaStatusHost, c
 		}
 	}
 	_ = tw.Flush()
+}
+
+// quotaAnnounced names an announced reset beside the measured one.
+func quotaAnnounced(a *fleet.AnnouncedResetStatus, now time.Time) string {
+	at := a.At.UTC().Format("2006-01-02T15:04Z")
+	if a.Standing() == nil {
+		return fmt.Sprintf("(announced reset %s ended: %s)", at, a.Why)
+	}
+	if !now.Before(a.At) {
+		return fmt.Sprintf("(announced reset %s passed %s ago, not seen yet)", at, quotaResetsIn(now.Sub(a.At)))
+	}
+	return fmt.Sprintf("(announced reset %s, in %s)", at, quotaResetsIn(a.At.Sub(now)))
 }
 
 // quotaAge is how old a reading is, for people: "<1m" under a minute, then

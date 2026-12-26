@@ -94,7 +94,7 @@ func (a *App) quotaClient() (*hkQuota, error) {
 	if parsed.Scheme == "http" && !isLoopbackHost(parsed.Hostname()) && !(boolean(q, "allow_plaintext_tailnet", false) && isTailnetHost(parsed.Hostname())) {
 		return nil, fail(exitConfig, "shared quota cache requires HTTPS")
 	}
-	return &hkQuota{base: strings.TrimRight(u, "/"), token: creds.Token, cfID: creds.CFID, cfSecret: creds.CFSecret, now: a.Now, freshTTL: a.sharedFreshTTL}, nil
+	return &hkQuota{base: strings.TrimRight(u, "/"), token: creds.Token, cfID: creds.CFID, cfSecret: creds.CFSecret, now: a.Now, freshTTL: a.sharedFreshTTL, announced: a.announcedResetEntries}, nil
 }
 
 // hkQuota reads the shared quota cache and pacelever host presence from the
@@ -105,6 +105,9 @@ type hkQuota struct {
 	now                         func() time.Time
 	freshTTL                    func(pool string) time.Duration
 	client                      *http.Client
+	// announced reads the announced quota resets a reading is ranked with
+	// (announced_reset.go); nil reads none.
+	announced func(context.Context) []AnnouncedResetEntry
 }
 
 func (c *hkQuota) get(ctx context.Context, path string, out any) error {
@@ -298,7 +301,12 @@ func (c *hkQuota) sharedAccount(ctx context.Context, key string) (SharedAccount,
 		if age := c.now().Sub(acc.MeasuredAt); age >= -time.Minute && age <= ttl {
 			acc.Fresh = true
 		}
-		acc.Quota = withFree(accountPoolView(readableBuckets(accountPool(key), o.Buckets), c.now()), o.FreeBucket, c.now())
+		buckets := readableBuckets(accountPool(key), o.Buckets)
+		var early *AnnouncedResetRef
+		if c.announced != nil {
+			early = standingAnnouncedReset(c.announced(ctx), key, buckets, c.now())
+		}
+		acc.Quota = withFree(accountPoolView(buckets, c.now(), early), o.FreeBucket, c.now())
 		if acc.Quota != nil && o.Balance != nil {
 			balance := *o.Balance
 			acc.Quota.Balance = &balance
@@ -350,7 +358,7 @@ type accountBucket struct {
 	Model    string   `json:"model,omitempty"`
 }
 
-func accountPoolView(buckets []accountBucket, now time.Time) *PoolView {
+func accountPoolView(buckets []accountBucket, now time.Time, announced ...*AnnouncedResetRef) *PoolView {
 	if len(buckets) == 0 {
 		return nil
 	}
@@ -360,7 +368,7 @@ func accountPoolView(buckets []accountBucket, now time.Time) *PoolView {
 	}
 	// The account's own view: for a group-only reading its strictest group
 	// gates every rung that maps to no group (PoolView.forRung).
-	v := rankedPoolView(buckets, now, rankScope, "")
+	v := rankedPoolView(buckets, now, rankScope, "", announced...)
 	if v == nil || rankScope != "group" {
 		return v
 	}
@@ -421,7 +429,13 @@ func pct(v *float64) float64 {
 // still running.
 //
 // Only windows of a day or more rank a pool or group; shorter windows gate admission.
-func rankedPoolView(buckets []accountBucket, now time.Time, rankScope, group string) *PoolView {
+//
+// announced is a reset the provider announced that stands for this account
+// (standingAnnouncedReset). A window of a day or more that ends after it is
+// ranked as ending then, at least an hour from now, with its used share as its
+// projection: what is spent before the reset comes back. Blocking, ShortUsed, Windows and every other
+// window stay as measured.
+func rankedPoolView(buckets []accountBucket, now time.Time, rankScope, group string, announced ...*AnnouncedResetRef) *PoolView {
 	inView := func(b accountBucket) bool { return b.Scope == rankScope && (group == "" || b.Model == group) }
 	var rankLen time.Duration
 	for _, b := range buckets {
@@ -454,19 +468,28 @@ func rankedPoolView(buckets []accountBucket, now time.Time, rankScope, group str
 		if err == nil {
 			v.windowObserved = true
 		}
+		long := err == nil && w >= 24*time.Hour
+		reset, resetErr := time.Parse(time.RFC3339Nano, b.ResetsAt)
+		early := false
+		if len(announced) > 0 && announced[0] != nil && rankScope == "account" && long && resetErr == nil && reset.After(announced[0].At) {
+			early, reset, v.Announced = true, now.Add(max(announced[0].At.Sub(now), announcedResetMinAhead)), announced[0]
+		}
 		if err == nil && (v.Shortest == nil || w < v.Shortest.window) {
 			room := windowRoom{usedPct: *b.UsedPct, window: w}
-			if reset, perr := time.Parse(time.RFC3339Nano, b.ResetsAt); perr == nil {
+			if resetErr == nil {
 				h := reset.Sub(now).Hours()
 				room.resetHours = &h
 			}
 			v.Shortest = &room
 		}
-		long := err == nil && w >= 24*time.Hour
 		if err == nil && !long && (v.ShortUsed == nil || *b.UsedPct > *v.ShortUsed) {
 			v.ShortUsed = b.UsedPct
 		}
 		x := projectAtReset(b.UsedPct, b.Window, b.ResetsAt, now)
+		if early {
+			used := *b.UsedPct
+			x = &used
+		}
 		if x == nil {
 			continue
 		}
@@ -482,7 +505,6 @@ func rankedPoolView(buckets []accountBucket, now time.Time, rankScope, group str
 		if rankLen == 0 || err != nil || w != rankLen {
 			continue
 		}
-		reset, _ := time.Parse(time.RFC3339Nano, b.ResetsAt)
 		h := reset.Sub(now).Hours()
 		u := (100 - *x) / h
 		if v.Urgency == nil || u > *v.Urgency {

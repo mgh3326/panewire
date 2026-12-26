@@ -375,7 +375,9 @@ type selCand struct {
 	// past its freshness window, so a quota drop can name the evidence's age.
 	measuredAt time.Time
 	// windows are the account reading's windows as measured, for the plan.
-	windows     viewWindows
+	windows viewWindows
+	// announced is the announced quota reset the reading was ranked by.
+	announced   *AnnouncedResetRef
 	stale       bool
 	ignoreGrade bool
 	// headroom is the candidate's fit against the job's expected hours (the
@@ -1085,6 +1087,14 @@ func (a *App) selectFor(ctx context.Context, s Spawn, req selReq) (*selPlan, err
 		return nil, fail(exitConfig, "POLICY_UNAVAILABLE: %v", e)
 	}
 	p := &selPlan{policy: policy, order: slices.Clone(policy.Order), req: req, at: a.Now()}
+	// One read of the announced resets serves the whole selection. An
+	// unreadable document ranks as none does; the record says so.
+	ctx, unread := a.withAnnouncedResets(ctx)
+	defer func() {
+		if unread() {
+			p.degraded = append(p.degraded, announcedResetUnread)
+		}
+	}()
 	if admPolicy, err := loadAdmissionPolicy(os.Getenv, a.Home); err == nil {
 		p.admPolicy = admPolicy
 	}
@@ -1841,6 +1851,9 @@ func (p *selPlan) record() map[string]any {
 			}
 			row["headroom"] = headroom
 		}
+		if c.announced != nil {
+			row["announced_reset"] = c.announced.record()
+		}
 		if len(c.judgments) > 0 {
 			row["quota_gates"] = c.judgments
 		}
@@ -1899,6 +1912,10 @@ func (p *selPlan) record() map[string]any {
 		}
 		if c.usdUrgency != nil {
 			chosen["usd_urgency"] = *c.usdUrgency
+		}
+		if c.announced != nil {
+			chosen["announced_reset"] = c.announced.record()
+			why += c.announced.note()
 		}
 		chosen["why"] = why
 		rec["chosen"] = chosen

@@ -3,6 +3,7 @@
 `panewire quota`가 쿼터 인터페이스입니다. 판정, launch lookup, 측정은 panewire의 native 구현만 사용합니다.
 
 - `panewire quota status [--json]`은 측정 가능한 native 풀의 저장된 값을 읽습니다. 측정이나 게시를 실행하지 않습니다. 이 host가 presence를 게시하는 credit pool도 각각 한 줄로 보여 줍니다 ([Credit pool presence](#credit-pool-presence)). 텍스트 출력은 HOST, POOL, ACCOUNT, WINDOW, USED, RESETS IN, FRESHNESS, BAND 열을 가진 표로, pool과 window마다 한 행입니다. 기계용 출력은 `--json`(Status JSON v2)이며 텍스트 표와 독립입니다.
+- `panewire quota announced-reset set|list|clear`는 provider가 미리 공지한 쿼터 reset 시각을 기록합니다. 기록이 유효한 동안 선택은 그 시각으로 pool 순위를 매기며, admission은 바뀌지 않습니다 ([Announced quota reset](config.md#announced-quota-reset)).
 - `panewire quota refresh POOL`은 `claude`, `codex`, `commandcode`, `devin`, `agy`만 측정합니다. 다른 풀은 측정 소스가 없다는 이유와 함께 exit 5(`ExitConditionInvalid`)로 거부합니다.
 - `[quota].gate`, `[quota].launch`, `[quota].native_pools`, `PANEWIRE_QUOTA_BIN`은 폐기되었습니다. 설정 파일에 키가 있으면 migration 경고를 출력합니다. `gate`와 `launch`는 지정할 경우 `"native"`만 허용하며, `native_pools`는 무시됩니다. 환경 변수 `PANEWIRE_QUOTA_BIN`도 무시됩니다.
 - operator credit pools (`anthropic-api`, `openai-api`)의 수동 기록은 shared store에서 계속 읽습니다.
@@ -10,7 +11,7 @@
 
 ## Status JSON v2
 
-`status --json`은 `schema`가 `panewire.quota.status.v2`인 객체를 출력하며 `generated_at`과 `hosts`를 포함합니다. 각 host에는 `host`와 `readings`가 있습니다. pacelever 관련 필드는 없습니다. reading에는 `pool`, `account`, `source`, `age_seconds`, `stale`, `buckets`가 있습니다. 이 host가 presence를 게시하는 credit pool의 reading에는 `class`, `credit`, `presence`도 있습니다 ([Credit pool presence](#credit-pool-presence)).
+`status --json`은 `schema`가 `panewire.quota.status.v2`인 객체를 출력하며 `generated_at`과 `hosts`를 포함합니다. 각 host에는 `host`와 `readings`가 있습니다. pacelever 관련 필드는 없습니다. reading에는 `pool`, `account`, `source`, `age_seconds`, `stale`, `buckets`가 있습니다. 이 host가 presence를 게시하는 credit pool의 reading에는 `class`, `credit`, `presence`도 있습니다 ([Credit pool presence](#credit-pool-presence)). 그 account에 [공지된 reset](config.md#announced-quota-reset) 기록이 있는 reading에는 `announced_reset`(`at`, `source`, `operator_message`, `set_by`, `set_at`, `state` `stands`|`ended`, `why`)도 있습니다.
 
 ## Native measurement: claude
 

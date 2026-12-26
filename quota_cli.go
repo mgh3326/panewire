@@ -38,6 +38,9 @@ type quotaReading struct {
 	Class    string `json:"class,omitempty"`
 	Credit   string `json:"credit,omitempty"`
 	Presence string `json:"presence,omitempty"`
+	// AnnouncedReset is a quota reset announced for this account
+	// (docs/config.md §Announced quota reset).
+	AnnouncedReset *fleet.AnnouncedResetStatus `json:"announced_reset,omitempty"`
 }
 type quotaProvider struct {
 	ID          string        `json:"id"`
@@ -60,6 +63,15 @@ func (p quotaProvider) reading() quotaReading {
 		account = p.Publish
 	}
 	return quotaReading{Pool: p.ID, Account: account, Source: p.Source, AgeSeconds: p.Age, Stale: p.Stale, Buckets: p.Buckets}
+}
+
+// statusWindows is the reading's windows as fleet reads them.
+func (r quotaReading) statusWindows() []fleet.StatusWindow {
+	windows := make([]fleet.StatusWindow, 0, len(r.Buckets))
+	for _, b := range r.Buckets {
+		windows = append(windows, fleet.StatusWindow{Window: b.Window, UsedPct: b.UsedPct, ResetsAt: b.ResetsAt, Scope: b.Scope.Kind, Model: b.Scope.Name})
+	}
+	return windows
 }
 
 // quotaStatusHost is one host of the status document (docs/quota.md §Status
@@ -121,6 +133,14 @@ func runNativeQuotaStatus(ctx context.Context, jsonOutput bool, out, errOut io.W
 		readings = append(readings, reading)
 		creditWindows[pool] = window
 	}
+	resets, unread := fleet.ReadAnnouncedResets(ctx)
+	if unread {
+		fmt.Fprintln(errOut, "quota status: announced_reset_unread")
+	}
+	for i := range readings {
+		r := &readings[i]
+		r.AnnouncedReset = fleet.AnnouncedResetStatusOf(resets, r.Pool, r.Account, r.statusWindows(), generatedAt)
+	}
 	statusHost := quotaStatusHost{Host: host, Readings: readings}
 	if jsonOutput {
 		writeQuotaStatusJSON(out, generatedAt.Format(time.RFC3339Nano), statusHost)
@@ -151,7 +171,7 @@ func runNativeQuotaStatus(ctx context.Context, jsonOutput bool, out, errOut io.W
 
 func runQuotaCLI(args []string, out, errOut io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(errOut, "usage: panewire quota status [--json] | refresh POOL | observe KIND ...")
+		fmt.Fprintln(errOut, "usage: panewire quota status [--json] | refresh POOL | observe KIND ... | announced-reset set|list|clear ...")
 		return ExitUsage
 	}
 	ctx := context.Background()
@@ -172,6 +192,8 @@ func runQuotaCLI(args []string, out, errOut io.Writer) int {
 		return runNativeQuotaRefresh(ctx, args[1], out, errOut)
 	case "observe":
 		return runNativeQuotaObserve(args[1:], out, errOut)
+	case "announced-reset":
+		return fleet.AnnouncedResetMain(ctx, args[1:], out, errOut, fleetDesignLaneClassifier(os.Getenv("PANEWIRE_DELIVERY_POLICY")))
 	}
 	return ExitUsage
 }
