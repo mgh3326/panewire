@@ -55,23 +55,65 @@ The node's loop prints no lines, so its pass logs one `job dir ttl pass` line
 instead, with `keep_reasons` counting the kept dirs per reason (hk 7214):
 
 ```text
-level=INFO msg="job dir ttl pass" apply=true delete=0 keep=2 bytes=0 keep_reasons=not-a-job:1,too-young:1
+level=INFO msg="job dir ttl pass" apply=true delete=0 keep=2 bytes=0 keep_reasons=not-a-job:1,too-young:1 archived=0
 ```
 
-The reasons are the closed set the gate below names, so the field is bounded.
+The reasons are the closed set the gate below names, plus `report-refused` from
+the upload step, so the field is bounded. `archived` counts the files this pass
+uploaded that a read of hk then confirmed.
 
-On the node's apply pass, before expiry, an otherwise eligible job directory
-whose only unconfirmed report is a regular `report.draft.md` is archived to hk
-by its exact bytes. The node uses the normal content-addressed report publish
-path and writes `job.report_published` only after hk confirms the document.
-Drafts larger than 32 MiB are kept so the sweep has a fixed memory bound. An
-upload or receipt error keeps the directory. The CLI TTL pass does not
-archive reports, and the TTL dry run remains read-only. A draft announced by
-`job.completed`, or a directory with any other unconfirmed report, is left to
-the ordinary report gate. The archive publication receipt does not restart
-the quiet period after the pass verifies its current draft identity and hk
-document. The event-lock mtime remains metadata and does not restart the
-quiet period.
+## Upload before the gate (hk 10971)
+
+Only the node's apply pass uploads. The CLI pass (with or without `--apply`),
+the at-end pass and every dry run send nothing.
+
+**Which directories.** One the gate keeps as `report-unconfirmed`,
+`report-sha-mismatch` or `result-unconfirmed`. Those come after every earlier
+condition, so nothing is sent from a directory that is young, watched,
+protected, live, not a job, or whose job has not ended, nor from one kept as
+`report-path-unreadable`. Evidence does not decide whether a file is sent: the
+evidence gate runs after the upload and still keeps the directory.
+
+**What is sent**, each file by its exact bytes:
+
+- every report file the gate checks (below) that hk does not confirm, published
+  as `done` publishes it, to `reports/<job>/sha256/<sha256>.md`. A legacy
+  basename key that holds other bytes does not stop it; a content-addressed key
+  that does is left (`report-sha-mismatch`);
+- `findings.json` and `result.json`, when the job record's `result` is empty, to
+  `reports/<job>/files/<name>/sha256/<sha256>.json` (`<name>` is the file name),
+  kind `report`, with the job and task a report carries. A key that already
+  holds a document is never written again.
+
+Only a regular file is sent: no symlink anywhere in its path, at most 32 MiB,
+and still the bytes that were hashed. A file that is not UTF-8 is not sent when
+it would go inline, because a document body is text and hk would store other
+bytes. Any other file keeps the directory and is left as it is.
+
+**Then the gate judges the directory again**, and requires what it required
+before. A file is confirmed only by a read of hk after the upload, never by the
+upload's answer, and the locked re-check before a delete reads the bytes again.
+No lock is held while a file is read and sent; one file that fails does not
+stop the others.
+
+**Draft receipt.** A top-level `report.draft.md` of a job with `events/` that no
+`job.completed` announced also needs `job.report_published` (`archived: true`).
+The pass writes it under the job's operation lock, after a re-check that the
+gate still reaches the artifacts, the draft holds the same bytes and hk holds
+them. It does not restart the quiet period. A draft that hk already holds gets
+the receipt with no second upload. An announced draft needs none, and no other
+file gets one: hk's document is the proof. A hub-side or submitter-side
+directory and a leftover never gain an event from the upload.
+
+**Refusals and limits.** A 4xx answer to an upload, other than 408 and 429, is
+hk refusing the content (the secret guard, the document size bound of 512 KiB
+for a result file). The path and sha256 are remembered while the process lives
+and are not sent again, the directory is listed as `report-refused` (for a
+result file too), and one WARN names the job, the file name and the status,
+never the content or hk's message. A changed file is new bytes and is sent. Any
+other failure is tried again in the next pass. A pass makes at most 200
+uploads; the rest wait for the next pass, and a cancelled pass stops between
+files.
 
 ## Kept listing (hk 10937)
 
@@ -133,7 +175,7 @@ directory is kept. Any read error or doubt keeps it.
 | (d) | The newest activity file mtime and event time under it are at least the TTL old. Archived-report receipts and lock mtimes are metadata, not activity. | `too-young` |
 | (c) | In the herdr session the receipt recorded, `herdr pane list` (the full inventory, plain shells included) names no pane with the job's recorded pane id or label, and neither does `herdr agent list`. The agent list alone never proves a pane gone: a shell pane whose agent exited is only in the pane list. A job that recorded neither a pane nor a label, a receipt that names no `herdr_session` (one from before it was recorded), or a list that cannot be read keeps it. A pane list answer that carries an error (an `error` member or `"ok":false`), or any row that is not an object with a pane id (`null`, `{}`), cannot be read. Only the pane list is read that strictly; the agent list still vetoes. The agent list is decoded leniently: an `error` member is ignored, and any decoded agent with the job's pane id or label keeps the directory (`pane-live`), even beside an `error` member. `"agents": null`, a `null` row and a `{}` row read as no agent. An agent answer with no `agents` key, or malformed JSON, cannot be decoded and keeps the directory (`pane-unreadable`). A hub-side dir skips this check: the job never ran here, so no pane of it can be in this host's herdr. | `pane-live`, `pane-unknown`, `pane-session-unknown`, `pane-unreadable` |
 | (b) | The hk job record is `completed` or `lost` — `failed` or `refused` too for a hub-side dir. `escalated` and every live state keep it. A hub-side dir hk holds no record for goes once it is past the TTL (condition (d) already ran): the placement never became a claimed job. | `hk-not-terminal`, `hk-missing`, `hk-unreadable` |
-| (e) | hk confirms every artifact in the directory (below). | `report-…`, `result-unconfirmed`, `evidence-unconfirmed`, `evidence-unclassified` |
+| (e) | hk confirms every artifact in the directory (below). | `report-…`, `result-unconfirmed`, `hk-unreadable`, `evidence-unconfirmed`, `evidence-unclassified` |
 
 hk confirms an artifact when:
 
@@ -160,7 +202,10 @@ hk confirms an artifact when:
   the files the directory still holds. An unannounced `report.draft.md` also
   requires its matching `job.report_published` receipt, so an interrupted
   archive whose document reached hk but whose receipt did not is retried;
-- **`findings.json` or `result.json`**: the record's `result` is not empty;
+- **`findings.json` or `result.json`**: the record's `result` is not empty, or
+  hk holds a document at the file's own key,
+  `reports/<job>/files/<name>/sha256/<sha256>.json`, whose `sha256` equals the
+  local bytes' (`hk-unreadable` when hk cannot be read);
 - **`pane-screen.txt`**: not confirmed. A leftover pane screen is an ordinary
   file of the dir: the pane sweep writes it only when hk did not store the
   screen, and the dir goes with the rest of its files once the other checks
@@ -249,6 +294,10 @@ hk to confirm them, which it cannot without a task, so such a dir keeps.
 
 Some directories fail the gate on every pass, so the TTL never deletes
 them; the operator decides:
+
+- A file hk refuses (`report-refused`), or one the upload step does not send
+  (above) and nothing else publishes: `report-unconfirmed` or
+  `result-unconfirmed`.
 
 - A receipt that records a label but no `herdr_session` (one from before the
   session was recorded): `pane-session-unknown`.

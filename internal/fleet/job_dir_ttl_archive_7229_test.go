@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -22,7 +23,7 @@ func TestJobDirTTLArchivesUnannouncedDraftBeforeExpiry_7229(t *testing.T) {
 	key := reportDocumentKey("j1", reportDigest(draft))
 	receiptSeen := false
 
-	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true, afterRename: func(_ string, tomb string) {
+	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveUnconfirmed: true, afterRename: func(_ string, tomb string) {
 		entries, err := os.ReadDir(filepath.Join(tomb, "events"))
 		if err != nil {
 			t.Fatal(err)
@@ -73,7 +74,7 @@ func TestJobDirTTLArchivesAttachmentBackedDraftBeforeExpiry_7229(t *testing.T) {
 		}
 	})
 
-	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true})
+	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveUnconfirmed: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +106,7 @@ func TestJobDirTTLArchivesDraftPastStaleLegacyDocument_7229(t *testing.T) {
 	r.doc(legacyReportDocumentKey("j1", filepath.Join(r.dir("j1"), "report.draft.md")), old, "")
 	r.age("j1")
 
-	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true})
+	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveUnconfirmed: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +129,7 @@ func TestJobDirTTLDoesNotArchivePastContentAddressedMismatch_7229(t *testing.T) 
 	r.doc(reportDocumentKey("j1", reportDigest(draft)), []byte("different bytes\n"), "")
 	r.age("j1")
 
-	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true})
+	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveUnconfirmed: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +179,7 @@ func TestJobDirTTLArchiveFailureKeepsDraft_7229(t *testing.T) {
 	r.age("j1")
 	fail := failReportUploads(r.hk)
 
-	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true})
+	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveUnconfirmed: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,21 +194,26 @@ func TestJobDirTTLArchiveFailureKeepsDraft_7229(t *testing.T) {
 	}
 }
 
-func TestJobDirTTLDoesNotArchiveDraftBesideAnotherUnconfirmedReport_7229(t *testing.T) {
+// hk 10971: another unconfirmed report no longer holds the draft back; both
+// are uploaded and the dir goes.
+func TestJobDirTTLArchivesDraftBesideAnotherUnconfirmedReport_7229(t *testing.T) {
 	r := newTTLRig(t)
 	r.seedJob("j1")
 	draft := []byte("draft\n")
+	other := []byte("another unpublished report\n")
 	r.write("j1", "report.draft.md", draft)
-	r.write("j1", "report-r2.md", []byte("another unpublished report\n"))
+	r.write("j1", "report-r2.md", other)
 	r.age("j1")
 
-	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true})
+	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveUnconfirmed: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantKeep(t, r, out, "j1", "report-unconfirmed")
-	if _, ok := storedDoc(r.hk, reportDocumentKey("j1", reportDigest(draft))); ok {
-		t.Fatal("archived a draft when another report was also unconfirmed")
+	wantDelete(t, r, out, "j1", "confirmed")
+	for _, body := range [][]byte{draft, other} {
+		if _, ok := storedDoc(r.hk, reportDocumentKey("j1", reportDigest(body))); !ok {
+			t.Fatalf("report %q was not uploaded", body)
+		}
 	}
 }
 
@@ -217,7 +223,7 @@ func TestJobDirTTLValidatedArchiveReceiptDoesNotRestartQuietTime_7229(t *testing
 	r.write("j1", "report.draft.md", []byte("archive metadata is not job activity\n"))
 	r.age("j1")
 	var release func()
-	p := &JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true}
+	p := &JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveUnconfirmed: true}
 	p.beforeRecheck = func(string) {
 		var err error
 		release, err = TryLockJobOperation(r.dir("j1"))
@@ -273,7 +279,7 @@ func TestJobDirTTLArchiveSkipsLiveAndOpenCloseJobs_7229(t *testing.T) {
 			r.age("j1")
 			tc.prep(r)
 			r.age("j1")
-			out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true})
+			out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveUnconfirmed: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -298,7 +304,7 @@ func TestJobDirTTLResolvesRelativeReportAgainstRecordedCWD_7229(t *testing.T) {
 	r.write("j1", "report.draft.md", draft)
 	r.age("j1")
 
-	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true})
+	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveUnconfirmed: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +342,7 @@ func TestJobDirTTLArchiveRejectsUncleanRelativeReportBeforeJoin_7229(t *testing.
 	r.age("j1")
 	r.now = time.Now().Add(73 * time.Hour)
 
-	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true})
+	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveUnconfirmed: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,19 +370,25 @@ func TestJobDirTTLRelativeReportsUseTheirAttemptCWD_7229(t *testing.T) {
 	}
 }
 
+// hk 10971: a FIFO named like a report is never read and keeps the dir; the
+// other files are still uploaded.
 func TestJobDirTTLArchiveDoesNotReadReportFIFO_7229(t *testing.T) {
 	r := newTTLRig(t)
 	r.seedJob("j1")
-	r.write("j1", "report.draft.md", []byte("draft\n"))
+	draft := []byte("draft\n")
+	r.write("j1", "report.draft.md", draft)
 	if err := syscall.Mkfifo(filepath.Join(r.dir("j1"), "report.other.md"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	job, err := r.a.job("j1")
+	r.age("j1")
+
+	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveUnconfirmed: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, ok := (&JobDirTTL{}).draftArchiveCandidate(context.Background(), r.a, r.a.Jobs, "j1", job); ok {
-		t.Fatal("archive candidate accepted a directory containing a report FIFO")
+	wantKeep(t, r, out, "j1", "report-unconfirmed")
+	if _, ok := storedDoc(r.hk, reportDocumentKey("j1", reportDigest(draft))); !ok {
+		t.Fatal("the FIFO kept the draft from being uploaded")
 	}
 }
 
@@ -417,25 +429,32 @@ func TestJobDirTTLUnconfirmedArchiveMarkerRemainsActivity_7229(t *testing.T) {
 	wantKeep(t, r, out, "j1", "too-young")
 }
 
-func TestJobDirTTLArchiveChecksOtherGatesBeforeUpload_7229(t *testing.T) {
+// hk 10971: unconfirmed evidence still keeps the dir, but no longer keeps the
+// draft and the result file from being uploaded.
+func TestJobDirTTLArchiveUploadsBeforeTheEvidenceGate_7229(t *testing.T) {
 	r := newTTLRig(t)
 	r.seedJob("j1")
-	draft := []byte("eligible only after result gate\n")
+	r.hk.SetTask("42", hkTaskJSON(42, "merged", "t", "", "proj", "{}"))
+	r.hk.Handle(func(req hkRequest) (int, string, bool) {
+		return http.StatusOK, `{"documents":[]}`, req.Method == http.MethodGet && req.Path == "/v1/documents"
+	})
+	draft := []byte("eligible although the evidence is not\n")
+	findings := []byte(`{"findings":[]}`)
 	r.write("j1", "report.draft.md", draft)
-	r.write("j1", "findings.json", []byte(`{"findings":[]}`))
+	r.write("j1", "findings.json", findings)
+	r.write("j1", "evidence/run.log", []byte("log\n"))
 	r.age("j1")
-	r.now = time.Now().Add(73 * time.Hour)
-	if got := (&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true}).decideWithArchiveCandidate(context.Background(), r.a, r.a.Jobs, "j1", jobDirPanes{}, filepath.Join(r.dir("j1"), "report.draft.md"), reportDigest(draft)); got.reason != "result-unconfirmed" {
-		t.Fatalf("archive eligibility reason=%q, want result-unconfirmed", got.reason)
-	}
 
-	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveDrafts: true})
+	out, err := r.passWith(&JobDirTTL{TTL: DefaultJobDirTTL, Apply: true, ArchiveUnconfirmed: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantKeep(t, r, out, "j1", "report-unconfirmed")
-	if _, ok := storedDoc(r.hk, reportDocumentKey("j1", reportDigest(draft))); ok {
-		t.Fatal("uploaded the draft although another TTL eligibility gate failed")
+	wantKeep(t, r, out, "j1", "evidence-unconfirmed")
+	if _, ok := storedDoc(r.hk, reportDocumentKey("j1", reportDigest(draft))); !ok {
+		t.Fatal("unconfirmed evidence kept the draft from being uploaded")
+	}
+	if _, ok := storedDoc(r.hk, jobDirResultKey("j1", "findings.json", reportDigest(findings))); !ok {
+		t.Fatal("unconfirmed evidence kept the result file from being uploaded")
 	}
 }
 

@@ -66,9 +66,7 @@ func (client *HubClient) runJobDirTTL(ctx context.Context) {
 	if client.jobsInboxRoot == "" {
 		return
 	}
-	// The TTL pass keeps a dir while the relay owes a row of its job
-	// (hk 3704), so a relay window longer than the TTL floor cannot outrun it.
-	expiry := &fleet.JobDirTTL{Every: jobDirTTLEvery, RelayOwed: client.jobRelayOwed, ArchiveDrafts: true}
+	expiry := client.jobDirExpiry()
 	pass := client.jobDirTTLPass
 	if pass == nil {
 		pass = func(ctx context.Context) { client.sweepJobDirs(ctx, expiry) }
@@ -87,6 +85,14 @@ func (client *HubClient) runJobDirTTL(ctx context.Context) {
 			pass(ctx)
 		}
 	}
+}
+
+// jobDirExpiry is the node's hourly job dir TTL pass. It keeps a dir while the
+// relay owes a row of its job (hk 3704), so a relay window longer than the TTL
+// floor cannot outrun it, and it alone uploads the reports and result files hk
+// does not confirm.
+func (client *HubClient) jobDirExpiry() *fleet.JobDirTTL {
+	return &fleet.JobDirTTL{Every: jobDirTTLEvery, RelayOwed: client.jobRelayOwed, ArchiveUnconfirmed: true}
 }
 
 // jobRelayOwed reports whether the node still owes the hub a relay row of job:
