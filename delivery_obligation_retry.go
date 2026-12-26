@@ -133,7 +133,8 @@ func (h *HubServer) retryObligation(ctx context.Context, o openObligation, recor
 	store := h.inbox.store
 	event := relayEventFromRecord(record)
 	lane := record.Kind == "lane.event"
-	revive := lane && o.revivable(now)
+	// A job.* report refused at the account choice is revived too (hk 11019).
+	revive := (lane || o.fault == relayDroppedAccountPrompt) && o.revivable(now)
 	// What blocks a revive is brief: the node's hold, an open send, a
 	// registration.
 	blocked := obligationRecheckMin
@@ -272,7 +273,7 @@ func (h *HubServer) retryObligation(ctx context.Context, o openObligation, recor
 	}
 	// A late ack may have landed while the attempt was being committed.
 	latest, found, err := h.handoffkeep.relayEvent(ctx, record.ID)
-	if (err != nil || !found) && labelled != 0 {
+	if (err != nil || !found) && (labelled != 0 || revive) {
 		return releaseLabel(obligationRecheckMin, err)
 	}
 	if err != nil || !found {
@@ -282,15 +283,20 @@ func (h *HubServer) retryObligation(ctx context.Context, o openObligation, recor
 		return h.classifyObligation(ctx, o, latest, now)
 	}
 	source := obligationRetrySource
+	if revive {
+		source = relayReplaySourceIdle
+	}
 	var queued bool
 	if labelled == 0 {
 		releaseClaim = false // injectRelayEvent owns the claim from here.
 		queued = h.injectRelayEvent(record.Kind, event, route, agent, nil, record.ID, key)
+		if !queued && revive {
+			return releaseLabel(obligationRecheckMin, nil)
+		}
 	} else {
 		directive := h.inboxRelayDirective(record.Kind, event, route, record.ID)
 		label := relayUnconfirmedLabel(record)
 		if revive {
-			source = relayReplaySourceIdle
 			// Nothing was typed for a working expiry or an account choice, so
 			// their copy warns of no duplicate.
 			switch o.fault {

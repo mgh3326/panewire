@@ -1410,8 +1410,9 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 		result := manager.inject(ctx, group, text)
 		cancel()
 		immediate := relayGroupImmediate(group)
-		previousUncertain := false
+		previousUncertain, earlierMaySent := false, false
 		if immediate && staleScreen == "" && relayRetriesOnce(result) {
+			earlierMaySent = !relayProvesUntyped(result)
 			previousUncertain = (result.Evidence == "prompt_failed" && strings.EqualFold(result.Harness, "devin")) || (result.Outcome == relayInjectMaybeInPane && !strings.HasPrefix(result.Evidence, "presend:"))
 			// hk 3276: a worker directive is not held for a quieter pane, so a
 			// send that was rejected or never showed up is typed once more
@@ -1425,9 +1426,13 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 			result = manager.inject(retryContext, group, text)
 			retryCancel()
 		}
-		// hk 11019: the pane shows Claude's account choice and nothing was typed
-		// by this attempt or an earlier one.
-		accountPrompt := !previousUncertain && result.Evidence == relayAccountPromptEvidence
+		// hk 11019: the pane shows Claude's account choice. Only when no earlier
+		// attempt can have sent input either is the row untyped; otherwise the
+		// refusal keeps the earlier send's doubt.
+		if earlierMaySent && result.Evidence == relayAccountPromptEvidence {
+			result.Evidence = relayAccountPromptAfterSendEvidence
+		}
+		accountPrompt := result.Evidence == relayAccountPromptEvidence
 		// A rejected send that does not prove the pane untouched counts as
 		// typed too. Read the evidence before the stale prefix hides presend:.
 		mayHaveTyped := !accountPrompt && (result.Outcome != relayInjectRetryable || previousUncertain ||

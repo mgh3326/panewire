@@ -90,6 +90,10 @@ func (h *HubServer) escalateLegacyUnconfirmedAttempt(parent context.Context, mac
 	}
 	eventID := fmt.Sprintf("%s%d", unconfirmedEscalationPrefix, record.ID)
 	text := unconfirmedEscalationText(record, dropped.Lane, machine, dropped.Pane, dropped.Reason, false)
+	if byPane {
+		// This hub replays a row once, so it promises less than one with a store.
+		text = unconfirmedEscalationLine(record, dropped.Lane, machine, dropped.Pane, dropped.Reason, accountPromptAction(fmt.Sprintf("This hub tries once: re-send it if the account is not chosen within %d hours or the message does not arrive.", int(relayReplayMaxAge.Hours()))))
+	}
 	result := h.relayLaneEventContext(ctx, unconfirmedNoticeEvent(design, eventID, dropped.Reason, text+note.text), nil)
 	switch {
 	case result.ID != 0 && result.Duplicate && attempt > 0:

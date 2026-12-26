@@ -10,6 +10,13 @@ import (
 	"time"
 )
 
+// accountPromptAction is what an account choice notice asks of its reader.
+// limit says when the message will not follow, since nothing is told at that
+// point, and the last sentence that the pane raises no further notice.
+func accountPromptAction(limit string) string {
+	return "The pane waits at Claude's account choice and nothing was typed. A person must choose the account in the pane; the message follows by itself after that. " + limit + " Later refusals on this pane are not reported until a message to it is delivered."
+}
+
 // paneNoticeScope takes the machine's place in the incident key of an account
 // choice, which makes the incident and its notice slot the pane's.
 func paneNoticeScope(machine, pane string) string { return machine + " " + pane }

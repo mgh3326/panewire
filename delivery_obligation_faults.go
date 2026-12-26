@@ -178,9 +178,10 @@ func (o openObligation) retriesDone(kind string) bool {
 		// one labelled copy in its life.
 		return class == obligationWorkingExpired || class == obligationMaybeTyped && o.labelled > 0
 	default:
-		// A job.* copy carries no label and no idle wake revives it. A working
-		// expiry has no budget copy at all (design v4 §6); a maybe-typed fault
-		// earns one; only a safe fault earns the whole budget (hk 6935).
+		// A job.* copy carries no label. A working expiry has no budget copy at
+		// all (design v4 §6) and no idle wake revives it; an account choice has
+		// no budget copy but is revived (hk 11019); a maybe-typed fault earns
+		// one; only a safe fault earns the whole budget (hk 6935).
 		return class == obligationWorkingExpired || class != obligationSafe && o.spent > o.attemptsSeen
 	}
 }
@@ -347,15 +348,6 @@ func (s *laneInboxStore) noteObligationDrop(parent context.Context, relayID int6
 	query, args := obligationDropStatement(obligationDropFault(reason, harness), harness, now, where, keys)
 	if _, err := s.db.ExecContext(ctx, s.q(query), args...); err != nil {
 		return false, err
-	}
-	// hk 11019: a revived copy refused at the account choice typed nothing, so
-	// the row gets its revive back and a later idle wake asks again.
-	if reason == relayDroppedAccountPrompt {
-		if _, err := s.db.ExecContext(ctx, s.q(`UPDATE delivery_obligations
-			SET revived=0,revive_requested=0,labelled=CASE WHEN labelled>0 THEN labelled-1 ELSE 0 END
-			WHERE revived=1 AND fault=? AND `+where), append([]any{relayDroppedAccountPrompt}, keys...)...); err != nil {
-			return false, err
-		}
 	}
 	result, err := s.db.ExecContext(ctx, s.q(`UPDATE delivery_obligations SET next_at=0 WHERE revive_requested>0 AND revived=0 AND `+where), keys...)
 	if err != nil {

@@ -450,17 +450,21 @@ first fault is recorded. Backoff between budget copies is 1, 5 and 15 minutes.
   exhaustion ended (hk 6935). The reopen also leaves its incident and withdraws
   a notice that is due and not yet posted; a notice already posted stays posted.
   A spent budget stays exhausted.
-- A `job.*` copy carries no label and has no revive: the three safe faults retry
-  to the budget, `job_ended` never, `working_wait_expired` gets no copy at all
-  (hk 6935), and any other maybe-typed fault gets one.
+- A `job.*` copy carries no label: the three safe faults retry to the budget,
+  `job_ended` never, `working_wait_expired` gets no copy at all (hk 6935),
+  `pane_account_prompt` gets the revived copy alone, and any other maybe-typed
+  fault gets one.
 - An idle wake sets `revive_requested` on one row. The pass takes the revive
   first, ahead of the budget: it commits `revived`, raises handoffkeep's
   attempts to the ceiling and queues one copy. A copy that was not queued gives
   the revive back. A maybe-typed or `job_ended` row never revives, and neither
   does a drop older than 24 hours.
-- `pane_account_prompt` revives as `working_wait_expired` does. A copy refused
-  at the account choice again returns `revived` and its label count, so the next
-  idle wake queues one copy again
+- `pane_account_prompt` revives as `working_wait_expired` does, for `job.*`
+  rows too: an escalation, join or revocation at the parent lane's pane, any
+  other report at its owner lane's. A copy refused at the account choice again
+  records that fault after `revive_requested`, and the next idle wake returns
+  `revived` and the label count before it asks. The return is read from the row,
+  so a failed write is made again at the wake after
   ([relay-harness-delivery.md](relay-harness-delivery.md), "The account
   choice").
 - A build before the revive counted its idle copy in `labelled` alone and kept

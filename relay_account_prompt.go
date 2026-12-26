@@ -14,6 +14,20 @@ import (
 // anything was typed because the pane shows the account choice or its notice.
 const relayAccountPromptEvidence = "presend:account_prompt"
 
+// relayAccountPromptAfterSendEvidence is an account choice met by a retry
+// whose earlier attempt may have sent input: the text may be in the pane.
+const relayAccountPromptAfterSendEvidence = "after_send:account_prompt"
+
+// relayProvesUntyped reports whether the attempt that ended in result sent the
+// pane neither text nor a key: a rejected send that types nothing, or a presend
+// verdict that did not press Return for an earlier paste.
+func relayProvesUntyped(result relayInjectResult) bool {
+	if result.Outcome == relayInjectRetryable && promptRejectProvesUntyped(result.Harness) {
+		return true
+	}
+	return strings.HasPrefix(result.Evidence, "presend:") && !strings.Contains(result.Evidence, "after_return:")
+}
+
 // accountPromptShown reports whether a claude pane's visible screen shows the
 // account choice or its notice.
 func accountPromptShown(harness, visible string) bool {

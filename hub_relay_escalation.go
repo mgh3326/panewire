@@ -124,12 +124,16 @@ func escalatesWhenUnconfirmed(record handoffkeepRelayEvent) bool {
 func unconfirmedEscalationText(record handoffkeepRelayEvent, lane, machine, pane, reason string, mayBeTyped bool) string {
 	action := "The worker may not have it; read the pane or re-send."
 	if reason == relayDroppedAccountPrompt {
-		action = "The pane waits at Claude's account choice and nothing was typed. A person must choose the account in the pane; the message follows by itself after that."
+		action = accountPromptAction(fmt.Sprintf("It is not sent if that takes more than %d hours: re-send it then.", int(relayReplayMaxAge.Hours())))
 	} else if mayBeTyped || reason == relayDroppedCheckPane {
 		action = "Check the pane before resending; it may already contain the message."
 	} else if reason == relayDroppedPaneReadFailed {
 		action = "The pane could not be read before sending; restore pane access and resend."
 	}
+	return unconfirmedEscalationLine(record, lane, machine, pane, reason, action)
+}
+
+func unconfirmedEscalationLine(record handoffkeepRelayEvent, lane, machine, pane, reason, action string) string {
 	return fmt.Sprintf("[delivery unconfirmed] event %d (%s, producer id %s) for lane %s was not confirmed on %s pane %s: %s. %s Reported once.",
 		record.ID, record.Kind, truncateRelayText(record.EventID, 64), lane, truncateRelayText(machine, 64), truncateRelayText(pane, 64), reason, action)
 }

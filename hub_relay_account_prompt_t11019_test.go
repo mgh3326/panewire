@@ -12,7 +12,15 @@ import (
 
 var t11019Refused = t6820Drop{report: relayDroppedAccountPrompt, drop: relayDroppedAccountPrompt, harness: "claude"}
 
-const t11019Action = "The pane waits at Claude's account choice and nothing was typed. A person must choose the account in the pane; the message follows by itself after that."
+const (
+	t11019Asked = "The pane waits at Claude's account choice and nothing was typed. A person must choose the account in the pane; the message follows by itself after that. "
+	t11019Quiet = " Later refusals on this pane are not reported until a message to it is delivered."
+	// The notice says how long the row is kept: nothing is told when that runs
+	// out.
+	t11019Action = t11019Asked + "It is not sent if that takes more than 24 hours: re-send it then." + t11019Quiet
+	// A hub with no inbox store replays a row once, and says so.
+	t11019OnceAction = t11019Asked + "This hub tries once: re-send it if the account is not chosen within 24 hours or the message does not arrive." + t11019Quiet
+)
 
 // idleCopies reports pane idle, runs passes, and returns the copies queued.
 func (rig *t6821Rig) idleCopies(pane string, sequence uint64) []hubRelayInjectEvent {
@@ -34,14 +42,6 @@ func (rig *t6821Rig) noCopies() {
 	if len(rig.copies) != 0 {
 		rig.t.Fatalf("copies without an idle wake: %+v", rig.copies)
 	}
-}
-
-func (rig *t6821Rig) counts(id int64) (c t6820Counts) {
-	rig.t.Helper()
-	if err := rig.hub.inbox.store.db.QueryRowContext(rig.t.Context(), `SELECT labelled,revived,revive_requested FROM delivery_obligations WHERE relay_id=?`, id).Scan(&c.labelled, &c.revived, &c.requested); err != nil {
-		rig.t.Fatal(err)
-	}
-	return c
 }
 
 func (rig *t6821Rig) durable(id int64) handoffkeepRelayEvent {
@@ -77,12 +77,9 @@ func TestAccountPromptRowIsKeptForAnIdleWake_t11019(t *testing.T) {
 		t.Fatalf("copy=%q, want the prefix %q", copies[0].Text, want)
 	}
 
-	// Refused again for the same reason: the revive comes back, and the row is
-	// still owed a copy at a later idle wake.
+	// Refused again for the same reason: the row is still owed a copy at a
+	// later idle wake.
 	rig.report(copies[0], t11019Refused)
-	if got := rig.counts(first.EventID); got != (t6820Counts{}) {
-		t.Fatalf("counts=%+v, want the revive and its label returned", got)
-	}
 	rig.noCopies()
 	copies = rig.idleCopies(first.Pane, 2)
 	if len(copies) != 1 || copies[0].EventID != first.EventID {
@@ -202,7 +199,7 @@ func TestAccountPromptOnAHubWithNoStore_t11019(t *testing.T) {
 	}
 	first := refuse()
 	got := rig.notices()
-	if len(got) != 1 || !strings.Contains(got[0].Text, t11019Action) {
+	if len(got) != 1 || !strings.Contains(got[0].Text, t11019OnceAction) {
 		t.Fatalf("notices=%+v, want one naming the account choice", got)
 	}
 	refuse()
@@ -225,5 +222,131 @@ func TestAccountPromptOnAHubWithNoStore_t11019(t *testing.T) {
 	refuse()
 	if got := rig.notices(); len(got) != 1 {
 		t.Fatalf("notices=%+v, want one again after a delivery to the pane", got)
+	}
+}
+
+// A job.* report refused at the account choice is kept for an idle wake of the
+// pane it is typed into, which for an escalation or a revocation is the owner
+// lane's parent.
+func TestAccountPromptJobRowIsKeptForAnIdleWake_t11019(t *testing.T) {
+	for _, c := range []struct{ kind, lane string }{
+		{"job.completed", "lane-a"},
+		{"job.escalate", "worker-a"},
+		{"job.revoked", "worker-a"},
+	} {
+		t.Run(c.kind, func(t *testing.T) {
+			rig := newT6384Rig(t)
+			rig.hub.relayJobEventFrom("host-a", c.kind, hubJobEventPayload{JobID: "job-11019", Epoch: 1, OwnerLane: c.lane, ReportLastLine: "DONE", Question: "which way?", ReportPath: "r.md", EventID: "ev-11019"})
+			d := rig.injected()
+			t6820Report(t, rig, d, t11019Refused)
+			rig.pass(0)
+			rig.pass(15 * time.Minute)
+			if got := t3426Injected(rig.agent); len(got) != 0 {
+				t.Fatalf("a copy was queued without an idle wake: %+v", got)
+			}
+			if c.lane == "worker-a" {
+				// The child lane's own pane is not where the report goes.
+				t6820Idle(rig, "w1:worker", 1)
+				if got := t3426Injected(rig.agent); len(got) != 0 {
+					t.Fatalf("a wake of the child lane's pane queued %+v", got)
+				}
+			}
+
+			t6820Idle(rig, "w1:p1", 2)
+			copy := rig.injected()
+			if copy.EventID != d.EventID || copy.Pane != "w1:p1" || copy.Text != d.Text {
+				t.Fatalf("copy=%+v, want row %d as first sent", copy, d.EventID)
+			}
+			rig.clock.advance(time.Second)
+			t6820Report(t, rig, copy, t11019Refused)
+			rig.pass(time.Minute)
+
+			// A copy the node's queue has no room for gives the revive back too.
+			for len(rig.agent.relays) < cap(rig.agent.relays) {
+				rig.agent.relays <- hubRelayInjectEvent{}
+			}
+			t6820Idle(rig, "w1:p1", 3)
+			if got := t6820CountsOf(t, rig, d.EventID); got.revived != 0 || got.labelled != 0 {
+				t.Fatalf("counts=%+v, want the unqueued revive returned", got)
+			}
+			for len(rig.agent.relays) > 0 {
+				<-rig.agent.relays
+			}
+			rig.pass(obligationReviveBackoff)
+			copy = rig.injected()
+			if copy.EventID != d.EventID {
+				t.Fatalf("copy=%+v, want row %d", copy, d.EventID)
+			}
+			rig.delivered(copy)
+			rig.pass(obligationParkRecheck)
+			rig.want(d.EventID, obligationConfirmed, "")
+		})
+	}
+}
+
+// A job.* report whose pane stayed working still has no revive (hk 6935).
+func TestWorkingExpiredJobRowStaysUnrevived_t11019(t *testing.T) {
+	rig := newT6384Rig(t)
+	rig.hub.relayJobEventFrom("host-a", "job.completed", hubJobEventPayload{JobID: "job-11019", Epoch: 1, OwnerLane: "lane-a", ReportLastLine: "DONE", ReportPath: "r.md", EventID: "ev-11019"})
+	d := rig.injected()
+	t6820Report(t, rig, d, t6820Working)
+	t6820AwaitDropExpiry(t, rig, d)
+	rig.pass(0)
+	t6820NoMoreCopies(t, rig, "w1:p1", 1)
+}
+
+// A hub with no inbox store replays a refused job.* report at the idle wake of
+// the pane it is typed into.
+func TestAccountPromptJobRowOnAHubWithNoStore_t11019(t *testing.T) {
+	for _, c := range []struct{ kind, pane string }{
+		{"job.completed", "w1:pW"},
+		{"job.escalate", "w1:pD"},
+	} {
+		t.Run(c.kind, func(t *testing.T) {
+			rig := t3431Start(t, t3431LiveJobWithTask())
+			rig.hub.relayJobEventFrom("host-a", c.kind, hubJobEventPayload{JobID: "job-11019", Epoch: 1, OwnerLane: t3431Worker, ReportLastLine: "DONE", Question: "which way?", ReportPath: "r.md", EventID: "ev-11019"})
+			queued := t3426Injected(rig.dest)
+			if len(queued) != 1 || queued[0].Pane != c.pane {
+				t.Fatalf("queued=%+v, want one for %s", queued, c.pane)
+			}
+			d := queued[0]
+			t650Send(t, rig.hub, "host-a", rig.dest, "relay.unconfirmed", relayAckPayload{JobID: d.JobID, Pane: d.Pane, OriginalEventID: d.EventID, Reason: relayDroppedAccountPrompt})
+			t650Send(t, rig.hub, "host-a", rig.dest, "relay.dropped", relayDroppedPayload{JobID: d.JobID, Pane: d.Pane, Lane: d.Lane, OriginalEventID: d.EventID, Reason: relayDroppedAccountPrompt, Harness: "claude"})
+
+			rig.hub.redeliverWorkingExpiredOnIdle("host-a", t6820Wake(c.pane, 1))
+			copies := t3426Injected(rig.dest)
+			if len(copies) != 1 || copies[0].EventID != d.EventID || copies[0].Pane != c.pane || !strings.HasPrefix(copies[0].Text, "[held while this pane waited at Claude's account choice - first sent ") {
+				t.Fatalf("copies=%+v, want one labelled copy of row %d", copies, d.EventID)
+			}
+		})
+	}
+}
+
+// The revive of a refused copy is returned even when the write that returns it
+// fails once: no report or drop has to arrive again.
+func TestAccountPromptReviveSurvivesAFailedWrite_t11019(t *testing.T) {
+	rig := newT6384Rig(t)
+	d := rig.send("lane-a", "ev-11019")
+	t6820Report(t, rig, d, t11019Refused)
+	rig.pass(0)
+	t6820Idle(rig, "w1:p1", 1)
+	copy := rig.injected()
+
+	rig.exec(`CREATE TRIGGER t11019_block BEFORE UPDATE ON delivery_obligations WHEN OLD.revived=1 AND NEW.revived=0 BEGIN SELECT RAISE(ABORT,'blocked'); END`)
+	rig.clock.advance(time.Second)
+	t6820Report(t, rig, copy, t11019Refused)
+	rig.pass(time.Minute)
+	t6820Idle(rig, "w1:p1", 2)
+	if got := t3426Injected(rig.agent); len(got) != 0 {
+		t.Fatalf("a copy was queued while the revive could not be returned: %+v", got)
+	}
+	rig.exec(`DROP TRIGGER t11019_block`)
+
+	t6820Idle(rig, "w1:p1", 3)
+	if copy = rig.injected(); copy.EventID != d.EventID {
+		t.Fatalf("copy=%+v, want row %d", copy, d.EventID)
+	}
+	if got := t6820CountsOf(t, rig, d.EventID); got.revived != 1 || got.labelled != 1 {
+		t.Fatalf("counts=%+v, want the one revived copy", got)
 	}
 }

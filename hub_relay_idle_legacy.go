@@ -29,16 +29,17 @@ const (
 // can be up to relay.cmd_hold_max older, since the node held it that long.
 type legacyIdleRow struct {
 	lane, source string
+	kind         string
 	droppedAt    time.Time
 	tries        int
 	claim        *byte
 }
 
 // rememberLegacyIdleRowLocked records a row the node dropped untyped
-// (awaitsIdleWake) once its unconfirmed mark is durable. Only lane.event
-// rows are remembered: they are the rows the marked replay re-delivers.
+// (awaitsIdleWake) once its unconfirmed mark is durable: a lane.event, or a
+// job.* report the account choice refused (hk 11019).
 func (h *HubServer) rememberLegacyIdleRowLocked(pending relayPending, ack relayAckPayload) {
-	if h.inbox != nil || !awaitsIdleWake(ack.Reason) || pending.kind != "lane.event" || pending.event.OwnerLane == "" {
+	if h.inbox != nil || !awaitsIdleWake(ack.Reason) || pending.kind != "lane.event" && ack.Reason != relayDroppedAccountPrompt || pending.event.OwnerLane == "" {
 		return
 	}
 	id := pending.eventID
@@ -58,7 +59,7 @@ func (h *HubServer) rememberLegacyIdleRowLocked(pending relayPending, ack relayA
 	if ack.Reason == relayDroppedAccountPrompt {
 		source = relayReplaySourceAccountChoice
 	}
-	h.relayControl.legacyIdle[id] = legacyIdleRow{lane: pending.event.OwnerLane, source: source, droppedAt: h.now().UTC()}
+	h.relayControl.legacyIdle[id] = legacyIdleRow{lane: pending.event.OwnerLane, kind: pending.kind, source: source, droppedAt: h.now().UTC()}
 }
 
 // redeliverLegacyWorkingExpiredOnIdle re-delivers the oldest remembered row
@@ -86,6 +87,9 @@ func (h *HubServer) redeliverLegacyWorkingExpiredOnIdle(machine string, request 
 	var pick int64
 	for id, row := range h.relayControl.legacyIdle {
 		route, ok := routes[row.lane]
+		if ok && reportsToParent(row.kind) {
+			route, ok = routes[route.Parent]
+		}
 		if row.claim != nil || !ok || route.Sink || route.Machine != machine || route.Pane != request.Pane {
 			continue
 		}

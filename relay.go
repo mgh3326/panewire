@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -831,6 +832,11 @@ func (h *HubServer) resolveRelayRouteWithRoutes(kind string, event hubJobEventPa
 	return h.resolveRelayRouteLocked(kind, event, routes)
 }
 
+// parentRoutedKinds are the job reports typed into the owner lane's parent.
+var parentRoutedKinds = []string{"job.escalate", "job.joined", "job.revoked"}
+
+func reportsToParent(kind string) bool { return slices.Contains(parentRoutedKinds, kind) }
+
 // resolveRelayRouteLocked is resolveRelayRoute's decision. The caller holds
 // h.mu and passes the routes it read once.
 func (h *HubServer) resolveRelayRouteLocked(kind string, event hubJobEventPayload, routes map[string]reportRelayRoute) (reportRelayRoute, *hubAgent, bool) {
@@ -848,7 +854,7 @@ func (h *HubServer) resolveRelayRouteLocked(kind string, event hubJobEventPayloa
 	// Escalation, join and revocation are upward reports: they reach the owner
 	// lane's parent, the way a builder's joined reaches its director. job.lost
 	// is an observation for the owner itself and stays on the owner route.
-	if exists && (kind == "job.escalate" || kind == "job.joined" || kind == "job.revoked") {
+	if exists && reportsToParent(kind) {
 		parent, parentExists := routes[route.Parent]
 		if route.Parent == "" || !parentExists {
 			exists = false

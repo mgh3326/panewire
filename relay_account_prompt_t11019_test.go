@@ -177,3 +177,46 @@ func TestQuotaResumeHandoverNamesAccountPrompt_t11019(t *testing.T) {
 		t.Fatalf("decision=%s reason=%s, want a hand-over for account_prompt", decision, reason)
 	}
 }
+
+// The one immediate retry meets the account choice: the row is untyped only if
+// the first attempt provably sent nothing either.
+func TestAccountPromptAfterAnEarlierAttempt_t11019(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		first  relayInjectResult
+		reason string
+		typed  bool
+	}{
+		{"a Return for an earlier paste", relayInjectResult{Outcome: relayInjectMaybeInPane, Evidence: "presend:after_return:unproven:read_failed"}, relayDroppedCheckPane, true},
+		{"an unproven send", relayInjectResult{Outcome: relayInjectMaybeInPane, Evidence: "unproven:composer_empty"}, relayDroppedCheckPane, true},
+		{"an unreadable presend", relayInjectResult{Outcome: relayInjectMaybeInPane, Evidence: "presend:unproven:read_failed"}, relayDroppedAccountPrompt, false},
+		{"a rejected send", relayInjectResult{Outcome: relayInjectRetryable, Evidence: "prompt_failed"}, relayDroppedAccountPrompt, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rig := t3276Start(t)
+			t11019Pane(t, "")
+			attempts := []relayInjectResult{c.first, {Outcome: relayInjectMaybeInPane, Evidence: relayAccountPromptEvidence}}
+			rig.node.relayInjectVerdict = func(context.Context, string, string, []string) relayInjectResult {
+				result := attempts[0]
+				attempts = attempts[1:]
+				result.Harness = "claude"
+				return result
+			}
+			rig.node.relayBusyManager().offer(t.Context(), t3276Message(rig.send("ev-11019", "findings", "[worker] fix it")))
+
+			if len(attempts) != 0 {
+				t.Fatalf("%d attempts left, want the send and its one retry", len(attempts))
+			}
+			kinds, payloads := rig.drainEvents()
+			if got := payloads["relay.dropped"].Reason; got != c.reason {
+				t.Fatalf("events=%v, relay.dropped reason=%q, want %s", kinds, got, c.reason)
+			}
+			if got := payloads["relay.unconfirmed"].Reason; (got == relayDroppedAccountPrompt) == c.typed {
+				t.Fatalf("relay.unconfirmed reason=%q, typed=%v", got, c.typed)
+			}
+			if _, typed := rig.node.paneTyping.read("w1:pW"); typed.IsZero() == c.typed {
+				t.Fatalf("recorded as typed at %v, want typed=%v", typed, c.typed)
+			}
+		})
+	}
+}

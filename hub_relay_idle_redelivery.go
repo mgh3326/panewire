@@ -61,10 +61,16 @@ func (h *HubServer) requestWorkingExpiredRevive(machine string, request idleWake
 	if err != nil {
 		return
 	}
-	var lanes []string
+	atPane := func(route reportRelayRoute) bool {
+		return !route.Sink && route.Machine == machine && route.Pane == request.Pane
+	}
+	var lanes, childLanes []string
 	for lane, route := range routes {
-		if !route.Sink && route.Machine == machine && route.Pane == request.Pane {
+		if atPane(route) {
 			lanes = append(lanes, lane)
+		}
+		if route.Parent != "" && atPane(routes[route.Parent]) {
+			childLanes = append(childLanes, lane)
 		}
 	}
 	if len(lanes) == 0 {
@@ -79,7 +85,7 @@ func (h *HubServer) requestWorkingExpiredRevive(machine string, request idleWake
 		return
 	}
 	store := h.inbox.store
-	marked, err := store.requestObligationRevive(h.closeCtx, lanes, h.now().UTC())
+	marked, err := store.requestObligationRevive(h.closeCtx, lanes, h.now().UTC(), childLanes...)
 	if err != nil {
 		h.logger.Warn("idle re-delivery was not requested; the next idle wake asks again", "machine", machine, "pane", request.Pane, "error", store.loggable("revive request", err))
 		return

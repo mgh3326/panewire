@@ -326,16 +326,26 @@ dropped as `pane_account_prompt`.
 A hub with an inbox store keeps a `pane_account_prompt` row without spending a
 budget copy on it, and at a later idle wake of the pane queues one copy, labelled
 `[held while this pane waited at Claude's account choice - first sent ... -
-delivered now that it is idle]`. A copy refused again for this reason gives the
-revive back, so the row waits for the next idle wake. The wake and its 24 hour
-limit are those of `working_wait_expired`, and so is a `job.*` row: it gets no
-revived copy. A hub that does not know the reason records `unproven`: one
+delivered now that it is idle]`. A copy refused again for this reason gets the
+revive back at the next idle wake, which queues it again. The wake and its 24
+hour limit, counted from the last refusal, are those of `working_wait_expired`.
+A `job.*` row is kept too, without a label: an escalation, join or revocation
+for the idle wake of the parent lane's pane, any other report for that of its
+owner lane's. No notice is raised for a `job.*` row, since incidents are about
+`lane.event` rows. A hub that does not know the reason records `unproven`: one
 labelled copy, ever.
+
+A retry that meets the account choice after an earlier attempt may have sent
+input (the text, or a Return for an earlier paste) is not an untyped refusal:
+it is recorded as maybe typed.
 
 The design lane is told at the first refusal, once for the pane until a delivery
 to that pane is accepted ("Incidents"). The notice says: "The pane waits at
 Claude's account choice and nothing was typed. A person must choose the account
-in the pane; the message follows by itself after that."
+in the pane; the message follows by itself after that. It is not sent if that
+takes more than 24 hours: re-send it then. Later refusals on this pane are not
+reported until a message to it is delivered." A hub with no inbox store says it
+tries once.
 
 Choosing the account is a person's job. Nothing here presses a key to leave
 either screen, closes the pane or respawns it.
