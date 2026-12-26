@@ -1688,3 +1688,36 @@ func TestJobDirDisposeMissingOperation(t *testing.T) {
 		wantRefused(t, r, "s1", "spawn-status-unreadable")
 	})
 }
+
+func TestJobDirDisposeRetryableExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name, expires string
+		allow         bool
+	}{
+		{"expired", "2026-01-04T23:59:59Z", true},
+		{"at expiry", "2026-01-05T00:00:00Z", false},
+		{"future", "2026-01-05T00:00:01Z", false},
+		{"missing", "", false},
+		{"invalid", "yesterday", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTTLRig(t)
+			r.seedSubmission("s1")
+			r.now = time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+			hub := &spawnStatusHub{answer: map[string]any{"status": "retryable", "expires_at": tc.expires}}
+			app, _ := spawnStatusFixture(t, hub)
+			r.a.Hub = app.Hub
+			if !tc.allow {
+				wantRefused(t, r, "s1", "spawn-pending")
+				return
+			}
+			if out := r.pass(true); !strings.Contains(out, "hk-missing") || !r.exists("s1") {
+				t.Fatalf("TTL pass: %s", out)
+			}
+			_, id := r.planOf("s1")
+			if out, code := r.apply(id, "s1"); code != 0 || r.exists("s1") {
+				t.Fatalf("apply exit=%d: %s", code, out)
+			}
+		})
+	}
+}

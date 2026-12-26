@@ -510,8 +510,10 @@ that exists and is not terminal always refuses, also for `not-a-job`,
 
 hk holds no record of a spawn that has not started. When it holds none and the
 folder has a `submission.json` that names a request, the hub's operation must
-have ended without landing, or have the pane up (`succeeded`, `landed`); in any
-other state, one added later included, the folder is kept (`spawn-pending`), and
+have ended without landing, or have the pane up (`succeeded`, `landed`).
+Disposal counts `retryable` as ended only after the hub's `expires_at` has
+passed. A missing or unreadable expiry keeps it pending. In any other
+state, one added later included, the folder is kept (`spawn-pending`), and
 so is one whose state cannot be read (`spawn-status-unreadable`). This holds
 however the folder is judged. The hub drops ended operations after 30 days.
 Disposal accepts a hub `404 not_found` only when the modification time of

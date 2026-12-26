@@ -644,13 +644,27 @@ func (a *App) jobDirSpawnPending(ctx context.Context, dir string) string {
 	if sub.RequestID == "" {
 		return ""
 	}
-	state, err := a.spawnStatus(ctx, sub.RequestID)
+	hub, err := a.hub()
+	if err != nil {
+		return "spawn-status-unreadable"
+	}
+	var record SpawnStatusRecord
+	if reader, ok := hub.(spawnRecordReader); ok {
+		record, err = reader.ReadSpawnStatus(ctx, sub.RequestID)
+	} else {
+		record.State, err = a.spawnStatus(ctx, sub.RequestID)
+	}
 	switch {
 	case errors.As(err, new(*spawnNotFoundError)) && info.ModTime().After(time.Unix(0, 0)) && a.Now().Sub(info.ModTime()) > 31*24*time.Hour:
 		return ""
 	case err != nil:
 		return "spawn-status-unreadable"
-	case spawnNeverLanded(state) || classifySpawnState(state) == spawnLanded:
+	case record.State == "retryable":
+		expires, err := time.Parse(time.RFC3339Nano, record.ExpiresAt)
+		if err == nil && !expires.IsZero() && a.Now().After(expires) {
+			return ""
+		}
+	case spawnNeverLanded(record.State) || classifySpawnState(record.State) == spawnLanded:
 		return ""
 	}
 	return "spawn-pending"
