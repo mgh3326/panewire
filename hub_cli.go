@@ -25,6 +25,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 
 	"github.com/mgh3326/panewire/internal/hubretry"
+	"github.com/mgh3326/panewire/internal/textbound"
 )
 
 // loadHubAuthFile accepts the intentionally small server-side token format:
@@ -913,9 +914,5 @@ func renderHubLastNote(note *HubLastNote, now time.Time) string {
 }
 
 func hubNoteSummary(text string) string {
-	runes := []rune(text)
-	if len(runes) <= 60 {
-		return text
-	}
-	return string(runes[:60])
+	return textbound.RunePrefix(text, 60)
 }
