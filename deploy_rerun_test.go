@@ -16,16 +16,18 @@ import (
 )
 
 // Tests for the automatic rerun of a lost or stalled Deploy run (hk 11017):
-// .github/workflows/deploy-rerun.yml and scripts/deploy-rerun-decide.sh.
+// .github/workflows/deploy-rerun.yml, scripts/deploy-rerun-decide.sh, and the
+// run-name of deploy.yml that carries the candidate sha.
 
 // deployRerunRepo is the repository the fixtures name.
 const deployRerunRepo = "owner/repo"
 
-// deployRerunSHA is main's head in the fixtures; the run's head sha matches it.
+// deployRerunSHA is main's head and the candidate in the fixtures.
 const deployRerunSHA = "1111111111111111111111111111111111111111"
 
-// rawJSONText is a file's text written as it is, for an answer that is not JSON.
-type rawJSONText string
+// deployRerunOlderSHA is the run's own head_sha in the fixtures: the default
+// branch head when the Deploy run was created, which need not be the candidate.
+const deployRerunOlderSHA = "3333333333333333333333333333333333333333"
 
 // rerunEvidence is the set of API answers that deploy-rerun.yml saves for
 // scripts/deploy-rerun-decide.sh. A nil run, a nil jobs list, an empty
@@ -51,7 +53,11 @@ func rerunJob(id int, name, conclusion string) map[string]any {
 	}
 }
 
-// goodRerunEvidence is a stalled run the rerun must act on: the 3/7 shard
+// timeLimitAnnotation is the annotation GitHub puts on a job that ran past its
+// timeout-minutes (seen on runs 51922944070 and 51941641240).
+const timeLimitAnnotation = `[{"message":"The job has exceeded the maximum execution time of 40m0s"}]`
+
+// goodRerunEvidence is a failed run the rerun must act on: the 3/7 shard
 // reached its 15 minute go test timeout with no --- FAIL line.
 func goodRerunEvidence() rerunEvidence {
 	jobs := []map[string]any{
@@ -68,7 +74,8 @@ func goodRerunEvidence() rerunEvidence {
 			"run_attempt":     1,
 			"conclusion":      "failure",
 			"head_branch":     "main",
-			"head_sha":        deployRerunSHA,
+			"head_sha":        deployRerunOlderSHA,
+			"display_title":   "Deploy " + deployRerunSHA,
 			"head_repository": map[string]any{"full_name": deployRerunRepo},
 		},
 		jobs:       jobs,
@@ -178,9 +185,9 @@ func runRerunDecision(t *testing.T, ev rerunEvidence) (bool, string) {
 	}
 }
 
-// TestDeployRerunDecision is the table test of the rerun decision: a lost or
-// stalled macOS job reruns, and each condition the brief names as "no rerun"
-// is refused with its reason.
+// TestDeployRerunDecision is the table test of the rerun decision. A lost or
+// stalled macOS job reruns; a test failure, a plain failure, a manual cancel,
+// a superseded run and each unreadable answer are refused with their reasons.
 func TestDeployRerunDecision(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -192,10 +199,10 @@ func TestDeployRerunDecision(t *testing.T) {
 			name:   "15 minute panic with no --- FAIL reruns",
 			mutate: func(*testing.T, *rerunEvidence) {},
 			rerun:  true,
-			reason: "timed out",
+			reason: "lost or stalled",
 		},
 		{
-			name: "stalled shard cancelled with no log reruns",
+			name: "stalled shard cancelled with no log reruns in a failed run",
 			mutate: func(t *testing.T, ev *rerunEvidence) {
 				setRerunJob(t, ev, 5, "cancelled")
 				delete(ev.logs, 5)
@@ -213,12 +220,28 @@ func TestDeployRerunDecision(t *testing.T) {
 			reason: "lost or stalled",
 		},
 		{
-			name: "readable log with no test marker reruns",
+			name: "step timeout message reruns",
+			mutate: func(_ *testing.T, ev *rerunEvidence) {
+				ev.logs[5] = "2026-12-26T10:20:00Z ##[error]The step has timed out after 20 minutes\n"
+			},
+			rerun:  true,
+			reason: "lost or stalled",
+		},
+		{
+			name: "readable log with no stall evidence is refused",
 			mutate: func(_ *testing.T, ev *rerunEvidence) {
 				ev.logs[5] = "2026-12-26T10:00:00Z the runner stopped\n"
 			},
-			rerun:  true,
-			reason: "no test failure",
+			rerun:  false,
+			reason: "no positive stall evidence",
+		},
+		{
+			name: "plain Process completed with exit code 1 is refused",
+			mutate: func(_ *testing.T, ev *rerunEvidence) {
+				ev.logs[5] = "2026-12-26T10:00:00Z Process completed with exit code 1.\n"
+			},
+			rerun:  false,
+			reason: "no positive stall evidence",
 		},
 		{
 			name: "--- FAIL in one shard beside a lost runner",
@@ -233,7 +256,7 @@ func TestDeployRerunDecision(t *testing.T) {
 		},
 		{
 			name: "failed Linux job beside a stalled shard",
-			mutate: func(t *testing.T, ev *rerunEvidence) {
+			mutate: func(_ *testing.T, ev *rerunEvidence) {
 				ev.jobs = append(ev.jobs, rerunJob(7, "compat", "failure"))
 				ev.totalCount++
 			},
@@ -257,20 +280,76 @@ func TestDeployRerunDecision(t *testing.T) {
 			reason: "not 1",
 		},
 		{
-			name: "cancelled run (a newer commit) is never rerun",
+			name: "successful run is never rerun",
 			mutate: func(_ *testing.T, ev *rerunEvidence) {
-				ev.run["conclusion"] = "cancelled"
+				ev.run["conclusion"] = "success"
 			},
 			rerun:  false,
-			reason: "cancelled",
+			reason: "not failure or cancelled",
 		},
 		{
-			name: "sha that is no longer main's head",
+			name: "cancelled run whose annotated shard reached the time limit reruns",
+			mutate: func(t *testing.T, ev *rerunEvidence) {
+				ev.run["conclusion"] = "cancelled"
+				setRerunJob(t, ev, 5, "cancelled")
+				delete(ev.logs, 5)
+				ev.annotations = map[int]string{5: timeLimitAnnotation}
+			},
+			rerun:  true,
+			reason: "run cancelled, job annotated",
+		},
+		{
+			name: "cancelled run and cancelled job without an annotation (manual cancel) is refused",
+			mutate: func(t *testing.T, ev *rerunEvidence) {
+				ev.run["conclusion"] = "cancelled"
+				setRerunJob(t, ev, 5, "cancelled")
+				delete(ev.logs, 5)
+			},
+			rerun:  false,
+			reason: "manual cancel",
+		},
+		{
+			name: "cancelled run whose job panicked but has no annotation is refused",
+			mutate: func(t *testing.T, ev *rerunEvidence) {
+				ev.run["conclusion"] = "cancelled"
+				setRerunJob(t, ev, 5, "cancelled")
+			},
+			rerun:  false,
+			reason: "manual cancel",
+		},
+		{
+			name: "cancelled run superseded before any job started is refused",
 			mutate: func(_ *testing.T, ev *rerunEvidence) {
-				ev.mainHead = "2222222222222222222222222222222222222222"
+				ev.run["conclusion"] = "cancelled"
+				ev.jobs = []map[string]any{}
+				ev.totalCount = 0
+			},
+			rerun:  false,
+			reason: "nothing to rerun",
+		},
+		{
+			name: "candidate named in the run name is not main's head",
+			mutate: func(_ *testing.T, ev *rerunEvidence) {
+				ev.run["display_title"] = "Deploy 2222222222222222222222222222222222222222"
 			},
 			rerun:  false,
 			reason: "no longer main's head",
+		},
+		{
+			name: "run name carries no candidate sha",
+			mutate: func(_ *testing.T, ev *rerunEvidence) {
+				ev.run["display_title"] = "Deploy"
+			},
+			rerun:  false,
+			reason: "candidate sha is unreadable",
+		},
+		{
+			name: "the run's own head_sha does not decide: the run name's candidate is main's head",
+			mutate: func(_ *testing.T, ev *rerunEvidence) {
+				ev.run["head_sha"] = "4444444444444444444444444444444444444444"
+			},
+			rerun:  true,
+			reason: "lost or stalled",
 		},
 		{
 			name: "run from another branch",
@@ -367,6 +446,11 @@ func TestDeployRerunDecisionScriptSyntax(t *testing.T) {
 	}
 }
 
+// deployRerunIf is the rerun job's condition: a failed or a cancelled Deploy
+// run (hk 11017). A cancelled run is admitted because a job time limit cancels
+// the whole run; the decision script still refuses a manual cancel.
+const deployRerunIf = "${{ github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled' }}"
+
 // rerunWorkflow is the part of deploy-rerun.yml this file pins.
 type rerunWorkflow struct {
 	On struct {
@@ -391,9 +475,10 @@ type rerunWorkflow struct {
 
 // checkDeployRerunWorkflow pins the trigger, permissions and conditions of
 // deploy-rerun.yml (hk 11017): it runs only after a Deploy run, with exactly
-// actions: write, contents: read and checks: read; it checks out the default
-// branch's own script; no run line takes a value from the event; and the
-// rerun is gh run rerun --failed, guarded by the decision script's yes.
+// actions: write, contents: read and checks: read; it runs for a failed or
+// cancelled Deploy run; it checks out the default branch's own script; no run
+// line takes a value from the event; and the rerun is gh run rerun --failed,
+// guarded by the decision script's yes.
 func checkDeployRerunWorkflow(raw []byte) error {
 	var w rerunWorkflow
 	if err := yaml.Unmarshal(raw, &w); err != nil {
@@ -420,8 +505,8 @@ func checkDeployRerunWorkflow(raw []byte) error {
 	if !ok {
 		return errors.New("deploy-rerun has no rerun job")
 	}
-	if !strings.Contains(rerun.If, "github.event.workflow_run.conclusion == 'failure'") {
-		return errors.New("deploy-rerun must rerun only a failed Deploy run, never a cancelled one")
+	if rerun.If != deployRerunIf {
+		return fmt.Errorf("deploy-rerun must rerun only a failed or cancelled Deploy run, got %q", rerun.If)
 	}
 	var checkout, decide, rerunStep bool
 	for _, step := range rerun.Steps {
@@ -483,7 +568,8 @@ func TestDeployRerunWorkflowMutantsFail(t *testing.T) {
 		{"checks out the candidate", "ref: ${{ github.event.repository.default_branch }}", "ref: ${{ github.event.workflow_run.head_sha }}"},
 		{"rerun without --failed", "--repo \"$REPO\" --failed", "--repo \"$REPO\""},
 		{"event value in a run line", `gh run rerun "$RUN_ID"`, `gh run rerun "${{ github.event.workflow_run.id }}"`},
-		{"cancelled run allowed", "github.event.workflow_run.conclusion == 'failure'", "github.event.workflow_run.conclusion != 'skipped'"},
+		{"cancelled run dropped", " || github.event.workflow_run.conclusion == 'cancelled'", ""},
+		{"any conclusion admitted", "github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled'", "github.event.workflow_run.conclusion != 'skipped'"},
 		{"rerun without the decision", "steps.decide.outputs.rerun == 'yes'", "always()"},
 	} {
 		mutant := strings.Replace(raw, tc.old, tc.new, 1)
@@ -493,5 +579,39 @@ func TestDeployRerunWorkflowMutantsFail(t *testing.T) {
 		if err := checkDeployRerunWorkflow([]byte(mutant)); err == nil {
 			t.Errorf("%s went undetected", tc.name)
 		}
+	}
+}
+
+// checkDeployRunName pins the run-name of deploy.yml: the Deploy run's
+// display_title carries the candidate sha that the rerun decision reads (hk 11017).
+func checkDeployRunName(raw []byte) error {
+	var w struct {
+		RunName string `yaml:"run-name"`
+	}
+	if err := yaml.Unmarshal(raw, &w); err != nil {
+		return err
+	}
+	if w.RunName != "Deploy ${{ github.event.workflow_run.head_sha }}" {
+		return fmt.Errorf("deploy.yml run-name must carry the candidate sha, got %q", w.RunName)
+	}
+	return nil
+}
+
+// TestDeployRunNameCarriesTheCandidateSha pins deploy.yml's run-name, and that
+// dropping it turns the check RED.
+func TestDeployRunNameCarriesTheCandidateSha(t *testing.T) {
+	raw, err := os.ReadFile(".github/workflows/deploy.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDeployRunName(raw); err != nil {
+		t.Fatal(err)
+	}
+	mutant := strings.Replace(string(raw), "run-name: Deploy ${{ github.event.workflow_run.head_sha }}", "run-name: Deploy", 1)
+	if mutant == string(raw) {
+		t.Fatal("mutant did not apply")
+	}
+	if err := checkDeployRunName([]byte(mutant)); err == nil {
+		t.Error("a run-name without the candidate sha went undetected")
 	}
 }

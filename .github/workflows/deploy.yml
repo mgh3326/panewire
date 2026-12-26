@@ -1,5 +1,10 @@
 name: Deploy
 
+# The run name carries the candidate sha, so deploy-rerun-decide.sh can read it
+# from the run's display_title (hk 11017). The run's own head_sha is the default
+# branch head when the run was created, not the candidate.
+run-name: Deploy ${{ github.event.workflow_run.head_sha }}
+
 # The heavy stage (operator decision 2026-11-07,
 # hk:doc decision/2026-11-07/fleet-ci-three-tiers-r2 §1, §4-2): race, the
 # deploy target platform (macOS), the four release artifacts, the deployed
