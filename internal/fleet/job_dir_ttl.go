@@ -1,7 +1,6 @@
 package fleet
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,12 +9,16 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
+
+	"github.com/mgh3326/handoffkeep/client"
 
 	"github.com/mgh3326/panewire/internal/fleetevent"
 )
@@ -30,6 +33,8 @@ import (
 //
 // A pass is a dry run unless Apply is set, which only `panewire reap --apply
 // --expire-job-dirs` and the node sweep loop under [reap] job_dir_ttl do.
+// Only the node's loop uploads: before it judges such a dir again it sends hk
+// the report and result files hk does not confirm (ArchiveUnconfirmed).
 
 const (
 	// DefaultJobDirTTL is the TTL `reap --expire-job-dirs` uses when
@@ -76,9 +81,10 @@ type JobDirTTL struct {
 	TTL time.Duration
 	// Apply deletes the dirs the gate lets go; false only lists them.
 	Apply bool
-	// ArchiveDrafts publishes an old, unannounced report.draft.md before the
-	// node TTL pass expires its job. The command's TTL pass leaves this off.
-	ArchiveDrafts bool
+	// ArchiveUnconfirmed uploads every report and result file hk does not
+	// confirm, then judges the dir again. Only the node's TTL pass sets it,
+	// and only an apply pass acts on it.
+	ArchiveUnconfirmed bool
 	// Only limits the pass to these job ids; empty means every dir.
 	Only []string
 	// Out receives one line per dir and the summary; nil discards them.
@@ -95,6 +101,9 @@ type JobDirTTL struct {
 	// zero runs every pass.
 	Every time.Duration
 	last  time.Time
+	// refused holds the path and sha256 of each upload hk refused; they are
+	// not sent again while the process runs.
+	refused map[jobDirRefusal]bool
 	// beforeRecheck runs between the scan and the locked re-check of a dir
 	// the scan would delete; tests only.
 	beforeRecheck func(job string)
@@ -113,12 +122,13 @@ type JobDirTTL struct {
 }
 
 // JobDirTTLSummary counts one pass: dirs deleted (or, in a dry run, that
-// would be), dirs kept, the bytes freed (or that would be) and the dirs per
-// reason.
+// would be), dirs kept, the bytes freed (or that would be), the dirs per
+// reason and the files it uploaded that hk then confirmed.
 type JobDirTTLSummary struct {
 	Delete, Keep int
 	Bytes        int64
 	Reasons      map[string]int
+	Archived     int
 }
 
 // jobDirVerdict is the gate's answer for one dir: delete or keep, why, and
@@ -133,6 +143,18 @@ type jobDirVerdict struct {
 	// owner is the owner lane the job's own spawn receipt or submission named,
 	// when the gate read one (the listing's owner column).
 	owner string
+	// artifacts is what the gate read to judge the dir's artifacts. It is set
+	// once every earlier condition has passed, and nil before.
+	artifacts *jobDirArtifactSet
+}
+
+// jobDirArtifactSet is what the gate holds when it reaches the artifact check:
+// the job, its hk record (nil when hk holds none) and the report paths the job
+// recorded.
+type jobDirArtifactSet struct {
+	job      Job
+	rec      map[string]any
+	recorded []any
 }
 
 // jobDirShape is the inventory a re-check compares to see that a dir did not
@@ -182,6 +204,7 @@ func (p *JobDirTTL) Pass(ctx context.Context, a *App) (JobDirTTLSummary, error) 
 	}
 	panes := jobDirPanes{}
 	keepReasons := map[string]int{}
+	var uploads jobDirUploads
 	var listing *jobDirListingBuilder
 	if p.Listing != nil {
 		listing = newJobDirListingBuilder()
@@ -202,9 +225,18 @@ func (p *JobDirTTL) Pass(ctx context.Context, a *App) (JobDirTTLSummary, error) 
 		} else {
 			v = p.decide(ctx, a, root, id, panes)
 		}
-		if p.Apply && p.ArchiveDrafts && (v.reason == "report-unconfirmed" || v.reason == "report-sha-mismatch") {
-			if p.archiveUnannouncedDraft(ctx, a, root, id) {
-				v = p.decide(ctx, a, root, id, panes)
+		if p.Apply && p.ArchiveUnconfirmed && jobDirArtifactReason(v.reason) {
+			// The scan's pane list may be old by now: the dir is judged afresh
+			// before anything of it leaves the host.
+			v = p.decide(ctx, a, root, id, jobDirPanes{})
+			if v.artifacts != nil && jobDirArtifactReason(v.reason) {
+				changed, refused := p.archive(ctx, a, root, id, v, &uploads)
+				if changed {
+					v = p.decide(ctx, a, root, id, panes)
+				}
+				if refused && jobDirArtifactReason(v.reason) {
+					v.reason = "report-refused"
+				}
 			}
 		}
 		if v.remove && p.Apply {
@@ -228,7 +260,8 @@ func (p *JobDirTTL) Pass(ctx context.Context, a *App) (JobDirTTLSummary, error) 
 	fmt.Fprintf(out, "job-dir-ttl apply=%t ttl=%s delete=%d keep=%d bytes=%d reasons=%s\n", p.Apply, p.TTL, sum.Delete, sum.Keep, sum.Bytes, reasonCounts(sum.Reasons))
 	// The node's loop discards out, so the keep reasons go to the log too
 	// (hk 7214): a keep shows on every host without a dry run.
-	slog.Info("job dir ttl pass", "apply", p.Apply, "delete", sum.Delete, "keep", sum.Keep, "bytes", sum.Bytes, "keep_reasons", reasonCounts(keepReasons))
+	sum.Archived = uploads.archived
+	slog.Info("job dir ttl pass", "apply", p.Apply, "delete", sum.Delete, "keep", sum.Keep, "bytes", sum.Bytes, "keep_reasons", reasonCounts(keepReasons), "archived", sum.Archived)
 	if listing != nil {
 		p.Listing(listing.finish(now.UTC(), a.Jobs, p.TTL, sum, jobDirListingRowLimit))
 	}
@@ -248,10 +281,6 @@ func reasonCounts(counts map[string]int) string {
 // decide runs the delete gate for the dir id under root. The first condition
 // that fails names the reason to keep it.
 func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes jobDirPanes) jobDirVerdict {
-	return p.decideWithArchiveCandidate(ctx, a, root, id, panes, "", "")
-}
-
-func (p *JobDirTTL) decideWithArchiveCandidate(ctx context.Context, a *App, root, id string, panes jobDirPanes, archivePath, archiveSHA string) jobDirVerdict {
 	path := filepath.Join(a.Jobs, id)
 	if reason := confineJobDir(root, path, id); reason != "" {
 		return jobDirVerdict{reason: reason}
@@ -397,7 +426,8 @@ func (p *JobDirTTL) decideWithArchiveCandidate(ctx context.Context, a *App, root
 			return keep(reason)
 		}
 	}
-	if reason = a.jobDirArtifactsWithArchiveCandidate(ctx, root, path, j, rec, recorded, archivePath, archiveSHA); reason != "" {
+	v.artifacts = &jobDirArtifactSet{job: j, rec: rec, recorded: recorded}
+	if reason = a.jobDirArtifacts(ctx, root, path, j, rec, recorded); reason != "" {
 		return keep(reason)
 	}
 	if p.atEnd {
@@ -438,103 +468,244 @@ func (p *JobDirTTL) decideWithArchiveCandidate(ctx context.Context, a *App, root
 	return v
 }
 
-// archiveUnannouncedDraft publishes the only unconfirmed report when it is
-// the regular top-level report.draft.md, and writes the normal publication
-// receipt only after publishReport has confirmed the content-addressed hk
-// document. The caller's decision has already passed every earlier safety
-// gate, including age, terminal state, pane absence and close-intent checks.
-func (p *JobDirTTL) archiveUnannouncedDraft(ctx context.Context, a *App, root, id string) bool {
-	job, err := a.job(id)
-	if err != nil {
-		return false
+// maxJobDirUploads caps the uploads of one pass. What is left waits for the
+// next one.
+const maxJobDirUploads = 200
+
+// jobDirResultFiles are the result files of a job dir. A record result
+// confirms them; without one, each needs its own document (jobDirResultKey).
+var jobDirResultFiles = []string{"findings.json", "result.json"}
+
+// jobDirResultKey is the hk document key of the result file name whose bytes
+// have sha256 digest.
+func jobDirResultKey(id, name, digest string) string {
+	return "reports/" + id + "/files/" + name + "/sha256/" + digest + ".json"
+}
+
+// jobDirArtifactReason reports whether the gate kept a dir for a report or a
+// result file hk does not confirm: what an upload can change.
+func jobDirArtifactReason(reason string) bool {
+	return reason == "report-unconfirmed" || reason == "report-sha-mismatch" || reason == "result-unconfirmed"
+}
+
+// jobDirUploads counts one pass's uploads: the files sent, and those a read of
+// hk then confirmed.
+type jobDirUploads struct{ sends, archived int }
+
+// jobDirRefusal names the bytes hk refused to store: a path and its sha256.
+type jobDirRefusal struct{ path, sha string }
+
+// jobDirSend is what became of one upload.
+type jobDirSend int
+
+const (
+	jobDirSendFailed jobDirSend = iota // not sent, or hk did not take it
+	jobDirSent                         // hk accepted the put
+	jobDirRefused                      // hk refused these bytes, now or before
+)
+
+// send runs put for the file at path with sha256 digest, unless hk already
+// refused those bytes, the pass has no uploads left or still reports that the
+// dir changed. A 4xx answer other than 408 and 429 is hk refusing the content:
+// it is remembered and warned about once, without the content or hk's message.
+// Every other failure is tried again in a later pass.
+func (p *JobDirTTL) send(id, path, digest string, up *jobDirUploads, still func() bool, put func() error) jobDirSend {
+	refusal := jobDirRefusal{path: path, sha: digest}
+	if p.refused[refusal] {
+		return jobDirRefused
 	}
-	path, body, sha, ok := p.draftArchiveCandidate(ctx, a, root, id, job)
-	if !ok {
-		return false
+	if up.sends >= maxJobDirUploads || !still() {
+		return jobDirSendFailed
 	}
-	if v := p.decideWithArchiveCandidate(ctx, a, root, id, jobDirPanes{}, path, sha); !v.remove {
-		return false
-	}
-	key := reportDocumentKey(id, sha)
-	confirmed, why := reportDocumentConfirmed(ctx, key, id, sha)
-	if !confirmed || why != "" {
-		key, err = a.publishReport(ctx, job, path, body, sha)
-		if err != nil {
-			return false
+	up.sends++
+	err := put()
+	var answer *client.HTTPError
+	if errors.As(err, &answer) && answer.Status >= 400 && answer.Status < 500 && answer.Status != http.StatusRequestTimeout && answer.Status != http.StatusTooManyRequests {
+		if p.refused == nil {
+			p.refused = map[jobDirRefusal]bool{}
 		}
+		p.refused[refusal] = true
+		slog.Warn("job dir upload refused", "job", id, "file", filepath.Base(path), "status", answer.Status)
+		return jobDirRefused
+	}
+	if err != nil {
+		return jobDirSendFailed
+	}
+	return jobDirSent
+}
+
+// archive uploads, one at a time and by their exact bytes, every report and
+// result file of the dir id that hk does not confirm; gate is the verdict that
+// kept it for one of them, so every earlier condition passed. No lock is held
+// while a file is read and sent. One file that fails leaves the others to go.
+// changed reports an upload or a receipt, after which the dir is judged again;
+// refused reports a file hk refused.
+func (p *JobDirTTL) archive(ctx context.Context, a *App, root, id string, gate jobDirVerdict, up *jobDirUploads) (changed, refused bool) {
+	in := *gate.artifacts
+	reports, reason := jobDirReportFiles(root, filepath.Join(a.Jobs, id), id, in.recorded)
+	if reason != "" {
+		return false, false
+	}
+	// A job that came back to life writes into its dir. Every send looks first:
+	// a dir that changed since the gate judged it waits for the next pass.
+	still := func() bool {
+		now, err := jobDirShapeOfIgnoringEvents(filepath.Join(root, id), gate.shape.metadataEvents)
+		return err == nil && now.same(gate.shape)
+	}
+	// owed is the digest of a draft whose receipt is due. It is written last,
+	// so that the dir is not changed by the step while files are being sent.
+	owed := ""
+	for _, path := range reports {
+		if ctx.Err() != nil {
+			return changed, refused
+		}
+		sent, no, receipt := p.archiveReport(ctx, a, root, id, in.job, path, up, still)
+		changed, refused = changed || sent, refused || no
+		if receipt != "" {
+			owed = receipt
+		}
+	}
+	if !jobRecordHasResult(in.rec) {
+		for _, name := range jobDirResultFiles {
+			if ctx.Err() != nil {
+				return changed, refused
+			}
+			sent, no := p.archiveResult(ctx, id, in.job.Task, name, filepath.Join(root, id, name), up, still)
+			changed, refused = changed || sent, refused || no
+		}
+	}
+	if owed != "" && p.receiptDraft(ctx, a, root, id, filepath.Join(root, id, "report.draft.md"), owed) {
+		changed = true
+	}
+	return changed, refused
+}
+
+// archiveReport publishes the report at path as `done` does, when hk does not
+// confirm it. A top-level report.draft.md of a job with events that no
+// completion announced also needs a publication receipt: receipt is its digest
+// once a read of hk holds its bytes at the content-addressed key.
+func (p *JobDirTTL) archiveReport(ctx context.Context, a *App, root, id string, j Job, path string, up *jobDirUploads, still func() bool) (changed, refused bool, receipt string) {
+	_, digest, err := hashFile(path)
+	if err != nil {
+		return false, false, ""
+	}
+	key := reportDocumentKey(id, digest)
+	needsReceipt := path == filepath.Join(root, id, "report.draft.md") && len(j.Events) > 0 && !announcedReportHasSHA(j.Events, digest) && publishedDocument(j.Events, digest) == ""
+	var why string
+	if needsReceipt {
+		// The receipt names the content-addressed key, so only it counts.
+		_, why = reportDocumentConfirmed(ctx, key, id, digest)
+	} else {
+		why = reportConfirmedForPath(ctx, id, path, digest)
+	}
+	switch {
+	case why == "":
+	case why == "report-unconfirmed" || why == "report-sha-mismatch" && staleLegacyReportForArchive(ctx, id, path, digest):
+		body, err := readArchiveDraft(path, digest)
+		// A document body is JSON text, so bytes that are not UTF-8 would be
+		// stored altered. Past the inline bound they go as an attachment.
+		if err != nil || !utf8.Valid(body) && len(body) <= reportDocumentMaxBytes {
+			return false, false, ""
+		}
+		switch p.send(id, path, digest, up, still, func() error {
+			_, err := a.publishReport(ctx, j, path, body, digest)
+			return err
+		}) {
+		case jobDirRefused:
+			return false, true, ""
+		case jobDirSendFailed:
+			return false, false, ""
+		}
+		changed = true
+		if confirmed, _ := reportDocumentConfirmed(ctx, key, id, digest); !confirmed || !jobDirFileHolds(path, digest) {
+			return changed, false, ""
+		}
+		up.archived++
+	default:
+		return false, false, ""
+	}
+	if needsReceipt {
+		receipt = digest
+	}
+	return changed, false, receipt
+}
+
+// archiveResult uploads a result file of a job whose record holds no result. It
+// writes only a key hk has no document at: one holding other bytes is left.
+func (p *JobDirTTL) archiveResult(ctx context.Context, id, task, name, path string, up *jobDirUploads, still func() bool) (changed, refused bool) {
+	_, digest, err := hashFile(path)
+	if err != nil {
+		return false, false
+	}
+	key := jobDirResultKey(id, name, digest)
+	const missing = "missing"
+	if _, why := hkDocumentSHA(ctx, key, missing); why != missing {
+		return false, false
+	}
+	body, err := readArchiveDraft(path, digest)
+	if err != nil || !utf8.Valid(body) {
+		return false, false
+	}
+	// The job and task are set as publishReport sets them.
+	doc := client.Document{Key: key, Kind: "report", Job: id, Body: string(body), OriginClass: "job"}
+	if taskID, err := hkTaskID(task); err == nil {
+		doc.TaskID = &taskID
+	}
+	switch p.send(id, path, digest, up, still, func() error { return hkPutDocument(ctx, doc) }) {
+	case jobDirRefused:
+		return false, true
+	case jobDirSendFailed:
+		return false, false
+	}
+	if jobDirResultReason(ctx, id, name, path) == "" {
+		up.archived++
+	}
+	return true, false
+}
+
+// receiptDraft writes an archived draft's publication receipt under the job's
+// operation lock, once the gate still reaches the artifacts, the draft still
+// holds digest, no completion or receipt names it and hk holds its bytes.
+func (p *JobDirTTL) receiptDraft(ctx context.Context, a *App, root, id, path, digest string) bool {
+	// Never open the lock through a dir swapped for a symlink.
+	if confineJobDir(root, filepath.Join(a.Jobs, id), id) != "" {
+		return false
 	}
 	unlock, err := TryLockJobOperation(filepath.Join(a.Jobs, id))
 	if err != nil {
 		return false
 	}
 	defer unlock()
-	job, err = a.job(id)
-	if err != nil {
+	if p.decide(ctx, a, root, id, jobDirPanes{}).artifacts == nil {
 		return false
 	}
-	currentPath, currentBody, currentSHA, ok := p.draftArchiveCandidate(ctx, a, root, id, job)
-	if !ok || currentPath != path || currentSHA != sha || !bytes.Equal(currentBody, body) {
+	job, err := a.job(id)
+	if err != nil || announcedReportHasSHA(job.Events, digest) || publishedDocument(job.Events, digest) != "" {
 		return false
 	}
-	if current := p.decideWithArchiveCandidate(ctx, a, root, id, jobDirPanes{}, path, sha); !current.remove {
+	if _, err := readArchiveDraft(path, digest); err != nil {
 		return false
 	}
-	confirmed, why = reportDocumentConfirmed(ctx, key, id, sha)
-	if !confirmed || why != "" {
+	key := reportDocumentKey(id, digest)
+	if confirmed, _ := reportDocumentConfirmed(ctx, key, id, digest); !confirmed {
 		return false
 	}
-	if err := a.event(ctx, id, eventReportPublished, map[string]any{"report_sha256": sha, "document": key, "archived": true}); err != nil {
-		return false
-	}
-	return true
+	return a.event(ctx, id, eventReportPublished, map[string]any{"report_sha256": digest, "document": key, "archived": true}) == nil
 }
 
-func (p *JobDirTTL) draftArchiveCandidate(ctx context.Context, a *App, root, id string, job Job) (string, []byte, string, bool) {
-	path := filepath.Join(root, id, "report.draft.md")
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || noSymlinks(path) != nil {
-		return "", nil, "", false
-	}
-	reports, reason := jobDirReportFiles(root, filepath.Join(a.Jobs, id), id, ttlRecordedReports(job))
-	if reason != "" {
-		return "", nil, "", false
-	}
-	var body []byte
-	var digest string
-	found := false
-	for _, report := range reports {
-		_, sha, err := hashFile(report)
-		if err != nil {
-			return "", nil, "", false
-		}
-		why := reportConfirmedForPath(ctx, id, report, sha)
-		if why == "" {
-			if report == path && !announcedReportHasSHA(job.Events, sha) && publishedDocument(job.Events, sha) == "" {
-				contents, err := readArchiveDraft(report, sha)
-				if err != nil {
-					return "", nil, "", false
-				}
-				body, digest, found = contents, sha, true
-			}
-			continue
-		}
-		staleLegacy := report == path && why == "report-sha-mismatch" && staleLegacyReportForArchive(ctx, id, report, sha)
-		if report != path || found || why != "report-unconfirmed" && !staleLegacy || announcedReportHasSHA(job.Events, sha) || publishedDocument(job.Events, sha) != "" {
-			return "", nil, "", false
-		}
-		contents, err := readArchiveDraft(report, sha)
-		if err != nil {
-			return "", nil, "", false
-		}
-		body, digest, found = contents, sha, true
-	}
-	if !found {
-		return "", nil, "", false
-	}
-	return path, body, digest, true
+// jobDirFileHolds reports whether the file at path still has sha256 digest.
+func jobDirFileHolds(path, digest string) bool {
+	_, got, err := hashFile(path)
+	return err == nil && got == digest
 }
 
+// readArchiveDraft reads a file the archive step sends: a regular file, no
+// symlink anywhere in its path, at most maxArchivedDraftBytes, still with
+// sha256 digest.
 func readArchiveDraft(path, digest string) ([]byte, error) {
+	if err := noSymlinks(path); err != nil {
+		return nil, err
+	}
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -968,15 +1139,11 @@ func (a *App) spawnStatus(ctx context.Context, request string) (string, error) {
 // confirm; recorded are the report paths the job recorded. A leftover
 // pane-screen.txt is not confirmed here: it is an ordinary file of the dir.
 func (a *App) jobDirArtifacts(ctx context.Context, root, dir string, j Job, rec map[string]any, recorded []any) string {
-	return a.jobDirArtifactsWithArchiveCandidate(ctx, root, dir, j, rec, recorded, "", "")
-}
-
-func (a *App) jobDirArtifactsWithArchiveCandidate(ctx context.Context, root, dir string, j Job, rec map[string]any, recorded []any, archivePath, archiveSHA string) string {
 	reports, reason := jobDirReportFiles(root, dir, j.ID, recorded)
 	if reason != "" {
 		return reason
 	}
-	if reason = jobDirReportsWithArchiveCandidate(ctx, reports, j.ID, archivePath, archiveSHA); reason != "" {
+	if reason = jobDirReports(ctx, reports, j.ID); reason != "" {
 		return reason
 	}
 	for _, report := range reports {
@@ -987,21 +1154,41 @@ func (a *App) jobDirArtifactsWithArchiveCandidate(ctx context.Context, root, dir
 		if err != nil {
 			return "report-unconfirmed"
 		}
-		if report == archivePath && digest == archiveSHA {
-			continue
-		}
 		if !announcedReportHasSHA(j.Events, digest) && publishedDocument(j.Events, digest) == "" {
 			// An unannounced draft is archived only after both hk's exact-byte
 			// document and its durable local publication receipt exist.
 			return "report-unconfirmed"
 		}
 	}
-	for _, name := range []string{"findings.json", "result.json"} {
-		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil && !jobRecordHasResult(rec) || err != nil && !errors.Is(err, fs.ErrNotExist) {
+	for _, name := range jobDirResultFiles {
+		path := filepath.Join(dir, name)
+		if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
 			return "result-unconfirmed"
+		}
+		if jobRecordHasResult(rec) {
+			continue
+		}
+		if reason = jobDirResultReason(ctx, j.ID, name, path); reason != "" {
+			return reason
 		}
 	}
 	return a.jobDirEvidence(ctx, dir, j)
+}
+
+// jobDirResultReason is "" when hk holds the result file's own document with
+// the sha256 of its bytes.
+func jobDirResultReason(ctx context.Context, id, name, path string) string {
+	_, digest, err := hashFile(path)
+	if err != nil {
+		return "result-unconfirmed"
+	}
+	got, reason := hkDocumentSHA(ctx, jobDirResultKey(id, name, digest), "result-unconfirmed")
+	if reason == "" && got != digest {
+		return "result-unconfirmed"
+	}
+	return reason
 }
 
 // jobDirReportFiles lists the report files in dir (named id, under the real
@@ -1090,30 +1277,19 @@ func resolveExisting(path string) (string, error) {
 // instead. The job record's pin and the job's events play no part: a report
 // published but never pinned is still in hk.
 func jobDirReports(ctx context.Context, reports []string, id string) string {
-	return jobDirReportsWithArchiveCandidate(ctx, reports, id, "", "")
-}
-
-func jobDirReportsWithArchiveCandidate(ctx context.Context, reports []string, id, archivePath, archiveSHA string) string {
 	for _, path := range reports {
 		_, local, err := hashFile(path)
 		if err != nil {
 			return "report-unconfirmed"
 		}
-		reason := reportConfirmedForPath(ctx, id, path, local)
-		if reason == "report-unconfirmed" && path == archivePath && local == archiveSHA {
-			continue
-		}
-		if reason == "report-sha-mismatch" && path == archivePath && local == archiveSHA && staleLegacyReportForArchive(ctx, id, path, local) {
-			continue
-		}
-		if reason != "" {
+		if reason := reportConfirmedForPath(ctx, id, path, local); reason != "" {
 			return reason
 		}
 	}
 	return ""
 }
 
-// staleLegacyReportForArchive allows a new draft to be archived when only its
+// staleLegacyReportForArchive allows a report to be archived when only its
 // old basename key contains different bytes. The exact digest key must be
 // absent; a mismatch at that key remains an integrity failure.
 func staleLegacyReportForArchive(ctx context.Context, id, path, digest string) bool {
