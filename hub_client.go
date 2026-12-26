@@ -857,6 +857,9 @@ type hubClientConnection struct {
 	acceptsNodeLoops atomic.Bool
 	// acceptsHostDisk is the same for hubFeatureHostDisk (host_disk.go).
 	acceptsHostDisk atomic.Bool
+	// acceptsHostMemorySwapTotal is the same for hubFeatureHostMemorySwapTotal
+	// (checks.go): host_memory may carry swap_total_mb.
+	acceptsHostMemorySwapTotal atomic.Bool
 	// acceptsRelayUncertainBatch is the same for hubFeatureRelayUncertainBatch
 	// (busy_relay.go): the one summary of an uncertain batch goes only to such a hub.
 	acceptsRelayUncertainBatch atomic.Bool
@@ -2428,6 +2431,7 @@ func (client *HubClient) serveConnection(ctx context.Context, connection *websoc
 				peer.acceptsSpawnStageCheckout.Store(slices.Contains(message.Features, hubFeatureSpawnStageCheckout))
 				peer.acceptsNodeLoops.Store(slices.Contains(message.Features, hubFeatureNodeLoops))
 				peer.acceptsHostDisk.Store(slices.Contains(message.Features, hubFeatureHostDisk))
+				peer.acceptsHostMemorySwapTotal.Store(slices.Contains(message.Features, hubFeatureHostMemorySwapTotal))
 				peer.acceptsRelayUncertainBatch.Store(slices.Contains(message.Features, hubFeatureRelayUncertainBatch))
 				// Published last: a reader that sees featuresKnown must also see
 				// every accept bit above, or a held final loss could be written
@@ -2881,6 +2885,12 @@ func (client *HubClient) heartbeatEvent(ctx context.Context) hubClientEvent {
 			// still sampled, so the next one stays a delta.
 			memory = cloneHubHostMemory(memory)
 			memory.SwapOutPerS = nil
+		}
+		if memory != nil && memory.SwapTotalMB != nil && !client.swapTotalPeerAccepted() {
+			// The same closed-payload rule: an older hub refuses the name
+			// (hubFeatureHostMemorySwapTotal). The total is still read.
+			memory = cloneHubHostMemory(memory)
+			memory.SwapTotalMB = nil
 		}
 		heartbeat.HostMemory = memory
 	}
