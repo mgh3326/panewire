@@ -565,6 +565,16 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 					job, ok = completed, true
 					completedNewOrder = true
 					completedOrderAt = orderAt
+				} else if err == nil && completed.OwnerLane != "" {
+					// A finished job with no newer order still gets the account look:
+					// its pane can be at the account choice. The skip below (the old
+					// job path) is unchanged.
+					found, shown, err := m.accountLook(ctx, completed, agent, now)
+					if err != nil {
+						m.logger.Warn("stall safety account look failed", "job", completed.JobID, "pane", agent.PaneID, "error", err)
+					} else if shown {
+						accountFound = append(accountFound, found)
+					}
 				}
 			}
 			if ok {
@@ -732,8 +742,10 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 			return err
 		}
 	}
-	if err := m.noticeAccountPanes(ctx, accountFound, now); err != nil {
-		return err
+	// A failed notice is retried at the next pass with the same records; it
+	// must not stop the examinations and deliveries that follow.
+	if err := m.noticeAccountPanes(ctx, accountFound); err != nil {
+		m.logger.Warn("stall safety account notice failed", "error", err)
 	}
 	return m.drain(ctx, now)
 }

@@ -775,12 +775,15 @@ changed. Those panes stop there and herdr reports them idle, so the examination
 would wait for `--stall-safety-limit`. The scan reads such a pane's screen once,
 at the first pass two minutes after the pane left the working state, and this
 happens before the skips above, so a pane that is READY, waiting on its lane,
-pushed since its order or on a terminal task is read too. Each pass sends one
-`blocked` event to the design lane naming every pane it found, `[stall-account]
-host <host>: Claude login changed; … job <job> pane <pane> owner <owner>`. Each
-other owner lane gets one `info` line naming its own panes, with cause
-`claude_account_changed`. A pane is named once per idle episode, also after a
-node restart, and a return to work starts a new episode. Neither notice holds an
+pushed since its order or on a terminal task is read too. Each pass sends
+`blocked` events to the design lane, split so that each fits the typed line,
+which together name every pane it found: `[stall-account] host <host>: Claude
+login changed; … job <job> pane <pane> owner <owner>`. Each other owner lane gets
+`info` lines for its own panes, split the same way; a line naming a single job
+carries that job's notice (cause `claude_account_changed`, so its owner-notify
+mode applies), and a line naming several jobs carries none. A pane is named once
+per idle episode, also after a node restart, and a return to work starts a new
+episode; a notice that fails is retried at the next pass with the same records. Neither notice holds an
 email address or a line of the screen, and nothing is typed or pressed in any
 pane. A failed read is tried again at the next pass, at most three reads per
 episode. The 30-minute examination is unchanged, except that when its screen

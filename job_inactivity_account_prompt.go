@@ -201,13 +201,15 @@ func (m *stallSafetyManager) accountLook(ctx context.Context, job HubActiveJob, 
 	return stallAccountFound{job: job.JobID, pane: agent.PaneID, owner: job.OwnerLane, idle: look.idle}, true, nil
 }
 
-// noticeAccountPanes sends the pass's account notices. The design lane gets one
-// blocked event naming every pane found; each other owner lane gets one info
-// line naming its own panes. The event ids come from the panes and the idle
-// episodes they were found in, so a retried pass writes the same records, and a
-// later episode of the same pane is a new event. Panes are marked named only
-// after their events are recorded.
-func (m *stallSafetyManager) noticeAccountPanes(ctx context.Context, found []stallAccountFound, now time.Time) error {
+// noticeAccountPanes sends the pass's account notices. Panes are split into
+// events that each fit the typed-line limit, so no pane is dropped from a text:
+// the design lane gets one blocked event per chunk of panes, and each other
+// owner lane gets one info line per chunk of its own panes. An event's id comes
+// from its panes' idle episodes and its CreatedAt from the newest of them, so a
+// retried pass writes identical records (a duplicate with the same text is
+// accepted by ensureLaneEmitRecord). Panes are marked named only after all their
+// events are recorded; a failed pass is retried with the same chunks.
+func (m *stallSafetyManager) noticeAccountPanes(ctx context.Context, found []stallAccountFound) error {
 	if len(found) == 0 {
 		return nil
 	}
@@ -218,36 +220,37 @@ func (m *stallSafetyManager) noticeAccountPanes(ctx context.Context, found []sta
 		return found[i].pane < found[j].pane
 	})
 	host := fleetEventHost()
-	keys := make(map[string]string, len(found))
-	passKeys := make([]string, 0, len(found))
-	byOwner := map[string][]stallAccountFound{}
-	for _, f := range found {
-		key := stallAccountKey(host, f)
-		keys[f.pane] = key
-		passKeys = append(passKeys, key)
-		byOwner[f.owner] = append(byOwner[f.owner], f)
+	designText := func(panes []stallAccountFound) string {
+		return fmt.Sprintf("[stall-account] host %s: Claude login changed; %d pane(s) show the account choice or its notice, nothing was typed: %s", host, len(panes), stallAccountPanes(panes, true))
 	}
-	designText := accountNoticeText(fmt.Sprintf("[stall-account] host %s: Claude login changed; %d pane(s) show the account choice or its notice, nothing was typed: %s", host, len(found), stallAccountPanes(found, true)))
-	if err := stallLaneEvent(m.root, m.enqueue, m.designLane, "stall-account:"+stallAccountID(passKeys), "blocked", designText, "", now, nil); err != nil {
-		return err
-	}
-	owners := make([]string, 0, len(byOwner))
-	for owner := range byOwner {
-		if owner != m.designLane {
-			owners = append(owners, owner)
+	for _, chunk := range accountChunks(found, designText) {
+		id := "stall-account:" + stallAccountID(stallAccountKeys(host, chunk))
+		if err := stallLaneEvent(m.root, m.enqueue, m.designLane, id, "blocked", designText(chunk), "", stallAccountAt(chunk), nil); err != nil {
+			return err
 		}
+	}
+	byOwner := map[string][]stallAccountFound{}
+	var owners []string
+	for _, f := range found {
+		if f.owner == m.designLane {
+			continue
+		}
+		if _, seen := byOwner[f.owner]; !seen {
+			owners = append(owners, f.owner)
+		}
+		byOwner[f.owner] = append(byOwner[f.owner], f)
 	}
 	sort.Strings(owners)
 	for _, owner := range owners {
 		panes := byOwner[owner]
-		ownerKeys := make([]string, 0, len(panes))
-		for _, f := range panes {
-			ownerKeys = append(ownerKeys, keys[f.pane])
+		ownerText := func(part []stallAccountFound) string {
+			return fmt.Sprintf("[stall-account] host %s: Claude login changed; %d of your pane(s) show the account choice or its notice, nothing was typed: %s", host, len(part), stallAccountPanes(part, false))
 		}
-		info := accountNoticeText(fmt.Sprintf("[stall-account] host %s: Claude login changed; %d of your pane(s) show the account choice or its notice, nothing was typed: %s", host, len(panes), stallAccountPanes(panes, false)))
-		notice := ownerNoticeFor(panes[0].job, stallAccountOwnerCause, false)
-		if err := stallLaneEvent(m.root, m.enqueue, owner, "stall-account-info:"+stallAccountID(ownerKeys), "info", info, "", now, notice); err != nil {
-			return err
+		for _, chunk := range accountChunks(panes, ownerText) {
+			id := "stall-account-info:" + stallAccountID(stallAccountKeys(host, chunk))
+			if err := stallLaneEvent(m.root, m.enqueue, owner, id, "info", ownerText(chunk), "", stallAccountAt(chunk), stallAccountNotice(chunk)); err != nil {
+				return err
+			}
 		}
 	}
 	for _, f := range found {
@@ -258,11 +261,57 @@ func (m *stallSafetyManager) noticeAccountPanes(ctx context.Context, found []sta
 	return nil
 }
 
-// accountNoticeText bounds a notice to the typed-line limit every relay text
-// keeps (truncateLaneEventText).
-func accountNoticeText(text string) string {
-	bounded, _ := truncateLaneEventText(text)
-	return bounded
+// accountChunks splits panes, in order, into runs whose text, as text builds
+// it, fits the typed-line limit. A run is never empty.
+func accountChunks(panes []stallAccountFound, text func([]stallAccountFound) string) [][]stallAccountFound {
+	var chunks [][]stallAccountFound
+	var cur []stallAccountFound
+	for _, p := range panes {
+		next := append(append([]stallAccountFound{}, cur...), p)
+		if len(cur) > 0 && len(text(next)) > laneEventTextLimit {
+			chunks = append(chunks, cur)
+			cur = []stallAccountFound{p}
+			continue
+		}
+		cur = next
+	}
+	if len(cur) > 0 {
+		chunks = append(chunks, cur)
+	}
+	return chunks
+}
+
+// stallAccountKeys is the episode key of each pane in a chunk.
+func stallAccountKeys(host string, panes []stallAccountFound) []string {
+	keys := make([]string, 0, len(panes))
+	for _, f := range panes {
+		keys = append(keys, stallAccountKey(host, f))
+	}
+	return keys
+}
+
+// stallAccountAt is the newest idle episode start in a chunk: a stable time for
+// the event's record, so a retry writes the same CreatedAt.
+func stallAccountAt(panes []stallAccountFound) time.Time {
+	var at time.Time
+	for _, f := range panes {
+		if f.idle.After(at) {
+			at = f.idle
+		}
+	}
+	return at
+}
+
+// stallAccountNotice is the owner-notify notice of an info line. It names a job
+// only when every pane on the line belongs to that job: the hub applies one
+// job's mode to the whole line, so a multi-job line carries none.
+func stallAccountNotice(panes []stallAccountFound) *ownerInfoNotice {
+	for _, f := range panes[1:] {
+		if f.job != panes[0].job {
+			return nil
+		}
+	}
+	return ownerNoticeFor(panes[0].job, stallAccountOwnerCause, false)
 }
 
 // stallAccountKey identifies one pane's idle episode for the notice ids.

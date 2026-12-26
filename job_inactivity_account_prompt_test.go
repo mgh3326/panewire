@@ -472,3 +472,151 @@ func TestStallAccountPromptExaminationNamesTheCause(t *testing.T) {
 		})
 	}
 }
+
+// A pass that fails after its notice was recorded leaves the panes unmarked;
+// the next pass finds the same panes and writes the same records. That retry
+// must not fail the pass, or the stall delivery behind it stops.
+func TestStallAccountPromptRetriedNoticeIsIdempotent(t *testing.T) {
+	screen := accountFixtureScreen(t, "dialog.screen")
+	a := newAccountTest(t, func(context.Context, string) (string, error) { return screen, nil })
+	pane := claudePane("idle")
+	a.scan(a.rig.now, pane)
+	a.scan(a.rig.now.Add(2*time.Minute), pane)
+	if account, _ := accountEvents(a.rig.owner); len(account) != 2 {
+		t.Fatalf("first notice: %+v", account)
+	}
+	// Simulate the failed pass: the panes were recorded but never marked named.
+	if _, err := a.rig.store.db.Exec(`UPDATE stall_account_looks SET named=0,done=0`); err != nil {
+		t.Fatal(err)
+	}
+	a.scan(a.rig.now.Add(3*time.Minute), pane)
+}
+
+// accountPaneNames is the panes a notice text names, in order.
+func accountPaneNames(text string) []string {
+	body := text[strings.LastIndex(text, ": ")+2:]
+	var names []string
+	for _, item := range strings.Split(body, "; ") {
+		fields := strings.Fields(item)
+		for i, f := range fields {
+			if f == "pane" && i+1 < len(fields) {
+				names = append(names, fields[i+1])
+			}
+		}
+	}
+	return names
+}
+
+// A finished pane whose job has no newer order is still looked at: its pane
+// can sit at the account choice. Without the prompt it gets no notice.
+func TestStallAccountPromptFinishedPaneWithoutNewOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name, screen string
+		want         int
+	}{
+		{"prompt", accountFixtureScreen(t, "dialog.screen"), 2},
+		{"no prompt", plainAccountScreen, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newAccountTest(t, func(context.Context, string) (string, error) { return tc.screen, nil })
+			now := a.rig.now
+			a.m.lookup = func(context.Context, string) (HubActiveJob, bool, error) { return HubActiveJob{}, false, nil }
+			a.m.completedJob = func(context.Context, string) (HubActiveJob, bool, error) {
+				return HubActiveJob{JobID: "job-done", OwnerLane: "owner"}, true, nil
+			}
+			a.m.lastComplete = func(context.Context, string, string) (time.Time, bool, error) {
+				return now.Add(-time.Minute), true, nil
+			}
+			a.m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) {
+				return now.Add(-2 * time.Minute), nil
+			}
+			pane := claudePane("idle")
+			a.scan(now, pane)
+			a.scan(now.Add(2*time.Minute), pane)
+			a.scan(now.Add(3*time.Minute), pane)
+			if account, _ := accountEvents(a.rig.owner); len(account) != tc.want {
+				t.Fatalf("notices=%+v, want %d", account, tc.want)
+			}
+		})
+	}
+}
+
+// Sixty panes found in one pass are named in events that each fit the typed
+// line: every pane is named, none is cut off a text.
+func TestStallAccountPromptLongPassNamesEveryPane(t *testing.T) {
+	screen := accountFixtureScreen(t, "dialog.screen")
+	a := newAccountTest(t, func(context.Context, string) (string, error) { return screen, nil })
+	const panes = 60
+	var agents []HerdrAgentState
+	for i := 1; i <= panes; i++ {
+		pane := "workspace:pane-" + strconv.Itoa(i)
+		agents = append(agents, HerdrAgentState{PaneID: pane, WorkspaceID: "workspace", Label: "worker-" + pane, Status: "idle", Harness: "claude"})
+	}
+	a.m.lookup = func(_ context.Context, pane string) (HubActiveJob, bool, error) {
+		return HubActiveJob{JobID: "job-" + strings.TrimPrefix(pane, "workspace:"), OwnerLane: "owner-a"}, true, nil
+	}
+	a.scan(a.rig.now, agents...)
+	a.scan(a.rig.now.Add(2*time.Minute), agents...)
+	seen := map[string]int{}
+	designEvents := 0
+	for _, e := range a.rig.owner {
+		if !strings.HasPrefix(e.EventID, "stall-account") {
+			continue
+		}
+		if len(e.Text) > laneEventTextLimit {
+			t.Fatalf("notice of %d bytes is over the typed line: %q", len(e.Text), e.Text[:80])
+		}
+		if e.HubActiveJob.OwnerLane == "panewire-design" {
+			designEvents++
+			for _, name := range accountPaneNames(e.Text) {
+				seen[name]++
+			}
+		}
+	}
+	if designEvents < 2 {
+		t.Fatalf("design events=%d, want the panes split over several", designEvents)
+	}
+	for i := 1; i <= panes; i++ {
+		name := "workspace:pane-" + strconv.Itoa(i)
+		if seen[name] != 1 {
+			t.Fatalf("%s named %d times across the design notices", name, seen[name])
+		}
+	}
+}
+
+// An owner's info line carries a job's notice only when every pane on it belongs
+// to that job; the hub applies one job's owner-notify mode to the whole line.
+func TestStallAccountPromptInfoCarriesOneJobsNotice(t *testing.T) {
+	screen := accountFixtureScreen(t, "dialog.screen")
+	a := newAccountTest(t, func(context.Context, string) (string, error) { return screen, nil })
+	jobs := map[string]struct{ job, owner string }{
+		"workspace:pane-1": {"job-1", "owner-a"},
+		"workspace:pane-2": {"job-2", "owner-a"},
+		"workspace:pane-3": {"job-3", "owner-b"},
+	}
+	a.m.lookup = func(_ context.Context, pane string) (HubActiveJob, bool, error) {
+		j := jobs[pane]
+		return HubActiveJob{JobID: j.job, OwnerLane: j.owner}, true, nil
+	}
+	var agents []HerdrAgentState
+	for _, pane := range []string{"workspace:pane-1", "workspace:pane-2", "workspace:pane-3"} {
+		agents = append(agents, HerdrAgentState{PaneID: pane, WorkspaceID: "workspace", Label: "worker-" + pane, Status: "idle", Harness: "claude"})
+	}
+	a.scan(a.rig.now, agents...)
+	a.scan(a.rig.now.Add(2*time.Minute), agents...)
+	for _, e := range a.rig.owner {
+		if !strings.HasPrefix(e.EventID, "stall-account-info") {
+			continue
+		}
+		switch e.HubActiveJob.OwnerLane {
+		case "owner-a":
+			if e.Notice != nil {
+				t.Fatalf("two jobs on one info line carry notice %+v", e.Notice)
+			}
+		case "owner-b":
+			if e.Notice == nil || e.Notice.Job != "job-3" || e.Notice.Cause != stallAccountOwnerCause {
+				t.Fatalf("one job's line carries notice %+v", e.Notice)
+			}
+		}
+	}
+}
