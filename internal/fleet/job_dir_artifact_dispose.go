@@ -496,7 +496,16 @@ func (a *App) jobDirOwners(dir, id string) []string {
 type jobDirMarks struct {
 	events     []Event  // the event files that can be read, in name order
 	submission []string // owner lanes the submission's arguments name
+	reports    []any    // report paths the submission's arguments name
+	task       string   // hk task of a claim or receipt, else of the arguments
 	keep       bool     // a record marks the job --keep
+}
+
+// jobDirRelativeReport is a --report-relative value under the jobs root,
+// joined as written: filepath.Join would clean away what jobDirReportFiles
+// has to see.
+func jobDirRelativeReport(jobs, relative string) string {
+	return strings.TrimSuffix(filepath.Clean(jobs), "/") + "/" + relative
 }
 
 // jobDirRecordMarks reads the event files and the submission of dir, following
@@ -516,7 +525,17 @@ func jobDirRecordMarks(dir string) jobDirMarks {
 			}
 			ev.Kind = cmp.Or(ev.Kind, ev.Type)
 			ev.name = entry.Name()
+			for _, stamp := range []string{ev.CreatedAt, ev.TS} {
+				if at, err := time.Parse(time.RFC3339Nano, stamp); err == nil {
+					ev.when = at
+					break
+				}
+			}
 			marks.events = append(marks.events, ev)
+			switch ev.Kind {
+			case "job.claim", "job.claimed", "job.reclaim", "job.spawned":
+				marks.task = cmp.Or(scalar(ev.Payload["task_id"]), marks.task)
+			}
 			marks.keep = marks.keep || boolean(ev.Payload, "keep", false)
 		}
 	}
@@ -529,16 +548,27 @@ func jobDirRecordMarks(dir string) jobDirMarks {
 			continue
 		}
 		name, value, joined := strings.Cut(strings.TrimLeft(sub.Args[i], "-"), "=")
-		switch name {
-		case "owner":
-			if !joined && i+1 < len(sub.Args) {
-				i++
-				value = sub.Args[i]
-			}
-			marks.submission = append(marks.submission, value)
-		case "keep":
+		if name == "keep" {
 			set, err := strconv.ParseBool(value)
 			marks.keep = marks.keep || !joined || err == nil && set
+			continue
+		}
+		if name != "owner" && name != "task" && name != "report" && name != "report-relative" {
+			continue
+		}
+		if !joined && i+1 < len(sub.Args) {
+			i++
+			value = sub.Args[i]
+		}
+		switch {
+		case name == "owner":
+			marks.submission = append(marks.submission, value)
+		case name == "task":
+			marks.task = cmp.Or(marks.task, value)
+		case name == "report":
+			marks.reports = append(marks.reports, value)
+		case value != "":
+			marks.reports = append(marks.reports, jobDirRelativeReport(filepath.Dir(dir), value))
 		}
 	}
 	return marks
@@ -549,12 +579,8 @@ func jobDirRecordMarks(dir string) jobDirMarks {
 // events that can be read, and beside the dir, for the conditions it would
 // have judged from it. None is waivable.
 func (a *App) jobDirUnreadHold(ctx context.Context, id string, marks jobDirMarks, panes jobDirPanes) string {
-	j := Job{ID: id, Events: marks.events}
-	if _, open := pendingHubCloseIntent(j); open {
+	if jobDirHubCloseUnsettled(marks.events) {
 		return "hub-close-open"
-	}
-	if _, pending := pendingCreditRejection(j); pending {
-		return "credit-publication-pending"
 	}
 	// A saved failure report may predate a PR that only the ledger names.
 	if pendingFailureRefreshHeld(a.Jobs, id) {
@@ -579,14 +605,42 @@ func (a *App) jobDirUnreadHold(ctx context.Context, id string, marks jobDirMarks
 	return ""
 }
 
+// jobDirHubCloseUnsettled reports a readable hub-close intent that no
+// cancellation of its request, settlement or new attempt followed. Unlike
+// pendingHubCloseIntent it does not match the intent to the attempt's pane:
+// the event that names them may be the one that cannot be read.
+func jobDirHubCloseUnsettled(events []Event) bool {
+	open := map[string]bool{}
+	for _, ev := range ledgerOrder(events) {
+		switch {
+		case ev.Kind == hubCloseIntentKind:
+			open[str(ev.Payload, "request_id")] = true
+		case ev.Kind == hubCloseCancelKind:
+			delete(open, str(ev.Payload, "request_id"))
+		case ev.Kind == "job.claim", ev.Kind == "job.claimed", ev.Kind == "job.reclaim", ev.Kind == "job.spawned", ev.Kind == "job.reprompted", hubCloseSettledLoss(ev):
+			clear(open)
+		}
+	}
+	return len(open) > 0
+}
+
 // jobDirSpawnPending names why the spawn dir's submission receipt asked for may
 // still start: the hub's operation has not finished (spawn-pending), or cannot
 // be read. "" when the dir holds no receipt that names a request, or the
 // operation ended: without landing, or with the pane up. Every other state, and
-// one this client does not know, is under way. Neither reason is waivable.
+// one this client does not know, is under way. A receipt that is there and
+// cannot be read may name a spawn under way too (spawn-status-unreadable).
+// Neither reason is waivable.
 func (a *App) jobDirSpawnPending(ctx context.Context, dir string) string {
+	file := filepath.Join(dir, "submission.json")
 	var sub Submission
-	if !readJobDirRecordFile(filepath.Join(dir, "submission.json"), &sub) || sub.RequestID == "" {
+	if !readJobDirRecordFile(file, &sub) {
+		if _, err := os.Lstat(file); errors.Is(err, fs.ErrNotExist) {
+			return ""
+		}
+		return "spawn-status-unreadable"
+	}
+	if sub.RequestID == "" {
 		return ""
 	}
 	state, err := a.spawnStatus(ctx, sub.RequestID)

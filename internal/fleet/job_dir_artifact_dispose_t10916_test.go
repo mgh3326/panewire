@@ -889,6 +889,162 @@ func TestJobDirDisposeSpawnUnderWay(t *testing.T) {
 	})
 }
 
+// A receipt that is there and cannot be read may name a spawn under way: with
+// no hk record it keeps the folder. With a record, the folder is disposed of as
+// the leftover the contract makes it.
+func TestJobDirDisposeUnreadableReceipt(t *testing.T) {
+	receipts := map[string]func(r *ttlRig){
+		"not JSON":           func(r *ttlRig) { r.write("s1", "submission.json", []byte("{not json")) },
+		"a wrong field type": func(r *ttlRig) { r.write("s1", "submission.json", []byte(`{"request_id":7}`)) },
+		"a directory":        func(r *ttlRig) { r.write("s1", "submission.json/part", []byte("x\n")) },
+		"over the bound": func(r *ttlRig) {
+			raw, _ := json.Marshal(Submission{RequestID: "0f8fad5b-d9cb-469f-a165-70867728950e", Brief: strings.Repeat("b", jobDirRecordFileBytes)})
+			r.write("s1", "submission.json", raw)
+		},
+		"not JSON beside events": func(r *ttlRig) {
+			putEvent(r.t, r.a, "s1", "job.claim", map[string]any{"owner_lane": "owner", "parent_lane": "parent", "task_id": "42", "role": "implementer"})
+			r.write("s1", "submission.json", []byte("{not json"))
+		},
+	}
+	for name, seed := range receipts {
+		t.Run(name, func(t *testing.T) {
+			r := newTTLRig(t)
+			seed(r)
+			r.age("s1")
+			wantRefused(t, r, "s1", "spawn-status-unreadable", "--no-owner")
+			if out, code := r.apply("0123456789abcdef", "s1", "--no-owner"); code != exitStateConflict || !r.exists("s1") || r.puts() != 0 {
+				t.Fatalf("apply exit=%d:\n%s", code, out)
+			}
+			r.store.records["s1"] = map[string]any{"job_id": "s1", "state": "completed"}
+			r.planOf("s1", "--no-owner")
+		})
+	}
+}
+
+// What can be read of a ledger or submission a disposal passes over still
+// counts: the reports it names are judged, and its event times age the folder.
+func TestJobDirDisposeCountsWhatItCanRead(t *testing.T) {
+	const name = "summary.txt" // no report*.md, so only a record names it
+	completion := func(r *ttlRig, payload map[string]any) {
+		putEvent(r.t, r.a, "j1", "job.claim", map[string]any{"owner_lane": "owner", "parent_lane": "parent", "task_id": "42", "role": "implementer"})
+		putEvent(r.t, r.a, "j1", "job.spawned", map[string]any{"pane_id": "w:j1", "herdr_session": "default", "label": "j1", "cwd": r.dir("j1")})
+		putEvent(r.t, r.a, "j1", "job.completed", payload)
+		r.write("j1", "events/9999-job.note.json", []byte("{not json"))
+	}
+	reports := []struct {
+		shape, id string
+		seed      func(r *ttlRig)
+	}{
+		{"events-unreadable", "j1", func(r *ttlRig) { completion(r, map[string]any{"report": filepath.Join(r.dir("j1"), name)}) }},
+		{"events-unreadable, relative to the spawn's directory", "j1", func(r *ttlRig) { completion(r, map[string]any{"report": name}) }},
+		{"submission-unreadable", "s1", func(r *ttlRig) {
+			r.seedSubmission("s1", "--a-newer-flag", "x", "--report", filepath.Join(r.dir("s1"), name))
+		}},
+		{"submission-unreadable, relative to the jobs root", "s1", func(r *ttlRig) {
+			r.seedSubmission("s1", "--a-newer-flag", "x", "--report-relative=s1/"+name)
+		}},
+		{"submission-mismatch", "s1", func(r *ttlRig) {
+			r.seedSubmission("s1", "--job", "another", "--report-relative", "s1/"+name)
+		}},
+	}
+	for _, c := range reports {
+		t.Run("report named: "+c.shape, func(t *testing.T) {
+			r := newTTLRig(t)
+			c.seed(r)
+			r.write(c.id, name, []byte("the outcome\n"))
+			r.age(c.id)
+			r.store.records[c.id] = map[string]any{"job_id": c.id, "state": "completed"}
+			if out, _ := r.planOf(c.id); !strings.Contains(out, "report-unconfirmed") {
+				t.Fatalf("the plan does not name the unconfirmed report:\n%s", out)
+			}
+			r.hk.Handle(hkFails("GET /v1/documents/reports", http.StatusInternalServerError, `{"error":"boom"}`))
+			wantRefused(t, r, c.id, "hk-unreadable")
+		})
+	}
+	// The rig's plan runs 73 h after its base, so these events are an hour old
+	// while every file is older than the floor.
+	for _, stamp := range []string{"created_at", "ts"} {
+		t.Run("recent event: "+stamp, func(t *testing.T) {
+			r := newTTLRig(t)
+			at := r.base.Add(72 * time.Hour).Format(time.RFC3339Nano)
+			r.write("j1", "events/0001-job.note.json", []byte(`{"kind":"job.note","`+stamp+`":"`+at+`","payload":{"owner_lane":"owner"}}`))
+			r.write("j1", "events/9999-job.note.json", []byte("{not json"))
+			r.age("j1")
+			r.store.records["j1"] = map[string]any{"job_id": "j1", "state": "completed"}
+			wantRefused(t, r, "j1", "too-young", "--no-owner")
+			r.now = r.base.Add(145 * time.Hour)
+			r.planOf("j1", "--no-owner")
+		})
+	}
+}
+
+// The spawn event may be the unreadable one, so an intent that nothing cancels
+// or supersedes holds the folder even when no readable event names its attempt.
+func TestJobDirDisposeHubCloseWithoutItsSpawn(t *testing.T) {
+	intent := map[string]any{"request_id": "close-request", "attempt": "0001-job.spawned.json", "pane_id": "w:j1", "label": "j1", "end_reason": hubCloseReason}
+	seed := func(r *ttlRig) {
+		putEvent(r.t, r.a, "j1", "job.claim", map[string]any{"owner_lane": "owner", "parent_lane": "parent", "task_id": "42", "role": "implementer"})
+		r.write("j1", "events/0001-job.spawned.json", []byte("{not json"))
+		putEvent(r.t, r.a, "j1", hubCloseIntentKind, intent)
+		r.store.records["j1"] = map[string]any{"job_id": "j1", "state": "completed"}
+	}
+	t.Run("open", func(t *testing.T) {
+		r := newTTLRig(t)
+		seed(r)
+		r.age("j1")
+		wantRefused(t, r, "j1", "hub-close-open")
+	})
+	for name, after := range map[string]struct {
+		kind    string
+		payload map[string]any
+	}{
+		"cancelled":  {hubCloseCancelKind, map[string]any{"request_id": "close-request"}},
+		"settled":    {"job.lost", map[string]any{"reason": hubCloseLostReason, "final": true}},
+		"superseded": {"job.claim", map[string]any{"owner_lane": "owner", "task_id": "42"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newTTLRig(t)
+			seed(r)
+			putEvent(t, r.a, "j1", after.kind, after.payload)
+			r.age("j1")
+			r.planOf("j1")
+		})
+	}
+}
+
+// The task of an unread ledger or submission is still where evidence is looked
+// up, so hk that cannot be read refuses the folder as it would a read one.
+func TestJobDirDisposeUnreadTaskAsksHK(t *testing.T) {
+	shapes := map[string]struct {
+		id   string
+		seed func(r *ttlRig)
+	}{
+		"events-unreadable": {"j1", func(r *ttlRig) {
+			putEvent(r.t, r.a, "j1", "job.claim", map[string]any{"owner_lane": "owner", "parent_lane": "parent", "task_id": "42", "role": "implementer"})
+			r.write("j1", "events/9999-job.note.json", []byte("{not json"))
+		}},
+		"submission-unreadable": {"s1", func(r *ttlRig) { r.seedSubmission("s1", "--a-newer-flag", "x") }},
+	}
+	for name, c := range shapes {
+		t.Run(name, func(t *testing.T) {
+			r := newTTLRig(t)
+			c.seed(r)
+			r.write(c.id, "evidence/run.log", []byte("log\n"))
+			r.age(c.id)
+			r.noArtifactRecord()
+			r.store.records[c.id] = map[string]any{"job_id": c.id, "state": "completed"}
+			if out, _ := r.planOf(c.id); !strings.Contains(out, "evidence-unconfirmed") {
+				t.Fatalf("plan:\n%s", out)
+			}
+			r.hk.mu.Lock()
+			r.hk.handle = nil
+			r.hk.mu.Unlock()
+			r.hk.Handle(hkFails("GET /v1/tasks", http.StatusInternalServerError, `{"error":"boom"}`))
+			wantRefused(t, r, c.id, "hk-unreadable")
+		})
+	}
+}
+
 // Acceptance 6: a folder with a repository in it is refused.
 func TestJobDirDisposeRefusesGit(t *testing.T) {
 	bare := func(r *ttlRig, at string) {

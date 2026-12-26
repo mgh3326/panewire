@@ -353,14 +353,17 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 	// judged as a leftover, keeping what its readable records still say.
 	unread := false
 	var marks jobDirMarks
-	asLeftover := func() {
-		leftover, unread = true, true
-		marks = jobDirRecordMarks(path)
-		j = Job{ID: id, Keep: marks.keep}
-	}
 	// recorded holds every report path the receipt, a completion or the
 	// submission named, as recorded; jobDirReports confirms those in the dir.
 	var recorded []any
+	asLeftover := func() {
+		leftover, unread = true, true
+		marks = jobDirRecordMarks(path)
+		// What can still be read counts: the events' reports and times, the
+		// task, and the reports the submission's arguments name.
+		j = Job{ID: id, Task: marks.task, Keep: marks.keep, Events: marks.events}
+		recorded = append(recorded, marks.reports...)
+	}
 	if _, err = os.Lstat(filepath.Join(path, "events")); err == nil {
 		if j, err = a.job(id); err != nil {
 			switch {
@@ -432,8 +435,7 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 				// trailing separator) is not clean once joined either, so it
 				// keeps the dir there as report-path-unreadable, at its place
 				// in the gate order.
-				jobs := strings.TrimSuffix(filepath.Clean(a.Jobs), "/")
-				recorded = append(recorded, jobs+"/"+s.ReportRelative)
+				recorded = append(recorded, jobDirRelativeReport(a.Jobs, s.ReportRelative))
 			}
 		}
 	}

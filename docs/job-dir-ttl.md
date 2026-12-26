@@ -498,8 +498,12 @@ The command adds its own refusals:
 A ledger or submission that cannot be read leaves the folder judged as a
 [leftover](#leftovers-without-events): age, watcher, then its hk record,
 which must be `completed`, `lost` or absent. What the readable files still
-show also holds it: `keep`, an owner lane, an open hub close, an unpublished
-credit rejection, a saved failure report and a live spawned pane. A record
+show still counts: `keep`, an owner lane, an unpublished credit rejection, a
+saved failure report, a live spawned pane and a hub close that no readable event
+cancels, settles or supersedes hold the folder; the times in the readable events
+count towards its age; the reports those events or the submission's arguments
+name are judged as reports; and the task they name is where evidence is looked
+up. A record
 that exists and is not terminal always refuses, also for `not-a-job`,
 `hk-missing`, `pane-unknown` and `pane-session-unknown`.
 
@@ -508,7 +512,11 @@ folder has a `submission.json` that names a request, the hub's operation must
 have ended without landing, or have the pane up (`succeeded`, `landed`); in any
 other state, one added later included, the folder is kept (`spawn-pending`), and
 so is one whose state cannot be read (`spawn-status-unreadable`). This holds
-however the folder is judged. The TTL pass keeps such a folder as `hk-missing`.
+however the folder is judged; the TTL pass keeps a submitted folder with no
+record as `hk-missing`. A `submission.json` that is there but cannot be read
+(not JSON, over 16 MiB, not a regular file) may name such a spawn, so it answers
+`spawn-status-unreadable` too: without an hk record that folder is not disposed
+of.
 
 For a name that is no job id there is no hk or herdr lookup: age, inventory,
 `keep`, the watcher and the command's own refusals apply.
