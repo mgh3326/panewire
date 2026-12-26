@@ -326,27 +326,37 @@ func (client *HubClient) sweepJobDirs(ctx context.Context, expiry *fleet.JobDirT
 		client.nodeLoopNoteError(nodeJobDirTTL)
 		return
 	}
-	client.expireJobDirs(ctx, app, expiry)
+	// The pass has returned and holds none of its locks: its listing is written
+	// now (node_job_dir_listing.go).
+	if listing := client.expireJobDirs(ctx, app, expiry); listing != nil {
+		client.writeJobDirListing(ctx, *listing)
+	}
 }
 
 // expireJobDirs runs the job dir TTL (docs/job-dir-ttl.md), deleting, only
 // when the node's hosts config sets [reap] job_dir_ttl. Unset, it does
 // nothing: a deploy changes no dir until the key is set. Each locked
 // re-check and delete holds the node's command lock, as a sweep close does.
-func (client *HubClient) expireJobDirs(ctx context.Context, app *fleet.App, expiry *fleet.JobDirTTL) {
+// It returns the listing of the pass it ran, nil when it ran none; the caller
+// writes that listing (it writes no document itself).
+func (client *HubClient) expireJobDirs(ctx context.Context, app *fleet.App, expiry *fleet.JobDirTTL) *fleet.JobDirListing {
 	ttl, ok := fleet.ConfiguredJobDirTTL(app.Config)
 	if !ok {
-		return
+		return nil
 	}
 	expiry.TTL, expiry.Apply = ttl, true
 	expiry.Exclusive = func() func() {
 		client.nodeCommandMu.Lock()
 		return client.nodeCommandMu.Unlock
 	}
+	var listing *fleet.JobDirListing
+	expiry.Listing = func(l fleet.JobDirListing) { listing = &l }
 	if _, err := expiry.Pass(ctx, app); err != nil {
 		slog.Warn("job dir ttl failed", "reason", "jobs-unreadable")
 		client.nodeLoopNoteError(nodeJobDirTTL)
+		return nil
 	}
+	return listing
 }
 
 // slogWarnWriter sends the fleet app's warning lines to the daemon's log.

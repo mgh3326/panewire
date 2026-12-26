@@ -73,6 +73,53 @@ the quiet period after the pass verifies its current draft identity and hk
 document. The event-lock mtime remains metadata and does not restart the
 quiet period.
 
+## Kept listing (hk 10937)
+
+Every node TTL pass that runs also lists the folders it kept, so which folder
+is kept, why, and how large it is can be read without a dry run on the host.
+The pass builds the listing as its last step (`JobDirTTL.Listing`,
+`internal/fleet/job_dir_listing.go`); the CLI and the at-end pass build none.
+
+**Where.** The node writes one hk document per host, kind `note`, at the key
+`ops/job-dirs/<machine id>`, with no job and no date. Each write replaces the
+last. The machine id is the one the node registers with the hub under.
+
+**When.** After an hourly TTL pass has returned, with none of the pass's
+locks and not the node's one-acting-command lock held, the node writes when
+it has not yet written in this process, or 24 h have passed since its last
+successful write, on the node's clock. The write has a 30 s timeout. A failed
+write logs one WARN per failure streak (the reason kind only, never the error
+text) and the next hourly pass tries again. A failed write never delays,
+stops or changes the pass, and the pass's own log line is the same.
+
+**Body.** One JSON object:
+
+```text
+{"v":1,"at":"<RFC3339 UTC>","machine":"…","root":"…","ttl":"24h0m0s",
+ "kept":N,"kept_bytes":N,"deleted":N,"deleted_bytes":N,
+ "reasons":{"<reason>":{"count":N,"bytes":N}},"rows_cut":N,
+ "rows":[{"name":"…","reason":"…","bytes":N|null,"newest":"<RFC3339 UTC>"|null,"owner":"<lane>"}]}
+```
+
+- `kept`, `kept_bytes` and `reasons` count every kept folder. `kept_bytes`
+  and a reason's `bytes` sum only the folders whose shape was read.
+- `deleted` and `deleted_bytes` are this pass's own deletes (in a dry run,
+  the ones it would make).
+- `rows` lists each kept folder, sorted by `bytes` largest first, a null last,
+  then by name. At most 2,000 rows are listed; `rows_cut` counts the rest.
+- `bytes` and `newest` come from the shape the gate read. A plain folder the
+  gate keeps before it reads a shape (`invalid-id`, `tombstone`) is measured
+  once with the same read-only helper. A symlink or a folder outside the root
+  is never followed or read: both are `null`. A shape that could not be read
+  is `null`, never `0`. `newest` is also `null` for a folder with no activity
+  time.
+- `owner` is the owner lane of the job's own spawn receipt (`job.spawned`
+  `owner_lane`) or of its submission (`--owner`) when the gate already read one;
+  otherwise `""`. No extra hk, hub or herdr read is made for it.
+
+The listing changes no verdict: the gate's order and reasons are those in the
+table above.
+
 ## The delete gate
 
 Every condition is required; the first that fails names the reason the

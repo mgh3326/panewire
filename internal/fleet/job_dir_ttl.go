@@ -83,6 +83,11 @@ type JobDirTTL struct {
 	Only []string
 	// Out receives one line per dir and the summary; nil discards them.
 	Out io.Writer
+	// Listing, when set, receives the listing of a pass that ran
+	// (job_dir_listing.go), as the pass's last step. Nil for the CLI and the
+	// at-end pass. It reads the pass's result only: no verdict or log line
+	// depends on it.
+	Listing func(JobDirListing)
 	// Exclusive, when set, is held around each locked re-check and delete
 	// (the node's one-acting-command lock) and returns its release.
 	Exclusive func() func()
@@ -122,6 +127,12 @@ type jobDirVerdict struct {
 	remove bool
 	reason string
 	shape  jobDirShape
+	// shapeOK is whether shape was read in full; a listing row without it
+	// has null bytes and newest.
+	shapeOK bool
+	// owner is the owner lane the job's own spawn receipt or submission named,
+	// when the gate read one (the listing's owner column).
+	owner string
 }
 
 // jobDirShape is the inventory a re-check compares to see that a dir did not
@@ -171,6 +182,10 @@ func (p *JobDirTTL) Pass(ctx context.Context, a *App) (JobDirTTLSummary, error) 
 	}
 	panes := jobDirPanes{}
 	keepReasons := map[string]int{}
+	var listing *jobDirListingBuilder
+	if p.Listing != nil {
+		listing = newJobDirListingBuilder()
+	}
 	for _, entry := range entries {
 		if !entry.IsDir() && entry.Type()&fs.ModeSymlink == 0 {
 			continue
@@ -203,6 +218,9 @@ func (p *JobDirTTL) Pass(ctx context.Context, a *App) (JobDirTTLSummary, error) 
 		} else {
 			sum.Keep++
 			keepReasons[v.reason]++
+			if listing != nil {
+				listing.keep(root, filepath.Join(a.Jobs, id), id, v)
+			}
 		}
 		sum.Reasons[v.reason]++
 		fmt.Fprintf(out, "job=%s action=%s reason=%s bytes=%d\n", id, action, v.reason, v.shape.bytes)
@@ -211,6 +229,9 @@ func (p *JobDirTTL) Pass(ctx context.Context, a *App) (JobDirTTLSummary, error) 
 	// The node's loop discards out, so the keep reasons go to the log too
 	// (hk 7214): a keep shows on every host without a dry run.
 	slog.Info("job dir ttl pass", "apply", p.Apply, "delete", sum.Delete, "keep", sum.Keep, "bytes", sum.Bytes, "keep_reasons", reasonCounts(keepReasons))
+	if listing != nil {
+		p.Listing(listing.finish(now.UTC(), a.Jobs, p.TTL, sum, jobDirListingRowLimit))
+	}
 	return sum, nil
 }
 
@@ -239,7 +260,7 @@ func (p *JobDirTTL) decideWithArchiveCandidate(ctx context.Context, a *App, root
 		return jobDirVerdict{reason: "invalid-id"}
 	}
 	shape, err := jobDirShapeOf(path)
-	v := jobDirVerdict{shape: shape}
+	v := jobDirVerdict{shape: shape, shapeOK: err == nil}
 	keep := func(reason string) jobDirVerdict {
 		v.reason = reason
 		return v
@@ -268,6 +289,7 @@ func (p *JobDirTTL) decideWithArchiveCandidate(ctx context.Context, a *App, root
 			}
 			hubSide = true
 		}
+		v.owner = str(j.Receipt, "owner_lane")
 		if !hubSide && pendingFailureNeedsLedger(a, j) {
 			return keep("failure-refresh-pending")
 		}
@@ -275,6 +297,7 @@ func (p *JobDirTTL) decideWithArchiveCandidate(ctx context.Context, a *App, root
 		if len(archivedReceipts) > 0 {
 			shape, err = jobDirShapeOfIgnoringEvents(path, slices.Sorted(maps.Keys(archivedReceipts)))
 			if err != nil {
+				v.shapeOK = false
 				return keep("unreadable")
 			}
 			v.shape = shape
@@ -307,6 +330,7 @@ func (p *JobDirTTL) decideWithArchiveCandidate(ctx context.Context, a *App, root
 			return keep("submission-mismatch")
 		default:
 			submitter, request = true, sub.RequestID
+			v.owner = s.Owner
 			j = Job{ID: id, Task: s.Task, Keep: s.Keep}
 			recorded = append(recorded, s.Report)
 			if s.ReportRelative != "" {
