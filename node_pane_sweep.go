@@ -129,7 +129,7 @@ func (client *HubClient) jobRelayOwed(ctx context.Context, job string) (bool, er
 			return true, errors.New("job event unstattable")
 		}
 	}
-	now := time.Now()
+	now := client.nowUTC()
 	record := newHubIndexedJob(job, info, true, load)
 	// No active-job cut: the relay's own dormancy filter would hide a job
 	// whose row is still sent but unpersisted. The mtime window is the relay

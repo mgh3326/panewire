@@ -946,7 +946,7 @@ func (q CLIQuota) Pools(ctx context.Context) (map[string]PoolView, error) {
 	// Projections are paced at the document's own measurement time.
 	now, e := time.Parse(time.RFC3339Nano, doc.GeneratedAt)
 	if e != nil {
-		now = time.Now()
+		now = q.now()
 	}
 	// The status document can repeat a provider id (a stale cached row plus a
 	// fresh measurement); usable rows win, and among them the strictest
