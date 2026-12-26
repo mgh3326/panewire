@@ -462,9 +462,10 @@ first fault is recorded. Backoff between budget copies is 1, 5 and 15 minutes.
 - `pane_account_prompt` revives as `working_wait_expired` does, for `job.*`
   rows too: an escalation, join or revocation at the parent lane's pane, any
   other report at its owner lane's. A copy refused at the account choice again
-  records that fault after `revive_requested`, and the next idle wake returns
-  `revived` and the label count before it asks. The return is read from the row,
-  so a failed write is made again at the wake after
+  records that fault after `revive_requested`, which the take moved to its own
+  time, and the next idle wake returns `revived` and the label count before it
+  asks. The return is read from the row, so a failed write is made again at the
+  wake after
   ([relay-harness-delivery.md](relay-harness-delivery.md), "The account
   choice").
 - A build before the revive counted its idle copy in `labelled` alone and kept
