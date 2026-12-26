@@ -1398,7 +1398,11 @@ func (q *quotaStopManager) finishPass(ctx context.Context, now time.Time) {
 				q.infoToOwner(r.owner, "quota-stop-resumed:"+r.id, fmt.Sprintf("resumed %s (%s quota reset) in pane %s", r.job, r.pool, r.pane), ownerNoticeFor(r.job, "quota_stop_resumed", false), now)
 			}
 		} else {
-			q.failResume(ctx, r.id, r.pane, "submission_unproven", now)
+			reason := "submission_unproven"
+			if sent.Evidence == relayAccountPromptEvidence {
+				reason = "account_prompt" // hk 11019: nothing was typed.
+			}
+			q.failResume(ctx, r.id, r.pane, reason, now)
 		}
 	}
 }

@@ -149,6 +149,19 @@ func (h *HubServer) joinDeliveryIncident(ctx context.Context, row noticeMember, 
 	}
 	machine, pane := h.noticeDestination(row)
 	key := incidentKey{design: design, machine: machine, fault: row.fault}
+	if row.fault == relayDroppedAccountPrompt {
+		key.machine = paneNoticeScope(machine, pane)
+		slot, err := store.noticeSlot(ctx, key)
+		if err != nil {
+			later("notice_slot_unread")
+			return true
+		}
+		if noticeHeld(key, slot, h.now()) {
+			h.logger.Info("relay unconfirmed escalation skipped; the design lane was told of this pane", "event_id", record.ID, "lane", row.lane, "design_lane", design, "reason", row.fault)
+			forget()
+			return true
+		}
+	}
 	incident, err := store.joinIncident(ctx, key, h.paneHarness(machine, pane), row.id, withheld, h.now().UTC())
 	if errors.Is(err, errNoticeMemberChanged) {
 		return true // a drop or a confirmation ended the wait meanwhile
@@ -169,7 +182,7 @@ func (h *HubServer) joinDeliveryIncident(ctx context.Context, row noticeMember, 
 func (h *HubServer) logFoldedNotice(ctx context.Context, key incidentKey, incident, eventID int64, row noticeMember, design string) {
 	store := h.inbox.store
 	slot, err := store.noticeSlot(ctx, key)
-	if err != nil || !noticeSlotHeld(slot, h.now()) {
+	if err != nil || !noticeHeld(key, slot, h.now()) {
 		return
 	}
 	members, err := store.incidentMembers(ctx, incident)
@@ -253,7 +266,7 @@ func (h *HubServer) noticeDeliveryIncident(ctx context.Context, incident *delive
 		h.logger.Warn("delivery notice slot was not read", "incident", incident.id, "error", store.loggable("notice slot", err))
 		return
 	}
-	if noticeSlotHeld(slot, h.now()) {
+	if noticeHeld(incident.key, slot, h.now()) {
 		return
 	}
 	forget := func(row noticeMember) {
@@ -303,7 +316,11 @@ func (h *HubServer) noticeDeliveryIncident(ctx context.Context, incident *delive
 	text := unconfirmedEscalationText(record, named.lane, machine, pane, incident.key.fault, classifyObligationFault(incident.key.fault) == obligationMaybeTyped)
 	if folded := len(due) - 1; folded > 0 {
 		// The rows are longest due first, so the named one is the earliest.
-		text += fmt.Sprintf(" (+%d more unconfirmed for this host since %s UTC)", folded, time.UnixMilli(named.dueAt).UTC().Format("15:04"))
+		scope := "host"
+		if incident.key.fault == relayDroppedAccountPrompt {
+			scope = "pane"
+		}
+		text += fmt.Sprintf(" (+%d more unconfirmed for this %s since %s UTC)", folded, scope, time.UnixMilli(named.dueAt).UTC().Format("15:04"))
 	}
 	// The id is fixed until a notice is committed, so a repeat of a post whose
 	// reply was lost is answered by the durable idempotency.

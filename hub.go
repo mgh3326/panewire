@@ -2108,8 +2108,8 @@ func (h *HubServer) handleRelayAckContext(ctx context.Context, machineID string,
 			return
 		}
 		rearm := false
-		if ack.Reason == relayDroppedWorkingExpired && h.inbox != nil {
-			rearm = h.retainWorkingExpiredReason(key, pending)
+		if awaitsIdleWake(ack.Reason) && h.inbox != nil {
+			rearm = h.retainIdleWakeReason(key, pending, ack.Reason)
 		}
 		write := h.scheduleRelayRetry(ctx, pending, obligationFaultFor(ack.Reason))
 		if write == relayFaultFailed {
@@ -2132,6 +2132,8 @@ func (h *HubServer) handleRelayAckContext(ctx context.Context, machineID string,
 		}
 		return
 	}
+	// Anything but relay.unconfirmed is a delivery the pane accepted (hk 11019).
+	h.releaseAccountPromptNotice(ctx, machineID, ack.Pane)
 	pending, acknowledged := h.acknowledgeRelayPending(machineID, ack)
 	if !acknowledged {
 		// A wake line has no row, so its ack is dropped without a read

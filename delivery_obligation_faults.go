@@ -48,7 +48,8 @@ const (
 	// obligationSafe: nothing is known to be in the pane; retry to the budget.
 	obligationSafe
 	// obligationWorkingExpired: nothing was typed because the pane stayed
-	// working. No budget retry; one revived copy at an idle wake.
+	// working or waited at Claude's account choice (hk 11019). No budget
+	// retry; one revived copy at an idle wake.
 	obligationWorkingExpired
 	// obligationNeverRetry: the lane's job ended, so no pane will take it.
 	obligationNeverRetry
@@ -58,7 +59,7 @@ func classifyObligationFault(fault string) obligationClass {
 	switch fault {
 	case obligationAckTimeout, obligationFaultUnrouted, relayDroppedPaneReadFailed, relayDroppedRetriesExhausted:
 		return obligationSafe
-	case relayDroppedWorkingExpired:
+	case relayDroppedWorkingExpired, relayDroppedAccountPrompt:
 		return obligationWorkingExpired
 	case relayDroppedJobEnded:
 		return obligationNeverRetry
@@ -70,7 +71,7 @@ func classifyObligationFault(fault string) obligationClass {
 func obligationFaultFor(reason string) string {
 	switch reason {
 	case obligationAckTimeout, relayDroppedPaneReadFailed, relayDroppedRetriesExhausted, relayDroppedWorkingExpired,
-		relayDroppedCheckPane, relayDroppedJobEnded:
+		relayDroppedCheckPane, relayDroppedJobEnded, relayDroppedAccountPrompt:
 		return reason
 	case relayUnconfirmedPromptFailed:
 		return obligationFaultPromptUnproven
@@ -144,7 +145,7 @@ func obligationFaultReplaces(fault string) (condition string, args []any) {
 	}
 	replaced := []string{"", obligationAckTimeout, obligationFaultUnrouted}
 	if fault != obligationAckTimeout && fault != obligationFaultUnrouted && fault != obligationFaultUnconfirmed {
-		replaced = append(replaced, relayDroppedPaneReadFailed, relayDroppedRetriesExhausted, relayDroppedWorkingExpired)
+		replaced = append(replaced, relayDroppedPaneReadFailed, relayDroppedRetriesExhausted, relayDroppedWorkingExpired, relayDroppedAccountPrompt)
 	}
 	if fault == relayDroppedPaneReadFailed || fault == relayDroppedCheckPane {
 		replaced = append(replaced, obligationFaultReadUnproven)
@@ -156,12 +157,13 @@ func obligationFaultReplaces(fault string) (condition string, args []any) {
 }
 
 // noticedAtReport reports whether a design lane is told of fault at its first
-// report: the node has said the text may be in the pane. A prompt_failed or
+// report: the node has said the text may be in the pane, or that only a person
+// can free the pane (pane_account_prompt, hk 11019). A prompt_failed or
 // unproven pane read report is not yet its last word; the drop that settles it
 // decides (noteObligationDrop). Every other noticed fault waits for the row to
 // be exhausted.
 func noticedAtReport(fault string) bool {
-	return fault == relayDroppedMaybeInPane || fault == relayDroppedCheckPane || fault == obligationFaultUnproven
+	return fault == relayDroppedMaybeInPane || fault == relayDroppedCheckPane || fault == obligationFaultUnproven || fault == relayDroppedAccountPrompt
 }
 
 // retriesDone reports whether no further budget copy of a row of kind is owed.
@@ -176,9 +178,10 @@ func (o openObligation) retriesDone(kind string) bool {
 		// one labelled copy in its life.
 		return class == obligationWorkingExpired || class == obligationMaybeTyped && o.labelled > 0
 	default:
-		// A job.* copy carries no label and no idle wake revives it. A working
-		// expiry has no budget copy at all (design v4 §6); a maybe-typed fault
-		// earns one; only a safe fault earns the whole budget (hk 6935).
+		// A job.* copy carries no label. A working expiry has no budget copy at
+		// all (design v4 §6) and no idle wake revives it; an account choice has
+		// no budget copy but is revived (hk 11019); a maybe-typed fault earns
+		// one; only a safe fault earns the whole budget (hk 6935).
 		return class == obligationWorkingExpired || class != obligationSafe && o.spent > o.attemptsSeen
 	}
 }

@@ -14,7 +14,12 @@ import "strings"
 
 // relayReplaySourceIdle names the idle-wake re-delivery in replay logs and
 // broadcasts, beside relayReplaySourceStartup and relayReplaySourceHello.
-const relayReplaySourceIdle = "idle"
+// relayReplaySourceAccountChoice is the same re-delivery on a hub with no inbox
+// store for a row held back by Claude's account choice.
+const (
+	relayReplaySourceIdle          = "idle"
+	relayReplaySourceAccountChoice = "idle_account_choice"
+)
 
 // redeliverWorkingExpiredOnIdle runs on an idle-wake route request: the pane
 // has settled idle or done. A row whose working expiry is still being written
@@ -27,7 +32,7 @@ func (h *HubServer) redeliverWorkingExpiredOnIdle(machine string, request idleWa
 	wake := idleRedeliveryWakeOf(request)
 	h.mu.Lock()
 	for key, pending := range h.relayControl.relayPending {
-		if pending.dropReason != relayDroppedWorkingExpired || pending.machine != machine || pending.pane != request.Pane {
+		if !awaitsIdleWake(pending.dropReason) || pending.machine != machine || pending.pane != request.Pane {
 			continue
 		}
 		if pending.idleWake.Pane == "" || wake.newerThan(idleRedeliveryWakeOf(pending.idleWake)) {
@@ -40,7 +45,7 @@ func (h *HubServer) redeliverWorkingExpiredOnIdle(machine string, request idleWa
 }
 
 // requestWorkingExpiredRevive asks for the revived copy of the oldest
-// working-expired row among the lanes routed to the pane. Only a wake newer
+// untyped row (working-expired, or held back by an account choice) among the lanes routed to the pane. Only a wake newer
 // than the last one that asked for a row of the pane asks for another, so a
 // retried request for a wake already used, or for an older one, asks for
 // nothing. A wake that finds no row is not used up.
@@ -56,10 +61,16 @@ func (h *HubServer) requestWorkingExpiredRevive(machine string, request idleWake
 	if err != nil {
 		return
 	}
-	var lanes []string
+	atPane := func(route reportRelayRoute) bool {
+		return !route.Sink && route.Machine == machine && route.Pane == request.Pane
+	}
+	var lanes, childLanes []string
 	for lane, route := range routes {
-		if !route.Sink && route.Machine == machine && route.Pane == request.Pane {
+		if atPane(route) {
 			lanes = append(lanes, lane)
+		}
+		if route.Parent != "" && atPane(routes[route.Parent]) {
+			childLanes = append(childLanes, lane)
 		}
 	}
 	if len(lanes) == 0 {
@@ -74,7 +85,7 @@ func (h *HubServer) requestWorkingExpiredRevive(machine string, request idleWake
 		return
 	}
 	store := h.inbox.store
-	marked, err := store.requestObligationRevive(h.closeCtx, lanes, h.now().UTC())
+	marked, err := store.requestObligationRevive(h.closeCtx, lanes, h.now().UTC(), childLanes...)
 	if err != nil {
 		h.logger.Warn("idle re-delivery was not requested; the next idle wake asks again", "machine", machine, "pane", request.Pane, "error", store.loggable("revive request", err))
 		return
@@ -122,9 +133,18 @@ func (wake idleRedeliveryWake) newerThan(previous idleRedeliveryWake) bool {
 // Nothing was typed the first time, so unlike the restart label it does not
 // warn of a duplicate; it says why the message arrives late.
 func relayIdleRedeliveryLabel(record handoffkeepRelayEvent) string {
-	stamp := "unknown-time"
+	return "[held while this pane was working - first sent " + relayFirstSentStamp(record) + " - delivered now that it is idle] "
+}
+
+// relayAccountChoiceLabel is relayIdleRedeliveryLabel for a row held back
+// while the pane showed Claude's account choice (hk 11019).
+func relayAccountChoiceLabel(record handoffkeepRelayEvent) string {
+	return "[held while this pane waited at Claude's account choice - first sent " + relayFirstSentStamp(record) + " - delivered now that it is idle] "
+}
+
+func relayFirstSentStamp(record handoffkeepRelayEvent) string {
 	if when, ok := unconfirmedMarkFirstSent(record); ok {
-		stamp = when.In(relayUnconfirmedLabelZone).Format("2006-01-02 15:04:05 MST")
+		return when.In(relayUnconfirmedLabelZone).Format("2006-01-02 15:04:05 MST")
 	}
-	return "[held while this pane was working - first sent " + stamp + " - delivered now that it is idle] "
+	return "unknown-time"
 }

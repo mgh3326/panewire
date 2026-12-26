@@ -1,9 +1,11 @@
 package panewire
 
-// The one revived copy of a working_wait_expired obligation (hk 6820, hk 4289
-// T3). An idle wake only asks for it, on the obligation; the next pass takes
-// it. The request and the copy are both durable, so a restart between them
-// loses neither, and revived bounds the row to one such copy in its life.
+// The one revived copy of an obligation whose text was never typed
+// (awaitsIdleWake; hk 6820, hk 4289 T3, hk 11019). An idle wake only asks for
+// it, on the obligation; the next pass takes it. The request and the copy are
+// both durable, so a restart between them loses neither, and revived bounds the
+// row to one such copy in its life. A copy the account choice refused typed
+// nothing and is not counted.
 
 import (
 	"context"
@@ -42,18 +44,42 @@ func (o openObligation) revivable(now time.Time) bool {
 }
 
 // requestObligationRevive asks for the revived copy of one row: the oldest
-// working_wait_expired lane.event of lanes still inside its window. While a
+// untyped row (awaitsIdleWake) of the pane still inside its window. lanes are
+// the lanes routed to the pane, and childLanes the lanes whose parent is one of
+// them, for the job reports typed into a parent. A lane.event qualifies for
+// either untyped fault. A job.* report qualifies only when the account choice
+// refused it (hk 11019): its working expiry has no revive (hk 6935). While a
 // recent request among them is untaken no further row is asked for, so two
 // rows are not queued into one idle turn. It reports whether a row was marked.
-func (s *laneInboxStore) requestObligationRevive(parent context.Context, lanes []string, now time.Time) (bool, error) {
+func (s *laneInboxStore) requestObligationRevive(parent context.Context, lanes []string, now time.Time, childLanes ...string) (bool, error) {
 	ctx, done := s.op(parent)
 	defer done()
-	marks := strings.TrimSuffix(strings.Repeat("?,", len(lanes)), ",")
-	eligible := obligationOpen + ` AND kind='lane.event' AND fault=? AND revived=0 AND lane IN (` + marks + `)`
-	args := []any{relayDroppedWorkingExpired}
-	for _, lane := range lanes {
-		args = append(args, lane)
+	var args []any
+	in := func(values []string) string {
+		for _, value := range values {
+			args = append(args, value)
+		}
+		return `IN (` + strings.TrimSuffix(strings.Repeat("?,", len(values)), ",") + `)`
 	}
+	args = append(args, relayDroppedWorkingExpired, relayDroppedAccountPrompt)
+	rows := `(kind='lane.event' AND fault IN (?,?) AND lane ` + in(lanes) + `)`
+	args = append(args, relayDroppedAccountPrompt)
+	rows += ` OR (fault=? AND kind<>'lane.event' AND kind NOT ` + in(parentRoutedKinds) + ` AND lane ` + in(lanes) + `)`
+	if len(childLanes) > 0 {
+		args = append(args, relayDroppedAccountPrompt)
+		rows += ` OR (fault=? AND kind ` + in(parentRoutedKinds) + ` AND lane ` + in(childLanes) + `)`
+	}
+	// A revived copy refused at the account choice typed nothing, so its row
+	// gets the revive back (hk 11019). The refusal is read from the row, whose
+	// fault was recorded after the request: a failed write here is made again
+	// at the next wake, which no report or drop has to repeat.
+	if _, err := s.db.ExecContext(ctx, s.q(`UPDATE delivery_obligations
+		SET revived=0,revive_requested=0,labelled=CASE WHEN labelled>0 THEN labelled-1 ELSE 0 END
+		WHERE revived=1 AND fault=? AND revive_requested>0 AND last_fault_at>revive_requested AND `+obligationOpen+` AND (`+rows+`)`),
+		append([]any{relayDroppedAccountPrompt}, args...)...); err != nil {
+		return false, err
+	}
+	eligible := obligationOpen + ` AND revived=0 AND (` + rows + `)`
 	var pending int
 	if err := s.db.QueryRowContext(ctx, s.q(`SELECT count(*) FROM delivery_obligations WHERE `+eligible+` AND revive_requested>?`),
 		append(args, now.Add(-obligationReviveBackoff).UnixMilli())...).Scan(&pending); err != nil || pending > 0 {
@@ -70,7 +96,7 @@ func (s *laneInboxStore) requestObligationRevive(parent context.Context, lanes [
 	}
 	// next_at=0 puts the row at the head of the next pass.
 	result, err := s.db.ExecContext(ctx, s.q(`UPDATE delivery_obligations SET revive_requested=?,next_at=0,updated_at=?
-		WHERE id=? AND fault=? AND revived=0 AND revive_requested=0 AND `+obligationOpen), now.UnixMilli(), now.UnixMilli(), id, relayDroppedWorkingExpired)
+		WHERE id=? AND fault IN (?,?) AND revived=0 AND revive_requested=0 AND `+obligationOpen), now.UnixMilli(), now.UnixMilli(), id, relayDroppedWorkingExpired, relayDroppedAccountPrompt)
 	if err != nil {
 		return false, err
 	}

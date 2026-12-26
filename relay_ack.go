@@ -251,16 +251,17 @@ func (h *HubServer) peekRelayPending(machineID string, ack relayAckPayload) (str
 	return h.findRelayPendingLocked(machineID, ack)
 }
 
-// retainWorkingExpiredReason gives expiry the explicit fault if the report's
-// first write fails. Replacing the arm invalidates a timer already in flight.
-func (h *HubServer) retainWorkingExpiredReason(key string, pending relayPending) bool {
+// retainIdleWakeReason gives a report that typed nothing (awaitsIdleWake) its
+// explicit fault if the report's first write fails. Replacing the arm
+// invalidates a timer already in flight.
+func (h *HubServer) retainIdleWakeReason(key string, pending relayPending, reason string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	current, exists := h.relayControl.relayPending[key]
 	if !exists || current.windowID != pending.windowID || current.dropReason != "" {
 		return false
 	}
-	current.dropReason = relayDroppedWorkingExpired
+	current.dropReason = reason
 	current.armToken = nil
 	current.held = false
 	h.relayControl.relayPending[key] = current

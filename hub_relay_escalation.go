@@ -41,10 +41,20 @@ const (
 	// was typed; the next idle wake re-delivers it once
 	// (hub_relay_idle_redelivery.go).
 	relayDroppedWorkingExpired = "working_wait_expired"
+	// relayDroppedAccountPrompt ends a row a claude pane was not sent because
+	// it shows Claude's account choice or the notice of it (hk 11019). Nothing
+	// was typed; like a working expiry it gets one copy at a later idle wake.
+	relayDroppedAccountPrompt = "pane_account_prompt"
 )
 
+// awaitsIdleWake reports whether a row dropped for reason had nothing typed and
+// is delivered again at the pane's next idle wake.
+func awaitsIdleWake(reason string) bool {
+	return reason == relayDroppedWorkingExpired || reason == relayDroppedAccountPrompt
+}
+
 func relayDroppedIsUnconfirmed(reason string) bool {
-	return reason == relayDroppedRetriesExhausted || reason == relayDroppedMaybeInPane || reason == relayDroppedCheckPane || reason == relayDroppedPaneReadFailed || reason == relayDroppedWorkingExpired
+	return reason == relayDroppedRetriesExhausted || reason == relayDroppedMaybeInPane || reason == relayDroppedCheckPane || reason == relayDroppedPaneReadFailed || awaitsIdleWake(reason)
 }
 
 // designLaneFor names the lane that owns the job a worker lane belongs to: the
@@ -113,11 +123,17 @@ func escalatesWhenUnconfirmed(record handoffkeepRelayEvent) bool {
 // mayBeTyped says the text may already be in the pane.
 func unconfirmedEscalationText(record handoffkeepRelayEvent, lane, machine, pane, reason string, mayBeTyped bool) string {
 	action := "The worker may not have it; read the pane or re-send."
-	if mayBeTyped || reason == relayDroppedCheckPane {
+	if reason == relayDroppedAccountPrompt {
+		action = accountPromptAction(fmt.Sprintf("It is not sent if that takes more than %d hours: re-send it then.", int(relayReplayMaxAge.Hours())))
+	} else if mayBeTyped || reason == relayDroppedCheckPane {
 		action = "Check the pane before resending; it may already contain the message."
 	} else if reason == relayDroppedPaneReadFailed {
 		action = "The pane could not be read before sending; restore pane access and resend."
 	}
+	return unconfirmedEscalationLine(record, lane, machine, pane, reason, action)
+}
+
+func unconfirmedEscalationLine(record handoffkeepRelayEvent, lane, machine, pane, reason, action string) string {
 	return fmt.Sprintf("[delivery unconfirmed] event %d (%s, producer id %s) for lane %s was not confirmed on %s pane %s: %s. %s Reported once.",
 		record.ID, record.Kind, truncateRelayText(record.EventID, 64), lane, truncateRelayText(machine, 64), truncateRelayText(pane, 64), reason, action)
 }

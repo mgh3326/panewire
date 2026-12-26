@@ -193,6 +193,7 @@ expect: name=orch-mock cwd=auto_trader
 - `Press up to edit queued messages`가 있고 paste chip이 없으면 절차상 **제출됨/큐 대기** 증거다.
 - 평시에는 idle→working 상태 전이를 제출/착수의 보조 증거로 기록한다. 대상이 이미 working이면 전이가 없으므로 증거로 취급하지 않는다. 이미 working인 대상을 추측으로 재주입하지 않고 `uptake_unproven`으로 종료한다.
 - interactive pane에 사용자의 타이핑, 텍스트, slash picker가 보이면 주입을 보류하고 exit 6으로 기록한다.
+- claude(또는 harness 를 모르는) pane 의 visible 화면에 다른 계정 안내나 선택 dialog 가 보이면 아무것도 입력하지 않고 exit 6, `target_not_ready: account_prompt: ...` 한 줄로 거부한다. 제출용 return 직전에도 다시 보고, 보이면 누르지 않는다. 계정 선택은 사람이 pane 에서 한다([relay-harness-delivery.md](relay-harness-delivery.md) "The account choice", hk 11019).
 
 `--uptake`의 의미는 새 프로토콜을 발명하지 않고 현행 절차를 그대로 이름 붙인 것이다.
 

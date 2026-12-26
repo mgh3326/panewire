@@ -1010,6 +1010,12 @@ func relayInjectForHarnessGuarded(ctx context.Context, pane, harness, text strin
 		// presend:read_failed.
 		return relayInjectResult{Outcome: relayInjectMaybeInPane, Harness: harness, Evidence: "presend:unproven:read_failed"}
 	}
+	// hk 11019: ahead of every other judgement of the screen. Claude's account
+	// choice preselects "Exit Claude Code", so the return of a send ends the
+	// session.
+	if accountPromptShown(harness, presend.visible) {
+		return relayInjectResult{Outcome: relayInjectMaybeInPane, Harness: harness, Evidence: relayAccountPromptEvidence}
+	}
 	if guard != nil && !guard(presend.visible) {
 		return relayInjectResult{Outcome: relayInjectMaybeInPane, Harness: harness, Evidence: "presend:guard_rejected"}
 	}
@@ -1850,6 +1856,9 @@ func relayVerifyOutcome(ctx context.Context, pane, harness, text, before, prefix
 		// when the live composer provably holds nothing but this inject's
 		// text -- the keypress submits whatever the composer holds. A
 		// withheld return is may-be-in-pane, never a re-inject.
+		if accountPromptShown(harness, reads.visible) {
+			return maybe("return_withheld:account_prompt")
+		}
 		if safe, why := relayComposerReturnSafe(harness, reads.visible, text, before); !safe {
 			return maybe("return_withheld:" + why)
 		}
@@ -1873,6 +1882,11 @@ func relayVerifyOutcome(ctx context.Context, pane, harness, text, before, prefix
 	case "composer_residue":
 		// The one return did not clear it; another keypress is never sent.
 		return maybe(rule)
+	}
+	// The prompt appeared after the text went out. The verdict carries no
+	// "unproven:", so no immediate retry runs against it.
+	if accountPromptShown(harness, reads.visible) {
+		return maybe("account_prompt")
 	}
 	return relayUnproven(harness, reads, prefix)
 }
