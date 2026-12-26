@@ -297,7 +297,9 @@ hk to confirm them, which it cannot without a task, so such a dir keeps.
 ### Directories that never expire
 
 Some directories fail the gate on every pass, so the TTL never deletes
-them; the operator decides:
+them. The lane that owns such a directory can dispose of it once
+([below](#disposing-of-a-folder-the-gate-cannot-confirm-hk-10916)). Some of
+the causes:
 
 - A file hk refuses (`report-refused`), or one the upload step does not send
   (above) and nothing else publishes: `report-unconfirmed` or
@@ -402,3 +404,165 @@ is not a job.
 Each delete is logged (`job dir expired`, with the job, reason and bytes) and
 recorded as a `job_dir_expired` [fleet event](observability.md) in the state
 directory, never inside the deleted directory.
+
+## Disposing of a folder the gate cannot confirm (hk 10916)
+
+The TTL deletes what hk confirms. What it cannot confirm is disposed of once,
+by the lane that owns it (operator decision 643), with a command run on the
+host that holds the folder:
+
+```
+panewire job-dirs dispose --lane LANE --job NAME[,NAME…] --note TEXT [--no-owner] [--json]          # plan: deletes and writes nothing
+panewire job-dirs dispose --lane LANE --job NAME[,NAME…] --note TEXT [--no-owner] --apply --plan ID  # deletes exactly that plan
+```
+
+Folders are named one by one, at most 100 in a run: there is no "all",
+pattern, reason or age selector. A name with a comma cannot be named. `--note`
+says why, in at most 500 bytes; it goes into the record. No automatic pass
+disposes of anything: the TTL pass, the at-end pass and
+`reap --expire-job-dirs` decide as they always did.
+
+### What the lane check is worth
+
+`--lane` is the caller's statement, as in `panewire job close`: nothing proves
+who runs the command, and anyone with a shell on the host can name any lane.
+It catches a mistake — a folder that names another lane is refused — and it is
+written in the record. It is not access control.
+
+A folder names an owner lane in the latest claim of its ledger, in its spawn
+receipt and in its submission. Any of them naming another lane than `--lane`
+refuses it (`owner-mismatch`), so a job reclaimed by another lane, whose
+receipt still names the first, is refused for both. A folder that names none
+is refused (`owner-unknown`) unless `--no-owner` is given. The owner the hk
+job record may hold is not read.
+
+### The plan
+
+Each named folder is judged by the TTL gate with the waivable reasons below
+waived. A waived reason is noted and the gate goes on to every later
+condition, so the plan lists every reason it waived, and a later condition
+that cannot be waived still refuses the folder. The age floor is
+`[reap] job_dir_ttl`, or 72 h when it is unset.
+
+The plan prints one line per folder, a total, and `plan=<id>`:
+
+```
+job=<name> action=dispose|confirmed|refused waived=<reason,…>|- files=N bytes=N newest=<time>|- owner=<lane>|- [reason=<refusal>]
+total folders=N files=N bytes=N refused=N
+plan=0123456789abcdef
+```
+
+`confirmed` is a folder the gate would delete anyway. One refused folder
+refuses the whole plan: no id is printed and the command exits non-zero.
+`--json` prints the same as one object.
+
+The id is the first 16 hex digits of a sha256 over the machine id, lane, note
+and, per folder, its name, waived reasons, owner, file count, bytes, newest
+activity and a sha256 of its relative paths with their sizes. No file content
+is hashed (folders reach 17 GiB), so a rewrite that keeps a file's size and
+does not move the folder's newest activity is not seen. `--apply` computes the
+plan again and deletes nothing unless the id is the same.
+
+### Reasons
+
+Waivable, and nothing else is:
+
+| Reason | What the folder lacks |
+| --- | --- |
+| `evidence-unconfirmed`, `evidence-unclassified` | hk does not confirm a file under `evidence/` or `final/` |
+| `report-unconfirmed`, `report-sha-mismatch`, `report-path-unreadable` | hk does not confirm a report, or a recorded report path cannot be judged |
+| `result-unconfirmed` | hk does not confirm a result file |
+| `not-a-job`, `hk-missing` | hk holds no record |
+| `pane-unknown` | no pane is on record |
+| `pane-session-unknown` | the receipt names a pane and no session; if this host's session lists that pane id or label, the answer is `pane-live` |
+| `events-unreadable`, `submission-unreadable`, `submission-mismatch` | the job's ledger or submission cannot be read or names another job |
+| `invalid-id` | the name is no job id (only a plain directory directly under the root, never a dot name) |
+
+Never waived, among them: `too-young`, `protected`, `watcher-active`,
+`pane-live`, `pane-unreadable`, `hk-not-terminal`, `hk-unreadable`,
+`hub-close-open`, `failure-refresh-pending`, `credit-publication-pending`,
+`relay-owed`, `spawn-pending`, `spawn-status-unreadable`, `symlink`, `outside-root`,
+`unreadable`, `tombstone`, `locked`, `lock-unavailable`. The waivable set is
+closed: a reason added to the gate later refuses the folder until it is added
+to the set.
+
+The command adds its own refusals:
+
+- `holds-git`: an entry named `.git` at any depth (in any letter case), or a
+  directory holding `HEAD`, `objects` and `refs` (a bare repository). Unpushed
+  work is not deleted.
+- `owner-mismatch`, `owner-unknown`: above.
+- `not-found`: no folder of the jobs root is spelled exactly so (a
+  case-insensitive volume would open other spellings).
+
+A ledger or submission that cannot be read leaves the folder judged as a
+[leftover](#leftovers-without-events): age, watcher, then its hk record,
+which must be `completed`, `lost` or absent. What the readable files still
+show still counts: `keep`, an owner lane, an unpublished credit rejection, a
+saved failure report, a live spawned pane and a hub close that no readable event
+cancels, settles or supersedes hold the folder; the times in the readable events
+count towards its age; the reports those events or the submission's arguments
+name are judged as reports; and the task they name is where evidence is looked
+up. A record
+that exists and is not terminal always refuses, also for `not-a-job`,
+`hk-missing`, `pane-unknown` and `pane-session-unknown`.
+
+hk holds no record of a spawn that has not started. When it holds none and the
+folder has a `submission.json` that names a request, the hub's operation must
+have ended without landing, or have the pane up (`succeeded`, `landed`); in any
+other state, one added later included, the folder is kept (`spawn-pending`), and
+so is one whose state cannot be read (`spawn-status-unreadable`). This holds
+however the folder is judged; the TTL pass keeps a submitted folder with no
+record as `hk-missing`. A `submission.json` that is there but cannot be read
+(not JSON, over 16 MiB, not a regular file) may name such a spawn, so it answers
+`spawn-status-unreadable` too: without an hk record that folder is not disposed
+of.
+
+For a name that is no job id there is no hk or herdr lookup: age, inventory,
+`keep`, the watcher and the command's own refusals apply.
+
+`relay-owed` is read from the node's outbox, which this command does not open,
+as `panewire reap` does not. With the default relay window (24 h) no folder
+past the age floor (24 h or more) has a row still owed. On a node whose
+`PANEWIRE_RELAY_OUTBOX_MAX_AGE` is longer than `job_dir_ttl`, one can.
+
+### The record
+
+Before the first delete the command puts one hk document, kind `note`, at
+`ops/job-dir-disposals/<machine id>/<plan id>` (the machine id of the
+[kept listing](#kept-listing-hk-10937)), and reads it back. A put or a read
+that fails, or a read that does not hold those bytes, ends the command with
+nothing deleted.
+
+```
+{"v":1,"at","machine","lane","note","plan","state":"started",
+ "rows":[{"name","waived":[…],"owner","files","bytes","newest",
+          "paths":[["rel",bytes],…],"paths_cut":N,"outcome":""}]}
+```
+
+A document lists at most 4,000 paths, shared out from the largest file down,
+and stays under 512 KiB; `paths_cut` counts the files of a folder it does not
+list. After the deletes the same document is written again with
+`"state":"done"` and each row's `outcome`: `deleted`, or why the folder was
+kept. If that last write fails, the command prints the outcomes, says the
+record was not completed and exits non-zero. A later run of the same id finds
+the folders gone, answers `not-found` and changes no record.
+
+### The delete
+
+Each folder of the plan goes through the pass's own [delete](#deletion): the
+lock, the gate again with the same waivers and a fresh pane list, an inventory
+equal to the plan's (here sizes are compared path by path), the rename to a
+tombstone, the inventory again and `RemoveAll`. A folder kept there
+(`changed-during-pass`, `locked`, a new reason, `tombstone-left`,
+`delete-failed`) does not stop the others. `delete-failed` means the folder
+could not be removed whole, for one because it holds a read-only directory:
+what is left is a tombstone, part of it may be gone, and the `job_dir_expired`
+event names it. One applying disposal runs on a host
+at a time. Each delete is logged and recorded as a `job_dir_expired` fleet
+event with reason `disposed` and the lane and plan id in the detail.
+
+The command exits 0 when the plan was printed, or every folder of an applied
+one was deleted; 2 for a usage error; 75 for a refused plan, an id that does
+not match, or a folder kept; 1 when the record could not be written; 70 when
+the host names no `HUB_MACHINE_ID`.

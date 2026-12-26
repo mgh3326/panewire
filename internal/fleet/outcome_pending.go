@@ -172,26 +172,38 @@ func clearPendingFailureRefreshHold(jobs, id string) bool {
 
 // pendingFailureNeedsLedger reports whether the saved attempt predates a
 // joined PR in the current ledger. TTL must keep that ledger until its newer
-// PR identity is durable in the pending snapshot.
+// PR identity is durable in the pending snapshot. A saved attempt the ledger
+// has moved past is removed.
 func pendingFailureNeedsLedger(a *App, current Job) bool {
+	needed, stale := pendingFailureLedger(a, current)
+	if stale {
+		return !removeDeferredFailure(a, current.ID)
+	}
+	return needed
+}
+
+// pendingFailureLedger is pendingFailureNeedsLedger's read: needed keeps the
+// ledger, stale is a saved attempt the ledger has moved past. It writes
+// nothing.
+func pendingFailureLedger(a *App, current Job) (needed, stale bool) {
 	if pendingFailureRefreshHeld(a.Jobs, current.ID) {
-		return true
+		return true, false
 	}
 	path := filepath.Join(a.Jobs, pendingFailurePrefix+current.ID)
 	body, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return false
+		return false, false
 	}
 	var d deferredFailure
 	if err != nil || json.Unmarshal(body, &d) != nil || d.Job.ID != current.ID || d.Task == "" {
-		return true
+		return true, false
 	}
 	if jobCompleted(current) || current.OwnerEpoch != d.Job.OwnerEpoch || viewLedger(current.Events).Attempt != d.Attempt {
-		return !removeDeferredFailure(a, current.ID)
+		return false, true
 	}
 	oldPR, oldHead := joinedPR(d.Job)
 	pr, head := joinedPR(current)
-	return oldPR != pr || oldHead != head
+	return oldPR != pr || oldHead != head, false
 }
 
 func removeDeferredFailure(a *App, id string) bool {

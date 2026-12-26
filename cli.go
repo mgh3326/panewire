@@ -45,7 +45,7 @@ func RunCLI(args []string, cfg CLIConfig) int {
 	}
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
 		fmt.Fprintln(os.Stdout, "Usage: panewire COMMAND [arguments]")
-		fmt.Fprintln(os.Stdout, "Commands: spawn, work, reap, done, escalate, escalate-author, consult, hosts, profiles, find, plan, resolve, preflight, daemon, hub, hub-status, hub-emit, place, placement-requeue, node, prompt, deliveries, jobs, lanes, fleet-census, relay, emit, claude-socket, codex-thread, omp-socket, inbox, job, pr, wait, version, quota, catalog, reps, manual")
+		fmt.Fprintln(os.Stdout, "Commands: spawn, work, reap, done, escalate, escalate-author, consult, hosts, profiles, find, plan, resolve, preflight, daemon, hub, hub-status, hub-emit, place, placement-requeue, node, prompt, deliveries, jobs, lanes, fleet-census, relay, emit, claude-socket, codex-thread, omp-socket, inbox, job, job-dirs, pr, wait, version, quota, catalog, reps, manual")
 		fmt.Fprintln(os.Stdout)
 		fmt.Fprintln(os.Stdout, lanesUsage)
 		return ExitOK
@@ -213,7 +213,7 @@ func fleetDesignLaneClassifier(path string) func(string) bool {
 
 func fleetCommand(command string) bool {
 	switch command {
-	case "spawn", "work", "lead", "reap", "prune", "done", "escalate", "escalate-author", "restore", "hosts", "profiles", "find", "name-sync", "lanes-missing", "artifacts", "simulate", "plan", "resolve", "preflight", "split-reasons", "_watch", "_spawn-stdin", "_artifact-inventory":
+	case "spawn", "work", "lead", "reap", "prune", "job-dirs", "done", "escalate", "escalate-author", "restore", "hosts", "profiles", "find", "name-sync", "lanes-missing", "artifacts", "simulate", "plan", "resolve", "preflight", "split-reasons", "_watch", "_spawn-stdin", "_artifact-inventory":
 		return true
 	}
 	return false

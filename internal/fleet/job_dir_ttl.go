@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"iter"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"github.com/mgh3326/handoffkeep/client"
 
 	"github.com/mgh3326/panewire/internal/fleetevent"
+	"github.com/mgh3326/panewire/internal/textbound"
 )
 
 // The job dir TTL (hk 3624, docs/job-dir-ttl.md) deletes a job directory on
@@ -53,6 +55,9 @@ const (
 	// deleted: <root>/.expiring-<job>-<unixnano>. A leading dot is never a
 	// valid job id, so nothing reads a tombstone as a job.
 	jobDirTombstone = ".expiring-"
+	// jobDirTombstoneIDBytes bounds the dir name inside a tombstone name, so
+	// that the whole stays a file name. No job id reaches it.
+	jobDirTombstoneIDBytes = 200
 )
 
 // ConfiguredJobDirTTL is [reap] job_dir_ttl; ok is false when it is unset.
@@ -119,6 +124,10 @@ type JobDirTTL struct {
 	// atEnd marks the at-end pass: no age wait, and the job's own end and
 	// its relay rows must be settled (hk 3704).
 	atEnd bool
+	// disposal is set only by `job-dirs dispose`
+	// (job_dir_artifact_dispose.go): the reasons the gate passes over, and
+	// what a delete is recorded as. Every other pass leaves it nil.
+	disposal *jobDirDisposal
 }
 
 // JobDirTTLSummary counts one pass: dirs deleted (or, in a dry run, that
@@ -146,6 +155,9 @@ type jobDirVerdict struct {
 	// artifacts is what the gate read to judge the dir's artifacts. It is set
 	// once every earlier condition has passed, and nil before.
 	artifacts *jobDirArtifactSet
+	// waived lists the reasons a disposal passed over to reach remove, in gate
+	// order; empty when the gate would delete the dir anyway.
+	waived []string
 }
 
 // jobDirArtifactSet is what the gate holds when it reaches the artifact check:
@@ -167,6 +179,9 @@ type jobDirShape struct {
 	newest         time.Time
 	paths          []string
 	metadataEvents []string
+	// sizes is the size of each entry of paths, -1 for a directory. Only a
+	// disposal shows and compares them (sameInventory).
+	sizes []int64
 }
 
 func (s jobDirShape) same(o jobDirShape) bool {
@@ -279,13 +294,27 @@ func reasonCounts(counts map[string]int) string {
 }
 
 // decide runs the delete gate for the dir id under root. The first condition
-// that fails names the reason to keep it.
+// that fails names the reason to keep it. For a disposal, a reason it waives is
+// noted in the verdict instead, and the gate goes on to every later condition.
 func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes jobDirPanes) jobDirVerdict {
 	path := filepath.Join(a.Jobs, id)
 	if reason := confineJobDir(root, path, id); reason != "" {
 		return jobDirVerdict{reason: reason}
 	}
-	if !validID(id) {
+	var waived []string
+	waives := func(reason string) bool {
+		if !p.disposal.passesOver(reason) {
+			return false
+		}
+		if !slices.Contains(waived, reason) {
+			waived = append(waived, reason)
+		}
+		return true
+	}
+	// A name that is no job id has no ledger, hk record or pane to look up.
+	// A disposal may take one, never a dot name.
+	named := validID(id)
+	if !named && (strings.HasPrefix(id, ".") || !waives("invalid-id")) {
 		return jobDirVerdict{reason: "invalid-id"}
 	}
 	shape, err := jobDirShapeOf(path)
@@ -298,6 +327,18 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 		return keep("unreadable")
 	}
 	newest := shape.newest
+	if !named {
+		switch {
+		case jobDirRecordMarks(path).keep:
+			return keep("protected")
+		case a.watchActive(id):
+			return keep("watcher-active")
+		case a.Now().Sub(newest) < p.TTL:
+			return keep("too-young")
+		}
+		v.remove, v.reason, v.waived = true, "confirmed", waived
+		return v
+	}
 	var j Job
 	submitter, request := false, ""
 	// hubSide marks a dir the hub's per-spawn app wrote for a job it
@@ -308,18 +349,34 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 	// leftover is a dir with neither events/ nor a submission whose job
 	// ledger is gone: it is kept unless hk holds a terminal record (hk 3685).
 	leftover := false
+	// unread is a ledger or submission a disposal passes over: the dir is then
+	// judged as a leftover, keeping what its readable records still say.
+	unread := false
+	var marks jobDirMarks
 	// recorded holds every report path the receipt, a completion or the
 	// submission named, as recorded; jobDirReports confirms those in the dir.
 	var recorded []any
+	asLeftover := func() {
+		leftover, unread = true, true
+		marks = jobDirRecordMarks(path)
+		// What can still be read counts: the events' reports and times, the
+		// task, and the reports the submission's arguments name.
+		j = Job{ID: id, Task: marks.task, Keep: marks.keep, Events: marks.events}
+		recorded = append(recorded, marks.reports...)
+	}
 	if _, err = os.Lstat(filepath.Join(path, "events")); err == nil {
 		if j, err = a.job(id); err != nil {
-			if !hubPlacementOnly(j.Events) {
+			switch {
+			case hubPlacementOnly(j.Events):
+				hubSide = true
+			case waives("events-unreadable"):
+				asLeftover()
+			default:
 				return keep("events-unreadable")
 			}
-			hubSide = true
 		}
 		v.owner = str(j.Receipt, "owner_lane")
-		if !hubSide && pendingFailureNeedsLedger(a, j) {
+		if !hubSide && !unread && p.failureNeedsLedger(a, j) {
 			return keep("failure-refresh-pending")
 		}
 		archivedReceipts := validatedArchiveReportReceipts(ctx, path, id, j)
@@ -354,9 +411,16 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 			leftover = true
 			j = Job{ID: id}
 		case err != nil:
-			return keep("submission-unreadable")
+			if !waives("submission-unreadable") {
+				return keep("submission-unreadable")
+			}
+			asLeftover()
 		case s.Job != id:
-			return keep("submission-mismatch")
+			if !waives("submission-mismatch") {
+				return keep("submission-mismatch")
+			}
+			asLeftover()
+			j.Keep = j.Keep || s.Keep
 		default:
 			submitter, request = true, sub.RequestID
 			v.owner = s.Owner
@@ -371,13 +435,17 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 				// trailing separator) is not clean once joined either, so it
 				// keeps the dir there as report-path-unreadable, at its place
 				// in the gate order.
-				jobs := strings.TrimSuffix(filepath.Clean(a.Jobs), "/")
-				recorded = append(recorded, jobs+"/"+s.ReportRelative)
+				recorded = append(recorded, jobDirRelativeReport(a.Jobs, s.ReportRelative))
 			}
 		}
 	}
 	if j.Keep {
 		return keep("protected")
+	}
+	if unread {
+		if reason := a.jobDirUnreadHold(ctx, id, marks, panes); reason != "" {
+			return keep(reason)
+		}
 	}
 	if a.watchActive(id) {
 		return keep("watcher-active")
@@ -400,11 +468,11 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 	var reason string
 	if leftover {
 		rec, reason = a.jobDirRecord(ctx, id, false, "")
-		if reason == "hk-missing" {
+		if reason == "hk-missing" && !unread {
 			// hk holds no record for this dir: it was never a job.
 			reason = "not-a-job"
 		}
-		if reason != "" {
+		if reason != "" && !waives(reason) {
 			return keep(reason)
 		}
 		j.Pane, j.Label = str(rec, "pane_id"), str(rec, "label")
@@ -412,7 +480,15 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 		j.Receipt = map[string]any{"herdr_session": a.herdrSession()}
 	}
 	if !submitter && !hubSide {
-		if pane := panes.check(ctx, a, j); pane != "" {
+		pane := panes.check(ctx, a, j)
+		if pane == "pane-session-unknown" && waives(pane) {
+			// The receipt names no session, so the named pane is looked for
+			// in this host's: found there, it keeps the dir.
+			here := j
+			here.Receipt = map[string]any{"herdr_session": a.herdrSession()}
+			pane = panes.check(ctx, a, here)
+		}
+		if pane != "" && !waives(pane) {
 			return keep(pane)
 		}
 	}
@@ -422,13 +498,22 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 		} else {
 			rec, reason = a.jobDirRecord(ctx, id, submitter, request)
 		}
-		if reason != "" {
+		if reason != "" && !waives(reason) {
+			return keep(reason)
+		}
+	}
+	// hk holds no record. A submitted spawn still under way has none yet, so a
+	// disposal passes that over only when the dir's receipt names a finished one.
+	if p.disposal != nil && !hubSide && rec == nil {
+		if reason = a.jobDirSpawnPending(ctx, path); reason != "" {
 			return keep(reason)
 		}
 	}
 	v.artifacts = &jobDirArtifactSet{job: j, rec: rec, recorded: recorded}
-	if reason = a.jobDirArtifacts(ctx, root, path, j, rec, recorded); reason != "" {
-		return keep(reason)
+	for reason = range a.jobDirArtifactReasons(ctx, root, path, j, rec, recorded) {
+		if !waives(reason) {
+			return keep(reason)
+		}
 	}
 	if p.atEnd {
 		// hk 3704: the at-end delete also needs the job's end on record in
@@ -452,7 +537,7 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 			return keep("relay-owed")
 		}
 	}
-	v.remove, v.reason = true, "confirmed"
+	v.remove, v.reason, v.waived = true, "confirmed", waived
 	if submitter {
 		v.reason = "submission-terminal"
 		if rec == nil {
@@ -466,6 +551,17 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 		}
 	}
 	return v
+}
+
+// failureNeedsLedger is pendingFailureNeedsLedger, which also drops a saved
+// attempt the ledger has moved past. A disposal's plan writes nothing, so it
+// only reads; its locked re-check, like a pass, drops it.
+func (p *JobDirTTL) failureNeedsLedger(a *App, j Job) bool {
+	if p.disposal != nil && !p.Apply {
+		needed, _ := pendingFailureLedger(a, j)
+		return needed
+	}
+	return pendingFailureNeedsLedger(a, j)
 }
 
 // maxJobDirUploads caps the uploads of one pass. What is left waits for the
@@ -542,8 +638,8 @@ func (p *JobDirTTL) send(id, path, digest string, up *jobDirUploads, still func(
 // refused reports a file hk refused.
 func (p *JobDirTTL) archive(ctx context.Context, a *App, root, id string, gate jobDirVerdict, up *jobDirUploads) (changed, refused bool) {
 	in := *gate.artifacts
-	reports, reason := jobDirReportFiles(root, filepath.Join(a.Jobs, id), id, in.recorded)
-	if reason != "" {
+	reports, bad := jobDirReportFiles(root, filepath.Join(a.Jobs, id), id, in.recorded)
+	if len(bad) > 0 {
 		return false, false
 	}
 	// A job that came back to life writes into its dir. Every send looks first:
@@ -800,7 +896,7 @@ func (p *JobDirTTL) expire(ctx context.Context, a *App, root, id string, scan jo
 	if err != nil {
 		return kept("unreadable")
 	}
-	if !before.same(scan.shape) {
+	if !p.sameInventory(before, scan.shape) {
 		return kept("changed-during-pass")
 	}
 	if reason := confineJobDir(root, path, id); reason != "" {
@@ -815,7 +911,7 @@ func (p *JobDirTTL) expire(ctx context.Context, a *App, root, id string, scan jo
 	// (os.Rename refuses an existing directory target) and the tombstone
 	// stays. A writer holding an fd opened before the rename can still
 	// write unseen (docs/job-dir-ttl.md).
-	tomb := filepath.Join(root, fmt.Sprintf("%s%s-%d", jobDirTombstone, id, a.Now().UnixNano()))
+	tomb := filepath.Join(root, fmt.Sprintf("%s%s-%d", jobDirTombstone, textbound.PrefixWithin(id, jobDirTombstoneIDBytes), a.Now().UnixNano()))
 	if _, err = os.Lstat(tomb); !errors.Is(err, fs.ErrNotExist) {
 		return kept("tombstone-busy")
 	}
@@ -828,7 +924,7 @@ func (p *JobDirTTL) expire(ctx context.Context, a *App, root, id string, scan jo
 	if p.afterRename != nil {
 		p.afterRename(id, tomb)
 	}
-	if after, err := jobDirShapeOfIgnoringEvents(tomb, again.shape.metadataEvents); err != nil || !after.same(before) {
+	if after, err := jobDirShapeOfIgnoringEvents(tomb, again.shape.metadataEvents); err != nil || !p.sameInventory(after, before) {
 		if err = os.Rename(tomb, dir); err != nil {
 			// Never deleted, never retried: the next pass lists it as a
 			// tombstone for the operator.
@@ -844,10 +940,23 @@ func (p *JobDirTTL) expire(ctx context.Context, a *App, root, id string, scan jo
 		a.fleetEventWriter().EmitEvent(fleetevent.Event{Kind: "job_dir_expired", Job: id, Outcome: "tombstone_left", Reason: "delete-failed", Detail: "tombstone=" + filepath.Base(tomb)})
 		return kept("delete-failed")
 	}
-	slog.Info("job dir expired", "job", id, "reason", again.reason, "bytes", again.shape.bytes)
+	reason, detail := again.reason, fmt.Sprintf("bytes=%d", again.shape.bytes)
+	logged := []any{"job", id, "bytes", again.shape.bytes}
+	if d := p.disposal; d != nil {
+		reason = "disposed"
+		detail += " lane=" + d.lane + " plan=" + d.plan
+		logged = append(logged, "lane", d.lane, "plan", d.plan)
+	}
+	slog.Info("job dir expired", append(logged, "reason", reason)...)
 	// The record goes to the state dir, never into the dir just deleted.
-	a.fleetEventWriter().EmitEvent(fleetevent.Event{Kind: "job_dir_expired", Job: id, Outcome: "deleted", Reason: again.reason, Detail: fmt.Sprintf("bytes=%d", again.shape.bytes)})
+	a.fleetEventWriter().EmitEvent(fleetevent.Event{Kind: "job_dir_expired", Job: id, Outcome: "deleted", Reason: reason, Detail: detail})
 	return again
+}
+
+// sameInventory is the re-check's comparison. A disposal also compares each
+// path's size, because its plan showed them.
+func (p *JobDirTTL) sameInventory(x, y jobDirShape) bool {
+	return x.same(y) && (p.disposal == nil || slices.Equal(x.sizes, y.sizes))
 }
 
 // confineJobDir names why the jobs-root entry path (named id) must not be
@@ -906,15 +1015,18 @@ func jobDirShapeOfIgnoringEvents(dir string, metadataEvents []string) (jobDirSha
 		if !eventsDir && !eventsLock && !metadataEvent && info.ModTime().After(s.newest) {
 			s.newest = info.ModTime()
 		}
+		size := int64(-1)
 		if !entry.IsDir() {
+			size = info.Size()
 			s.files++
-			s.bytes += info.Size()
+			s.bytes += size
 		}
 		rel, err := filepath.Rel(dir, path)
 		if err != nil {
 			return err
 		}
 		s.paths = append(s.paths, filepath.ToSlash(rel))
+		s.sizes = append(s.sizes, size)
 		return nil
 	})
 	return s, err
@@ -1139,42 +1251,62 @@ func (a *App) spawnStatus(ctx context.Context, request string) (string, error) {
 // confirm; recorded are the report paths the job recorded. A leftover
 // pane-screen.txt is not confirmed here: it is an ordinary file of the dir.
 func (a *App) jobDirArtifacts(ctx context.Context, root, dir string, j Job, rec map[string]any, recorded []any) string {
-	reports, reason := jobDirReportFiles(root, dir, j.ID, recorded)
-	if reason != "" {
-		return reason
-	}
-	if reason = jobDirReports(ctx, reports, j.ID); reason != "" {
-		return reason
-	}
-	for _, report := range reports {
-		if report != filepath.Join(root, j.ID, "report.draft.md") || len(j.Events) == 0 {
-			continue
+	return firstReason(a.jobDirArtifactReasons(ctx, root, dir, j, rec, recorded))
+}
+
+// jobDirArtifactReasons yields, in gate order, why each artifact in dir is not
+// confirmed. It reads no further than its caller does.
+func (a *App) jobDirArtifactReasons(ctx context.Context, root, dir string, j Job, rec map[string]any, recorded []any) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		reports, bad := jobDirReportFiles(root, dir, j.ID, recorded)
+		for _, reason := range bad {
+			if !yield(reason) {
+				return
+			}
 		}
-		_, digest, err := hashFile(report)
-		if err != nil {
-			return "report-unconfirmed"
+		for reason := range jobDirReportReasons(ctx, reports, j.ID) {
+			if !yield(reason) {
+				return
+			}
 		}
-		if !announcedReportHasSHA(j.Events, digest) && publishedDocument(j.Events, digest) == "" {
+		for _, report := range reports {
+			if report != filepath.Join(root, j.ID, "report.draft.md") || len(j.Events) == 0 {
+				continue
+			}
+			_, digest, err := hashFile(report)
+			if err == nil && (announcedReportHasSHA(j.Events, digest) || publishedDocument(j.Events, digest) != "") {
+				continue
+			}
 			// An unannounced draft is archived only after both hk's exact-byte
 			// document and its durable local publication receipt exist.
-			return "report-unconfirmed"
+			if !yield("report-unconfirmed") {
+				return
+			}
 		}
+		for _, name := range jobDirResultFiles {
+			path := filepath.Join(dir, name)
+			reason := ""
+			if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+				continue
+			} else if err != nil {
+				reason = "result-unconfirmed"
+			} else if !jobRecordHasResult(rec) {
+				reason = jobDirResultReason(ctx, j.ID, name, path)
+			}
+			if reason != "" && !yield(reason) {
+				return
+			}
+		}
+		a.jobDirEvidence(ctx, dir, j, yield)
 	}
-	for _, name := range jobDirResultFiles {
-		path := filepath.Join(dir, name)
-		if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
-			continue
-		} else if err != nil {
-			return "result-unconfirmed"
-		}
-		if jobRecordHasResult(rec) {
-			continue
-		}
-		if reason = jobDirResultReason(ctx, j.ID, name, path); reason != "" {
-			return reason
-		}
+}
+
+// firstReason is the first of reasons, "" when there is none.
+func firstReason(reasons iter.Seq[string]) string {
+	for reason := range reasons {
+		return reason
 	}
-	return a.jobDirEvidence(ctx, dir, j)
+	return ""
 }
 
 // jobDirResultReason is "" when hk holds the result file's own document with
@@ -1193,18 +1325,19 @@ func jobDirResultReason(ctx context.Context, id, name, path string) string {
 
 // jobDirReportFiles lists the report files in dir (named id, under the real
 // jobs root) that hk must confirm: every top-level report*.md and each
-// recorded report path that lies in the dir and exists. A recorded path is
+// recorded report path that lies in the dir and exists. bad holds why a
+// recorded path cannot be judged, one per path. A recorded path is
 // judged by the file it really names, so any doubt keeps the dir
 // (report-path-unreadable): a path that is not absolute or that
 // filepath.Clean would change (a .. after a symlink names another file
 // than the cleaned path), or one a symlink resolves to another path. Only
 // the resolved path is tested against the dir; one outside it is not this
 // pass's to delete and is skipped.
-func jobDirReportFiles(root, dir, id string, recorded []any) ([]string, string) {
+func jobDirReportFiles(root, dir, id string, recorded []any) (reports, bad []string) {
 	real := filepath.Join(root, id)
 	reports, err := filepath.Glob(filepath.Join(real, "report*.md"))
 	if err != nil {
-		return nil, "report-unconfirmed"
+		return nil, []string{"report-unconfirmed"}
 	}
 	for _, value := range recorded {
 		if value == nil {
@@ -1212,7 +1345,8 @@ func jobDirReportFiles(root, dir, id string, recorded []any) ([]string, string) 
 		}
 		text, ok := value.(string)
 		if !ok || strings.ContainsRune(text, 0) || text != "" && (!filepath.IsAbs(text) || text != filepath.Clean(text)) {
-			return nil, "report-path-unreadable"
+			bad = append(bad, "report-path-unreadable")
+			continue
 		}
 		if text == "" {
 			continue
@@ -1226,7 +1360,8 @@ func jobDirReportFiles(root, dir, id string, recorded []any) ([]string, string) 
 		}
 		resolved, err := resolveExisting(text)
 		if err != nil || resolved != lexical && resolved != text {
-			return nil, "report-path-unreadable"
+			bad = append(bad, "report-path-unreadable")
+			continue
 		}
 		if !within(real, resolved) {
 			continue
@@ -1234,13 +1369,14 @@ func jobDirReportFiles(root, dir, id string, recorded []any) ([]string, string) 
 		if _, err := os.Lstat(resolved); errors.Is(err, fs.ErrNotExist) {
 			continue
 		} else if err != nil {
-			return nil, "report-unconfirmed"
+			bad = append(bad, "report-unconfirmed")
+			continue
 		}
 		if !slices.Contains(reports, resolved) {
 			reports = append(reports, resolved)
 		}
 	}
-	return reports, ""
+	return reports, bad
 }
 
 // resolveExisting is filepath.EvalSymlinks of path, or for a path that does
@@ -1277,16 +1413,22 @@ func resolveExisting(path string) (string, error) {
 // instead. The job record's pin and the job's events play no part: a report
 // published but never pinned is still in hk.
 func jobDirReports(ctx context.Context, reports []string, id string) string {
-	for _, path := range reports {
-		_, local, err := hashFile(path)
-		if err != nil {
-			return "report-unconfirmed"
-		}
-		if reason := reportConfirmedForPath(ctx, id, path, local); reason != "" {
-			return reason
+	return firstReason(jobDirReportReasons(ctx, reports, id))
+}
+
+// jobDirReportReasons yields why each report hk does not confirm is not.
+func jobDirReportReasons(ctx context.Context, reports []string, id string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for _, path := range reports {
+			reason := "report-unconfirmed"
+			if _, local, err := hashFile(path); err == nil {
+				reason = reportConfirmedForPath(ctx, id, path, local)
+			}
+			if reason != "" && !yield(reason) {
+				return
+			}
 		}
 	}
-	return ""
 }
 
 // staleLegacyReportForArchive allows a report to be archived when only its
@@ -1346,18 +1488,34 @@ func jobRecordHasResult(rec map[string]any) bool {
 	return true
 }
 
-// jobDirEvidence confirms every file in dir the artifact policy classes
-// evidence or final-build the way `artifacts sweep` would before deleting
-// it: an artifact record of this job on this host lists it with the local
-// bytes and sha256, and the archive is drive-confirmed (or uploaded, under
-// that hatch, for a final build no mirror needs). A file under evidence/ or
-// final/ the policy gives no such class keeps the dir
-// (evidence-unclassified): its mirror requirement is unknown.
-func (a *App) jobDirEvidence(ctx context.Context, dir string, j Job) string {
+// jobDirEvidence yields why the evidence and final files of dir are not
+// confirmed: unclassified first, then what the archive check answers.
+func (a *App) jobDirEvidence(ctx context.Context, dir string, j Job, yield func(string) bool) {
 	var pol ArtifactPolicy
 	if decode(defaultArtifactPolicy, &pol) != nil {
-		return "evidence-unconfirmed"
+		yield("evidence-unconfirmed")
+		return
 	}
+	pending, unclassified, err := a.jobDirPendingEvidence(pol, dir, j)
+	if err != nil {
+		yield("evidence-unconfirmed")
+		return
+	}
+	if unclassified && !yield("evidence-unclassified") {
+		return
+	}
+	if len(pending) == 0 {
+		return
+	}
+	if reason := a.jobDirEvidenceArchived(ctx, pol, dir, j, pending); reason != "" {
+		yield(reason)
+	}
+}
+
+// jobDirPendingEvidence is the files of dir the artifact policy classes
+// evidence or final-build, which the archive check must confirm, and whether
+// dir holds one under evidence/ or final/ it gives no such class.
+func (a *App) jobDirPendingEvidence(pol ArtifactPolicy, dir string, j Job) (map[string]bool, bool, error) {
 	pending, unclassified := map[string]bool{}, false
 	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -1385,15 +1543,15 @@ func (a *App) jobDirEvidence(ctx context.Context, dir string, j Job) string {
 		}
 		return nil
 	})
-	if err != nil {
-		return "evidence-unconfirmed"
-	}
-	if unclassified {
-		return "evidence-unclassified"
-	}
-	if len(pending) == 0 {
-		return ""
-	}
+	return pending, unclassified, err
+}
+
+// jobDirEvidenceArchived confirms every pending file the way `artifacts sweep`
+// would before deleting it: an artifact record of this job on this host lists
+// it with the local bytes and sha256, and the archive is drive-confirmed (or
+// uploaded, under that hatch, for a final build no mirror needs). It removes
+// each confirmed file from pending and answers "" when none is left.
+func (a *App) jobDirEvidenceArchived(ctx context.Context, pol ArtifactPolicy, dir string, j Job, pending map[string]bool) string {
 	hatch, err := a.artifactDeleteHatch()
 	if err != nil {
 		return "evidence-unconfirmed"
