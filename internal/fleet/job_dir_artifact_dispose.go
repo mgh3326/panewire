@@ -41,7 +41,7 @@ const (
 	jobDirDisposeNoteBytes = 500
 	jobDirDisposeLaneBytes = 128
 	// The record lists at most this many paths, and its body stays under the
-	// inline document bound.
+	// inline document bound and the encoded request fits hk.
 	jobDirRecordMaxPaths = 4000
 	jobDirRecordMaxBytes = reportDocumentMaxBytes
 	// jobDirRecordLastWait bounds the write of the outcomes, which goes on
@@ -861,7 +861,11 @@ func newJobDirRecord(machine, lane, note, plan string, at time.Time, rows []jobD
 	fits := func(listed int) bool {
 		r.listed = listed
 		body, err := r.body("done", longest)
-		return err == nil && len(body) < jobDirRecordMaxBytes
+		if err != nil || len(body) > jobDirRecordMaxBytes {
+			return false
+		}
+		wire, err := json.Marshal(jobDirRecordDocument(jobDirDisposalKey(machine, plan), body))
+		return err == nil && len(wire) <= reportDocumentRequestMaxBytes
 	}
 	listed := min(len(r.files), jobDirRecordMaxPaths)
 	if !fits(listed) {
@@ -895,10 +899,14 @@ func (r *jobDirRecord) body(state string, outcomes []string) ([]byte, error) {
 
 var errJobDirRecordNotHeld = errors.New("hk answered without holding it")
 
+func jobDirRecordDocument(key string, body []byte) client.Document {
+	return client.Document{Key: key, Kind: "note", Body: string(body)}
+}
+
 // putJobDirRecord writes the record and reads it back: only a read that holds
 // these bytes says hk has it.
 func putJobDirRecord(ctx context.Context, key string, body []byte) error {
-	if err := hkPutDocument(ctx, client.Document{Key: key, Kind: "note", Body: string(body)}); err != nil {
+	if err := hkPutDocument(ctx, jobDirRecordDocument(key, body)); err != nil {
 		return err
 	}
 	doc, err := hkGetDocument(ctx, key)

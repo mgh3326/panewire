@@ -1596,3 +1596,30 @@ func TestJobDirDisposeUsage(t *testing.T) {
 		t.Fatalf("exit=%d:\n%s", code, out)
 	}
 }
+
+func TestJobDirDisposeEscapedRecord(t *testing.T) {
+	r := newTTLRig(t)
+	files := make(map[string]string)
+	for i := range 2000 {
+		files[fmt.Sprintf("%04d%s", i, strings.Repeat(`a"`, 100))] = "x"
+	}
+	r.seedEvidence("j1", files)
+	_, id := r.planOf("j1")
+	r.hk.Handle(func(req hkRequest) (int, string, bool) {
+		if req.Method == http.MethodPut && strings.Contains(string(req.Body), "started") && !r.exists("j1") {
+			t.Error("folder gone before hk accepted started")
+		}
+		if req.Method == http.MethodPut && len(req.Body) > 528384 {
+			return http.StatusRequestEntityTooLarge, "too large", true
+		}
+		return 0, "", false
+	})
+	if out, code := r.apply(id, "j1"); code != 0 || r.exists("j1") || r.puts() != 2 {
+		t.Fatalf("apply exit=%d: %s", code, out)
+	}
+	record := r.record(id)
+	row := record.Rows[0]
+	if record.State != "done" || row.Outcome != "deleted" || row.PathsCut == 0 || len(row.Paths) == 0 {
+		t.Fatalf("state=%s outcome=%s listed=%d cut=%d", record.State, row.Outcome, len(row.Paths), row.PathsCut)
+	}
+}
