@@ -120,6 +120,14 @@ func Pct(v float64) *float64 {
 	return &v
 }
 
+// Validated is p when it is a measured percentage in 0..100, or nil.
+func Validated(p *float64) *float64 {
+	if !ValidPct(p) {
+		return nil
+	}
+	return p
+}
+
 // ParseFinite parses a decimal number and refuses NaN and ±Inf.
 func ParseFinite(s string) (float64, bool) {
 	n, err := strconv.ParseFloat(s, 64)
@@ -127,4 +135,36 @@ func ParseFinite(s string) (float64, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// HasMeasuredBucket reports whether any window carries a valid utilisation.
+// Windows without one cannot be published, so a provider treats a response of
+// only null or out-of-range windows as a parse failure and its fallback source
+// still gets its one attempt.
+func HasMeasuredBucket(buckets []Bucket) bool {
+	for _, b := range buckets {
+		if b.UsedPct != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// AccountBucket is an account-wide window.
+func AccountBucket(window string, used *float64, reset string) Bucket {
+	return Bucket{Window: window, UsedPct: used, ResetsAt: reset, Scope: Scope{Kind: ScopeAccount}}
+}
+
+// JSONNumber accepts a decoded, finite JSON number only.
+func JSONNumber(v any) (float64, bool) {
+	n, ok := v.(float64)
+	return n, ok && !math.IsNaN(n) && !math.IsInf(n, 0)
+}
+
+// JSONObject is v as a decoded JSON object, or an empty one.
+func JSONObject(v any) map[string]any {
+	if m, ok := v.(map[string]any); ok {
+		return m
+	}
+	return map[string]any{}
 }

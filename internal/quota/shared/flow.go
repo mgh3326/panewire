@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mgh3326/panewire/internal/ctxwait"
 	"github.com/mgh3326/panewire/internal/quota"
 )
 
@@ -141,7 +142,7 @@ func (f *Flow) pause(ctx context.Context, d time.Duration) error {
 	if f.Sleep != nil {
 		return f.Sleep(ctx, d)
 	}
-	return sleep(ctx, d)
+	return ctxwait.Sleep(ctx, d)
 }
 
 func (f *Flow) presenceEvery() time.Duration {
@@ -494,17 +495,6 @@ func (f *Flow) setBackoff(key string, until time.Time) {
 		f.backoff = map[string]time.Time{}
 	}
 	f.backoff[key] = until
-}
-
-func sleep(ctx context.Context, d time.Duration) error {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }
 
 func newHolder() (string, error) {

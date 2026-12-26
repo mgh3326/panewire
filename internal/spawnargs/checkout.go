@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/mgh3326/panewire/internal/textbound"
 )
 
 // The checkout spec (worktree.prepare) has one grammar: the node prepares
@@ -18,7 +20,7 @@ var fetchPullPattern = regexp.MustCompile(`^pull/[0-9]+/head$`)
 // worktree.prepare accepts: no control bytes, "..", "@{", whitespace or git's
 // magic chars, no segment leading with '.' or ending ".lock".
 func ValidRefName(name string) bool {
-	if name == "" || name == "@" || len(name) > 200 || hasControl(name) {
+	if name == "" || name == "@" || len(name) > 200 || textbound.HasControlByte(name) {
 		return false
 	}
 	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") || strings.HasSuffix(name, ".") ||
@@ -52,7 +54,7 @@ func OriginRepo(raw string) (string, bool) {
 	// git clone receives the raw argument, so its control bytes are refused
 	// before trimming could hide a trailing one.
 	u := strings.TrimSpace(raw)
-	if hasControl(raw) || !originShapeOK(u) {
+	if textbound.HasControlByte(raw) || !originShapeOK(u) {
 		return "", false
 	}
 	switch {
@@ -107,7 +109,7 @@ func CloneRemoteRepo(raw string) (string, bool) {
 // originShapeOK is the check every origin form shares.
 func originShapeOK(u string) bool {
 	// A leading '-' would reach git as an option, never a repository.
-	return u != "" && !strings.HasPrefix(u, "-") && len(u) <= 2048 && !hasControl(u) && !strings.Contains(u, " ")
+	return u != "" && !strings.HasPrefix(u, "-") && len(u) <= 2048 && !textbound.HasControlByte(u) && !strings.Contains(u, " ")
 }
 
 func urlOriginRepo(u string) (string, bool) {
@@ -174,14 +176,4 @@ func originPathSegments(p string) []string {
 		}
 	}
 	return out
-}
-
-// hasControl reports a byte git would read as a line break or a delimiter.
-func hasControl(s string) bool {
-	for i := range len(s) {
-		if s[i] < 0x20 || s[i] == 0x7f {
-			return true
-		}
-	}
-	return false
 }

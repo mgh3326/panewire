@@ -121,7 +121,7 @@ func (s *laneInboxStore) insertConsult(parent context.Context, c hubConsult) (hu
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, "idem_key",
 		c.ID, c.IdemKey, c.Task, c.PR, c.Head, c.Requester, c.Machine, c.CallerPane, c.QuestionDoc, c.AuthorJob, c.AuthorFamily, c.State,
 		c.SeatProfile, c.SeatFamily, c.SeatGrade, consultStampDB(c.Consult), c.Job, c.RequestID, c.Reason, c.AnswerDoc,
-		c.Created.UnixMilli(), consultUpdatedMillis(c), consultMs(c.ClaimUntil), strings.Join(c.ExcludeProfiles, ","), c.Answered.UnixMilli(), c.Deadline.UnixMilli(), c.Respawns, consultBoolInt(c.Notified), c.Owner)
+		c.Created.UnixMilli(), consultUpdatedMillis(c), unixMilliOrZero(c.ClaimUntil), strings.Join(c.ExcludeProfiles, ","), c.Answered.UnixMilli(), c.Deadline.UnixMilli(), c.Respawns, consultBoolInt(c.Notified), c.Owner)
 	if err != nil {
 		return hubConsult{}, false, err
 	}
@@ -270,7 +270,7 @@ func (s *laneInboxStore) updateConsult(parent context.Context, c hubConsult, gua
 	ctx, done := s.op(parent)
 	defer done()
 	result, err := s.db.ExecContext(ctx, s.q(`UPDATE consult_requests SET requester=?,machine=?,caller_pane=?,question_doc=?,author_job=?,author_family=?,state=?,seat_profile=?,seat_family=?,seat_grade=?,consult_stamp=?,job=?,request_id=?,reason=?,answer_doc=?,answered_ms=?,deadline_ms=?,updated_ms=?,claim_until_ms=?,exclude_profiles=?,respawns=?,notified=?,owner=? WHERE id=?`+guard),
-		c.Requester, c.Machine, c.CallerPane, c.QuestionDoc, c.AuthorJob, c.AuthorFamily, c.State, c.SeatProfile, c.SeatFamily, c.SeatGrade, consultStampDB(c.Consult), c.Job, c.RequestID, c.Reason, c.AnswerDoc, c.Answered.UnixMilli(), c.Deadline.UnixMilli(), consultUpdatedMillis(c), consultMs(c.ClaimUntil), strings.Join(c.ExcludeProfiles, ","), c.Respawns, consultBoolInt(c.Notified), c.Owner, c.ID)
+		c.Requester, c.Machine, c.CallerPane, c.QuestionDoc, c.AuthorJob, c.AuthorFamily, c.State, c.SeatProfile, c.SeatFamily, c.SeatGrade, consultStampDB(c.Consult), c.Job, c.RequestID, c.Reason, c.AnswerDoc, c.Answered.UnixMilli(), c.Deadline.UnixMilli(), consultUpdatedMillis(c), unixMilliOrZero(c.ClaimUntil), strings.Join(c.ExcludeProfiles, ","), c.Respawns, consultBoolInt(c.Notified), c.Owner, c.ID)
 	if err != nil {
 		return 0, err
 	}
@@ -306,15 +306,6 @@ func consultStringStamp(stamp map[string]any) map[string]string {
 	return values
 }
 
-// consultUpdatedMillis is the row's last write; a row written before the
-// column existed falls back to its created time.
-func consultMs(t time.Time) int64 {
-	if t.IsZero() {
-		return 0
-	}
-	return t.UnixMilli()
-}
-
 func consultProfiles(raw string) []string {
 	if raw == "" {
 		return nil
@@ -322,6 +313,8 @@ func consultProfiles(raw string) []string {
 	return strings.Split(raw, ",")
 }
 
+// consultUpdatedMillis is the row's last write; a row written before the column
+// existed falls back to its created time.
 func consultUpdatedMillis(c hubConsult) int64 {
 	if !c.Updated.IsZero() {
 		return c.Updated.UnixMilli()

@@ -446,7 +446,7 @@ func printInboxStatus(raw []byte, stdout, stderr io.Writer, jsonMode bool) int {
 			if event.Acked {
 				acked = "yes"
 			}
-			fmt.Fprintf(stdout, "event=%s lane=%s stage=%s reason=%s machine=%s pane=%s obligation=%s fault=%s settle=%s acked=%s\n", event.EventID, dash(event.Lane), dash(event.Stage), dash(event.Reason), dash(event.Machine), dash(event.Pane), dash(event.Obligation), dash(event.Fault), dash(event.Settle), acked)
+			fmt.Fprintf(stdout, "event=%s lane=%s stage=%s reason=%s machine=%s pane=%s obligation=%s fault=%s settle=%s acked=%s\n", event.EventID, orDash(event.Lane), orDash(event.Stage), orDash(event.Reason), orDash(event.Machine), orDash(event.Pane), orDash(event.Obligation), orDash(event.Fault), orDash(event.Settle), acked)
 		}
 		for _, id := range answer.NotFound {
 			fmt.Fprintf(stdout, "%s\tnot found\n", id)

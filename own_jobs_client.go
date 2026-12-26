@@ -148,7 +148,7 @@ func executeOwnJobs(client inboxHTTPClient, stdout, stderr io.Writer, req ownJob
 		}
 		fmt.Fprintln(stdout, "JOB_ID\tMACHINE\tPANE\tSTATE\tTASK\tLAST_SEEN")
 		for _, job := range body.Jobs {
-			fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\t%s\t%s\n", job.JobID, job.Machine, dash(job.Pane), job.State, dash(job.Task), dash(job.LastSeen))
+			fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\t%s\t%s\n", job.JobID, job.Machine, orDash(job.Pane), job.State, orDash(job.Task), orDash(job.LastSeen))
 		}
 		return ExitOK
 	}
@@ -172,7 +172,7 @@ func executeOwnJobs(client inboxHTTPClient, stdout, stderr io.Writer, req ownJob
 		_, _ = stdout.Write(append(raw, '\n'))
 		return ExitOK
 	}
-	line := fmt.Sprintf("OK job=%s machine=%s pane=%s outcome=%s", result.Job, result.Machine, dash(result.Pane), result.Outcome)
+	line := fmt.Sprintf("OK job=%s machine=%s pane=%s outcome=%s", result.Job, result.Machine, orDash(result.Pane), result.Outcome)
 	for _, lane := range result.Released {
 		line += " released=" + lane
 	}

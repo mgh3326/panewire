@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	neturl "net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -20,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mgh3326/handoffkeep/client"
+	"github.com/mgh3326/panewire/internal/envfile"
 	"github.com/mgh3326/panewire/internal/hubretry"
 	"github.com/mgh3326/panewire/internal/spawnargs"
 )
@@ -191,45 +191,25 @@ func newHubHTTP(cfg map[string]any) (*hubHTTP, error) {
 	if u.Scheme != "https" && (u.Scheme != "http" || !isLoopbackHost(u.Hostname())) {
 		return nil, fail(exitConfig, "hub URL requires HTTPS")
 	}
-	env, e := readEnvFile(expand(tokenFile))
-	if e != nil || env["HUB_MACHINE_ID"] != "operator" || env["HUB_TOKEN"] == "" {
+	env, e := envfile.Load(expand(tokenFile))
+	if e != nil {
+		return nil, fail(exitConfig, "hub operator credential file unusable: %v", e)
+	}
+	if env["HUB_MACHINE_ID"] != "operator" || env["HUB_TOKEN"] == "" {
 		return nil, fail(exitConfig, "hub operator credential file unusable")
 	}
 	c := &hubHTTP{base: strings.TrimRight(raw, "/"), token: env["HUB_TOKEN"]}
 	if cf := str(cfg, "hub_cf_env"); cf != "" {
-		cfEnv, e := readEnvFile(expand(cf))
-		if e != nil || cfEnv["CF_ACCESS_CLIENT_ID"] == "" || cfEnv["CF_ACCESS_CLIENT_SECRET"] == "" {
+		cfEnv, e := envfile.Load(expand(cf))
+		if e != nil {
+			return nil, fail(exitConfig, "hub access credential file unusable: %v", e)
+		}
+		if cfEnv["CF_ACCESS_CLIENT_ID"] == "" || cfEnv["CF_ACCESS_CLIENT_SECRET"] == "" {
 			return nil, fail(exitConfig, "hub access credential file unusable")
 		}
 		c.cfID, c.cfSecret = cfEnv["CF_ACCESS_CLIENT_ID"], cfEnv["CF_ACCESS_CLIENT_SECRET"]
 	}
 	return c, nil
-}
-
-// readEnvFile parses KEY=VALUE lines of a private regular file. Anything
-// readable by group or others is refused, as panewire does.
-func readEnvFile(path string) (map[string]string, error) {
-	info, e := os.Lstat(path)
-	if e != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
-		return nil, errors.New("env file must be a regular private file")
-	}
-	data, e := os.ReadFile(path)
-	if e != nil || len(data) > 64<<10 {
-		return nil, errors.New("env file unreadable")
-	}
-	out := map[string]string{}
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "export "))
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok || strings.TrimSpace(k) == "" {
-			return nil, errors.New("malformed env file")
-		}
-		out[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), "\"'")
-	}
-	return out, nil
 }
 
 // do sends one JSON request and returns status and body. Transport errors,

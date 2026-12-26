@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mgh3326/panewire/internal/ctxwait"
 	"github.com/mgh3326/panewire/internal/hubretry"
 )
 
@@ -43,7 +44,7 @@ func spawnStatusApp(t *testing.T, hub *hubHTTP) (*App, *bytes.Buffer) {
 	t.Helper()
 	out := &bytes.Buffer{}
 	home := t.TempDir()
-	return &App{Out: out, Err: io.Discard, Hub: hub, Home: home, Jobs: filepath.Join(home, "jobs"), Bins: map[string]string{}, Now: time.Now, Sleep: sleepContext}, out
+	return &App{Out: out, Err: io.Discard, Hub: hub, Home: home, Jobs: filepath.Join(home, "jobs"), Bins: map[string]string{}, Now: time.Now, Sleep: ctxwait.Sleep}, out
 }
 
 func spawnStatusFixture(t *testing.T, h *spawnStatusHub) (*App, *bytes.Buffer) {

@@ -225,6 +225,10 @@ publishes the seed after merge.
 A leading `~` in a credential-file path above is expanded before the CLI opens
 the file.
 
+Every credential file named here must be a regular mode-0600 file (not a
+symlink); anything else is refused, mode 0400 included. A value may be bare or
+in double quotes; single quotes are kept as part of the value.
+
 Worker lane credentials use lanes_token_env, then hub_token_env. Lane listing
 and lanes of legacy builder jobs use lanes_token_env, then operator_token_env, then hub_token_env.
 Panewire owns authentication and relay transport; panewire never prints credentials.

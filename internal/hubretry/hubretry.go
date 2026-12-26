@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"net/url"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/ctxwait"
 )
 
 // Budget is how long an idempotent call keeps retrying when its Policy names
@@ -111,7 +113,7 @@ func Do[T any](ctx context.Context, policy Policy, attempt func(context.Context)
 			discard(answer)
 		}
 		var zero T
-		if waitErr := sleepContext(ctx, wait); waitErr != nil {
+		if waitErr := ctxwait.Sleep(ctx, wait); waitErr != nil {
 			return zero, stats, waitErr
 		}
 		stats.Retries++
@@ -152,15 +154,4 @@ func (p Policy) max() time.Duration {
 		return defaultMax
 	}
 	return p.Max
-}
-
-func sleepContext(ctx context.Context, d time.Duration) error {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }

@@ -801,6 +801,7 @@ func TestHubHTTPConfigRefusals(t *testing.T) {
 		"plain http remote":   {"hub_url": "http://hub.example.invalid", "operator_token_env": good},
 		"userinfo":            {"hub_url": "https://u:p@hub.example.invalid", "operator_token_env": good},
 		"group-readable file": {"hub_url": "https://hub.example.invalid", "operator_token_env": hubEnv(t, "HUB_MACHINE_ID=operator\nHUB_TOKEN=t\n", 0o640)},
+		"read-only file":      {"hub_url": "https://hub.example.invalid", "operator_token_env": hubEnv(t, "HUB_MACHINE_ID=operator\nHUB_TOKEN=t\n", 0o400)},
 		"node credential":     {"hub_url": "https://hub.example.invalid", "operator_token_env": hubEnv(t, "HUB_MACHINE_ID=node-a\nHUB_TOKEN=t\n", 0o600)},
 		"missing token":       {"hub_url": "https://hub.example.invalid", "operator_token_env": hubEnv(t, "HUB_MACHINE_ID=operator\n", 0o600)},
 		"half a CF pair":      {"hub_url": "https://hub.example.invalid", "operator_token_env": good, "hub_cf_env": hubEnv(t, "CF_ACCESS_CLIENT_ID=x\n", 0o600)},

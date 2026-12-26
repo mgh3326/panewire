@@ -45,9 +45,9 @@ const (
 	stallNotifyExhausted = "lapsed"  // grace expired while still unacknowledged
 )
 
-// stallMS and stallTime keep zero times zero: UnixMilli on the zero time is a
+// unixMilliOrZero and stallTime keep zero times zero: UnixMilli on the zero time is a
 // large negative that would otherwise read back as a 1970 deadline.
-func stallMS(t time.Time) int64 {
+func unixMilliOrZero(t time.Time) int64 {
 	if t.IsZero() {
 		return 0
 	}
@@ -269,10 +269,10 @@ func (s *Store) upsertStallJob(ctx context.Context, job stallJobRow) error {
 		return err
 	}
 	if err == sql.ErrNoRows || job.DeadlineSource == stallDeadlineIssuer {
-		deadlineAt = stallMS(job.DeadlineAt)
+		deadlineAt = unixMilliOrZero(job.DeadlineAt)
 		deadlineSource = job.DeadlineSource
 	}
-	spawned := stallMS(job.SpawnedAt)
+	spawned := unixMilliOrZero(job.SpawnedAt)
 	_, err = tx.ExecContext(ctx, `INSERT INTO stall_jobs(job_id,attempt,owner_lane,parent_lane,agent_label,harness,profile,pane_id,workspace_id,cwd,round,claimed_at,spawned_at,deadline_at,deadline_source,terminal,terminal_kind,last_event_at,report_path,report_kind)
 	 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 	 ON CONFLICT(job_id,attempt) DO UPDATE SET
@@ -294,8 +294,8 @@ func (s *Store) upsertStallJob(ctx context.Context, job stallJobRow) error {
 	  report_path=CASE WHEN excluded.report_path<>'' THEN excluded.report_path ELSE report_path END,
 	  report_kind=excluded.report_kind`,
 		job.JobID, job.Attempt, job.OwnerLane, job.ParentLane, job.AgentLabel, job.Harness, job.Profile,
-		job.PaneID, job.WorkspaceID, job.CWD, job.Round, stallMS(job.ClaimedAt), spawned,
-		deadlineAt, deadlineSource, boolInt(job.Terminal), job.TerminalKind, stallMS(job.LastEventAt), job.ReportPath, job.ReportKind)
+		job.PaneID, job.WorkspaceID, job.CWD, job.Round, unixMilliOrZero(job.ClaimedAt), spawned,
+		deadlineAt, deadlineSource, boolInt(job.Terminal), job.TerminalKind, unixMilliOrZero(job.LastEventAt), job.ReportPath, job.ReportKind)
 	if err != nil {
 		return err
 	}
@@ -338,7 +338,7 @@ func (s *Store) stallJobs(ctx context.Context, includeTerminal bool) ([]stallJob
 func (s *Store) applyStallDeadline(ctx context.Context, jobID string, attempt int64, deadline time.Time, source string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.ExecContext(ctx, `UPDATE stall_jobs SET deadline_at=?,deadline_source=? WHERE job_id=? AND attempt=?`, stallMS(deadline), source, jobID, attempt)
+	_, err := s.db.ExecContext(ctx, `UPDATE stall_jobs SET deadline_at=?,deadline_source=? WHERE job_id=? AND attempt=?`, unixMilliOrZero(deadline), source, jobID, attempt)
 	return err
 }
 
@@ -350,7 +350,7 @@ func (s *Store) insertStallDeadlineExt(ctx context.Context, jobID string, seq in
 		return false, err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO stall_deadline_ext(job_id,seq,issuer_lane,reason,new_deadline_at,recorded_at,applied) VALUES(?,?,?,?,?,?,0)`, jobID, seq, issuer, reason, stallMS(newDeadline), stallMS(at))
+	result, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO stall_deadline_ext(job_id,seq,issuer_lane,reason,new_deadline_at,recorded_at,applied) VALUES(?,?,?,?,?,?,0)`, jobID, seq, issuer, reason, unixMilliOrZero(newDeadline), unixMilliOrZero(at))
 	if err != nil {
 		return false, err
 	}
@@ -408,7 +408,7 @@ func (s *Store) recordStallIncident(ctx context.Context, row stallIncidentRow) (
 		evidence = json.RawMessage(`{}`)
 	}
 	result, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO stall_incidents(job_id,attempt,round,cause,occurrence,pane_id,observable,first_seen_at,last_seen_at,recovered_at,evidence_json,notify_state) VALUES(?,?,?,?,?,?,?,?,?,0,?,?)`,
-		row.JobID, row.Attempt, row.Round, row.Cause, row.Occurrence, row.PaneID, boolInt(row.Observable), stallMS(row.FirstSeenAt), stallMS(row.LastSeenAt), string(evidence), row.NotifyState)
+		row.JobID, row.Attempt, row.Round, row.Cause, row.Occurrence, row.PaneID, boolInt(row.Observable), unixMilliOrZero(row.FirstSeenAt), unixMilliOrZero(row.LastSeenAt), string(evidence), row.NotifyState)
 	if err != nil {
 		return false, err
 	}
@@ -425,7 +425,7 @@ func (s *Store) touchStallIncident(ctx context.Context, row stallIncidentRow) er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.ExecContext(ctx, `UPDATE stall_incidents SET last_seen_at=?,evidence_json=? WHERE job_id=? AND attempt=? AND round=? AND cause=? AND occurrence=? AND recovered_at=0`,
-		stallMS(row.LastSeenAt), string(row.Evidence), row.JobID, row.Attempt, row.Round, row.Cause, row.Occurrence)
+		unixMilliOrZero(row.LastSeenAt), string(row.Evidence), row.JobID, row.Attempt, row.Round, row.Cause, row.Occurrence)
 	return err
 }
 
@@ -436,7 +436,7 @@ func (s *Store) recoverStallIncidents(ctx context.Context, jobID string, attempt
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, cause := range causes {
-		if _, err := s.db.ExecContext(ctx, `UPDATE stall_incidents SET recovered_at=? WHERE job_id=? AND attempt=? AND round=? AND cause=? AND recovered_at=0`, stallMS(at), jobID, attempt, round, cause); err != nil {
+		if _, err := s.db.ExecContext(ctx, `UPDATE stall_incidents SET recovered_at=? WHERE job_id=? AND attempt=? AND round=? AND cause=? AND recovered_at=0`, unixMilliOrZero(at), jobID, attempt, round, cause); err != nil {
 			return err
 		}
 	}
@@ -520,7 +520,7 @@ func (s *Store) upsertStallNotification(ctx context.Context, row stallNotificati
 	  next_retry_at=excluded.next_retry_at,
 	  grace_deadline_at=CASE WHEN excluded.grace_deadline_at<>0 THEN excluded.grace_deadline_at ELSE grace_deadline_at END,
 	  suppressed_reason=CASE WHEN excluded.suppressed_reason<>'' THEN excluded.suppressed_reason ELSE suppressed_reason END`,
-		row.IncidentKey, row.Lane, row.Level, row.EventID, stallMS(row.NotifiedAt), stallMS(row.AckedAt), row.Attempts, stallMS(row.NextRetryAt), stallMS(row.GraceDeadlineAt), row.SuppressedReason)
+		row.IncidentKey, row.Lane, row.Level, row.EventID, unixMilliOrZero(row.NotifiedAt), unixMilliOrZero(row.AckedAt), row.Attempts, unixMilliOrZero(row.NextRetryAt), unixMilliOrZero(row.GraceDeadlineAt), row.SuppressedReason)
 	return err
 }
 
@@ -538,7 +538,7 @@ func (s *Store) stallNotifications(ctx context.Context, incidentKey string) ([]s
 func (s *Store) stallNotificationsDue(ctx context.Context, now time.Time) ([]stallNotificationRow, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT incident_key,lane,level,event_id,notified_at,acked_at,attempts,next_retry_at,grace_deadline_at,suppressed_reason FROM stall_notifications WHERE suppressed_reason='' AND acked_at=0 AND (next_retry_at=0 OR next_retry_at<=?) ORDER BY incident_key,level`, stallMS(now))
+	rows, err := s.db.QueryContext(ctx, `SELECT incident_key,lane,level,event_id,notified_at,acked_at,attempts,next_retry_at,grace_deadline_at,suppressed_reason FROM stall_notifications WHERE suppressed_reason='' AND acked_at=0 AND (next_retry_at=0 OR next_retry_at<=?) ORDER BY incident_key,level`, unixMilliOrZero(now))
 	if err != nil {
 		return nil, err
 	}
@@ -609,7 +609,7 @@ func (s *Store) upsertStallPane(ctx context.Context, row stallPaneRow) error {
 	  last_revision=excluded.last_revision, last_read_at=excluded.last_read_at, last_read_ok=excluded.last_read_ok,
 	  baseline_done=excluded.baseline_done, fingerprints_json=excluded.fingerprints_json,
 	  spawn_recent=excluded.spawn_recent, subscribed=excluded.subscribed`,
-		row.PaneID, row.JobID, row.Attempt, row.WorkspaceID, row.CWD, row.Harness, row.LastRevision, stallMS(row.LastReadAt), boolInt(row.LastReadOK), boolInt(row.BaselineDone), string(fingerprints), stallMS(row.FirstSeenAt), boolInt(row.SpawnedRecent), boolInt(row.Subscribed))
+		row.PaneID, row.JobID, row.Attempt, row.WorkspaceID, row.CWD, row.Harness, row.LastRevision, unixMilliOrZero(row.LastReadAt), boolInt(row.LastReadOK), boolInt(row.BaselineDone), string(fingerprints), unixMilliOrZero(row.FirstSeenAt), boolInt(row.SpawnedRecent), boolInt(row.Subscribed))
 	return err
 }
 
@@ -622,7 +622,7 @@ func (s *Store) upsertStallReport(ctx context.Context, row stallReportRow) error
 	  ref_kind=excluded.ref_kind, ref_value=excluded.ref_value,
 	  report_mtime=excluded.report_mtime, observed_at=excluded.observed_at,
 	  note=excluded.note`,
-		row.JobID, row.Attempt, row.Path, row.State, row.RefKind, row.RefValue, stallMS(row.MTime), stallMS(row.ObservedAt), row.Note)
+		row.JobID, row.Attempt, row.Path, row.State, row.RefKind, row.RefValue, unixMilliOrZero(row.MTime), unixMilliOrZero(row.ObservedAt), row.Note)
 	return err
 }
 
@@ -682,7 +682,7 @@ func (s *Store) upsertStallUnowned(ctx context.Context, row stallUnownedRow) err
 	defer s.mu.Unlock()
 	_, err := s.db.ExecContext(ctx, `INSERT INTO stall_unowned(proc_key,pid,ppid,cwd,started_at,first_seen_at,confirmations,recorded) VALUES(?,?,?,?,?,?,?,?)
 	 ON CONFLICT(proc_key) DO UPDATE SET confirmations=excluded.confirmations, recorded=excluded.recorded`,
-		row.ProcKey, row.PID, row.PPID, row.CWD, stallMS(row.StartedAt), stallMS(row.FirstSeenAt), row.Confirmations, boolInt(row.Recorded))
+		row.ProcKey, row.PID, row.PPID, row.CWD, unixMilliOrZero(row.StartedAt), unixMilliOrZero(row.FirstSeenAt), row.Confirmations, boolInt(row.Recorded))
 	return err
 }
 
@@ -728,7 +728,7 @@ func (s *Store) recordStallBeat(ctx context.Context, beat time.Time, interval ti
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.ExecContext(ctx, `INSERT INTO stall_beat(id,beat_ms,interval_ms,panes,degraded) VALUES(1,?,?,?,?)
-	 ON CONFLICT(id) DO UPDATE SET beat_ms=excluded.beat_ms,interval_ms=excluded.interval_ms,panes=excluded.panes,degraded=excluded.degraded`, stallMS(beat), interval.Milliseconds(), panes, boolInt(degraded))
+	 ON CONFLICT(id) DO UPDATE SET beat_ms=excluded.beat_ms,interval_ms=excluded.interval_ms,panes=excluded.panes,degraded=excluded.degraded`, unixMilliOrZero(beat), interval.Milliseconds(), panes, boolInt(degraded))
 	return err
 }
 

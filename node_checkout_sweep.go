@@ -218,7 +218,7 @@ func (client *HubClient) nodeCheckoutOrphans(ctx context.Context) (owner func(di
 		return nil, func() {}
 	}
 	return func(dir string) fleet.CheckoutOrphan {
-		job := owners[nodeResolvedPath(dir)]
+		job := owners[fleet.ResolvedPath(dir)]
 		if job == "" {
 			return fleet.CheckoutOrphan{}
 		}

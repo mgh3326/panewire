@@ -1,6 +1,7 @@
 package panewire
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -541,15 +542,7 @@ func (e hubInboxEvent) lifecycleRouteLane(jobID string) string {
 	return owner
 }
 
-func (e hubInboxEvent) eventKind() string {
-	if e.Type != "" {
-		return e.Type
-	}
-	if e.Kind != "" {
-		return e.Kind
-	}
-	return e.Event
-}
+func (e hubInboxEvent) eventKind() string { return cmp.Or(e.Type, e.Kind, e.Event) }
 func firstHubValue(top, nested string) string {
 	if top != "" {
 		return top

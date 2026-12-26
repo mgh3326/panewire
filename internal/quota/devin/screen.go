@@ -255,7 +255,7 @@ func ParseScreen(text string, now time.Time) (quota.Observation, error) {
 			continue
 		}
 		seen[b] = struct{}{}
-		bucket := accountBucket(b.window, quota.Pct(b.used), b.reset)
+		bucket := quota.AccountBucket(b.window, quota.Pct(b.used), b.reset)
 		if !quota.ValidPct(bucket.UsedPct) {
 			return quota.Observation{}, errPanel
 		}

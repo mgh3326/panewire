@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mgh3326/panewire/internal/ctxwait"
 	"github.com/mgh3326/panewire/internal/fleet"
 	"github.com/mgh3326/panewire/internal/herdrpanes"
 )
@@ -397,7 +398,7 @@ func (client *HubClient) closeCutOffSpawnPane(ctx context.Context, opened localP
 	session := firstNonempty(opened.HerdrSession, client.nodeSpawnSession())
 	sleep := client.spawnSettleSleep
 	if sleep == nil {
-		sleep = spawnSettleSleepContext
+		sleep = ctxwait.Sleep
 	}
 	app := &fleet.App{
 		Runner:       spawnSettleFleetRunner{run: client.nodeHerdrRunnerForSession(session)},
@@ -413,19 +414,6 @@ func (client *HubClient) closeCutOffSpawnPane(ctx context.Context, opened localP
 		return false
 	}
 	return true
-}
-
-// spawnSettleSleepContext is the proof's settle wait: a wall-clock sleep the
-// context can end.
-func spawnSettleSleepContext(ctx context.Context, d time.Duration) error {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }
 
 // spawnSettleFleetRunner adapts the node's herdr runner to the fleet process

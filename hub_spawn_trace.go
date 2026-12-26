@@ -10,6 +10,7 @@ import (
 
 	"github.com/getsentry/sentry-go"
 	"github.com/mgh3326/panewire/internal/fleet"
+	"github.com/mgh3326/panewire/internal/sentrybound"
 )
 
 const (
@@ -216,8 +217,8 @@ func spawnSentryOptions(dsn string) sentry.ClientOptions {
 		TracesSampleRate:      1,
 		SendDefaultPII:        false,
 		ServerName:            spawnSentryServerName,
-		BeforeSend:            scrubSentryEvent,
-		BeforeSendTransaction: scrubSentryEvent,
+		BeforeSend:            sentrybound.ScrubEvent,
+		BeforeSendTransaction: sentrybound.ScrubEvent,
 	}
 }
 

@@ -91,7 +91,7 @@ func hubSessionSnapshotsFromStates(states []HerdrAgentState) []HubSession {
 			DisplayLabel:     normalizedIdleWakeMetadata(state.DisplayLabel),
 			Harness:          normalizedIdleWakeMetadata(state.Harness),
 			Status:           state.Status,
-			InteractiveReady: cloneBool(state.InteractiveReady),
+			InteractiveReady: cloneValue(state.InteractiveReady),
 			Revision:         state.Revision,
 			StateChangeSeq:   state.SourceStateChangeSeq,
 		}
@@ -167,14 +167,6 @@ func boolValue(value *bool) int {
 	return 1
 }
 
-func cloneBool(value *bool) *bool {
-	if value == nil {
-		return nil
-	}
-	copy := *value
-	return &copy
-}
-
 func cloneHubSessions(sessions []HubSession) []HubSession {
 	if sessions == nil {
 		return nil
@@ -182,7 +174,7 @@ func cloneHubSessions(sessions []HubSession) []HubSession {
 	copy := make([]HubSession, len(sessions))
 	for index, session := range sessions {
 		copy[index] = session
-		copy[index].InteractiveReady = cloneBool(session.InteractiveReady)
+		copy[index].InteractiveReady = cloneValue(session.InteractiveReady)
 	}
 	return copy
 }

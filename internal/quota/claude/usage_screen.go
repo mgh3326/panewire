@@ -38,8 +38,8 @@ func ParseUsageScreen(text string, now time.Time) (quota.Observation, error) {
 		return quota.Observation{}, errPanelIncomplete
 	}
 	observed := quota.Observation{Source: quota.SourceCLI, Buckets: []quota.Bucket{
-		accountBucket("5h", quota.Pct(session), sessionReset),
-		accountBucket("7d", quota.Pct(weekly), weeklyReset),
+		quota.AccountBucket("5h", quota.Pct(session), sessionReset),
+		quota.AccountBucket("7d", quota.Pct(weekly), weeklyReset),
 	}}
 	seen := map[string]bool{}
 	for i, line := range lines {

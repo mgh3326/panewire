@@ -227,7 +227,7 @@ func nodeCodexComposerState(screen string) string {
 			return nodeComposerHasText
 		}
 		for _, next := range lines[index+1:] {
-			if strings.TrimSpace(next) == "" || nodeCodexDividerLine(next) {
+			if strings.TrimSpace(next) == "" || fleet.CodexDividerLine(next) {
 				break
 			}
 			return nodeComposerHasText
@@ -235,13 +235,6 @@ func nodeCodexComposerState(screen string) string {
 		return nodeComposerEmpty
 	}
 	return nodeComposerUnknown
-}
-
-// nodeCodexDividerLine accepts only a rule row at column 0. Codex indents every
-// continuation row of typed or pasted input by two spaces, so a brief's own
-// all-rule line is drawn indented and must stay composer content (hk 8913).
-func nodeCodexDividerLine(line string) bool {
-	return strings.HasPrefix(line, "─") && strings.Trim(line, " \t─") == ""
 }
 
 // nodeCodexQueued reports whether the rows above the composer open a queue

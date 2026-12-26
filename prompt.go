@@ -13,6 +13,9 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/mgh3326/panewire/internal/fleet"
+	"github.com/mgh3326/panewire/internal/textbound"
 )
 
 type PromptRequest struct {
@@ -443,15 +446,7 @@ func findInt(v map[string]any, key string) int64 {
 }
 func digest(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
 func markerFor(body string) string {
-	body = strings.TrimSpace(body)
-	if body == "" {
-		return ""
-	}
-	r := []rune(body)
-	if len(r) > 24 {
-		r = r[:24]
-	}
-	return string(r)
+	return textbound.RunePrefix(strings.TrimSpace(body), 24)
 }
 
 func matchesExpect(e expectFields, p paneIdentity, recent string) bool {
@@ -918,7 +913,7 @@ func promptComposer(harness string, lines []string) (top, end int, ok bool) {
 			if strings.HasPrefix(lines[i], "›") {
 				end := len(lines)
 				for j := i + 1; j < len(lines); j++ {
-					if nodeCodexDividerLine(lines[j]) {
+					if fleet.CodexDividerLine(lines[j]) {
 						end = j
 						break
 					}

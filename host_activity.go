@@ -144,7 +144,7 @@ func (client *HubClient) warnUserIdleFailure(err error) {
 // Admission, ranking and the score read other fields, and
 // placement_signals_t3649_test.go pins that.
 func recordNodeLiveSignals(signals *PlacementSignals, record *hubNodeRecord, memory *HubHostMemory, now time.Time) {
-	signals.CPUBusyShort = cloneMemoryFloat(signals.CPUBusy1m)
+	signals.CPUBusyShort = cloneValue(signals.CPUBusy1m)
 	if record == nil {
 		return
 	}
@@ -153,9 +153,9 @@ func recordNodeLiveSignals(signals *PlacementSignals, record *hubNodeRecord, mem
 	}
 	signals.PowerSource = record.powerSource
 	if memory != nil {
-		signals.SwapInPerS = cloneMemoryFloat(memory.SwapInPerS)
-		signals.SwapOutPerS = cloneMemoryFloat(memory.SwapOutPerS)
-		signals.Pressure = cloneMemoryFloat(memory.Pressure)
+		signals.SwapInPerS = cloneValue(memory.SwapInPerS)
+		signals.SwapOutPerS = cloneValue(memory.SwapOutPerS)
+		signals.Pressure = cloneValue(memory.Pressure)
 	}
 	if record.hostActivity != nil && record.hostActivity.UserIdleS != nil {
 		idle := *record.hostActivity.UserIdleS

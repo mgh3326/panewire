@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/handoffkeep/client"
+	"github.com/mgh3326/panewire/internal/durable"
 )
 
 //go:embed artifact-policy.json
@@ -325,7 +326,7 @@ func (a *App) moveInventory(ctx context.Context, src, target, root string, rows 
 	if e = noSymlinks(manifestPath); e != nil {
 		return e
 	}
-	if e = os.WriteFile(manifestPath, []byte(manifest.String()), 0600); e != nil {
+	if e = durable.ReplaceFileAtomically(manifestPath, ".manifest-*", []byte(manifest.String()), 0600); e != nil {
 		return e
 	}
 	_, sha, e := hashFile(manifestPath)

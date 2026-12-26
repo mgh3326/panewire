@@ -43,6 +43,18 @@ func RunePrefix(value string, limit int) string {
 	return string([]rune(value)[:max(0, limit)])
 }
 
+// HasControlByte reports any ASCII control byte (< 0x20, or DEL). Git's
+// check-ref-format refuses every one, and none belongs in an origin, a glob or
+// an identifier.
+func HasControlByte(s string) bool {
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func runeStartFrom(value string, start int) int {
 	for start < len(value) && !utf8.RuneStart(value[start]) {
 		start++

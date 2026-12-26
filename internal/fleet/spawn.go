@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 	"github.com/mgh3326/handoffkeep/client"
 
 	"github.com/mgh3326/panewire/internal/arbiter"
+	"github.com/mgh3326/panewire/internal/durable"
 	"github.com/mgh3326/panewire/internal/jobowner"
 )
 
@@ -2037,14 +2039,7 @@ func (a *App) attachSelection(rec map[string]any, s Spawn) {
 		rec["override_reason"] = s.OverrideReason
 	}
 }
-func firstNonempty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
-}
+func firstNonempty(values ...string) string { return cmp.Or(values...) }
 func unwrap(m map[string]any) map[string]any {
 	if r, ok := m["result"].(map[string]any); ok {
 		return r
@@ -2166,7 +2161,7 @@ func (a *App) writeDeliveredBrief(job, payload string) (string, error) {
 		return "", e
 	}
 	path := filepath.Join(dir, "brief-delivered.md")
-	if e := os.WriteFile(path, []byte(payload), 0600); e != nil {
+	if e := durable.ReplaceFileAtomically(path, ".brief-delivered-*", []byte(payload), 0600); e != nil {
 		return "", e
 	}
 	sum := sha256.Sum256([]byte(payload))

@@ -2,7 +2,6 @@ package fleet
 
 import (
 	"fmt"
-	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/mgh3326/panewire/internal/fleetevent"
 	"github.com/mgh3326/panewire/internal/grade"
+	"github.com/mgh3326/panewire/internal/quota"
 	"github.com/mgh3326/panewire/internal/textbound"
 )
 
@@ -234,12 +234,8 @@ func (in admissionInputs) profileCredit(profile string) bool {
 	})
 }
 
-func admissionValidPct(p *float64) bool {
-	return p != nil && !math.IsNaN(*p) && !math.IsInf(*p, 0) && *p >= 0 && *p <= 100
-}
-
 func admissionPct(v float64) *float64 {
-	if !admissionValidPct(&v) {
+	if !quota.ValidPct(&v) {
 		return nil
 	}
 	return &v
@@ -514,7 +510,7 @@ func missingWindowRefusal(pool, plan string, missing []string) string {
 func matchingBuckets(buckets []admissionBucket, group string) []admissionBucket {
 	var out []admissionBucket
 	for _, b := range buckets {
-		if (b.ScopeKind == "account" || b.ScopeKind == "" || (b.ScopeKind == "group" && b.ScopeName == group)) && admissionValidPct(b.Used) {
+		if (b.ScopeKind == "account" || b.ScopeKind == "" || (b.ScopeKind == "group" && b.ScopeName == group)) && quota.ValidPct(b.Used) {
 			out = append(out, b)
 		}
 	}
@@ -524,7 +520,7 @@ func matchingBuckets(buckets []admissionBucket, group string) []admissionBucket 
 // pace is a window's used share over its elapsed share; nil when the window
 // cannot be paced yet.
 func admissionPace(b admissionBucket, now time.Time) *float64 {
-	if !admissionValidPct(b.Used) {
+	if !quota.ValidPct(b.Used) {
 		return nil
 	}
 	window, err := windowDuration(b.Window)
@@ -553,7 +549,7 @@ func (in admissionInputs) validManual(pool string) []admissionManual {
 	}
 	var out []admissionManual
 	for _, m := range latest {
-		if !admissionValidPct(m.Used) {
+		if !quota.ValidPct(m.Used) {
 			continue
 		}
 		measured, err := time.Parse(time.RFC3339Nano, m.MeasuredAt)
@@ -759,7 +755,7 @@ func (in admissionInputs) judgeWith(req admissionRequest, allowUnrated bool) adm
 	covered := map[string]bool{}
 	maxUsed := -1.0
 	for _, b := range buckets {
-		if !admissionValidPct(b.Used) {
+		if !quota.ValidPct(b.Used) {
 			continue
 		}
 		covered[b.Window] = true

@@ -8,7 +8,7 @@ import (
 )
 
 // newSpawnSentryClient builds a spawn client from spawnSentryOptions with the
-// per-key event bound applied after scrubSentryEvent: a held event is dropped
+// per-key event bound applied after sentrybound.ScrubEvent: a held event is dropped
 // before it reaches the transport. The production client and the test seam both
 // build through here, so tests bound events the way the hub does. A nil
 // transport uses Sentry's default. Transactions never reach BeforeSend (sentry-go
