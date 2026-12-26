@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/panewire/internal/agybusy"
+	"github.com/mgh3326/panewire/internal/claudeaccount"
 	"github.com/mgh3326/panewire/internal/envfile"
 	"github.com/mgh3326/panewire/internal/herdrpanes"
 	"github.com/mgh3326/panewire/internal/loginscreen"
@@ -313,6 +314,16 @@ func normalized(s string) string { return strings.Join(strings.Fields(s), " ") }
 func (a *App) visible(ctx context.Context, pane string) (string, error) {
 	r := a.call(ctx, "herdr", "pane", "read", pane, "--source", "visible", "--lines", "80")
 	return r.Out, check(r, "herdr visible read")
+}
+
+// agentVisible is visible read at the agent level, or at the pane level when
+// herdr refuses the agent read.
+func (a *App) agentVisible(ctx context.Context, pane string) (string, error) {
+	r := a.call(ctx, "herdr", "agent", "read", pane, "--source", "visible", "--lines", "80")
+	if check(r, "herdr visible read") != nil {
+		return a.visible(ctx, pane)
+	}
+	return r.Out, nil
 }
 func CmdProof(screen, model, effort, cwd, home, brief string) bool {
 	lines := cleanScreen(screen)
@@ -934,6 +945,9 @@ func (a *App) sendBriefTracking(ctx context.Context, kind, pane, brief string, m
 	if e != nil {
 		return "", e
 	}
+	if e = a.refuseAccountPrompt(kind, pane, initial); e != nil {
+		return "", e
+	}
 	if e = a.submitInitialBrief(ctx, kind, pane, brief, mayHaveSent); e != nil {
 		return "", e
 	}
@@ -1033,6 +1047,11 @@ func (a *App) confirmBrief(ctx context.Context, kind, pane, brief, initial strin
 		if loginscreen.Matches(kind, visible) {
 			return confirmed, fail(exitSubmitUnconfirmed, "BRIEF_SUBMISSION_UNCONFIRMED: session=%s pane=%s; harness shows its login screen", a.herdrSession(), pane)
 		}
+		// hk 11019: the account choice takes no brief either, and Return would
+		// end the session there.
+		if e = a.refuseAccountPrompt(kind, pane, visible); e != nil {
+			return confirmed, e
+		}
 		// A pasted chip or the brief in the composer is not proof. Require the
 		// cold idle pane to start working, corroborated by no unsubmitted chip.
 		residue = briefInComposer(kind, visible, brief)
@@ -1050,6 +1069,10 @@ func (a *App) confirmBrief(ctx context.Context, kind, pane, brief, initial strin
 				}
 				visible, e = a.visible(ctx, pane)
 				if e != nil {
+					return confirmed, e
+				}
+				// A notice drawn during the settle means nothing was sent.
+				if e = a.refuseAccountPrompt(kind, pane, visible); e != nil {
 					return confirmed, e
 				}
 				residue = briefInComposer(kind, visible, brief)
@@ -1118,7 +1141,28 @@ func (a *App) pressReturn(ctx context.Context, kind, pane string) error {
 	if kind == "cmd" {
 		scope = "pane"
 	}
+	// The caller's screen can be a second old, so the pane is read again right
+	// before the keypress (hk 11019), at the agent level the key goes to. The
+	// confirm loop's own pane reads are not part of this check.
+	if kind == "claude" {
+		screen, e := a.agentVisible(ctx, pane)
+		if e != nil {
+			return e
+		}
+		if e = a.refuseAccountPrompt(kind, pane, screen); e != nil {
+			return e
+		}
+	}
 	return a.must(ctx, "herdr", scope, "send-keys", pane, "return")
+}
+
+// refuseAccountPrompt refuses to type or press in a claude pane whose visible
+// screen shows Claude's account choice or the notice of it (hk 11019).
+func (a *App) refuseAccountPrompt(kind, pane, screen string) error {
+	if kind != "claude" || !claudeaccount.PromptShown(screen) {
+		return nil
+	}
+	return fail(exitSubmitUnconfirmed, "BRIEF_SUBMISSION_UNCONFIRMED: session=%s pane=%s; account_prompt: the pane waits at Claude's account choice, so nothing more is typed or pressed", a.herdrSession(), pane)
 }
 
 // briefWaitOutcome accepts only the lifecycle responses understood by deliver.

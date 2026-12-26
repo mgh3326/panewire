@@ -41,10 +41,20 @@ const (
 	// was typed; the next idle wake re-delivers it once
 	// (hub_relay_idle_redelivery.go).
 	relayDroppedWorkingExpired = "working_wait_expired"
+	// relayDroppedAccountPrompt ends a row a claude pane was not sent because
+	// it shows Claude's account choice or the notice of it (hk 11019). Nothing
+	// was typed; like a working expiry it gets one copy at a later idle wake.
+	relayDroppedAccountPrompt = "pane_account_prompt"
 )
 
+// awaitsIdleWake reports whether a row dropped for reason had nothing typed and
+// is delivered again at the pane's next idle wake.
+func awaitsIdleWake(reason string) bool {
+	return reason == relayDroppedWorkingExpired || reason == relayDroppedAccountPrompt
+}
+
 func relayDroppedIsUnconfirmed(reason string) bool {
-	return reason == relayDroppedRetriesExhausted || reason == relayDroppedMaybeInPane || reason == relayDroppedCheckPane || reason == relayDroppedPaneReadFailed || reason == relayDroppedWorkingExpired
+	return reason == relayDroppedRetriesExhausted || reason == relayDroppedMaybeInPane || reason == relayDroppedCheckPane || reason == relayDroppedPaneReadFailed || awaitsIdleWake(reason)
 }
 
 // designLaneFor names the lane that owns the job a worker lane belongs to: the
@@ -113,7 +123,9 @@ func escalatesWhenUnconfirmed(record handoffkeepRelayEvent) bool {
 // mayBeTyped says the text may already be in the pane.
 func unconfirmedEscalationText(record handoffkeepRelayEvent, lane, machine, pane, reason string, mayBeTyped bool) string {
 	action := "The worker may not have it; read the pane or re-send."
-	if mayBeTyped || reason == relayDroppedCheckPane {
+	if reason == relayDroppedAccountPrompt {
+		action = "The pane waits at Claude's account choice and nothing was typed. A person must choose the account in the pane; the message follows by itself after that."
+	} else if mayBeTyped || reason == relayDroppedCheckPane {
 		action = "Check the pane before resending; it may already contain the message."
 	} else if reason == relayDroppedPaneReadFailed {
 		action = "The pane could not be read before sending; restore pane access and resend."

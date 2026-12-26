@@ -65,10 +65,28 @@ func (h *HubServer) escalateLegacyUnconfirmedAttempt(parent context.Context, mac
 		h.logger.Info("relay unconfirmed escalation skipped; nobody can act on it", "event_id", record.ID, "lane", dropped.Lane, "design_lane", design, "reason", dropped.Reason, "why", why)
 		return
 	}
-	note, folded, send := h.legacyNotices.admit(design, dropped.Lane, record.ID, h.now())
-	if !send {
-		h.logger.Info("relay unconfirmed escalation folded into the next notice", "event_id", record.ID, "lane", dropped.Lane, "design_lane", design, "reason", dropped.Reason, "why", "folded", "folded", folded)
-		return
+	// An account choice is told once per pane, at once (hk 11019); every other
+	// drop is spaced by the window of its two lanes.
+	byPane := dropped.Reason == relayDroppedAccountPrompt
+	var note legacyNoticeNote
+	if byPane {
+		if h.legacyNotices.paneTold(machine, dropped.Pane) {
+			return
+		}
+	} else {
+		admitted, folded, send := h.legacyNotices.admit(design, dropped.Lane, record.ID, h.now())
+		if !send {
+			h.logger.Info("relay unconfirmed escalation folded into the next notice", "event_id", record.ID, "lane", dropped.Lane, "design_lane", design, "reason", dropped.Reason, "why", "folded", "folded", folded)
+			return
+		}
+		note = admitted
+	}
+	told := func(note legacyNoticeNote) {
+		if byPane {
+			h.legacyNotices.tellPane(machine, dropped.Pane)
+			return
+		}
+		h.legacyNotices.record(design, dropped.Lane, record.ID, note, h.now())
 	}
 	eventID := fmt.Sprintf("%s%d", unconfirmedEscalationPrefix, record.ID)
 	text := unconfirmedEscalationText(record, dropped.Lane, machine, dropped.Pane, dropped.Reason, false)
@@ -77,11 +95,11 @@ func (h *HubServer) escalateLegacyUnconfirmedAttempt(parent context.Context, mac
 	case result.ID != 0 && result.Duplicate && attempt > 0:
 		// The first writer's body is authoritative. Clear no folds from this
 		// retry's newly built note; they were not in the stored text.
-		h.legacyNotices.record(design, dropped.Lane, record.ID, legacyNoticeNote{}, h.now())
+		told(legacyNoticeNote{})
 	case result.ID != 0 && !result.Duplicate:
 		// Stored: a new row, or a retry whose earlier post was stored though
 		// its reply was lost.
-		h.legacyNotices.record(design, dropped.Lane, record.ID, note, h.now())
+		told(note)
 		if !result.Duplicate {
 			h.logger.Warn("relay delivery unconfirmed; design lane told", "event_id", record.ID, "lane", dropped.Lane, "design_lane", design, "reason", dropped.Reason)
 		}
@@ -115,6 +133,7 @@ const legacyNoticeFoldLimit = 64
 type legacyNoticeWindows struct {
 	mu      sync.Mutex
 	byLanes map[[2]string]*legacyNoticeWindow
+	panes   map[string]bool // panes told of an account choice (hk 11019)
 }
 
 type legacyNoticeWindow struct {

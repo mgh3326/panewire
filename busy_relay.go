@@ -771,8 +771,11 @@ func (manager *relayBusyManager) stopWithoutRetryBatch(item relayHeld, harness, 
 		_, _ = store.DeleteRelayHeld(context.Background(), item.EventID)
 	}
 	reason := relayDroppedCheckPane
-	if strings.HasPrefix(evidence, "presend:unproven:read_failed") {
+	switch {
+	case strings.HasPrefix(evidence, "presend:unproven:read_failed"):
 		reason = relayDroppedPaneReadFailed
+	case evidence == relayAccountPromptEvidence:
+		reason = relayDroppedAccountPrompt
 	}
 	manager.emit("relay.dropped", relayDroppedPayload{JobID: item.JobID, Pane: item.Pane, Lane: item.Lane, OriginalEventID: item.EventID, Reason: reason, Harness: harness, BatchUncertain: batchUncertain})
 }
@@ -1422,10 +1425,13 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 			result = manager.inject(retryContext, group, text)
 			retryCancel()
 		}
+		// hk 11019: the pane shows Claude's account choice and nothing was typed
+		// by this attempt or an earlier one.
+		accountPrompt := !previousUncertain && result.Evidence == relayAccountPromptEvidence
 		// A rejected send that does not prove the pane untouched counts as
 		// typed too. Read the evidence before the stale prefix hides presend:.
-		mayHaveTyped := result.Outcome != relayInjectRetryable || previousUncertain ||
-			(!promptRejectProvesUntyped(result.Harness) && !strings.HasPrefix(result.Evidence, "presend:"))
+		mayHaveTyped := !accountPrompt && (result.Outcome != relayInjectRetryable || previousUncertain ||
+			(!promptRejectProvesUntyped(result.Harness) && !strings.HasPrefix(result.Evidence, "presend:")))
 		if staleScreen != "" {
 			result.Evidence = relayStaleWorkingEvidence + result.Evidence
 		}
@@ -1436,6 +1442,15 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 		}
 		if recordErr == nil {
 			manager.client.endPaneSends(parent, group[0].Pane, sends)
+		}
+		if accountPrompt {
+			// Each row ends under its own reason, which the hub reads as
+			// "nothing typed": no budget copy, one copy at a later idle wake.
+			for _, item := range group {
+				manager.emit("relay.unconfirmed", relayAckPayload{JobID: item.JobID, Pane: item.Pane, Reason: relayDroppedAccountPrompt, OriginalEventID: item.EventID})
+				manager.stopWithoutRetryBatch(item, result.Harness, relayAccountPromptEvidence, false)
+			}
+			continue
 		}
 		switch result.Outcome {
 		case relayInjectRetryable:

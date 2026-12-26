@@ -426,6 +426,7 @@ first fault is recorded. Backoff between budget copies is 1, 5 and 15 minutes.
 | `inject_failed_max_attempts` | the drop of a harness named and not devin | nothing | to the budget |
 | `unrouted` | a pass that found no route for a row with one of the three faults above | nothing was queued | no spend; to the budget once the route returns |
 | `working_wait_expired` | the report or drop | nothing | no budget copy; one revived copy at an idle wake |
+| `pane_account_prompt` | the report or drop | nothing | no budget copy; one revived copy at an idle wake, given back if it is refused for this again |
 | `maybe_in_pane`, `delivery_uncertain_check_pane` | the report or drop; also an `inject_failed_max_attempts` drop from devin or naming no harness | maybe the text | one labelled copy, ever |
 | `pane_read_unproven` | a `maybe_in_pane presend:unproven:read_failed` report, until its drop says which | maybe the text | as above; the drop makes it `pane_read_failed` or `delivery_uncertain_check_pane` |
 | `prompt_unproven` | a `prompt_failed` report, until a drop settles it | maybe the text (devin may type part of a rejected send) | as above, once the node no longer holds the row |
@@ -434,8 +435,8 @@ first fault is recorded. Backoff between budget copies is 1, 5 and 15 minutes.
 | `job_ended` | the drop | the lane's job ended | none; the row stays open in handoffkeep |
 
 - A recorded fault changes only toward what is known. A timeout, `unrouted` and
-  `unconfirmed` replace only a timeout or `unrouted`. Among the safe faults and
-  the working expiry the latest wins. A maybe-typed fault replaces those and is
+  `unconfirmed` replace only a timeout or `unrouted`. Among the safe faults,
+  the working expiry and `pane_account_prompt` the latest wins. A maybe-typed fault replaces those and is
   never replaced by them. `job_ended` replaces any fault.
 - A node's drop is applied to the obligation even when its report already ended
   the ack window, so a working expiry after a held retry is learned.
@@ -457,6 +458,11 @@ first fault is recorded. Backoff between budget copies is 1, 5 and 15 minutes.
   attempts to the ceiling and queues one copy. A copy that was not queued gives
   the revive back. A maybe-typed or `job_ended` row never revives, and neither
   does a drop older than 24 hours.
+- `pane_account_prompt` revives as `working_wait_expired` does. A copy refused
+  at the account choice again returns `revived` and its label count, so the next
+  idle wake queues one copy again
+  ([relay-harness-delivery.md](relay-harness-delivery.md), "The account
+  choice").
 - A build before the revive counted its idle copy in `labelled` alone and kept
   `working_wait_expired` when that copy failed. The first start of a build with
   the revive marks every labelled `working_wait_expired` row `revived`, once per
@@ -509,6 +515,10 @@ hk 4289 T4 (hk 6821). Which rows the design lane is told of, and when, is in
   `noticed` back to `exhausted`). A `moot` close also clears their due notices.
 - `hub store-copy` reads a source without the two new columns as having
   nothing due.
+
+A `pane_account_prompt` incident keys on `<machine> <pane>` in the `machine`
+column, and its slot holds until a delivery to that pane clears `notice_at`, so
+the pane is told of once. No column or table is added.
 
 Rolling back to a build without incidents is safe: it ignores the columns and
 the incident tables, and tells design lanes from the drop again. A row either

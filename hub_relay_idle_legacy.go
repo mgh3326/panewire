@@ -28,17 +28,17 @@ const (
 // trying it now. The drop time bounds the re-delivery's age: the row's receipt
 // can be up to relay.cmd_hold_max older, since the node held it that long.
 type legacyIdleRow struct {
-	lane      string
-	droppedAt time.Time
-	tries     int
-	claim     *byte
+	lane, source string
+	droppedAt    time.Time
+	tries        int
+	claim        *byte
 }
 
-// rememberLegacyIdleRowLocked records a row the node dropped as
-// working_wait_expired once its unconfirmed mark is durable. Only lane.event
+// rememberLegacyIdleRowLocked records a row the node dropped untyped
+// (awaitsIdleWake) once its unconfirmed mark is durable. Only lane.event
 // rows are remembered: they are the rows the marked replay re-delivers.
 func (h *HubServer) rememberLegacyIdleRowLocked(pending relayPending, ack relayAckPayload) {
-	if h.inbox != nil || ack.Reason != relayDroppedWorkingExpired || pending.kind != "lane.event" || pending.event.OwnerLane == "" {
+	if h.inbox != nil || !awaitsIdleWake(ack.Reason) || pending.kind != "lane.event" || pending.event.OwnerLane == "" {
 		return
 	}
 	id := pending.eventID
@@ -54,7 +54,11 @@ func (h *HubServer) rememberLegacyIdleRowLocked(pending relayPending, ack relayA
 	if len(h.relayControl.legacyIdle) >= relayWorkingExpiredMaxRows {
 		return
 	}
-	h.relayControl.legacyIdle[id] = legacyIdleRow{lane: pending.event.OwnerLane, droppedAt: h.now().UTC()}
+	source := relayReplaySourceIdle
+	if ack.Reason == relayDroppedAccountPrompt {
+		source = relayReplaySourceAccountChoice
+	}
+	h.relayControl.legacyIdle[id] = legacyIdleRow{lane: pending.event.OwnerLane, source: source, droppedAt: h.now().UTC()}
 }
 
 // redeliverLegacyWorkingExpiredOnIdle re-delivers the oldest remembered row
@@ -162,7 +166,7 @@ func (h *HubServer) redeliverLegacyWorkingExpiredOnIdle(machine string, request 
 		delete(h.relayDedupe, key)
 	}
 	h.mu.Unlock()
-	h.replayLegacyUnconfirmed(ctx, record, relayReplaySourceIdle, false)
+	h.replayLegacyUnconfirmed(ctx, record, row.source, false)
 	// The replay reports nothing back. It spends a row by closing it (the
 	// retire it writes before anything is queued, or a delivery), so a row
 	// still open afterwards was not spent: a failed retire, a failed re-read,

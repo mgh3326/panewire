@@ -188,6 +188,13 @@ func Prompt(ctx context.Context, store *Store, client *HerdrClient, req PromptRe
 	if pre.Revision == 0 {
 		pre.Revision = pane.Revision
 	}
+	// hk 11019: the last check before anything is typed. The return of a send
+	// into Claude's account choice ends the session.
+	if shown, err := promptShowsAccountChoice(ctx, client, sendPane); err != nil {
+		return recordFailureForRequestWithPane(ctx, store, id, req, promptHash, body, req.StorePromptBody, sendPane, pre.Revision, digest(pre.Text), "ambiguous", err)
+	} else if shown {
+		return recordFailureForRequestWithPane(ctx, store, id, req, promptHash, body, req.StorePromptBody, sendPane, pre.Revision, digest(pre.Text), "passed", &codedError{ExitDeliveryFailure, errors.New("target_not_ready: account_prompt: the pane waits at Claude's account choice and nothing was sent; choose the account in the pane, then send again")})
+	}
 	d := Delivery{DeliveryID: id, Sender: req.Sender, TargetInput: req.Target, ResolvedPaneID: pane.PaneID, ResolvedWorkspaceID: pane.WorkspaceID,
 		SourcePath: req.Path, PromptSHA256: promptHash, BodyStored: req.StorePromptBody, RequestedAtMS: time.Now().UnixMilli(),
 		PreflightRevision: pre.Revision, SendRevision: sendPane.Revision, PreflightReadSHA256: digest(pre.Text), PreflightResult: "passed",
@@ -709,7 +716,8 @@ func pollSubmission(ctx context.Context, c *HerdrClient, p paneIdentity, body st
 		} else if residueSince.IsZero() {
 			residueSince = time.Now()
 		} else if !returnAttempted && time.Since(residueSince) >= promptReturnSettle && promptBudgetLeft(ctx) >= promptReturnRecheck {
-			if safe, why := promptComposerReturnSafe(p.Harness, post.Text, body, pre.Text); safe && (why == "composer_self" || why == "composer_self_chip") {
+			shown, readErr := promptShowsAccountChoice(ctx, c, p)
+			if safe, why := promptComposerReturnSafe(p.Harness, post.Text, body, pre.Text); safe && (why == "composer_self" || why == "composer_self_chip") && readErr == nil && !shown {
 				returnAttempted = true
 				target := p.PaneID
 				if target == "" {
@@ -774,6 +782,20 @@ func promptComposerText(harness, screen string) (string, bool) {
 		return "", false
 	}
 	return strings.TrimPrefix(compactWhitespace(strings.Join(lines[top+1:end], "\n")), "❯"), true
+}
+
+// promptShowsAccountChoice reads a claude pane's visible screen for the
+// account choice or its notice (hk 11019). Other harnesses are not read.
+func promptShowsAccountChoice(ctx context.Context, c *HerdrClient, p paneIdentity) (bool, error) {
+	if !claudeOrUnknownHarness(p.Harness) {
+		return false, nil
+	}
+	raw, err := c.Call(ctx, "pane.read", map[string]any{"pane_id": p.PaneID, "source": "visible"})
+	if err != nil {
+		screen, err := readPane(ctx, c, p, "visible")
+		return accountPromptShown(p.Harness, screen.Text), err
+	}
+	return accountPromptShown(p.Harness, decodeRead(raw).Text), nil
 }
 
 // promptSend types body into the resolved pane. A pane-level harness (cmd) is

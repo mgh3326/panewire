@@ -42,15 +42,16 @@ func (o openObligation) revivable(now time.Time) bool {
 }
 
 // requestObligationRevive asks for the revived copy of one row: the oldest
-// working_wait_expired lane.event of lanes still inside its window. While a
+// lane.event of lanes still inside its window that was never typed
+// (awaitsIdleWake). While a
 // recent request among them is untaken no further row is asked for, so two
 // rows are not queued into one idle turn. It reports whether a row was marked.
 func (s *laneInboxStore) requestObligationRevive(parent context.Context, lanes []string, now time.Time) (bool, error) {
 	ctx, done := s.op(parent)
 	defer done()
 	marks := strings.TrimSuffix(strings.Repeat("?,", len(lanes)), ",")
-	eligible := obligationOpen + ` AND kind='lane.event' AND fault=? AND revived=0 AND lane IN (` + marks + `)`
-	args := []any{relayDroppedWorkingExpired}
+	eligible := obligationOpen + ` AND kind='lane.event' AND fault IN (?,?) AND revived=0 AND lane IN (` + marks + `)`
+	args := []any{relayDroppedWorkingExpired, relayDroppedAccountPrompt}
 	for _, lane := range lanes {
 		args = append(args, lane)
 	}
@@ -70,7 +71,7 @@ func (s *laneInboxStore) requestObligationRevive(parent context.Context, lanes [
 	}
 	// next_at=0 puts the row at the head of the next pass.
 	result, err := s.db.ExecContext(ctx, s.q(`UPDATE delivery_obligations SET revive_requested=?,next_at=0,updated_at=?
-		WHERE id=? AND fault=? AND revived=0 AND revive_requested=0 AND `+obligationOpen), now.UnixMilli(), now.UnixMilli(), id, relayDroppedWorkingExpired)
+		WHERE id=? AND fault IN (?,?) AND revived=0 AND revive_requested=0 AND `+obligationOpen), now.UnixMilli(), now.UnixMilli(), id, relayDroppedWorkingExpired, relayDroppedAccountPrompt)
 	if err != nil {
 		return false, err
 	}

@@ -238,7 +238,7 @@ func (h *HubServer) replayLegacyUnconfirmed(ctx context.Context, record handoffk
 	}
 	// An idle re-delivery is bounded by the time of its drop, not its receipt
 	// (hk 3411, relayReplayRetireReasonAged).
-	receiptAge := source != relayReplaySourceIdle
+	receiptAge := source != relayReplaySourceIdle && source != relayReplaySourceAccountChoice
 	if h.replayInboxAged(record, receiptAge) {
 		return
 	}
@@ -319,8 +319,11 @@ func (h *HubServer) replayLegacyUnconfirmed(ctx context.Context, record handoffk
 	h.registerRelayAckEvent(record.Kind, event, route.Machine, route.Pane, record.ID)
 	directive := h.inboxRelayDirective(record.Kind, event, route, record.ID)
 	label := relayUnconfirmedLabel(record)
-	if source == relayReplaySourceIdle {
+	switch source {
+	case relayReplaySourceIdle:
 		label = relayIdleRedeliveryLabel(record)
+	case relayReplaySourceAccountChoice:
+		label = relayAccountChoiceLabel(record)
 	}
 	directive.Text = label + directive.Text
 	if !agent.queueRelay(directive) {
