@@ -620,3 +620,27 @@ func TestStallAccountPromptInfoCarriesOneJobsNotice(t *testing.T) {
 		}
 	}
 }
+
+// A pane that works briefly between two scans and returns to idle is a new
+// episode. The confirmed working event (markWorking, the daemon's path) must
+// clear the account look too, or the old named row hides the new episode's
+// notice. The scan never samples the working state in this test.
+func TestStallAccountPromptBriefWorkingStartsNewEpisode(t *testing.T) {
+	screen := accountFixtureScreen(t, "notice.screen")
+	a := newAccountTest(t, func(context.Context, string) (string, error) { return screen, nil })
+	pane := claudePane("idle")
+	a.scan(a.rig.now, pane)
+	a.scan(a.rig.now.Add(2*time.Minute), pane)
+	first, _ := accountEvents(a.rig.owner)
+	if len(first) != 2 {
+		t.Fatalf("first episode: %+v", first)
+	}
+	if err := a.m.state.markWorking(context.Background(), pane.PaneID); err != nil {
+		t.Fatal(err)
+	}
+	a.scan(a.rig.now.Add(3*time.Minute), pane)
+	a.scan(a.rig.now.Add(5*time.Minute), pane)
+	if account, _ := accountEvents(a.rig.owner); len(account) != 4 {
+		t.Fatalf("new episode after a brief working event not named: %+v", account)
+	}
+}
