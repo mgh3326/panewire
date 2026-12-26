@@ -376,9 +376,13 @@ func (a *App) Run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] == "split-reasons" {
 		return a.splitReasonsCmd(ctx, args[1:])
 	}
+	// A job-dirs plan writes nothing, so it too runs before the flush.
+	if len(args) > 0 && args[0] == "job-dirs" {
+		return a.jobDirsCmd(ctx, args[1:])
+	}
 	a.flushPlacements()
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(a.Out, "Usage: panewire <spawn|done|escalate|escalate-author|restore|reap|prune|lanes-missing|hosts|profiles|find|name-sync|artifacts|simulate|plan|resolve|preflight|split-reasons> [options]")
+		fmt.Fprintln(a.Out, "Usage: panewire <spawn|done|escalate|escalate-author|restore|reap|prune|job-dirs|lanes-missing|hosts|profiles|find|name-sync|artifacts|simulate|plan|resolve|preflight|split-reasons> [options]")
 		return nil
 	}
 	if args[0] == "lead" {
