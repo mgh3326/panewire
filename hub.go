@@ -175,6 +175,10 @@ type HubServerConfig struct {
 	// HostDiskNoticeLanes receive one notice per host and UTC date when free
 	// space is below the floor (docs/host-disk.md). Nil turns the notice off.
 	HostDiskNoticeLanes []string
+	// CIRunnerSeatsPath is --ci-runner-seats, the dry-run CI runner seat
+	// settings (docs/runner-seats.md). Empty keeps the feature off, as does a
+	// refused file.
+	CIRunnerSeatsPath string
 	// LaunchFaultLane receives one blocked notice per host/reason fault episode.
 	// Empty selects defaultLaunchFaultLane.
 	LaunchFaultLane string
@@ -288,6 +292,9 @@ type hubNodeRecord struct {
 	// hostDisk is this session's latest reported free space, nil until the node
 	// reports one (host_disk.go).
 	hostDisk *HubHostDisk
+	// hostDiskAt is when hostDisk arrived: a heartbeat without the field
+	// keeps the reading, so its age is not the heartbeat's.
+	hostDiskAt time.Time
 	// checkouts is the last heartbeat's checkout revisions (node_checkout_pull.go).
 	checkouts       map[string]HubCheckoutRev
 	sessionSnapshot *hubSessionSnapshotRecord
@@ -963,6 +970,11 @@ type HubServer struct {
 	hostDisk        hostDiskState
 	hostDiskLanes   []string
 	hostDiskDocRead func(context.Context, string) (string, bool, error)
+	// runnerSeats is the CI runner seat decision (hk 10942,
+	// runner_seats_record.go), nil when off. runnerSeatDocRead is the hk read
+	// test seam.
+	runnerSeats       *runnerSeatState
+	runnerSeatDocRead func(context.Context, string) (string, bool, error)
 	// fleetStatusInterval is how often the fleet status snapshot is written;
 	// zero disables it. fleetStatusPublish and fleetStatusPlanFn are the
 	// test seams for the hk write and the per-grade plan (fleet_status.go).
@@ -1223,6 +1235,14 @@ func NewHubServer(config HubServerConfig) (*HubServer, error) {
 	hub.loopsDocPublish = config.LoopsDocPublish
 	hub.loopsDocExists = config.LoopsDocExists
 	hub.hostDiskLanes = config.HostDiskNoticeLanes
+	if config.CIRunnerSeatsPath != "" {
+		// A settings mistake never stops the hub: the feature stays off.
+		if settings, err := loadRunnerSeatSettings(config.CIRunnerSeatsPath); err != nil {
+			config.Logger.Error("ci runner seats are off: the settings file is refused", "error", err)
+		} else {
+			hub.runnerSeats = newRunnerSeatState(settings)
+		}
+	}
 	hub.fleetState = newFleetStateStore()
 	hub.quietTimings = defaultDesignQuietTimings()
 	if hub.inbox != nil {
@@ -1836,6 +1856,7 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 				record.lastHeartbeat = received
 				if heartbeat.HostDisk != nil {
 					disk, record.hostDisk = heartbeat.HostDisk, heartbeat.HostDisk
+					record.hostDiskAt = received
 				}
 				record.hostLoad = cloneHubHostLoad(heartbeat.HostLoad)
 				record.hostActivity = heartbeat.HostActivity
@@ -2696,7 +2717,7 @@ func (h *HubServer) connect(machineID, version, remoteAddr string, agent *hubAge
 		record.activeReported = existing.activeReported
 		record.hostLoad, record.hostMemory, record.hostActivity = existing.hostLoad, existing.hostMemory, existing.hostActivity
 		record.checkouts = existing.checkouts
-		record.hostDisk = existing.hostDisk
+		record.hostDisk, record.hostDiskAt = existing.hostDisk, existing.hostDiskAt
 		record.powerSource, record.powerAt = existing.powerSource, existing.powerAt
 	}
 	h.nodes[machineID] = record
@@ -3165,6 +3186,7 @@ func (h *HubServer) RunMaintenance(ctx context.Context) {
 	h.startPoolActions(ctx)
 	go h.runFleetStatus(ctx)
 	go h.runHostDisk(ctx)
+	go h.runRunnerSeats(ctx)
 	h.startSpawnCoordinator(ctx)
 	h.startConsultCoordinator(ctx)
 	// Only persisted assignments are eligible to adopt legacy hk records.
