@@ -75,6 +75,11 @@ type Daemon struct {
 	paneMetaDone     chan struct{}
 	resub            chan struct{}
 	subscribed       map[string]bool
+
+	// Node stderr bound loop (node_log_bound.go): once at start, then hourly,
+	// with or without a hub. Fixture seams; nil uses a ticker and the real pass.
+	nodeLogBoundTicks <-chan time.Time
+	nodeLogBoundPass  func(context.Context)
 	// lifecycleResubMin and lifecycleSnapshotWait are the debounce floors for
 	// lifecycle-triggered stream cycles and idle-wake snapshots. Zero selects
 	// the defaults; tests shrink them.
@@ -430,6 +435,7 @@ func (d *Daemon) Start(ctx context.Context) (startErr error) {
 			d.idleWakeRetryLoop(runCtx)
 		}()
 	}
+	go d.runNodeLogBound(runCtx)
 	if d.cfg.Hub.Enabled && d.cfg.Hub.Client != nil {
 		d.hubDone = make(chan struct{})
 		go func() {

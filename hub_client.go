@@ -252,11 +252,8 @@ type HubClient struct {
 	taskPaneSweepPass    func(context.Context) // fixture seam; nil runs the real pass.
 	// Job dir TTL loop (node_pane_sweep.go): hourly and independent of the
 	// pane sweep interval, so a node without a sweep still expires dirs.
-	jobDirTTLTicks <-chan time.Time      // fixture seam; nil uses a ticker.
-	jobDirTTLPass  func(context.Context) // fixture seam; nil runs the real pass.
-	// Node stderr bound loop (node_log_bound.go): once at start, then hourly.
-	nodeLogBoundTicks  <-chan time.Time      // fixture seam; nil uses a ticker.
-	nodeLogBoundPass   func(context.Context) // fixture seam; nil runs the real pass.
+	jobDirTTLTicks     <-chan time.Time      // fixture seam; nil uses a ticker.
+	jobDirTTLPass      func(context.Context) // fixture seam; nil runs the real pass.
 	quotaPoolReconcile bool
 	quotaReconcile     quotaPoolReconcileHooks
 	quotaEmptySince    map[string]time.Time
@@ -645,7 +642,6 @@ func (client *HubClient) Run(ctx context.Context) {
 	go client.runPoolHolds(ctx)
 	go client.runTaskPaneSweep(ctx)
 	go client.runJobDirTTL(ctx)
-	go client.runNodeLogBound(ctx)
 	go client.runCheckoutRevisit(ctx)
 	go client.runQuotaPoolReconcile(ctx)
 	go client.runHubCloseSettle(ctx)

@@ -298,10 +298,31 @@ func TestNodeLogBoundKeepsLogMode(t *testing.T) {
 	}
 }
 
+// A pipe over the ceiling is never measured by path: the resolver would fail
+// on a pipe, so a WARN here would repeat every pass on a piped stderr.
+func TestNodeLogBoundPipeNeverResolvesPath(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	resolved := 0
+	resolve := func() (string, error) {
+		resolved++
+		return "", fmt.Errorf("F_GETPATH: bad file descriptor")
+	}
+	bound, logs := nodeLogBoundChecker(4)
+	bound.checkDescriptor(writer, resolve)
+	if resolved != 0 || logs.Len() != 0 {
+		t.Fatalf("pipe: resolver calls = %d, log = %q; want none", resolved, logs.String())
+	}
+}
+
 func TestNodeLogBoundLoopChecksAtStartAndPerTick(t *testing.T) {
 	ticks := make(chan time.Time)
 	var passes atomic.Int64
-	client := &HubClient{
+	daemon := &Daemon{
 		nodeLogBoundTicks: ticks,
 		nodeLogBoundPass: func(context.Context) {
 			passes.Add(1)
@@ -311,7 +332,7 @@ func TestNodeLogBoundLoopChecksAtStartAndPerTick(t *testing.T) {
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
-		client.runNodeLogBound(ctx)
+		daemon.runNodeLogBound(ctx)
 		close(done)
 	}()
 	eventually(t, 2*time.Second, "the start pass", func() bool { return passes.Load() == 1 })
@@ -332,14 +353,33 @@ func TestNodeLogBoundLoopChecksAtStartAndPerTick(t *testing.T) {
 
 func TestNodeLogBoundLoopStopsBeforeStartWhenCanceled(t *testing.T) {
 	var passes atomic.Int64
-	client := &HubClient{
+	daemon := &Daemon{
 		nodeLogBoundTicks: make(chan time.Time),
 		nodeLogBoundPass:  func(context.Context) { passes.Add(1) },
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	client.runNodeLogBound(ctx)
+	daemon.runNodeLogBound(ctx)
 	if got := passes.Load(); got != 0 {
 		t.Fatalf("passes = %d after a canceled context, want 0", got)
 	}
+}
+
+// The loop runs from Daemon.Start with no hub configured, as the shipped plist
+// runs it. On the base the loop sat under the hub client and this pass never
+// ran.
+func TestNodeLogBoundStartsWithoutHub(t *testing.T) {
+	root, dbRoot := daemonSingleInstancePaths(t)
+	d := NewDaemon(Config{SocketPath: filepath.Join(root, "s.sock"), DBPath: filepath.Join(dbRoot, "panewire.sqlite3")})
+	var passes atomic.Int64
+	d.nodeLogBoundPass = func(context.Context) { passes.Add(1) }
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := d.Stop(); err != nil {
+			t.Errorf("stop daemon: %v", err)
+		}
+	})
+	eventually(t, 2*time.Second, "the stderr pass at start without a hub", func() bool { return passes.Load() >= 1 })
 }

@@ -33,15 +33,30 @@ type nodeStderrBound struct {
 	warnedNoAppend bool
 }
 
-// checkStderr is the daemon's pass: it names descriptor 2 for the OS and
-// checks that file.
+// checkStderr is the daemon's pass over descriptor 2.
 func (b *nodeStderrBound) checkStderr() {
-	path, err := nodeStderrPath()
+	b.checkDescriptor(os.Stderr, nodeStderrPath)
+}
+
+// checkDescriptor is checkStderr with the path resolver passed in. The
+// descriptor is looked at first: a pipe, a socket or a terminal is left alone
+// without asking the OS for its path, which fails there (darwin F_GETPATH
+// returns EBADF on a pipe) and would log a WARN every pass.
+func (b *nodeStderrBound) checkDescriptor(f *os.File, resolve func() (string, error)) {
+	info, err := f.Stat()
+	if err != nil {
+		b.logger.Warn("node stderr unreadable; log not bounded", "error", err)
+		return
+	}
+	if !info.Mode().IsRegular() || info.Size() <= b.limit {
+		return
+	}
+	path, err := resolve()
 	if err != nil {
 		b.logger.Warn("node stderr path unknown; log not bounded", "error", err)
 		return
 	}
-	b.check(os.Stderr, path)
+	b.check(f, path)
 }
 
 // check is one pass over f, the node's stderr, whose OS name is path. It acts
@@ -157,17 +172,18 @@ func fileStatusFlags(f *os.File) (int, error) {
 	return flags, flagErr
 }
 
-// runNodeLogBound is the stderr check loop: one pass at start, then one per
-// hour, stopped by ctx. Its ticks and pass are fixture seams, as in
-// runJobDirTTL. It is not a node loop-ledger row: that row set is the heartbeat
-// contract.
-func (client *HubClient) runNodeLogBound(ctx context.Context) {
-	pass := client.nodeLogBoundPass
+// runNodeLogBound is the stderr check loop, started by Daemon.Start whether or
+// not a hub is configured: one pass at start, then one per hour, stopped by
+// ctx. The plist as shipped passes no --hub-url, so a loop that lived under the
+// hub client would never run there. It is not a node loop-ledger row: that row
+// set is the heartbeat contract.
+func (d *Daemon) runNodeLogBound(ctx context.Context) {
+	pass := d.nodeLogBoundPass
 	if pass == nil {
 		bound := &nodeStderrBound{limit: nodeLogBoundLimit, logger: slog.Default()}
 		pass = func(context.Context) { bound.checkStderr() }
 	}
-	ticks := client.nodeLogBoundTicks
+	ticks := d.nodeLogBoundTicks
 	if ticks == nil {
 		ticker := time.NewTicker(nodeLogBoundEvery)
 		defer ticker.Stop()
