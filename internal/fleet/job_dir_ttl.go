@@ -500,6 +500,13 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 			return keep(reason)
 		}
 	}
+	// hk holds no record. A submitted spawn still under way has none yet, so a
+	// disposal passes that over only when the dir's receipt names a finished one.
+	if p.disposal != nil && !hubSide && rec == nil {
+		if reason = a.jobDirSpawnPending(ctx, path); reason != "" {
+			return keep(reason)
+		}
+	}
 	v.artifacts = &jobDirArtifactSet{job: j, rec: rec, recorded: recorded}
 	for reason = range a.jobDirArtifactReasons(ctx, root, path, j, rec, recorded) {
 		if !waives(reason) {

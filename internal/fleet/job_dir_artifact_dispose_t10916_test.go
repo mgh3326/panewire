@@ -260,6 +260,7 @@ func TestJobDirDisposeEveryWaivableReason(t *testing.T) {
 			r.age("s1")
 		}},
 		{reason: "submission-mismatch", name: "s1", waived: []string{"submission-mismatch", "pane-unknown"}, seed: func(r *ttlRig) {
+			r.a.Hub = &ttlHub{status: "failed"}
 			r.seedSubmission("s1")
 			raw, _ := json.Marshal(Submission{Args: []string{"--job", "another", "--owner", "owner", "-c", "/work/tree", "-m", "cmd-dsflash41", "-p", "brief.md", "-l", "another"}})
 			r.write("s1", "submission.json", raw)
@@ -797,6 +798,95 @@ func TestJobDirDisposeRecordFailureDeletesNothing(t *testing.T) {
 			}
 		})
 	}
+}
+
+// hk holds no record of a spawn that has not started yet. A disposal keeps such
+// a folder whatever else it would waive, however the folder is judged; the TTL
+// pass keeps it as before.
+func TestJobDirDisposeSpawnUnderWay(t *testing.T) {
+	// The four ways a folder with a submission receipt is judged.
+	shapes := map[string]func(r *ttlRig){
+		"submitter side": func(r *ttlRig) { r.seedSubmission("s1") },
+		"unreadable submission": func(r *ttlRig) { // a flag this binary does not know
+			r.seedSubmission("s1", "--a-newer-flag", "x")
+		},
+		"submission naming another job": func(r *ttlRig) { r.seedSubmission("s1", "--job", "another") },
+		"events beside the submission": func(r *ttlRig) {
+			r.seedSubmission("s1")
+			putEvent(r.t, r.a, "s1", "job.claim", map[string]any{"owner_lane": "owner", "parent_lane": "parent", "task_id": "42", "role": "implementer"})
+			r.age("s1")
+		},
+	}
+	judgedAs := map[string]string{
+		"submitter side":                "hk-missing",
+		"unreadable submission":         "submission-unreadable,hk-missing,pane-unknown",
+		"submission naming another job": "submission-mismatch,hk-missing,pane-unknown",
+		"events beside the submission":  "pane-unknown,hk-missing",
+	}
+	// Every state but an ended or a landed one is under way.
+	underWay := []string{"accepted", "waiting", "pending", "parked", "bound", "launching", "dispatching", "reconciling", "retryable", "deadline_exceeded", "a-state-added-later"}
+	for shape, seed := range shapes {
+		t.Run(shape, func(t *testing.T) {
+			r := newTTLRig(t)
+			hub := &ttlHub{}
+			r.a.Hub = hub
+			seed(r)
+			for _, state := range underWay {
+				hub.status = state
+				out := wantRefused(t, r, "s1", "spawn-pending")
+				if out, code := r.apply("0123456789abcdef", "s1"); code != exitStateConflict || !r.exists("s1") || r.puts() != 0 {
+					t.Fatalf("apply with the spawn %s exit=%d:\n%s", state, code, out)
+				}
+				if !slices.Contains(hub.asked, "0f8fad5b-d9cb-469f-a165-70867728950e") {
+					t.Fatalf("the receipt's request was not asked for:\n%s", out)
+				}
+			}
+			hub.err = errors.New("hub down")
+			wantRefused(t, r, "s1", "spawn-status-unreadable")
+			hub.err = nil
+			// A landed spawn: the missing record is waivable again, beside
+			// the reason that shows how this folder is judged.
+			hub.status = "succeeded"
+			if out, _ := r.planOf("s1"); !strings.Contains(out, "waived="+judgedAs[shape]+" ") {
+				t.Fatalf("plan lacks waived=%s:\n%s", judgedAs[shape], out)
+			}
+			for _, state := range []string{"landed", "failed", "refused", "given_up", "cancelled", "lost", "replaced"} {
+				hub.status = state
+				r.planOf("s1")
+			}
+		})
+	}
+	// A spawn back under way between the plan and the delete keeps the folder.
+	t.Run("under way again at the re-check", func(t *testing.T) {
+		r := newTTLRig(t)
+		hub := &ttlHub{status: "succeeded"}
+		r.a.Hub = hub
+		r.seedSubmission("s1")
+		out, id := r.planOf("s1")
+		if !strings.Contains(out, "waived=hk-missing ") {
+			t.Fatalf("plan:\n%s", out)
+		}
+		req, err := parseJobDirDispose(planArgs("s1", "--apply", "--plan", id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var applied bytes.Buffer
+		r.a.Out = &applied
+		d := &jobDirDisposer{a: r.a, req: req}
+		d.gate.beforeRecheck = func(string) { hub.status = "dispatching" }
+		err = d.run(context.Background())
+		if exitCodeOf(err) != exitStateConflict || !r.exists("s1") || !strings.Contains(applied.String(), "job=s1 outcome=spawn-pending\n") {
+			t.Fatalf("error %v:\n%s", err, applied.String())
+		}
+	})
+	t.Run("a receipt over the submission reader's bound", func(t *testing.T) {
+		r := newTTLRig(t)
+		r.a.Hub = &ttlHub{status: "waiting"}
+		raw, _ := json.Marshal(Submission{RequestID: "0f8fad5b-d9cb-469f-a165-70867728950e", Args: []string{"--job", "s1", "--owner", "owner"}, Brief: strings.Repeat("b", 1<<20)})
+		r.write("s1", "submission.json", raw)
+		r.age("s1")
+		wantRefused(t, r, "s1", "spawn-pending")
+	})
 }
 
 // Acceptance 6: a folder with a repository in it is refused.

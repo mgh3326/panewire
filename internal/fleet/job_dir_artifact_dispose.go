@@ -50,7 +50,10 @@ const (
 	// jobDirRecordOutcomeRoom is longer than any outcome, so a record sized
 	// with it still fits when the outcomes are written.
 	jobDirRecordOutcomeRoom = 32
-	jobDirOwnerFileBytes    = 1 << 20
+	// jobDirRecordFileBytes bounds a job record file read on its own. It is
+	// well over the submission reader's bound, so that a receipt too large for
+	// that one still names its spawn.
+	jobDirRecordFileBytes = 16 << 20
 )
 
 // jobDirWaivable is every reason a disposal may pass over. It is closed: a
@@ -576,6 +579,26 @@ func (a *App) jobDirUnreadHold(ctx context.Context, id string, marks jobDirMarks
 	return ""
 }
 
+// jobDirSpawnPending names why the spawn dir's submission receipt asked for may
+// still start: the hub's operation has not finished (spawn-pending), or cannot
+// be read. "" when the dir holds no receipt that names a request, or the
+// operation ended: without landing, or with the pane up. Every other state, and
+// one this client does not know, is under way. Neither reason is waivable.
+func (a *App) jobDirSpawnPending(ctx context.Context, dir string) string {
+	var sub Submission
+	if !readJobDirRecordFile(filepath.Join(dir, "submission.json"), &sub) || sub.RequestID == "" {
+		return ""
+	}
+	state, err := a.spawnStatus(ctx, sub.RequestID)
+	switch {
+	case err != nil:
+		return "spawn-status-unreadable"
+	case spawnNeverLanded(state) || classifySpawnState(state) == spawnLanded:
+		return ""
+	}
+	return "spawn-pending"
+}
+
 // readJobDirRecordFile decodes a regular file of bounded size into v.
 func readJobDirRecordFile(file string, v any) bool {
 	f, err := os.OpenFile(file, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
@@ -584,10 +607,10 @@ func readJobDirRecordFile(file string, v any) bool {
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > jobDirOwnerFileBytes {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > jobDirRecordFileBytes {
 		return false
 	}
-	body, err := io.ReadAll(io.LimitReader(f, jobDirOwnerFileBytes))
+	body, err := io.ReadAll(io.LimitReader(f, jobDirRecordFileBytes))
 	return err == nil && json.Unmarshal(body, v) == nil
 }
 

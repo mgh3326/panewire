@@ -481,7 +481,7 @@ Waivable, and nothing else is:
 Never waived, among them: `too-young`, `protected`, `watcher-active`,
 `pane-live`, `pane-unreadable`, `hk-not-terminal`, `hk-unreadable`,
 `hub-close-open`, `failure-refresh-pending`, `credit-publication-pending`,
-`relay-owed`, `spawn-status-unreadable`, `symlink`, `outside-root`,
+`relay-owed`, `spawn-pending`, `spawn-status-unreadable`, `symlink`, `outside-root`,
 `unreadable`, `tombstone`, `locked`, `lock-unavailable`. The waivable set is
 closed: a reason added to the gate later refuses the folder until it is added
 to the set.
@@ -502,6 +502,13 @@ show also holds it: `keep`, an owner lane, an open hub close, an unpublished
 credit rejection, a saved failure report and a live spawned pane. A record
 that exists and is not terminal always refuses, also for `not-a-job`,
 `hk-missing`, `pane-unknown` and `pane-session-unknown`.
+
+hk holds no record of a spawn that has not started. When it holds none and the
+folder has a `submission.json` that names a request, the hub's operation must
+have ended without landing, or have the pane up (`succeeded`, `landed`); in any
+other state, one added later included, the folder is kept (`spawn-pending`), and
+so is one whose state cannot be read (`spawn-status-unreadable`). This holds
+however the folder is judged. The TTL pass keeps such a folder as `hk-missing`.
 
 For a name that is no job id there is no hk or herdr lookup: age, inventory,
 `keep`, the watcher and the command's own refusals apply.
