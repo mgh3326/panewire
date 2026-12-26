@@ -1565,6 +1565,52 @@ A commandcode account at its cutoff is still dropped outright as
 `window_exhausted cutoff=<n>`. The hub's placement orders hosts for the chosen
 account, not pools, so it needs no equivalent rule.
 
+### Announced quota reset
+
+A provider sometimes resets a window early and says so beforehand, and what is
+spent before that time comes back. `panewire quota announced-reset set` tells
+every host (decision 648); the entries are one handoffkeep document,
+`ops/quota-announced-resets` (kind `note`, schema
+`panewire.quota-announced-resets.v1`, newest 50 kept), not the quota store.
+
+```sh
+panewire quota announced-reset set --pool P --at RFC3339 --source TEXT --operator-message ID --by LANE [--account FP] [--json]
+panewire quota announced-reset list [--json]
+panewire quota announced-reset clear --pool P --reason TEXT --by LANE [--json]
+```
+
+`--by` is `operator-desk` or a design-session lane, and `--at` is in the future,
+at most 48h ahead. An entry records, per account that host presence names, the
+window, reset and used share of its longest window. `set` leaves out, and
+prints, an account without a fresh account-scoped reading whose longest window
+is a day or more and resets after `--at`. It refuses free and credit pools, a
+pool with a standing entry (clear it first), a document it cannot read, and a
+set with no eligible account. Group-scoped readings (`agy`) are not supported.
+
+An entry stands for an account until the first of these:
+
+- it is cleared;
+- 4h have passed since `--at` (a reset can reach an account late);
+- 48h have passed since it was set;
+- the longest window's reset moved more than 1h later than recorded, or its
+  used share fell by a point or more: the reset happened.
+
+It does not apply to an account it has no record of, or whose longest window is
+no longer the recorded one.
+
+While it stands, ranking treats each window of a day or more that resets after
+`--at` as resetting at `--at`, at least 1h from now, and takes its used share as
+its projection, without pace. So the pool is not paced behind credit or dropped
+as `projected_exhaust` on that window, and a pool with less than
+`waste_risk.min_unused_pct` left is simply not at waste risk. Blocking, sub-daily
+windows, the shown window values and the admission verdict do not change: a pool
+at its admission cutoff still ranks last. `quota status` names the announced
+time beside the measured reset (`announced_reset` in `--json`), and the
+selection record and `plan` name the entry (`announced_reset`). A missing
+document changes nothing; one that cannot be read within 3s, or parsed, also
+changes nothing and adds `announced_reset_unread` to the record's `degraded`.
+A plan reads it once, and a long-lived process keeps a read for 60s.
+
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `waste_risk.min_unused_pct` | `20` | Minimum projected unused share (percent) of the longest window at its reset for a paid pool to be at waste risk. `0`–`100`. |

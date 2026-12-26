@@ -179,6 +179,8 @@ type App struct {
 	// for commandcode accounts (credit_mark_unknown).
 	AccountCreditMarks func(context.Context) (map[string]time.Time, error)
 	fleetLog           *fleetStateLog
+	// announced is the last read of the announced quota resets.
+	announced *announcedResetCache
 	// Version is the build line `panewire --version` prints, compared with the
 	// remote hosts' by the preflight.
 	Version string

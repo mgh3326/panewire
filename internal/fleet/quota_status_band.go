@@ -35,8 +35,8 @@ func StatusPoolClass(pool string, now time.Time) (string, error) {
 // class as the operator's admission class for the pool, so the table cannot
 // disagree with placement on the same reading. free, excluded and credit come
 // before the windows, as tierOf orders them; unknown is a stale reading or one
-// that gives no tier.
-func StatusBand(policy PoolPolicy, pool, class string, stale bool, windows []StatusWindow, now time.Time) string {
+// that gives no tier. announced is the reading's standing announced reset.
+func StatusBand(policy PoolPolicy, pool, class string, stale bool, windows []StatusWindow, now time.Time, announced ...*AnnouncedResetRef) string {
 	row := CatalogRow{Pool: pool}
 	switch {
 	case policy.isFree(row):
@@ -55,7 +55,7 @@ func StatusBand(policy PoolPolicy, pool, class string, stale bool, windows []Sta
 		}
 		buckets = append(buckets, accountBucket{Window: w.Window, UsedPct: w.UsedPct, ResetsAt: w.ResetsAt, Scope: w.Scope, Model: w.Model})
 	}
-	v := accountPoolView(buckets, now)
+	v := accountPoolView(buckets, now, announced...)
 	if v == nil {
 		return "unknown"
 	}

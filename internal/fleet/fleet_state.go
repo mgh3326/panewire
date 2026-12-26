@@ -301,7 +301,9 @@ func (a *App) hubSharedAccount(ctx context.Context, key string) (SharedAccount, 
 	if best == nil {
 		return SharedAccount{}, reason
 	}
-	quota := withFree(accountPoolView(readableBuckets(accountPool(key), best.Quota.Buckets), now), best.Quota.FreeBucket, now)
+	buckets := readableBuckets(accountPool(key), best.Quota.Buckets)
+	early := standingAnnouncedReset(a.announcedResetEntries(ctx), key, buckets, now)
+	quota := withFree(accountPoolView(buckets, now, early), best.Quota.FreeBucket, now)
 	if quota == nil {
 		return SharedAccount{}, stateStale
 	}

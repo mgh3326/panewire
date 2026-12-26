@@ -119,6 +119,8 @@ func (a *App) planCmd(ctx context.Context, args []string) (err error) {
 		a.printPlan(o.json, map[string]any{"mode": "plan", "routing_role": o.role, "outcome_code": outcomeForError(e)}, nil, nil, nil, "", e)
 		return e
 	}
+	// The selection and the host walk share one read of the announced resets.
+	ctx, _ = a.withAnnouncedResets(ctx)
 	sel, selErr := a.selectFor(ctx, s, req)
 	out := map[string]any{"mode": "plan", "routing_role": req.route.role, "outcome_code": outcomeForError(selErr)}
 	if sel != nil {
@@ -150,6 +152,9 @@ func (a *App) planCmd(ctx context.Context, args []string) (err error) {
 		out["selection"] = rec
 		out["account_key"], out["host"] = c.accountKey, host
 		out["chosen"] = map[string]any{"host": host, "account_key": c.accountKey, "routing_role": req.route.role, "outcome_code": outcomeAdmitted, "seat": c.seatName, "model_id": c.row.ModelID, "effort": c.row.Effort, "pool": c.row.Pool, "tier": c.tierName, "grade": c.row.Grade, "waste_risk": c.risk}
+		if c.announced != nil {
+			out["chosen"].(map[string]any)["announced_reset"] = c.announced.record()
+		}
 	}
 	out["outcome_code"] = outcomeForError(placeErr)
 	a.printPlan(o.json, out, sel, pp, pre, host, placeErr)
@@ -288,7 +293,7 @@ func (a *App) printPlan(asJSON bool, out map[string]any, sel *selPlan, pp *place
 		if h == "" {
 			h = "none"
 		}
-		fmt.Fprintf(a.Out, "chosen host=%s seat=%s tier=%s waste_risk=%t%s\n", h, label(c), c.tierName, c.risk, creditNote(c))
+		fmt.Fprintf(a.Out, "chosen host=%s seat=%s tier=%s waste_risk=%t%s%s\n", h, label(c), c.tierName, c.risk, creditNote(c), c.announced.note())
 	}
 	// A pool whose host holds several accounts (commandcode) shows each with
 	// the windows it was judged on and the age of its reading (hk 4707).
@@ -321,7 +326,7 @@ func (a *App) printPlan(asJSON bool, out map[string]any, sel *selPlan, pp *place
 		if c.reason != "" {
 			state += " reason=" + c.reason
 		}
-		fmt.Fprintf(a.Out, "runner-up %s tier=%s waste_risk=%t%s %s\n", label(c), c.tierName, c.risk, creditNote(c), state)
+		fmt.Fprintf(a.Out, "runner-up %s tier=%s waste_risk=%t%s%s %s\n", label(c), c.tierName, c.risk, creditNote(c), c.announced.note(), state)
 	}
 	for _, c := range sel.cands {
 		if c.tier >= 0 {
@@ -344,7 +349,7 @@ func (a *App) printPlan(asJSON bool, out map[string]any, sel *selPlan, pp *place
 				capNote += " stale"
 			}
 		}
-		fmt.Fprintf(a.Out, "dropped %s@%s pool=%s reason=%s%s grade=%s\n", name, c.row.Effort, c.row.Pool, c.reason, capNote, c.row.Grade)
+		fmt.Fprintf(a.Out, "dropped %s@%s pool=%s reason=%s%s grade=%s%s\n", name, c.row.Effort, c.row.Pool, c.reason, capNote, c.row.Grade, c.announced.note())
 	}
 	for _, t := range sel.hosts {
 		var tried []string

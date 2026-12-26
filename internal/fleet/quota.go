@@ -132,6 +132,9 @@ type PoolView struct {
 	// Windows are the windows the view was ranked on, as measured; the plan
 	// shows them for an account (plan.go).
 	Windows []ViewWindow
+	// Announced is the announced quota reset the view was ranked by, nil when
+	// it was ranked by the measured resets (announced_reset.go).
+	Announced *AnnouncedResetRef
 }
 
 // viewWindows is a reading's windows.
