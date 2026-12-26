@@ -634,7 +634,8 @@ func jobDirHubCloseUnsettled(events []Event) bool {
 func (a *App) jobDirSpawnPending(ctx context.Context, dir string) string {
 	file := filepath.Join(dir, "submission.json")
 	var sub Submission
-	if !readJobDirRecordFile(file, &sub) {
+	info, ok := jobDirRecordFileInfo(file, &sub)
+	if !ok {
 		if _, err := os.Lstat(file); errors.Is(err, fs.ErrNotExist) {
 			return ""
 		}
@@ -645,6 +646,8 @@ func (a *App) jobDirSpawnPending(ctx context.Context, dir string) string {
 	}
 	state, err := a.spawnStatus(ctx, sub.RequestID)
 	switch {
+	case errors.As(err, new(*spawnNotFoundError)) && info.ModTime().After(time.Unix(0, 0)) && a.Now().Sub(info.ModTime()) > 31*24*time.Hour:
+		return ""
 	case err != nil:
 		return "spawn-status-unreadable"
 	case spawnNeverLanded(state) || classifySpawnState(state) == spawnLanded:
@@ -655,17 +658,23 @@ func (a *App) jobDirSpawnPending(ctx context.Context, dir string) string {
 
 // readJobDirRecordFile decodes a regular file of bounded size into v.
 func readJobDirRecordFile(file string, v any) bool {
+	_, ok := jobDirRecordFileInfo(file, v)
+	return ok
+}
+
+// jobDirRecordFileInfo returns the metadata of the same file we decoded.
+func jobDirRecordFileInfo(file string, v any) (fs.FileInfo, bool) {
 	f, err := os.OpenFile(file, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return false
+		return nil, false
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() > jobDirRecordFileBytes {
-		return false
+		return nil, false
 	}
 	body, err := io.ReadAll(io.LimitReader(f, jobDirRecordFileBytes))
-	return err == nil && json.Unmarshal(body, v) == nil
+	return info, err == nil && json.Unmarshal(body, v) == nil
 }
 
 // jobDirPlanID is the first 16 hex digits of the sha256 over the plan: the

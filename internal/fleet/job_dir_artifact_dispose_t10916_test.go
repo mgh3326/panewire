@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1636,4 +1637,54 @@ func TestJobDirDisposeDefaultOwner(t *testing.T) {
 	if out, code := r.apply(id, "j1", "--no-owner"); code != 0 || r.record(id).Rows[0].Owner != "" {
 		t.Fatalf("apply exit=%d: %s", code, out)
 	}
+}
+
+func TestJobDirDisposeMissingOperation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		age    time.Duration
+		status int
+		allow  bool
+	}{
+		{"retired", 32 * 24 * time.Hour, 404, true},
+		{"at margin", 31 * 24 * time.Hour, 404, false},
+		{"recent", 5 * 24 * time.Hour, 404, false},
+		{"undated", 0, 404, false},
+		{"server error", 32 * 24 * time.Hour, 500, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTTLRig(t)
+			r.seedSubmission("s1")
+			r.now = r.base.Add(tc.age)
+			if tc.age == 0 {
+				r.now = r.base.Add(32 * 24 * time.Hour)
+				if err := os.Chtimes(filepath.Join(r.dir("s1"), "submission.json"), r.base, time.Unix(0, 0)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				http.Error(w, `{"error":"not_found"}`, tc.status)
+			}))
+			defer srv.Close()
+			r.a.Hub = &hubHTTP{base: srv.URL, token: "fixture", client: srv.Client()}
+			if !tc.allow {
+				wantRefused(t, r, "s1", "spawn-status-unreadable")
+				return
+			}
+			if out := r.pass(true); !strings.Contains(out, "spawn-status-unreadable") || !r.exists("s1") {
+				t.Fatalf("TTL pass: %s", out)
+			}
+			_, id := r.planOf("s1")
+			if out, code := r.apply(id, "s1"); code != 0 || r.exists("s1") {
+				t.Fatalf("apply exit=%d: %s", code, out)
+			}
+		})
+	}
+	t.Run("timeout", func(t *testing.T) {
+		r := newTTLRig(t)
+		r.seedSubmission("s1")
+		r.now = r.base.Add(32 * 24 * time.Hour)
+		r.a.Hub = &ttlHub{err: context.DeadlineExceeded}
+		wantRefused(t, r, "s1", "spawn-status-unreadable")
+	})
 }

@@ -513,8 +513,10 @@ folder has a `submission.json` that names a request, the hub's operation must
 have ended without landing, or have the pane up (`succeeded`, `landed`); in any
 other state, one added later included, the folder is kept (`spawn-pending`), and
 so is one whose state cannot be read (`spawn-status-unreadable`). This holds
-however the folder is judged; the TTL pass keeps a submitted folder with no
-record as `hk-missing`. A `submission.json` that is there but cannot be read
+however the folder is judged. The hub drops ended operations after 30 days.
+Disposal accepts a hub `404 not_found` only when the modification time of
+`submission.json` is more than 31 days old and later than the Unix epoch.
+The TTL pass still keeps the folder on a missing operation. A `submission.json` that is there but cannot be read
 (not JSON, over 16 MiB, not a regular file) may name such a spawn, so it answers
 `spawn-status-unreadable` too: without an hk record that folder is not disposed
 of.

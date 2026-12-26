@@ -667,6 +667,12 @@ func (r SpawnStatusRecord) line() string {
 	return line
 }
 
+// A missing operation may have aged out of hub retention. Preserve the
+// status command's exit code and message for callers.
+type spawnNotFoundError struct{ *ExitError }
+
+func (e *spawnNotFoundError) Unwrap() error { return e.ExitError }
+
 // ReadSpawnStatus reads a hub spawn operation once (GET /v1/spawns/<id>) and
 // returns its state and the fields a caller reports. An id that is not a
 // plain id, a transport failure, a non-200 answer or a body with no status is
@@ -699,7 +705,11 @@ func (c *hubHTTP) ReadSpawnStatus(ctx context.Context, id string) (SpawnStatusRe
 		} `json:"result"`
 	}
 	if status != http.StatusOK || json.Unmarshal(raw, &answer) != nil || answer.Status == "" {
-		return SpawnStatusRecord{}, fail(exitStateConflict, "spawn status unreadable; inspect operation %s", id)
+		unreadable := &ExitError{exitStateConflict, fmt.Sprintf("spawn status unreadable; inspect operation %s", id)}
+		if status == http.StatusNotFound && classify(status, raw).Code == "not_found" {
+			return SpawnStatusRecord{}, &spawnNotFoundError{unreadable}
+		}
+		return SpawnStatusRecord{}, unreadable
 	}
 	return SpawnStatusRecord{
 		Request:           firstNonempty(answer.Request, id),
