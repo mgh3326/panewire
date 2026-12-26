@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mgh3326/panewire/internal/quota"
 	"github.com/mgh3326/panewire/internal/quota/shared"
 )
 
@@ -427,7 +428,7 @@ func admissionAuto(x *shared.Observation, pool, key string, now time.Time, ttl t
 			continue
 		}
 		used := b.UsedPct
-		if !admissionValidPct(&used) || b.Scope != "account" && b.Scope != "model" && b.Scope != "group" {
+		if !quota.ValidPct(&used) || b.Scope != "account" && b.Scope != "model" && b.Scope != "group" {
 			return admissionReading{}, false
 		}
 		bucket := admissionBucket{Window: b.Window, Used: &used, ScopeKind: b.Scope, ScopeName: b.Model}

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/mgh3326/panewire/internal/fleet"
 )
 
 type PromptRequest struct {
@@ -918,7 +920,7 @@ func promptComposer(harness string, lines []string) (top, end int, ok bool) {
 			if strings.HasPrefix(lines[i], "›") {
 				end := len(lines)
 				for j := i + 1; j < len(lines); j++ {
-					if nodeCodexDividerLine(lines[j]) {
+					if fleet.CodexDividerLine(lines[j]) {
 						end = j
 						break
 					}

@@ -433,7 +433,7 @@ func sweepSymlink(path string) bool {
 // sweepWithin reports that path is strictly under root, with symlinks resolved
 // when the filesystem allows it.
 func sweepWithin(root, path string) bool {
-	rel, err := filepath.Rel(sweepResolved(root), sweepResolved(path))
+	rel, err := filepath.Rel(ResolvedPath(root), ResolvedPath(path))
 	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
@@ -443,10 +443,12 @@ func sweepSamePath(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	return sweepResolved(a) == sweepResolved(b)
+	return ResolvedPath(a) == ResolvedPath(b)
 }
 
-func sweepResolved(path string) string {
+// ResolvedPath is path cleaned with its symlinks resolved, or only cleaned
+// when it cannot be resolved.
+func ResolvedPath(path string) string {
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		return filepath.Clean(resolved)
 	}

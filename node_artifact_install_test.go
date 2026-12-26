@@ -620,14 +620,14 @@ func TestArtifactRecoveryUsesJournalAndLink(t *testing.T) {
 	for _, scenario := range []string{"nested_include", "tracked_symlink_hop"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newArtifactFixture(t)
-			home := nodeResolvedPath(t.TempDir())
+			home := fleet.ResolvedPath(t.TempDir())
 			t.Setenv("HOME", home)
 			f.write(f.origin, "rules/identity.gitconfig", "# initially no excludes setting\n")
 			if scenario == "nested_include" {
 				f.write(home, ".gitconfig", "[include]\n path = identity.gitconfig\n")
 				f.write(home, "identity.gitconfig", fmt.Sprintf("[include]\n path = %s\n", filepath.Join(f.clone, "rules", "identity.gitconfig")))
 			} else {
-				external := nodeResolvedPath(t.TempDir())
+				external := fleet.ResolvedPath(t.TempDir())
 				f.write(external, "identity.gitconfig", "# outside excludes\n")
 				if err := os.Symlink(external, filepath.Join(f.origin, "rules-link")); err != nil {
 					t.Fatal(err)
@@ -843,7 +843,7 @@ printf '%s\n' "$(pwd -P)" "$PANEWIRE_ARTIFACT_DIR" "$PANEWIRE_ARTIFACT_OUTPUT_DI
 		t.Fatalf("hook output: %v (%v)", matches, err)
 	}
 	data, err := os.ReadFile(matches[0])
-	want := []string{nodeResolvedPath(a.version(target)), f.clone, filepath.Dir(matches[0]), ""}
+	want := []string{fleet.ResolvedPath(a.version(target)), f.clone, filepath.Dir(matches[0]), ""}
 	if err != nil || !slices.Equal(strings.Split(string(data), "\n"), want) {
 		t.Fatalf("hook environment: %q (%v), want %v", data, err, want)
 	}
@@ -1100,7 +1100,7 @@ func TestArtifactAdoptionAndCheckoutPullShareFirstWriterLock(t *testing.T) {
 			if err := os.MkdirAll(lockDir, 0700); err != nil {
 				t.Fatal(err)
 			}
-			lock := filepath.Join(lockDir, fmt.Sprintf("%x.lock", sha256.Sum256([]byte(nodeResolvedPath(f.clone)))))
+			lock := filepath.Join(lockDir, fmt.Sprintf("%x.lock", sha256.Sum256([]byte(fleet.ResolvedPath(f.clone)))))
 			release, err := tryNodeGitOpLock(lock)
 			if err != nil {
 				t.Fatal(err)

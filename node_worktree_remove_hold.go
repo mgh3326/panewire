@@ -17,6 +17,7 @@ import (
 
 	"github.com/mgh3326/panewire/internal/cmdoutput"
 	"github.com/mgh3326/panewire/internal/durable"
+	"github.com/mgh3326/panewire/internal/fleet"
 	"golang.org/x/sys/unix"
 )
 
@@ -67,7 +68,7 @@ func nodeWorktreeRemovalIgnored(ctx context.Context, git relayCommandRunner, dir
 
 func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git relayCommandRunner, workRoot string, tree *nodeWorktree, branch string, args nodeWorktreeRemoveArgs, disposable []string) nodeWorktreeRemoveResult {
 	failed := nodeWorktreeRemoveResult{Outcome: nodeOutcomeGitFailed}
-	workRoot = nodeResolvedPath(workRoot)
+	workRoot = fleet.ResolvedPath(workRoot)
 	root, err := os.OpenRoot(workRoot)
 	if err != nil {
 		slog.Error("worktree.remove: open work root failed", "path", workRoot)
@@ -98,7 +99,7 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 	}
 	defer admin.Close()
 
-	original := filepath.Join(nodeResolvedPath(filepath.Dir(tree.Path)), filepath.Base(tree.Path))
+	original := filepath.Join(fleet.ResolvedPath(filepath.Dir(tree.Path)), filepath.Base(tree.Path))
 	rel, err := filepath.Rel(workRoot, original)
 	if err != nil || !filepath.IsLocal(rel) || rel == "." ||
 		rel == nodeWorktreeHoldDir || strings.HasPrefix(rel, nodeWorktreeHoldDir+string(filepath.Separator)) {
@@ -430,7 +431,7 @@ func openNodeWorktreeRemovalAdmin(ctx context.Context, git relayCommandRunner, t
 	}
 	adminPath := strings.TrimSuffix(string(out), "\n")
 	if !filepath.IsAbs(adminPath) || filepath.Dir(adminPath) != filepath.Join(tree.Common, "worktrees") ||
-		nodeResolvedPath(adminPath) != adminPath {
+		fleet.ResolvedPath(adminPath) != adminPath {
 		return nil, nil, fs.ErrInvalid
 	}
 	admin, err := os.OpenRoot(adminPath)

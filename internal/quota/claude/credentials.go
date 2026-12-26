@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/mgh3326/panewire/internal/quota"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -59,7 +60,7 @@ func (c Config) locations() locations {
 // oauth is the claudeAiOauth block of the credential file and, on darwin, the
 // keychain item, the unexpired and then later-expiring one preferred.
 func (c Config) oauth(ctx context.Context, loc locations) map[string]any {
-	oauth := object(c.readObject(loc.credential)["claudeAiOauth"])
+	oauth := quota.JSONObject(c.readObject(loc.credential)["claudeAiOauth"])
 	goos := c.GOOS
 	if goos == "" {
 		goos = runtime.GOOS
@@ -76,7 +77,7 @@ func (c Config) oauth(ctx context.Context, loc locations) map[string]any {
 		return oauth
 	}
 	data := decodeObject(out)
-	return chooseOAuth(oauth, object(data["claudeAiOauth"]), c.now())
+	return chooseOAuth(oauth, quota.JSONObject(data["claudeAiOauth"]), c.now())
 }
 
 // securityKeychain reads a keychain item's secret through `security`. The

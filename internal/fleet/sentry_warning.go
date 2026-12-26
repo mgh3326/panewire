@@ -58,7 +58,7 @@ func (a *App) captureSentryWarning(fingerprint []string, message string, tags ma
 		Environment:    "fleet",
 		ServerName:     "panewire-node",
 		SendDefaultPII: false,
-		BeforeSend:     scrubNodeSentryEvent,
+		BeforeSend:     sentrybound.ScrubEvent,
 	})
 	if err != nil {
 		return
@@ -148,12 +148,4 @@ func sentryWarningTagsWithHeldBack(tags map[string]string, heldBack int) map[str
 	}
 	next["held_back"] = strconv.Itoa(heldBack)
 	return next
-}
-
-// scrubNodeSentryEvent drops the fields that can identify a user or request.
-func scrubNodeSentryEvent(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
-	event.User = sentry.User{}
-	event.Request = nil
-	event.Breadcrumbs = nil
-	return event
 }

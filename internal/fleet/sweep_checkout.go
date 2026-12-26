@@ -137,7 +137,7 @@ func (s *CheckoutSweep) Pass(ctx context.Context, a *App) ([]CheckoutSweepRow, e
 	rows := make([]CheckoutSweepRow, 0, len(dirs))
 	for _, dir := range dirs {
 		row := CheckoutSweepRow{Path: dir, Outcome: "kept"}
-		j, known := owners[sweepResolved(dir)]
+		j, known := owners[ResolvedPath(dir)]
 		var orphan CheckoutOrphan
 		if !known {
 			for _, id := range unreadable {
@@ -236,7 +236,7 @@ func (s *CheckoutSweep) jobOwners(a *App) (map[string]Job, []string, error) {
 			continue
 		}
 		if cwd := str(j.Receipt, "cwd"); cwd != "" {
-			if key := sweepResolved(cwd); key != "" {
+			if key := ResolvedPath(cwd); key != "" {
 				if _, taken := owners[key]; !taken {
 					owners[key] = j
 				}

@@ -119,7 +119,7 @@ func TestIdentityAccountFPMatchesLegacySmallFiles(t *testing.T) {
 		"trailing data":       {`{"oauthAccount":{"accountUuid":"` + testIdentityUUID + `"}} {}`, fingerprint(testIdentityUUID)},
 	} {
 		t.Run(name, func(t *testing.T) {
-			old := fingerprint(str(object(decodeObject([]byte(tt.body))["oauthAccount"])["accountUuid"]))
+			old := fingerprint(str(quota.JSONObject(decodeObject([]byte(tt.body))["oauthAccount"])["accountUuid"]))
 			cfg, _ := identityConfigWith(tt.body)
 			got, err := AccountFPWithError(cfg)
 			if err != nil || got != old || got != tt.wantFP {
@@ -305,7 +305,7 @@ func referenceIdentityFP(body string) (string, bool) {
 						valid = false
 						break
 					}
-					uuid = str(object(value)["accountUuid"])
+					uuid = str(quota.JSONObject(value)["accountUuid"])
 				} else {
 					var skipped json.RawMessage
 					if decoder.Decode(&skipped) != nil {

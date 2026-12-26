@@ -780,7 +780,7 @@ func (h *HubServer) escalateAuthorOutcome(ctx context.Context, app *fleet.App, r
 		relayed := h.relayLaneEventContext(ctx, hubJobEventPayload{EventID: fmt.Sprintf("ladder-step:%s:%d:placed:rebind_unconfirmed", request.Job, request.Round), JobID: job, OwnerLane: owner, NotifyType: "info", Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1, Notice: ownerNoticeFor(job, "ladder_rebind_unconfirmed", false)}, nil)
 		return hubEscalateAuthorResult{Code: "rebind_unconfirmed", Reason: "successor placed but task binding is unconfirmed", Notified: escalateAuthorNotified(owner, relayed)}, nil
 	}
-	rung := stepValue(task.Request.Args, "-m") + "@" + firstNonempty(stepValue(task.Request.Args, "--effort"), "default")
+	rung := hubSpawnArg(task.Request.Args, "-m") + "@" + firstNonempty(hubSpawnArg(task.Request.Args, "--effort"), "default")
 	text := fmt.Sprintf("ladder step %s -> %s on %s (round %d, %s)", request.Job, job, rung, request.Round, request.PR)
 	h.relayLaneEventContext(ctx, hubJobEventPayload{EventID: "ladder-step:" + job, JobID: job, OwnerLane: owner, NotifyType: "info", Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1, Notice: ownerNoticeFor(job, "ladder_step", false)}, nil)
 	return hubEscalateAuthorResult{Job: job, Rung: rung}, nil
@@ -1433,17 +1433,4 @@ func escalateAuthorBrief(old string, request hubEscalateAuthorRequest, args []st
 	}
 	room := hubSpawnMaxBriefBytes - len(tail)
 	return utf8PrefixWithin(old, room) + tail
-}
-
-// stepValue reads a flag's value from a spawn argument list, in either form.
-func stepValue(args []string, flag string) string {
-	for i, arg := range args {
-		if value, ok := strings.CutPrefix(arg, flag+"="); ok {
-			return value
-		}
-		if arg == flag && i+1 < len(args) {
-			return args[i+1]
-		}
-	}
-	return ""
 }

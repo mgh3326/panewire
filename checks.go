@@ -121,13 +121,13 @@ func cloneHubHostMemory(memory *HubHostMemory) *HubHostMemory {
 		return nil
 	}
 	copy := *memory
-	copy.FreePct = cloneMemoryFloat(memory.FreePct)
-	copy.CompressedMB = cloneMemoryFloat(memory.CompressedMB)
-	copy.SwapUsedMB = cloneMemoryFloat(memory.SwapUsedMB)
-	copy.SwapTotalMB = cloneMemoryFloat(memory.SwapTotalMB)
-	copy.PSISomeAvg10 = cloneMemoryFloat(memory.PSISomeAvg10)
-	copy.SwapInPerS = cloneMemoryFloat(memory.SwapInPerS)
-	copy.Pressure = cloneMemoryFloat(memory.Pressure)
+	copy.FreePct = cloneValue(memory.FreePct)
+	copy.CompressedMB = cloneValue(memory.CompressedMB)
+	copy.SwapUsedMB = cloneValue(memory.SwapUsedMB)
+	copy.SwapTotalMB = cloneValue(memory.SwapTotalMB)
+	copy.PSISomeAvg10 = cloneValue(memory.PSISomeAvg10)
+	copy.SwapInPerS = cloneValue(memory.SwapInPerS)
+	copy.Pressure = cloneValue(memory.Pressure)
 	return &copy
 }
 
@@ -153,7 +153,8 @@ func equalMemoryFloat(left, right *float64) bool {
 	return *left == *right
 }
 
-func cloneMemoryFloat(value *float64) *float64 {
+// cloneValue copies what value points at, so the copy shares no memory with it.
+func cloneValue[T bool | float64](value *T) *T {
 	if value == nil {
 		return nil
 	}

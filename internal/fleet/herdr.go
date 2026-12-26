@@ -713,7 +713,7 @@ func CodexFooterProof(screen, model, effort, cwd, home string) bool {
 	return false
 }
 func foregroundAgent(kind, argv0, name string, argv []string) bool {
-	exe := procName(firstNonEmpty(argv0, firstArg(argv), name))
+	exe := procName(firstNonempty(argv0, firstArg(argv), name))
 	if slices.Contains(executables(kind), exe) {
 		return true
 	}
@@ -837,10 +837,11 @@ func (a *App) codexInitialScreen(ctx context.Context, s Spawn, launch Launch, pa
 
 var codexContextFooter = regexp.MustCompile(`^Context [0-9]{1,3}%$`)
 
-// codexDividerLine accepts only a rule row at column 0. Codex indents every
+// CodexDividerLine accepts only a rule row at column 0. Codex indents every
 // continuation row of typed or pasted input by two spaces, so a brief's own
-// all-rule line is drawn indented and must stay payload (hk 8913).
-func codexDividerLine(line string) bool {
+// all-rule line is drawn indented and must stay payload, or composer content
+// (hk 8913).
+func CodexDividerLine(line string) bool {
 	return strings.HasPrefix(line, "─") && strings.Trim(line, " \t─") == ""
 }
 
@@ -865,7 +866,7 @@ func (a *App) codexComposerReady(screen, cwd string, launch Launch) bool {
 			return false
 		}
 		nextIndex := i + 1
-		if nextIndex < len(lines) && codexDividerLine(lines[nextIndex]) {
+		if nextIndex < len(lines) && CodexDividerLine(lines[nextIndex]) {
 			nextIndex++
 		}
 		if nextIndex == len(lines) {
@@ -892,7 +893,7 @@ var codexQueueHeadings = []string{
 func codexQueueShownAbove(lines []string, composer int) bool {
 	for i := composer - 1; i >= 0; i-- {
 		line := lines[i]
-		if codexDividerLine(line) {
+		if CodexDividerLine(line) {
 			continue
 		}
 		if strings.TrimSpace(line) == "" || line[0] == ' ' || line[0] == '\t' {
@@ -1180,7 +1181,7 @@ func submittedBrief(kind, screen, brief string) bool {
 			continue
 		}
 		for j := i + 1; j < len(lines); j++ {
-			if codexDividerLine(lines[j]) {
+			if CodexDividerLine(lines[j]) {
 				continue
 			}
 			if strings.HasPrefix(strings.TrimSpace(lines[j]), "› ") {
@@ -1190,7 +1191,7 @@ func submittedBrief(kind, screen, brief string) bool {
 				payload := strings.TrimPrefix(strings.TrimSpace(line), "› ")
 				beforeDivider := true
 				for _, row := range lines[i+1 : j] {
-					if codexDividerLine(row) {
+					if CodexDividerLine(row) {
 						beforeDivider = false
 					} else if beforeDivider {
 						payload += row
@@ -1270,7 +1271,7 @@ func briefReadyToReturn(kind, screen, brief string) bool {
 
 func codexComposerEnd(lines []string, start int) int {
 	for i := start + 1; i < len(lines); i++ {
-		if codexDividerLine(lines[i]) {
+		if CodexDividerLine(lines[i]) {
 			return i
 		}
 	}
@@ -1591,13 +1592,4 @@ func firstArg(argv []string) string {
 		return ""
 	}
 	return argv[0]
-}
-
-func firstNonEmpty(v ...string) string {
-	for _, s := range v {
-		if s != "" {
-			return s
-		}
-	}
-	return ""
 }

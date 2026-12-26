@@ -349,7 +349,7 @@ func parse(raw, extraModels map[string]any) (quota.Observation, error) {
 	for _, groupValue := range list(root["groups"]) {
 		for _, value := range list(object(groupValue)["buckets"]) {
 			bucket := object(value)
-			fraction, ok := number(bucket["remainingFraction"])
+			fraction, ok := quota.JSONNumber(bucket["remainingFraction"])
 			if !ok {
 				continue
 			}
@@ -373,7 +373,7 @@ func parse(raw, extraModels map[string]any) (quota.Observation, error) {
 				continue
 			}
 			info := object(entry["quotaInfo"])
-			fraction, ok := number(info["remainingFraction"])
+			fraction, ok := quota.JSONNumber(info["remainingFraction"])
 			if !ok {
 				continue
 			}
@@ -507,12 +507,6 @@ func list(v any) []any {
 func text(v any) string {
 	s, _ := v.(string)
 	return strings.TrimSpace(s)
-}
-
-// number accepts a decoded JSON number only.
-func number(v any) (float64, bool) {
-	n, ok := v.(float64)
-	return n, ok && !math.IsNaN(n) && !math.IsInf(n, 0)
 }
 
 // resetTime reads a reset sent as epoch seconds, milliseconds or microseconds

@@ -158,7 +158,7 @@ func classifyLanesAuditNode(node lanesAuditNodeWire, now time.Time) lanesAuditOb
 		observation.reason = lanesAuditReasonStatusUnknown
 		return observation
 	}
-	sessions, decodable := decodeLanesAuditSessions(snapshot.Sessions)
+	sessions, decodable := decodeHubSessionList(snapshot.Sessions)
 	if !decodable {
 		observation.reason = lanesAuditReasonSessionsInvalid
 		return observation
@@ -203,29 +203,6 @@ func classifyLanesAuditNode(node lanesAuditNodeWire, now time.Time) lanesAuditOb
 	}
 	observation.usable = true
 	return observation
-}
-
-// decodeLanesAuditSessions distinguishes a null/absent sessions field from a
-// decodable list. Shape failures are contract gaps; unknown fields inside a
-// session object stay ignored so a later wire addition cannot flip a lane to
-// indeterminate.
-func decodeLanesAuditSessions(raw json.RawMessage) ([]HubSession, bool) {
-	if len(raw) == 0 || isJSONNull(raw) {
-		return nil, true
-	}
-	var sessions []HubSession
-	if json.Unmarshal(raw, &sessions) != nil {
-		return nil, false
-	}
-	if sessions == nil {
-		return nil, false
-	}
-	for _, session := range sessions {
-		if !validHubSession(session) {
-			return nil, false
-		}
-	}
-	return sessions, true
 }
 
 // lanesAuditSiblings maps a machine id to the sorted machine ids of the other

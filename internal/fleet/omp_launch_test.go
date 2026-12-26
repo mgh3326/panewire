@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/ctxwait"
 )
 
 // testdata/omp holds captures from a live omp 18.14.2 launched the way the
@@ -457,7 +459,7 @@ func TestOMPLiveProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := Launch{ModelID: spec[1], Effort: spec[2]}
-	a := &App{Runner: ExecRunner{}, Home: home, Out: &bytes.Buffer{}, Err: &bytes.Buffer{}, Now: time.Now, Sleep: sleepContext, Bins: map[string]string{}}
+	a := &App{Runner: ExecRunner{}, Home: home, Out: &bytes.Buffer{}, Err: &bytes.Buffer{}, Now: time.Now, Sleep: ctxwait.Sleep, Bins: map[string]string{}}
 	ctx := context.Background()
 	p, err := a.pinfo(ctx, pane)
 	if err != nil {

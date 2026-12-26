@@ -29,6 +29,7 @@ import (
 	"github.com/mgh3326/panewire/internal/harnessstate"
 	"github.com/mgh3326/panewire/internal/herdrpanes"
 	"github.com/mgh3326/panewire/internal/spawnargs"
+	"github.com/mgh3326/panewire/internal/textbound"
 )
 
 // worktree.prepare, worktree.remove and quota.refresh (docs/node-commands.md,
@@ -157,7 +158,7 @@ func validNodeRefName(name string) bool { return spawnargs.ValidRefName(name) }
 func validNodeFetchRef(fetch string) bool { return spawnargs.ValidFetchRef(fetch) }
 
 func validNodeGlob(glob string) bool {
-	if glob == "" || len(glob) > 128 || hasControlByte(glob) {
+	if glob == "" || len(glob) > 128 || textbound.HasControlByte(glob) {
 		return false
 	}
 	// A pattern made only of wildcards ("*", "**", "*/?") would approve any
@@ -167,7 +168,7 @@ func validNodeGlob(glob string) bool {
 }
 
 func validNodeDisposableEntry(entry string) bool {
-	if entry == "" || len(entry) > 255 || hasControlByte(entry) {
+	if entry == "" || len(entry) > 255 || textbound.HasControlByte(entry) {
 		return false
 	}
 	if strings.Contains(entry, "/") || strings.ContainsAny(entry, "*?[") || entry == "." || entry == ".." {
@@ -575,21 +576,14 @@ func nodeGitOpLockPath(clone string) (string, error) {
 	return canonical + ".git-op.lock", nil
 }
 
-func nodeResolvedPath(path string) string {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return filepath.Clean(resolved)
-	}
-	return filepath.Clean(path)
-}
-
 // nodeSamePath compares paths the way git prints them: symlinks resolved
 // when the filesystem allows it, clean-join equality otherwise.
 func nodeSamePath(a, b string) bool {
-	return nodeResolvedPath(a) == nodeResolvedPath(b)
+	return fleet.ResolvedPath(a) == fleet.ResolvedPath(b)
 }
 
 func nodePathWithin(root, path string) bool {
-	rel, err := filepath.Rel(nodeResolvedPath(root), nodeResolvedPath(path))
+	rel, err := filepath.Rel(fleet.ResolvedPath(root), fleet.ResolvedPath(path))
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
@@ -1614,8 +1608,8 @@ func nodeHolderAdminDir(ctx context.Context, git relayCommandRunner, holder, com
 		return "", false
 	}
 	gitDir, err := git(ctx, "-C", holder, "rev-parse", "--absolute-git-dir")
-	admin := nodeResolvedPath(strings.TrimSpace(string(gitDir)))
-	if err != nil || filepath.Dir(admin) != filepath.Join(nodeResolvedPath(common), "worktrees") {
+	admin := fleet.ResolvedPath(strings.TrimSpace(string(gitDir)))
+	if err != nil || filepath.Dir(admin) != filepath.Join(fleet.ResolvedPath(common), "worktrees") {
 		return "", false
 	}
 	backlink, err := os.ReadFile(filepath.Join(admin, "gitdir"))

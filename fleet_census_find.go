@@ -159,7 +159,7 @@ func classifySessionsFindNode(node sessionsFindNodeWire, now time.Time) sessions
 		observation.reason = "snapshot_status_unknown"
 		return observation
 	}
-	sessions, decodable := decodeSessionsFindSessions(snapshot.Sessions)
+	sessions, decodable := decodeHubSessionList(snapshot.Sessions)
 	observation.decodable = decodable
 	if !decodable {
 		observation.state = sessionsFindStateInvalidSnapshot
@@ -218,11 +218,11 @@ func sanitizedSessionsFindReason(state string) string {
 	return "not_connected"
 }
 
-// decodeSessionsFindSessions distinguishes a null/absent sessions field from
+// decodeHubSessionList distinguishes a null/absent sessions field from
 // a decodable list. Shape failures (non-array, non-object items, wrong field
 // types, invalid values) are contract errors; unknown fields stay ignored so
 // a later wire addition cannot flip a node to INVALID_SNAPSHOT.
-func decodeSessionsFindSessions(raw json.RawMessage) ([]HubSession, bool) {
+func decodeHubSessionList(raw json.RawMessage) ([]HubSession, bool) {
 	if len(raw) == 0 || isJSONNull(raw) {
 		return nil, true
 	}
@@ -472,7 +472,7 @@ func buildSessionsFindResult(query sessionsFindQuery, nodes []sessionsFindNodeWi
 				LabelSource:      session.LabelSource,
 				DisplayLabel:     session.DisplayLabel,
 				Status:           session.Status,
-				InteractiveReady: cloneBool(session.InteractiveReady),
+				InteractiveReady: cloneValue(session.InteractiveReady),
 				Fresh:            observation.covered || observation.state == sessionsFindStatePartial,
 				SnapshotState:    observation.state,
 			}

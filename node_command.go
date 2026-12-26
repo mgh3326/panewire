@@ -2,6 +2,7 @@ package panewire
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"github.com/mgh3326/panewire/internal/fleet"
 	"github.com/mgh3326/panewire/internal/herdrpanes"
 	"github.com/mgh3326/panewire/internal/spawnargs"
+	"github.com/mgh3326/panewire/internal/textbound"
 )
 
 // Node commands (docs/node-commands.md) are operator-authenticated hub→node
@@ -232,7 +234,7 @@ func validNodePaneName(name string) bool {
 	if name == "" || len(name) > 128 || name[0] == '-' || name[0] == '.' {
 		return false
 	}
-	return !hasControlByte(name) && !strings.ContainsAny(name, "/\\ ") && !strings.Contains(name, "..")
+	return !textbound.HasControlByte(name) && !strings.ContainsAny(name, "/\\ ") && !strings.Contains(name, "..")
 }
 
 func validNodeCommandPath(path string) bool {
@@ -1059,14 +1061,7 @@ func (client *HubClient) nodeSpawnSession() string {
 	return hubSpawnDefaultSession
 }
 
-func firstNonempty(values ...string) string {
-	for _, value := range values {
-		if value != "" {
-			return value
-		}
-	}
-	return ""
-}
+func firstNonempty(values ...string) string { return cmp.Or(values...) }
 
 func (client *HubClient) nodeGitRunner() relayCommandRunner {
 	if client.nodeGit != nil {

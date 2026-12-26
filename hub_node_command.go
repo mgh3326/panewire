@@ -13,6 +13,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/mgh3326/panewire/internal/textbound"
 )
 
 // The hub half of node commands (docs/node-commands.md). The hub keeps a
@@ -635,7 +637,7 @@ func nodeDisposableEntryRefusal(index int, entry string) string {
 	if entry == "." || entry == ".." {
 		return fmt.Sprintf("disposable entry %d (index %d) is %q", index+1, index, entry)
 	}
-	if hasControlByte(entry) {
+	if textbound.HasControlByte(entry) {
 		return fmt.Sprintf("disposable entry %d (index %d) contains control characters", index+1, index)
 	}
 	return ""

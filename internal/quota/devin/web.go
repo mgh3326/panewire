@@ -71,20 +71,16 @@ func (c Config) fetchWeb(ctx context.Context, token, org string) (quota.Observat
 	return parseWeb(raw)
 }
 
-func accountBucket(window string, used *float64, reset string) quota.Bucket {
-	return quota.Bucket{Window: window, UsedPct: used, ResetsAt: reset, Scope: quota.Scope{Kind: quota.ScopeAccount}}
-}
-
 func parseWeb(raw map[string]any) (quota.Observation, error) {
 	observed := quota.Observation{Source: quota.SourceUsageAPI}
-	nested := object(raw["quota_usage"])
+	nested := quota.JSONObject(raw["quota_usage"])
 	if raw["hide_daily_quota"] != true {
 		if used, reset, ok := window(raw["daily_percentage"], raw["daily_reset_at"], nested["daily_quota"]); ok {
-			observed.Buckets = append(observed.Buckets, accountBucket("1d", quota.Pct(used), reset))
+			observed.Buckets = append(observed.Buckets, quota.AccountBucket("1d", quota.Pct(used), reset))
 		}
 	}
 	if used, reset, ok := window(raw["weekly_percentage"], raw["weekly_reset_at"], nested["weekly_quota"]); ok {
-		observed.Buckets = append(observed.Buckets, accountBucket("7d", quota.Pct(used), reset))
+		observed.Buckets = append(observed.Buckets, quota.AccountBucket("7d", quota.Pct(used), reset))
 	}
 	observed.Plan = plan(raw)
 	if len(observed.Buckets) == 0 {
@@ -100,7 +96,7 @@ func window(percentage, resetValue, nestedValue any) (float64, string, bool) {
 	if used, ok := usedPercent(percentage); ok {
 		return used, resetAtValue(resetValue), true
 	}
-	nested := object(nestedValue)
+	nested := quota.JSONObject(nestedValue)
 	if len(nested) == 0 {
 		return 0, "", false
 	}

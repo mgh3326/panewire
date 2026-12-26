@@ -231,7 +231,7 @@ func (c Config) fetchAPI(ctx context.Context, token string) (quota.Observation, 
 		return quota.Observation{}, quota.Fail(quota.ErrKindParse, "invalid usage JSON")
 	}
 	observed := quota.Observation{Source: quota.SourceUsageAPI, Buckets: parseAPI(raw)}
-	if !hasMeasuredBucket(observed.Buckets) {
+	if !quota.HasMeasuredBucket(observed.Buckets) {
 		return quota.Observation{}, quota.Fail(quota.ErrKindParse, "usage response has no usable windows")
 	}
 	return observed, nil
@@ -295,18 +295,6 @@ func (c Config) oauthRequest(ctx context.Context, endpoint, token string) (*http
 	return request, nil
 }
 
-// hasMeasuredBucket reports whether any window carries a valid utilisation. A
-// response of null or out-of-range windows is a parse failure, so the CLI
-// fallback still gets its one attempt.
-func hasMeasuredBucket(buckets []quota.Bucket) bool {
-	for _, b := range buckets {
-		if b.UsedPct != nil {
-			return true
-		}
-	}
-	return false
-}
-
 // parseAPI reads the usage endpoint: the 5h and 7d account windows plus any
 // per-model weekly limits.
 func parseAPI(raw map[string]json.RawMessage) []quota.Bucket {
@@ -317,7 +305,7 @@ func parseAPI(raw map[string]json.RawMessage) []quota.Bucket {
 			ResetsAt    string   `json:"resets_at"`
 		}
 		if json.Unmarshal(raw[axis.key], &w) == nil {
-			buckets = append(buckets, accountBucket(axis.window, validated(w.Utilization), w.ResetsAt))
+			buckets = append(buckets, quota.AccountBucket(axis.window, validated(w.Utilization), w.ResetsAt))
 		}
 	}
 	var limits []struct {
@@ -336,10 +324,6 @@ func parseAPI(raw map[string]json.RawMessage) []quota.Bucket {
 		}
 	}
 	return buckets
-}
-
-func accountBucket(window string, used *float64, reset string) quota.Bucket {
-	return quota.Bucket{Window: window, UsedPct: used, ResetsAt: reset, Scope: quota.Scope{Kind: quota.ScopeAccount}}
 }
 
 func modelBucket(name, window string, used *float64, reset string) quota.Bucket {
@@ -420,7 +404,7 @@ func (c Config) readIdentityAccountFP(path string) (string, error) {
 						valid = false
 						break
 					}
-					uuid = str(object(value)["accountUuid"])
+					uuid = str(quota.JSONObject(value)["accountUuid"])
 				} else {
 					token, tokenErr := decoder.Token()
 					if tokenErr != nil || skipIdentityValue(decoder, token) != nil {
@@ -514,13 +498,6 @@ func decodeObject(data []byte) map[string]any {
 		return map[string]any{}
 	}
 	return out
-}
-
-func object(v any) map[string]any {
-	if m, ok := v.(map[string]any); ok {
-		return m
-	}
-	return map[string]any{}
 }
 
 func str(v any) string {

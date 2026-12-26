@@ -213,22 +213,10 @@ func (c Config) fetchAPI(ctx context.Context, login tokens) (quota.Observation, 
 	}
 	observed := quota.Observation{Source: quota.SourceUsageAPI}
 	parseAPI(&observed, raw, response.Header, c.now())
-	if !hasMeasuredBucket(observed.Buckets) {
+	if !quota.HasMeasuredBucket(observed.Buckets) {
 		return quota.Observation{}, quota.Fail(quota.ErrKindParse, "usage response has no usable windows")
 	}
 	return observed, nil
-}
-
-// hasMeasuredBucket reports whether any window carries a valid utilisation.
-// Windows without one cannot be published, so they are a parse failure here
-// rather than a probe_failed later.
-func hasMeasuredBucket(buckets []quota.Bucket) bool {
-	for _, b := range buckets {
-		if b.UsedPct != nil {
-			return true
-		}
-	}
-	return false
 }
 
 // apiWindow is one wham usage window.

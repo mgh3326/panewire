@@ -172,7 +172,7 @@ func (a *App) ompModelName(ctx context.Context, model string) (string, error) {
 		if m.Selector != model {
 			continue
 		}
-		name := strings.TrimPrefix(firstNonEmpty(m.Name, m.ID), "Claude ")
+		name := strings.TrimPrefix(firstNonempty(m.Name, m.ID), "Claude ")
 		if a.ompModelNames == nil {
 			a.ompModelNames = map[string]string{}
 		}

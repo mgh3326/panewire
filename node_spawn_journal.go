@@ -285,7 +285,7 @@ func (j *nodeSpawnJournal) checkoutOwners(ctx context.Context) (map[string]strin
 		if cwd == "" || !strings.HasSuffix(filepath.Base(filepath.Clean(cwd)), "-checkout") {
 			continue
 		}
-		owners[nodeResolvedPath(cwd)] = jobID
+		owners[fleet.ResolvedPath(cwd)] = jobID
 	}
 	return owners, rows.Err()
 }

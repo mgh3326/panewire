@@ -113,7 +113,7 @@ func (a *App) manualSet(ctx context.Context, args []string, out io.Writer) error
 	if len(positional) > 1 {
 		return fail(exitUsage, "manual set takes one pool")
 	}
-	creditForm := firstManualValue(values["remaining"], values["total"], values["expires-on"],
+	creditForm := firstNonempty(values["remaining"], values["total"], values["expires-on"],
 		values["credit-balance"], values["credit-total"], values["expires"]) != ""
 	if !creditForm {
 		if err := requireManualFlags(values, "measured-at", "reason"); err != nil {
@@ -186,15 +186,6 @@ func (a *App) manualSet(ctx context.Context, args []string, out io.Writer) error
 		return fail(exitUsage, "%v", err)
 	}
 	return writeJSON(out, prepared)
-}
-
-func firstManualValue(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 func requireManualFlags(values map[string]string, names ...string) error {

@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -2037,14 +2038,7 @@ func (a *App) attachSelection(rec map[string]any, s Spawn) {
 		rec["override_reason"] = s.OverrideReason
 	}
 }
-func firstNonempty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
-}
+func firstNonempty(values ...string) string { return cmp.Or(values...) }
 func unwrap(m map[string]any) map[string]any {
 	if r, ok := m["result"].(map[string]any); ok {
 		return r

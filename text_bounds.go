@@ -189,19 +189,8 @@ const hubPaneIDLimit = 128
 // an identity, so a cut one would name some other pane; no pane is the
 // fail-open answer the hub already gives an older node.
 func boundLaneEventPaneID(pane string) string {
-	if utf8PrefixWithin(pane, hubPaneIDLimit) != pane || hasControlByte(pane) {
+	if utf8PrefixWithin(pane, hubPaneIDLimit) != pane || textbound.HasControlByte(pane) {
 		return ""
 	}
 	return pane
-}
-
-// hasControlByte reports any ASCII control byte (< 0x20, or DEL). Git's
-// check-ref-format refuses every one, and none belongs in an origin or glob.
-func hasControlByte(s string) bool {
-	for i := range len(s) {
-		if s[i] < 0x20 || s[i] == 0x7f {
-			return true
-		}
-	}
-	return false
 }

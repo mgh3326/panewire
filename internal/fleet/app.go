@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/panewire/internal/arbiter"
+	"github.com/mgh3326/panewire/internal/ctxwait"
 	"github.com/mgh3326/panewire/internal/fleetevent"
 	"github.com/mgh3326/panewire/internal/hubretry"
 	"github.com/mgh3326/panewire/internal/quota/shared"
@@ -237,7 +238,7 @@ func New(out, errout io.Writer) (*App, error) {
 		return nil, e
 	}
 	h, _ := os.UserHomeDir()
-	a := &App{Runner: ExecRunner{}, Config: c, ConfigPath: path, Policy: p, Out: out, Err: errout, Home: h, Jobs: filepath.Join(h, "work", "herdr-inbox", "jobs"), Now: time.Now, Sleep: sleepContext, Bins: map[string]string{}, QuotaHandOffGrace: QuotaStopHandOffGrace}
+	a := &App{Runner: ExecRunner{}, Config: c, ConfigPath: path, Policy: p, Out: out, Err: errout, Home: h, Jobs: filepath.Join(h, "work", "herdr-inbox", "jobs"), Now: time.Now, Sleep: ctxwait.Sleep, Bins: map[string]string{}, QuotaHandOffGrace: QuotaStopHandOffGrace}
 	if v := os.Getenv("ARBITER_INBOX_ROOT"); v != "" {
 		a.Jobs = v
 	}
@@ -261,16 +262,6 @@ func New(out, errout io.Writer) (*App, error) {
 		a.StateDir = filepath.Join(v, "panewire")
 	}
 	return a, nil
-}
-func sleepContext(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
 }
 
 // ledger is the local job ledger: state.db under $XDG_DATA_HOME (default

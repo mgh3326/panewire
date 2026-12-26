@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -18,28 +17,15 @@ func decodeJSONObject(data []byte, out any) bool {
 	return data != nil && json.Unmarshal(data, out) == nil
 }
 
-func object(v any) map[string]any {
-	if m, ok := v.(map[string]any); ok {
-		return m
-	}
-	return map[string]any{}
-}
-
 func str(v any) string {
 	s, _ := v.(string)
 	return s
 }
 
-// finiteNumber accepts a decoded JSON number only.
-func finiteNumber(v any) (float64, bool) {
-	n, ok := v.(float64)
-	return n, ok && !math.IsNaN(n) && !math.IsInf(n, 0)
-}
-
 // looseNumber accepts a JSON number or a numeric string, as the endpoint sends
 // either.
 func looseNumber(v any) (float64, bool) {
-	if n, ok := finiteNumber(v); ok {
+	if n, ok := quota.JSONNumber(v); ok {
 		return n, true
 	}
 	if text, ok := v.(string); ok {
@@ -51,7 +37,7 @@ func looseNumber(v any) (float64, bool) {
 // resetAtValue reads a reset time sent as epoch seconds, milliseconds or
 // microseconds (number or string), RFC 3339 or an HTTP date.
 func resetAtValue(v any) string {
-	if n, ok := finiteNumber(v); ok {
+	if n, ok := quota.JSONNumber(v); ok {
 		return epochTime(n)
 	}
 	text := strings.TrimSpace(str(v))

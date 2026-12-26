@@ -792,8 +792,8 @@ func (h *HubServer) placementCandidates(policy PlacementPolicy, metrics placemen
 		}
 		var freePct, swapUsedMB, swapInPerS, pressure *float64
 		if memory != nil {
-			freePct, swapUsedMB = cloneMemoryFloat(memory.FreePct), cloneMemoryFloat(memory.SwapUsedMB)
-			swapInPerS, pressure = cloneMemoryFloat(memory.SwapInPerS), cloneMemoryFloat(memory.Pressure)
+			freePct, swapUsedMB = cloneValue(memory.FreePct), cloneValue(memory.SwapUsedMB)
+			swapInPerS, pressure = cloneValue(memory.SwapInPerS), cloneValue(memory.Pressure)
 		}
 		var tasksField *int
 		if slotCapped {

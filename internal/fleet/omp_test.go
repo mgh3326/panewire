@@ -597,7 +597,7 @@ func TestOMPCatalogSeed(t *testing.T) {
 		i := slices.Index(wantEfforts[row.Profile], row.Effort)
 		grades := wantGrades[row.Profile]
 		key := row.Profile + "@" + row.Effort
-		if len(grades) == 0 || i < 0 || seen[key] || row.Grade != grades[i] || row.ModelID != wantModels[row.Profile] || row.DecidedBy != "operator-desk" || row.DeviationRef != firstNonEmpty(wantRef[row.Profile], "hk:task/2476") {
+		if len(grades) == 0 || i < 0 || seen[key] || row.Grade != grades[i] || row.ModelID != wantModels[row.Profile] || row.DecidedBy != "operator-desk" || row.DeviationRef != firstNonempty(wantRef[row.Profile], "hk:task/2476") {
 			t.Fatalf("invalid seed row: %+v", row)
 		}
 		seen[key] = true

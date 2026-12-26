@@ -261,5 +261,5 @@ func (c Config) fetchRPC(ctx context.Context, dir string) (quota.Observation, bo
 	// sees the same exchange, and its failure discards nothing already read.
 	_, _ = rpcCall(t, 3, "account/read", map[string]any{"refreshToken": false})
 	// Windows without a value cannot be published; the usage API gets a turn.
-	return observed, hasMeasuredBucket(observed.Buckets)
+	return observed, quota.HasMeasuredBucket(observed.Buckets)
 }
