@@ -331,7 +331,7 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 		switch {
 		case jobDirRecordMarks(path).keep:
 			return keep("protected")
-		case a.watchActive(id):
+		case a.checkWatchLock(id, p.disposal == nil || p.Apply):
 			return keep("watcher-active")
 		case a.Now().Sub(newest) < p.TTL:
 			return keep("too-young")
@@ -447,7 +447,7 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 			return keep(reason)
 		}
 	}
-	if a.watchActive(id) {
+	if a.checkWatchLock(id, p.disposal == nil || p.Apply) {
 		return keep("watcher-active")
 	}
 	// A retained hub-close intent still needs settlement (lease, final

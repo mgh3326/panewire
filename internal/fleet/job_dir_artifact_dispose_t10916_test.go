@@ -1721,3 +1721,35 @@ func TestJobDirDisposeRetryableExpiry(t *testing.T) {
 		})
 	}
 }
+
+func TestJobDirDisposePlanInspectsWatchLock(t *testing.T) {
+	r := newTTLRig(t)
+	r.seedEvidence("j1", nil)
+	name := ".panewire-watch.lock"
+	r.write("j1", name, []byte("watch"))
+	path := filepath.Join(r.dir("j1"), name)
+	if err := os.Chmod(path, 0660); err != nil {
+		t.Fatal(err)
+	}
+	r.age("j1")
+	before := tree(t, r.a.Jobs)
+	_, id := r.planOf("j1")
+	if after := tree(t, r.a.Jobs); after != before {
+		t.Fatalf("plan changed files: before %s after %s", before, after)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if !tryLock(f) {
+		t.Fatal("cannot hold watch lock")
+	}
+	wantRefused(t, r, "j1", "watcher-active")
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := r.apply(id, "j1"); code != 0 || r.exists("j1") {
+		t.Fatalf("apply exit=%d: %s", code, out)
+	}
+}
