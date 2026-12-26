@@ -22,6 +22,9 @@
 	<key>AbandonProcessGroup</key><true/>
 	<!-- Seconds launchd waits after SIGTERM: longer than the daemon's 30 s stop drain. -->
 	<key>ExitTimeOut</key><integer>60</integer>
+	<!-- The node cuts this file itself: past 64 MiB it keeps the last part in
+	     panewired.error.log.1 and truncates the file. See docs/runbooks/node-restart.md,
+	     "The stderr log". -->
 	<key>StandardOutPath</key><string>/Users/REPLACE_ME/Library/Logs/panewired.log</string>
 	<key>StandardErrorPath</key><string>/Users/REPLACE_ME/Library/Logs/panewired.error.log</string>
 </dict>

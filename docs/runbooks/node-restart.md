@@ -121,3 +121,26 @@ What remains outside this slice: hub-side behaviour during its own restart
 component that changed (R0, hk 4365), and the rollout tool itself, which is not
 in this repository. A spawn cut off past the 30-second bound ends `landed` or
 `lost` as above, not delayed to the request deadline.
+
+## The stderr log
+
+On macOS, launchd opens the node's stderr on `~/Library/Logs/panewired.error.log`
+(`StandardErrorPath` in `deploy/dev.panewire.panewired.plist`). The node,
+its children and its detached `panewire _watch` processes share that file.
+Nothing else shortens it, so the node does: at start and then once an hour
+(`node_log_bound.go`), it checks its own descriptor 2. When that is a regular
+file opened with `O_APPEND` and larger than 64 MiB, the last 64 MiB, starting
+at the next line start, are copied to `<path>.1` beside it, and the live file
+is truncated to 0. So at most about 128 MiB of stderr stay per node: the live
+file and `<path>.1`. A second cut replaces `<path>.1`; there is no `.2`.
+
+- The live file begins with one INFO line, `node log rotated`, with
+  `bytes_before`, `bytes_kept` and `name` (the `<base>.1` file).
+- A stderr that is not a regular file (a journal, a pipe, a terminal) is never
+  touched. A regular file over the ceiling without `O_APPEND` gets one WARN per
+  process and is not touched.
+- A failed copy (for example a full disk) truncates nothing, removes its
+  temporary file, logs one WARN, and the next hourly check tries again. Lines
+  another process writes between the copy and the truncate can be lost.
+- On Linux the node writes to journald and has no such file; this section does
+  not apply there.
