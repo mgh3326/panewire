@@ -1,0 +1,75 @@
+name: Deploy rerun
+
+# Reruns the failed macOS jobs of a Deploy run once, when the run was lost to a
+# runner that stalled or was lost and no test failed (hk 11017). The decision
+# is scripts/deploy-rerun-decide.sh over the API answers saved below. This
+# workflow checks out only the default branch's own script and never runs code
+# of the candidate; no value from the event reaches a shell line except through
+# env. A rerun posts deploy-ok again for the same sha (see deploy.yml).
+on:
+  workflow_run:
+    workflows: ["Deploy"]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+  checks: read
+
+jobs:
+  rerun:
+    if: ${{ github.event.workflow_run.conclusion == 'failure' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Save the API answers the decision reads
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          dir="$RUNNER_TEMP/deploy-rerun"
+          rm -rf "$dir"
+          mkdir -p "$dir/logs" "$dir/annotations"
+          gh api "repos/$REPO/actions/runs/$RUN_ID" > "$dir/run.json" 2>/dev/null || rm -f "$dir/run.json"
+          gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" > "$dir/jobs.json" 2>/dev/null || rm -f "$dir/jobs.json"
+          gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha' > "$dir/main_head" 2>/dev/null || rm -f "$dir/main_head"
+          if [ -s "$dir/jobs.json" ]; then
+            jq -r '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | [.id, ((.check_run_url // "") | split("/") | last)] | @tsv' "$dir/jobs.json" |
+              while IFS=$'\t' read -r job_id check_id; do
+                gh api "repos/$REPO/actions/jobs/$job_id/logs" > "$dir/logs/$job_id.txt" 2>/dev/null || rm -f "$dir/logs/$job_id.txt"
+                if [ -n "$check_id" ]; then
+                  gh api "repos/$REPO/check-runs/$check_id/annotations" > "$dir/annotations/$job_id.json" 2>/dev/null || rm -f "$dir/annotations/$job_id.json"
+                fi
+              done
+          fi
+      - name: Decide whether to rerun once
+        id: decide
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          if decision=$(bash scripts/deploy-rerun-decide.sh "$RUNNER_TEMP/deploy-rerun"); then
+            :
+          else
+            decision=$'rerun=no\nreason=the decision script failed'
+          fi
+          printf '%s\n' "$decision" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Deploy rerun decision"
+            echo
+            echo '```'
+            printf '%s\n' "$decision"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Rerun the failed jobs once
+        if: ${{ steps.decide.outputs.rerun == 'yes' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: gh run rerun "$RUN_ID" --repo "$REPO" --failed
