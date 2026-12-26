@@ -186,6 +186,11 @@ done, errors per mechanism), writes one daily row
 configurable lane (`--loops-notice-lane`, default `panewire-design`). See
 [docs/loops.md](docs/loops.md).
 
+Each node reports its host's free disk space, the hub writes one daily record
+(`ops/host-disk/<YYYY-MM-DD>`) and tells the lanes of
+`--host-disk-notice-lanes` (default `panewire-design`) when a host is below its
+floor. See [docs/host-disk.md](docs/host-disk.md).
+
 Host launch faults on hub spawns send one blocked event per host/reason episode
 to `--launch-fault-lane` (default `panewire-design`); see
 [hub spawn operations](docs/hub-spawn-operations.md).
