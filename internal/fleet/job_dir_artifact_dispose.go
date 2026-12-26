@@ -470,7 +470,7 @@ func (a *App) jobDirOwners(dir, id string) []string {
 	var owners []string
 	add := func(lanes ...string) {
 		for _, lane := range lanes {
-			if lane != "" && !slices.Contains(owners, lane) {
+			if lane != "" && lane != "default" && !slices.Contains(owners, lane) {
 				owners = append(owners, lane)
 			}
 		}

@@ -1623,3 +1623,17 @@ func TestJobDirDisposeEscapedRecord(t *testing.T) {
 		t.Fatalf("state=%s outcome=%s listed=%d cut=%d", record.State, row.Outcome, len(row.Paths), row.PathsCut)
 	}
 }
+
+func TestJobDirDisposeDefaultOwner(t *testing.T) {
+	r := newTTLRig(t)
+	r.seedEvidence("j1", nil)
+	putEvent(t, r.a, "j1", "job.claim", map[string]any{"owner_lane": "default"})
+	putEvent(t, r.a, "j1", "job.spawned", map[string]any{"owner_lane": "default"})
+	r.age("j1")
+	wantRefused(t, r, "j1", "owner-unknown", "--lane", "default")
+	wantRefused(t, r, "j1", "owner-unknown")
+	_, id := r.planOf("j1", "--no-owner")
+	if out, code := r.apply(id, "j1", "--no-owner"); code != 0 || r.record(id).Rows[0].Owner != "" {
+		t.Fatalf("apply exit=%d: %s", code, out)
+	}
+}
