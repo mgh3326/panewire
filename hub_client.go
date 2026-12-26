@@ -354,6 +354,12 @@ type HubClient struct {
 	signalsPeer          atomic.Pointer[hubClientConnection]
 	artifacts            map[string]*nodeArtifact
 	hostSignalsCollector func(context.Context) *HubHostSignals // fixture seam; nil collects
+	// hostDiskStat is the host_disk fixture seam; nil reads statfs.
+	// hostDiskReading keeps one read in flight, and hostDiskWarned logs a
+	// failure streak once (host_disk.go).
+	hostDiskStat    func(string) (HubHostDisk, error)
+	hostDiskReading atomic.Bool
+	hostDiskWarned  atomic.Bool
 	// The node's capability probes (capability_probe.go): probeMu guards the
 	// reports the heartbeat sends; probeStates is each capability's state, kept by
 	// the probe goroutine alone. probeConfig, probeRun, probeTicks and
@@ -849,6 +855,8 @@ type hubClientConnection struct {
 	// acceptsNodeLoops is the same for hubFeatureNodeLoops
 	// (node_loop_ledger.go): the heartbeat may carry the node's loop ledger.
 	acceptsNodeLoops atomic.Bool
+	// acceptsHostDisk is the same for hubFeatureHostDisk (host_disk.go).
+	acceptsHostDisk atomic.Bool
 	// acceptsRelayUncertainBatch is the same for hubFeatureRelayUncertainBatch
 	// (busy_relay.go): the one summary of an uncertain batch goes only to such a hub.
 	acceptsRelayUncertainBatch atomic.Bool
@@ -2419,6 +2427,7 @@ func (client *HubClient) serveConnection(ctx context.Context, connection *websoc
 				peer.acceptsSpawnStageSubmit.Store(slices.Contains(message.Features, hubFeatureSpawnStageSubmit))
 				peer.acceptsSpawnStageCheckout.Store(slices.Contains(message.Features, hubFeatureSpawnStageCheckout))
 				peer.acceptsNodeLoops.Store(slices.Contains(message.Features, hubFeatureNodeLoops))
+				peer.acceptsHostDisk.Store(slices.Contains(message.Features, hubFeatureHostDisk))
 				peer.acceptsRelayUncertainBatch.Store(slices.Contains(message.Features, hubFeatureRelayUncertainBatch))
 				// Published last: a reader that sees featuresKnown must also see
 				// every accept bit above, or a held final loss could be written
@@ -2851,6 +2860,7 @@ func (client *HubClient) heartbeatEvent(ctx context.Context) hubClientEvent {
 	if loops := client.nodeLoopsForPeer(); loops != nil {
 		heartbeat.Loops = loops
 	}
+	heartbeat.HostDisk = client.hostDiskForHeartbeat(ctx)
 	collectLoad := client.hostLoadCollector
 	if collectLoad == nil {
 		collectLoad = collectHubHostLoad

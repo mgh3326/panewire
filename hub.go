@@ -172,6 +172,9 @@ type HubServerConfig struct {
 	// LoopsNoticeLane is the lane the loop-ledger silent-stop notice goes to
 	// (docs/loops.md). Empty selects defaultLoopsNoticeLane.
 	LoopsNoticeLane string
+	// HostDiskNoticeLanes receive one notice per host and UTC date when free
+	// space is below the floor (docs/host-disk.md). Nil turns the notice off.
+	HostDiskNoticeLanes []string
 	// LaunchFaultLane receives one blocked notice per host/reason fault episode.
 	// Empty selects defaultLaunchFaultLane.
 	LaunchFaultLane string
@@ -282,6 +285,9 @@ type hubNodeRecord struct {
 	// hostActivity is the last heartbeat's user-input report, nil when the node
 	// sent none (host_activity.go). It is recorded only.
 	hostActivity *HubHostActivity
+	// hostDisk is this session's latest reported free space, nil until the node
+	// reports one (host_disk.go).
+	hostDisk *HubHostDisk
 	// checkouts is the last heartbeat's checkout revisions (node_checkout_pull.go).
 	checkouts       map[string]HubCheckoutRev
 	sessionSnapshot *hubSessionSnapshotRecord
@@ -951,6 +957,12 @@ type HubServer struct {
 	loopsLane       string
 	loopsDocPublish func(context.Context, string, string) error
 	loopsDocExists  func(context.Context, string) (bool, error)
+	// hostDisk is the host disk record and its owed notices (hk 10915,
+	// host_disk_ledger.go), under its own lock. hostDiskLanes are the
+	// --host-disk-notice-lanes; hostDiskDocRead is the hk read test seam.
+	hostDisk        hostDiskState
+	hostDiskLanes   []string
+	hostDiskDocRead func(context.Context, string) (string, bool, error)
 	// fleetStatusInterval is how often the fleet status snapshot is written;
 	// zero disables it. fleetStatusPublish and fleetStatusPlanFn are the
 	// test seams for the hk write and the per-grade plan (fleet_status.go).
@@ -1210,6 +1222,7 @@ func NewHubServer(config HubServerConfig) (*HubServer, error) {
 	hub.launchFaultLane = config.LaunchFaultLane
 	hub.loopsDocPublish = config.LoopsDocPublish
 	hub.loopsDocExists = config.LoopsDocExists
+	hub.hostDiskLanes = config.HostDiskNoticeLanes
 	hub.fleetState = newFleetStateStore()
 	hub.quietTimings = defaultDesignQuietTimings()
 	if hub.inbox != nil {
@@ -1818,8 +1831,12 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 				return
 			}
 			h.mu.Lock()
+			var disk *HubHostDisk
 			if record := h.nodes[machineID]; record != nil && record.agent == agent {
 				record.lastHeartbeat = received
+				if heartbeat.HostDisk != nil {
+					disk, record.hostDisk = heartbeat.HostDisk, heartbeat.HostDisk
+				}
 				record.hostLoad = cloneHubHostLoad(heartbeat.HostLoad)
 				record.hostActivity = heartbeat.HostActivity
 				record.checkouts = heartbeat.Checkouts
@@ -1847,6 +1864,7 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 			h.observeHeartbeatAlerts(machineID, heartbeat)
 			h.observeActiveJobsContext(ctx, machineID, heartbeat.ActiveJobs, received)
 			h.observeNodeLoops(machineID, heartbeat.Loops, received)
+			h.observeHostDisk(machineID, disk, received)
 			h.sendHeartbeatDirectives(machineID, agent)
 		}
 		if message.Kind == "job.completed" {
@@ -2155,6 +2173,9 @@ type hubHeartbeatPayload struct {
 	// predates the ledger: null must never read as zero activity, which is
 	// what clears a machine's row to idle.
 	Loops *hubNodeLoopsPayload `json:"loops,omitempty"`
+	// HostDisk is the free space of the node's inbox file system
+	// (hubFeatureHostDisk). It is nil when not reported, never zero.
+	HostDisk *HubHostDisk `json:"host_disk,omitempty"`
 }
 
 // hubEndedPanesMax bounds the ended-pane count a node may report: a sweep's
@@ -2204,7 +2225,7 @@ func decodeHubHeartbeatPayload(payload []byte) (hubHeartbeatPayload, bool) {
 		return hubHeartbeatPayload{}, false
 	}
 	for name := range fields {
-		if name != "status" && name != "checks" && name != "host_load" && name != "load_error" && name != "host_memory" && name != "quota" && name != "active_jobs" && name != "holds_active" && name != "host_signals" && name != "host_activity" && name != "readiness" && name != "sessions" && name != "snapshot_status" && name != "truncated" && name != "stall_detect" && name != "pane_ids" && name != "pane_ids_complete" && name != "checkouts" && name != "ended_panes" && name != "loops" {
+		if name != "status" && name != "checks" && name != "host_load" && name != "load_error" && name != "host_memory" && name != "quota" && name != "active_jobs" && name != "holds_active" && name != "host_signals" && name != "host_activity" && name != "readiness" && name != "sessions" && name != "snapshot_status" && name != "truncated" && name != "stall_detect" && name != "pane_ids" && name != "pane_ids_complete" && name != "checkouts" && name != "ended_panes" && name != "loops" && name != "host_disk" {
 			return hubHeartbeatPayload{}, false
 		}
 	}
@@ -2333,6 +2354,13 @@ func decodeHubHeartbeatPayload(payload []byte) (hubHeartbeatPayload, bool) {
 			return hubHeartbeatPayload{}, false
 		}
 		heartbeat.Loops = loops
+	}
+	if rawDisk, exists := fields["host_disk"]; exists {
+		disk, valid := decodeHubHostDisk(rawDisk)
+		if !valid {
+			return hubHeartbeatPayload{}, false
+		}
+		heartbeat.HostDisk = disk
 	}
 	rawSnapshotStatus, hasSnapshotStatus := fields["snapshot_status"]
 	if hasSnapshotStatus {
@@ -2663,6 +2691,7 @@ func (h *HubServer) connect(machineID, version, remoteAddr string, agent *hubAge
 		record.activeReported = existing.activeReported
 		record.hostLoad, record.hostMemory, record.hostActivity = existing.hostLoad, existing.hostMemory, existing.hostActivity
 		record.checkouts = existing.checkouts
+		record.hostDisk = existing.hostDisk
 		record.powerSource, record.powerAt = existing.powerSource, existing.powerAt
 	}
 	h.nodes[machineID] = record
@@ -3130,6 +3159,7 @@ func (h *HubServer) RunMaintenance(ctx context.Context) {
 	}
 	h.startPoolActions(ctx)
 	go h.runFleetStatus(ctx)
+	go h.runHostDisk(ctx)
 	h.startSpawnCoordinator(ctx)
 	h.startConsultCoordinator(ctx)
 	// Only persisted assignments are eligible to adopt legacy hk records.

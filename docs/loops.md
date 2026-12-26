@@ -94,6 +94,10 @@ writer uses):
    "last_tick":"2026-11-18T00:00:00Z","oldest_pending_s":0}]}
 ```
 
+The same writer (`loopsPublish`) also writes the
+[host disk record](host-disk.md), `ops/host-disk/<YYYY-MM-DD>`, on its own
+goroutine and hourly turns. It is not a ledger mechanism and adds no row here.
+
 ### Selection drops group
 
 The document also carries a `selection_drops` group after `rows`: one entry

@@ -37,6 +37,13 @@ not add.
 | 6 | `GET /v1/quota/presence` | none on a timer. Node loops publish presence (`PUT`, `quota_credit_presence.go` via `Flow.Announce`) and do not read it. | — | — | 0 from timers. |
 | 7 | hub fleet status | `fleet_status.go:102` `runFleetStatus`, ticker `:38` (3 min) | every 3 min | one pass | Not traced here: the file makes no direct hk read, so its reads sit behind helpers I did not follow. |
 
+Added after this audit (hk 10915), a read of another endpoint:
+`GET /v1/documents/ops/host-disk/<date>`, from `host_disk_ledger.go`
+`readHostDiskRows`. It runs before a hub process's first write of a date, once
+per date per process, and again at the next hourly turn only while it fails
+([host disk record](host-disk.md)): about 1/day on a healthy hub, at most 24/day
+per unwritten date during an hk outage.
+
 ## Per-attempt reads (no timer; the fan-out is what matters)
 
 | Endpoint | Call site | Trigger | Fan-out | Note |

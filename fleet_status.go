@@ -68,6 +68,10 @@ type fleetStatusHost struct {
 	Accepting bool   `json:"accepting"`
 	LanesUsed int    `json:"lanes_used"`
 	LanesCap  int    `json:"lanes_cap"`
+	// The disk fields are present only when the machine reported host_disk
+	// within its live session (docs/host-disk.md).
+	DiskFreeBytes  *int64 `json:"disk_free_bytes,omitempty"`
+	DiskTotalBytes *int64 `json:"disk_total_bytes,omitempty"`
 }
 
 type fleetStatusWindow struct {
@@ -216,8 +220,12 @@ func (h *HubServer) fleetStatusHosts(routes map[string]reportRelayRoute) []fleet
 			hosts[route.Machine] = fleetStatusHost{Host: route.Machine}
 		}
 	}
+	disks := h.liveHostDisks()
 	out := make([]fleetStatusHost, 0, len(hosts))
 	for _, host := range hosts {
+		if disk, reported := disks[host.Host]; reported {
+			host.DiskFreeBytes, host.DiskTotalBytes = &disk.FreeBytes, &disk.TotalBytes
+		}
 		host.LanesUsed = countMachineLanes(routes, host.Host)
 		host.LanesCap = h.lanesNodeRowCap
 		out = append(out, host)

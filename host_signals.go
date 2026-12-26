@@ -220,7 +220,7 @@ func (agent *hubAgent) queueFeatures() {
 
 // hubFeaturesFrame is the hub.features frame this hub sends.
 func hubFeaturesFrame() hubFeaturesEvent {
-	return hubFeaturesEvent{Type: "hub.features", Features: []string{hubFeatureHostSignals, hubFeatureReadiness, hubFeatureLaneEventPane, hubFeatureLaneEventPriority, hubFeatureLaneEventLong, hubFeaturePaneCaptureDoc, hubFeatureHostActivity, hubFeatureCheckoutPull, hubFeatureLaunchProof, hubFeatureLaunchFaultSuccessor, hubFeatureEndedPanes, hubFeatureCheckoutSparse, hubFeatureCheckoutBranch, hubFeatureNodeLoops, hubFeatureFinalLost, hubFeatureSpawnStageSubmit, hubFeatureSpawnStageCheckout, hubFeatureWorktreeListDetail, hubFeatureWorktreeListFailureDetail, hubFeatureRelayUncertainBatch, hubFeatureResultID, hubFeatureCloseStatusCompleted}}
+	return hubFeaturesEvent{Type: "hub.features", Features: []string{hubFeatureHostSignals, hubFeatureReadiness, hubFeatureLaneEventPane, hubFeatureLaneEventPriority, hubFeatureLaneEventLong, hubFeaturePaneCaptureDoc, hubFeatureHostActivity, hubFeatureCheckoutPull, hubFeatureLaunchProof, hubFeatureLaunchFaultSuccessor, hubFeatureEndedPanes, hubFeatureCheckoutSparse, hubFeatureCheckoutBranch, hubFeatureNodeLoops, hubFeatureFinalLost, hubFeatureSpawnStageSubmit, hubFeatureSpawnStageCheckout, hubFeatureWorktreeListDetail, hubFeatureWorktreeListFailureDetail, hubFeatureRelayUncertainBatch, hubFeatureResultID, hubFeatureCloseStatusCompleted, hubFeatureHostDisk}}
 }
 
 // hostSignalsForHeartbeat collects the signals when this connection's hub
