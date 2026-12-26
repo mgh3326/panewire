@@ -45,6 +45,11 @@ type Config struct {
 	Store                                      *Store
 	SchemaCommand                              []string
 	Logger                                     *slog.Logger
+
+	// BoundNodeStderr turns on the stderr bound (node_log_bound.go). Only the
+	// daemon's own entry point sets it, so tests that start a Daemon never
+	// rotate the test process's descriptor 2.
+	BoundNodeStderr bool
 }
 
 type LoggingConfig struct {
@@ -77,7 +82,8 @@ type Daemon struct {
 	subscribed       map[string]bool
 
 	// Node stderr bound loop (node_log_bound.go): once at start, then hourly,
-	// with or without a hub. Fixture seams; nil uses a ticker and the real pass.
+	// with or without a hub, when Config.BoundNodeStderr is set. Fixture seams;
+	// nil uses a ticker and the real pass.
 	nodeLogBoundTicks <-chan time.Time
 	nodeLogBoundPass  func(context.Context)
 	// lifecycleResubMin and lifecycleSnapshotWait are the debounce floors for
@@ -435,7 +441,9 @@ func (d *Daemon) Start(ctx context.Context) (startErr error) {
 			d.idleWakeRetryLoop(runCtx)
 		}()
 	}
-	go d.runNodeLogBound(runCtx)
+	if d.cfg.BoundNodeStderr {
+		go d.runNodeLogBound(runCtx)
+	}
 	if d.cfg.Hub.Enabled && d.cfg.Hub.Client != nil {
 		d.hubDone = make(chan struct{})
 		go func() {

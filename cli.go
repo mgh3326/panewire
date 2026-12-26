@@ -377,6 +377,8 @@ func runDaemonCLIWithDeps(args []string, deps daemonCLIDeps) int {
 		fmt.Fprintln(os.Stderr, "daemon configuration rejected:", err)
 		return code
 	}
+	// The node bounds its own stderr only when it runs as the daemon (node_log_bound.go).
+	d.cfg.BoundNodeStderr = true
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if err := d.Start(ctx); err != nil {

@@ -370,7 +370,7 @@ func TestNodeLogBoundLoopStopsBeforeStartWhenCanceled(t *testing.T) {
 // ran.
 func TestNodeLogBoundStartsWithoutHub(t *testing.T) {
 	root, dbRoot := daemonSingleInstancePaths(t)
-	d := NewDaemon(Config{SocketPath: filepath.Join(root, "s.sock"), DBPath: filepath.Join(dbRoot, "panewire.sqlite3")})
+	d := NewDaemon(Config{SocketPath: filepath.Join(root, "s.sock"), DBPath: filepath.Join(dbRoot, "panewire.sqlite3"), BoundNodeStderr: true})
 	var passes atomic.Int64
 	d.nodeLogBoundPass = func(context.Context) { passes.Add(1) }
 	if err := d.Start(context.Background()); err != nil {
@@ -382,4 +382,25 @@ func TestNodeLogBoundStartsWithoutHub(t *testing.T) {
 		}
 	})
 	eventually(t, 2*time.Second, "the stderr pass at start without a hub", func() bool { return passes.Load() >= 1 })
+}
+
+// Without the daemon's opt-in, Daemon.Start runs no stderr pass: tests that
+// start a daemon never reach the real descriptor 2.
+func TestNodeLogBoundOffByDefault(t *testing.T) {
+	root, dbRoot := daemonSingleInstancePaths(t)
+	d := NewDaemon(Config{SocketPath: filepath.Join(root, "s.sock"), DBPath: filepath.Join(dbRoot, "panewire.sqlite3")})
+	var passes atomic.Int64
+	d.nodeLogBoundPass = func(context.Context) { passes.Add(1) }
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := d.Stop(); err != nil {
+			t.Errorf("stop daemon: %v", err)
+		}
+	})
+	time.Sleep(50 * time.Millisecond) // proves nothing more happens: the pass would have run at start, before this
+	if got := passes.Load(); got != 0 {
+		t.Fatalf("passes = %d without BoundNodeStderr, want 0", got)
+	}
 }
