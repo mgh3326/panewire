@@ -213,7 +213,8 @@ type openObligation struct {
 	fault                         string
 	spent, labelled, attemptsSeen int
 	// revived counts the one revived copy once taken; reviveRequested is when
-	// an idle wake asked for it, and lastFaultAt when the fault was recorded.
+	// an idle wake asked for it, or once taken when it was taken, and
+	// lastFaultAt when the fault was recorded.
 	revived                      int
 	reviveRequested, lastFaultAt int64
 }

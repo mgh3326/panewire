@@ -71,8 +71,8 @@ func (s *laneInboxStore) requestObligationRevive(parent context.Context, lanes [
 	}
 	// A revived copy refused at the account choice typed nothing, so its row
 	// gets the revive back (hk 11019). The refusal is read from the row, whose
-	// fault was recorded after the request: a failed write here is made again
-	// at the next wake, which no report or drop has to repeat.
+	// fault was recorded after the copy was taken (hk 11028): a failed write
+	// here is made again at the next wake, which no report or drop has to repeat.
 	if _, err := s.db.ExecContext(ctx, s.q(`UPDATE delivery_obligations
 		SET revived=0,revive_requested=0,labelled=CASE WHEN labelled>0 THEN labelled-1 ELSE 0 END
 		WHERE revived=1 AND fault=? AND revive_requested>0 AND last_fault_at>revive_requested AND `+obligationOpen+` AND (`+rows+`)`),
@@ -107,13 +107,19 @@ func (s *laneInboxStore) requestObligationRevive(parent context.Context, lanes [
 // spendObligationRevive claims the one revived copy with a compare-and-swap,
 // before any handoffkeep call or queue operation. It leaves spent alone: the
 // revive is not a budget retry, so a spent budget does not refuse it.
+//
+// revive_requested becomes the time of the take, so only a fault recorded after
+// it can give the revive back (hk 11028): a refusal writes the fault twice, and
+// a wake can ask between the two. now was read before the caller's checks, so a
+// fault recorded since then counts as before the take.
 func (s *laneInboxStore) spendObligationRevive(parent context.Context, o openObligation, now, next time.Time) (bool, error) {
 	ctx, done := s.op(parent)
 	defer done()
 	result, err := s.db.ExecContext(ctx, s.q(`UPDATE delivery_obligations
-		SET state='`+obligationOwed+`',incident_id=0,revived=1,labelled=labelled+1,next_at=?,updated_at=?
+		SET state='`+obligationOwed+`',incident_id=0,revived=1,labelled=labelled+1,next_at=?,updated_at=?,
+		    revive_requested=CASE WHEN last_fault_at>? THEN last_fault_at ELSE ? END
 		WHERE id=? AND state=? AND revived=0 AND revive_requested=? AND spent=? AND labelled=? AND next_at=? AND fault=?`),
-		next.UnixMilli(), now.UnixMilli(), o.id, o.state, o.reviveRequested, o.spent, o.labelled, o.nextAt, o.fault)
+		next.UnixMilli(), now.UnixMilli(), now.UnixMilli(), now.UnixMilli(), o.id, o.state, o.reviveRequested, o.spent, o.labelled, o.nextAt, o.fault)
 	if err != nil {
 		return false, err
 	}
@@ -122,12 +128,13 @@ func (s *laneInboxStore) spendObligationRevive(parent context.Context, o openObl
 }
 
 // releaseObligationRevive returns the revive and its label when nothing was
-// queued. The request stays, so a pass at due tries again.
+// queued. The request stays with its own time, so a pass at due tries again and
+// the pane's other rows are held back no longer than before the take.
 func (s *laneInboxStore) releaseObligationRevive(parent context.Context, o openObligation, next, due time.Time) error {
 	ctx, done := s.op(parent)
 	defer done()
-	_, err := s.db.ExecContext(ctx, s.q(`UPDATE delivery_obligations SET revived=0,labelled=labelled-1,next_at=?
+	_, err := s.db.ExecContext(ctx, s.q(`UPDATE delivery_obligations SET revived=0,revive_requested=?,labelled=labelled-1,next_at=?
 		WHERE id=? AND state='`+obligationOwed+`' AND revived=1 AND labelled=? AND next_at=?`),
-		due.UnixMilli(), o.id, o.labelled+1, next.UnixMilli())
+		o.reviveRequested, due.UnixMilli(), o.id, o.labelled+1, next.UnixMilli())
 	return err
 }
