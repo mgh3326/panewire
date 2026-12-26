@@ -769,6 +769,22 @@ the last prompt or order delivered to its pane is waiting on its own lane, not
 stalled, and nothing is sent. A Claude pane with a running-shells footer is kept
 with reason `background_shells` for up to 6h, after which the stall is raised with
 the shell count. A later return to work starts a new interval.
+An account look (hk 10622) comes sooner for a Claude pane whose screen shows the
+account choice, or the notice above the composer, after a host's Claude login
+changed. Those panes stop there and herdr reports them idle, so the examination
+would wait for `--stall-safety-limit`. The scan reads such a pane's screen once,
+at the first pass two minutes after the pane left the working state, and this
+happens before the skips above, so a pane that is READY, waiting on its lane,
+pushed since its order or on a terminal task is read too. Each pass sends one
+`blocked` event to the design lane naming every pane it found, `[stall-account]
+host <host>: Claude login changed; … job <job> pane <pane> owner <owner>`. Each
+other owner lane gets one `info` line naming its own panes, with cause
+`claude_account_changed`. A pane is named once per idle episode, also after a
+node restart, and a return to work starts a new episode. Neither notice holds an
+email address or a line of the screen, and nothing is typed or pressed in any
+pane. A failed read is tried again at the next pass, at most three reads per
+episode. The 30-minute examination is unchanged, except that when its screen
+shows the account choice its notice starts with `Claude login changed: `.
 A brief return to `working` without a new prompt or order delivery and without a
 new worker lane event does not reopen an examination whose stall notice was
 raised for the same job attempt. This covers idle harness activity such as

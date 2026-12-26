@@ -35,6 +35,9 @@ func newStallSafetyState(store *Store) (*stallSafetyState, error) {
 	if err := migrateStallExaminationWatermarks(store.db); err != nil {
 		return nil, err
 	}
+	if err := ensureStallAccountLookTable(store.db); err != nil {
+		return nil, err
+	}
 	return &stallSafetyState{store: store}, nil
 }
 

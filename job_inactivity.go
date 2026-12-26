@@ -37,6 +37,10 @@ type stallSafetyDetails struct {
 	// Observed is when the scan examined the pane. The idle minutes a notice
 	// names come from it, so a retried delivery writes the same text.
 	Observed time.Time `json:"observed"`
+	// AccountPrompt is set when the examined screen shows the Claude account
+	// choice or its notice; its notice then starts with the cause
+	// (job_inactivity_account_prompt.go). Unset, the record is unchanged.
+	AccountPrompt bool `json:"account_prompt,omitempty"`
 }
 
 type stallSafetyExamination struct {
@@ -117,6 +121,10 @@ type stallSafetyManager struct {
 	lastDelivery func(context.Context, HubActiveJob, string) (time.Time, error)
 	// designLane receives every unrecognised stall (--stall-design-lane).
 	designLane string
+	// enqueue hands the account notices (job_inactivity_account_prompt.go) to
+	// the relay; it is read through the quota manager, which the daemon wires
+	// after this manager is built.
+	enqueue func(hubScannedRelayEvent) bool
 	// confirmMu guards the per-job hk verdicts and the pass's hk read budget.
 	confirmMu       sync.Mutex
 	confirmed       map[string]stallSafetyConfirmation
@@ -223,6 +231,9 @@ func newStallSafetyManager(q *quotaStopManager, _ *idleWakeManager, limit time.D
 		return last, nil
 	}
 	m.relayNotice = relayNoticeReader(q)
+	m.enqueue = func(e hubScannedRelayEvent) bool {
+		return q.enqueue != nil && q.enqueue(e)
+	}
 	m.oldJobs = q.oldJobsByPane
 	m.completedJob = func(ctx context.Context, pane string) (HubActiveJob, bool, error) {
 		jobs, err := hubIndexFor(q.root).completedJobsByPane(ctx)
@@ -384,14 +395,15 @@ func newStallSafetyManager(q *quotaStopManager, _ *idleWakeManager, limit time.D
 		owner := detail.Job.OwnerLane
 		at := time.UnixMilli(r.since).UTC()
 		idle := m.idleMinutes(detail, r.since)
-		if err := stallLaneEvent(q.root, q.enqueue, m.designLane, "stall:"+key, "blocked", stallDesignText(r.job, r.pane, owner, idle, key, r.screen), r.pane, at, nil); err != nil {
+		cause := stallAccountCauseFor(detail.AccountPrompt)
+		if err := stallLaneEvent(q.root, q.enqueue, m.designLane, "stall:"+key, "blocked", stallDesignTextCaused(cause, r.job, r.pane, owner, idle, key, r.screen), r.pane, at, nil); err != nil {
 			return "", err
 		}
 		if err := m.state.markRaised(ctx, r.id); err != nil {
 			return "", err
 		}
 		if owner != m.designLane {
-			info := fmt.Sprintf("[stall] %s pane %s: idle %d min, not recognised; %s has it (examination %s)", r.job, r.pane, idle, m.designLane, key)
+			info := cause + fmt.Sprintf("[stall] %s pane %s: idle %d min, not recognised; %s has it (examination %s)", r.job, r.pane, idle, m.designLane, key)
 			// The info line is about the job, so it carries the job's notice: the hub
 			// applies the job's --owner-notify mode to it (hk 5454).
 			if err := stallLaneEvent(q.root, q.enqueue, owner, "stall-info:"+key, "info", info, r.pane, at, ownerNoticeFor(r.job, "stall_unrecognised", false)); err != nil {
@@ -500,6 +512,9 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 	if err := m.state.retainPanes(ctx, agents); err != nil {
 		return err
 	}
+	if err := m.state.retainAccountLooks(ctx, agents); err != nil {
+		return err
+	}
 	m.confirmMu.Lock()
 	m.confirmPass = 0
 	rotation := 0
@@ -517,11 +532,18 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 	agents = m.prioritizeCompletedTaskRefreshes(ctx, agents, now)
 	var old map[string]HubActiveJob
 	oldRead := false
+	var accountFound []stallAccountFound
 	for _, agent := range agents {
+		if agent.Status == "working" || agent.Status == "unknown" {
+			if err := m.state.clearAccountLook(ctx, agent.PaneID); err != nil {
+				return err
+			}
+		}
 		job, ok, err := m.lookup(ctx, agent.PaneID)
 		completedNewOrder := false
 		completedOrderAt := time.Time{}
 		taskStateUnread := false
+		pastWindow := false
 		if err != nil {
 			if ctx.Err() == nil {
 				m.logger.Warn("quota-stop job scan failed", "pane", agent.PaneID, "error", err)
@@ -556,11 +578,23 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 				if !found || !m.vouched(ctx, candidate, agent, now, true) {
 					continue
 				}
-				job, ok = candidate, true
+				job, ok, pastWindow = candidate, true, true
 			}
 		}
 		if !ok || job.OwnerLane == "" {
 			continue
+		}
+		// The account look comes before the skips below (READY recorded, an owner
+		// wait, a pushed order, a terminal task): a pane at the account choice
+		// cannot take its next message in any of those states. Only its own row
+		// is written, so none of those outcomes change.
+		if !pastWindow {
+			found, shown, err := m.accountLook(ctx, job, agent, now)
+			if err != nil {
+				m.logger.Warn("stall safety account look failed", "job", job.JobID, "pane", agent.PaneID, "error", err)
+			} else if shown {
+				accountFound = append(accountFound, found)
+			}
 		}
 		if completedNewOrder {
 			terminal, deferred := m.completedTask(ctx, job, now, completedOrderAt, false)
@@ -636,6 +670,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		if err != nil {
 			screen = "screen unavailable"
 		}
+		accountPrompt := accountPromptOn(agent, screen)
 		expiredShellCount := 0
 		if agent.Harness == "claude" {
 			if count, found := claudeRunningShells(nodeScreenTail(nodeScreenPlain(screen), 3)); found && now.Sub(time.UnixMilli(since)) <= stallBackgroundShellLimit {
@@ -689,13 +724,16 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		if taskStateUnread {
 			screen += "\n[task state unread]"
 		}
-		details, err := json.Marshal(stallSafetyDetails{Job: job, Agent: agent, Stop: stop, Quota: quota, Attempt: attempt, Observed: now})
+		details, err := json.Marshal(stallSafetyDetails{Job: job, Agent: agent, Stop: stop, Quota: quota, Attempt: attempt, Observed: now, AccountPrompt: accountPrompt})
 		if err != nil {
 			return err
 		}
 		if _, err = m.state.recordExamination(ctx, job.JobID, agent.PaneID, attempt, since, now, screen, explanation, string(details)); err != nil {
 			return err
 		}
+	}
+	if err := m.noticeAccountPanes(ctx, accountFound, now); err != nil {
+		return err
 	}
 	return m.drain(ctx, now)
 }
