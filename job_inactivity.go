@@ -716,7 +716,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		// the order, or the order's notice names a commit it has moved past) is
 		// left alone until the pushed-order limit; a recognised quota stop never
 		// waits.
-		if completedNewOrder && !quota && now.Before(orderAt.Add(stallPushedOrderLimit)) {
+		if completionFound && newOrder && !quota && now.Before(orderAt.Add(stallPushedOrderLimit)) {
 			if reason := m.handledOrderReason(ctx, job, agent, orderAt); reason != "" {
 				m.logOrderSkip(job.JobID, agent.PaneID, orderAt, reason)
 				continue

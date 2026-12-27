@@ -92,6 +92,16 @@ func (f *pushedOrderFixture) pushedInfoLines() int {
 	return strings.Count(f.logs.String(), "reason=pushed_since_order")
 }
 
+func (f *pushedOrderFixture) reactivateJob() {
+	f.t.Helper()
+	f.m.lookup = func(_ context.Context, pane string) (HubActiveJob, bool, error) {
+		if pane != f.agent.PaneID {
+			return HubActiveJob{}, false, nil
+		}
+		return HubActiveJob{JobID: "job-active", OwnerLane: "owner"}, true, nil
+	}
+}
+
 // pushedOrderRepo makes a worktree for the pane. With upstream, it has a bare
 // origin as its remote; without, it has no remote at all.
 func pushedOrderRepo(t *testing.T, upstream bool) string {
@@ -168,6 +178,123 @@ func TestStallPushedOrderSkipsUntilLimit(t *testing.T) {
 	f.scan(f.rig.now.Add(10*time.Minute + 4*time.Hour + time.Minute))
 	if f.blockedNotices() != 1 || f.examinations() != 1 {
 		t.Fatalf("after the limit: blocked=%d examinations=%d, want 1 and 1", f.blockedNotices(), f.examinations())
+	}
+}
+
+func TestStallActiveCompletedJobHandledOrderSkip(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		setup        func(*pushedOrderFixture)
+		at           time.Duration
+		wantReason   string
+		wantSkip     bool
+		noCompletion bool
+	}{
+		{
+			name: "pushed after order",
+			setup: func(f *pushedOrderFixture) {
+				dir := pushedOrderRepo(f.t, true)
+				f.agent.CWD = dir
+				pushedOrderCommit(f.t, dir, f.rig.now.Add(20*time.Minute), true)
+			},
+			at: 41 * time.Minute, wantReason: "pushed_since_order", wantSkip: true,
+		},
+		{
+			name: "blocked notice names older head",
+			setup: func(f *pushedOrderFixture) {
+				dir := pushedOrderRepo(f.t, true)
+				f.agent.CWD = dir
+				pushedOrderCommit(f.t, dir, f.rig.now.Add(5*time.Minute), true)
+				a := pushedOrderRev(f.t, dir, "HEAD")
+				pushedOrderCommit(f.t, dir, f.rig.now.Add(20*time.Minute), true)
+				f.notice(3, blockedNoticeText(pushedOrderShort(f.t, dir, a)), f.rig.now.Add(25*time.Minute))
+			},
+			at: 56 * time.Minute, wantReason: "blocked_notice_for_older_head", wantSkip: true,
+		},
+		{
+			name: "commit older than order",
+			setup: func(f *pushedOrderFixture) {
+				dir := pushedOrderRepo(f.t, true)
+				f.agent.CWD = dir
+				pushedOrderCommit(f.t, dir, f.rig.now.Add(5*time.Minute), true)
+			},
+			at: 41 * time.Minute, wantReason: "", wantSkip: false,
+		},
+		{
+			name: "HEAD is not pushed",
+			setup: func(f *pushedOrderFixture) {
+				dir := pushedOrderRepo(f.t, true)
+				f.agent.CWD = dir
+				pushedOrderCommit(f.t, dir, f.rig.now.Add(20*time.Minute), false)
+			},
+			at: 41 * time.Minute, wantReason: "", wantSkip: false,
+		},
+		{
+			name: "four hour limit passed",
+			setup: func(f *pushedOrderFixture) {
+				dir := pushedOrderRepo(f.t, true)
+				f.agent.CWD = dir
+				pushedOrderCommit(f.t, dir, f.rig.now.Add(20*time.Minute), true)
+			},
+			at: 4*time.Hour + 11*time.Minute, wantReason: "", wantSkip: false,
+		},
+		{
+			name: "active job without completion pushed",
+			setup: func(f *pushedOrderFixture) {
+				dir := pushedOrderRepo(f.t, true)
+				f.agent.CWD = dir
+				pushedOrderCommit(f.t, dir, f.rig.now.Add(20*time.Minute), true)
+			},
+			at: 41 * time.Minute, wantReason: "", wantSkip: false, noCompletion: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPushedOrderFixture(t)
+			f.reactivateJob()
+			tc.setup(f)
+			if tc.noCompletion {
+				f.m.lastComplete = func(context.Context, string, string) (time.Time, bool, error) { return time.Time{}, false, nil }
+				f.m.lastDone = func(context.Context, HubActiveJob) (time.Time, bool) { return time.Time{}, false }
+			}
+			f.scan(f.rig.now.Add(tc.at))
+			gotReason := ""
+			for _, reason := range []string{"pushed_since_order", "blocked_notice_for_older_head"} {
+				if strings.Contains(f.logs.String(), "reason="+reason) {
+					gotReason = reason
+				}
+			}
+			if tc.wantSkip {
+				if f.examinations() != 0 || f.blockedNotices() != 0 || gotReason != tc.wantReason {
+					t.Fatalf("active completed job skip: examinations=%d blocked=%d reason=%q logs:\n%s", f.examinations(), f.blockedNotices(), gotReason, f.logs.String())
+				}
+				if strings.Count(f.logs.String(), "reason="+tc.wantReason) != 1 {
+					t.Fatalf("reason %q was not logged exactly once:\n%s", tc.wantReason, f.logs.String())
+				}
+				return
+			}
+			wantBlocked := 1
+			if tc.noCompletion {
+				wantBlocked = 0
+			}
+			if f.examinations() != 1 || f.blockedNotices() != wantBlocked || gotReason != "" {
+				t.Fatalf("active job should be examined: examinations=%d blocked=%d want_blocked=%d reason=%q logs:\n%s", f.examinations(), f.blockedNotices(), wantBlocked, gotReason, f.logs.String())
+			}
+		})
+	}
+}
+
+func TestStallActiveCompletedJobHandledOrderQuotaTakesQuotaPath(t *testing.T) {
+	f := newPushedOrderFixture(t)
+	f.reactivateJob()
+	dir := pushedOrderRepo(t, true)
+	f.agent.CWD = dir
+	pushedOrderCommit(t, dir, f.rig.now.Add(20*time.Minute), true)
+	f.m.detect = func(context.Context, string, HerdrAgentState, string, string, time.Time) (quotastop.Stop, bool) {
+		return quotastop.Stop{Pool: "codex", Reset: f.rig.now.Add(time.Hour)}, true
+	}
+	f.scan(f.rig.now.Add(41 * time.Minute))
+	if f.examinations() != 1 || f.pushedInfoLines() != 0 {
+		t.Fatalf("quota stop bypassed quota path: examinations=%d pushed INFO=%d logs:\n%s", f.examinations(), f.pushedInfoLines(), f.logs.String())
 	}
 }
 

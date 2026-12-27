@@ -724,6 +724,7 @@ before any request), `not_found`, `timeout`, `canceled`, `http_<status>`,
 `bad_record` (the task id cannot be read) or `other`. The WARN never carries
 the error text, a URL or a body.
 When a completed job has a new order and its author pushed since that order,
+this also applies after an answer makes the job active again.
 the pane is not examined until `stallPushedOrderLimit` (4 hours) after the
 order's first delivery. The push test reads only the local worktree at the
 agent row's cwd, with `core.fsmonitor=false`: `rev-parse HEAD`, `rev-parse
