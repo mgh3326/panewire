@@ -1618,14 +1618,20 @@ It does not apply to an account it has no record of, or whose longest window is
 no longer the recorded one.
 
 While it stands, ranking treats each window of a day or more that resets after
-`--at` as resetting at `--at`, at least 1h from now, and takes its used share as
-its projection, without pace. So the pool is not paced behind credit or dropped
-as `projected_exhaust` on that window, and a pool with less than
-`waste_risk.min_unused_pct` left is simply not at waste risk. Blocking, sub-daily
-windows, the shown window values and the admission verdict do not change: a pool
-at its admission cutoff still ranks last. `quota status` names the announced
-time beside the measured reset (`announced_reset` in `--json`), and the
-selection record and `plan` name the entry (`announced_reset`). A missing
+`--at` as resetting at `--at`, at least 1h from now. The recorded longest window
+has a line from its used share at set time to 99% at `--at` (or its starting
+share if higher). Above the line it projects to 100%, ranks behind credit with
+a balance and stays a candidate. On or below the line it projects to its used
+share and ranks as waste. Within the waste horizon a paid pool then counts as
+at waste risk even below `waste_risk.min_unused_pct` left, and skips
+`projected_exhaust`. If that window is the shortest it fits the job. Other
+daily or longer windows reset early with their used share as projection.
+This rule only orders work. It never refuses or delays it, and running jobs
+keep using the pool. Sub-daily windows and admission still use the measured
+readings. A pool at its admission cutoff ranks last and a spent window still
+drops it. `quota status` names the announced time beside the measured reset.
+It and `plan` show the line and pace (`line_pct` and `pace`, `over` or `under`,
+in `announced_reset` in JSON and the selection record). A missing
 document changes nothing; one that cannot be read within 3s, or parsed, also
 changes nothing and adds `announced_reset_unread` to the record's `degraded`.
 A plan reads it once, and a long-lived process keeps a read for 60s.

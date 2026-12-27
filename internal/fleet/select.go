@@ -704,7 +704,9 @@ func (p PoolPolicy) tierOf(row CatalogRow, order []string, v PoolView) (string, 
 		return "", -1
 	}
 	tier := "ranked"
-	if long := longProjection(v); long != nil && *long < *p.WasteBelow || long == nil && !v.windowObserved && v.Waste != nil && *v.Waste {
+	long := longProjection(v)
+	legacyWaste := long == nil && !v.windowObserved && v.Waste != nil && *v.Waste
+	if v.Announced.under() || long != nil && *long < *p.WasteBelow || legacyWaste {
 		tier = "waste"
 	}
 	return tier, slices.Index(order, tier)
@@ -743,7 +745,8 @@ func (p PoolPolicy) paced(row CatalogRow, free, risk bool, v PoolView) bool {
 // wasteRisk reports whether a paid pool is about to lose quota: its longest
 // window's (a day or more) projected unused share at reset is at least the
 // policy minimum and, when the policy sets a horizon above 0, that reset
-// falls within it. The unused
+// falls within it. A standing reset on or under the line bypasses the
+// minimum. The unused
 // share is (100 − projected) of that window, i.e. waste urgency × hours to
 // reset. Free seats and credit pools are never at waste risk: a credit pool is
 // ordered by its expiry inside the credit band (selPlan.classify), and a pool
@@ -761,7 +764,7 @@ func (p PoolPolicy) wasteRisk(row CatalogRow, free bool, v PoolView, ok bool) (b
 	if h := *wr.HorizonHours; h > 0 && *v.ResetHours > h {
 		return false, &unused
 	}
-	return unused >= *wr.MinUnusedPct, &unused
+	return v.Announced.under() || unused >= *wr.MinUnusedPct, &unused
 }
 
 // exhaustReason names why a non-free candidate's pool excludes it, or "".
@@ -774,7 +777,7 @@ func (p PoolPolicy) exhaustReason(v PoolView, risk bool) string {
 	if v.ShortUsed != nil && *v.ShortUsed >= 100 || v.Blocking != nil && *v.Blocking >= 100 {
 		return "window_exhausted"
 	}
-	if !risk {
+	if !risk || v.Announced.under() {
 		return ""
 	}
 	if long := firstPct(v.WorstLongProjected, longProjection(v)); long != nil && *long >= *p.ExcludeAt {

@@ -184,6 +184,8 @@ func admissionPoolNumber(v any) (float64, error) {
 	return 0, fmt.Errorf("not a number")
 }
 
+const defaultAdmissionCutoff = 99
+
 // pool is the pool's effective policy at now: spend unless a class is set and
 // its until date has not passed, cutoff 90 for commandcode, 99 for others,
 // and capacity weight 1 by default.
@@ -202,7 +204,7 @@ func (p admissionPolicy) pool(name string, now time.Time) admissionPoolPolicy {
 		if name == "commandcode" {
 			pool.Cutoff = 90
 		} else {
-			pool.Cutoff = 99
+			pool.Cutoff = defaultAdmissionCutoff
 		}
 	}
 	if pool.CapacityWeight <= 0 {
