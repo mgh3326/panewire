@@ -371,7 +371,8 @@ keeps the pane as `reason=session_mismatch` unless all these checks pass.
 
 A pane that any other job's ledger names on the same herdr session, however
 old, is kept as session_mismatch and is not in the stale count, until that
-job's directory expires or someone runs panewire reap --job.
+job's directory expires or someone runs panewire reap --job; a launch record
+that names no pane also keeps it.
 
 Work can start between the final listing and `herdr pane close`. No listing
 can close that gap. After a herdr server restart the counter may repeat. If

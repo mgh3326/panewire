@@ -938,6 +938,8 @@ func TestEndedSweepContinuedSessionNeighborClaims(t *testing.T) {
 		{"taskless pending session", false, false, []record{taskless, sent}},
 		{"other route", false, true, []record{claim, otherRoute}},
 		{"missing route", false, false, []record{claim, noRoute}},
+		{"flat spawn", false, false, []record{claim}},
+		{"empty pane id", false, false, []record{claim, {"job.spawned", map[string]any{"pane_id": ""}}}},
 		{"earlier retryable", true, false, []record{claim, opened, retry}},
 		{"later retryable", false, false, []record{claim, opened, retry}},
 		{"cleanup pending", true, false, []record{claim, opened, pending}},
@@ -975,6 +977,15 @@ func TestEndedSweepContinuedSessionNeighborClaims(t *testing.T) {
 				}
 				for _, ev := range tc.events {
 					putEvent(t, f.a, "other", ev.kind, ev.data)
+				}
+				if tc.name == "flat spawn" {
+					// Legacy shape from idle_wake_test.go, without a payload envelope.
+					path := filepath.Join(f.a.Jobs, "other", "events", "00002-job.spawned.json")
+					stamp := f.a.Now().Format(time.RFC3339Nano)
+					flat := `{"kind":"job.spawned","type":"job.spawned","created_at":"` + stamp + `","pane_id":"p-j"}`
+					if err := os.WriteFile(path, []byte(flat), 0600); err != nil {
+						t.Fatal(err)
+					}
 				}
 				changed := false
 				if tc.name == "epoch change" {

@@ -167,8 +167,13 @@ func competingPaneClaim(events []Event, row continuedRow) bool {
 			if paneRecordedSession(Job{Receipt: ev.Payload}) == row.session {
 				return true
 			}
+			// Flat launch records have no payload to rule out this pane.
+			pane := str(ev.Payload, "pane_id")
+			if pane == "" {
+				return true
+			}
 			route := str(ev.Payload, "herdr_session")
-			if str(ev.Payload, "pane_id") == row.pane && (route == "" || route == row.herdr) {
+			if pane == row.pane && (route == "" || route == row.herdr) {
 				return true
 			}
 		}
