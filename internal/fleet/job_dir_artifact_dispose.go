@@ -644,8 +644,7 @@ func jobDirHubCloseUnsettled(events []Event) bool {
 func (a *App) jobDirSpawnPending(ctx context.Context, dir string) string {
 	file := filepath.Join(dir, "submission.json")
 	var sub Submission
-	info, ok := jobDirRecordFileInfo(file, &sub)
-	if !ok {
+	if !readJobDirRecordFile(file, &sub) {
 		if _, err := os.Lstat(file); errors.Is(err, fs.ErrNotExist) {
 			return ""
 		}
@@ -654,27 +653,11 @@ func (a *App) jobDirSpawnPending(ctx context.Context, dir string) string {
 	if sub.RequestID == "" {
 		return ""
 	}
-	hub, err := a.hub()
-	if err != nil {
-		return "spawn-status-unreadable"
-	}
-	var record SpawnStatusRecord
-	if reader, ok := hub.(spawnRecordReader); ok {
-		record, err = reader.ReadSpawnStatus(ctx, sub.RequestID)
-	} else {
-		record.State, err = a.spawnStatus(ctx, sub.RequestID)
-	}
+	state, err := a.spawnStatus(ctx, sub.RequestID)
 	switch {
-	case errors.As(err, new(*spawnNotFoundError)) && info.ModTime().After(time.Unix(0, 0)) && a.Now().Sub(info.ModTime()) > 31*24*time.Hour:
-		return ""
 	case err != nil:
 		return "spawn-status-unreadable"
-	case record.State == "retryable":
-		expires, err := time.Parse(time.RFC3339Nano, record.ExpiresAt)
-		if err == nil && !expires.IsZero() && a.Now().After(expires) {
-			return ""
-		}
-	case spawnNeverLanded(record.State) || classifySpawnState(record.State) == spawnLanded:
+	case spawnNeverLanded(state) || classifySpawnState(state) == spawnLanded:
 		return ""
 	}
 	return "spawn-pending"
@@ -682,23 +665,17 @@ func (a *App) jobDirSpawnPending(ctx context.Context, dir string) string {
 
 // readJobDirRecordFile decodes a regular file of bounded size into v.
 func readJobDirRecordFile(file string, v any) bool {
-	_, ok := jobDirRecordFileInfo(file, v)
-	return ok
-}
-
-// jobDirRecordFileInfo returns the metadata of the same file we decoded.
-func jobDirRecordFileInfo(file string, v any) (fs.FileInfo, bool) {
 	f, err := os.OpenFile(file, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, false
+		return false
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() > jobDirRecordFileBytes {
-		return nil, false
+		return false
 	}
 	body, err := io.ReadAll(io.LimitReader(f, jobDirRecordFileBytes))
-	return info, err == nil && json.Unmarshal(body, v) == nil
+	return err == nil && json.Unmarshal(body, v) == nil
 }
 
 // jobDirPlanID is the first 16 hex digits of the sha256 over the plan: the

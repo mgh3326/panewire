@@ -467,7 +467,7 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 	var rec map[string]any
 	var reason string
 	if leftover {
-		rec, reason = a.jobDirRecord(ctx, id, false, "", p.disposal)
+		rec, reason = a.jobDirRecord(ctx, id, false, "")
 		if reason == "hk-missing" && !unread {
 			// hk holds no record for this dir: it was never a job.
 			reason = "not-a-job"
@@ -496,7 +496,7 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 		if hubSide {
 			rec, reason = a.jobDirHubRecord(ctx, id)
 		} else {
-			rec, reason = a.jobDirRecord(ctx, id, submitter, request, p.disposal)
+			rec, reason = a.jobDirRecord(ctx, id, submitter, request)
 		}
 		if reason != "" && !waives(reason) {
 			return keep(reason)
@@ -1157,7 +1157,7 @@ type spawnStatusReader interface {
 // dir go: unreadable, missing, or not completed or lost (escalated stays).
 // A submitter-side dir whose job hk never held may still go when the hub
 // spawn operation failed; the record is then nil.
-func (a *App) jobDirRecord(ctx context.Context, id string, submitter bool, request string, disposal *jobDirDisposal) (map[string]any, string) {
+func (a *App) jobDirRecord(ctx context.Context, id string, submitter bool, request string) (map[string]any, string) {
 	store, err := a.jobStore()
 	if err != nil {
 		return nil, "hk-unreadable"
@@ -1168,10 +1168,6 @@ func (a *App) jobDirRecord(ctx context.Context, id string, submitter bool, reque
 			return nil, "hk-missing"
 		}
 		status, err := a.spawnStatus(ctx, request)
-		if disposal != nil && errors.As(err, new(*spawnNotFoundError)) {
-			// Only the subsequent receipt check can establish its age.
-			return nil, "hk-missing"
-		}
 		if err != nil {
 			return nil, "spawn-status-unreadable"
 		}

@@ -131,13 +131,6 @@ type SpawnSubmitter interface {
 // operation by that id and answers a replay with the operation it already
 // holds, so the submit may be sent again (docs/hub-uninterrupted-calls.md).
 func (c *hubHTTP) Submit(ctx context.Context, request Submission) (Accepted, error) {
-	if err := c.checkSpawnFeatures(ctx, request); err != nil {
-		return Accepted{}, err
-	}
-	return c.postSpawn(ctx, request)
-}
-
-func (c *hubHTTP) checkSpawnFeatures(ctx context.Context, request Submission) error {
 	// A hub that predates a feature would drop the field and run the request
 	// without it, so the submitter asks for the feature first.
 	var needs []struct{ feature, flag string }
@@ -165,27 +158,23 @@ func (c *hubHTTP) checkSpawnFeatures(ctx context.Context, request Submission) er
 	if len(needs) != 0 {
 		status, raw, err := c.doIdempotent(ctx, http.MethodGet, "/v1/spawns/features", nil, 5*time.Second)
 		if err != nil {
-			return fail(exitConfig, "unable to verify hub support for %s: %v", needs[0].flag, err)
+			return Accepted{}, fail(exitConfig, "unable to verify hub support for %s: %v", needs[0].flag, err)
 		}
 		if status != http.StatusOK {
-			return fail(exitConfig, "unable to verify hub support for %s (HTTP %d)", needs[0].flag, status)
+			return Accepted{}, fail(exitConfig, "unable to verify hub support for %s (HTTP %d)", needs[0].flag, status)
 		}
 		var features struct {
 			Features []string `json:"features"`
 		}
 		if json.Unmarshal(raw, &features) != nil {
-			return fail(exitConfig, "hub returned an unreadable spawn feature response")
+			return Accepted{}, fail(exitConfig, "hub returned an unreadable spawn feature response")
 		}
 		for _, need := range needs {
 			if !slices.Contains(features.Features, need.feature) {
-				return fail(exitUsage, "hub does not support %s; upgrade the hub before submitting", need.flag)
+				return Accepted{}, fail(exitUsage, "hub does not support %s; upgrade the hub before submitting", need.flag)
 			}
 		}
 	}
-	return nil
-}
-
-func (c *hubHTTP) postSpawn(ctx context.Context, request Submission) (Accepted, error) {
 	status, raw, err := c.doIdempotent(ctx, http.MethodPost, "/v1/spawns", request, 15*time.Second)
 	if err != nil {
 		return Accepted{}, err
@@ -260,17 +249,7 @@ func (a *App) SubmitSpawn(ctx context.Context, s Spawn) error {
 		return err
 	}
 	a.recordSplitReason(ctx, s, request.RequestID, split)
-	send := submitter.Submit
-	if c, ok := submitter.(*hubHTTP); ok {
-		if err := c.checkSpawnFeatures(ctx, request); err != nil {
-			return err
-		}
-		send = c.postSpawn
-	}
-	if err := refreshSubmission(filepath.Join(a.Jobs, s.Job), request); err != nil {
-		return fail(exitStateConflict, "cannot refresh submission for %s: %v", s.Job, err)
-	}
-	accepted, err := send(ctx, request)
+	accepted, err := submitter.Submit(ctx, request)
 	if err != nil {
 		return fail(ErrorCode(err), "spawn response is uncertain or refused; replay this same command and receipt request=%s: %v", request.RequestID, err)
 	}
@@ -688,12 +667,6 @@ func (r SpawnStatusRecord) line() string {
 	return line
 }
 
-// A missing operation may have aged out of hub retention. Preserve the
-// status command's exit code and message for callers.
-type spawnNotFoundError struct{ *ExitError }
-
-func (e *spawnNotFoundError) Unwrap() error { return e.ExitError }
-
 // ReadSpawnStatus reads a hub spawn operation once (GET /v1/spawns/<id>) and
 // returns its state and the fields a caller reports. An id that is not a
 // plain id, a transport failure, a non-200 answer or a body with no status is
@@ -726,11 +699,7 @@ func (c *hubHTTP) ReadSpawnStatus(ctx context.Context, id string) (SpawnStatusRe
 		} `json:"result"`
 	}
 	if status != http.StatusOK || json.Unmarshal(raw, &answer) != nil || answer.Status == "" {
-		unreadable := &ExitError{exitStateConflict, fmt.Sprintf("spawn status unreadable; inspect operation %s", id)}
-		if status == http.StatusNotFound && classify(status, raw).Code == "not_found" {
-			return SpawnStatusRecord{}, &spawnNotFoundError{unreadable}
-		}
-		return SpawnStatusRecord{}, unreadable
+		return SpawnStatusRecord{}, fail(exitStateConflict, "spawn status unreadable; inspect operation %s", id)
 	}
 	return SpawnStatusRecord{
 		Request:           firstNonempty(answer.Request, id),

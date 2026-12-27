@@ -513,26 +513,11 @@ that exists and is not terminal always refuses, also for `not-a-job`,
 
 hk holds no record of a spawn that has not started. When it holds none and the
 folder has a `submission.json` that names a request, the hub's operation must
-have ended without landing, or have the pane up (`succeeded`, `landed`).
-Disposal counts `retryable` as ended only after the hub's `expires_at` has
-passed. A missing or unreadable expiry keeps it pending. In any other
-state, one added later included, the folder is kept (`spawn-pending`), and
+have ended without landing, or have the pane up (`succeeded`, `landed`); in any
+other state, one added later included, the folder is kept (`spawn-pending`), and
 so is one whose state cannot be read (`spawn-status-unreadable`). This holds
-however the folder is judged. The hub drops ended operations after 30 days.
-Disposal accepts a hub `404 not_found` only when the modification time of
-`submission.json` is more than 31 days old and later than the Unix epoch.
-The TTL pass still keeps the folder on a missing operation.
-
-After any feature checks and before submitting, including on replay, the
-submitter rewrites `submission.json` with the saved request ID and payload.
-It checks that the same file still occupies the job path before sending.
-The new modification time restarts the folder's age check and the 31-day
-wait for a missing operation, even if the response is lost. A replay can
-run while the local spawn holds the operation lock. If the folder moves
-during the refresh, the submitter stops before sending. If it moves just
-afterwards, disposal sees the inventory change and keeps the folder.
-
-A `submission.json` that is there but cannot be read
+however the folder is judged; the TTL pass keeps a submitted folder with no
+record as `hk-missing`. A `submission.json` that is there but cannot be read
 (not JSON, over 16 MiB, not a regular file) may name such a spawn, so it answers
 `spawn-status-unreadable` too: without an hk record that folder is not disposed
 of.

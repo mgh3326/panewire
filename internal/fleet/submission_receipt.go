@@ -4,58 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
-	"syscall"
 
 	"github.com/mgh3326/panewire/internal/durable"
 )
-
-// refreshSubmission dates the saved request on every send, including a
-// replay whose response may be lost. Write first, then check the live path
-// before POST: expiry sees a newer inventory if it renames after the check,
-// and a write through a root already renamed cannot authorize a send.
-func refreshSubmission(dir string, request Submission) error {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	directory, err := os.Lstat(dir)
-	if err != nil || !directory.IsDir() {
-		return errors.New("submission directory moved before refresh")
-	}
-	const name = "submission.json"
-	// Disposal may have won and another submission recreated the directory
-	// since saveSubmission. Never overwrite its different request key.
-	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-		return errors.New("unsafe submission receipt")
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
-	var saved Submission
-	if err != nil || len(raw) > 1<<20 || json.Unmarshal(raw, &saved) != nil || saved.RequestID != request.RequestID {
-		return errors.New("submission receipt changed before sending")
-	}
-	if err = durable.ReplaceFileAtomicallyInRootSynced(root, name, raw, 0600); err != nil {
-		return err
-	}
-	written, err := root.Lstat(name)
-	if err != nil {
-		return err
-	}
-	current, err := os.Lstat(filepath.Join(dir, name))
-	if err != nil || !written.Mode().IsRegular() || !os.SameFile(written, current) {
-		return errors.New("submission receipt moved before sending")
-	}
-	return nil
-}
 
 // Save before sending. A response can be lost after the hub commits; rerunning
 // the same command must replay the same key and exact payload, not launch again.
