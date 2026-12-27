@@ -330,8 +330,8 @@ replaced is a candidate whatever its state (see Replaced jobs).
 
 A pane is the job's own when herdr's row with the recorded pane id proves it
 (operator decision 265). When `job.spawned` recorded a harness session id, that
-row's `agent_session.value` normally has to match. Claude's “Copy to
-&lt;account&gt; and continue” gives the same pane a new conversation id. Only the
+row's `agent_session.value` normally has to match. Copying a Claude conversation
+to another account gives the same pane a new conversation id. Only the
 ended-job sweep close and its stale alarm accept this change. A different id
 keeps the pane as `reason=session_mismatch` unless all these checks pass.
 
@@ -568,10 +568,9 @@ if the pass's earlier listing proved ownership. The same limits apply to the
 count. Work may begin after the final listing, and a server restart can reuse
 the sequence for the same session id, pane, name and tab.
 
-The `idle`/`done` rule is read on the row carrying the job's pane id, and it is the only extra test the count
-applies: the grace's name/tab match (`paneSweepMatches`) is not, because the
-close past the deadline does not consult it, so a row whose tab or name drifted
-while the proof still owns it counts when its close failed. Per-reason counts in
+The count also checks `idle` or `done` on the row carrying the job's pane id.
+When the recorded session matches, the deadline close can still prove a
+renamed or moved pane, so its failed close counts too. Per-reason counts in
 `panewire_panes.prom` still name those refusals; they are the diagnostic gauge,
 not the alarm. The count also requires the candidate's own close deadline to
 have passed — the pass's age (an hour locally, or the hub's `--pane-sweep-age`,

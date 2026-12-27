@@ -96,6 +96,50 @@ func TestPaneSweepContinuedSessionRefusals(t *testing.T) {
 	}
 }
 
+// A replacement spawn can still match the row exactly. Changing just
+// one binding must not carry the previous observation across the spawn.
+func TestPaneSweepContinuedSessionBinding(t *testing.T) {
+	for _, field := range []string{"pane", "name", "tab"} {
+		t.Run(field, func(t *testing.T) {
+			f := continuedSessionFixture(t)
+			pane, name, tab := "p-j", "agent-j", "t-p-j"
+			switch field {
+			case "pane":
+				pane = "p-new"
+				delete(f.status, "p-j")
+				f.status[pane] = "idle"
+				f.seq[pane], f.cwds[pane], f.sessions[pane] = 5, "/work/j", `{"value":"copy"}`
+			case "name":
+				name = "new-name"
+			case "tab":
+				tab = "new-tab"
+			}
+			f.names[pane] = name
+			base := f.runner.Do
+			f.runner.Do = func(c Command) Result {
+				r := base(c)
+				if c.Name == "herdr" && strings.Join(c.Args, " ") == "agent list" {
+					r.Out = strings.ReplaceAll(r.Out, "t-"+pane, tab)
+				}
+				return r
+			}
+			putEvent(t, f.a, "j", "job.spawned", map[string]any{
+				"pane_id": pane, "tab_id": tab, "label": name, "cwd": "/work/j",
+				"harness_session": map[string]any{"kind": "claude", "id": "original"},
+			})
+			f.at(60)
+			f.at(119)
+			if len(f.closed()) != 0 || !f.infoHas("reason=session_mismatch") {
+				t.Fatalf("borrowed an hour after changing %s: %v", field, f.info)
+			}
+			f.at(120)
+			if len(f.closed()) != 1 {
+				t.Fatalf("still open after a new hour: %v", f.info)
+			}
+		})
+	}
+}
+
 func TestEndedSweepContinuedSessionStale(t *testing.T) {
 	f := continuedSessionFixture(t)
 	putEvent(t, f.a, "j", "job.completed", map[string]any{})
@@ -114,6 +158,15 @@ func TestEndedSweepContinuedSessionStale(t *testing.T) {
 	f.cwds["p-j"] = "/other"
 	f.endedSweep(1502, time.Hour)
 	if f.sweeper.staleOpen != 0 {
+		t.Fatalf("stale=%d", f.sweeper.staleOpen)
+	}
+	// The pass's listing still proves ownership when the locked check refuses.
+	f.cwds["p-j"] = "/work/j"
+	f.endedSweep(1503, time.Hour)
+	f.onPaneRead(func() { f.seq["p-j"] = 7 })
+	f.info = nil
+	f.endedSweep(1563, time.Hour)
+	if f.sweeper.staleOpen != 0 || !f.infoHas("reason=session_mismatch") {
 		t.Fatalf("stale=%d", f.sweeper.staleOpen)
 	}
 }
