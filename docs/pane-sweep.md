@@ -161,8 +161,13 @@ same agent name, so both rows that close need it.
   window starts at the attempt's claim, and a pane that an earlier attempt's
   `job.spawned` named does not hold this one.
 - A close needs the same proof on two reads across the sweep's settle (2 s), and
-  saves the pane's screen first, as the ended-job close does. A failed save or
-  close keeps the job for the next pass.
+  saves the pane's screen first. Only a failed spawn with a listed shell and
+  no agent can close without a screen. Its `herdr pane read` must fail with
+  `pane_not_found` and `herdr pane get` must return that pane with a non-empty
+  `restore_error`. The close logs `screen=unavailable reason=restore_error`.
+  Both list reads must still agree on the shell alone in its own tab.
+  Other read or save errors keep the job as `screen_save_failed`. A failed
+  close keeps it as `close_failed`, even on `pane_not_found` while listed.
 - Once herdr answers the close, the pass writes `job.failed_spawn_closed` with
   the pane. With that record, a later pass ends the job once the pane is in
   neither list, whatever else still carries the label, and does not wait another
