@@ -150,17 +150,22 @@ func (a *App) continuedSessionFree(j Job, row continuedRow) bool {
 func continuedClaimTime(j Job) time.Time {
 	events := sequenceGroups(j.Events)
 	for i, ev := range slices.Backward(events) {
-		if ev.Kind != "job.spawned" {
-			continue
-		}
-		if str(ev.Payload, "adopted_from") == "" {
-			return ev.when
-		}
-		sent, ended := pendingBriefSent(events[:i])
-		if !ended || !reflect.DeepEqual(adoptedBriefPayload(sent.Payload), ev.Payload) {
+		switch ev.Kind {
+		case "job.claim", "job.claimed", "job.reclaim", "job.duplicate_override", "job.placement",
+			eventPaneOpened, eventBriefSubmitting, eventBriefSent:
+			// A new attempt can own the pane before publishing its spawn.
+			// Even verified cleanup cannot restore the previous receipt.
 			return time.Time{}
+		case "job.spawned":
+			if str(ev.Payload, "adopted_from") == "" {
+				return ev.when
+			}
+			sent, ended := pendingBriefSent(events[:i])
+			if !ended || !reflect.DeepEqual(adoptedBriefPayload(sent.Payload), ev.Payload) {
+				return time.Time{}
+			}
+			return eventTime(sent.CreatedAt, sent.TS)
 		}
-		return eventTime(sent.CreatedAt, sent.TS)
 	}
 	return time.Time{}
 }

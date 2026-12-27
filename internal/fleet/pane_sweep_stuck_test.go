@@ -893,6 +893,32 @@ func TestEndedSweepContinuedSessionEndContention(t *testing.T) {
 	}
 }
 
+func TestEndedSweepContinuedSessionLaterAttempt(t *testing.T) {
+	for _, attempt := range []string{"duplicate delivery", "reclaim only"} {
+		t.Run(attempt, func(t *testing.T) {
+			f := continuedSessionFixture(t)
+			// Append after the published spawn but backdate the attempt to
+			// exercise ledger order even when the host clock steps back.
+			f.now = f.now.Add(-time.Minute)
+			if attempt == "reclaim only" {
+				putEvent(t, f.a, "j", "job.reclaim", map[string]any{
+					"task_id": "42", "owner_lane": "owner", "role": "implementer",
+				})
+			} else {
+				putEvent(t, f.a, "j", "job.completed", map[string]any{})
+				putEvent(t, f.a, "j", "job.duplicate_override", map[string]any{"label": "agent-j"})
+				opened := map[string]any{"pane_id": "p-j", "tab_id": "t-p-j", "label": "agent-j", "cwd": "/work/j"}
+				putEvent(t, f.a, "j", eventPaneOpened, opened)
+				opened["harness_session"] = map[string]any{"kind": "claude", "id": "copy"}
+				putEvent(t, f.a, "j", eventBriefSent, opened)
+				putEvent(t, f.a, "j", "job.cleanup_pending", map[string]any{"pane_id": "p-j"})
+			}
+			f.endedSweep(1, time.Hour)
+			checkContinuedCollection(t, f, false, false)
+		})
+	}
+}
+
 func TestEndedSweepContinuedSessionNeighborClaims(t *testing.T) {
 	type record struct {
 		kind string

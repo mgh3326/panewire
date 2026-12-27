@@ -348,6 +348,12 @@ keeps the pane as `reason=session_mismatch` unless all these checks pass.
   The node's herdr session must also match any nonempty `herdr_session` on
   the receipt. The row's cwd and harness kind must be present and match the
   current `job.spawned` receipt's `cwd` and `harness_session.kind`.
+- If `job.claim`, `job.claimed`, `job.reclaim`,
+  `job.duplicate_override`, `job.placement`, `job.pane_opened`,
+  `job.brief_submitting` or `job.brief_sent` follows this job's latest
+  `job.spawned` in ledger order, the sweep keeps the pane as
+  `session_mismatch` and excludes it from the stale count even after
+  `job.spawn_retryable`.
 - The sweep reads every other job's events in ledger sequence order.
   Placement-only and taskless jobs can have readable histories. A directory
   without `events/` is skipped. An empty or unreadable ledger, a failed owner
