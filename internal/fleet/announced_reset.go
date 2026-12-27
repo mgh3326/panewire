@@ -84,6 +84,20 @@ type AnnouncedResetRef struct {
 	Window  string
 	LinePct float64
 	Pace    string
+	// OverPct is an over-line window's projection at At, at least 100.
+	OverPct float64
+}
+
+// overProjection is where the use since the entry was set leads by the
+// announced time, at least 100. It keeps an over-line pool comparable with
+// another pool that is also on pace to run out. As in projectAtReset, the
+// first twentieth of the span is too short to extrapolate.
+func (e AnnouncedResetEntry) overProjection(base, used float64, now time.Time) float64 {
+	fraction := float64(now.Sub(e.SetAt)) / float64(e.At.Sub(e.SetAt))
+	if !e.At.After(e.SetAt) || fraction < 0.05 || fraction >= 1 {
+		return 100
+	}
+	return max(100, base+(used-base)/fraction)
 }
 
 // line is the share available by now on a straight path to the default cutoff.
@@ -103,11 +117,11 @@ func (e AnnouncedResetEntry) ref(key string, windows []ViewWindow, now time.Time
 	base := e.Baselines[key]
 	current, _, _ := longestViewWindow(windows)
 	line := e.line(base.UsedPct, now)
-	pace := "under"
+	ref := &AnnouncedResetRef{ID: e.ID, At: e.At, Window: base.Window, LinePct: math.Round(line*10) / 10, Pace: "under"}
 	if current.UsedPct > line {
-		pace = "over"
+		ref.Pace, ref.OverPct = "over", e.overProjection(base.UsedPct, current.UsedPct, now)
 	}
-	return &AnnouncedResetRef{ID: e.ID, At: e.At, Window: base.Window, LinePct: math.Round(line*10) / 10, Pace: pace}
+	return ref
 }
 
 func (r *AnnouncedResetRef) under() bool {

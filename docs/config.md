@@ -1621,8 +1621,10 @@ no longer the recorded one.
 While it stands, ranking treats each window of a day or more that resets after
 `--at` as resetting at `--at`, at least 1h from now. The recorded longest window
 has a line from its used share at set time to 99% at `--at` (or its starting
-share if higher). Above the line it projects to 100%, ranks behind credit with
-a balance and stays a candidate. On or below the line it projects to its used
+share if higher). Above the line it projects to where its use since set time
+leads by `--at`, at least 100%. So it ranks behind credit with a balance, is
+ordered among the ranked pools by its overrun per hour to `--at`, and stays a
+candidate. On or below the line it projects to its used
 share and ranks as waste. Within the waste horizon a paid pool then counts as
 at waste risk even below `waste_risk.min_unused_pct` left, and skips
 `projected_exhaust`. If that window is the shortest it fits the job. Other

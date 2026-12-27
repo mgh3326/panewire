@@ -433,7 +433,7 @@ func pct(v *float64) float64 {
 // announced is a reset the provider announced that stands for this account
 // (standingAnnouncedReset). A window of a day or more that ends after it is
 // ranked as ending then, at least an hour from now. Only the recorded longest
-// window projects to 100 when over its line. All readings stay as measured.
+// window, when over its line, projects to where its use leads by then (at least 100). All readings stay as measured.
 func rankedPoolView(buckets []accountBucket, now time.Time, rankScope, group string, announced ...*AnnouncedResetRef) *PoolView {
 	inView := func(b accountBucket) bool { return b.Scope == rankScope && (group == "" || b.Model == group) }
 	var rankLen time.Duration
@@ -489,7 +489,7 @@ func rankedPoolView(buckets []accountBucket, now time.Time, rankScope, group str
 		if early {
 			used := *b.UsedPct
 			if baseline && v.Announced.Pace == "over" {
-				used = 100
+				used = v.Announced.OverPct
 			}
 			x = &used
 		}
