@@ -465,7 +465,16 @@ type placementMetrics struct {
 	swapIn      map[string]float64 // macOS page-ins
 	swapInLinux map[string]float64
 	load1       map[string]float64 // load1 per core, 3m average
-	throttled   map[string]bool
+	speed       map[string]float64 // lowest CPU speed limit ratio of 5m
+}
+
+// speedRatio is the machine's CPU speed limit ratio, at most 1. A host without
+// the reading counts as running at full speed.
+func (m placementMetrics) speedRatio(machine string) float64 {
+	if ratio, ok := m.speed[machine]; ok {
+		return math.Min(ratio, 1)
+	}
+	return 1
 }
 
 // signals assembles one machine's measurements; absent ones stay nil.
@@ -707,7 +716,9 @@ func (h *HubServer) placementCandidates(policy PlacementPolicy, metrics placemen
 		if _, fresh := metrics.cpu1m[machine]; !fresh {
 			metricsKnown = false
 		}
-		throttled := metrics.throttled[machine]
+		k := policy.scoreK()
+		speed := metrics.speedRatio(machine)
+		throttled := speed < k.speedFloor
 		reasons := make([]string, 0, 5)
 		if !connected {
 			reasons = append(reasons, "disconnected")
@@ -772,10 +783,9 @@ func (h *HubServer) placementCandidates(policy PlacementPolicy, metrics placemen
 			signals.MemAvailable = &fallback
 		}
 		recordNodeLiveSignals(&signals, record, memory, now)
-		k := policy.scoreK()
 		terms := k.terms(signals, jobs)
 		signals.Terms, signals.LiveJobs = &terms, jobs
-		signals.Free, signals.Power, signals.BridgedJobs = terms.Free(), policy.power(machine), bridged
+		signals.Free, signals.Power, signals.BridgedJobs = terms.Free(), k.effectivePower(policy.power(machine), speed), bridged
 		signals.BelowFreeFloor = signals.Free < k.freeFloor
 		score := k.scoreBase(signals.Free, bridged, signals.Power)
 		if !connected {
@@ -951,8 +961,8 @@ func placementUsable(candidate PlacementCandidate, policy PlacementPolicy, sourc
 	}
 	// Load ranks candidates and never makes a host unusable; the load ceiling
 	// (placement_score.go) leaves one out of a decision only while another
-	// usable host is at or under it. Thermal throttling is a hardware state,
-	// not load, and still makes a host unusable.
+	// usable host is at or under it. A CPU speed limit under speed_floor is a
+	// hardware state, not load, and still makes a host unusable.
 	if source == "prometheus" && candidate.Throttled {
 		return false
 	}
@@ -986,11 +996,7 @@ func (h *HubServer) fetchPlacementMetrics(ctx context.Context) (placementMetrics
 	if err := errors.Join(errs...); err != nil {
 		return placementMetrics{}, err
 	}
-	throttled := make(map[string]bool, len(values[1]))
-	for machine, value := range values[1] {
-		throttled[machine] = value < 1
-	}
-	return placementMetrics{load: values[0], throttled: throttled, cpu1m: values[2], memAvail: values[3], swapIn: values[4], swapInLinux: values[5], load1: values[6]}, nil
+	return placementMetrics{load: values[0], speed: values[1], cpu1m: values[2], memAvail: values[3], swapIn: values[4], swapInLinux: values[5], load1: values[6]}, nil
 }
 
 func prometheusVector(ctx context.Context, client *http.Client, rawURL, query, bearer, user, pass string) (map[string]float64, error) {
