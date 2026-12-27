@@ -2163,7 +2163,10 @@ func (a *App) savePaneScreen(ctx context.Context, j Job, task string) ([]string,
 	if err := check(r, "pane screen"); err != nil {
 		return nil, err
 	}
-	screen := []byte(r.Out)
+	return a.storePaneScreen(ctx, j, task, []byte(r.Out))
+}
+
+func (a *App) storePaneScreen(ctx context.Context, j Job, task string, screen []byte) ([]string, error) {
 	local := "job dir " + filepath.Join(a.Jobs, j.ID, PaneScreenFile)
 	if paneSweepReplaced(j) {
 		// The task is the successor's, and a replaced close leaves hk's task

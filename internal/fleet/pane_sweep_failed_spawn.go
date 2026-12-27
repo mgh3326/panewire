@@ -2,11 +2,14 @@ package fleet
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/herdrpanes"
 )
 
 // The node's end of a failed spawn (hk 10039). A spawn that fails after its
@@ -147,8 +150,9 @@ const (
 // recorded pane, so that two reads across the settle agree only when nothing of
 // it changed, whatever the verdict.
 type failedSpawnRead struct {
-	verdict failedSpawnVerdict
-	proof   string
+	verdict  failedSpawnVerdict
+	proof    string
+	hasAgent bool
 }
 
 // readFailedSpawn judges f by the agent, pane and tab lists of a's herdr
@@ -166,7 +170,8 @@ func (a *App) readFailedSpawn(ctx context.Context, f failedSpawn) (failedSpawnRe
 	if err != nil {
 		return failedSpawnRead{}, err
 	}
-	return failedSpawnRead{verdict: judgeFailedSpawn(f, agents, panes, tabs), proof: f.observed(agents, panes, tabs)}, nil
+	_, hasAgent := paneAgentRow(agents, f.pane)
+	return failedSpawnRead{verdict: judgeFailedSpawn(f, agents, panes, tabs), proof: f.observed(agents, panes, tabs), hasAgent: hasAgent}, nil
 }
 
 // observed is every row of the recorded pane in the lists: its agent rows, its
@@ -312,6 +317,33 @@ func failedSpawnEndRecorded(rec map[string]any) bool {
 	return str(rec, "state") == "lost" && str(rec, "end_reason") == SweepFailedSpawn
 }
 
+// A shell left by a failed restore can still be listed without a screen.
+// Only a failed read can take this exception, never a failed upload or write.
+func (a *App) failedSpawnScreen(ctx context.Context, f failedSpawn, first failedSpawnRead) (missing bool, err error) {
+	read := a.call(ctx, "herdr", "pane", "read", f.pane)
+	if err := check(read, "pane screen"); err != nil {
+		if first.hasAgent || (herdrpanes.ErrorCode([]byte(read.Out)) != "pane_not_found" && herdrpanes.ErrorCode([]byte(read.Err)) != "pane_not_found") {
+			return false, err
+		}
+		get := a.call(ctx, "herdr", "pane", "get", f.pane)
+		var answer struct {
+			Result struct {
+				Pane struct {
+					ID           string `json:"pane_id"`
+					RestoreError string `json:"restore_error"`
+				} `json:"pane"`
+			} `json:"result"`
+		}
+		if get.Code != 0 || json.Unmarshal([]byte(get.Out), &answer) != nil ||
+			answer.Result.Pane.ID != f.pane || strings.TrimSpace(answer.Result.Pane.RestoreError) == "" {
+			return false, err
+		}
+		return true, nil
+	}
+	_, err = a.storePaneScreen(ctx, f.job, f.job.Task, []byte(read.Out))
+	return false, err
+}
+
 // endFailedSpawn ends one failed spawn: the pane close when the lists prove the
 // pane the job's own, then the hk record, the final job.lost, the lease release
 // and the reap, hk first as endAbandonedJob does. It reports whether it closed
@@ -338,6 +370,7 @@ func (s *TaskPaneSweeper) endFailedSpawn(ctx context.Context, a *App, f failedSp
 	// A job with no recorded pane has no pane to ask a question.
 	asked := func() bool { return f.pane != "" && !noOpenAttemptQuestion(a, id, f.pane, f.claimed, now) }
 	var first failedSpawnRead
+	var noScreen bool
 	if !decided {
 		if asked() {
 			return false, "open_question"
@@ -350,7 +383,7 @@ func (s *TaskPaneSweeper) endFailedSpawn(ctx context.Context, a *App, f failedSp
 			return false, "pane_in_use"
 		case failedSpawnClose:
 			// The screen is saved and the settle waited outside every lock.
-			if _, err := herdr.savePaneScreen(ctx, f.job, f.job.Task); err != nil {
+			if noScreen, err = herdr.failedSpawnScreen(ctx, f, first); err != nil {
 				return false, "screen_save_failed"
 			}
 			if err := a.Sleep(ctx, FailedSpawnCloseSettle); err != nil {
@@ -417,6 +450,9 @@ func (s *TaskPaneSweeper) endFailedSpawn(ctx context.Context, a *App, f failedSp
 					return false, "close_failed"
 				}
 				closed = true
+				if noScreen {
+					s.info("failed spawn closed", "job", id, "pane", f.pane, "screen", "unavailable", "reason", "restore_error")
+				}
 				if !f.paneClosed {
 					// The close happened, so a canceled pass still records it. A
 					// record that is not written only leaves a retry to the

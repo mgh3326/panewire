@@ -175,11 +175,11 @@ func PaneGet(ctx context.Context, run Runner, pane string) (bool, error) {
 // paneNotFound reports whether a failed herdr call's error object (on stdout or
 // in the captured stderr of an exec error) carries the pane_not_found code.
 func paneNotFound(out []byte, err error) bool {
-	if errorCode(out) == "pane_not_found" {
+	if ErrorCode(out) == "pane_not_found" {
 		return true
 	}
 	var exitErr *exec.ExitError
-	return errors.As(err, &exitErr) && errorCode(exitErr.Stderr) == "pane_not_found"
+	return errors.As(err, &exitErr) && ErrorCode(exitErr.Stderr) == "pane_not_found"
 }
 
 // SessionNotFound reports whether a failed herdr call's error object (on stdout or
@@ -189,18 +189,18 @@ func paneNotFound(out []byte, err error) bool {
 // attach <name>` to start or attach it") does not prove absence: the session
 // is stopped, not gone, and attaching it restores its panes (hk 6214).
 func SessionNotFound(out []byte, err error) bool {
-	if errorCode(out) == "session_not_found" {
+	if ErrorCode(out) == "session_not_found" {
 		return true
 	}
 	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && errorCode(exitErr.Stderr) == "session_not_found" {
+	if errors.As(err, &exitErr) && ErrorCode(exitErr.Stderr) == "session_not_found" {
 		return true
 	}
 	return err != nil && strings.Contains(err.Error(), "session_not_found")
 }
 
-// errorCode returns the code of the error object in a herdr answer, or "".
-func errorCode(answer []byte) string {
+// ErrorCode reads the structured herdr error code from one output stream.
+func ErrorCode(answer []byte) string {
 	if !bytes.Contains(answer, []byte(`"error"`)) {
 		return ""
 	}
