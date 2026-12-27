@@ -150,6 +150,7 @@ func TestPaneSweepContinuedSessionFreshInterruption(t *testing.T) {
 		{"blocked", 2},
 		{"missing", 1},
 		{"renamed", 2},
+		{"nameless", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := continuedSessionFixture(t)
@@ -164,6 +165,8 @@ func TestPaneSweepContinuedSessionFreshInterruption(t *testing.T) {
 						switch tc.name {
 						case "missing":
 							return herdrList(t, "agents", []Agent{})
+						case "nameless":
+							f.names["p-j"] = ""
 						case "renamed":
 							f.names["p-j"] = "different"
 						default:
@@ -203,5 +206,62 @@ func TestEndedSweepContinuedSessionKeep(t *testing.T) {
 	}
 	if closes := f.endedSweep(1501, time.Hour); len(closes) != 1 || f.reaped("k") == nil {
 		t.Fatalf("closes=%v info=%v", closes, f.info)
+	}
+}
+
+func TestPaneSweepContinuedSessionBackdatedRespawn(t *testing.T) {
+	f := newPaneSweepFixture(t)
+	f.now = f.now.Add(time.Hour)
+	f.job("j", "implementer", "42", map[string]any{"pane_id": "p-old"})
+	f.now = f.now.Add(-time.Hour)
+	putEvent(t, f.a, "j", "job.spawned", map[string]any{
+		"pane_id": "p-j", "tab_id": "t-p-j", "label": "agent-j", "cwd": "/work/j",
+		"harness_session": map[string]any{"kind": "claude", "id": "original"},
+	})
+	f.now = f.now.Add(30 * time.Minute)
+	putEvent(t, f.a, "other", "job.spawned", map[string]any{"pane_id": "p-j"})
+	putEvent(t, f.a, "other", "job.spawned", map[string]any{"pane_id": "p-other"})
+	f.tasks["42"] = "merged"
+	f.cwds["p-j"], f.sessions["p-j"] = "/work/j", `{"value":"copy"}`
+	f.onPaneRead(func() { t.Fatal("read a pane claimed after the backdated respawn") })
+	f.at(120)
+	f.at(180)
+	if len(f.closed()) != 0 || !f.infoHas("reason=session_mismatch") {
+		t.Fatalf("info=%v", f.info)
+	}
+}
+
+func TestPaneSweepContinuedSessionKeptImplementer(t *testing.T) {
+	f := newPaneSweepFixture(t)
+	pane := f.job("k", "implementer", "42", map[string]any{
+		"keep": true, "cwd": "/work/k", "harness_session": map[string]any{"kind": "claude", "id": "original"},
+	})
+	f.cwds[pane], f.sessions[pane] = "/work/k", `{"value":"copy"}`
+	f.tasks["42"] = "merged"
+	f.at(0)
+	f.at(1439)
+	f.at(1440)
+	f.at(1499)
+	if len(f.closed()) != 0 || !f.infoHas("reason=session_mismatch") {
+		t.Fatalf("early close: %v", f.info)
+	}
+	f.at(1500)
+	if len(f.closed()) != 1 || f.reaped("k") == nil {
+		t.Fatalf("closed=%v info=%v", f.closed(), f.info)
+	}
+}
+
+func TestPaneSweepContinuedSessionNamelessPass(t *testing.T) {
+	f := continuedSessionFixture(t)
+	f.names["p-j"] = ""
+	f.at(59)
+	f.names["p-j"] = "agent-j"
+	f.at(60)
+	if len(f.closed()) != 0 {
+		t.Fatalf("closed on previous idle hour: %v", f.info)
+	}
+	f.at(120)
+	if len(f.closed()) != 1 {
+		t.Fatalf("closed=%v info=%v", f.closed(), f.info)
 	}
 }

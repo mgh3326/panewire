@@ -530,7 +530,7 @@ type TaskPaneSweeper struct {
 	// staleOpen is the count the pass is reporting, for its log line.
 	staleOpen int
 
-	idleSince map[string]time.Time
+	idleSince map[string]paneIdlePeriod
 	// reviveIdle maps a completed job to its completion time once its pane was
 	// seen not working after that completion: the armed state a busy pane needs
 	// before the job is revived (completed_revive.go, hk 5799).
@@ -773,24 +773,17 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	// A spawn that failed after its pane opened has no other ender
 	// (pane_sweep_failed_spawn.go, hk 10039).
 	swept = append(swept, s.endFailedSpawns(ctx, a, failed, now)...)
-	if s.idleSince == nil {
-		s.idleSince = map[string]time.Time{}
-	}
+	// Carry forward only observations eligible on this pass. Kept
+	// implementers enter the candidate list to date their task end, but
+	// their idle hour may start only after the day deadline below.
+	previousIdle := s.idleSince
+	s.idleSince = make(map[string]paneIdlePeriod, len(candidates))
 	live := map[string]bool{}
 	for _, j := range candidates {
 		key := paneSweepKey(j)
 		live[key] = true
-		if !s.idle(j, agents) {
-			delete(s.idleSince, key)
-			continue
-		}
-		if _, seen := s.idleSince[key]; !seen {
-			s.idleSince[key] = now
-		}
-	}
-	for key := range s.idleSince {
-		if !live[key] {
-			delete(s.idleSince, key)
+		if !j.Keep {
+			s.observeIdle(j, agents, previousIdle[key], now)
 		}
 	}
 	for key := range s.endedSince {
@@ -872,15 +865,6 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			end = paneSweepJobEnd(j, status.State)
 		}
 		key := paneSweepKey(j)
-		since, idle := s.idleSince[key]
-		graceSince := since
-		if end.byJob && paneSweepTaskRole(j) {
-			if _, stopped := announcedQuotaStop(j); stopped {
-				if announcedAt := announcedQuotaStopEventTime(j, now); announcedAt.After(graceSince) {
-					graceSince = announcedAt
-				}
-			}
-		}
 		// Past the deadline the pane closes whatever it shows; before it, an
 		// idle pane may still close once its grace ran. A --keep pane has only
 		// the day deadline (decision 268), never the idle early close.
@@ -893,8 +877,20 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			endAt = s.paneSweepEndAt(j, now)
 		}
 		due := now.Sub(endAt) >= deadline
-		if j.Keep && !due {
-			continue
+		if j.Keep {
+			if !due {
+				continue
+			}
+			s.observeIdle(j, agents, previousIdle[key], now)
+		}
+		period, idle := s.idleSince[key]
+		graceSince := period.since
+		if end.byJob && paneSweepTaskRole(j) {
+			if _, stopped := announcedQuotaStop(j); stopped {
+				if announcedAt := announcedQuotaStopEventTime(j, now); announcedAt.After(graceSince) {
+					graceSince = announcedAt
+				}
+			}
 		}
 		switch {
 		case replaced:
@@ -1489,15 +1485,29 @@ func paneSweepRootJob(rec map[string]any) bool {
 	return rec != nil && str(rec, "harness") != ""
 }
 
-// idle reports that the job's pane is listed under the job's own name and is
-// not working. A missing pane, a renamed one or an unreadable status is not.
-func (s *TaskPaneSweeper) idle(j Job, agents []Agent) bool {
-	for _, ag := range agents {
-		if ag.Pane == j.Pane {
-			return paneSweepMatches(j, ag) && slices.Contains(paneSweepIdleStatus, ag.Status)
-		}
+// A nameless row in the recorded worktree counts toward ordinary grace.
+// Only uninterrupted observations of the exact label count toward proving
+// a continued session. Both clocks use the same idle status and tab check.
+type paneIdlePeriod struct {
+	since, namedSince time.Time
+}
+
+func (s *TaskPaneSweeper) observeIdle(j Job, agents []Agent, period paneIdlePeriod, now time.Time) {
+	key := paneSweepKey(j)
+	ag, found := paneAgentRow(agents, j.Pane)
+	if !found || !paneSweepMatches(j, ag) || !slices.Contains(paneSweepIdleStatus, ag.Status) {
+		delete(s.idleSince, key)
+		return
 	}
-	return false
+	if period.since.IsZero() {
+		period.since = now
+	}
+	if ag.Name != j.Label {
+		period.namedSince = time.Time{}
+	} else if period.namedSince.IsZero() {
+		period.namedSince = now
+	}
+	s.idleSince[key] = period
 }
 
 // paneSweepReadyToClose reports that a replaced job's pane may close now: its
@@ -1563,8 +1573,8 @@ func (s *TaskPaneSweeper) closeOwnershipProof(a *App, j Job, agents []Agent, now
 	if reason != "session_mismatch" {
 		return reason
 	}
-	since, seen := s.idleSince[paneSweepKey(j)]
-	if !seen || now.Sub(since) < time.Hour || j.Tab == "" {
+	since := s.idleSince[paneSweepKey(j)].namedSince
+	if since.IsZero() || now.Sub(since) < time.Hour || j.Tab == "" {
 		return reason
 	}
 	ag, ok := paneAgentRow(agents, j.Pane)
@@ -1587,7 +1597,16 @@ func (a *App) continuedSessionFree(j Job, session string) bool {
 	if err != nil {
 		return false
 	}
-	spawned := newestSpawnAt(j)
+	// Match foldJob's receipt even when the clock stepped backwards.
+	var spawned time.Time
+	for _, ev := range sequenceGroups(j.Events) {
+		if ev.Kind == "job.spawned" {
+			spawned = ev.when
+		}
+	}
+	if spawned.IsZero() {
+		return false
+	}
 	for _, entry := range entries {
 		id := entry.Name()
 		if !entry.IsDir() || !validID(id) || id == j.ID {
@@ -1684,10 +1703,13 @@ func paneSweepUnproven(reason string) paneSweepClose {
 
 // A locked observation can interrupt the same idle hour the pass started.
 // Both fresh listings must update the clock even when this close is refused.
-func (s *TaskPaneSweeper) freshCloseAgents(ctx context.Context, a *App, j Job) ([]Agent, error) {
+func (s *TaskPaneSweeper) freshCloseAgents(ctx context.Context, a *App, j Job, now time.Time) ([]Agent, error) {
 	agents, err := a.agents(ctx)
-	if err != nil || !s.idle(j, agents) {
-		delete(s.idleSince, paneSweepKey(j))
+	key := paneSweepKey(j)
+	if err != nil {
+		delete(s.idleSince, key)
+	} else if period, tracked := s.idleSince[key]; tracked {
+		s.observeIdle(j, agents, period, now)
 	}
 	return agents, err
 }
@@ -1727,7 +1749,7 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 		delete(s.endedSince, key)
 		return paneSweepKept("job_changed")
 	}
-	fresh, err := s.freshCloseAgents(ctx, a, latest)
+	fresh, err := s.freshCloseAgents(ctx, a, latest, now)
 	if err != nil {
 		return paneSweepKept("herdr_unreadable")
 	}
@@ -1751,7 +1773,7 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	// The session must be read before the close removes the live reference;
 	// it can take time, so the final pane proof follows it.
 	session, haveSession := a.readJobSession(ctx, current, true)
-	fresh, err = s.freshCloseAgents(ctx, a, current)
+	fresh, err = s.freshCloseAgents(ctx, a, current, now)
 	if err != nil {
 		return paneSweepKept("herdr_unreadable")
 	}
