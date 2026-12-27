@@ -1776,3 +1776,98 @@ func TestJobDirDisposeLatestReadableOwners(t *testing.T) {
 		})
 	}
 }
+
+func TestJobDirDisposeSurvivingOwner(t *testing.T) {
+	for _, kind := range []string{"job.completed", "job.lost"} {
+		t.Run(kind, func(t *testing.T) {
+			r := newTTLRig(t)
+			r.seedEvidence("j1", nil)
+			r.write("j1", "events/0000-job.claim.json", []byte("{"))
+			r.write("j1", "events/0001-job.spawned.json", []byte("{"))
+			putEvent(t, r.a, "j1", kind, map[string]any{"owner_lane": "other"})
+			r.age("j1")
+			wantRefused(t, r, "j1", "owner-mismatch", "--no-owner")
+			r.planOf("j1", "--lane", "other")
+			r.now = r.base
+			putEvent(t, r.a, "j1", "job.reclaim", map[string]any{"owner_lane": "owner"})
+			r.age("j1")
+			r.planOf("j1")
+		})
+	}
+}
+
+type disposeReplayHub struct {
+	*ttlHub
+	entered chan string
+	resume  chan struct{}
+}
+
+func (h *disposeReplayHub) Submit(ctx context.Context, sub Submission) (Accepted, error) {
+	h.entered <- sub.RequestID
+	select {
+	case <-h.resume:
+		return Accepted{}, context.DeadlineExceeded
+	case <-ctx.Done():
+		return Accepted{}, ctx.Err()
+	}
+}
+
+func TestJobDirDisposeReplayInFlight(t *testing.T) {
+	for _, state := range []string{"retryable", "not_found"} {
+		t.Run(state, func(t *testing.T) {
+			a, s, _, _ := briefSubmitFixture(t, "brief.md")
+			r := newTTLRig(t)
+			a.Jobs = r.a.Jobs
+			s.Owner = "owner"
+			s.Prompt = filepath.Join(r.dir(s.Job), "brief.md")
+			r.write(s.Job, "brief.md", []byte("replay me"))
+			sub, err := a.PrepareSubmission(t.Context(), s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = a.saveSubmission(sub); err != nil {
+				t.Fatal(err)
+			}
+			r.age(s.Job)
+			r.now = r.base.Add(32 * 24 * time.Hour)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if state == "not_found" {
+					http.Error(w, `{"error":"not_found"}`, 404)
+					return
+				}
+				fmt.Fprint(w, `{"status":"retryable","expires_at":"2025-12-01T00:00:00Z"}`)
+			}))
+			defer srv.Close()
+			r.a.Hub = &hubHTTP{base: srv.URL, token: "fixture", client: srv.Client()}
+			_, id := r.planOf(s.Job)
+			h := &disposeReplayHub{ttlHub: &ttlHub{}, entered: make(chan string, 1), resume: make(chan struct{})}
+			a.Hub = h
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- a.SubmitSpawn(ctx, s) }()
+			select {
+			case got := <-h.entered:
+				if got != sub.RequestID {
+					t.Fatalf("replay id %s, want %s", got, sub.RequestID)
+				}
+			case err := <-done:
+				t.Fatalf("replay stopped before POST: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("replay never reached hub")
+			}
+			out, code := r.apply(id, s.Job)
+			close(h.resume)
+			if err := <-done; err == nil {
+				t.Fatal("expected uncertain response")
+			}
+			if code != exitStateConflict || !strings.Contains(out, "locked") || !r.exists(s.Job) {
+				t.Fatalf("apply during replay exit=%d: %s", code, out)
+			}
+			saved, _, err := readSubmissionSpawn(r.dir(s.Job))
+			if err != nil || saved.RequestID != sub.RequestID || !r.exists(filepath.Join(s.Job, "brief.md")) {
+				t.Fatalf("lost replay evidence: %v", err)
+			}
+		})
+	}
+}
