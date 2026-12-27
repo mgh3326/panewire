@@ -485,6 +485,14 @@ func (m *stallSafetyManager) completedTurnOrder(ctx context.Context, job HubActi
 	return true, deliveredAfterCompletion, delivered, nil
 }
 
+func (m *stallSafetyManager) revivedRunCompletion(ctx context.Context, job HubActiveJob) (time.Time, bool, error) {
+	if job.LastEventKind == "job.completed" {
+		at, err := time.Parse(time.RFC3339Nano, job.LastEventAt)
+		return at, err == nil && !at.IsZero(), err
+	}
+	return hubIndexFor(m.root).revivedCompletionForJob(ctx, job.JobID)
+}
+
 // idleMinutes is the whole minutes the pane had been idle when the examination
 // observed it. A detail with no observation time falls back to the limit.
 func (m *stallSafetyManager) idleMinutes(detail stallSafetyDetails, since int64) int {
@@ -540,6 +548,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 			}
 		}
 		job, ok, err := m.lookup(ctx, agent.PaneID)
+		activeJob := ok
 		completedNewOrder := false
 		completedOrderAt := time.Time{}
 		taskStateUnread := false
@@ -636,6 +645,18 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		if err != nil {
 			continue
 		}
+		if !completionFound {
+			if revivedAt, revived, err := m.revivedRunCompletion(ctx, job); err == nil && revived && orderAt.After(revivedAt) {
+				completionFound, newOrder = true, true
+			}
+		}
+		handledOrderEligible := completionFound && newOrder
+		if activeJob && handledOrderEligible {
+			completedAt, belongsToJob, err := m.revivedRunCompletion(ctx, job)
+			if err != nil || !belongsToJob || !orderAt.After(completedAt) {
+				handledOrderEligible = false
+			}
+		}
 		if completionFound && !newOrder {
 			if _, err := m.state.observe(ctx, job.JobID, agent.PaneID, attempt, true, false, 0, now, m.limit); err != nil {
 				return err
@@ -716,7 +737,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		// the order, or the order's notice names a commit it has moved past) is
 		// left alone until the pushed-order limit; a recognised quota stop never
 		// waits.
-		if completedNewOrder && !quota && now.Before(orderAt.Add(stallPushedOrderLimit)) {
+		if handledOrderEligible && !quota && now.Before(orderAt.Add(stallPushedOrderLimit)) {
 			if reason := m.handledOrderReason(ctx, job, agent, orderAt); reason != "" {
 				m.logOrderSkip(job.JobID, agent.PaneID, orderAt, reason)
 				continue

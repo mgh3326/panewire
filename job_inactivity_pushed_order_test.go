@@ -29,6 +29,10 @@ type pushedOrderFixture struct {
 }
 
 func newPushedOrderFixture(t *testing.T) *pushedOrderFixture {
+	return newPushedOrderFixtureWithReady(t, true)
+}
+
+func newPushedOrderFixtureWithReady(t *testing.T, ready bool) *pushedOrderFixture {
 	t.Helper()
 	rig := newRoleStopRig(t, "implementer", time.Hour, `{"tasks":[{"priority":1,"expected":"4h","refs":{"job_id":"job-active"}}]}`)
 	stallSafetyWatcherJournal(t, rig)
@@ -48,8 +52,10 @@ func newPushedOrderFixture(t *testing.T) *pushedOrderFixture {
 	if err := f.m.scan(ctx, []HerdrAgentState{f.agent}, rig.now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := writeLaneEmitRecord(rig.q.root, emitRecord{Type: "lane.event", NotifyType: "ready", OwnerLane: "owner", PaneID: f.agent.PaneID, EventID: "worker-ready", Text: "READY", Epoch: 1, CreatedAt: rig.now.Add(time.Minute).UTC().Format(time.RFC3339Nano)}); err != nil {
-		t.Fatal(err)
+	if ready {
+		if _, err := writeLaneEmitRecord(rig.q.root, emitRecord{Type: "lane.event", NotifyType: "ready", OwnerLane: "owner", PaneID: f.agent.PaneID, EventID: "worker-ready", Text: "READY", Epoch: 1, CreatedAt: rig.now.Add(time.Minute).UTC().Format(time.RFC3339Nano)}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	writeStallCompletedRecord(t, rig, rig.now.Add(2*time.Minute))
 	f.order(1, "first-order", rig.now.Add(10*time.Minute))
@@ -90,6 +96,17 @@ func (f *pushedOrderFixture) examinations() int {
 
 func (f *pushedOrderFixture) pushedInfoLines() int {
 	return strings.Count(f.logs.String(), "reason=pushed_since_order")
+}
+
+func (f *pushedOrderFixture) reactivateJob() {
+	f.t.Helper()
+	at := f.rig.now.Add(3 * time.Minute)
+	body := fmt.Sprintf(`{"kind":"job.reprompted","type":"job.reprompted","job_id":"job-active","epoch":1,"seq":99999,"created_at":%q,"payload":{"reason":%q,"pane_id":%q}}`,
+		at.UTC().Format(time.RFC3339Nano), fleet.CompletedPaneReviveReason, f.agent.PaneID)
+	path := filepath.Join(f.rig.q.root, "jobs", "job-active", "events", "99999-job.reprompted.json")
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 // pushedOrderRepo makes a worktree for the pane. With upstream, it has a bare
@@ -168,6 +185,196 @@ func TestStallPushedOrderSkipsUntilLimit(t *testing.T) {
 	f.scan(f.rig.now.Add(10*time.Minute + 4*time.Hour + time.Minute))
 	if f.blockedNotices() != 1 || f.examinations() != 1 {
 		t.Fatalf("after the limit: blocked=%d examinations=%d, want 1 and 1", f.blockedNotices(), f.examinations())
+	}
+}
+
+func TestStallActiveCompletedJobHandledOrderSkip(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		setup        func(*pushedOrderFixture)
+		at           time.Duration
+		wantReason   string
+		wantSkip     bool
+		noCompletion bool
+	}{
+		{
+			name: "pushed after order",
+			setup: func(f *pushedOrderFixture) {
+				dir := pushedOrderRepo(f.t, true)
+				f.agent.CWD = dir
+				pushedOrderCommit(f.t, dir, f.rig.now.Add(20*time.Minute), true)
+			},
+			at: 41 * time.Minute, wantReason: "pushed_since_order", wantSkip: true,
+		},
+		{
+			name: "blocked notice names older head",
+			setup: func(f *pushedOrderFixture) {
+				dir := pushedOrderRepo(f.t, true)
+				f.agent.CWD = dir
+				pushedOrderCommit(f.t, dir, f.rig.now.Add(5*time.Minute), true)
+				a := pushedOrderRev(f.t, dir, "HEAD")
+				pushedOrderCommit(f.t, dir, f.rig.now.Add(20*time.Minute), true)
+				f.notice(3, blockedNoticeText(pushedOrderShort(f.t, dir, a)), f.rig.now.Add(25*time.Minute))
+			},
+			at: 56 * time.Minute, wantReason: "blocked_notice_for_older_head", wantSkip: true,
+		},
+		{
+			name: "commit older than order",
+			setup: func(f *pushedOrderFixture) {
+				dir := pushedOrderRepo(f.t, true)
+				f.agent.CWD = dir
+				pushedOrderCommit(f.t, dir, f.rig.now.Add(5*time.Minute), true)
+			},
+			at: 41 * time.Minute, wantReason: "", wantSkip: false,
+		},
+		{
+			name: "HEAD is not pushed",
+			setup: func(f *pushedOrderFixture) {
+				dir := pushedOrderRepo(f.t, true)
+				f.agent.CWD = dir
+				pushedOrderCommit(f.t, dir, f.rig.now.Add(20*time.Minute), false)
+			},
+			at: 41 * time.Minute, wantReason: "", wantSkip: false,
+		},
+		{
+			name: "four hour limit passed",
+			setup: func(f *pushedOrderFixture) {
+				dir := pushedOrderRepo(f.t, true)
+				f.agent.CWD = dir
+				pushedOrderCommit(f.t, dir, f.rig.now.Add(20*time.Minute), true)
+			},
+			at: 4*time.Hour + 11*time.Minute, wantReason: "", wantSkip: false,
+		},
+		{
+			name: "active job without completion pushed",
+			setup: func(f *pushedOrderFixture) {
+				dir := pushedOrderRepo(f.t, true)
+				f.agent.CWD = dir
+				pushedOrderCommit(f.t, dir, f.rig.now.Add(20*time.Minute), true)
+			},
+			at: 41 * time.Minute, wantReason: "", wantSkip: false, noCompletion: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPushedOrderFixture(t)
+			if tc.noCompletion {
+				f.m.lookup = func(_ context.Context, pane string) (HubActiveJob, bool, error) {
+					if pane != f.agent.PaneID {
+						return HubActiveJob{}, false, nil
+					}
+					return HubActiveJob{JobID: "job-active", OwnerLane: "owner"}, true, nil
+				}
+			} else {
+				f.reactivateJob()
+			}
+			tc.setup(f)
+			if tc.noCompletion {
+				f.m.lastComplete = func(context.Context, string, string) (time.Time, bool, error) { return time.Time{}, false, nil }
+				f.m.lastDone = func(context.Context, HubActiveJob) (time.Time, bool) { return time.Time{}, false }
+			}
+			f.scan(f.rig.now.Add(tc.at))
+			gotReason := ""
+			for _, reason := range []string{"pushed_since_order", "blocked_notice_for_older_head"} {
+				if strings.Contains(f.logs.String(), "reason="+reason) {
+					gotReason = reason
+				}
+			}
+			if tc.wantSkip {
+				if f.examinations() != 0 || f.blockedNotices() != 0 || gotReason != tc.wantReason {
+					t.Fatalf("active completed job skip: examinations=%d blocked=%d reason=%q logs:\n%s", f.examinations(), f.blockedNotices(), gotReason, f.logs.String())
+				}
+				if strings.Count(f.logs.String(), "reason="+tc.wantReason) != 1 {
+					t.Fatalf("reason %q was not logged exactly once:\n%s", tc.wantReason, f.logs.String())
+				}
+				return
+			}
+			wantBlocked := 1
+			if tc.noCompletion {
+				wantBlocked = 0
+			}
+			if f.examinations() != 1 || f.blockedNotices() != wantBlocked || gotReason != "" {
+				t.Fatalf("active job should be examined: examinations=%d blocked=%d want_blocked=%d reason=%q logs:\n%s", f.examinations(), f.blockedNotices(), wantBlocked, gotReason, f.logs.String())
+			}
+		})
+	}
+}
+
+func TestStallPushedOrderSkipAfterCompletedPaneRevive(t *testing.T) {
+	f := newPushedOrderFixtureWithReady(t, false)
+	dir := pushedOrderRepo(t, true)
+	f.agent.CWD = dir
+	pushedOrderCommit(t, dir, f.rig.now.Add(20*time.Minute), true)
+	repromptedAt := f.rig.now.Add(12 * time.Minute)
+	event := fmt.Sprintf(`{"kind":"job.reprompted","type":"job.reprompted","job_id":"job-active","epoch":1,"seq":99999,"created_at":%q,"payload":{"reason":%q,"pane_id":%q}}`,
+		repromptedAt.UTC().Format(time.RFC3339Nano), fleet.CompletedPaneReviveReason, f.agent.PaneID)
+	path := filepath.Join(f.rig.q.root, "jobs", "job-active", "events", "99999-job.reprompted.json")
+	if err := os.WriteFile(path, []byte(event), 0600); err != nil {
+		t.Fatal(err)
+	}
+	job, active, err := f.m.lookup(context.Background(), f.agent.PaneID)
+	if err != nil || !active || job.JobID != "job-active" {
+		t.Fatalf("completed-pane reprompt did not restore active job: job=%+v active=%t err=%v", job, active, err)
+	}
+	found, newOrder, orderAt, err := f.m.completedTurnOrder(context.Background(), job, f.agent.PaneID)
+	if err != nil || found || newOrder || orderAt.IsZero() {
+		t.Fatalf("completed turn order: found=%t newOrder=%t at=%v err=%v", found, newOrder, orderAt, err)
+	}
+	f.scan(f.rig.now.Add(13 * time.Minute))
+	f.scan(f.rig.now.Add(44 * time.Minute))
+	if f.examinations() != 0 || f.blockedNotices() != 0 || f.pushedInfoLines() != 1 {
+		t.Fatalf("revived completed job handled order: examinations=%d blocked=%d pushed INFO=%d logs:\n%s", f.examinations(), f.blockedNotices(), f.pushedInfoLines(), f.logs.String())
+	}
+}
+
+func TestStallActiveJobDoesNotInheritOlderPaneCompletion(t *testing.T) {
+	f := newPushedOrderFixture(t)
+	dir := pushedOrderRepo(t, true)
+	f.agent.CWD = dir
+	pushedOrderCommit(t, dir, f.rig.now.Add(20*time.Minute), true)
+	f.m.lookup = func(_ context.Context, pane string) (HubActiveJob, bool, error) {
+		if pane != f.agent.PaneID {
+			return HubActiveJob{}, false, nil
+		}
+		return HubActiveJob{JobID: "job-next", OwnerLane: "owner", StartedAt: f.rig.now.Add(3 * time.Minute).UTC().Format(time.RFC3339)}, true, nil
+	}
+	f.m.signalled = func(context.Context, HubActiveJob) (string, bool, error) { return "", false, nil }
+	f.m.escalated = func(context.Context, HubActiveJob) (bool, error) { return false, nil }
+	f.m.lastComplete = func(context.Context, string, string) (time.Time, bool, error) {
+		return f.rig.now.Add(time.Minute), true, nil
+	}
+	f.m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) {
+		return f.rig.now.Add(10 * time.Minute), nil
+	}
+	f.m.limit = time.Minute
+	detectCalls := 0
+	f.m.detect = func(context.Context, string, HerdrAgentState, string, string, time.Time) (quotastop.Stop, bool) {
+		detectCalls++
+		return quotastop.Stop{}, false
+	}
+	f.scan(f.rig.now.Add(41 * time.Minute))
+	if f.examinations() != 1 || f.pushedInfoLines() != 0 {
+		t.Fatalf("new active job inherited prior pane completion: examinations=%d pushed INFO=%d blocked=%d detect calls=%d logs:\n%s", f.examinations(), f.pushedInfoLines(), f.blockedNotices(), detectCalls, f.logs.String())
+	}
+}
+
+func TestStallActiveCompletedJobHandledOrderQuotaTakesQuotaPath(t *testing.T) {
+	f := newPushedOrderFixture(t)
+	f.reactivateJob()
+	dir := pushedOrderRepo(t, true)
+	f.agent.CWD = dir
+	pushedOrderCommit(t, dir, f.rig.now.Add(20*time.Minute), true)
+	f.m.detect = func(context.Context, string, HerdrAgentState, string, string, time.Time) (quotastop.Stop, bool) {
+		return quotastop.Stop{Pool: "codex", Reset: f.rig.now.Add(time.Hour)}, true
+	}
+	actualAct := f.m.act
+	quotaAct := false
+	f.m.act = func(ctx context.Context, examination stallSafetyExamination, detail stallSafetyDetails, key string, now time.Time) (string, error) {
+		quotaAct = detail.Quota && detail.Stop.Pool == "codex"
+		return actualAct(ctx, examination, detail, key, now)
+	}
+	f.scan(f.rig.now.Add(41 * time.Minute))
+	if f.examinations() != 1 || f.pushedInfoLines() != 0 || !quotaAct || f.blockedNotices() != 0 {
+		t.Fatalf("quota stop bypassed quota path: examinations=%d pushed INFO=%d quota action=%t blocked=%d logs:\n%s", f.examinations(), f.pushedInfoLines(), quotaAct, f.blockedNotices(), f.logs.String())
 	}
 }
 
