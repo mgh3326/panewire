@@ -175,14 +175,13 @@ func TestEndedSweepContinuedSessionStale(t *testing.T) {
 
 func TestPaneSweepContinuedSessionPaneHistory(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		minute    int
-		respawn   bool
-		wantClose bool
+		name    string
+		minute  int
+		respawn bool
 	}{
-		{"newer then moved", 2, true, false},
-		{"equal timestamps", 0, false, false},
-		{"older then moved", -1, true, true},
+		{"newer then moved", 2, true},
+		{"equal timestamps", 0, false},
+		{"older then moved", -1, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := continuedSessionFixture(t)
@@ -194,12 +193,8 @@ func TestPaneSweepContinuedSessionPaneHistory(t *testing.T) {
 			if tc.respawn {
 				putEvent(t, f.a, "other", "job.spawned", map[string]any{"pane_id": "p-other"})
 			}
-			read := false
-			f.onPaneRead(func() { read = true })
-			f.at(60)
-			if read != tc.wantClose || (len(f.closed()) > 0) != tc.wantClose {
-				t.Fatalf("read=%t closed=%v info=%v", read, f.closed(), f.info)
-			}
+			putEvent(t, f.a, "j", "job.completed", map[string]any{})
+			checkContinuedCollection(t, f, true, false)
 		})
 	}
 }
@@ -650,14 +645,13 @@ func TestPaneSweepContinuedSessionCannotSwitchProof(t *testing.T) {
 func TestPaneSweepContinuedSessionPendingLaunch(t *testing.T) {
 	for _, tc := range []struct {
 		name, pane, last string
-		wantClose        bool
 	}{
-		{"opened", "p-j", eventPaneOpened, false},
-		{"submitting", "p-j", eventBriefSubmitting, false},
-		{"delivered", "p-j", eventBriefSent, false},
-		{"session elsewhere", "p-other", eventBriefSent, false},
-		{"superseded brief", "p-other", "job.reclaim", true},
-		{"published elsewhere", "p-other", "job.spawned", true},
+		{"opened", "p-j", eventPaneOpened},
+		{"submitting", "p-j", eventBriefSubmitting},
+		{"delivered", "p-j", eventBriefSent},
+		{"session elsewhere", "p-other", eventBriefSent},
+		{"superseded brief", "p-other", "job.reclaim"},
+		{"published elsewhere", "p-other", "job.spawned"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := continuedSessionFixture(t)
@@ -675,7 +669,7 @@ func TestPaneSweepContinuedSessionPendingLaunch(t *testing.T) {
 				}
 			}
 			putEvent(t, f.a, "other", "job.cleanup_pending", map[string]any{"pane_id": tc.pane})
-			if tc.wantClose {
+			if tc.last == "job.spawned" || tc.last == "job.reclaim" {
 				payload := claim
 				if tc.last == "job.spawned" {
 					payload = map[string]any{"pane_id": tc.pane, "harness_session": map[string]any{"id": "next"}}
@@ -685,12 +679,8 @@ func TestPaneSweepContinuedSessionPendingLaunch(t *testing.T) {
 			if _, err := f.a.job("other"); err != nil {
 				t.Fatal(err)
 			}
-			read := false
-			f.onPaneRead(func() { read = true })
-			f.at(60)
-			if read != tc.wantClose || (len(f.closed()) > 0) != tc.wantClose || (!tc.wantClose && !f.infoHas("job=j", "reason=session_mismatch")) {
-				t.Fatalf("read=%t closed=%v info=%v", read, f.closed(), f.info)
-			}
+			putEvent(t, f.a, "j", "job.completed", map[string]any{})
+			checkContinuedCollection(t, f, true, false)
 		})
 	}
 }
@@ -702,6 +692,8 @@ func TestEndedSweepContinuedSessionReusedPaneAlarm(t *testing.T) {
 	}{
 		{"a", "older", "original", "session_mismatch", true},
 		{"z", "older", "original", "session_mismatch", true},
+		{"b", "older", "copy", "session_mismatch", false},
+		{"y", "older", "copy", "session_mismatch", false},
 		{"duplicate", "copy", "copy", "close_failed", false},
 		{"unreleased", "older", "original", "session_mismatch", false},
 	} {
@@ -719,9 +711,8 @@ func TestEndedSweepContinuedSessionReusedPaneAlarm(t *testing.T) {
 			})
 			putEvent(t, f.a, "j", "job.completed", map[string]any{})
 			f.seq[pane], f.cwds[pane], f.sessions[pane] = 5, "/work/j", `{"value":"copy"}`
-			// Both jobs enter the pass. The older job releases its pane
-			// after the snapshot but before the close reads the ledger.
-			// Without that release neither timestamp proves the copy's owner.
+			// Even a reap after the snapshot cannot release an old claim.
+			// A recorded match still uses ordinary ownership in either order.
 			releaseOld := false
 			base := f.runner.Do
 			f.runner.Do = func(c Command) Result {
@@ -737,7 +728,7 @@ func TestEndedSweepContinuedSessionReusedPaneAlarm(t *testing.T) {
 			f.endedSweep(2, time.Hour)
 			releaseOld = tc.release
 			f.endedSweep(1502, time.Hour)
-			if tc.old == "unreleased" {
+			if tc.current != "copy" {
 				if f.sweeper.staleOpen != 0 || !f.infoHas("job=j", "reason=session_mismatch") || len(f.closed()) != 0 {
 					t.Fatalf("ambiguous owner: %v", f.info)
 				}
@@ -750,6 +741,8 @@ func TestEndedSweepContinuedSessionReusedPaneAlarm(t *testing.T) {
 	}
 }
 
+// The latest published spawn is the receipt even when adopted. Evidence
+// from an earlier delivery no longer dates or releases a competing launch.
 func TestPaneSweepContinuedSessionAdoptedClaim(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -757,9 +750,9 @@ func TestPaneSweepContinuedSessionAdoptedClaim(t *testing.T) {
 		wantClose       bool
 	}{
 		{"claimed between delivery and adoption", true, true, false},
-		{"missing delivery", false, false, false},
-		{"earlier attempt", true, false, false},
-		{"mismatched receipt", true, false, false},
+		{"missing delivery", false, false, true},
+		{"earlier attempt", true, false, true},
+		{"mismatched receipt", true, false, true},
 		{"current delivery", true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -820,12 +813,12 @@ func TestPaneSweepContinuedSessionAdoptedClaim(t *testing.T) {
 
 func TestPaneSweepContinuedSessionCompetingRollback(t *testing.T) {
 	for _, tc := range []struct {
-		name                                 string
-		laterClaim, moved, reaped, wantClose bool
+		name                      string
+		laterClaim, moved, reaped bool
 	}{
-		{"later claim then backdated opening then moved", true, true, false, false},
-		{"live backdated launch", false, false, false, false},
-		{"earlier released pane", false, false, true, true},
+		{"later claim then backdated opening then moved", true, true, false},
+		{"live backdated launch", false, false, false},
+		{"earlier released pane", false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := continuedSessionFixture(t)
@@ -845,12 +838,8 @@ func TestPaneSweepContinuedSessionCompetingRollback(t *testing.T) {
 			if tc.reaped {
 				putEvent(t, f.a, "other", "job.reaped", map[string]any{"pane_id": "p-j"})
 			}
-			read := false
-			f.onPaneRead(func() { read = true })
-			f.at(60)
-			if read != tc.wantClose || (len(f.closed()) > 0) != tc.wantClose {
-				t.Fatalf("read=%v closed=%v info=%v", read, f.closed(), f.info)
-			}
+			putEvent(t, f.a, "j", "job.completed", map[string]any{})
+			checkContinuedCollection(t, f, true, false)
 		})
 	}
 }
@@ -949,11 +938,11 @@ func TestEndedSweepContinuedSessionNeighborClaims(t *testing.T) {
 		{"taskless pending session", false, false, []record{taskless, sent}},
 		{"other route", false, true, []record{claim, otherRoute}},
 		{"missing route", false, false, []record{claim, noRoute}},
-		{"earlier retryable", true, true, []record{claim, opened, retry}},
+		{"earlier retryable", true, false, []record{claim, opened, retry}},
 		{"later retryable", false, false, []record{claim, opened, retry}},
 		{"cleanup pending", true, false, []record{claim, opened, pending}},
 		{"retry of another attempt", true, false, []record{claim, opened, pending, reclaim, retry}},
-		{"earlier other label", true, true, []record{claim, otherLabel, pending}},
+		{"earlier other label", true, false, []record{claim, otherLabel, pending}},
 		{"later other label", false, false, []record{claim, otherLabel}},
 		{"epoch change", false, false, []record{claim}},
 		{"earlier missing label", true, false, []record{claim, noRoute}},
@@ -962,10 +951,10 @@ func TestEndedSweepContinuedSessionNeighborClaims(t *testing.T) {
 		{"both attempts opened", true, false, []record{claim, opened, pending, reclaim, opened, retry}},
 		{"reaped elsewhere", true, false, []record{claim, opened, record{"job.reaped", otherPane.data}}},
 		{"current receipt elsewhere", false, false, []record{claim, record{"job.spawned", sent.data}}},
-		{"superseded session elsewhere", false, true, []record{claim, record{"job.spawned", sent.data}, record{"job.spawned", otherPane.data}}},
+		{"superseded session elsewhere", false, false, []record{claim, record{"job.spawned", sent.data}, record{"job.spawned", otherPane.data}}},
 		{"other route same session", false, false, []record{claim, otherReceipt}},
 		{"unreadable record", false, false, []record{record{"", nil}}},
-		{"earlier reaped", true, true, []record{claim, opened, record{"job.reaped", opened.data}}},
+		{"earlier reaped", true, false, []record{claim, opened, record{"job.reaped", opened.data}}},
 		{"later reaped", false, false, []record{claim, opened, record{"job.reaped", opened.data}}},
 	} {
 		for _, busy := range []bool{false, true} {
@@ -1041,5 +1030,69 @@ func checkContinuedCollection(t *testing.T, f *paneSweepFixture, busy, wantClose
 	}
 	if wantClose && busy && !f.infoHas("job=j", "reason=close_failed") {
 		t.Fatalf("missing close failure: %v", f.info)
+	}
+}
+
+// A previous launch can still own the row after an apparent cleanup,
+// a step back in the clock, or an unrelated retry on another pane.
+func TestEndedSweepContinuedSessionLaunchHistory(t *testing.T) {
+	type record struct {
+		kind string
+		data map[string]any
+	}
+	pane := map[string]any{"pane_id": "p-j", "herdr_session": "local", "label": "agent-j"}
+	conversation := map[string]any{"pane_id": "p-else", "herdr_session": "foreign", "harness_session": map[string]any{"id": "copy"}}
+	elsewhere := record{"job.spawned", map[string]any{"pane_id": "p-next", "harness_session": map[string]any{"id": "next"}}}
+	reaped := record{"job.reaped", map[string]any{"pane_id": "p-j", "reason": "pane_unlisted"}}
+	// An override publishes a different pane after the first launch's
+	// cleanup failed. Neither the pane nor the conversation is reusable.
+	pending := record{"job.cleanup_pending", map[string]any{"pane_id": "p-j"}}
+	duplicate := record{"job.duplicate_override", map[string]any{"label": "next-name"}}
+	sent := record{eventBriefSent, map[string]any{"pane_id": "p-j", "herdr_session": "local", "harness_session": conversation["harness_session"]}}
+	type history struct {
+		name   string
+		events []record
+	}
+	cases := []history{
+		{"pending pane then duplicate", []record{{eventPaneOpened, pane}, {eventBriefSent, pane}, pending, duplicate, elsewhere}},
+		{"pending copy then duplicate", []record{{eventPaneOpened, pane}, sent, pending, duplicate, elsewhere}},
+	}
+	for _, kind := range []string{eventPaneOpened, eventBriefSubmitting, eventBriefSent, "job.spawned"} {
+		for _, match := range []record{
+			{"same route", pane},
+			{"unknown route", map[string]any{"pane_id": "p-j"}},
+			{"conversation only", conversation},
+		} {
+			for _, tail := range []record{{}, {"job.spawn_retryable", nil}, reaped, elsewhere} {
+				events := []record{{kind, match.data}}
+				name := kind + "/" + match.kind
+				if tail.kind != "" {
+					name += "/" + tail.kind
+					events = append(events, tail)
+				}
+				cases = append(cases, history{name, events})
+			}
+		}
+	}
+	for _, tc := range cases {
+		for _, age := range []string{"earlier", "later"} {
+			t.Run(tc.name+"/"+age, func(t *testing.T) {
+				f := continuedSessionFixture(t)
+				f.a.HerdrSession = "local"
+				putEvent(t, f.a, "j", "job.completed", map[string]any{})
+				f.endedSweep(1, time.Hour)
+				if age == "earlier" {
+					f.now = f.now.Add(-2 * time.Minute)
+				}
+				putEvent(t, f.a, "other", "job.claim", map[string]any{"task_id": "43"})
+				for _, ev := range tc.events {
+					if ev.kind == "job.duplicate_override" {
+						f.now = f.now.Add(5 * time.Minute)
+					}
+					putEvent(t, f.a, "other", ev.kind, ev.data)
+				}
+				checkContinuedCollection(t, f, true, false)
+			})
+		}
 	}
 }

@@ -354,35 +354,24 @@ keeps the pane as `reason=session_mismatch` unless all these checks pass.
   `job.spawned` in ledger order, the sweep keeps the pane as
   `session_mismatch` and excludes it from the stale count even after
   `job.spawn_retryable`.
-- The sweep reads every other job's events in ledger sequence order.
-  Placement-only and taskless jobs can have readable histories. A directory
-  without `events/` is skipped. An empty or unreadable ledger, a failed owner
-  epoch read or a change of owner epoch across the read keeps the pane.
-  The latest `job.spawned` and the current unpublished `job.brief_sent` of
-  another job must both be free of the copied conversation id, on every
-  pane and route.
-- The current spawn in ledger order dates the claim. For a receipt adopted
-  by `done`, the matching delivery in that attempt dates it. Missing or
-  inconsistent delivery evidence keeps the pane. `job.pane_opened`,
-  `job.brief_submitting`, `job.brief_sent` or `job.spawned` claim the row's
-  pane id unless they name a different, nonempty `herdr_session`. A claim
-  tied with or later than this job's claim always keeps the pane, even
-  after cleanup. Once a competing ledger reaches that time, a clock step
-  back cannot put its subsequent claims before it.
-- An earlier timestamp alone cannot establish the order across jobs. A
-  different nonempty label rules out that earlier claim. A matching
-  `job.reaped` or a subsequent `job.spawned` on another pane releases it.
-  `job.spawn_retryable` proves cleanup only for the attempt that opened
-  the pane. A claim, reclaim, duplicate override or placement starts a new
-  attempt. `job.cleanup_pending` never proves release.
+- The sweep reads the raw events of every other job, including placement-only
+  and taskless jobs. It skips directories without `events/`. An empty or
+  unreadable ledger, an owner epoch read error or an epoch change across the
+  read keeps the pane.
+- Any `job.pane_opened`, `job.brief_submitting`,
+  `job.brief_sent` or `job.spawned` in another job's ledger
+  keeps the pane if it names this pane id with a missing, empty or matching
+  `herdr_session`, or records the copied conversation id on any pane or
+  route. The sweep checks the whole history. The label, timestamp, order,
+  cleanup result and later attempts cannot cancel a match.
 - A full hour must pass from the first matching observation or, for `--keep`,
   the later of that observation and the day deadline. The ordinary grace
   and close deadlines still apply. A fresh refusal discards the observation.
   The close log records both `recorded_session` and `continued_session`.
 
-An earlier-stamped claim with the same or no label and no record that its
-pane closed keeps the pane as `session_mismatch`, outside the stale count,
-until someone runs `panewire reap --job`.
+A pane that any other job's ledger names on the same herdr session, however
+old, is kept as session_mismatch and is not in the stale count, until that
+job's directory expires or someone runs panewire reap --job.
 
 Work can start between the final listing and `herdr pane close`. No listing
 can close that gap. After a herdr server restart the counter may repeat. If

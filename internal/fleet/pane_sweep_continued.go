@@ -2,7 +2,6 @@ package fleet
 
 import (
 	"os"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -102,15 +101,14 @@ func (s *TaskPaneSweeper) closeOwnershipProof(a *App, j Job, agents []Agent, now
 	return ""
 }
 
-// Read the newest receipts again on every proof, including under the end
-// lock. A spawn may have taken the session while the screen was being saved.
+// Recheck the ledgers on every proof, including under the end lock.
+// Another launch can claim the pane before its spawn receipt is published.
 func (a *App) continuedSessionFree(j Job, row continuedRow) bool {
-	entries, err := os.ReadDir(a.Jobs)
-	if err != nil {
+	if !continuedSpawnCurrent(j) {
 		return false
 	}
-	spawned := continuedClaimTime(j)
-	if spawned.IsZero() {
+	entries, err := os.ReadDir(a.Jobs)
+	if err != nil {
 		return false
 	}
 	for _, entry := range entries {
@@ -138,83 +136,42 @@ func (a *App) continuedSessionFree(j Job, row continuedRow) bool {
 			}
 			return false
 		}
-		if len(events) == 0 || competingPaneClaim(events, row, spawned) {
+		if len(events) == 0 || competingPaneClaim(events, row) {
 			return false
 		}
 	}
 	return true
 }
 
-// Match foldJob in ledger order. A late done only publishes the earlier
-// delivery. It cannot take the pane back from a job launched in between.
-func continuedClaimTime(j Job) time.Time {
-	events := sequenceGroups(j.Events)
-	for i, ev := range slices.Backward(events) {
+// A new attempt can own the pane before publishing a receipt. Cleanup
+// cannot restore the previous receipt. Match foldJob in ledger order.
+func continuedSpawnCurrent(j Job) bool {
+	for _, ev := range slices.Backward(sequenceGroups(j.Events)) {
 		switch ev.Kind {
 		case "job.claim", "job.claimed", "job.reclaim", "job.duplicate_override", "job.placement",
 			eventPaneOpened, eventBriefSubmitting, eventBriefSent:
-			// A new attempt can own the pane before publishing its spawn.
-			// Even verified cleanup cannot restore the previous receipt.
-			return time.Time{}
+			return false
 		case "job.spawned":
-			if str(ev.Payload, "adopted_from") == "" {
-				return ev.when
-			}
-			sent, ended := pendingBriefSent(events[:i])
-			if !ended || !reflect.DeepEqual(adoptedBriefPayload(sent.Payload), ev.Payload) {
-				return time.Time{}
-			}
-			return eventTime(sent.CreatedAt, sent.TS)
+			return true
 		}
 	}
-	return time.Time{}
+	return false
 }
 
-// Carry the time boundary forward in ledger order even across a clock
-// rollback. Conversation ids are global. Pane ids are local to a herdr route.
-func competingPaneClaim(events []Event, row continuedRow, spawned time.Time) bool {
-	var receipt map[string]any
-	var reached bool
-	// A retry only releases its own attempt. It cannot clear a previous
-	// cleanup_pending, even when both attempts opened this same pane.
-	var prior, current bool
-	for _, ev := range sequenceGroups(events) {
-		reached = reached || !ev.when.Before(spawned)
-		pane := str(ev.Payload, "pane_id")
+// Pane ids are local to a herdr route. Conversation ids apply across routes.
+// No later event proves that a previous launch gave up this pane or copy.
+func competingPaneClaim(events []Event, row continuedRow) bool {
+	for _, ev := range events {
 		switch ev.Kind {
-		case "job.claim", "job.claimed", "job.reclaim", "job.duplicate_override", "job.placement":
-			prior, current = prior || current, false
 		case eventPaneOpened, eventBriefSubmitting, eventBriefSent, "job.spawned":
-			if ev.Kind == "job.spawned" {
-				receipt = ev.Payload
-			}
-			if pane != row.pane {
-				if ev.Kind == "job.spawned" && pane != "" {
-					prior, current = false, false
-				}
-				continue
-			}
-			if route := str(ev.Payload, "herdr_session"); route != "" && route != row.herdr {
-				continue
-			}
-			if reached {
+			if paneRecordedSession(Job{Receipt: ev.Payload}) == row.session {
 				return true
 			}
-			if label := str(ev.Payload, "label"); label == "" || label == row.name {
-				current = true
-			}
-		case "job.spawn_retryable":
-			// Written only after the cleanup proved this attempt's pane closed.
-			current = false
-		case "job.reaped":
-			if pane == "" || pane == row.pane {
-				prior, current = false, false
+			route := str(ev.Payload, "herdr_session")
+			if str(ev.Payload, "pane_id") == row.pane && (route == "" || route == row.herdr) {
+				return true
 			}
 		}
 	}
-	if prior || current || paneRecordedSession(Job{Receipt: receipt}) == row.session {
-		return true
-	}
-	pending, _ := pendingBriefSent(events)
-	return paneRecordedSession(Job{Receipt: pending.Payload}) == row.session
+	return false
 }
