@@ -332,10 +332,6 @@ func (d *jobDirDisposer) judge(ctx context.Context, root, name string, listed ma
 		return refuse(reason)
 	}
 	switch {
-	case slices.Contains(v.shape.paths, submissionPending):
-		// A lost POST response can leave the previous hub status visible.
-		// expire also compares this inventory under the operation lock.
-		return refuse("spawn-pending")
 	case other >= 0:
 		return refuse("owner-mismatch")
 	case len(owners) == 0 && !d.req.noOwner:
@@ -482,27 +478,19 @@ func (a *App) jobDirOwners(dir, id string) []string {
 	marks := jobDirRecordMarks(dir)
 	j, err := a.job(id)
 	if err != nil {
-		// Even without a task or receipt, foldJob has folded the latest
-		// readable claim in ledger sequence order.
-		j, _ = foldJob(id, marks.events)
-		// Both folded owners may predate an unreadable reclaim. Keep all
-		// owner evidence from the current attempt's brief and outcomes.
+		// A damaged claim can hide an attempt boundary. Count every
+		// readable owner back to the last claim naming a lane. The default
+		// placeholder ends the scan even though it names no owner.
 		for _, ev := range slices.Backward(ledgerOrder(marks.events)) {
 			lane := str(ev.Payload, "owner_lane")
-			if strings.TrimSpace(lane) == "" {
-				continue
-			}
-			if ev.Kind == "job.claim" || ev.Kind == "job.claimed" || ev.Kind == "job.reclaim" {
-				// A damaged claim may have cleared the folded owner.
-				// An explicit default still supersedes the prior attempt.
-				add(lane)
+			add(lane)
+			if lane != "" && (ev.Kind == "job.claim" || ev.Kind == "job.claimed" || ev.Kind == "job.reclaim") {
 				break
 			}
-			switch ev.Kind {
-			case eventBriefSent, "job.completed", "job.lost", "job.escalate":
-				add(lane)
-			}
 		}
+		// The latest spawn receipt can predate the claim and disagree.
+		j, _ = foldJob(id, marks.events)
+		j.Owner = ""
 	}
 	add(str(j.Receipt, "owner_lane"), j.Owner)
 	if _, s, err := readSubmissionSpawn(dir); err == nil {

@@ -97,25 +97,61 @@ func TestPrepareSubmissionPinsPushedCheckoutAndResolvesAlias(t *testing.T) {
 	}
 }
 
-func TestSubmissionPendingBriefCollision(t *testing.T) {
+func TestSubmissionReplayUnderOperationLock(t *testing.T) {
 	a, s, hub, _ := briefSubmitFixture(t, "brief.md")
 	dir := filepath.Join(a.Jobs, s.Job)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	s.Prompt = filepath.Join(dir, submissionPending)
+	// This path was once reserved for a marker. It can be the only brief.
+	s.Prompt = filepath.Join(dir, ".panewire-submission-pending")
 	const brief = "the only copy of this brief"
 	if err := os.WriteFile(s.Prompt, []byte(brief), 0600); err != nil {
 		t.Fatal(err)
 	}
-	err := a.SubmitSpawn(t.Context(), s)
-	body, readErr := os.ReadFile(s.Prompt)
-	if ErrorCode(err) != exitStateConflict || len(hub.got) != 0 || readErr != nil || string(body) != brief {
-		t.Fatalf("collision err=%v POSTs=%d read=%v preserved=%v", err, len(hub.got), readErr, string(body) == brief)
+	request, err := a.PrepareSubmission(t.Context(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := a.saveSubmission(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A local spawn holds this for its entire run. A replay must still
+	// reach the hub under the original id.
+	unlock, err := a.holdJobOperation(t.Context(), s.Job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if err := a.SubmitSpawn(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	if len(hub.got) != 1 || hub.got[0].RequestID != saved.RequestID {
+		t.Fatal("expected one POST with the saved request ID")
+	}
+	if body, err := os.ReadFile(s.Prompt); err != nil || string(body) != brief {
+		t.Fatalf("brief changed during replay: %v", err)
 	}
 }
 
-func TestSubmissionPendingUnsupportedExpiry(t *testing.T) {
+func TestSubmissionRefreshRefusesReplacement(t *testing.T) {
+	dir := t.TempDir()
+	saved := Submission{RequestID: "first"}
+	other := []byte(`{"request_id":"replacement"}`)
+	file := filepath.Join(dir, "submission.json")
+	if err := os.WriteFile(file, other, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshSubmission(dir, saved); err == nil {
+		t.Fatal("refreshed a different request")
+	}
+	if raw, err := os.ReadFile(file); err != nil || string(raw) != string(other) {
+		t.Fatalf("replacement receipt changed: %v", err)
+	}
+}
+
+func TestSubmissionUnsupportedExpiryKeepsReceipt(t *testing.T) {
 	a, s, _, hk := briefSubmitFixture(t, "hk:doc/"+briefDocTestKey)
 	hk.SetDoc(briefDocTestKey, "feature probe brief")
 	s.Expires = "90m"
@@ -135,24 +171,17 @@ func TestSubmissionPendingUnsupportedExpiry(t *testing.T) {
 	}
 	refuse()
 	dir := filepath.Join(a.Jobs, s.Job)
-	path := filepath.Join(dir, submissionPending)
-	if _, err := os.Lstat(path); !os.IsNotExist(err) {
-		t.Fatalf("unsent request left a pending marker: %v", err)
-	}
 	saved, _, err := readSubmissionSpawn(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(path, []byte(saved.RequestID), 0600); err != nil {
-		t.Fatal(err)
-	}
-	before, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
 	refuse()
-	after, err := os.Lstat(path)
-	if err != nil || !os.SameFile(before, after) {
-		t.Fatalf("earlier uncertain marker changed: %v", err)
+	again, _, err := readSubmissionSpawn(dir)
+	if err != nil || again.RequestID != saved.RequestID {
+		t.Fatalf("feature refusal lost the receipt: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "submission.json" {
+		t.Fatalf("feature refusal should leave only the receipt: %v %v", entries, err)
 	}
 }

@@ -430,10 +430,13 @@ It catches a mistake — a folder that names another lane is refused — and it 
 written in the record. It is not access control.
 
 A folder names an owner lane in the latest claim of its ledger, in its spawn
-receipt and in its submission. The placeholder `default` names no owner.
-Any of them naming another lane than `--lane`
-refuses it (`owner-mismatch`), so a job reclaimed by another lane, whose
-receipt still names the first, is refused for both. A folder that names none
+receipt and in its submission. With an unreadable ledger, every readable
+event naming an owner counts back to the latest readable claim that names
+a lane. The latest readable spawn receipt still counts even if older than
+that claim. The placeholder `default` ends the search at a claim and names
+no owner. If any of these records names a different lane from `--lane`, the
+folder is refused (`owner-mismatch`). A job reclaimed by another lane whose
+receipt still names the first is refused for both. A folder that names none
 is refused (`owner-unknown`) unless `--no-owner` is given. The owner the hk
 job record may hold is not read.
 
@@ -520,12 +523,14 @@ Disposal accepts a hub `404 not_found` only when the modification time of
 `submission.json` is more than 31 days old and later than the Unix epoch.
 The TTL pass still keeps the folder on a missing operation.
 
-Before sending, the submitter saves the request ID in
-`.panewire-submission-pending`. A lost response can leave an old hub answer
-visible while the hub commits the request. While this marker exists, disposal
-refuses the folder even after the age and expiry limits. Replay the original
-command with the same flags and brief. An acknowledgement for the saved
-request ID clears the marker, and the usual checks apply again.
+After any feature checks and before submitting, including on replay, the
+submitter rewrites `submission.json` with the saved request ID and payload.
+It checks that the same file still occupies the job path before sending.
+The new modification time restarts the folder's age check and the 31-day
+wait for a missing operation, even if the response is lost. A replay can
+run while the local spawn holds the operation lock. If the folder moves
+during the refresh, the submitter stops before sending. If it moves just
+afterwards, disposal sees the inventory change and keeps the folder.
 
 A `submission.json` that is there but cannot be read
 (not JSON, over 16 MiB, not a regular file) may name such a spawn, so it answers

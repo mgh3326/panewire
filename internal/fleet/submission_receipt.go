@@ -12,41 +12,49 @@ import (
 	"github.com/mgh3326/panewire/internal/durable"
 )
 
-// A POST may still commit after the caller loses the response. Keep the
-// receipt pinned until a replay confirms this request at the hub.
-const submissionPending = ".panewire-submission-pending"
-
-func markSubmissionPending(dir, requestID string) error {
-	// A brief can already occupy this name. Publish without replacing it,
-	// just as saveSubmission publishes the receipt under the job id.
-	path := filepath.Join(dir, submissionPending)
-	temp, err := durable.WriteSyncedTemporaryFile(dir, ".submission-*.tmp", []byte(requestID), 0600)
+// refreshSubmission dates the saved request on every send, including a
+// replay whose response may be lost. Write first, then check the live path
+// before POST: expiry sees a newer inventory if it renames after the check,
+// and a write through a root already renamed cannot authorize a send.
+func refreshSubmission(dir string, request Submission) error {
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(temp)
-	if err = os.Link(temp, path); errors.Is(err, os.ErrExist) {
-		if !submissionMarkerMatches(path, requestID) {
-			return errors.New("pending submission path is occupied by another file")
-		}
-	} else if err != nil {
-		return err
+	defer root.Close()
+	directory, err := os.Lstat(dir)
+	if err != nil || !directory.IsDir() {
+		return errors.New("submission directory moved before refresh")
 	}
-	return syncSubmissionDirectory(dir)
-}
-
-func submissionMarkerMatches(path, requestID string) bool {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	const name = "submission.json"
+	// Disposal may have won and another submission recreated the directory
+	// since saveSubmission. Never overwrite its different request key.
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return false
+		return err
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
-		return false
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return errors.New("unsafe submission receipt")
 	}
-	body, err := io.ReadAll(io.LimitReader(f, int64(len(requestID)+1)))
-	return err == nil && string(body) == requestID
+	raw, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
+	var saved Submission
+	if err != nil || len(raw) > 1<<20 || json.Unmarshal(raw, &saved) != nil || saved.RequestID != request.RequestID {
+		return errors.New("submission receipt changed before sending")
+	}
+	if err = durable.ReplaceFileAtomicallyInRootSynced(root, name, raw, 0600); err != nil {
+		return err
+	}
+	written, err := root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	current, err := os.Lstat(filepath.Join(dir, name))
+	if err != nil || !written.Mode().IsRegular() || !os.SameFile(written, current) {
+		return errors.New("submission receipt moved before sending")
+	}
+	return nil
 }
 
 // Save before sending. A response can be lost after the hub commits; rerunning

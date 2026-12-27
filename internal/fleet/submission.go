@@ -259,22 +259,7 @@ func (a *App) SubmitSpawn(ctx context.Context, s Spawn) error {
 	if err != nil {
 		return err
 	}
-	// Disposal holds this lock from the final status read through rename.
-	// If it won after saveSubmission, never send a key whose receipt is gone
-	// or belongs to a replacement directory.
-	dir := filepath.Join(a.Jobs, s.Job)
-	unlock, err := TryLockJobOperation(dir)
-	if err != nil {
-		return fail(exitStateConflict, "cannot lock submission for %s: %v", s.Job, err)
-	}
-	defer unlock()
-	var saved Submission
-	if !readJobDirRecordFile(filepath.Join(dir, "submission.json"), &saved) || saved.RequestID != request.RequestID {
-		return fail(exitStateConflict, "submission receipt changed before sending; inspect the hub operation for %s", s.Job)
-	}
 	a.recordSplitReason(ctx, s, request.RequestID, split)
-	// Feature refusal sends no POST. Leave a previous uncertain submission
-	// pinned and avoid creating a new marker for a local refusal.
 	send := submitter.Submit
 	if c, ok := submitter.(*hubHTTP); ok {
 		if err := c.checkSpawnFeatures(ctx, request); err != nil {
@@ -282,18 +267,12 @@ func (a *App) SubmitSpawn(ctx context.Context, s Spawn) error {
 		}
 		send = c.postSpawn
 	}
-	if err = markSubmissionPending(dir, request.RequestID); err != nil {
-		return fail(exitStateConflict, "cannot persist pending submission for %s: %v", s.Job, err)
+	if err := refreshSubmission(filepath.Join(a.Jobs, s.Job), request); err != nil {
+		return fail(exitStateConflict, "cannot refresh submission for %s: %v", s.Job, err)
 	}
 	accepted, err := send(ctx, request)
 	if err != nil {
 		return fail(ErrorCode(err), "spawn response is uncertain or refused; replay this same command and receipt request=%s: %v", request.RequestID, err)
-	}
-	path := filepath.Join(dir, submissionPending)
-	if accepted.Request == request.RequestID && submissionMarkerMatches(path, request.RequestID) {
-		if err = os.Remove(path); err != nil {
-			a.warn("hub accepted %s but the pending submission marker could not be cleared: %v", s.Job, err)
-		}
 	}
 	return a.reportAccepted(ctx, hub, accepted)
 }

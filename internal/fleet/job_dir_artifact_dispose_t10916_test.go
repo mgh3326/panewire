@@ -1778,7 +1778,7 @@ func TestJobDirDisposeLatestReadableOwners(t *testing.T) {
 }
 
 func TestJobDirDisposeSurvivingOwner(t *testing.T) {
-	for _, kind := range []string{"job.completed", "job.lost", "job.escalate", eventBriefSent} {
+	for _, kind := range []string{"job.completed", "job.lost", "job.escalate", eventBriefSent, "job.custom_evidence"} {
 		t.Run(kind, func(t *testing.T) {
 			r := newTTLRig(t)
 			r.seedEvidence("j1", nil)
@@ -1843,33 +1843,44 @@ func (h *disposeReplayHub) Submit(ctx context.Context, sub Submission) (Accepted
 	}
 }
 
+// replayFixture saves a request that either expired in retryable or aged
+// out of the hub. Use the filesystem clock for the refresh and advance
+// only the disposal clock after that.
+func replayFixture(t *testing.T, state string) (*ttlRig, *App, Spawn, Submission) {
+	t.Helper()
+	a, s, _, _ := briefSubmitFixture(t, "brief.md")
+	r := newTTLRig(t)
+	a.Jobs = r.a.Jobs
+	s.Owner = "owner"
+	s.Prompt = filepath.Join(r.dir(s.Job), "brief.md")
+	r.write(s.Job, "brief.md", []byte("replay me"))
+	s.Expires = "90m"
+	sub, err := a.PrepareSubmission(t.Context(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.saveSubmission(sub); err != nil {
+		t.Fatal(err)
+	}
+	r.now = time.Now()
+	r.base = r.now.Add(-32 * 24 * time.Hour)
+	r.age(s.Job)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if state == "not_found" {
+			http.Error(w, `{"error":"not_found"}`, 404)
+			return
+		}
+		fmt.Fprintf(w, `{"status":"retryable","expires_at":%q}`, r.base.Format(time.RFC3339))
+	}))
+	t.Cleanup(srv.Close)
+	r.a.Hub = &hubHTTP{base: srv.URL, token: "fixture", client: srv.Client()}
+	return r, a, s, sub
+}
+
 func TestJobDirDisposeReplayInFlight(t *testing.T) {
 	for _, state := range []string{"retryable", "not_found"} {
 		t.Run(state, func(t *testing.T) {
-			a, s, confirmed, _ := briefSubmitFixture(t, "brief.md")
-			r := newTTLRig(t)
-			a.Jobs = r.a.Jobs
-			s.Owner = "owner"
-			s.Prompt = filepath.Join(r.dir(s.Job), "brief.md")
-			r.write(s.Job, "brief.md", []byte("replay me"))
-			sub, err := a.PrepareSubmission(t.Context(), s)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err = a.saveSubmission(sub); err != nil {
-				t.Fatal(err)
-			}
-			r.age(s.Job)
-			r.now = r.base.Add(32 * 24 * time.Hour)
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				if state == "not_found" {
-					http.Error(w, `{"error":"not_found"}`, 404)
-					return
-				}
-				fmt.Fprint(w, `{"status":"retryable","expires_at":"2025-12-01T00:00:00Z"}`)
-			}))
-			defer srv.Close()
-			r.a.Hub = &hubHTTP{base: srv.URL, token: "fixture", client: srv.Client()}
+			r, a, s, sub := replayFixture(t, state)
 			_, id := r.planOf(s.Job)
 			h := &disposeReplayHub{ttlHub: &ttlHub{}, entered: make(chan string, 1), resume: make(chan struct{})}
 			a.Hub = h
@@ -1887,38 +1898,141 @@ func TestJobDirDisposeReplayInFlight(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("replay never reached hub")
 			}
-			// Age the in-flight marker too, so the age gate cannot mask the lock.
-			r.age(s.Job)
 			out, code := r.apply(id, s.Job)
 			close(h.resume)
 			if err := <-done; err == nil {
 				t.Fatal("expected uncertain response")
 			}
-			if code != exitStateConflict || !strings.Contains(out, "locked") || !r.exists(s.Job) {
+			if code != exitStateConflict || !strings.Contains(out, "too-young") || !r.exists(s.Job) {
 				t.Fatalf("apply during replay exit=%d: %s", code, out)
 			}
-			// The client is gone and the lock is free. The previous hub
-			// answer is still visible, even past the local age floor.
-			out, code = r.apply(id, s.Job)
-			if code != exitStateConflict || !strings.Contains(out, "spawn-pending") {
-				t.Fatalf("apply after uncertain POST exit=%d: %s", code, out)
-			}
-			wantRefused(t, r, s.Job, "spawn-pending")
+			wantRefused(t, r, s.Job, "too-young")
 			saved, _, err := readSubmissionSpawn(r.dir(s.Job))
 			if err != nil || saved.RequestID != sub.RequestID || !r.exists(filepath.Join(s.Job, "brief.md")) {
 				t.Fatalf("lost replay evidence: %v", err)
 			}
 
-			// A successful repeat with the original key reconciles the POST.
-			a.Hub = confirmed
-			if err := a.SubmitSpawn(t.Context(), s); err != nil {
+			if state == "not_found" {
+				r.now = r.now.Add(5 * 24 * time.Hour)
+				wantRefused(t, r, s.Job, "spawn-status-unreadable")
+			}
+			info, err := os.Stat(filepath.Join(r.dir(s.Job), "submission.json"))
+			if err != nil {
 				t.Fatal(err)
 			}
-			if len(confirmed.got) != 1 || confirmed.got[0].RequestID != sub.RequestID {
-				t.Fatal("reconciliation did not reuse the receipt")
+			r.now = info.ModTime().Add(32 * 24 * time.Hour)
+			_, fresh := r.planOf(s.Job)
+			if out, code := r.apply(fresh, s.Job); code != 0 || r.exists(s.Job) {
+				t.Fatalf("apply after retention exit=%d: %s", code, out)
 			}
-			r.a.Hub = &ttlHub{status: "failed"}
-			r.planOf(s.Job)
 		})
+	}
+}
+
+// Pause between saving the receipt and sending by withholding the feature
+// probe's response. Expiry's hooks release it on either side of the rename.
+func TestJobDirDisposeReplayAtRename(t *testing.T) {
+	for _, state := range []string{"retryable", "not_found"} {
+		for _, when := range []string{"before", "after"} {
+			t.Run(state+"/"+when, func(t *testing.T) {
+				r, a, s, sub := replayFixture(t, state)
+				_, id := r.planOf(s.Job)
+				req, err := parseJobDirDispose(planArgs(s.Job, "--apply", "--plan", id))
+				if err != nil {
+					t.Fatal(err)
+				}
+				d := &jobDirDisposer{a: r.a, req: req}
+				var out bytes.Buffer
+				r.a.Out = &out
+				ready, resume := make(chan struct{}, 1), make(chan struct{})
+				posted := make(chan string, 1)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					if req.Method == http.MethodGet {
+						ready <- struct{}{}
+						select {
+						case <-resume:
+							fmt.Fprint(w, `{"features":["spawn_expires_v1"]}`)
+						case <-req.Context().Done():
+						}
+						return
+					}
+					var got Submission
+					if err := json.NewDecoder(req.Body).Decode(&got); err != nil {
+						t.Error(err)
+					}
+					posted <- got.RequestID
+					w.WriteHeader(http.StatusAccepted)
+					fmt.Fprintf(w, `{"job_id":%q,"request_id":%q,"status":"accepted"}`, s.Job, got.RequestID)
+				}))
+				defer srv.Close()
+				a.Hub = &hubHTTP{base: srv.URL, token: "fixture", client: srv.Client()}
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- a.SubmitSpawn(ctx, s) }()
+				select {
+				case <-ready:
+				case err := <-done:
+					t.Fatalf("stopped before feature probe: %v", err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				var sentErr error
+				send := func() {
+					close(resume)
+					sentErr = <-done
+				}
+				if when == "before" {
+					d.gate.beforeRename = func(string) { send() }
+				} else {
+					d.gate.afterRename = func(string, string) { send() }
+				}
+				err = d.run(ctx)
+				if when == "after" {
+					if err != nil || ErrorCode(sentErr) != exitStateConflict || len(posted) != 0 || r.exists(s.Job) {
+						t.Fatalf("expiry=%v submit=%v POSTs=%d: %s", err, sentErr, len(posted), out.String())
+					}
+					return
+				}
+				if sentErr != nil || len(posted) != 1 || <-posted != sub.RequestID {
+					t.Fatalf("expected one POST with the saved key before rename: %v", sentErr)
+				}
+				if exitCodeOf(err) != exitStateConflict || !r.exists(s.Job) || r.record(id).Rows[0].Outcome != "changed-during-pass" {
+					t.Fatalf("expiry=%v submit=%v: %s", err, sentErr, out.String())
+				}
+			})
+		}
+	}
+}
+
+func TestJobDirDisposeRejectedSubmission(t *testing.T) {
+	a, s, _, _ := briefSubmitFixture(t, "brief.md")
+	r := newTTLRig(t)
+	a.Jobs = r.a.Jobs
+	s.Owner = "owner"
+	s.Prompt = filepath.Join(r.dir(s.Job), "brief.md")
+	r.write(s.Job, "brief.md", []byte("rejected brief"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost {
+			http.Error(w, `{"error":"task_role_claimed"}`, http.StatusConflict)
+			return
+		}
+		http.Error(w, `{"error":"not_found"}`, http.StatusNotFound)
+	}))
+	defer srv.Close()
+	a.Hub = &hubHTTP{base: srv.URL, token: "fixture", client: srv.Client()}
+	r.a.Hub = a.Hub
+	if err := a.SubmitSpawn(t.Context(), s); ErrorCode(err) != exitDuplicate {
+		t.Fatalf("expected a refused POST: %v", err)
+	}
+	wantRefused(t, r, s.Job, "too-young")
+	info, err := os.Stat(filepath.Join(r.dir(s.Job), "submission.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.now = info.ModTime().Add(32 * 24 * time.Hour)
+	_, id := r.planOf(s.Job)
+	if out, code := r.apply(id, s.Job); code != 0 || r.exists(s.Job) {
+		t.Fatalf("apply after 409 and old 404 exit=%d: %s", code, out)
 	}
 }
