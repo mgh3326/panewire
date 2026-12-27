@@ -29,6 +29,9 @@ func nodeSpawnRefusalFix(code, rule string) string {
 		return "Inspect the saved operation and same node journal; reconcile the attempt before retrying or closing any pane."
 	}
 	if reason, ok := strings.CutPrefix(code, "checkout_refused:"); ok {
+		if strings.HasPrefix(reason, "successor_stale: ") && strings.HasSuffix(reason, " origin=none") {
+			return "The branch is not on origin (it was never pushed or was deleted); push it at the commit named in the request, then submit a new request."
+		}
 		// A prepare that names its detail appends it after ": " (a successor's
 		// wanted and origin commits, a branch relation); the fix reads the
 		// outcome alone.

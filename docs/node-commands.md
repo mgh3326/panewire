@@ -1536,7 +1536,9 @@ closed shape: `refs/heads/<branch>` or `pull/<n>/head`.
   someone pushed after the brief and a successor must not start behind it, so
   it refuses `successor_stale` with `reason` `want=<sha> origin=<sha>`
   (`origin=none` when the branch is not on origin) before anything is
-  prepared. A never-pushed snapshot branch gets no upstream; the first
+  prepared. When `origin=none`, the fix tells you to push the named commit and
+  submit a new request; otherwise it says origin moved past the named commit.
+  A never-pushed snapshot branch gets no upstream; the first
   `git push` of it names origin and the branch. A worktree of the clone that already holds the branch refuses
   `branch_in_use` with `reason` `worktree=<dir>`; the branch is never forced or
   stolen. The exception is an unlocked linked worktree on the branch with
@@ -1572,7 +1574,7 @@ refused. A missing clone is created with `git clone <origin>`.
 | `busy` | Another git op holds the per-clone lock; `retry_after_s` is set. |
 | `cancelled` | The caller's context was cancelled while waiting for the per-clone lock; the lock was never taken, nothing ran, and there is no `retry_after_s`. |
 | `branch-elsewhere` | The branch is checked out elsewhere, `dir` sits on another branch/commit, or the branch is not on origin where required. |
-| `successor_stale` | A successor checkout's freshly fetched `origin/<branch>` is not the commit the request names — or, for a snapshot fetch, not an ancestor of it; `reason` carries `want=<sha> origin=<sha>`. |
+| `successor_stale` | A successor checkout's freshly fetched `origin/<branch>` is not the commit the request names — or, for a snapshot fetch, not an ancestor of it; `reason` carries `want=<sha> origin=<sha>`. With `origin=none`, the branch is not on origin (it was never pushed or was deleted), and the fix says to push the named commit and submit a new request. |
 | `branch_in_use` | A successor checkout's branch is held by another worktree of the clone that the node does not release (only an eligible inactive linked worktree is detached); `reason` carries `worktree=<dir>`. |
 | `sha-missing` | The fetched ref does not resolve to `sha`, or the commit is not in the clone after fetching. |
 | `origin-mismatch` | The existing clone tracks a different owner/repo. |
