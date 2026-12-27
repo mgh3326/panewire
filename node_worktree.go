@@ -1220,7 +1220,7 @@ func nodeGitSubcommand(args []string) string {
 
 func (client *HubClient) nodePrepareBranch(ctx context.Context, tracker *nodeGitTracker, clone, dir string, jobDir nodeJobDirID, args nodeWorktreePrepareArgs, result *nodeWorktreePrepareResult) string {
 	git := tracker.git
-	if _, err := git(ctx, "-C", clone, "fetch", "--prune", "origin"); err != nil {
+	if _, err := git(ctx, "-C", clone, "fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"); err != nil {
 		return nodeOutcomeGitFailed
 	}
 	if args.Sha != "" {
@@ -1349,10 +1349,10 @@ func (client *HubClient) nodePrepareBranch(ctx context.Context, tracker *nodeGit
 	if originTip == "" || !strings.EqualFold(originTip, expected) {
 		return nodePrepareBranchElsewhere
 	}
-	if err := tracker.add(ctx, client.nodeAddRunner(), clone, dir, nodeWorktreeAddIntent{Mode: "branch", Branch: args.Branch, Sha: args.Sha}, "-C", clone, "worktree", "add", "-b", args.Branch, dir, "origin/"+args.Branch); err != nil {
+	if err := tracker.add(ctx, client.nodeAddRunner(), clone, dir, nodeWorktreeAddIntent{Mode: "branch", Branch: args.Branch, Sha: args.Sha}, "-C", clone, "worktree", "add", "-b", args.Branch, dir, expected); err != nil {
 		return nodeOutcomeGitFailed
 	}
-	if _, err := git(ctx, "-C", dir, "branch", "--set-upstream-to", "origin/"+args.Branch, args.Branch); err != nil {
+	if err := nodeSetSuccessorUpstream(ctx, git, dir, args.Branch); err != nil {
 		return nodeOutcomeGitFailed
 	}
 	return nodePreparePrepared
@@ -1380,7 +1380,7 @@ func (client *HubClient) nodePrepareBranch(ctx context.Context, tracker *nodeGit
 func (client *HubClient) nodePrepareSuccessor(ctx context.Context, tracker *nodeGitTracker, clone, dir string, jobDir nodeJobDirID, args nodeWorktreePrepareArgs, result *nodeWorktreePrepareResult) string {
 	git := tracker.git
 	result.CheckoutMode = nodeCheckoutBranch
-	if _, err := git(ctx, "-C", clone, "fetch", "--prune", "origin"); err != nil {
+	if _, err := git(ctx, "-C", clone, "fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"); err != nil {
 		return nodeOutcomeGitFailed
 	}
 	if args.Fetch != "" {
@@ -1524,7 +1524,7 @@ func (client *HubClient) nodePrepareSuccessor(ctx context.Context, tracker *node
 	}
 	add := []string{"-C", clone, "worktree", "add", dir, args.Branch}
 	if localTip == "" {
-		start := "origin/" + args.Branch
+		start := want
 		if args.Fetch != "" {
 			// A snapshot successor branches at the snapshot commit, not at
 			// the pushed tip.
@@ -1733,7 +1733,13 @@ func nodeGitTransactionOutput() (*os.File, *os.File, error) {
 // continues. `git worktree add -b` leaves no upstream, and a branch a failed
 // earlier prepare left behind may have none either.
 func nodeSetSuccessorUpstream(ctx context.Context, git relayCommandRunner, dir, branch string) error {
-	_, err := git(ctx, "-C", dir, "branch", "--set-upstream-to", "origin/"+branch, branch)
+	// Git cannot infer an upstream for an explicitly fetched ref when the
+	// clone's configured fetch refspec is single-branch. Record the branch's
+	// normal upstream mapping without changing remote.origin.fetch.
+	if _, err := git(ctx, "-C", dir, "config", "--local", "branch."+branch+".remote", "origin"); err != nil {
+		return err
+	}
+	_, err := git(ctx, "-C", dir, "config", "--local", "branch."+branch+".merge", "refs/heads/"+branch)
 	return err
 }
 
@@ -2038,7 +2044,7 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 	if !args.Detached {
 		// origin/* refs are a cache: refresh them before they prove "merged" or
 		// "pushed", and fail closed when the remote cannot be read.
-		if _, err := git(ctx, "-C", main, "fetch", "--prune", "--no-tags", "origin"); err != nil {
+		if _, err := git(ctx, "-C", main, "fetch", "--prune", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*"); err != nil {
 			// Inconclusive, not a proven "unmerged": nothing is removed either way.
 			return nodeWorktreeRemoveResult{Outcome: nodeOutcomeGitFailed}, ""
 		}
