@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -263,5 +264,127 @@ func TestPaneSweepContinuedSessionNamelessPass(t *testing.T) {
 	f.at(120)
 	if len(f.closed()) != 1 {
 		t.Fatalf("closed=%v info=%v", f.closed(), f.info)
+	}
+}
+
+// Change one listing after the first screen read. Later listings, including
+// those for other candidates, show the pane idle again.
+func interruptContinuedListing(f *paneSweepFixture, pane string, listing int) {
+	read := false
+	f.onPaneRead(func() { read = true })
+	base := f.runner.Do
+	seen := 0
+	f.runner.Do = func(c Command) Result {
+		if read && c.Name == "herdr" && strings.Join(c.Args, " ") == "agent list" {
+			seen++
+			if seen == listing {
+				previous := f.status[pane]
+				f.status[pane] = "working"
+				defer func() { f.status[pane] = previous }()
+			}
+		}
+		return base(c)
+	}
+}
+
+func TestPaneSweepContinuedSessionUsageListing(t *testing.T) {
+	f := continuedSessionFixture(t)
+	interruptContinuedListing(f, "p-j", 2)
+	f.at(60)
+	if len(f.closed()) != 0 {
+		t.Fatalf("closed after work during session lookup: %v", f.info)
+	}
+	f.at(65)
+	f.at(124)
+	if len(f.closed()) != 0 {
+		t.Fatalf("closed before a new hour: %v", f.info)
+	}
+	f.at(125)
+	if len(f.closed()) != 1 {
+		t.Fatalf("still open after a new hour: %v", f.info)
+	}
+}
+
+func TestPaneSweepContinuedSessionOtherCandidate(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		keep  bool
+		start int
+	}{
+		{"ordinary", false, 1},
+		{"kept", true, 1440},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPaneSweepFixture(t)
+			for _, id := range []string{"a", "b"} {
+				pane := f.job(id, "implementer", "4"+id, map[string]any{
+					"keep": tc.keep && id == "b", "cwd": "/work/" + id,
+					"harness_session": map[string]any{"kind": "claude", "id": "original-" + id},
+				})
+				f.tasks["4"+id] = "merged"
+				f.cwds[pane], f.sessions[pane] = "/work/"+id, `{"value":"copy-`+id+`"}`
+			}
+			f.status["p-a"] = "blocked"
+			f.at(0)
+			f.status["p-a"] = "idle"
+			f.at(tc.start)
+			interruptContinuedListing(f, "p-b", 1)
+			f.at(tc.start + 60)
+			if got := f.closed(); len(got) != 1 || got[0] != "p-a" {
+				t.Fatalf("only a should close: %v info=%v", got, f.info)
+			}
+			f.at(tc.start + 65)
+			f.at(tc.start + 124)
+			if len(f.closed()) != 1 {
+				t.Fatalf("b closed before a new hour: %v", f.info)
+			}
+			f.at(tc.start + 125)
+			if got := f.closed(); len(got) != 2 || got[1] != "p-b" {
+				t.Fatalf("closed=%v info=%v", got, f.info)
+			}
+		})
+	}
+}
+
+func TestPaneSweepContinuedSessionListingScope(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		other, fail, wantClose bool
+	}{
+		{"other session", true, false, true},
+		{"failed listing", false, true, false},
+		{"missing pane", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := continuedSessionFixture(t)
+			read := f.sweeper.TaskState
+			called := false
+			f.sweeper.TaskState = func(ctx context.Context, task string) (TaskStatus, error) {
+				if !called {
+					called = true
+					route := *f.a
+					if tc.other {
+						route.HerdrSession = f.a.herdrSession() + "-other"
+					}
+					base := f.runner.Do
+					f.runner.Do = func(c Command) Result {
+						if tc.fail {
+							return Result{Code: 1, Err: "down"}
+						}
+						return herdrList(t, "agents", []Agent{})
+					}
+					_, err := route.agents(ctx)
+					f.runner.Do = base
+					if (err != nil) != tc.fail {
+						t.Fatalf("agent list: %v", err)
+					}
+				}
+				return read(ctx, task)
+			}
+			f.at(60)
+			if !called || (len(f.closed()) > 0) != tc.wantClose {
+				t.Fatalf("called=%t closed=%v info=%v", called, f.closed(), f.info)
+			}
+		})
 	}
 }

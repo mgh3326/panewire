@@ -144,6 +144,14 @@ func (a Agent) SessionID() string {
 }
 
 func (a *App) agents(ctx context.Context) ([]Agent, error) {
+	agents, err := a.listAgents(ctx)
+	if w, ok := ctx.Value(agentListingWatchKey{}).(agentListingWatch); ok && w.session == a.herdrSession() {
+		w.observe(agents, err)
+	}
+	return agents, err
+}
+
+func (a *App) listAgents(ctx context.Context) ([]Agent, error) {
 	r := a.call(ctx, "herdr", "agent", "list")
 	if e := check(r, "herdr agent list"); e != nil {
 		return nil, e
