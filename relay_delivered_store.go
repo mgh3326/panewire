@@ -133,9 +133,9 @@ func (s *Store) RelayFirstDeliveredLastAt(ctx context.Context, pane string) (tim
 }
 
 // RelayFirstDelivery is a pane's newest first delivery that was an order, not
-// an info, as the blocked-notice rule reads it. BlockedHead is the head of that delivery when it is a
-// blocked-head notice and empty otherwise. OtherAt is the newest other delivery
-// the store knows of, zero when there is none.
+// an info, as the blocked-notice rule reads it. BlockedHead is the head of that
+// delivery when it is a blocked-head notice and empty otherwise. OtherAt is the
+// newest other delivery the store knows of, zero when there is none.
 type RelayFirstDelivery struct {
 	At          time.Time
 	BlockedHead string
