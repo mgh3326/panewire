@@ -25,14 +25,32 @@ ingress. `--deliver` selects the class for **all emit kinds** and `--type`
 declares one of the [notification types](desk-inbox.md#desk-inbox-delivery); an unknown
 value is a usage error. New types include `merged`, `idle-wake`, `progress`,
 `deploy-approval`, `watch-hold`, `culprit-hold`, and `automation-failed`. The existing JSON `deliver` field remains the
-separate node timing policy (`idle`, `now`, `max_wait=...`). No new field is sent
-in `relay.inject`; old daemons accept exactly their existing envelope. Missing
+separate node timing policy (`idle`, `now`, `max_wait=...`). `delivery_class` is
+not sent in `relay.inject`, and `notify_type` only to a node that announces it
+([The `relay.inject` envelope](#the-relayinject-envelope)); old daemons accept
+exactly their existing envelope. Missing
 classes or types from old emitters/daemons are classified at the upgraded hub. An old
 hub does not understand explicit classes or types: upgrade the hub first, then nodes and
 emitters. An old daemon drops the explicit overrides, so only hub policy applies
 until that node upgrades. On the operator ingress path to an inbox-only lane,
 `delivery_class=interrupt` sends `deliver=directive` unless `deliver=now` is
 also given ([Inbox-only lanes](#inbox-only-lanes), hk 6553).
+
+## The `relay.inject` envelope
+
+The envelope of a relay with a durable event id has eight fields: `type`, `kind`,
+`job_id`, `pane`, `text`, `lane`, `event_id` and `deliver`. The optional ninth is
+`notify_type`, a string of at most 32 bytes of `[a-z_-]`. The node counts fields
+and rejects any other envelope, so a ninth field would lose the relay on an older
+node. A node announces the hello capability `relay_notify_type_v1`, and the hub
+removes the field from every send to a connection that did not.
+
+The hub sets it for a `lane.event` that has a type. A held batch (`held-` event
+id) never carries it, since it can hold orders. A replay rebuilt from a
+handoffkeep record takes the type from the hub's inbox row, so a hub without an
+inbox replays without it. The node keeps the type on a held relay row. Its one use
+is that an `info` is not a new order for the stall net
+([config](config.md)); a missing type counts as an order.
 
 ## Policy
 

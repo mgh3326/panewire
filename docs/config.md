@@ -707,6 +707,11 @@ command other than the agent or shell resets that interval. Under decision
 idle pane after either event is normal. Those events suppress a stall while no
 new order has been first delivered to the pane after the event. A replay keeps
 the event's original first-delivery time and does not count as a new order. A
+relayed `info` lane event asks for nothing and is not a new order either (hk
+10932): it leaves the pane's order time (`order_at` in
+`relay_pane_first_delivery`) where it was. Every other relay delivery is an
+order, one of unknown type included (a hub that sends no type, or a held batch;
+[quiet delivery](quiet-delivery.md#the-relayinject-envelope)). A
 new order first delivered after READY or a findings reply reopens examination;
 an idle pane past the limit can then be raised as a stall. ESC suppresses the
 examination for the current attempt. When the candidate is a completed job
@@ -741,10 +746,10 @@ The same limit also covers a blocked-head notice for an older commit. A relay
 delivery is a blocked-head notice when its text is one line with exactly one
 `[mergewake]` marker, `[mergewake] BLOCKED <owner>/<repo>#<n> head=<7 to 40
 lowercase hex> |`; the node records the head with the first delivery to the
-pane (`blocked_head` in `relay_pane_first_delivery`), and every other delivery
-records it empty. The pane is left alone, when the push test does not hold, only
+pane (`blocked_head` in `relay_pane_first_delivery`), every other order records
+it empty, and an `info` leaves it. The pane is left alone, when the push test does not hold, only
 if all of these hold: the order's first delivery is the pane's newest relay
-delivery and that delivery is a blocked-head notice; HEAD equals the upstream
+order and that order is a blocked-head notice; HEAD equals the upstream
 tracking ref of the worktree at the agent row's cwd; the named head resolves to
 one local commit that is not HEAD and is an ancestor of HEAD; and HEAD's
 committer time, at whole seconds, is at or after the newest other delivery to
@@ -766,8 +771,8 @@ is the design lane, which gets only the blocked event. The design lane either
 resumes the pane or corrects the classification; if it cannot recover the pane it
 closes the job with a reason, and the owner gets the terminal job notice. A worker
 whose newest decision, blocked, ready or findings event to its owner is newer than
-the last prompt or order delivered to its pane is waiting on its own lane, not
-stalled, and nothing is sent. A Claude pane with a running-shells footer is kept
+the last prompt, order or `info` delivered to its pane (an `info` can be the
+answer) is waiting on its own lane, not stalled, and nothing is sent. A Claude pane with a running-shells footer is kept
 with reason `background_shells` for up to 6h, after which the stall is raised with
 the shell count. A later return to work starts a new interval.
 An account look (hk 10622) comes sooner for a Claude pane whose screen shows the
