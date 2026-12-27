@@ -22,6 +22,9 @@ type relayHeld struct {
 	// occupant at delivery time; '' marks a row no hold-time identity exists
 	// for and is never treated as a match.
 	Lease string
+	// NotifyType is the relayed event's notify_type, "" when unknown. Unknown
+	// counts as an order when the delivery is recorded.
+	NotifyType string
 	// staleScreen is the digest of the screen a release proved stale-working
 	// (hk 3517) and is set on a row only for the one inject that follows. It is
 	// never persisted.
@@ -44,9 +47,9 @@ func (s *Store) InsertRelayHeld(ctx context.Context, held relayHeld) (bool, erro
 			return false, err
 		}
 	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO relay_held(pane,lane,event_id,job_id,text,held_since,deliver_policy,max_wait,recv_seq,edited,attempts,lease)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(lane,event_id) DO NOTHING`, held.Pane, held.Lane, held.EventID, held.JobID, held.Text,
-		held.HeldSince.UnixMilli(), held.DeliverPolicy, held.MaxWait.Milliseconds(), next, boolInt(held.Edited), held.Attempts, held.Lease)
+	result, err := tx.ExecContext(ctx, `INSERT INTO relay_held(pane,lane,event_id,job_id,text,held_since,deliver_policy,max_wait,recv_seq,edited,attempts,lease,notify_type)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(lane,event_id) DO NOTHING`, held.Pane, held.Lane, held.EventID, held.JobID, held.Text,
+		held.HeldSince.UnixMilli(), held.DeliverPolicy, held.MaxWait.Milliseconds(), next, boolInt(held.Edited), held.Attempts, held.Lease, held.NotifyType)
 	if err != nil {
 		return false, err
 	}
@@ -73,7 +76,7 @@ func (s *Store) SetRelayHeldObserver(fn func()) {
 func (s *Store) RelayHeldForPane(ctx context.Context, pane string) ([]relayHeld, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT pane,lane,event_id,job_id,text,held_since,deliver_policy,max_wait,recv_seq,edited,attempts,lease
+	rows, err := s.db.QueryContext(ctx, `SELECT pane,lane,event_id,job_id,text,held_since,deliver_policy,max_wait,recv_seq,edited,attempts,lease,notify_type
 FROM relay_held WHERE pane=? ORDER BY recv_seq`, pane)
 	if err != nil {
 		return nil, err
@@ -85,7 +88,7 @@ FROM relay_held WHERE pane=? ORDER BY recv_seq`, pane)
 func (s *Store) RelayHeldAll(ctx context.Context) ([]relayHeld, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT pane,lane,event_id,job_id,text,held_since,deliver_policy,max_wait,recv_seq,edited,attempts,lease
+	rows, err := s.db.QueryContext(ctx, `SELECT pane,lane,event_id,job_id,text,held_since,deliver_policy,max_wait,recv_seq,edited,attempts,lease,notify_type
 FROM relay_held ORDER BY pane,recv_seq`)
 	if err != nil {
 		return nil, err
@@ -100,8 +103,8 @@ func (s *Store) RelayHeldByKey(ctx context.Context, lane string, eventID int64) 
 	var item relayHeld
 	var heldSince, maxWait int64
 	var edited int
-	err := s.db.QueryRowContext(ctx, `SELECT pane,lane,event_id,job_id,text,held_since,deliver_policy,max_wait,recv_seq,edited,attempts,lease
-FROM relay_held WHERE lane=? AND event_id=?`, lane, eventID).Scan(&item.Pane, &item.Lane, &item.EventID, &item.JobID, &item.Text, &heldSince, &item.DeliverPolicy, &maxWait, &item.RecvSeq, &edited, &item.Attempts, &item.Lease)
+	err := s.db.QueryRowContext(ctx, `SELECT pane,lane,event_id,job_id,text,held_since,deliver_policy,max_wait,recv_seq,edited,attempts,lease,notify_type
+FROM relay_held WHERE lane=? AND event_id=?`, lane, eventID).Scan(&item.Pane, &item.Lane, &item.EventID, &item.JobID, &item.Text, &heldSince, &item.DeliverPolicy, &maxWait, &item.RecvSeq, &edited, &item.Attempts, &item.Lease, &item.NotifyType)
 	if err == sql.ErrNoRows {
 		return relayHeld{}, false, nil
 	}
@@ -118,7 +121,7 @@ func scanRelayHeld(rows *sql.Rows) ([]relayHeld, error) {
 		var item relayHeld
 		var heldSince, maxWait int64
 		var edited int
-		if err := rows.Scan(&item.Pane, &item.Lane, &item.EventID, &item.JobID, &item.Text, &heldSince, &item.DeliverPolicy, &maxWait, &item.RecvSeq, &edited, &item.Attempts, &item.Lease); err != nil {
+		if err := rows.Scan(&item.Pane, &item.Lane, &item.EventID, &item.JobID, &item.Text, &heldSince, &item.DeliverPolicy, &maxWait, &item.RecvSeq, &edited, &item.Attempts, &item.Lease, &item.NotifyType); err != nil {
 			return nil, err
 		}
 		item.HeldSince = time.UnixMilli(heldSince)

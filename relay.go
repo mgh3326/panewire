@@ -1027,7 +1027,11 @@ func relayInjectDirective(kind string, event hubJobEventPayload, route reportRel
 	if deliver == "" {
 		deliver = "idle"
 	}
-	return hubRelayInjectEvent{Type: "relay.inject", Kind: kind, JobID: event.JobID, Pane: route.Pane, Text: relayTextForKind(kind, event), Lane: event.OwnerLane, EventID: eventID, Deliver: deliver}
+	directive := hubRelayInjectEvent{Type: "relay.inject", Kind: kind, JobID: event.JobID, Pane: route.Pane, Text: relayTextForKind(kind, event), Lane: event.OwnerLane, EventID: eventID, Deliver: deliver}
+	if kind == "lane.event" {
+		directive.NotifyType = relayWireNotifyType(event.EventID, event.NotifyType)
+	}
+	return directive
 }
 
 // An unrouted/temporarily disconnected target remains observable to the

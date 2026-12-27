@@ -78,6 +78,13 @@ func (s *laneInboxStore) rowIDForKey(key string) (int64, error) {
 }
 
 func (s *laneInboxStore) laneEventRouteMetadata(key string) (int64, string, error) {
+	id, event, err := s.storedLaneEvent(key)
+	return id, event.RoutedLane, err
+}
+
+// storedLaneEvent is the lane_inbox row id and event stored under a relay key.
+// The id is set even when the payload cannot be read.
+func (s *laneInboxStore) storedLaneEvent(key string) (int64, hubJobEventPayload, error) {
 	ctx, done := s.op(s.life)
 	defer done()
 	where, args := s.eventKeyPredicate(key)
@@ -85,13 +92,13 @@ func (s *laneInboxStore) laneEventRouteMetadata(key string) (int64, string, erro
 	var raw string
 	err := s.db.QueryRowContext(ctx, s.q(`SELECT id,payload FROM lane_inbox WHERE `+where), args...).Scan(&id, &raw)
 	if err != nil {
-		return 0, "", err
+		return 0, hubJobEventPayload{}, err
 	}
 	var event hubJobEventPayload
 	if err := json.Unmarshal([]byte(raw), &event); err != nil {
-		return id, "", err
+		return id, hubJobEventPayload{}, err
 	}
-	return id, event.RoutedLane, nil
+	return id, event, nil
 }
 
 // laneEventPayloadForOldHub is the lane.event payload a node sends to a hub

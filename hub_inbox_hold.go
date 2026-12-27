@@ -197,6 +197,14 @@ func (h *HubServer) inboxRelayDirective(kind string, e hubJobEventPayload, route
 		e = h.withLaneInboxID(e)
 	}
 	d := relayInjectDirective(kind, e, route, id)
+	if h.inbox != nil && kind == "lane.event" && d.EventID != 0 && d.NotifyType == "" {
+		// A replayed event is rebuilt from its record, which has no
+		// notify_type either; the inbox row does. Only the wire field takes it,
+		// so the replay is routed as before.
+		if _, stored, err := h.inbox.store.storedLaneEvent(relayEventDedupeKey(kind, e)); err == nil {
+			d.NotifyType = relayWireNotifyType(e.EventID, stored.NotifyType)
+		}
+	}
 	d.Text = h.appendInboxSummary(kind, e, h.receivingLane(kind, e), d.Text)
 	if h.inbox == nil || kind != "lane.event" || !strings.HasPrefix(e.EventID, "held-") {
 		return d

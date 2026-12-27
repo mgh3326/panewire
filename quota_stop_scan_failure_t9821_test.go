@@ -658,7 +658,7 @@ func TestT9821T9StallNetLookupErrors(t *testing.T) {
 		m.sequence = func(context.Context, string) (int64, string, error) { return 7, "idle", nil }
 		m.lastComplete = func(context.Context, string, string) (time.Time, bool, error) { return time.Time{}, false, nil }
 		m.lastDone = func(context.Context, HubActiveJob) (time.Time, bool) { return time.Time{}, false }
-		m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) { return time.Time{}, nil }
+		m.lastDelivery = func(context.Context, HubActiveJob, string, bool) (time.Time, error) { return time.Time{}, nil }
 		m.lastAsk = func(context.Context, string, string) (time.Time, bool, error) { return time.Time{}, false, nil }
 		m.record = func(context.Context, string, string, string) error { return nil }
 		if err := m.drain(ctx, rig.now); err != nil {
@@ -709,7 +709,7 @@ func TestT9821T10StallActPoolUsesRecoveredProfile(t *testing.T) {
 	m.sequence = func(context.Context, string) (int64, string, error) { return 7, "idle", nil }
 	m.lastComplete = func(context.Context, string, string) (time.Time, bool, error) { return time.Time{}, false, nil }
 	m.lastDone = func(context.Context, HubActiveJob) (time.Time, bool) { return time.Time{}, false }
-	m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) { return time.Time{}, nil }
+	m.lastDelivery = func(context.Context, HubActiveJob, string, bool) (time.Time, error) { return time.Time{}, nil }
 	m.lastAsk = func(context.Context, string, string) (time.Time, bool, error) { return time.Time{}, false, nil }
 	m.record = func(context.Context, string, string, string) error { return nil }
 	exam := stallSafetyExamination{job: job.JobID, pane: pane, attempt: attempt, since: since}

@@ -118,7 +118,7 @@ type stallSafetyManager struct {
 	// completion when it is at or after the last delivery under whole-second
 	// done precision.
 	lastDone     func(context.Context, HubActiveJob) (time.Time, bool)
-	lastDelivery func(context.Context, HubActiveJob, string) (time.Time, error)
+	lastDelivery func(context.Context, HubActiveJob, string, bool) (time.Time, error)
 	// designLane receives every unrecognised stall (--stall-design-lane).
 	designLane string
 	// enqueue hands the account notices (job_inactivity_account_prompt.go) to
@@ -210,7 +210,7 @@ func newStallSafetyManager(q *quotaStopManager, _ *idleWakeManager, limit time.D
 	m.lastDone = func(_ context.Context, job HubActiveJob) (time.Time, bool) {
 		return jobDoneAt(filepath.Join(q.root, "jobs"), job.JobID)
 	}
-	m.lastDelivery = func(ctx context.Context, job HubActiveJob, pane string) (time.Time, error) {
+	m.lastDelivery = func(ctx context.Context, job HubActiveJob, pane string, ordersOnly bool) (time.Time, error) {
 		a := &fleet.App{Jobs: filepath.Join(q.root, "jobs")}
 		last, _, err := a.StallLastDelivery(job.JobID)
 		if err != nil {
@@ -218,8 +218,15 @@ func newStallSafetyManager(q *quotaStopManager, _ *idleWakeManager, limit time.D
 		}
 		// The pane's last delivery is the newest of the job's own prompts, the
 		// proven prompt submissions to the pane (an owner's answer included) and
-		// the relay deliveries to it.
-		for _, source := range []func(context.Context, string) (time.Time, bool, error){q.store.ProvenDeliveryLastAt, q.store.RelayFirstDeliveredLastAt} {
+		// the relay deliveries to it; ordersOnly leaves out a relayed info.
+		relayed := q.store.RelayFirstDeliveredLastAt
+		if ordersOnly {
+			relayed = func(ctx context.Context, pane string) (time.Time, bool, error) {
+				first, ok, err := q.store.RelayFirstDeliveryNotice(ctx, pane)
+				return first.At, ok, err
+			}
+		}
+		for _, source := range []func(context.Context, string) (time.Time, bool, error){q.store.ProvenDeliveryLastAt, relayed} {
 			at, ok, err := source(ctx, pane)
 			if err != nil {
 				return time.Time{}, err
@@ -416,14 +423,14 @@ func newStallSafetyManager(q *quotaStopManager, _ *idleWakeManager, limit time.D
 }
 
 // askedOwner reports whether the worker on pane asked its owner lane something
-// after the last order or prompt its job's pane received. An ask with no
+// after the last order, info or prompt its job's pane received. An ask with no
 // delivery before it counts. Nothing is sent for an asked stall.
 func (m *stallSafetyManager) askedOwner(ctx context.Context, job HubActiveJob, pane string) (bool, error) {
 	asked, ok, err := m.lastAsk(ctx, pane, job.OwnerLane)
 	if err != nil || !ok {
 		return false, err
 	}
-	delivered, err := m.lastDelivery(ctx, job, pane)
+	delivered, err := m.lastDelivery(ctx, job, pane, false)
 	if err != nil {
 		return false, err
 	}
@@ -440,7 +447,9 @@ func (m *stallSafetyManager) completedTurnOrder(ctx context.Context, job HubActi
 		found = err == nil && !completeAt.IsZero()
 	}
 	doneAt, doneFound := m.lastDone(ctx, job)
-	delivered, err := m.lastDelivery(ctx, job, pane)
+	// A completion or a done is ordered against orders only: an info asks for
+	// nothing (hk 10932). Without either, every delivery counts.
+	delivered, err := m.lastDelivery(ctx, job, pane, found || doneFound)
 	if err != nil {
 		if !found && !doneFound {
 			return false, false, time.Time{}, nil

@@ -84,7 +84,7 @@ func TestPostReadyInfoCompletedTurnOrder(t *testing.T) {
 			m.lastDone = func(context.Context, HubActiveJob) (time.Time, bool) {
 				return time.Time{}, false
 			}
-			m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) {
+			m.lastDelivery = func(context.Context, HubActiveJob, string, bool) (time.Time, error) {
 				return tc.delivered, nil
 			}
 			switch {
@@ -137,7 +137,7 @@ func TestPostReadyInfoSeamErrorIsNoInfo(t *testing.T) {
 	m.lastDone = func(context.Context, HubActiveJob) (time.Time, bool) {
 		return time.Time{}, false
 	}
-	m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) {
+	m.lastDelivery = func(context.Context, HubActiveJob, string, bool) (time.Time, error) {
 		return base.Add(2 * time.Minute), nil
 	}
 	m.lastInfo = func(context.Context, string, string) (time.Time, bool, error) {
