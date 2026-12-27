@@ -336,14 +336,16 @@ all of these hold:
 
 - The recorded tab is non-empty. The pane id, name and tab match exactly,
   and the sweep's idle clock has seen `idle` or `done` continuously for at
-  least 60 minutes, even for a close past its deadline. Only the pass's main
-  agent listing can start the hour. Every agent listing the pass makes in the
-  same herdr session can interrupt it for every candidate, whichever job
+  least 60 minutes, even for a close past its deadline. The hour starts when
+  the main agent listing returns successfully. Changing the sweep's herdr
+  session clears prior observations. Every agent listing the pass makes in
+  that session can interrupt the hour for every candidate, whichever job
   prompted the read. A failed listing interrupts all those hours. A missing,
   nameless, renamed, moved or busy row interrupts that pane's hour. Ordinary
   grace still uses the main listing and accepts a nameless row in the recorded
   cwd. For `--keep` panes the hour counts from the day deadline at the earliest.
-- The row has a non-empty session id. Its cwd and agent kind match the newest
+- A non-empty `herdr_session` on the spawn must match the sweep's herdr session.
+  The row has a non-empty session id. Its cwd and agent kind match the newest
   spawn's `cwd` and `harness_session.kind`, both present.
 - No other job's latest spawn names that session. No spawn of another job
   names the pane at or after the time of this job's last spawn in ledger

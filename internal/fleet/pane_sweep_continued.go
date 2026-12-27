@@ -24,7 +24,14 @@ type agentListingWatch struct {
 }
 
 func (s *TaskPaneSweeper) watchContinuedIdle(ctx context.Context, a *App) context.Context {
-	watch := agentListingWatch{session: a.herdrSession(), observe: s.interruptContinuedIdle}
+	// The node reuses this sweeper across apps. Pane ids are local to
+	// a herdr session, so a different route needs its own observations.
+	session := a.herdrSession()
+	if s.continuedHerdr != session {
+		clear(s.continuedIdle)
+		s.continuedHerdr = session
+	}
+	watch := agentListingWatch{session: session, observe: s.interruptContinuedIdle}
 	return context.WithValue(ctx, agentListingWatchKey{}, watch)
 }
 

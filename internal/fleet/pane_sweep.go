@@ -532,7 +532,8 @@ type TaskPaneSweeper struct {
 
 	idleSince map[string]time.Time
 	// continuedIdle is the continued-session clock (pane_sweep_continued.go).
-	continuedIdle map[string]continuedIdle
+	continuedIdle  map[string]continuedIdle
+	continuedHerdr string
 	// reviveIdle maps a completed job to its completion time once its pane was
 	// seen not working after that completion: the armed state a busy pane needs
 	// before the job is revived (completed_revive.go, hk 5799).
@@ -765,7 +766,9 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 		s.info("task pane sweep kept every pane", "reason", "herdr-unreadable")
 		return nil, nil
 	}
-	s.startContinuedIdle(candidates, agents, now)
+	// A revival read can see work after the pass began. Date the new
+	// idle hour from the successful listing that actually saw idle.
+	s.startContinuedIdle(candidates, agents, a.Now())
 	// A consult that left its report and never ran `done` is completed from it
 	// (pane_sweep_consult_report.go, hk 10040), before anything is judged.
 	// endAbandonedReviews needs no such filter: it writes only over the ledger
@@ -1568,6 +1571,9 @@ func paneOwnershipProof(j Job, agents []Agent) string {
 func (s *TaskPaneSweeper) closeOwnershipProof(a *App, j Job, agents []Agent, now time.Time) string {
 	reason := paneOwnershipProof(j, agents)
 	if reason != "session_mismatch" {
+		return reason
+	}
+	if recorded := str(j.Receipt, "herdr_session"); recorded != "" && recorded != a.herdrSession() {
 		return reason
 	}
 	if !s.continuedIdleHour(j, now) || j.Tab == "" {

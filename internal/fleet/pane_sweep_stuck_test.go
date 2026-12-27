@@ -388,3 +388,79 @@ func TestPaneSweepContinuedSessionListingScope(t *testing.T) {
 		})
 	}
 }
+
+func TestPaneSweepContinuedSessionObservationTime(t *testing.T) {
+	f := continuedSessionFixture(t)
+	putEvent(t, f.a, "j", "job.completed", map[string]any{})
+	f.at(1)
+	base := f.runner.Do
+	lists := 0
+	f.runner.Do = func(c Command) Result {
+		if c.Name == "herdr" && strings.Join(c.Args, " ") == "agent list" {
+			lists++
+			switch lists {
+			case 1: // The revival read interrupts the earlier hour.
+				f.now = f.now.Add(time.Minute)
+				f.status["p-j"] = "working"
+			case 2: // The main listing first proves idle at minute 62.
+				f.now = f.now.Add(time.Minute)
+				f.status["p-j"] = "idle"
+			}
+		}
+		return base(c)
+	}
+	f.at(60)
+	if lists != 2 {
+		t.Fatalf("expected revival and main listings, got %d", lists)
+	}
+	f.runner.Do = base
+	f.at(120)
+	f.at(121)
+	if len(f.closed()) != 0 {
+		t.Fatalf("closed before an observed hour: %v", f.info)
+	}
+	f.at(122)
+	if len(f.closed()) != 1 {
+		t.Fatalf("still open after an observed hour: %v", f.info)
+	}
+}
+
+func TestPaneSweepContinuedSessionRouteChange(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, recorded string
+	}{
+		{"legacy receipt", "route-a", ""},
+		{"original route", "route-a", "route-a"},
+		{"new route", "route-a", "route-b"},
+		{"foreign receipt for a full hour", "route-b", "route-a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPaneSweepFixture(t)
+			f.a.HerdrSession = tc.first
+			pane := f.job("j", "implementer", "42", map[string]any{
+				"cwd": "/work/j", "herdr_session": tc.recorded,
+				"harness_session": map[string]any{"kind": "claude", "id": "original"},
+			})
+			f.tasks["42"] = "merged"
+			f.cwds[pane], f.sessions[pane] = "/work/j", `{"value":"copy-a"}`
+			f.at(0)
+			f.a.HerdrSession = "route-b"
+			f.sessions[pane] = `{"value":"copy-b"}`
+			reads := 0
+			f.onPaneRead(func() { reads++ })
+			f.at(60)
+			f.at(119)
+			if reads != 0 || len(f.closed()) != 0 {
+				t.Fatalf("borrowed route-a's hour: reads=%d closed=%v", reads, f.closed())
+			}
+			f.at(120)
+			if tc.recorded == "route-a" {
+				if reads != 0 || len(f.closed()) != 0 || !f.infoHas("reason=session_mismatch") {
+					t.Fatalf("wrong route: reads=%d info=%v", reads, f.info)
+				}
+			} else if reads != 1 || len(f.closed()) != 1 {
+				t.Fatalf("after an hour on route-b: reads=%d info=%v", reads, f.info)
+			}
+		})
+	}
+}
