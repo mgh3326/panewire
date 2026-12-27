@@ -811,3 +811,21 @@ func TestAnnouncedResetHeadroom(t *testing.T) {
 		}
 	}
 }
+
+func TestAnnouncedResetOverZeroMinimum(t *testing.T) {
+	f := newAnnFixture(t, []string{"codex"}, map[string][]annBucket{"codex": {{"7d", 75, hoursD(156)}}})
+	e := f.entry("codex", 10*time.Hour, annBucket{"7d", 0, hoursD(156)})
+	e.SetAt = f.now.Add(-10 * time.Hour)
+	f.setDoc(t, e)
+	path := filepath.Join(t.TempDir(), "pool-order.json")
+	policy := riskPolicy(`, "waste_risk": {"min_unused_pct": 0}`)
+	if err := os.WriteFile(path, []byte(policy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.a.Config.Local["pool_policy"] = path
+	sel := f.selectNow(t)
+	row := candOutcome(sel.record(), "codex-luna", "high")
+	if sel.chosen.row.Pool != "codex" || row["waste_risk"] != false || row["paced"] != true {
+		t.Fatalf("sole over-line pool: %v", row)
+	}
+}

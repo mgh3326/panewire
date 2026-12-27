@@ -764,6 +764,11 @@ func (p PoolPolicy) wasteRisk(row CatalogRow, free bool, v PoolView, ok bool) (b
 	if h := *wr.HorizonHours; h > 0 && *v.ResetHours > h {
 		return false, &unused
 	}
+	// Zero unused meets a zero minimum, but an over-line pool must stay
+	// paced and eligible until a measured window runs out.
+	if v.Announced != nil && v.Announced.Pace == "over" {
+		return false, &unused
+	}
 	return v.Announced.under() || unused >= *wr.MinUnusedPct, &unused
 }
 
