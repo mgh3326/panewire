@@ -326,9 +326,12 @@ type hubAgent struct {
 	assignments chan hubJobAssignedEvent
 	// featuresSent stops hub.features after the first (queueFeatures).
 	featuresSent atomic.Bool
-	relays       chan hubRelayInjectEvent
-	persisted    chan hubRelayPersistedEvent
-	idleRoutes   chan hubIdleWakeRouteEvent
+	// relayNotifyType is set from the connection's hello when the node decodes
+	// notify_type on a relay.inject (queueRelay).
+	relayNotifyType atomic.Bool
+	relays          chan hubRelayInjectEvent
+	persisted       chan hubRelayPersistedEvent
+	idleRoutes      chan hubIdleWakeRouteEvent
 }
 
 // HubActiveJob is deliberately metadata-only. It is copied from a node's
@@ -477,6 +480,9 @@ type hubRelayInjectEvent struct {
 	Lane    string `json:"lane,omitempty"`
 	EventID int64  `json:"event_id,omitempty"`
 	Deliver string `json:"deliver,omitempty"`
+	// NotifyType is the relayed lane.event's notify_type. queueRelay removes it
+	// for a node that did not announce hubCapabilityRelayNotifyType.
+	NotifyType string `json:"notify_type,omitempty"`
 	// Delivered, when set, runs once the writer has written the event to the
 	// node. It is never sent on the wire (hub_drain_wake.go).
 	Delivered func() `json:"-"`
@@ -2722,6 +2728,11 @@ func (h *HubServer) connect(machineID, version, remoteAddr string, agent *hubAge
 		record.hostDisk, record.hostDiskAt = existing.hostDisk, existing.hostDiskAt
 		record.powerSource, record.powerAt = existing.powerSource, existing.powerAt
 	}
+	// Stored before the record is published: a relay queued for this
+	// registration already sees it.
+	if agent != nil {
+		agent.relayNotifyType.Store(capabilitySet[hubCapabilityRelayNotifyType])
+	}
 	h.nodes[machineID] = record
 	if reportsApplied {
 		registration := h.nodes[machineID]
@@ -3297,6 +3308,11 @@ func (agent *hubAgent) writeAssignments(ctx context.Context) {
 func (agent *hubAgent) queueRelay(event hubRelayInjectEvent) bool {
 	if agent == nil || agent.relays == nil {
 		return false
+	}
+	// Every send path passes here. An older node's parser rejects the extra
+	// field and would lose the relay.
+	if !agent.relayNotifyType.Load() {
+		event.NotifyType = ""
 	}
 	select {
 	case agent.relays <- event:

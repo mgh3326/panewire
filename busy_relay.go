@@ -598,13 +598,13 @@ func (manager *relayBusyManager) offer(parent context.Context, message hubOutbou
 		policy = relayDeliveryPolicy{Name: "idle", MaxWait: defaultRelayMaxWait}
 	}
 	if policy.Name == "now" || message.EventID == 0 || message.Lane == "" {
-		manager.deliver(parent, []relayHeld{{Pane: message.Pane, Lane: message.Lane, EventID: message.EventID, JobID: message.JobID, Text: message.Text, HeldSince: manager.client.nowUTC(), DeliverPolicy: policy.Name, RecvSeq: message.RecvSeq}}, false)
+		manager.deliver(parent, []relayHeld{{Pane: message.Pane, Lane: message.Lane, EventID: message.EventID, JobID: message.JobID, Text: message.Text, NotifyType: message.NotifyType, HeldSince: manager.client.nowUTC(), DeliverPolicy: policy.Name, RecvSeq: message.RecvSeq}}, false)
 		return
 	}
 	runner := manager.client.relayRunnerFor(message.JobID, message.Pane)
 	if runner == nil {
 		// Fixture-only clients without the explicit command seam are fail-open.
-		manager.deliver(parent, []relayHeld{{Pane: message.Pane, Lane: message.Lane, EventID: message.EventID, JobID: message.JobID, Text: message.Text, HeldSince: manager.client.nowUTC(), DeliverPolicy: policy.Name, RecvSeq: message.RecvSeq}}, false)
+		manager.deliver(parent, []relayHeld{{Pane: message.Pane, Lane: message.Lane, EventID: message.EventID, JobID: message.JobID, Text: message.Text, NotifyType: message.NotifyType, HeldSince: manager.client.nowUTC(), DeliverPolicy: policy.Name, RecvSeq: message.RecvSeq}}, false)
 		return
 	}
 	getContext, cancel := context.WithTimeout(parent, manager.client.relayInjectTimeout())
@@ -615,10 +615,10 @@ func (manager *relayBusyManager) offer(parent context.Context, message hubOutbou
 	// that cannot prove text typed into a working pane (hk 3370, hk 3384): every
 	// other policy holds it.
 	if err != nil || !parsed || status == "unknown" || status == "idle" || status == "done" || (policy.Name == relayDeliverDirective && status != "blocked" && !relayPaneWorkingUnprovable(status, parseRelayAgentHarness(output))) {
-		manager.deliver(parent, []relayHeld{{Pane: message.Pane, Lane: message.Lane, EventID: message.EventID, JobID: message.JobID, Text: message.Text, HeldSince: manager.client.nowUTC(), DeliverPolicy: policy.Name, RecvSeq: message.RecvSeq}}, false)
+		manager.deliver(parent, []relayHeld{{Pane: message.Pane, Lane: message.Lane, EventID: message.EventID, JobID: message.JobID, Text: message.Text, NotifyType: message.NotifyType, HeldSince: manager.client.nowUTC(), DeliverPolicy: policy.Name, RecvSeq: message.RecvSeq}}, false)
 		return
 	}
-	held := relayHeld{Pane: message.Pane, Lane: message.Lane, EventID: message.EventID, JobID: message.JobID, Text: message.Text, HeldSince: manager.client.nowUTC(), DeliverPolicy: policy.Name, MaxWait: policy.MaxWait, RecvSeq: message.RecvSeq, fresh: true}
+	held := relayHeld{Pane: message.Pane, Lane: message.Lane, EventID: message.EventID, JobID: message.JobID, Text: message.Text, NotifyType: message.NotifyType, HeldSince: manager.client.nowUTC(), DeliverPolicy: policy.Name, MaxWait: policy.MaxWait, RecvSeq: message.RecvSeq, fresh: true}
 	if ceiling := manager.client.relayCmdHoldMax(); relayPaneWorkingUnprovable(status, parseRelayAgentHarness(output)) && ceiling < held.MaxWait {
 		// hk 3411: a working cmd row is held at most relay.cmd_hold_max, so
 		// its first wait ends no later than that ceiling.
@@ -1545,7 +1545,7 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 				// answer, never a lost event or an orphaned held row. A
 				// record failure is logged but never stalls delivery.
 				if item.Lane != "" {
-					if err := store.RecordRelayDeliveredText(parent, item.Lane, item.EventID, item.Pane, item.Text, now); err != nil {
+					if err := store.RecordRelayDeliveredText(parent, item.Lane, item.EventID, item.Pane, item.Text, item.NotifyType, now); err != nil {
 						manager.client.warnMessage("relay delivery was not recorded for dedupe")
 					}
 				} else {

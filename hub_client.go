@@ -893,6 +893,7 @@ type hubOutboundMessage struct {
 	Pane                string
 	Text                string
 	DeliverPolicy       string
+	NotifyType          string
 	Kind                string
 	ReportPath          string
 	Reason              string
@@ -2225,7 +2226,7 @@ const hubCapabilityConsultStamp = "consult_stamp_v1"
 // hubSpawnCapabilities is what an upgraded node always advertises in hello;
 // close_ops_v1 is added while the node is ready for it
 // (spawnHelloCapabilities).
-var hubSpawnCapabilities = []string{"spawn_v2", "spawn_ops_v1", hubCapabilitySpawnGrant, hubCapabilityCloseQuestion, hubCapabilityCloseStopSeq, hubCapabilityCloseOpStopSeq, hubCapabilitySpawnExpires, hubCapabilityConsultStamp, hubCapabilityOwnerNotify, hubCapabilityApplied, hubFeatureLaunchFaultSuccessor}
+var hubSpawnCapabilities = []string{"spawn_v2", "spawn_ops_v1", hubCapabilitySpawnGrant, hubCapabilityCloseQuestion, hubCapabilityCloseStopSeq, hubCapabilityCloseOpStopSeq, hubCapabilitySpawnExpires, hubCapabilityConsultStamp, hubCapabilityOwnerNotify, hubCapabilityApplied, hubFeatureLaunchFaultSuccessor, hubCapabilityRelayNotifyType}
 
 // hubCapabilityOwnerNotify is advertised by a node whose spawn argument rule
 // accepts --owner-notify (hk 5360). The hub strips the flag for any other node;
@@ -3519,7 +3520,15 @@ func parseHubOutboundRejection(payload []byte) (hubOutboundMessage, hubOutboundR
 			if json.Unmarshal(fields["kind"], &kind) != nil || kind != "lane.event" || !validLaneRelayText(message.Text) {
 				return hubOutboundMessage{}, reject
 			}
-		} else if len(fields) == 8 {
+		} else if len(fields) == 8 || len(fields) == 9 {
+			if len(fields) == 9 {
+				// The only ninth field is notify_type; null is not a string.
+				var notifyType *string
+				if json.Unmarshal(fields["notify_type"], &notifyType) != nil || notifyType == nil || !validRelayNotifyType(*notifyType) {
+					return hubOutboundMessage{}, reject
+				}
+				message.NotifyType = *notifyType
+			}
 			if json.Unmarshal(fields["kind"], &message.Kind) != nil || (message.Kind != "lane.event" && message.Kind != "job.completed" && message.Kind != "job.escalate" && message.Kind != "job.joined") {
 				return hubOutboundMessage{}, reject
 			}

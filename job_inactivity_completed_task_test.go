@@ -264,7 +264,7 @@ func TestStallCompletedTaskDefersWhenReadBudgetIsExhausted(t *testing.T) {
 		return now.Add(-2 * time.Hour), true, nil
 	}
 	m.lastDone = func(context.Context, HubActiveJob) (time.Time, bool) { return time.Time{}, false }
-	m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) {
+	m.lastDelivery = func(context.Context, HubActiveJob, string, bool) (time.Time, error) {
 		return now.Add(-time.Minute), nil
 	}
 	hkTaskReads, screenReads := 0, 0
@@ -329,7 +329,7 @@ func TestStallCompletedTaskOverdueRefreshGetsReadBudgetPriority(t *testing.T) {
 		return now.Add(-2 * time.Hour), true, nil
 	}
 	m.lastDone = func(context.Context, HubActiveJob) (time.Time, bool) { return time.Time{}, false }
-	m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) {
+	m.lastDelivery = func(context.Context, HubActiveJob, string, bool) (time.Time, error) {
 		return now.Add(-time.Hour), nil
 	}
 	m.completedTasks["job-active"] = stallSafetyTaskVerdict{terminal: false, at: now.Add(-20 * time.Minute)}
@@ -391,7 +391,7 @@ func TestStallCompletedTaskReadBudgetRotatesAcrossDueCandidates(t *testing.T) {
 		return base.Add(-2 * time.Minute), true, nil
 	}
 	m.lastDone = func(context.Context, HubActiveJob) (time.Time, bool) { return time.Time{}, false }
-	m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) {
+	m.lastDelivery = func(context.Context, HubActiveJob, string, bool) (time.Time, error) {
 		return base.Add(-time.Minute), nil
 	}
 	hkTaskReads := 0
@@ -565,7 +565,7 @@ func TestStallCompletedTaskNeverReadPrecedesFailedRead(t *testing.T) {
 		return now.Add(-2 * time.Hour), true, nil
 	}
 	m.lastDone = func(context.Context, HubActiveJob) (time.Time, bool) { return time.Time{}, false }
-	m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) {
+	m.lastDelivery = func(context.Context, HubActiveJob, string, bool) (time.Time, error) {
 		return now.Add(-time.Hour), nil
 	}
 	m.completedTasks["failed-job"] = stallSafetyTaskVerdict{
@@ -602,7 +602,7 @@ func TestStallCompletedTaskFailedReadRotatesWithCachedNonterminal(t *testing.T) 
 		return now.Add(-2 * time.Hour), true, nil
 	}
 	m.lastDone = func(context.Context, HubActiveJob) (time.Time, bool) { return time.Time{}, false }
-	m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) {
+	m.lastDelivery = func(context.Context, HubActiveJob, string, bool) (time.Time, error) {
 		return orderAt, nil
 	}
 	rotated := append(append([]HerdrAgentState{}, agents[1:]...), agents[0])

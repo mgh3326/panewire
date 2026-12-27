@@ -342,7 +342,7 @@ func TestStallActiveJobDoesNotInheritOlderPaneCompletion(t *testing.T) {
 	f.m.lastComplete = func(context.Context, string, string) (time.Time, bool, error) {
 		return f.rig.now.Add(time.Minute), true, nil
 	}
-	f.m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) {
+	f.m.lastDelivery = func(context.Context, HubActiveJob, string, bool) (time.Time, error) {
 		return f.rig.now.Add(10 * time.Minute), nil
 	}
 	f.m.limit = time.Minute

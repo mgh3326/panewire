@@ -80,37 +80,37 @@ func TestRelayFirstDeliveryNoticeRecording(t *testing.T) {
 	}
 
 	// First delivery is a notice.
-	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 1, pane, testBlockedNotice, at(0)); err != nil {
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 1, pane, testBlockedNotice, "", at(0)); err != nil {
 		t.Fatal(err)
 	}
 	check("first notice", at(0), "abc1234", time.Time{})
 
 	// An other delivery after it: the head is cleared, other_at moves.
-	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 2, pane, testFindingsText, at(time.Minute)); err != nil {
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 2, pane, testFindingsText, "", at(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	check("other after notice", at(time.Minute), "", at(time.Minute))
 
 	// A notice after the other: the head is back, other_at stays.
-	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 3, pane, testBlockedNotice, at(2*time.Minute)); err != nil {
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 3, pane, testBlockedNotice, "", at(2*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	check("notice after other", at(2*time.Minute), "abc1234", at(time.Minute))
 
 	// A replay of an event already recorded changes none of the three columns,
 	// even with other text for the key.
-	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 3, pane, testFindingsText, at(3*time.Minute)); err != nil {
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 3, pane, testFindingsText, "", at(3*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	check("replay", at(2*time.Minute), "abc1234", at(time.Minute))
 
 	// A late-recorded older delivery never replaces the newest one's head, and
 	// an older other delivery moves other_at only if it is newer.
-	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 4, pane, testFindingsText, at(30*time.Second)); err != nil {
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 4, pane, testFindingsText, "", at(30*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	check("late older other", at(2*time.Minute), "abc1234", at(time.Minute))
-	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 5, pane, typedLaneEvent("[mergewake] BLOCKED owner/repo#12 head=fff0000 | x"), at(90*time.Second)); err != nil {
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 5, pane, typedLaneEvent("[mergewake] BLOCKED owner/repo#12 head=fff0000 | x"), "", at(90*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	check("late older notice", at(2*time.Minute), "abc1234", at(time.Minute))
@@ -125,30 +125,30 @@ func TestRelayFirstDeliveryNoticeRecording(t *testing.T) {
 	// agreeing ones keep it.
 	same := at(5 * time.Minute)
 	paneB := "pane-b"
-	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 7, paneB, testBlockedNotice, same); err != nil {
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 7, paneB, testBlockedNotice, "", same); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 8, paneB, typedLaneEvent("[mergewake] BLOCKED owner/repo#13 head=def5678 | x"), same); err != nil {
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 8, paneB, typedLaneEvent("[mergewake] BLOCKED owner/repo#13 head=def5678 | x"), "", same); err != nil {
 		t.Fatal(err)
 	}
 	if got, _, _ := store.RelayFirstDeliveryNotice(ctx, paneB); got.BlockedHead != "" || !got.OtherAt.IsZero() {
 		t.Fatalf("same millisecond, different heads: head=%q other=%v, want empty head and no other", got.BlockedHead, got.OtherAt)
 	}
 	paneC := "pane-c"
-	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 9, paneC, testBlockedNotice, same); err != nil {
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 9, paneC, testBlockedNotice, "", same); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 10, paneC, testBlockedNotice, same); err != nil {
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 10, paneC, testBlockedNotice, "", same); err != nil {
 		t.Fatal(err)
 	}
 	if got, _, _ := store.RelayFirstDeliveryNotice(ctx, paneC); got.BlockedHead != "abc1234" {
 		t.Fatalf("same millisecond, same head: head=%q, want abc1234", got.BlockedHead)
 	}
 	paneD := "pane-d"
-	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 11, paneD, testBlockedNotice, same); err != nil {
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 11, paneD, testBlockedNotice, "", same); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 12, paneD, testFindingsText, same); err != nil {
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 12, paneD, testFindingsText, "", same); err != nil {
 		t.Fatal(err)
 	}
 	if got, _, _ := store.RelayFirstDeliveryNotice(ctx, paneD); got.BlockedHead != "" || got.OtherAt.UnixMilli() != same.UnixMilli() {
@@ -167,7 +167,7 @@ func TestRelayFirstDeliveryColumnsOnOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 1, "pane-a", testBlockedNotice, base); err != nil {
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 1, "pane-a", testBlockedNotice, "", base); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.RecordRelayDelivered(ctx, "lane-b", 2, "pane-b", "sha", base.Add(time.Hour)); err != nil {
@@ -229,7 +229,7 @@ func TestRelayFirstDeliveryColumnsOnOpen(t *testing.T) {
 	if err != nil || !ok || gotB.OtherAt.UnixMilli() != base.Add(time.Hour).UnixMilli() {
 		t.Fatalf("seeded pane-b = %+v ok=%t err=%v, want other_at at its delivery", gotB, ok, err)
 	}
-	if err := seeded.RecordRelayDeliveredText(ctx, "lane-a", 3, "pane-b", testBlockedNotice, base.Add(2*time.Hour)); err != nil {
+	if err := seeded.RecordRelayDeliveredText(ctx, "lane-a", 3, "pane-b", testBlockedNotice, "", base.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if got, _, _ := seeded.RelayFirstDeliveryNotice(ctx, "pane-b"); got.BlockedHead != "abc1234" || got.OtherAt.UnixMilli() != base.Add(time.Hour).UnixMilli() {
@@ -241,7 +241,7 @@ func TestRelayFirstDeliveryColumnsOnOpen(t *testing.T) {
 // states of the table.
 func relayFirstDeliveryRows(t *testing.T, store *Store) string {
 	t.Helper()
-	rows, err := store.db.Query(`SELECT pane, delivered_at, blocked_head, other_at FROM relay_pane_first_delivery ORDER BY pane`)
+	rows, err := store.db.Query(`SELECT pane, delivered_at, blocked_head, other_at, order_at FROM relay_pane_first_delivery ORDER BY pane`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,11 +249,11 @@ func relayFirstDeliveryRows(t *testing.T, store *Store) string {
 	out := ""
 	for rows.Next() {
 		var pane, head string
-		var at, other int64
-		if err := rows.Scan(&pane, &at, &head, &other); err != nil {
+		var at, other, order int64
+		if err := rows.Scan(&pane, &at, &head, &other, &order); err != nil {
 			t.Fatal(err)
 		}
-		out += pane + "|" + head + "|" + time.UnixMilli(at).UTC().Format(time.RFC3339Nano) + "|" + time.UnixMilli(other).UTC().Format(time.RFC3339Nano) + ";"
+		out += pane + "|" + head + "|" + time.UnixMilli(at).UTC().Format(time.RFC3339Nano) + "|" + time.UnixMilli(other).UTC().Format(time.RFC3339Nano) + "|" + time.UnixMilli(order).UTC().Format(time.RFC3339Nano) + ";"
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)

@@ -22,7 +22,7 @@ func (f *pushedOrderFixture) blockedNoticeLines() int {
 func (f *pushedOrderFixture) notice(eventID int64, text string, at time.Time) {
 	f.t.Helper()
 	typed := laneEventRelayText(hubJobEventPayload{OwnerLane: "owner", Text: text})
-	if err := f.rig.store.RecordRelayDeliveredText(context.Background(), "owner", 7425+eventID, f.agent.PaneID, typed, at); err != nil {
+	if err := f.rig.store.RecordRelayDeliveredText(context.Background(), "owner", 7425+eventID, f.agent.PaneID, typed, "", at); err != nil {
 		f.t.Fatal(err)
 	}
 }

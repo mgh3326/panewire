@@ -208,6 +208,14 @@ func OpenStore(path string) (*Store, error) {
 			return nil, err
 		}
 	}
+	// hk 10932: notify_type tells an info from an order once the row is
+	// delivered. An older row reads '', which counts as an order.
+	if !storeHasColumn(db, "relay_held", "notify_type") {
+		if _, err := db.Exec(`ALTER TABLE relay_held ADD COLUMN notify_type TEXT NOT NULL DEFAULT ''`); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS relay_held_pane_recv_seq ON relay_held(pane,recv_seq)`); err != nil {
 		db.Close()
 		return nil, err
@@ -250,12 +258,15 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_last_delivery.delive
 	// relay_pane_first_delivery preserves the newest first-delivery timestamp
 	// per pane after the bounded per-event replay ledger prunes old rows. Its
 	// blocked_head and other_at columns tell a blocked-head notice apart from
-	// other deliveries (job_inactivity_blocked_notice.go); the migration adds
+	// other deliveries (job_inactivity_blocked_notice.go), and order_at is the
+	// newest first delivery that was not an info (hk 10932). The migration adds
 	// them to a store created before them, and the seed below gives a pane it
-	// adds an other_at, since the seeded rows do not say what they were.
+	// adds an other_at and an order_at, since the seeded rows do not say what
+	// they were.
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS relay_pane_first_delivery (
 	 pane TEXT PRIMARY KEY, delivered_at INTEGER NOT NULL,
-	 blocked_head TEXT NOT NULL DEFAULT '', other_at INTEGER NOT NULL DEFAULT 0
+	 blocked_head TEXT NOT NULL DEFAULT '', other_at INTEGER NOT NULL DEFAULT 0,
+	 order_at INTEGER NOT NULL DEFAULT 0
 	)`); err != nil {
 		db.Close()
 		return nil, err
@@ -264,9 +275,14 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_last_delivery.delive
 		db.Close()
 		return nil, err
 	}
-	if _, err := db.Exec(`INSERT INTO relay_pane_first_delivery(pane,delivered_at,other_at)
-SELECT pane, MAX(delivered_at), MAX(delivered_at) FROM relay_delivered WHERE 1 GROUP BY pane
+	if _, err := db.Exec(`INSERT INTO relay_pane_first_delivery(pane,delivered_at,other_at,order_at)
+SELECT pane, MAX(delivered_at), MAX(delivered_at), MAX(delivered_at) FROM relay_delivered WHERE 1 GROUP BY pane
 ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_first_delivery.delivered_at, excluded.delivered_at)`); err != nil {
+		db.Close()
+		return nil, err
+	}
+	// An older binary run after a rollback moves other_at but not order_at.
+	if _, err := db.Exec(`UPDATE relay_pane_first_delivery SET order_at=other_at WHERE other_at>order_at`); err != nil {
 		db.Close()
 		return nil, err
 	}

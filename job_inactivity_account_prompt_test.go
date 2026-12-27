@@ -291,7 +291,7 @@ func TestStallAccountPromptSkippedStates(t *testing.T) {
 			a.m.lastComplete = func(context.Context, string, string) (time.Time, bool, error) {
 				return now.Add(-time.Minute), true, nil
 			}
-			a.m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) {
+			a.m.lastDelivery = func(context.Context, HubActiveJob, string, bool) (time.Time, error) {
 				return now.Add(-2 * time.Minute), nil
 			}
 		}},
@@ -355,7 +355,7 @@ func completedNewOrder(a *accountTest, agent *HerdrAgentState, pushed, terminal 
 	a.m.lastComplete = func(context.Context, string, string) (time.Time, bool, error) {
 		return now.Add(-3 * time.Minute), true, nil
 	}
-	a.m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) {
+	a.m.lastDelivery = func(context.Context, HubActiveJob, string, bool) (time.Time, error) {
 		return now.Add(-2 * time.Minute), nil
 	}
 	a.m.hkJob = func(context.Context, string) (map[string]any, error) {
@@ -527,7 +527,7 @@ func TestStallAccountPromptFinishedPaneWithoutNewOrder(t *testing.T) {
 			a.m.lastComplete = func(context.Context, string, string) (time.Time, bool, error) {
 				return now.Add(-time.Minute), true, nil
 			}
-			a.m.lastDelivery = func(context.Context, HubActiveJob, string) (time.Time, error) {
+			a.m.lastDelivery = func(context.Context, HubActiveJob, string, bool) (time.Time, error) {
 				return now.Add(-2 * time.Minute), nil
 			}
 			pane := claudePane("idle")
