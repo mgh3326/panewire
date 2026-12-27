@@ -330,8 +330,35 @@ replaced is a candidate whatever its state (see Replaced jobs).
 
 A pane is the job's own when herdr's row with the recorded pane id proves it
 (operator decision 265). When `job.spawned` recorded a harness session id, that
-row's `agent_session.value` must equal it: a different session is another job's
-agent, and the pane is kept as `reason=session_mismatch`.
+row's `agent_session.value` normally has to match. Claude's “Copy to
+&lt;account&gt; and continue” gives the same pane a new conversation id. Only the
+ended-job sweep close and its stale alarm accept this change. A different id
+keeps the pane as `reason=session_mismatch` unless all these checks pass.
+
+- The pass observes the job's pane id, exact name and matching nonempty tab,
+  status `idle` or `done`, a nonempty conversation id and a nonzero
+  `state_change_seq`. The hour starts when the listing returns. A change
+  of herdr session, pane, name, tab, conversation id or sequence starts a new
+  hour. A missing or ineligible row, a failed main listing or leaving the
+  candidate set discards the observation. herdr advances the sequence on
+  every status change, even work that starts and finishes between passes.
+- The same row still qualifies and matches that observation on each proof.
+  The node's herdr session must also match any nonempty `herdr_session` on
+  the receipt. The row's cwd and harness kind must be present and match the
+  current `job.spawned` receipt's `cwd` and `harness_session.kind`.
+- No other job's latest spawn records the new conversation id. No other job
+  claimed this pane at or after this job's current spawn, even if the other
+  job later moved. Ledger order selects the current spawn. An unreadable
+  ledger keeps the pane.
+- A full hour must pass from the first matching observation or, for `--keep`,
+  the later of that observation and the day deadline. The ordinary grace
+  and close deadlines still apply. A fresh refusal discards the observation.
+  The close log records both `recorded_session` and `continued_session`.
+
+Work can start between the final listing and `herdr pane close`. No listing
+can close that gap. After a herdr server restart the counter may repeat. If
+the same number returns with the same session id, pane, name and tab on the
+same route, the sweep can wrongly retain the earlier hour.
 
 A receipt that recorded no session proves the pane by the facts `panewire reap`
 uses, because there is no session to compare. It recorded none when it predates
@@ -350,9 +377,9 @@ Merging the placeholder as if it were a session is why the sweep left ended
 reviewer panes open on desktop (hk 4904): `unknown` matched no live row, so
 every pass kept the pane `session_mismatch` and no pass ever closed it.
 
-The proof runs twice: before the pane's last screen is read, and again under
-the node's command lock on a fresh agent listing immediately before
-`herdr pane close`.
+The close checks ownership on the pass's listing before saving the screen,
+then under the node's command lock on fresh listings before and after reading
+session usage. The last check immediately precedes `herdr pane close`.
 
 No row at all keeps the pane as `reason=pane_unlisted` — unless `herdr pane
 list` also lost the pane, in which case the job is reaped as `pane_gone`.
@@ -532,19 +559,16 @@ the count the hub alarms on (hk 4904).
 
 A **stale pane** is one the pass admits as a candidate whose job its own record
 ends (`paneSweepClosed`) at least 24 hours back, whose row herdr lists as the
-job's own by the same ownership proof the close uses (`paneOwnershipProof`) and
+job's own by the same ownership proof the close uses (`closeOwnershipProof`) and
 shows not working (`idle` or `done`), and which this pass neither closed nor kept
-for a reason that is not a failure. One predicate decides ownership on both
-sides: the close takes a pane only when `paneOwnershipProof` accepts it, and the
-count counts a pane only when it accepts it. Using the close's proof matters: a
-pane the close refuses to own — another session, or a nameless worktree row with
-no recorded session — would otherwise be counted on every pass while the sweep
-keeps it for good. The close proves the pane twice, on the pass's listing and
-again on a fresh listing under the acting lock after the screen is read, and a
-refusal seen by either check also keeps the pane out of the count: a session
-reassigned while the screen was read is another agent's pane now, and the pass's
-older snapshot must not report it as a failure. The `idle`/`done` rule is read
-on the row carrying the job's pane id, and it is the only extra test the count
+for a reason that is not a failure. The count uses the pass's listing. A copied
+session that passes the [ownership proof](#ownership-proof) counts if
+`herdr pane close` fails. A refusal at any close check excludes the pane even
+if the pass's earlier listing proved ownership. The same limits apply to the
+count. Work may begin after the final listing, and a server restart can reuse
+the sequence for the same session id, pane, name and tab.
+
+The `idle`/`done` rule is read on the row carrying the job's pane id, and it is the only extra test the count
 applies: the grace's name/tab match (`paneSweepMatches`) is not, because the
 close past the deadline does not consult it, so a row whose tab or name drifted
 while the proof still owns it counts when its close failed. Per-reason counts in

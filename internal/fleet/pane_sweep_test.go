@@ -25,6 +25,7 @@ type paneSweepFixture struct {
 	names    map[string]string // pane id → herdr agent name
 	cwds     map[string]string // pane id → herdr agent cwd; absent reads as no cwd
 	sessions map[string]string // pane id → herdr agent_session JSON; the row also reports agent claude
+	seq      map[string]int64  // herdr state_change_seq by pane
 	shut     map[string]bool   // panes closed: herdr stops listing them
 	tasks    map[string]string // task id → hk task state
 	category map[string]string // task id → hk task category; absent reads as no category
@@ -47,7 +48,7 @@ func newPaneSweepFixture(t *testing.T) *paneSweepFixture {
 	t.Helper()
 	a := testApp(t)
 	f := &paneSweepFixture{t: t, a: a, store: a.JobStore.(*fakeJobStore), now: time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC), hk: useFakeHK(t), paneList: true,
-		status: map[string]string{}, names: map[string]string{}, cwds: map[string]string{}, sessions: map[string]string{}, shut: map[string]bool{}, tasks: map[string]string{}, category: map[string]string{}, prChanges: map[string][]PRChange{}}
+		seq: map[string]int64{}, status: map[string]string{}, names: map[string]string{}, cwds: map[string]string{}, sessions: map[string]string{}, shut: map[string]bool{}, tasks: map[string]string{}, category: map[string]string{}, prChanges: map[string][]PRChange{}}
 	a.Now = func() time.Time { return f.now }
 	f.runner = &fakeRunner{}
 	f.runner.Do = func(c Command) Result {
@@ -62,6 +63,9 @@ func newPaneSweepFixture(t *testing.T) *paneSweepFixture {
 				extra := ""
 				if session := f.sessions[pane]; session != "" {
 					extra = `,"agent":"claude","agent_session":` + session
+				}
+				if seq, ok := f.seq[pane]; ok {
+					extra += fmt.Sprintf(`,"state_change_seq":%d`, seq)
 				}
 				rows = append(rows, fmt.Sprintf(`{"pane_id":%q,"tab_id":"t-%s","name":%q,"cwd":%q,"agent_status":%q%s}`, pane, pane, f.names[pane], f.cwds[pane], status, extra))
 			}
