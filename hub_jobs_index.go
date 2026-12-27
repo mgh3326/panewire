@@ -98,6 +98,9 @@ type hubJobReduction struct {
 	lastEvent     time.Time
 	lastEventKind string
 	paneID        string
+	// revivedCompletion is the completion timestamp for a run restored by a
+	// completed-pane reprompt. It remains tied to that active run only.
+	revivedCompletion time.Time
 	// profile is the profile the job's newest run was spawned on, from its
 	// job.spawned receipt; the pool cap counts the job under it (hk 3399).
 	profile string
@@ -331,6 +334,7 @@ func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction 
 		seq, seqOK := hubEventSequence(ev.name)
 		switch ev.kind {
 		case "job.claimed", "job.claim":
+			r.revivedCompletion = time.Time{}
 			epoch := ev.event.Epoch
 			if epoch == 0 {
 				epoch = 1
@@ -355,6 +359,9 @@ func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction 
 			// A revive of a completed job whose pane is busy again (hk 5799) is
 			// the same run continuing: restore the run its end cleared.
 			if ev.event.reason() == fleet.CompletedPaneReviveReason && !validHubActiveJob(r.active) && validHubActiveJob(r.ended.active) {
+				if r.ended.kind == "job.completed" {
+					r.revivedCompletion = r.ended.completedAt
+				}
 				// The active window judges the revive, not the original claim: a
 				// pane kept on an open PR can outlive the window (hk 5799 review).
 				// The claim metadata is kept as it was.
@@ -367,6 +374,7 @@ func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction 
 			}
 		default:
 			if hubJobEndKind(ev.kind) {
+				r.revivedCompletion = time.Time{}
 				if validHubActiveJob(r.active) {
 					r.ended = hubEndedRun{active: r.active, claimTime: r.claimTime, paneID: r.paneID, profile: r.profile, kind: ev.kind, completedAt: ev.eventTime}
 				}
@@ -376,6 +384,22 @@ func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction 
 		}
 	}
 	return r
+}
+
+// revivedCompletionForJob reports a completion preserved by a completed-pane
+// reprompt while that same run is still active.
+func (ix *hubInboxIndex) revivedCompletionForJob(ctx context.Context, jobID string) (time.Time, bool, error) {
+	var at time.Time
+	found := false
+	err := ix.visitJobs(ctx, true, func(job *hubIndexedJob) bool {
+		if job.id != jobID || !validHubActiveJob(job.reduction.active) || job.reduction.revivedCompletion.IsZero() {
+			return true
+		}
+		at = job.reduction.revivedCompletion
+		found = true
+		return false
+	})
+	return at, found, err
 }
 
 // completedJobsByPane returns the most recently completed run still associated
