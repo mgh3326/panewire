@@ -66,6 +66,7 @@ type Daemon struct {
 	zombies          *zombieGuard
 	zombiesDone      chan struct{}
 	caps             GuardResult
+	schemaProbeStart func()
 	eventDone        chan struct{}
 	idleDone         chan struct{}
 	quotaDone        chan struct{}
@@ -517,6 +518,9 @@ func (d *Daemon) runGuard(ctx context.Context, phase string) GuardResult {
 	}
 	if len(cmd) == 0 {
 		return GuardResult{Unavailable: []string{"schema"}}
+	}
+	if d.schemaProbeStart != nil {
+		d.schemaProbeStart()
 	}
 	out, err := exec.CommandContext(ctx, cmd[0], cmd[1:]...).Output()
 	if err != nil {

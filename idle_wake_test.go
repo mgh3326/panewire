@@ -138,11 +138,19 @@ func TestIdleWakeUnavailableEventsCapabilityUsesBoundedProbeBackoff(t *testing.T
 	counter := filepath.Join(t.TempDir(), "schema-probes")
 	command := []string{os.Args[0], "-test.run=^TestIdleWakeSchemaGuardHelperProcess$", "--", "idle-wake-schema-helper", counter}
 	daemon := NewDaemon(Config{Store: store, HerdrSocket: listener.Addr().String(), SchemaCommand: command, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	probeStarts := make(chan time.Time, 4)
+	daemon.schemaProbeStart = func() {
+		select {
+		case probeStarts <- time.Now():
+		default:
+		}
+	}
 	// A non-nil manager is the condition that keeps the observation loop alive
 	// while the startup schema guard says events are unavailable.
 	daemon.idleWake = &idleWakeManager{}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	loopStartedAt := time.Now()
 	go func() {
 		defer close(done)
 		daemon.eventLoop(ctx)
@@ -152,27 +160,33 @@ func TestIdleWakeUnavailableEventsCapabilityUsesBoundedProbeBackoff(t *testing.T
 		<-done
 	}()
 
-	probeCount := func() int {
-		contents, readErr := os.ReadFile(counter)
-		if os.IsNotExist(readErr) {
-			return 0
-		}
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
-		return len(strings.Fields(string(contents)))
+	// Observe a short part of the initial one-second backoff; if a probe starts
+	// in this window, the backoff is absent. The next assertion waits on the
+	// daemon's start signal, so child-process startup speed does not affect it.
+	select {
+	case <-probeStarts:
+		t.Fatal("capability probe started before initial backoff")
+	case <-time.After(350 * time.Millisecond):
 	}
-	time.Sleep(350 * time.Millisecond)
-	if got := probeCount(); got != 0 {
-		t.Fatalf("capability probes before initial backoff=%d", got)
+	eventually(t, 2500*time.Millisecond, "first capability probe start", func() bool { return len(probeStarts) > 0 })
+	firstStart := <-probeStarts
+	if elapsed := firstStart.Sub(loopStartedAt); elapsed < daemonCapabilityRetryInitial {
+		t.Fatalf("first capability probe started after %s, before initial backoff %s", elapsed, daemonCapabilityRetryInitial)
 	}
-	waitUntil(2*time.Second, func() bool { return probeCount() != 0 })
-	if got := probeCount(); got != 1 {
+	if got := len(probeStarts) + 1; got != 1 {
 		t.Fatalf("capability probes after initial backoff=%d", got)
 	}
-	time.Sleep(350 * time.Millisecond)
-	if got := probeCount(); got != 1 {
-		t.Fatalf("capability probe repeated on socket retry cadence: %d", got)
+	// This bounded window is shorter than the next, two-second backoff and
+	// proves a failed probe is not repeated on the 100ms socket retry cadence.
+	select {
+	case <-probeStarts:
+		t.Fatal("capability probe repeated before the longer backoff")
+	case <-time.After(350 * time.Millisecond):
+	}
+	eventually(t, 8*time.Second, "second capability probe start", func() bool { return len(probeStarts) > 0 })
+	secondStart := <-probeStarts
+	if elapsed := secondStart.Sub(firstStart); elapsed < 2*time.Second {
+		t.Fatalf("next capability probe started after %s, want at least 2s", elapsed)
 	}
 	backoff := daemonCapabilityRetryInitial
 	for _, want := range []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second, 30 * time.Second} {
