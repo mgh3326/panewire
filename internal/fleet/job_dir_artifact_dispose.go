@@ -488,12 +488,19 @@ func (a *App) jobDirOwners(dir, id string) []string {
 		// Both folded owners may predate an unreadable reclaim. Keep all
 		// owner evidence from the current attempt's brief and outcomes.
 		for _, ev := range slices.Backward(ledgerOrder(marks.events)) {
+			lane := str(ev.Payload, "owner_lane")
+			if strings.TrimSpace(lane) == "" {
+				continue
+			}
 			if ev.Kind == "job.claim" || ev.Kind == "job.claimed" || ev.Kind == "job.reclaim" {
+				// A damaged claim may have cleared the folded owner.
+				// An explicit default still supersedes the prior attempt.
+				add(lane)
 				break
 			}
 			switch ev.Kind {
 			case eventBriefSent, "job.completed", "job.lost", "job.escalate":
-				add(str(ev.Payload, "owner_lane"))
+				add(lane)
 			}
 		}
 	}

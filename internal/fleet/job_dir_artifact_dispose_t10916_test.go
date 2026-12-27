@@ -1797,6 +1797,24 @@ func TestJobDirDisposeSurvivingOwner(t *testing.T) {
 	}
 }
 
+func TestJobDirDisposeOwnerlessReclaim(t *testing.T) {
+	r := newTTLRig(t)
+	r.seedEvidence("j1", nil)
+	delete(r.store.records, "j1")
+	r.write("j1", "events/0001-job.spawned.json", []byte("{"))
+	putEvent(t, r.a, "j1", "job.reclaim", map[string]any{})
+	r.write("j1", "events/9999-job.note.json", []byte("{"))
+	r.age("j1")
+	wantRefused(t, r, "j1", "owner-mismatch", "--lane", "other", "--no-owner")
+	r.planOf("j1")
+
+	r.now = r.base
+	putEvent(t, r.a, "j1", "job.reclaim", map[string]any{"owner_lane": "default"})
+	r.age("j1")
+	wantRefused(t, r, "j1", "owner-unknown")
+	r.planOf("j1", "--no-owner")
+}
+
 func TestJobDirDisposeCorruptReclaim(t *testing.T) {
 	r := newTTLRig(t)
 	r.seedEvidence("j1", nil)

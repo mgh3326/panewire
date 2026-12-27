@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/mgh3326/panewire/internal/durable"
 )
@@ -15,12 +17,36 @@ import (
 const submissionPending = ".panewire-submission-pending"
 
 func markSubmissionPending(dir, requestID string) error {
-	root, err := os.OpenRoot(dir)
+	// A brief can already occupy this name. Publish without replacing it,
+	// just as saveSubmission publishes the receipt under the job id.
+	path := filepath.Join(dir, submissionPending)
+	temp, err := durable.WriteSyncedTemporaryFile(dir, ".submission-*.tmp", []byte(requestID), 0600)
 	if err != nil {
 		return err
 	}
-	defer root.Close()
-	return durable.ReplaceFileAtomicallyInRootSynced(root, submissionPending, []byte(requestID), 0600)
+	defer os.Remove(temp)
+	if err = os.Link(temp, path); errors.Is(err, os.ErrExist) {
+		if !submissionMarkerMatches(path, requestID) {
+			return errors.New("pending submission path is occupied by another file")
+		}
+	} else if err != nil {
+		return err
+	}
+	return syncSubmissionDirectory(dir)
+}
+
+func submissionMarkerMatches(path, requestID string) bool {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(f, int64(len(requestID)+1)))
+	return err == nil && string(body) == requestID
 }
 
 // Save before sending. A response can be lost after the hub commits; rerunning

@@ -2,6 +2,8 @@ package fleet
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -92,5 +94,65 @@ func TestPrepareSubmissionPinsPushedCheckoutAndResolvesAlias(t *testing.T) {
 				t.Fatal("preparation executed a spawn")
 			}
 		})
+	}
+}
+
+func TestSubmissionPendingBriefCollision(t *testing.T) {
+	a, s, hub, _ := briefSubmitFixture(t, "brief.md")
+	dir := filepath.Join(a.Jobs, s.Job)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s.Prompt = filepath.Join(dir, submissionPending)
+	const brief = "the only copy of this brief"
+	if err := os.WriteFile(s.Prompt, []byte(brief), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := a.SubmitSpawn(t.Context(), s)
+	body, readErr := os.ReadFile(s.Prompt)
+	if ErrorCode(err) != exitStateConflict || len(hub.got) != 0 || readErr != nil || string(body) != brief {
+		t.Fatalf("collision err=%v POSTs=%d read=%v preserved=%v", err, len(hub.got), readErr, string(body) == brief)
+	}
+}
+
+func TestSubmissionPendingUnsupportedExpiry(t *testing.T) {
+	a, s, _, hk := briefSubmitFixture(t, "hk:doc/"+briefDocTestKey)
+	hk.SetDoc(briefDocTestKey, "feature probe brief")
+	s.Expires = "90m"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet || req.URL.Path != "/v1/spawns/features" {
+			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+		}
+		fmt.Fprint(w, `{"features":[]}`)
+	}))
+	defer srv.Close()
+	a.Hub = &hubHTTP{base: srv.URL, token: "fixture", client: srv.Client()}
+	refuse := func() {
+		t.Helper()
+		if err := a.SubmitSpawn(t.Context(), s); ErrorCode(err) != exitUsage || !strings.Contains(err.Error(), "--expires") {
+			t.Fatalf("expected unsupported expiry: %v", err)
+		}
+	}
+	refuse()
+	dir := filepath.Join(a.Jobs, s.Job)
+	path := filepath.Join(dir, submissionPending)
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("unsent request left a pending marker: %v", err)
+	}
+	saved, _, err := readSubmissionSpawn(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, []byte(saved.RequestID), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refuse()
+	after, err := os.Lstat(path)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("earlier uncertain marker changed: %v", err)
 	}
 }
