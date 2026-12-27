@@ -291,7 +291,7 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_first_delivery.deliv
 		db.Close()
 		return nil, err
 	}
-	if _, err := db.Exec(`UPDATE relay_pane_first_delivery SET order_at=delivered_at WHERE delivered_at>order_at`); err != nil {
+	if _, err := db.Exec(`UPDATE relay_pane_first_delivery SET order_at=delivered_at WHERE delivered_at>MAX(order_at,info_at)`); err != nil {
 		db.Close()
 		return nil, err
 	}
