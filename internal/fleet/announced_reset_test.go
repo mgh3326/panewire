@@ -818,7 +818,8 @@ func TestAnnouncedResetOverProjection(t *testing.T) {
 	}
 }
 
-// Both pools are on pace to run out; the one that runs over by less is first.
+// Both pools are on pace to run out; the smaller overrun per hour to the reset
+// is first, as for every ranked pool.
 func TestAnnouncedResetOverRanksBehindSmallerOverrun(t *testing.T) {
 	f := newAnnFixture(t, []string{"codex", "devin"}, map[string][]annBucket{"codex": {{"7d", 83, hoursD(156)}}, "devin": {{"7d", 51, hoursD(84)}}})
 	e := f.entry("codex", 10*time.Hour, annBucket{"7d", 0, hoursD(156)})
