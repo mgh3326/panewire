@@ -1,0 +1,34 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "timezone": "Asia/Seoul",
+  "schedule": ["* * 1 * *"],
+  "updateNotScheduled": false,
+  "rebaseWhen": "conflicted",
+  "osvVulnerabilityAlerts": true,
+  "postUpdateOptions": ["gomodTidy"],
+  "packageRules": [
+    {
+      "description": "Everything that is not a major update arrives in one monthly PR.",
+      "matchUpdateTypes": ["minor", "patch", "pin", "pinDigest", "digest"],
+      "groupName": "monthly updates"
+    },
+    {
+      "description": "A major update opens a PR only after its box is ticked in the Dependency Dashboard issue.",
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "The Go version is raised on purpose, for go.mod and the Dockerfile together. It has its own group because one update that waits for approval holds its whole branch.",
+      "matchDepNames": ["go", "golang"],
+      "groupName": "go version",
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "This module is raised with the change that needs it.",
+      "matchPackageNames": ["github.com/mgh3326/handoffkeep"],
+      "groupName": null,
+      "dependencyDashboardApproval": true
+    }
+  ]
+}
