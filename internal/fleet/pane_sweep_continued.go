@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -106,13 +107,7 @@ func (a *App) continuedSessionFree(j Job, session string) bool {
 	if err != nil {
 		return false
 	}
-	// Match foldJob's receipt even when the clock stepped backwards.
-	var spawned time.Time
-	for _, ev := range sequenceGroups(j.Events) {
-		if ev.Kind == "job.spawned" {
-			spawned = ev.when
-		}
-	}
+	spawned := continuedClaimTime(j)
 	if spawned.IsZero() {
 		return false
 	}
@@ -131,20 +126,62 @@ func (a *App) continuedSessionFree(j Job, session string) bool {
 		if paneRecordedSession(other) == session {
 			return false
 		}
-		// A later respawn elsewhere does not undo a claim on this pane.
-		// Even a launch still waiting for confirmation may be running.
-		for _, ev := range other.Events {
-			switch ev.Kind {
-			case eventPaneOpened, eventBriefSubmitting, eventBriefSent, "job.spawned":
-				if str(ev.Payload, "pane_id") == j.Pane && !ev.when.Before(spawned) {
-					return false
-				}
-			}
+		if competingPaneClaim(other.Events, j.Pane, spawned) {
+			return false
 		}
 		pending, _ := pendingBriefSent(other.Events)
-		if paneRecordedSession(Job{Receipt: pending}) == session {
+		if paneRecordedSession(Job{Receipt: pending.Payload}) == session {
 			return false
 		}
 	}
 	return true
+}
+
+// Match foldJob in ledger order. A late done only publishes the earlier
+// delivery. It cannot take the pane back from a job launched in between.
+func continuedClaimTime(j Job) time.Time {
+	events := sequenceGroups(j.Events)
+	for i, ev := range slices.Backward(events) {
+		if ev.Kind != "job.spawned" {
+			continue
+		}
+		if str(ev.Payload, "adopted_from") == "" {
+			return ev.when
+		}
+		sent, ended := pendingBriefSent(events[:i])
+		if !ended || !reflect.DeepEqual(adoptedBriefPayload(sent.Payload), ev.Payload) {
+			return time.Time{}
+		}
+		return eventTime(sent.CreatedAt, sent.TS)
+	}
+	return time.Time{}
+}
+
+// A job's own sequence carries a later timestamp forward across a clock
+// rollback. Across jobs there is no shared sequence: an earlier wall time
+// alone cannot retire a competing claim, even after job.completed.
+func competingPaneClaim(events []Event, pane string, spawned time.Time) bool {
+	var reached, held bool
+	for _, ev := range sequenceGroups(events) {
+		if !ev.when.Before(spawned) {
+			reached = true
+		}
+		switch ev.Kind {
+		case eventPaneOpened, eventBriefSubmitting, eventBriefSent, "job.spawned":
+			claimed := str(ev.Payload, "pane_id")
+			if claimed == pane {
+				if reached {
+					return true
+				}
+				held = true
+			} else if ev.Kind == "job.spawned" && claimed != "" {
+				held = false
+			}
+		case "job.reaped":
+			if removed := str(ev.Payload, "pane_id"); removed == "" || removed == pane {
+				held = false
+			}
+		}
+	}
+	return held
 }

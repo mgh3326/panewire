@@ -353,7 +353,13 @@ keeps the pane as `reason=session_mismatch` unless all these checks pass.
   A tied or later claim on the pane by another job in `job.pane_opened`,
   `job.brief_submitting`, `job.brief_sent` or `job.spawned` keeps the pane
   even if the other job later moved. Ledger order selects the current spawn.
-  An unreadable ledger keeps the pane.
+  When `done` adopts a delivered brief, the matching `job.brief_sent` in that
+  attempt dates the claim. Missing or inconsistent evidence keeps the pane.
+  The sweep reads each competing ledger in sequence order. Once an event
+  reaches the claim time, a later event in that ledger cannot predate it
+  by stepping the clock back. Across jobs, an earlier timestamp alone cannot
+  clear an outstanding pane claim. The other job must have reaped the pane
+  or spawned elsewhere. An unreadable ledger keeps the pane.
 - A full hour must pass from the first matching observation or, for `--keep`,
   the later of that observation and the day deadline. The ordinary grace
   and close deadlines still apply. A fresh refusal discards the observation.
@@ -568,7 +574,9 @@ shows not working (`idle` or `done`), and which this pass neither closed nor kep
 for a reason that is not a failure. The count uses the pass's listing. A copied
 session that passes the [ownership proof](#ownership-proof) counts if
 `herdr pane close` fails. A refusal at any check excludes that job even if
-the earlier listing proved ownership. An old job's refusal cannot hide the
+the earlier listing proved ownership. A busy end lock counts as a failed
+collection if the fresh row and ledger still prove the copy. The next pass
+can retry with the same observed hour. An old job's refusal cannot hide the
 current owner's failed close on a reused pane id. Each pane counts once,
 and a pane removed this pass is excluded for every job. The same limits
 apply to the count. Work may begin after the final listing, and a server

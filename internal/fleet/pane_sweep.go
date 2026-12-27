@@ -1682,6 +1682,14 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	cancel()
 	current, endUnlock, refusal := a.lockUnchangedEnd(tryCtx, latest)
 	if refusal != "" {
+		// A busy end lock is a failed collection, not a new idle period.
+		// Without the lock we can only preserve evidence for a retry.
+		if continued && refusal == "hub_close_owns_end" {
+			seen, err := a.job(j.ID)
+			if err == nil && sameJobLedger(j, seen) && s.closeOwnershipProof(a, seen, fresh, now, true) == "" {
+				return paneSweepKept(refusal)
+			}
+		}
 		delete(s.idleSince, key)
 		delete(s.continuedIdle, key)
 		delete(s.endedSince, key)
