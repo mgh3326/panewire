@@ -778,7 +778,7 @@ func TestAnnouncedResetPace(t *testing.T) {
 				t.Fatalf("candidate: %v", row)
 			}
 			if tt.pace == "over" {
-				if row["paced"] != true || row["waste_risk"] != false || row["tier"] != "ranked" || row["waste_urgency"] != 0.0 || row["long_projected_pct"] != 100.0 {
+				if row["paced"] != true || row["waste_risk"] != false || row["tier"] != "ranked" || row["waste_urgency"].(float64) > 0 || row["long_projected_pct"] != e.overProjection(0, tt.used, f.now) {
 					t.Fatalf("over: %v", row)
 				}
 			} else if row["waste_risk"] != true || row["tier"] != "waste" || row["long_projected_pct"] != tt.used {
@@ -790,6 +790,43 @@ func TestAnnouncedResetPace(t *testing.T) {
 				t.Fatalf("band %s: %v", got, row)
 			}
 		})
+	}
+}
+
+func TestAnnouncedResetOverProjection(t *testing.T) {
+	set := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	e := AnnouncedResetEntry{SetAt: set, At: set.Add(20 * time.Hour)}
+	for _, tt := range []struct {
+		name             string
+		base, used, want float64
+		after            time.Duration
+	}{
+		{"half way", 0, 75, 150, 10 * time.Hour},
+		{"from a base", 20, 70, 120, 10 * time.Hour},
+		{"just over the line", 0, 49.75, 100, 10 * time.Hour},
+		{"too early", 0, 50, 100, 59 * time.Minute},
+		{"before set", 0, 50, 100, -time.Hour},
+		{"at the reset", 0, 99.5, 100, 20 * time.Hour},
+	} {
+		if got := e.overProjection(tt.base, tt.used, set.Add(tt.after)); got != tt.want {
+			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
+		}
+	}
+	e.At = set
+	if got := e.overProjection(0, 50, set); got != 100 {
+		t.Errorf("empty span: %v", got)
+	}
+}
+
+// Both pools are on pace to run out; the one that runs over by less is first.
+func TestAnnouncedResetOverRanksBehindSmallerOverrun(t *testing.T) {
+	f := newAnnFixture(t, []string{"codex", "devin"}, map[string][]annBucket{"codex": {{"7d", 83, hoursD(156)}}, "devin": {{"7d", 51, hoursD(84)}}})
+	e := f.entry("codex", 10*time.Hour, annBucket{"7d", 0, hoursD(156)})
+	e.SetAt = e.At.Add(-20 * time.Hour)
+	f.setDoc(t, e)
+	sel := f.selectNow(t)
+	if sel.chosen.row.Pool != "devin" {
+		t.Fatalf("chosen %s: %v", sel.chosen.row.Pool, candOutcome(sel.record(), "codex-luna", "high"))
 	}
 }
 
