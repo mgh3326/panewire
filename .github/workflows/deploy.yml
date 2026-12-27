@@ -1,5 +1,10 @@
 name: Deploy
 
+# The run name carries the candidate sha, so deploy-rerun-decide.sh can read it
+# from the run's display_title (hk 11017). The run's own head_sha is the default
+# branch head when the run was created, not the candidate.
+run-name: Deploy ${{ github.event.workflow_run.head_sha }}
+
 # The heavy stage (operator decision 2026-11-07,
 # hk:doc decision/2026-11-07/fleet-ci-three-tiers-r2 §1, §4-2): race, the
 # deploy target platform (macOS), the four release artifacts, the deployed
@@ -126,8 +131,18 @@ jobs:
       - run: go build ./...
       # The root package's tests run in parallel in macos-shard below (hk 6197).
       # This runs the other packages, the platform race pins, shell checks,
-      # and macOS-only gitleaks.
+      # and macOS-only gitleaks. Its 30 minute step limit ends a stalled runner
+      # before the job limit does (hk 11017).
+      - name: Record runner load
+        # Diagnostics for a stall: it prints and never fails the job (hk 11017).
+        continue-on-error: true
+        run: |
+          echo "cores: $(sysctl -n hw.ncpu 2>/dev/null || echo unknown)"
+          echo "memory bytes: $(sysctl -n hw.memsize 2>/dev/null || echo unknown)"
+          df -h . || true
+          uptime || true
       - name: go test, packages other than the root
+        timeout-minutes: 30
         run: go list ./... | grep -v -x "$(go list -m)" | xargs go test
       - run: go test -race -count=3 -run 'T1002|T1034' .
       - run: go test -race -run '^TestQuiet' .
@@ -140,18 +155,30 @@ jobs:
     name: macos-shard (${{ matrix.shard }})
     needs: candidate
     runs-on: macos-26-intel
-    # A normal shard takes 10 to 16 minutes and go test stops at 15m; the limit ends a stalled runner (hk 10056).
-    timeout-minutes: 40
+    # A passing shard takes 9 to 19 minutes and go test stops at 15m. The
+    # shard step ends at 20 minutes and the job at 30, so a stalled runner ends
+    # sooner than the old 40 (hk 10056, hk 11017). Seven shards, not five (hk 11017).
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: ['0/5', '1/5', '2/5', '3/5', '4/5']
+        shard: ['0/7', '1/7', '2/7', '3/7', '4/7', '5/7', '6/7']
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ needs.candidate.outputs.sha }}
       - uses: ./.github/actions/setup-go-cached
-      - run: scripts/ci-test-shard.sh ${{ matrix.shard }}
+      - name: Record runner load
+        # Diagnostics for a stall: it prints and never fails the job (hk 11017).
+        continue-on-error: true
+        run: |
+          echo "cores: $(sysctl -n hw.ncpu 2>/dev/null || echo unknown)"
+          echo "memory bytes: $(sysctl -n hw.memsize 2>/dev/null || echo unknown)"
+          df -h . || true
+          uptime || true
+      - name: Root package shard
+        timeout-minutes: 20
+        run: scripts/ci-test-shard.sh ${{ matrix.shard }}
         env:
           # Release fixtures and cross-builds can exhaust the default 10m
           # across a shard on the hosted macOS runner.
@@ -275,7 +302,9 @@ jobs:
     needs: [candidate, race, macos, macos-shard, release, postgres, compat]
     # The verdict is always posted, including on a failed check, so the head is
     # never left looking green by a missing status. Candidate must have run, or
-    # there is no sha to post on.
+    # there is no sha to post on. deploy-rerun.yml reruns the failed macOS jobs
+    # of a lost or stalled run once (hk 11017); that rerun runs this job again
+    # for the same sha, so a green second attempt turns deploy-ok to success.
     if: ${{ always() && needs.candidate.result == 'success' }}
     runs-on: ubuntu-latest
     steps:

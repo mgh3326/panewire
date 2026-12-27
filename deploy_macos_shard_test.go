@@ -15,6 +15,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// macOSShardCount is the number of root-package shards deploy.yml runs on
+// macOS (hk 11017: seven, not five).
+const macOSShardCount = 7
+
 // checkDeployMacOSShards verifies that deploy.yml configures macOS testing in
 // parallel: a macos job for packages other than the root (plus race pins and
 // platform checks) and a macos-shard matrix job running the root package
@@ -100,7 +104,13 @@ func checkDeployMacOSShards(raw []byte) error {
 		return errors.New("deploy-ok job does not evaluate MACOS_SHARD_RESULT")
 	}
 
-	return verifyShardSpecsCoverEveryRootTest(specs)
+	if err := verifyShardSpecsCoverEveryRootTest(specs); err != nil {
+		return err
+	}
+	if len(specs) != macOSShardCount {
+		return fmt.Errorf("macos-shard runs %d shards, want %d", len(specs), macOSShardCount)
+	}
+	return nil
 }
 
 func verifyShardSpecsCoverEveryRootTest(specs []string) error {
@@ -163,8 +173,8 @@ func verifyShardSpecsCoverEveryRootTest(specs []string) error {
 }
 
 // TestDeployMacOSShardsCoverEveryRootTest pins that the macOS jobs of deploy.yml
-// run the root package across scripts/ci-test-shard.sh shards in parallel,
-// and that those shards run every top-level test exactly once.
+// run the root package across seven scripts/ci-test-shard.sh shards in
+// parallel, and that those shards run every top-level test exactly once (hk 11017).
 func TestDeployMacOSShardsCoverEveryRootTest(t *testing.T) {
 	raw, err := os.ReadFile(".github/workflows/deploy.yml")
 	if err != nil {
@@ -185,7 +195,7 @@ func TestDeployMacOSShardsDroppedShardMutantFails(t *testing.T) {
 	if err := checkDeployMacOSShards(raw); err != nil {
 		t.Fatalf("unmutated deploy.yml is invalid: %v", err)
 	}
-	mutant := strings.Replace(string(raw), ", '2/5'", "", 1)
+	mutant := strings.Replace(string(raw), ", '2/7'", "", 1)
 	if mutant == string(raw) {
 		t.Fatal("mutant did not apply")
 	}
@@ -212,7 +222,7 @@ func TestDeployMacOSShardsFixedArgumentMutantFails(t *testing.T) {
 	if err := checkDeployMacOSShards(raw); err != nil {
 		t.Fatalf("unmutated deploy.yml is invalid: %v", err)
 	}
-	mutant := strings.Replace(string(raw), "scripts/ci-test-shard.sh ${{ matrix.shard }}", "scripts/ci-test-shard.sh 0/5", 1)
+	mutant := strings.Replace(string(raw), "scripts/ci-test-shard.sh ${{ matrix.shard }}", "scripts/ci-test-shard.sh 0/7", 1)
 	if mutant == string(raw) {
 		t.Fatal("mutant did not apply")
 	}
@@ -407,9 +417,9 @@ func TestDeployMacOSTimeoutsMutantsFail(t *testing.T) {
 		wantErr        string
 	}{
 		{"macos timeout-minutes line removed", "    timeout-minutes: 60\n", "", false, ""},
-		{"macos-shard timeout-minutes line removed", "    timeout-minutes: 40\n", "", false, ""},
+		{"macos-shard timeout-minutes line removed", "    timeout-minutes: 30\n    strategy:\n", "    strategy:\n", false, ""},
 		{"macos limit over 60", "timeout-minutes: 60\n", "timeout-minutes: 61\n", false, ""},
-		{"shard limit equal to its go test limit", "timeout-minutes: 40\n", "timeout-minutes: 15\n", false, ""},
+		{"shard limit equal to its go test limit", "timeout-minutes: 30\n    strategy:\n", "timeout-minutes: 15\n    strategy:\n", false, ""},
 		{"GOFLAGS timeout over the job limit", "GOFLAGS: -timeout=15m", "GOFLAGS: -timeout=45m", false, ""},
 		{"shard script timeout over the job limit", "-timeout 15m", "-timeout 40m", true, ""},
 		{"shard script without -timeout", "-timeout 15m ", "", true, "no -timeout"},
@@ -431,6 +441,111 @@ func TestDeployMacOSTimeoutsMutantsFail(t *testing.T) {
 			t.Errorf("%s went undetected", tc.name)
 		} else if tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
 			t.Errorf("%s failed for the wrong reason: %v", tc.name, err)
+		}
+	}
+}
+
+// deployMacOSStep is the part of a deploy.yml step the step-limit check reads.
+type deployMacOSStep struct {
+	Run             string `yaml:"run"`
+	TimeoutMinutes  *int   `yaml:"timeout-minutes"`
+	ContinueOnError bool   `yaml:"continue-on-error"`
+}
+
+// checkDeployMacOSStepLimits pins hk 11017 items 2 and 3. The macos job ends at
+// 60 minutes and its packages step at 30; the macos-shard job ends at 30 and
+// its shard step at 20. Both jobs print the runner load in a step that cannot
+// fail the job, before their test step.
+func checkDeployMacOSStepLimits(raw []byte) error {
+	var w struct {
+		Jobs map[string]struct {
+			TimeoutMinutes *int              `yaml:"timeout-minutes"`
+			Steps          []deployMacOSStep `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(raw, &w); err != nil {
+		return err
+	}
+	macos, shard := w.Jobs["macos"], w.Jobs["macos-shard"]
+	if macos.TimeoutMinutes == nil || *macos.TimeoutMinutes != 60 {
+		return errors.New("macos job limit must be 60 minutes")
+	}
+	if shard.TimeoutMinutes == nil || *shard.TimeoutMinutes != 30 {
+		return errors.New("macos-shard job limit must be 30 minutes")
+	}
+	for _, job := range []struct {
+		name, testRun string
+		steps         []deployMacOSStep
+		limit         int
+	}{
+		{"macos", `go list ./... | grep -v -x "$(go list -m)" | xargs go test`, macos.Steps, 30},
+		{"macos-shard", "scripts/ci-test-shard.sh ${{ matrix.shard }}", shard.Steps, 20},
+	} {
+		test := -1
+		load := -1
+		for i, step := range job.steps {
+			if strings.TrimSpace(step.Run) == job.testRun {
+				test = i
+			}
+			if strings.Contains(step.Run, "hw.memsize") && load < 0 {
+				load = i
+			}
+		}
+		if test < 0 {
+			return fmt.Errorf("%s has no test step running %q", job.name, job.testRun)
+		}
+		if step := job.steps[test]; step.TimeoutMinutes == nil || *step.TimeoutMinutes != job.limit {
+			return fmt.Errorf("%s test step must end at %d minutes", job.name, job.limit)
+		}
+		if load < 0 || load > test {
+			return fmt.Errorf("%s records no runner load before its test step", job.name)
+		}
+		loadStep := job.steps[load]
+		if !loadStep.ContinueOnError {
+			return fmt.Errorf("%s runner load step can fail the job", job.name)
+		}
+		for _, want := range []string{"hw.ncpu", "df -h", "uptime"} {
+			if !strings.Contains(loadStep.Run, want) {
+				return fmt.Errorf("%s runner load step does not print %s", job.name, want)
+			}
+		}
+	}
+	return nil
+}
+
+// TestDeployMacOSStepLimitsAndRunnerLoad pins the step and job limits of a
+// stalled macOS runner and the runner-load record before each test step (hk 11017).
+// The load step runs before the test step: its output is the diagnosis of a
+// stall, so it is only useful when it runs first.
+func TestDeployMacOSStepLimitsAndRunnerLoad(t *testing.T) {
+	if err := checkDeployMacOSStepLimits(readDeployWorkflow(t)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDeployMacOSStepLimitsMutantsFail proves each limit, and the non-failing
+// load record, is load bearing: removing or loosening any of them turns the
+// check RED.
+func TestDeployMacOSStepLimitsMutantsFail(t *testing.T) {
+	raw := string(readDeployWorkflow(t))
+	if err := checkDeployMacOSStepLimits([]byte(raw)); err != nil {
+		t.Fatalf("unmutated deploy.yml is invalid: %v", err)
+	}
+	for _, tc := range []struct{ name, old, new string }{
+		{"macos packages step limit removed", "        timeout-minutes: 30\n        run: go list", "        run: go list"},
+		{"macos packages step limit over 30", "        timeout-minutes: 30\n        run: go list", "        timeout-minutes: 45\n        run: go list"},
+		{"macos-shard job limit over 30", "    timeout-minutes: 30\n    strategy:\n", "    timeout-minutes: 40\n    strategy:\n"},
+		{"shard step limit over 20", "        timeout-minutes: 20\n        run: scripts/ci-test-shard.sh", "        timeout-minutes: 25\n        run: scripts/ci-test-shard.sh"},
+		{"shard step limit removed", "        timeout-minutes: 20\n        run: scripts/ci-test-shard.sh", "        run: scripts/ci-test-shard.sh"},
+		{"runner load can fail the macos job", "        continue-on-error: true\n        run: |\n          echo \"cores", "        run: |\n          echo \"cores"},
+		{"runner load missing from the macos job", "hw.memsize", "hw.membytes"},
+	} {
+		mutant := strings.Replace(raw, tc.old, tc.new, 1)
+		if mutant == raw {
+			t.Fatalf("%s: mutant did not apply", tc.name)
+		}
+		if err := checkDeployMacOSStepLimits([]byte(mutant)); err == nil {
+			t.Errorf("%s went undetected", tc.name)
 		}
 	}
 }

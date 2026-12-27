@@ -22,8 +22,8 @@ import (
 // The node's task pane sweep (docs/pane-sweep.md) closes the pane of a job
 // that ended: a reviewer or consult on its terminal record, an implementer
 // when its task ends or the job is handed over. A pane is the job's own when
-// its pane id and the harness session id recorded in job.spawned both match
-// what herdr lists at the moment of closing (operator decisions 265, 266,
+// its pane and harness session match the receipt or the sweep proves a
+// continued session (pane_sweep_continued.go) (operator decisions 265, 266,
 // 268, hk 4693).
 
 // PaneScreenFile is the job-directory file a swept pane's last screen is also
@@ -531,6 +531,8 @@ type TaskPaneSweeper struct {
 	staleOpen int
 
 	idleSince map[string]time.Time
+	// continuedIdle is the continued-session clock (pane_sweep_continued.go).
+	continuedIdle map[string]continuedIdle
 	// reviveIdle maps a completed job to its completion time once its pane was
 	// seen not working after that completion: the armed state a busy pane needs
 	// before the job is revived (completed_revive.go, hk 5799).
@@ -696,6 +698,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	entries, err := os.ReadDir(a.Jobs)
 	if errors.Is(err, os.ErrNotExist) {
 		clear(s.idleSince)
+		clear(s.continuedIdle)
 		return nil, nil
 	}
 	if err != nil {
@@ -748,6 +751,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	defer s.reportEndedPanes(a, counts)
 	if len(candidates) == 0 && len(abandoned) == 0 && len(failed) == 0 {
 		clear(s.idleSince)
+		clear(s.continuedIdle)
 		s.reportStalePanes(0)
 		return nil, nil
 	}
@@ -756,9 +760,13 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 		// Nothing proved the panes stayed idle through this pass, so the
 		// grace starts again once herdr answers.
 		clear(s.idleSince)
+		clear(s.continuedIdle)
 		s.info("task pane sweep kept every pane", "reason", "herdr-unreadable")
 		return nil, nil
 	}
+	// A revival read can see work after the pass began. Date the new
+	// idle hour from the successful listing that actually saw idle.
+	s.observeContinuedIdle(a.herdrSession(), candidates, agents, a.Now())
 	// A consult that left its report and never ran `done` is completed from it
 	// (pane_sweep_consult_report.go, hk 10040), before anything is judged.
 	// endAbandonedReviews needs no such filter: it writes only over the ledger
@@ -793,6 +801,11 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			delete(s.idleSince, key)
 		}
 	}
+	for key := range s.continuedIdle {
+		if !live[key] {
+			delete(s.continuedIdle, key)
+		}
+	}
 	for key := range s.endedSince {
 		if !live[key] {
 			delete(s.endedSince, key)
@@ -801,12 +814,9 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	statuses := map[string]paneSweepTaskRead{}
 	prs := map[string]paneSweepPRRead{}
 	parents := map[string]paneSweepInherited{}
-	// excludedPanes holds the panes this pass kept for a reason that is not a
-	// failure (another agent's row, a live task, an open PR, the grace) or
-	// closed: the host is not "collecting" them, and the alarm must not latch
-	// on a pane the sweep keeps on purpose for as long as the reason holds
-	// (hk 4904).
-	excludedPanes := map[string]bool{}
+	// A refusal belongs to one job. An older job may still name a pane
+	// whose current owner tried and failed to close it.
+	excludedJobs := map[string]bool{}
 	for _, j := range candidates {
 		replaced := paneSweepReplaced(j)
 		closed := paneSweepClosed(j) || replaced
@@ -827,7 +837,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 		case task == "":
 			if !closed && !lossPaneGone {
 				s.info("task pane kept", "job", j.ID, "pane", j.Pane, "reason", "no_task")
-				excludedPanes[j.Pane] = true
+				excludedJobs[paneSweepKey(j)] = true
 				continue
 			}
 		default:
@@ -953,7 +963,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 					counts[reason]++
 				}
 				if !paneSweepCounted(reason) {
-					excludedPanes[j.Pane] = true
+					excludedJobs[paneSweepKey(j)] = true
 				}
 				continue
 			}
@@ -970,20 +980,21 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			// diagnostic, and even when only the fresh pre-close listing saw the
 			// reassignment (hk 4919).
 			if !paneSweepCounted(attempt.reason) || attempt.unowned {
-				excludedPanes[j.Pane] = true
+				excludedJobs[paneSweepKey(j)] = true
 			}
 		} else {
-			s.info("task pane closed", "job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", attempt.swept.Reason)
+			attrs := []any{"job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", attempt.swept.Reason}
+			if attempt.continuedSession != "" {
+				attrs = append(attrs, "continued_session", attempt.continuedSession, "recorded_session", paneRecordedSession(j))
+			}
+			s.info("task pane closed", attrs...)
 			swept = append(swept, attempt.swept)
 		}
 	}
 	// The count is what the host still holds after this pass's closes: a pane
 	// closed here is not a pane the host is collecting, and reporting it would
 	// raise the hub's alarm over a pane that is already gone (hk 4904).
-	for _, pane := range swept {
-		excludedPanes[pane.Pane] = true
-	}
-	s.reportStalePanes(s.stalePanes(candidates, agents, now, ownerAge, excludedPanes))
+	s.reportStalePanes(s.stalePanes(a, candidates, agents, now, ownerAge, excludedJobs, swept))
 	return swept, nil
 }
 
@@ -1597,13 +1608,14 @@ func agentSessionID(ag Agent) string {
 // paneSweepClose is one close decision's answer: the swept pane once the pane
 // is gone (closed here, or already absent from herdr), the reason it was kept
 // otherwise, and whether herdr's rows refused to prove the pane is the job's
-// own (paneOwnershipProof, either check). The pass keeps a refused pane out of
+// own (closeOwnershipProof, any check). The pass keeps a refused pane out of
 // the stale count: the close will not take it, so it is not a pane this host
 // failed to collect — though the per-reason textfile still names it (hk 4919).
 type paneSweepClose struct {
-	swept   SweptPane
-	reason  string
-	unowned bool
+	swept            SweptPane
+	reason           string
+	unowned          bool
+	continuedSession string
 }
 
 // paneSweepKept is one close decision that kept the pane for reason.
@@ -1627,9 +1639,15 @@ func paneSweepUnproven(reason string) paneSweepClose {
 func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task string, end paneSweepEnd, agents []Agent, now time.Time) paneSweepClose {
 	swept := SweptPane{Job: j.ID, Pane: j.Pane, Role: paneSweepRole(j), Reason: end.reason}
 	key := paneSweepKey(j)
-	if reason := paneOwnershipProof(j, agents); reason != "" {
+	if reason := s.closeOwnershipProof(a, j, agents, now, false); reason != "" {
+		// An hour still accruing must survive the ordinary grace check.
+		// Once due, a refused proof discards the hour on any of the reads.
+		if reason == "session_mismatch" && s.continuedIdleHour(j, now) {
+			delete(s.continuedIdle, key)
+		}
 		return s.paneUnlisted(ctx, a, j, task, end, swept, reason)
 	}
+	continued := paneOwnershipProof(j, agents) == "session_mismatch"
 	screenAt, err := a.savePaneScreen(ctx, j, task)
 	if err != nil {
 		return paneSweepKept("screen_save_failed")
@@ -1650,6 +1668,7 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	// record rather than the snapshot the pass took.
 	if !s.closeStillEnded(ctx, j, latest, task, end, false) || (paneSweepWaitsOnPR(latest) && !paneSweepWaitsOnPR(j)) {
 		delete(s.idleSince, key)
+		delete(s.continuedIdle, key)
 		delete(s.endedSince, key)
 		return paneSweepKept("job_changed")
 	}
@@ -1663,7 +1682,16 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	cancel()
 	current, endUnlock, refusal := a.lockUnchangedEnd(tryCtx, latest)
 	if refusal != "" {
+		// A busy end lock is a failed collection, not a new idle period.
+		// Without the lock we can only preserve evidence for a retry.
+		if continued && refusal == "hub_close_owns_end" {
+			seen, err := a.job(j.ID)
+			if err == nil && sameJobLedger(j, seen) && s.closeOwnershipProof(a, seen, fresh, now, true) == "" {
+				return paneSweepKept(refusal)
+			}
+		}
 		delete(s.idleSince, key)
+		delete(s.continuedIdle, key)
 		delete(s.endedSince, key)
 		return paneSweepKept(refusal)
 	}
@@ -1671,7 +1699,8 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	if !s.closeStillEnded(ctx, j, current, task, end, false) || (paneSweepWaitsOnPR(current) && !paneSweepWaitsOnPR(j)) {
 		return paneSweepKept("job_changed")
 	}
-	if reason := paneOwnershipProof(current, fresh); reason != "" {
+	if reason := s.closeOwnershipProof(a, current, fresh, now, continued); reason != "" {
+		delete(s.continuedIdle, key)
 		return s.paneUnlistedHeld(ctx, a, current, task, swept, reason)
 	}
 	// The session must be read before the close removes the live reference;
@@ -1681,7 +1710,8 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	if err != nil {
 		return paneSweepKept("herdr_unreadable")
 	}
-	if reason := paneOwnershipProof(current, fresh); reason != "" {
+	if reason := s.closeOwnershipProof(a, current, fresh, now, continued); reason != "" {
+		delete(s.continuedIdle, key)
 		return s.paneUnlistedHeld(ctx, a, current, task, swept, reason)
 	}
 	release, closeTimeout := func() {}, time.Duration(0)
@@ -1706,7 +1736,12 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	if paneSweepAuthorCloseNoticed(current, end) {
 		a.announceCompletedAuthorClose(ctx, current, task, end, screenAt)
 	}
-	return paneSweepClose{swept: swept}
+	result := paneSweepClose{swept: swept}
+	if paneOwnershipProof(current, fresh) == "session_mismatch" {
+		ag, _ := paneAgentRow(fresh, current.Pane)
+		result.continuedSession = agentSessionID(ag)
+	}
+	return result
 }
 
 // paneSweepAuthorCloseNoticed reports that a close is one the job's owner
@@ -1866,6 +1901,7 @@ func paneSweepLossNeedsFinal(j Job) bool {
 func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest, j Job, task string, end paneSweepEnd, session jobSession, haveSession bool, now time.Time) {
 	key := paneSweepKey(j)
 	delete(s.idleSince, key)
+	delete(s.continuedIdle, key)
 	delete(s.endedSince, key)
 	ctx = withJobEpoch(ctx, j)
 	if haveSession {
@@ -2101,7 +2137,10 @@ func (a *App) savePaneScreen(ctx context.Context, j Job, task string) ([]string,
 	if err := check(r, "pane screen"); err != nil {
 		return nil, err
 	}
-	screen := []byte(r.Out)
+	return a.storePaneScreen(ctx, j, task, []byte(r.Out))
+}
+
+func (a *App) storePaneScreen(ctx context.Context, j Job, task string, screen []byte) ([]string, error) {
 	local := "job dir " + filepath.Join(a.Jobs, j.ID, PaneScreenFile)
 	if paneSweepReplaced(j) {
 		// The task is the successor's, and a replaced close leaves hk's task
@@ -2220,7 +2259,7 @@ const paneSweepTextfileDirEnv = "FLEET_TEXTFILE_DIR"
 
 // paneSweepStaleStatus reports that the row herdr lists for the job's pane
 // shows not working, the alarm's own status rule (idle or done). It decides
-// nothing else: the count's identity test is paneOwnershipProof, the close's
+// nothing else: the count's identity test is closeOwnershipProof, the close's
 // predicate, so a row the close would take — a recorded session proves the
 // pane, whatever its name or tab says — counts whenever its status is the
 // alarm's (hk 4919). paneSweepMatches is not the count's test: the close does
@@ -2239,7 +2278,7 @@ func paneSweepStaleStatus(j Job, agents []Agent) bool {
 // ended at least paneSweepStaleAge ago: the pass's own candidates — so a job
 // the sweep never closes is never counted, and the count can reach zero — that
 // this pass did not close or keep for a reason that is not a failure
-// (excludedPanes: an open PR the author is still working, a live task, another
+// (excludedJobs: an open PR the author is still working, a live task, another
 // agent's row, a pane the close saw reassigned), whose close deadline has
 // passed, whose row herdr shows not working, and whose pane the close's
 // ownership proof accepts. The job's own end is paneSweepClosed, the pass's end
@@ -2248,15 +2287,20 @@ func paneSweepStaleStatus(j Job, agents []Agent) bool {
 // legitimately, which must not latch the alarm. The deadline is the pass's own
 // (ownerAge, or a kept pane's day): a hub may order a longer age than the
 // alarm's day, and a pane the sweep is still correctly waiting on is not one it
-// failed to collect (hk 4919). Ownership is decided by paneOwnershipProof, the
+// failed to collect (hk 4919). Ownership is decided by closeOwnershipProof, the
 // one predicate closePane uses for the close, so a pane the close refuses is
 // never counted; the status rule is the alarm's own (idle/done). It is the
 // number the hub alarms on (hk 4904, hk 4919): a host collecting finished
 // panes.
-func (s *TaskPaneSweeper) stalePanes(candidates []Job, agents []Agent, now time.Time, ownerAge time.Duration, excludedPanes map[string]bool) int {
+func (s *TaskPaneSweeper) stalePanes(a *App, candidates []Job, agents []Agent, now time.Time, ownerAge time.Duration, excludedJobs map[string]bool, swept []SweptPane) int {
+	// Only a successful removal or a pane already counted applies across jobs.
+	seen := make(map[string]bool)
+	for _, pane := range swept {
+		seen[pane.Pane] = true
+	}
 	count := 0
 	for _, j := range candidates {
-		if !paneSweepClosed(j) || j.At.IsZero() || now.Sub(j.At) < paneSweepStaleAge || excludedPanes[j.Pane] {
+		if !paneSweepClosed(j) || j.At.IsZero() || now.Sub(j.At) < paneSweepStaleAge || excludedJobs[paneSweepKey(j)] || seen[j.Pane] {
 			continue
 		}
 		deadline := ownerAge
@@ -2266,7 +2310,8 @@ func (s *TaskPaneSweeper) stalePanes(candidates []Job, agents []Agent, now time.
 		if now.Sub(s.paneSweepEndAt(j, now)) < deadline {
 			continue
 		}
-		if paneSweepStaleStatus(j, agents) && paneOwnershipProof(j, agents) == "" {
+		if paneSweepStaleStatus(j, agents) && s.closeOwnershipProof(a, j, agents, now, false) == "" {
+			seen[j.Pane] = true
 			count++
 		}
 	}
