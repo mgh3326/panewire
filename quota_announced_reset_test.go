@@ -96,7 +96,7 @@ func TestQuotaStatusAnnouncedReset(t *testing.T) {
 	}
 	// The measured reset stays; the announced time is named beside it, and the
 	// band ranks by it (60% used with 12h left is waste).
-	want := "7d 60.0% 6d 12h (announced reset " + at.UTC().Format("2006-01-02T15:04Z") + ", in 12h 0m) fresh waste"
+	want := "7d 60.0% 6d 12h (announced reset " + at.UTC().Format("2006-01-02T15:04Z") + ", in 12h 0m, line 63.0% pace under) fresh waste"
 	if !strings.HasSuffix(week, want) {
 		t.Fatalf("7d row = %q, want suffix %q", week, want)
 	}
@@ -121,14 +121,21 @@ func TestQuotaStatusAnnouncedReset(t *testing.T) {
 			continue
 		}
 		a := r.AnnouncedReset
-		if a["state"] != "stands" || a["at"] != at.UTC().Format(time.RFC3339) || a["source"] != "provider post" || a["operator_message"] != "A589" || a["set_by"] != "operator-desk" || a["set_at"] == nil || a["why"] == "" {
+		if a["line_pct"] != 63.0 || a["pace"] != "under" || a["state"] != "stands" || a["at"] != at.UTC().Format(time.RFC3339) || a["source"] != "provider post" || a["operator_message"] != "A589" || a["set_by"] != "operator-desk" || a["set_at"] == nil || a["why"] == "" {
 			t.Fatalf("announced_reset = %v", a)
 		}
 	}
 
+	over := strings.Replace(entry("claude", at), `"used_pct":60`, `"used_pct":0`, 1)
+	table, _ := announcedStatusRun(t, true, over)
+	data, _ := announcedStatusRun(t, true, over, "--json")
+	if !strings.Contains(strings.Join(strings.Fields(table), " "), "line 7.6% pace over) fresh ranked") || !strings.Contains(data, `"pace":"over"`) || !strings.Contains(data, `"line_pct":7.6`) {
+		t.Fatalf("over line: %s\n%s", table, data)
+	}
+
 	past := claudeTestNow.Add(-3 * time.Hour)
 	passed, _ := announcedStatusRun(t, true, entry("claude", past))
-	if !strings.Contains(passed, "(announced reset "+past.UTC().Format("2006-01-02T15:04Z")+" passed 3h 0m ago, not seen yet)") {
+	if !strings.Contains(passed, "(announced reset "+past.UTC().Format("2006-01-02T15:04Z")+" passed 3h 0m ago, not seen yet, line 99.0% pace under)") {
 		t.Fatalf("passed entry:\n%s", passed)
 	}
 	if out, _ := announcedStatusRun(t, true, entry("claude", past), "--json"); !strings.Contains(out, "the announced time has passed") {

@@ -432,9 +432,8 @@ func pct(v *float64) float64 {
 //
 // announced is a reset the provider announced that stands for this account
 // (standingAnnouncedReset). A window of a day or more that ends after it is
-// ranked as ending then, at least an hour from now, with its used share as its
-// projection: what is spent before the reset comes back. Blocking, ShortUsed, Windows and every other
-// window stay as measured.
+// ranked as ending then, at least an hour from now. Only the recorded longest
+// window projects to 100 when over its line. All readings stay as measured.
 func rankedPoolView(buckets []accountBucket, now time.Time, rankScope, group string, announced ...*AnnouncedResetRef) *PoolView {
 	inView := func(b accountBucket) bool { return b.Scope == rankScope && (group == "" || b.Model == group) }
 	var rankLen time.Duration
@@ -474,8 +473,9 @@ func rankedPoolView(buckets []accountBucket, now time.Time, rankScope, group str
 		if len(announced) > 0 && announced[0] != nil && rankScope == "account" && long && resetErr == nil && reset.After(announced[0].At) {
 			early, reset, v.Announced = true, now.Add(max(announced[0].At.Sub(now), announcedResetMinAhead)), announced[0]
 		}
+		baseline := early && b.Window == v.Announced.Window
 		if err == nil && (v.Shortest == nil || w < v.Shortest.window) {
-			room := windowRoom{usedPct: *b.UsedPct, window: w}
+			room := windowRoom{usedPct: *b.UsedPct, window: w, announcedFit: baseline && v.Announced.under()}
 			if resetErr == nil {
 				h := reset.Sub(now).Hours()
 				room.resetHours = &h
@@ -488,6 +488,9 @@ func rankedPoolView(buckets []accountBucket, now time.Time, rankScope, group str
 		x := projectAtReset(b.UsedPct, b.Window, b.ResetsAt, now)
 		if early {
 			used := *b.UsedPct
+			if baseline && v.Announced.Pace == "over" {
+				used = 100
+			}
 			x = &used
 		}
 		if x == nil {
@@ -517,7 +520,8 @@ func rankedPoolView(buckets []accountBucket, now time.Time, rankScope, group str
 // windowRoom is one window's used share and time to its reset. It is the view
 // a job's expected hours must fit inside (headroomFit, select.go).
 type windowRoom struct {
-	usedPct    float64
-	window     time.Duration
-	resetHours *float64
+	announcedFit bool
+	usedPct      float64
+	window       time.Duration
+	resetHours   *float64
 }

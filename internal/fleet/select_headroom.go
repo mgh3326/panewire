@@ -95,7 +95,7 @@ func (p PoolPolicy) headroomFor(room *windowRoom, expected time.Duration, burn *
 		expectedHours: hours,
 		resetHours:    room.resetHours,
 	}
-	f.fits = remaining >= f.burnPctPerH*hours || room.resetHours != nil && *room.resetHours <= hours/2
+	f.fits = room.announcedFit || remaining >= f.burnPctPerH*hours || room.resetHours != nil && *room.resetHours <= hours/2
 	return f
 }
 

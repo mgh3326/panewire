@@ -84,10 +84,11 @@ func quotaAnnounced(a *fleet.AnnouncedResetStatus, now time.Time) string {
 	if a.Standing() == nil {
 		return fmt.Sprintf("(announced reset %s ended: %s)", at, a.Why)
 	}
+	pace := fmt.Sprintf("line %.1f%% pace %s", *a.LinePct, a.Pace)
 	if !now.Before(a.At) {
-		return fmt.Sprintf("(announced reset %s passed %s ago, not seen yet)", at, quotaResetsIn(now.Sub(a.At)))
+		return fmt.Sprintf("(announced reset %s passed %s ago, not seen yet, %s)", at, quotaResetsIn(now.Sub(a.At)), pace)
 	}
-	return fmt.Sprintf("(announced reset %s, in %s)", at, quotaResetsIn(a.At.Sub(now)))
+	return fmt.Sprintf("(announced reset %s, in %s, %s)", at, quotaResetsIn(a.At.Sub(now)), pace)
 }
 
 // quotaAge is how old a reading is, for people: "<1m" under a minute, then

@@ -376,7 +376,9 @@ type AnnouncedResetStatus struct {
 	State           string    `json:"state"`
 	Why             string    `json:"why"`
 
-	id string
+	LinePct *float64 `json:"line_pct,omitempty"`
+	Pace    string   `json:"pace,omitempty"`
+	ref     *AnnouncedResetRef
 }
 
 // Standing is the entry StatusBand ranks a reading by, nil when it does not
@@ -385,7 +387,7 @@ func (s *AnnouncedResetStatus) Standing() *AnnouncedResetRef {
 	if s == nil || s.State != announcedStands {
 		return nil
 	}
-	return &AnnouncedResetRef{ID: s.id, At: s.At}
+	return s.ref
 }
 
 // AnnouncedResetStatusOf is what `quota status` says about one account's
@@ -406,9 +408,11 @@ func AnnouncedResetStatusOf(entries []AnnouncedResetEntry, pool, account string,
 			continue
 		}
 		state, why := announcedResetState(e, key, current, now)
-		row := &AnnouncedResetStatus{At: e.At, Source: e.Source, OperatorMessage: e.OperatorMessage, SetBy: e.SetBy, SetAt: e.SetAt, State: state, Why: why, id: e.ID}
+		row := &AnnouncedResetStatus{At: e.At, Source: e.Source, OperatorMessage: e.OperatorMessage, SetBy: e.SetBy, SetAt: e.SetAt, State: state, Why: why}
 		switch {
 		case state == announcedStands:
+			row.ref = e.ref(key, current, now)
+			row.LinePct, row.Pace = &row.ref.LinePct, row.ref.Pace
 			return row
 		case state == announcedEnded && ended == nil:
 			ended = row

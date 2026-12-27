@@ -661,7 +661,7 @@ func TestAnnouncedResetPlanAndRecord(t *testing.T) {
 	at := f.now.Add(hoursD(12.9)).UTC().Format(time.RFC3339)
 	text := plan()
 	chosenLine, _, _ := strings.Cut(text[strings.Index(text, "chosen host="):], "\n")
-	if !strings.Contains(chosenLine, "seat=codex-luna@high") || !strings.HasSuffix(chosenLine, "announced_reset=ar-codex at="+at) {
+	if !strings.Contains(chosenLine, "seat=codex-luna@high") || !strings.HasSuffix(chosenLine, "announced_reset=ar-codex at="+at+" line_pct=1.0 pace=under") {
 		t.Fatalf("text plan:\n%s", text)
 	}
 	var doc struct {
@@ -676,7 +676,7 @@ func TestAnnouncedResetPlanAndRecord(t *testing.T) {
 	want := map[string]any{"id": "ar-codex", "at": at}
 	for name, chosen := range map[string]map[string]any{"chosen": doc.Chosen, "selection.chosen": doc.Selection.Chosen} {
 		got, _ := chosen["announced_reset"].(map[string]any)
-		if got["id"] != want["id"] || got["at"] != want["at"] {
+		if got["id"] != want["id"] || got["at"] != want["at"] || got["line_pct"] != 1.0 || got["pace"] != "under" {
 			t.Fatalf("%s: %v", name, chosen)
 		}
 	}
@@ -710,5 +710,122 @@ func TestAnnouncedResetStatus(t *testing.T) {
 		if got != nil {
 			t.Fatalf("%s: %+v", name, got)
 		}
+	}
+}
+
+func TestAnnouncedResetLine(t *testing.T) {
+	now := time.Date(2026, 12, 26, 11, 0, 0, 0, time.UTC)
+	e := AnnouncedResetEntry{SetAt: now, At: now.Add(20 * time.Hour)}
+	for _, tt := range []struct {
+		name  string
+		base  float64
+		hours int
+		want  float64
+	}{
+		{"before", 21, -1, 21}, {"start", 21, 0, 21}, {"half", 21, 10, 60},
+		{"at", 21, 20, 99}, {"after", 21, 21, 99}, {"above", 99.5, 10, 99.5},
+	} {
+		if got := e.line(tt.base, now.Add(time.Duration(tt.hours)*time.Hour)); got != tt.want {
+			t.Errorf("%s: got %g, want %g", tt.name, got, tt.want)
+		}
+	}
+	e.At = e.SetAt
+	if got := e.line(0, now); got != 99 {
+		t.Errorf("zero interval: %g", got)
+	}
+}
+
+func TestAnnouncedResetPace(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		used  float64
+		ahead time.Duration
+		want  string
+		pace  string
+	}{
+		{"over", 75, 10 * time.Hour, "devin", "over"},
+		{"under", 40, 10 * time.Hour, "codex", "under"},
+		{"on line", 49.5, 10 * time.Hour, "codex", "under"},
+		{"near reset", 90, time.Hour, "codex", "under"},
+		{"near exhaustion", 97, time.Hour, "devin", "over"},
+		{"grace", 97, -time.Hour, "codex", "under"},
+		{"only candidate", 75, 10 * time.Hour, "codex", "over"},
+		{"cutoff", 99, time.Hour, "devin", "over"},
+		{"exhausted", 100, time.Hour, "devin", "over"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pools := []string{"codex", "devin"}
+			if tt.name == "only candidate" {
+				pools = []string{"codex"}
+			}
+			f := newAnnFixture(t, pools, map[string][]annBucket{"codex": {{"7d", tt.used, hoursD(156)}}, "devin": {{"7d", 10, hoursD(30)}}})
+			e := f.entry("codex", tt.ahead, annBucket{"7d", 0, hoursD(156)})
+			e.SetAt = e.At.Add(-20 * time.Hour)
+			f.setDoc(t, e)
+			sel := f.selectNow(t)
+			row := candOutcome(sel.record(), "codex-luna", "high")
+			if sel.chosen.row.Pool != tt.want {
+				t.Fatalf("chosen %s: %v", sel.chosen.row.Pool, row)
+			}
+			if tt.used == 100 {
+				if row["reason"] != "window_exhausted" {
+					t.Fatalf("exhausted: %v", row)
+				}
+				return
+			}
+			mark, _ := row["announced_reset"].(map[string]any)
+			if row["reason"] != nil || mark["pace"] != tt.pace || mark["line_pct"] != math.Round(e.line(0, f.now)*10)/10 {
+				t.Fatalf("candidate: %v", row)
+			}
+			if tt.pace == "over" {
+				if row["paced"] != true || row["waste_risk"] != false || row["tier"] != "ranked" || row["waste_urgency"] != 0.0 || row["long_projected_pct"] != 100.0 {
+					t.Fatalf("over: %v", row)
+				}
+			} else if row["waste_risk"] != true || row["tier"] != "waste" || row["long_projected_pct"] != tt.used {
+				t.Fatalf("under: %v", row)
+			}
+			windows := []StatusWindow{{Window: "7d", UsedPct: &tt.used, Scope: "account", ResetsAt: f.now.Add(hoursD(156)).Format(time.RFC3339)}}
+			status := AnnouncedResetStatusOf([]AnnouncedResetEntry{e}, "codex", strings.SplitN(f.keys["codex"], ":", 2)[1], windows, f.now)
+			if got := StatusBand(sel.policy, "codex", "spend", false, windows, f.now, status.Standing()); got != row["tier"] {
+				t.Fatalf("band %s: %v", got, row)
+			}
+		})
+	}
+}
+
+func TestAnnouncedResetHeadroom(t *testing.T) {
+	now := time.Date(2026, 12, 26, 11, 0, 0, 0, time.UTC)
+	ref := &AnnouncedResetRef{At: now.Add(time.Hour), Window: "7d", Pace: "under"}
+	used := 97.0
+	week := accountBucket{Scope: "account", Window: "7d", UsedPct: &used, ResetsAt: now.Add(100 * time.Hour).Format(time.RFC3339)}
+	short := accountBucket{Scope: "account", Window: "5h", UsedPct: &used, ResetsAt: now.Add(3 * time.Hour).Format(time.RFC3339)}
+	policy, err := LoadPoolPolicy("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, windows := range [][]accountBucket{{week}, {week, short}} {
+		v := accountPoolView(windows, now, ref)
+		fit := policy.headroomFor(v.Shortest, time.Hour, &burnRate{pctPerH: 10})
+		if fit.fits != (len(windows) == 1) {
+			t.Errorf("shortest %v: %+v", v.Shortest, fit)
+		}
+	}
+}
+
+func TestAnnouncedResetOverZeroMinimum(t *testing.T) {
+	f := newAnnFixture(t, []string{"codex"}, map[string][]annBucket{"codex": {{"7d", 75, hoursD(156)}}})
+	e := f.entry("codex", 10*time.Hour, annBucket{"7d", 0, hoursD(156)})
+	e.SetAt = f.now.Add(-10 * time.Hour)
+	f.setDoc(t, e)
+	path := filepath.Join(t.TempDir(), "pool-order.json")
+	policy := riskPolicy(`, "waste_risk": {"min_unused_pct": 0}`)
+	if err := os.WriteFile(path, []byte(policy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.a.Config.Local["pool_policy"] = path
+	sel := f.selectNow(t)
+	row := candOutcome(sel.record(), "codex-luna", "high")
+	if sel.chosen.row.Pool != "codex" || row["waste_risk"] != false || row["paced"] != true {
+		t.Fatalf("sole over-line pool: %v", row)
 	}
 }

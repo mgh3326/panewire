@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"sync"
@@ -78,12 +79,47 @@ type announcedResetDoc struct {
 
 // AnnouncedResetRef names the entry a view was ranked by.
 type AnnouncedResetRef struct {
-	ID string
-	At time.Time
+	ID      string
+	At      time.Time
+	Window  string
+	LinePct float64
+	Pace    string
+}
+
+// line is the share available by now on a straight path to the default cutoff.
+func (e AnnouncedResetEntry) line(base float64, now time.Time) float64 {
+	switch {
+	case base >= defaultAdmissionCutoff:
+		return base
+	case !e.At.After(e.SetAt) || !now.Before(e.At):
+		return defaultAdmissionCutoff
+	case !now.After(e.SetAt):
+		return base
+	}
+	return base + (defaultAdmissionCutoff-base)*float64(now.Sub(e.SetAt))/float64(e.At.Sub(e.SetAt))
+}
+
+func (e AnnouncedResetEntry) ref(key string, windows []ViewWindow, now time.Time) *AnnouncedResetRef {
+	base := e.Baselines[key]
+	current, _, _ := longestViewWindow(windows)
+	line := e.line(base.UsedPct, now)
+	pace := "under"
+	if current.UsedPct > line {
+		pace = "over"
+	}
+	return &AnnouncedResetRef{ID: e.ID, At: e.At, Window: base.Window, LinePct: math.Round(line*10) / 10, Pace: pace}
+}
+
+func (r *AnnouncedResetRef) under() bool {
+	return r != nil && r.Pace == "under"
 }
 
 func (r *AnnouncedResetRef) record() map[string]any {
-	return map[string]any{"id": r.ID, "at": r.At.UTC().Format(time.RFC3339)}
+	out := map[string]any{"id": r.ID, "at": r.At.UTC().Format(time.RFC3339)}
+	if r.Pace != "" {
+		out["line_pct"], out["pace"] = r.LinePct, r.Pace
+	}
+	return out
 }
 
 // note is the entry as the text plan and a record's why name it.
@@ -91,7 +127,11 @@ func (r *AnnouncedResetRef) note() string {
 	if r == nil {
 		return ""
 	}
-	return fmt.Sprintf(" announced_reset=%s at=%s", r.ID, r.At.UTC().Format(time.RFC3339))
+	note := fmt.Sprintf(" announced_reset=%s at=%s", r.ID, r.At.UTC().Format(time.RFC3339))
+	if r.Pace != "" {
+		note += fmt.Sprintf(" line_pct=%.1f pace=%s", r.LinePct, r.Pace)
+	}
+	return note
 }
 
 // timeEnded says why an entry is over whatever any reading shows, or "".
@@ -163,7 +203,7 @@ func standingAnnouncedReset(entries []AnnouncedResetEntry, key string, buckets [
 	for i := len(entries) - 1; i >= 0; i-- {
 		if e := entries[i]; e.Pool == accountPool(key) {
 			if state, _ := announcedResetState(e, key, windows, now); state == announcedStands {
-				return &AnnouncedResetRef{ID: e.ID, At: e.At}
+				return e.ref(key, windows, now)
 			}
 		}
 	}
