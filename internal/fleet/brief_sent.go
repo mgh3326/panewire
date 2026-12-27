@@ -75,28 +75,7 @@ func (a *App) adoptBriefSent(ctx context.Context, j Job) (Job, error) {
 // only after the send, into its own ledger, and no panewire command appends an
 // event of this kind.
 func (a *App) briefSentReceipt(events []Event, id string) map[string]any {
-	var receipt map[string]any
-	ended := false
-	// Ledger sequence, not timestamp: a node clock stepped back before a retry
-	// of the same job would otherwise sort the retry's claim and receipt before
-	// the first attempt's, and the closed pane of the first would look current.
-	for _, event := range ledgerOrder(events) {
-		switch event.Kind {
-		case eventBriefSent:
-			receipt, ended = event.Payload, false
-		case "job.spawn_retryable", "job.cleanup_pending":
-			// The spawn's failure path ran to its end (the markers it writes
-			// last). Until then Spawn may still confirm the brief and write its
-			// own job.spawned, and a completion adopted now would be revived by it.
-			ended = receipt != nil
-		case "job.claim", "job.claimed", "job.reclaim", "job.lost", "job.revoked", "job.reaped",
-			// A --job-dup-ok respawn of the same id begins an attempt with no
-			// claim record: job.duplicate_override, then job.placement. Either
-			// ends the earlier attempt's receipt.
-			"job.duplicate_override", "job.placement":
-			receipt, ended = nil, false
-		}
-	}
+	receipt, ended := pendingBriefSent(events)
 	if receipt == nil || !ended || str(receipt, "pane_id") == "" {
 		return nil
 	}
@@ -113,4 +92,33 @@ func (a *App) briefSentReceipt(events []Event, id string) map[string]any {
 		return nil
 	}
 	return receipt
+}
+
+// pendingBriefSent returns the current attempt's unpublished session receipt
+// and whether the failure path finished. The sweep must respect a possible
+// owner even before the receipt is ready for adoption by done.
+func pendingBriefSent(events []Event) (map[string]any, bool) {
+	var receipt map[string]any
+	ended := false
+	// Ledger sequence, not timestamp: a node clock stepped back before a retry
+	// of the same job would otherwise sort the retry's claim and receipt before
+	// the first attempt's, and the closed pane of the first would look current.
+	for _, event := range ledgerOrder(events) {
+		switch event.Kind {
+		case eventBriefSent:
+			receipt, ended = event.Payload, false
+		case "job.spawn_retryable", "job.cleanup_pending":
+			// The spawn's failure path ran to its end (the markers it writes
+			// last). Until then Spawn may still confirm the brief and write its
+			// own job.spawned, and a completion adopted now would be revived by it.
+			ended = receipt != nil
+		case "job.spawned", "job.claim", "job.claimed", "job.reclaim", "job.lost", "job.revoked", "job.reaped",
+			// A --job-dup-ok respawn of the same id begins an attempt with no
+			// claim record: job.duplicate_override, then job.placement. Either
+			// ends the earlier attempt's receipt.
+			"job.duplicate_override", "job.placement":
+			receipt, ended = nil, false
+		}
+	}
+	return receipt, ended
 }

@@ -71,8 +71,13 @@ func (s *TaskPaneSweeper) continuedIdleHour(j Job, now time.Time) bool {
 
 // Only closePane and its stale alarm accept a copied conversation. Other
 // callers still require paneOwnershipProof. See docs/pane-sweep.md#ownership-proof.
-func (s *TaskPaneSweeper) closeOwnershipProof(a *App, j Job, agents []Agent, now time.Time) string {
+func (s *TaskPaneSweeper) closeOwnershipProof(a *App, j Job, agents []Agent, now time.Time, requireContinued bool) string {
 	reason := paneOwnershipProof(j, agents)
+	// A close that borrowed the idle hour must prove that same copy on
+	// both locked reads. Even the original session may now be working.
+	if requireContinued && reason != "session_mismatch" {
+		return "session_mismatch"
+	}
 	if reason != "session_mismatch" {
 		return reason
 	}
@@ -127,11 +132,18 @@ func (a *App) continuedSessionFree(j Job, session string) bool {
 			return false
 		}
 		// A later respawn elsewhere does not undo a claim on this pane.
-		// Equal timestamps cannot establish which job spawned first.
+		// Even a launch still waiting for confirmation may be running.
 		for _, ev := range other.Events {
-			if ev.Kind == "job.spawned" && str(ev.Payload, "pane_id") == j.Pane && !ev.when.Before(spawned) {
-				return false
+			switch ev.Kind {
+			case eventPaneOpened, eventBriefSubmitting, eventBriefSent, "job.spawned":
+				if str(ev.Payload, "pane_id") == j.Pane && !ev.when.Before(spawned) {
+					return false
+				}
 			}
+		}
+		pending, _ := pendingBriefSent(other.Events)
+		if paneRecordedSession(Job{Receipt: pending}) == session {
+			return false
 		}
 	}
 	return true

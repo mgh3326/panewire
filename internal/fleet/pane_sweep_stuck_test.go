@@ -617,3 +617,116 @@ func TestPaneSweepContinuedSessionRejectedHour(t *testing.T) {
 		t.Fatalf("still open after a new hour: %v", f.info)
 	}
 }
+
+func TestPaneSweepContinuedSessionCannotSwitchProof(t *testing.T) {
+	for _, listing := range []int{1, 3} {
+		t.Run(fmt.Sprint(listing), func(t *testing.T) {
+			f := continuedSessionFixture(t)
+			read := false
+			f.onPaneRead(func() { read = true })
+			base := f.runner.Do
+			seen := 0
+			f.runner.Do = func(c Command) Result {
+				if read && c.Name == "herdr" && strings.Join(c.Args, " ") == "agent list" {
+					seen++
+					if seen == listing {
+						f.sessions["p-j"] = `{"value":"original"}`
+						f.status["p-j"] = "working"
+						f.seq["p-j"]++
+					}
+				}
+				return base(c)
+			}
+			f.at(60)
+			if seen != listing || len(f.closed()) != 0 || !f.infoHas("reason=session_mismatch") {
+				t.Fatalf("listings=%d closed=%v info=%v", seen, f.closed(), f.info)
+			}
+		})
+	}
+}
+
+func TestPaneSweepContinuedSessionPendingLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		name, pane, last string
+		wantClose        bool
+	}{
+		{"opened", "p-j", eventPaneOpened, false},
+		{"submitting", "p-j", eventBriefSubmitting, false},
+		{"delivered", "p-j", eventBriefSent, false},
+		{"session elsewhere", "p-other", eventBriefSent, false},
+		{"superseded brief", "p-other", "job.reclaim", true},
+		{"published elsewhere", "p-other", "job.spawned", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := continuedSessionFixture(t)
+			f.now = f.now.Add(time.Minute)
+			claim := map[string]any{"task_id": "43", "owner_lane": "owner", "parent_lane": "parent"}
+			putEvent(t, f.a, "other", "job.claim", claim)
+			for _, event := range []string{eventPaneOpened, eventBriefSubmitting, eventBriefSent} {
+				payload := map[string]any{"pane_id": tc.pane}
+				if event == eventBriefSent {
+					payload["harness_session"] = map[string]any{"id": "copy"}
+				}
+				putEvent(t, f.a, "other", event, payload)
+				if event == tc.last {
+					break
+				}
+			}
+			putEvent(t, f.a, "other", "job.cleanup_pending", map[string]any{"pane_id": tc.pane})
+			if tc.wantClose {
+				payload := claim
+				if tc.last == "job.spawned" {
+					payload = map[string]any{"pane_id": tc.pane, "harness_session": map[string]any{"id": "next"}}
+				}
+				putEvent(t, f.a, "other", tc.last, payload)
+			}
+			if _, err := f.a.job("other"); err != nil {
+				t.Fatal(err)
+			}
+			read := false
+			f.onPaneRead(func() { read = true })
+			f.at(60)
+			if read != tc.wantClose || (len(f.closed()) > 0) != tc.wantClose || (!tc.wantClose && !f.infoHas("job=j", "reason=session_mismatch")) {
+				t.Fatalf("read=%t closed=%v info=%v", read, f.closed(), f.info)
+			}
+		})
+	}
+}
+
+func TestEndedSweepContinuedSessionReusedPaneAlarm(t *testing.T) {
+	for _, tc := range []struct {
+		old, previous, current, reason string
+	}{
+		{"a", "older", "original", "session_mismatch"},
+		{"z", "older", "original", "session_mismatch"},
+		{"duplicate", "copy", "copy", "close_failed"},
+	} {
+		t.Run(tc.old, func(t *testing.T) {
+			f := newPaneSweepFixture(t)
+			f.job(tc.old, "reviewer", "", map[string]any{
+				"pane_id": "p-j", "tab_id": "t-p-j", "label": "agent-j", "cwd": "/work/j",
+				"harness_session": map[string]any{"kind": "claude", "id": tc.previous},
+			})
+			delete(f.status, "p-"+tc.old)
+			putEvent(t, f.a, tc.old, "job.completed", map[string]any{})
+			f.now = f.now.Add(time.Minute)
+			pane := f.job("j", "reviewer", "", map[string]any{
+				"cwd": "/work/j", "harness_session": map[string]any{"kind": "claude", "id": tc.current},
+			})
+			putEvent(t, f.a, "j", "job.completed", map[string]any{})
+			f.seq[pane], f.cwds[pane], f.sessions[pane] = 5, "/work/j", `{"value":"copy"}`
+			base := f.runner.Do
+			f.runner.Do = func(c Command) Result {
+				if c.Name == "herdr" && strings.Join(c.Args, " ") == "pane close p-j" {
+					return Result{Code: 1, Err: "busy"}
+				}
+				return base(c)
+			}
+			f.endedSweep(2, time.Hour)
+			f.endedSweep(1502, time.Hour)
+			if f.sweeper.staleOpen != 1 || !f.infoHas("job="+tc.old, "reason="+tc.reason) || !f.infoHas("job=j", "reason=close_failed") {
+				t.Fatalf("stale=%d info=%v", f.sweeper.staleOpen, f.info)
+			}
+		})
+	}
+}

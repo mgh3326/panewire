@@ -343,13 +343,17 @@ keeps the pane as `reason=session_mismatch` unless all these checks pass.
   candidate set discards the observation. herdr advances the sequence on
   every status change, even work that starts and finishes between passes.
 - The same row still qualifies and matches that observation on each proof.
+  Both locked checks must still prove the observed copy. A return to the
+  original id during this close attempt cancels it and discards the hour.
   The node's herdr session must also match any nonempty `herdr_session` on
   the receipt. The row's cwd and harness kind must be present and match the
   current `job.spawned` receipt's `cwd` and `harness_session.kind`.
 - No other job's latest spawn records the new conversation id. No other job
-  claimed this pane at or after this job's current spawn, even if the other
-  job later moved. Ledger order selects the current spawn. An unreadable
-  ledger keeps the pane.
+  claims that id in a current `job.brief_sent` awaiting `job.spawned`.
+  A tied or later claim on the pane by another job in `job.pane_opened`,
+  `job.brief_submitting`, `job.brief_sent` or `job.spawned` keeps the pane
+  even if the other job later moved. Ledger order selects the current spawn.
+  An unreadable ledger keeps the pane.
 - A full hour must pass from the first matching observation or, for `--keep`,
   the later of that observation and the day deadline. The ordinary grace
   and close deadlines still apply. A fresh refusal discards the observation.
@@ -563,10 +567,12 @@ job's own by the same ownership proof the close uses (`closeOwnershipProof`) and
 shows not working (`idle` or `done`), and which this pass neither closed nor kept
 for a reason that is not a failure. The count uses the pass's listing. A copied
 session that passes the [ownership proof](#ownership-proof) counts if
-`herdr pane close` fails. A refusal at any close check excludes the pane even
-if the pass's earlier listing proved ownership. The same limits apply to the
-count. Work may begin after the final listing, and a server restart can reuse
-the sequence for the same session id, pane, name and tab.
+`herdr pane close` fails. A refusal at any check excludes that job even if
+the earlier listing proved ownership. An old job's refusal cannot hide the
+current owner's failed close on a reused pane id. Each pane counts once,
+and a pane removed this pass is excluded for every job. The same limits
+apply to the count. Work may begin after the final listing, and a server
+restart can reuse the sequence for the same session id, pane, name and tab.
 
 The count also checks `idle` or `done` on the row carrying the job's pane id.
 When the recorded session matches, the deadline close can still prove a
