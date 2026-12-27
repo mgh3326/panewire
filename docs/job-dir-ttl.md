@@ -518,7 +518,16 @@ so is one whose state cannot be read (`spawn-status-unreadable`). This holds
 however the folder is judged. The hub drops ended operations after 30 days.
 Disposal accepts a hub `404 not_found` only when the modification time of
 `submission.json` is more than 31 days old and later than the Unix epoch.
-The TTL pass still keeps the folder on a missing operation. A `submission.json` that is there but cannot be read
+The TTL pass still keeps the folder on a missing operation.
+
+Before sending, the submitter saves the request ID in
+`.panewire-submission-pending`. A lost response can leave an old hub answer
+visible while the hub commits the request. While this marker exists, disposal
+refuses the folder even after the age and expiry limits. Replay the original
+command with the same flags and brief. An acknowledgement for the saved
+request ID clears the marker, and the usual checks apply again.
+
+A `submission.json` that is there but cannot be read
 (not JSON, over 16 MiB, not a regular file) may name such a spawn, so it answers
 `spawn-status-unreadable` too: without an hk record that folder is not disposed
 of.

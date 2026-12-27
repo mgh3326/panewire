@@ -1778,10 +1778,11 @@ func TestJobDirDisposeLatestReadableOwners(t *testing.T) {
 }
 
 func TestJobDirDisposeSurvivingOwner(t *testing.T) {
-	for _, kind := range []string{"job.completed", "job.lost"} {
+	for _, kind := range []string{"job.completed", "job.lost", "job.escalate", eventBriefSent} {
 		t.Run(kind, func(t *testing.T) {
 			r := newTTLRig(t)
 			r.seedEvidence("j1", nil)
+			delete(r.store.records, "j1")
 			r.write("j1", "events/0000-job.claim.json", []byte("{"))
 			r.write("j1", "events/0001-job.spawned.json", []byte("{"))
 			putEvent(t, r.a, "j1", kind, map[string]any{"owner_lane": "other"})
@@ -1794,6 +1795,18 @@ func TestJobDirDisposeSurvivingOwner(t *testing.T) {
 			r.planOf("j1")
 		})
 	}
+}
+
+func TestJobDirDisposeCorruptReclaim(t *testing.T) {
+	r := newTTLRig(t)
+	r.seedEvidence("j1", nil)
+	putEvent(t, r.a, "j1", "job.spawned", map[string]any{"owner_lane": "owner"})
+	r.write("j1", "events/0005-job.reclaim.json", []byte("{"))
+	r.write("j1", "events/0006-job.spawned.json", []byte("{"))
+	putEvent(t, r.a, "j1", "job.completed", map[string]any{"owner_lane": "other"})
+	r.age("j1")
+	wantRefused(t, r, "j1", "owner-mismatch")
+	wantRefused(t, r, "j1", "owner-mismatch", "--lane", "other", "--no-owner")
 }
 
 type disposeReplayHub struct {
@@ -1815,7 +1828,7 @@ func (h *disposeReplayHub) Submit(ctx context.Context, sub Submission) (Accepted
 func TestJobDirDisposeReplayInFlight(t *testing.T) {
 	for _, state := range []string{"retryable", "not_found"} {
 		t.Run(state, func(t *testing.T) {
-			a, s, _, _ := briefSubmitFixture(t, "brief.md")
+			a, s, confirmed, _ := briefSubmitFixture(t, "brief.md")
 			r := newTTLRig(t)
 			a.Jobs = r.a.Jobs
 			s.Owner = "owner"
@@ -1856,6 +1869,8 @@ func TestJobDirDisposeReplayInFlight(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("replay never reached hub")
 			}
+			// Age the in-flight marker too, so the age gate cannot mask the lock.
+			r.age(s.Job)
 			out, code := r.apply(id, s.Job)
 			close(h.resume)
 			if err := <-done; err == nil {
@@ -1864,10 +1879,28 @@ func TestJobDirDisposeReplayInFlight(t *testing.T) {
 			if code != exitStateConflict || !strings.Contains(out, "locked") || !r.exists(s.Job) {
 				t.Fatalf("apply during replay exit=%d: %s", code, out)
 			}
+			// The client is gone and the lock is free. The previous hub
+			// answer is still visible, even past the local age floor.
+			out, code = r.apply(id, s.Job)
+			if code != exitStateConflict || !strings.Contains(out, "spawn-pending") {
+				t.Fatalf("apply after uncertain POST exit=%d: %s", code, out)
+			}
+			wantRefused(t, r, s.Job, "spawn-pending")
 			saved, _, err := readSubmissionSpawn(r.dir(s.Job))
 			if err != nil || saved.RequestID != sub.RequestID || !r.exists(filepath.Join(s.Job, "brief.md")) {
 				t.Fatalf("lost replay evidence: %v", err)
 			}
+
+			// A successful repeat with the original key reconciles the POST.
+			a.Hub = confirmed
+			if err := a.SubmitSpawn(t.Context(), s); err != nil {
+				t.Fatal(err)
+			}
+			if len(confirmed.got) != 1 || confirmed.got[0].RequestID != sub.RequestID {
+				t.Fatal("reconciliation did not reuse the receipt")
+			}
+			r.a.Hub = &ttlHub{status: "failed"}
+			r.planOf(s.Job)
 		})
 	}
 }

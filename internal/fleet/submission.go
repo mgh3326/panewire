@@ -262,9 +262,17 @@ func (a *App) SubmitSpawn(ctx context.Context, s Spawn) error {
 		return fail(exitStateConflict, "submission receipt changed before sending; inspect the hub operation for %s", s.Job)
 	}
 	a.recordSplitReason(ctx, s, request.RequestID, split)
+	if err = markSubmissionPending(dir, request.RequestID); err != nil {
+		return fail(exitStateConflict, "cannot persist pending submission for %s: %v", s.Job, err)
+	}
 	accepted, err := submitter.Submit(ctx, request)
 	if err != nil {
 		return fail(ErrorCode(err), "spawn response is uncertain or refused; replay this same command and receipt request=%s: %v", request.RequestID, err)
+	}
+	if accepted.Request == request.RequestID {
+		if err = os.Remove(filepath.Join(dir, submissionPending)); err != nil {
+			a.warn("hub accepted %s but the pending submission marker could not be cleared: %v", s.Job, err)
+		}
 	}
 	return a.reportAccepted(ctx, hub, accepted)
 }

@@ -10,6 +10,19 @@ import (
 	"github.com/mgh3326/panewire/internal/durable"
 )
 
+// A POST may still commit after the caller loses the response. Keep the
+// receipt pinned until a replay confirms this request at the hub.
+const submissionPending = ".panewire-submission-pending"
+
+func markSubmissionPending(dir, requestID string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return durable.ReplaceFileAtomicallyInRootSynced(root, submissionPending, []byte(requestID), 0600)
+}
+
 // Save before sending. A response can be lost after the hub commits; rerunning
 // the same command must replay the same key and exact payload, not launch again.
 func (a *App) saveSubmission(request Submission) (Submission, error) {

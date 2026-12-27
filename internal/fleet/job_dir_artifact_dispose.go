@@ -332,6 +332,10 @@ func (d *jobDirDisposer) judge(ctx context.Context, root, name string, listed ma
 		return refuse(reason)
 	}
 	switch {
+	case slices.Contains(v.shape.paths, submissionPending):
+		// A lost POST response can leave the previous hub status visible.
+		// expire also compares this inventory under the operation lock.
+		return refuse("spawn-pending")
 	case other >= 0:
 		return refuse("owner-mismatch")
 	case len(owners) == 0 && !d.req.noOwner:
@@ -468,10 +472,9 @@ func jobDirHoldsGit(paths []string) bool {
 // hk, hub or herdr call.
 func (a *App) jobDirOwners(dir, id string) []string {
 	var owners []string
-	named := func(lane string) bool { return lane != "" && lane != "default" }
 	add := func(lanes ...string) {
 		for _, lane := range lanes {
-			if named(lane) && !slices.Contains(owners, lane) {
+			if lane != "" && lane != "default" && !slices.Contains(owners, lane) {
 				owners = append(owners, lane)
 			}
 		}
@@ -482,16 +485,15 @@ func (a *App) jobDirOwners(dir, id string) []string {
 		// Even without a task or receipt, foldJob has folded the latest
 		// readable claim in ledger sequence order.
 		j, _ = foldJob(id, marks.events)
-		// A completion or loss can be the only surviving record of the
-		// owner. A later claim starts another attempt and supersedes it.
-		if !named(j.Owner) || !named(str(j.Receipt, "owner_lane")) {
-			for _, ev := range slices.Backward(ledgerOrder(marks.events)) {
-				if ev.Kind == "job.claim" || ev.Kind == "job.claimed" || ev.Kind == "job.reclaim" {
-					break
-				}
-				if ev.Kind == "job.completed" || ev.Kind == "job.lost" {
-					add(str(ev.Payload, "owner_lane"))
-				}
+		// Both folded owners may predate an unreadable reclaim. Keep all
+		// owner evidence from the current attempt's brief and outcomes.
+		for _, ev := range slices.Backward(ledgerOrder(marks.events)) {
+			if ev.Kind == "job.claim" || ev.Kind == "job.claimed" || ev.Kind == "job.reclaim" {
+				break
+			}
+			switch ev.Kind {
+			case eventBriefSent, "job.completed", "job.lost", "job.escalate":
+				add(str(ev.Payload, "owner_lane"))
 			}
 		}
 	}
