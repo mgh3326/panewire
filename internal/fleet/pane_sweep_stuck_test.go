@@ -109,3 +109,99 @@ func TestEndedSweepContinuedSessionStale(t *testing.T) {
 		t.Fatalf("stale=%d", f.sweeper.staleOpen)
 	}
 }
+
+func TestPaneSweepContinuedSessionPaneHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		minute    int
+		respawn   bool
+		wantClose bool
+	}{
+		{"newer then moved", 2, true, false},
+		{"equal timestamps", 0, false, false},
+		{"older then moved", -1, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := continuedSessionFixture(t)
+			f.now = f.now.Add(time.Duration(tc.minute) * time.Minute)
+			// putEvent advances a nanosecond per event. Match j's claim
+			// sequence so both spawn times tie in the zero-minute case.
+			putEvent(t, f.a, "other", "job.claim", map[string]any{"task_id": "43"})
+			putEvent(t, f.a, "other", "job.spawned", map[string]any{"pane_id": "p-j"})
+			if tc.respawn {
+				putEvent(t, f.a, "other", "job.spawned", map[string]any{"pane_id": "p-other"})
+			}
+			read := false
+			f.onPaneRead(func() { read = true })
+			f.at(60)
+			if read != tc.wantClose || (len(f.closed()) > 0) != tc.wantClose {
+				t.Fatalf("read=%t closed=%v info=%v", read, f.closed(), f.info)
+			}
+		})
+	}
+}
+
+func TestPaneSweepContinuedSessionFreshInterruption(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		listing int
+	}{
+		{"working", 1},
+		{"blocked", 2},
+		{"missing", 1},
+		{"renamed", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := continuedSessionFixture(t)
+			reads := 0
+			f.onPaneRead(func() { reads++ })
+			base := f.runner.Do
+			listings := 0
+			f.runner.Do = func(c Command) Result {
+				if reads == 1 && c.Name == "herdr" && strings.Join(c.Args, " ") == "agent list" {
+					listings++
+					if listings == tc.listing {
+						switch tc.name {
+						case "missing":
+							return herdrList(t, "agents", []Agent{})
+						case "renamed":
+							f.names["p-j"] = "different"
+						default:
+							f.status["p-j"] = tc.name
+						}
+					}
+				}
+				return base(c)
+			}
+			f.at(60)
+			f.status["p-j"], f.names["p-j"] = "idle", "agent-j"
+			f.at(65)
+			f.at(124)
+			if reads != 1 || len(f.closed()) != 0 {
+				t.Fatalf("before renewed hour: reads=%d closed=%v info=%v", reads, f.closed(), f.info)
+			}
+			f.at(125)
+			if len(f.closed()) != 1 {
+				t.Fatalf("after renewed hour: %v", f.info)
+			}
+		})
+	}
+}
+
+func TestEndedSweepContinuedSessionKeep(t *testing.T) {
+	f := newPaneSweepFixture(t)
+	pane := f.job("k", "reviewer", "", map[string]any{
+		"keep": true, "cwd": "/work/k", "harness_session": map[string]any{"kind": "claude", "id": "original"},
+	})
+	f.cwds[pane], f.sessions[pane] = "/work/k", `{"value":"copy"}`
+	putEvent(t, f.a, "k", "job.revoked", map[string]any{})
+	f.endedSweep(1439, time.Hour)
+	f.endedSweep(1441, time.Hour)
+	f.endedSweep(1500, time.Hour)
+	if len(f.closed()) != 0 {
+		t.Fatalf("early close: %v", f.info)
+	}
+	if closes := f.endedSweep(1501, time.Hour); len(closes) != 1 || f.reaped("k") == nil {
+		t.Fatalf("closes=%v info=%v", closes, f.info)
+	}
+}

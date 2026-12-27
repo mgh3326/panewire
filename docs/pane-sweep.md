@@ -336,11 +336,15 @@ all of these hold:
 
 - The recorded tab is non-empty. The pane id, name and tab match exactly,
   and the sweep's idle clock has seen `idle` or `done` continuously for at
-  least 60 minutes, even for a close past its deadline.
+  least 60 minutes, even for a close past its deadline. A missing, renamed,
+  moved or busy row on either locked read restarts the clock. For `--keep`
+  panes the clock starts when the day deadline admits them to the sweep.
 - The row has a non-empty session id. Its cwd and agent kind match the newest
   spawn's `cwd` and `harness_session.kind`, both present.
-- No other job's latest spawn names that session, and no newer spawn receipt
-  of another job names the pane. Each check reads the jobs directory again.
+- No other job's latest spawn names that session. No spawn of another job
+  names the pane at or after this receipt's time, even if that job later
+  moved. Times tied to the same second cannot prove ownership. Each check
+  reads the jobs directory again.
   An unreadable ledger keeps the pane. A directory without `events/` is skipped.
 
 The close logs `recorded_session` and `continued_session`. Only the sweep close

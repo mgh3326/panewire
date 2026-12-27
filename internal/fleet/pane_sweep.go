@@ -780,7 +780,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	for _, j := range candidates {
 		key := paneSweepKey(j)
 		live[key] = true
-		if j.Keep || !s.idle(j, agents) {
+		if !s.idle(j, agents) {
 			delete(s.idleSince, key)
 			continue
 		}
@@ -1600,8 +1600,15 @@ func (a *App) continuedSessionFree(j Job, session string) bool {
 			}
 			return false
 		}
-		if paneRecordedSession(other) == session || (other.Pane == j.Pane && newestSpawnAt(other).After(spawned)) {
+		if paneRecordedSession(other) == session {
 			return false
+		}
+		// A later respawn elsewhere does not undo a claim on this pane.
+		// Equal timestamps cannot establish which job spawned first.
+		for _, ev := range other.Events {
+			if ev.Kind == "job.spawned" && str(ev.Payload, "pane_id") == j.Pane && !ev.when.Before(spawned) {
+				return false
+			}
 		}
 	}
 	return true
@@ -1675,6 +1682,16 @@ func paneSweepUnproven(reason string) paneSweepClose {
 	return paneSweepClose{reason: reason, unowned: true}
 }
 
+// A locked observation can interrupt the same idle hour the pass started.
+// Both fresh listings must update the clock even when this close is refused.
+func (s *TaskPaneSweeper) freshCloseAgents(ctx context.Context, a *App, j Job) ([]Agent, error) {
+	agents, err := a.agents(ctx)
+	if err != nil || !s.idle(j, agents) {
+		delete(s.idleSince, paneSweepKey(j))
+	}
+	return agents, err
+}
+
 // closePane closes an ended job's pane and reaps what it leaves. The proof is
 // checked before the screen read and again on a fresh listing under the acting
 // lock immediately before `herdr pane close`, so the screen and the close both
@@ -1710,7 +1727,7 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 		delete(s.endedSince, key)
 		return paneSweepKept("job_changed")
 	}
-	fresh, err := a.agents(ctx)
+	fresh, err := s.freshCloseAgents(ctx, a, latest)
 	if err != nil {
 		return paneSweepKept("herdr_unreadable")
 	}
@@ -1734,7 +1751,7 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	// The session must be read before the close removes the live reference;
 	// it can take time, so the final pane proof follows it.
 	session, haveSession := a.readJobSession(ctx, current, true)
-	fresh, err = a.agents(ctx)
+	fresh, err = s.freshCloseAgents(ctx, a, current)
 	if err != nil {
 		return paneSweepKept("herdr_unreadable")
 	}
