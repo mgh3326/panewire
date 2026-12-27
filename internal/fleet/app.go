@@ -129,6 +129,9 @@ type App struct {
 	// EventSink receives fleet events instead of the state directory's file;
 	// tests only.
 	EventSink func(fleetevent.Event)
+	// afterPaneClaimRead lets a test reassign a competing ledger between
+	// the sweep's two owner epoch checks.
+	afterPaneClaimRead func(id string)
 	// shadowProbe runs at the start of each placement shadow arm; tests only
 	// (placement_shadow.go).
 	shadowProbe func(arm string)
