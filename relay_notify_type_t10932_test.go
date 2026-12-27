@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -190,6 +191,8 @@ func TestRelayNotifyTypeSurvivesHoldReopenAndRelease(t *testing.T) {
 				t.Fatalf("after reopen = %+v err=%v, want notify_type %q", all, err, want)
 			}
 			idle := &r27FakeHerdr{t: t, getStatus: "idle", waitStatus: "idle", waitGate: make(chan struct{}), started: make(chan struct{}, 8)}
+			openGate := sync.OnceFunc(func() { close(idle.waitGate) })
+			defer openGate()
 			next, _, events := r27Node(t, reopened, idle)
 			// The first send fails, so the row is held again before it lands.
 			sends := 0
@@ -204,7 +207,8 @@ func TestRelayNotifyTypeSurvivesHoldReopenAndRelease(t *testing.T) {
 			if err != nil || !found || rearmed.NotifyType != want || rearmed.Attempts != 1 {
 				t.Fatalf("rearmed = %+v found=%t err=%v, want notify_type %q", rearmed, found, err, want)
 			}
-			next.relayBusyManager().release(releaseCtx, "fixture-pane", false)
+			// The failed send armed a waiter; its wait ending delivers the row.
+			openGate()
 			awaitClientEvent(t, 5*time.Second, events, "relay.delivered")
 
 			_, ordered, err := reopened.RelayFirstDeliveryNotice(t.Context(), "fixture-pane")
@@ -340,6 +344,7 @@ func TestRelayOrderTimeOnOpen(t *testing.T) {
 	reopen()
 	record(1, "pane-a", "order", time.Second)
 	exec(`ALTER TABLE relay_pane_first_delivery DROP COLUMN order_at`)
+	exec(`ALTER TABLE relay_pane_first_delivery DROP COLUMN info_at`)
 	reopen()
 	check("migrated", "pane-a", relayOrderRow{delivered: time.Second, order: time.Second, other: time.Second})
 
@@ -359,4 +364,74 @@ func TestRelayOrderTimeOnOpen(t *testing.T) {
 	reopen()
 	defer store.Close()
 	check("seeded", "pane-a", relayOrderRow{delivered: time.Minute, order: time.Minute, other: time.Minute})
+}
+
+// TestRelayOrderTimeAfterRolledBackNotice: an older binary's blocked-head
+// notice moves only delivered_at, and still counts as an order on the next
+// open, at its own time and with its head. A later info does not.
+func TestRelayOrderTimeAfterRolledBackNotice(t *testing.T) {
+	base := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		before []string // notify_type of each delivery before the rollback
+	}{
+		{name: "new pane"},
+		{name: "after an order", before: []string{"order"}},
+		{name: "after an info", before: []string{"info"}},
+		{name: "after an order and an info", before: []string{"order", "info"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "store.db")
+			store, err := OpenStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { store.Close() }()
+			record := func(id int64, notifyType string, at time.Duration) {
+				t.Helper()
+				if err := store.RecordRelayDeliveredText(t.Context(), "lane-a", id, "pane-a", "text", notifyType, base.Add(at)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reopen := func() {
+				t.Helper()
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if store, err = OpenStore(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(step string, delivered time.Duration) {
+				t.Helper()
+				first, ok, err := store.RelayFirstDeliveryNotice(t.Context(), "pane-a")
+				if err != nil || !ok || !first.At.Equal(base.Add(time.Hour)) || first.BlockedHead != "abc1234" {
+					t.Fatalf("%s: notice = %+v ok=%t err=%v, want the order at +1h", step, first, ok, err)
+				}
+				if got := readRelayOrderRow(t, store, "pane-a", base); got.delivered != delivered {
+					t.Fatalf("%s: delivered = %v, want %v", step, got.delivered, delivered)
+				}
+			}
+			for i, notifyType := range tc.before {
+				record(int64(i+1), notifyType, time.Duration(i+1)*time.Second)
+			}
+			// The statement a binary without order_at records a blocked-head
+			// notice with.
+			if _, err := store.db.Exec(`INSERT INTO relay_pane_first_delivery(pane,delivered_at,blocked_head,other_at) VALUES(?,?,?,?)
+ON CONFLICT(pane) DO UPDATE SET
+ blocked_head=CASE
+  WHEN excluded.delivered_at > relay_pane_first_delivery.delivered_at THEN excluded.blocked_head
+  WHEN excluded.delivered_at = relay_pane_first_delivery.delivered_at AND excluded.blocked_head <> relay_pane_first_delivery.blocked_head THEN ''
+  ELSE relay_pane_first_delivery.blocked_head END,
+ delivered_at=MAX(relay_pane_first_delivery.delivered_at, excluded.delivered_at),
+ other_at=MAX(relay_pane_first_delivery.other_at, excluded.other_at)`, "pane-a", base.Add(time.Hour).UnixMilli(), "abc1234", 0); err != nil {
+				t.Fatal(err)
+			}
+			reopen()
+			check("after rollback", time.Hour)
+			record(10, "info", 2*time.Hour)
+			reopen()
+			check("info after it", 2*time.Hour)
+		})
+	}
 }

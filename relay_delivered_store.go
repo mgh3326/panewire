@@ -67,14 +67,15 @@ func (s *Store) recordRelayDelivered(ctx context.Context, lane string, eventID i
 		// follows the newest order; a late older one leaves it alone, and two
 		// orders in the same millisecond that disagree leave it empty, which
 		// reads as an other delivery. An info carries order_at 0 and so changes
-		// none of the three.
-		orderAt, otherAt := at.UnixMilli(), int64(0)
+		// none of the three; it moves info_at, so that open can tell it from an
+		// older binary's delivery, which moves neither (OpenStore).
+		orderAt, otherAt, infoAt := at.UnixMilli(), int64(0), int64(0)
 		if notifyType == relayNotifyTypeInfo {
-			orderAt, blockedHead = 0, ""
+			infoAt, orderAt, blockedHead = orderAt, 0, ""
 		} else if blockedHead == "" {
 			otherAt = orderAt
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO relay_pane_first_delivery(pane,delivered_at,blocked_head,other_at,order_at) VALUES(?,?,?,?,?)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO relay_pane_first_delivery(pane,delivered_at,blocked_head,other_at,order_at,info_at) VALUES(?,?,?,?,?,?)
 ON CONFLICT(pane) DO UPDATE SET
  blocked_head=CASE
   WHEN excluded.order_at = 0 THEN relay_pane_first_delivery.blocked_head
@@ -83,7 +84,8 @@ ON CONFLICT(pane) DO UPDATE SET
   ELSE relay_pane_first_delivery.blocked_head END,
  delivered_at=MAX(relay_pane_first_delivery.delivered_at, excluded.delivered_at),
  other_at=MAX(relay_pane_first_delivery.other_at, excluded.other_at),
- order_at=MAX(relay_pane_first_delivery.order_at, excluded.order_at)`, pane, at.UnixMilli(), blockedHead, otherAt, orderAt); err != nil {
+ order_at=MAX(relay_pane_first_delivery.order_at, excluded.order_at),
+ info_at=MAX(relay_pane_first_delivery.info_at, excluded.info_at)`, pane, at.UnixMilli(), blockedHead, otherAt, orderAt, infoAt); err != nil {
 			return err
 		}
 	}
@@ -163,8 +165,8 @@ func (s *Store) RelayFirstDeliveryNotice(ctx context.Context, pane string) (Rela
 	return out, true, nil
 }
 
-// migrateRelayPaneFirstDeliveryNotice adds blocked_head, other_at and order_at
-// to a store created before them. A pre-existing row starts with other_at and
+// migrateRelayPaneFirstDeliveryNotice adds blocked_head, other_at, order_at and
+// info_at to a store created before them. A pre-existing row starts with other_at and
 // order_at at its delivered_at: its delivery may have been any kind. A column
 // and its backfill share one transaction, so a crash cannot leave a
 // backfilled-to-zero row behind, and an open that finds every column changes
@@ -173,7 +175,8 @@ func migrateRelayPaneFirstDeliveryNotice(db *sql.DB) error {
 	needHead := !storeHasColumn(db, "relay_pane_first_delivery", "blocked_head")
 	needOther := !storeHasColumn(db, "relay_pane_first_delivery", "other_at")
 	needOrder := !storeHasColumn(db, "relay_pane_first_delivery", "order_at")
-	if !needHead && !needOther && !needOrder {
+	needInfo := !storeHasColumn(db, "relay_pane_first_delivery", "info_at")
+	if !needHead && !needOther && !needOrder && !needInfo {
 		return nil
 	}
 	tx, err := db.Begin()
@@ -199,6 +202,11 @@ func migrateRelayPaneFirstDeliveryNotice(db *sql.DB) error {
 			return err
 		}
 		if _, err := tx.Exec(`UPDATE relay_pane_first_delivery SET order_at=delivered_at`); err != nil {
+			return err
+		}
+	}
+	if needInfo {
+		if _, err := tx.Exec(`ALTER TABLE relay_pane_first_delivery ADD COLUMN info_at INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return err
 		}
 	}

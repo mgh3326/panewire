@@ -259,14 +259,15 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_last_delivery.delive
 	// per pane after the bounded per-event replay ledger prunes old rows. Its
 	// blocked_head and other_at columns tell a blocked-head notice apart from
 	// other deliveries (job_inactivity_blocked_notice.go), and order_at is the
-	// newest first delivery that was not an info (hk 10932). The migration adds
+	// newest first delivery that was not an info and info_at the newest that was
+	// (hk 10932). The migration adds
 	// them to a store created before them, and the seed below gives a pane it
 	// adds an other_at and an order_at, since the seeded rows do not say what
 	// they were.
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS relay_pane_first_delivery (
 	 pane TEXT PRIMARY KEY, delivered_at INTEGER NOT NULL,
 	 blocked_head TEXT NOT NULL DEFAULT '', other_at INTEGER NOT NULL DEFAULT 0,
-	 order_at INTEGER NOT NULL DEFAULT 0
+	 order_at INTEGER NOT NULL DEFAULT 0, info_at INTEGER NOT NULL DEFAULT 0
 	)`); err != nil {
 		db.Close()
 		return nil, err
@@ -281,8 +282,16 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_first_delivery.deliv
 		db.Close()
 		return nil, err
 	}
-	// An older binary run after a rollback moves other_at but not order_at.
+	// An older binary run after a rollback moves neither order_at nor info_at. It
+	// moves other_at for an ordinary delivery, and only delivered_at for a
+	// blocked-head notice. Here every delivery moves delivered_at with one of
+	// order_at and info_at, so a delivered_at past both is the older binary's
+	// and counts as an order.
 	if _, err := db.Exec(`UPDATE relay_pane_first_delivery SET order_at=other_at WHERE other_at>order_at`); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if _, err := db.Exec(`UPDATE relay_pane_first_delivery SET order_at=delivered_at WHERE delivered_at>order_at`); err != nil {
 		db.Close()
 		return nil, err
 	}
