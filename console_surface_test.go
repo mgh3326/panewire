@@ -167,7 +167,7 @@ func TestT12ConsoleLoadDoesNotAffectPlacement(t *testing.T) {
 	hub.nodes["host-a"] = &hubNodeRecord{machineID: "host-a", accepting: true, state: "connected", agent: &hubAgent{}, activeJobs: map[string]HubActiveJob{}}
 	hub.nodes["host-b"] = &hubNodeRecord{machineID: "host-b", accepting: true, state: "connected", agent: &hubAgent{}, activeJobs: map[string]HubActiveJob{}}
 	policy := PlacementPolicy{LocalMachine: "host-a", SpillTargets: []string{"host-b"}, MaxActiveJobs: 5, LoadRatio: .5}
-	metrics := placementMetrics{load: map[string]float64{"host-a": .1, "host-b": .2}, throttled: map[string]bool{}}
+	metrics := placementMetrics{load: map[string]float64{"host-a": .1, "host-b": .2}, speed: map[string]float64{}}
 	now := time.Date(2026, 9, 5, 0, 0, 0, 0, time.UTC)
 	before := hub.makePlacement(policy, metrics, "prometheus", now)
 	hub.nodes["host-a"].hostLoad = &HubHostLoad{Load1: t12Float(.1), Load5: .2, Load15: t12Float(99), NCPU: t12Int(1)}

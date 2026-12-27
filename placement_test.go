@@ -28,7 +28,7 @@ func TestPlacementPrometheusPolicyBranches(t *testing.T) {
 		// Load ranks and never filters: a busy local stays the policy-order
 		// decision and is merely scored below the idle spill target.
 		{"busy local is not filtered", .53, 1, 0, true, "mac-work"},
-		{"thermal throttle", .12, .89, 0, true, "desktop"}, // Mutant ①: deleting throttle eligibility makes this RED.
+		{"thermal throttle", .12, .49, 0, true, "desktop"}, // Mutant ①: deleting throttle eligibility makes this RED.
 		{"active job maximum", .12, 1, 5, true, "desktop"},
 		{"spill unavailable", .53, 1, 0, false, "mac-work"},
 	}

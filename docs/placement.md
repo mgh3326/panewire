@@ -8,8 +8,9 @@ a brief, a path, a token, or a command to a node.
 The hub first reads the operator-owned `/etc/panewire/placement.json` (or the
 path passed to `panewire hub --placement-policy`) and uses its local machine
 first. A local candidate spills only when it is disconnected or not
-accepting, its free memory is below `memory_free_pct_min`, its thermal speed
-limit is below one, or active heartbeat jobs reach `max_active_jobs`.
+accepting, its free memory is below `memory_free_pct_min`, its CPU speed limit
+ratio is under `score.speed_floor` (default 0.5), or active heartbeat jobs
+reach `max_active_jobs`.
 `spill_targets` are considered in policy order. Load ranks candidates
 through `score` (see [Measured-load score](#measured-load-score)), and callers
 that rank hosts — panewire's host-first placement — read that score. The one
@@ -40,7 +41,8 @@ their own optional `score` object, see [Constants](#constants).
 
 For `-m auto`, selection ranks eligible hosts before choosing an account or
 model rung. Host capability tags, accepted roles and grades, accepting state,
-and harness readiness filter the candidates. Within each load bucket,
+and harness readiness filter the candidates. The free floor comes before the
+load bucket (see [The decision](#the-decision)). Within each load bucket,
 selection uses score v2 when every eligible host has a score, then the hub's
 decided host as a tie-breaker; if any host lacks a score, the hub decision
 breaks ties before the raw-load fallback. Score v2 includes the free fraction
@@ -484,9 +486,12 @@ CPU busy with load1 at 20–44 on 10 cores and its score stayed near 70.
 
 ```text
 free  = cpu * mem * io * load * jobs
+speed = min(cpu_speed_limit_ratio, 1), 1 with no reading
+power = the host's weight * speed if speed >= speed_floor and speed > 0,
+        else the host's weight
 score = free * power - bridge_cost * 100 / power * claims_in_the_bridge_window
         - 1000 if disconnected, - 500 if load_unknown, - 200 if not accepting,
-        - 100 if throttled
+        - 100 if throttled (speed < speed_floor)
 ```
 
 Each term runs from 0 to 1, and is 1 when its signal is absent or harmless.
@@ -593,8 +598,14 @@ Stale or missing data never reads as idle:
   reflects missing data, not a measured idle host; the hub-only fallback is
   unchanged by score v2 and described under Prometheus below.
 
-`power` (default 100, see below) is the host's speed **unloaded**; load comes
-only from the live signals. At equal load the stronger host scores higher, and
+The host's power weight (`power` in the policy, default 100, see below) is its
+speed **unloaded**; load comes only from the live signals. The one live change
+to it is the CPU speed limit, the lowest `node_thermal_cpu_speed_limit_ratio` of
+the last five minutes: a host at or over `speed_floor` with a ratio under 1 has
+its weight multiplied by the ratio. That effective power is what both parts of
+the score use and what `signals.power` publishes, so the score can be recomputed
+from the published fields. A host under the floor is `throttled` and unusable,
+and its weight is not scaled. At equal load the stronger host scores higher, and
 at equal power the less loaded one does.
 
 ### The decision
@@ -704,7 +715,8 @@ default.
   "load_knee": 0.75, "load_cap": 4,
   "load_ceiling_per_core": 2.5,
   "jobs_half": 8, "bridge_cost": 10,
-  "hysteresis": 1.25, "free_floor": 0.05
+  "hysteresis": 1.25, "free_floor": 0.05,
+  "speed_floor": 0.5
 }}
 ```
 
@@ -713,13 +725,18 @@ of power `p` pays `bridge_cost * 100 / p`. `free_floor` (0..1) is the free
 fraction under which a host is not chosen while another is at or above it.
 `load_ceiling_per_core` (0..100) is the load1 per core above which a host is
 left out while another usable host is at or under it; 0 disables the ceiling.
+`speed_floor` (0..1) is the CPU speed limit ratio under which a host is
+`throttled`: 100 points off and unusable. At or over it the ratio only scales
+the host's power. 1 refuses every host under full speed; 0 refuses none.
 The earlier `claim_cost` and `all_loaded_below` still load and are ignored.
 
 **Rollout and rollback.** The policy decoder refuses unknown keys, so an older
-binary rejects a `placement.json` that sets `bridge_cost` or `free_floor`
-("placement policy is invalid"). Update the config only after the rollback
-window of the release that reads these keys; until then leave the defaults
-(unset) in place. A config that still sets `claim_cost` or `all_loaded_below`
+binary rejects a `placement.json` that sets `bridge_cost`, `free_floor` or
+`speed_floor` ("placement policy is invalid"). A release that logs and ignores
+unknown keys loads `speed_floor` but keeps its own throttle rule. Update the
+config only after the rollback window of the release that reads these keys;
+until then leave the defaults (unset) in place. A config that still sets
+`claim_cost` or `all_loaded_below`
 loads on both sides. The fleet's `[placement.shadow]` keys `free_floor` and
 `bridge_cost` and `claim_share` (hk 4841) in `hosts.toml` are refused the same
 way by an older binary (the fleet commands and the spawn app then fail to

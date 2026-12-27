@@ -277,7 +277,7 @@ func TestPlacementRetiredKeysLoadButAreIgnored(t *testing.T) {
 // the ticket; a bad value refuses the file, a missing one keeps its default.
 func TestPlacementScoreConstantsFromPolicy(t *testing.T) {
 	k := (PlacementPolicy{}).scoreK()
-	if k != (placementScoreK{memFloor: .20, memSpan: .20, pageInHalf: 10, swapInHalf: 20, loadKnee: .75, loadCap: 4, loadCeiling: 2.5, jobsHalf: 8, bridgeCost: 10, hysteresis: 1.25, freeFloor: .05}) {
+	if k != (placementScoreK{memFloor: .20, memSpan: .20, pageInHalf: 10, swapInHalf: 20, loadKnee: .75, loadCap: 4, loadCeiling: 2.5, jobsHalf: 8, bridgeCost: 10, hysteresis: 1.25, freeFloor: .05, speedFloor: .5}) {
 		t.Fatalf("defaults=%+v", k)
 	}
 	policy, err := ParsePlacementPolicy([]byte(`{"local_machine":"mac-work","max_active_jobs":5,"score":{"mem_floor":0.3,"pagein_half_mbps":40,"hysteresis":2}}`))
