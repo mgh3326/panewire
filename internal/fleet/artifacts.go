@@ -829,8 +829,12 @@ func artifactArchived(rec ArtifactRecord, row Content, class string, mirror bool
 }
 
 func (a *App) watchActive(id string) bool {
+	return a.checkWatchLock(id, true)
+}
+
+func (a *App) checkWatchLock(id string, repair bool) bool {
 	path := filepath.Join(a.Jobs, id, ".panewire-watch.lock")
-	f, e := secureOpen(path, false, a.warn)
+	f, e := openCheckedLock(path, false, repair, a.warn)
 	if os.IsNotExist(e) {
 		_, e = os.Stat(filepath.Join(a.Jobs, id, "completion-sentinel.pid"))
 		return e == nil

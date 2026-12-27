@@ -430,9 +430,13 @@ It catches a mistake — a folder that names another lane is refused — and it 
 written in the record. It is not access control.
 
 A folder names an owner lane in the latest claim of its ledger, in its spawn
-receipt and in its submission. Any of them naming another lane than `--lane`
-refuses it (`owner-mismatch`), so a job reclaimed by another lane, whose
-receipt still names the first, is refused for both. A folder that names none
+receipt and in its submission. With an unreadable ledger, every readable
+event naming an owner counts back to the latest readable claim that names
+a lane. The latest readable spawn receipt still counts even if older than
+that claim. The placeholder `default` ends the search at a claim and names
+no owner. If any of these records names a different lane from `--lane`, the
+folder is refused (`owner-mismatch`). A job reclaimed by another lane whose
+receipt still names the first is refused for both. A folder that names none
 is refused (`owner-unknown`) unless `--no-owner` is given. The owner the hk
 job record may hold is not read.
 

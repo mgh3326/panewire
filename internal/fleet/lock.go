@@ -13,6 +13,12 @@ func tryLock(f *os.File) bool {
 // secureOpen opens a lock file without following symlinks. warn reports the
 // in-place mode repair (App.warn in production; nil discards it).
 func secureOpen(path string, create bool, warn func(format string, args ...any)) (*os.File, error) {
+	return openCheckedLock(path, create, true, warn)
+}
+
+// openCheckedLock lets a read-only inspection accept a repairable mode
+// without changing it. All ownership and link checks still apply.
+func openCheckedLock(path string, create, repair bool, warn func(format string, args ...any)) (*os.File, error) {
 	flags := os.O_RDWR | syscall.O_NOFOLLOW
 	if create {
 		flags |= os.O_CREATE
@@ -37,6 +43,9 @@ func secureOpen(path string, create bool, warn func(format string, args ...any))
 	// spawner, a umask 002 shell). Narrow it through the open fd, never the
 	// path, and only for a sole-link regular file we own.
 	if lockRepairable(info.Mode(), uint64(st.Nlink), st.Uid, st.Gid, perm, self) {
+		if !repair {
+			return f, nil
+		}
 		if e = f.Chmod(0600); e != nil {
 			f.Close()
 			return nil, fail(exitConfig, "insecure lock file %s: owner %d:%d mode %04o has group-write and chmod 600 failed: %v", path, st.Uid, st.Gid, perm, e)

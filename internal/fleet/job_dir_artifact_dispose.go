@@ -41,7 +41,7 @@ const (
 	jobDirDisposeNoteBytes = 500
 	jobDirDisposeLaneBytes = 128
 	// The record lists at most this many paths, and its body stays under the
-	// inline document bound.
+	// inline document bound and the encoded request fits hk.
 	jobDirRecordMaxPaths = 4000
 	jobDirRecordMaxBytes = reportDocumentMaxBytes
 	// jobDirRecordLastWait bounds the write of the outcomes, which goes on
@@ -470,19 +470,29 @@ func (a *App) jobDirOwners(dir, id string) []string {
 	var owners []string
 	add := func(lanes ...string) {
 		for _, lane := range lanes {
-			if lane != "" && !slices.Contains(owners, lane) {
+			if lane != "" && lane != "default" && !slices.Contains(owners, lane) {
 				owners = append(owners, lane)
 			}
 		}
 	}
 	marks := jobDirRecordMarks(dir)
-	if j, err := a.job(id); err == nil {
-		add(str(j.Receipt, "owner_lane"), j.Owner)
-	} else {
-		for _, ev := range marks.events {
-			add(str(ev.Payload, "owner_lane"))
+	j, err := a.job(id)
+	if err != nil {
+		// A damaged claim can hide an attempt boundary. Count every
+		// readable owner back to the last claim naming a lane. The default
+		// placeholder ends the scan even though it names no owner.
+		for _, ev := range slices.Backward(ledgerOrder(marks.events)) {
+			lane := str(ev.Payload, "owner_lane")
+			add(lane)
+			if lane != "" && (ev.Kind == "job.claim" || ev.Kind == "job.claimed" || ev.Kind == "job.reclaim") {
+				break
+			}
 		}
+		// The latest spawn receipt can predate the claim and disagree.
+		j, _ = foldJob(id, marks.events)
+		j.Owner = ""
 	}
+	add(str(j.Receipt, "owner_lane"), j.Owner)
 	if _, s, err := readSubmissionSpawn(dir); err == nil {
 		add(s.Owner)
 	} else {
@@ -861,7 +871,11 @@ func newJobDirRecord(machine, lane, note, plan string, at time.Time, rows []jobD
 	fits := func(listed int) bool {
 		r.listed = listed
 		body, err := r.body("done", longest)
-		return err == nil && len(body) < jobDirRecordMaxBytes
+		if err != nil || len(body) > jobDirRecordMaxBytes {
+			return false
+		}
+		wire, err := json.Marshal(jobDirRecordDocument(jobDirDisposalKey(machine, plan), body))
+		return err == nil && len(wire) <= reportDocumentRequestMaxBytes
 	}
 	listed := min(len(r.files), jobDirRecordMaxPaths)
 	if !fits(listed) {
@@ -895,10 +909,14 @@ func (r *jobDirRecord) body(state string, outcomes []string) ([]byte, error) {
 
 var errJobDirRecordNotHeld = errors.New("hk answered without holding it")
 
+func jobDirRecordDocument(key string, body []byte) client.Document {
+	return client.Document{Key: key, Kind: "note", Body: string(body)}
+}
+
 // putJobDirRecord writes the record and reads it back: only a read that holds
 // these bytes says hk has it.
 func putJobDirRecord(ctx context.Context, key string, body []byte) error {
-	if err := hkPutDocument(ctx, client.Document{Key: key, Kind: "note", Body: string(body)}); err != nil {
+	if err := hkPutDocument(ctx, jobDirRecordDocument(key, body)); err != nil {
 		return err
 	}
 	doc, err := hkGetDocument(ctx, key)

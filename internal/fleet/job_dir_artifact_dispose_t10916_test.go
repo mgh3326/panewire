@@ -1596,3 +1596,149 @@ func TestJobDirDisposeUsage(t *testing.T) {
 		t.Fatalf("exit=%d:\n%s", code, out)
 	}
 }
+
+func TestJobDirDisposeEscapedRecord(t *testing.T) {
+	r := newTTLRig(t)
+	files := make(map[string]string)
+	for i := range 2000 {
+		files[fmt.Sprintf("%04d%s", i, strings.Repeat(`a"`, 100))] = "x"
+	}
+	r.seedEvidence("j1", files)
+	_, id := r.planOf("j1")
+	r.hk.Handle(func(req hkRequest) (int, string, bool) {
+		if req.Method == http.MethodPut && strings.Contains(string(req.Body), "started") && !r.exists("j1") {
+			t.Error("folder gone before hk accepted started")
+		}
+		if req.Method == http.MethodPut && len(req.Body) > 528384 {
+			return http.StatusRequestEntityTooLarge, "too large", true
+		}
+		return 0, "", false
+	})
+	if out, code := r.apply(id, "j1"); code != 0 || r.exists("j1") || r.puts() != 2 {
+		t.Fatalf("apply exit=%d: %s", code, out)
+	}
+	record := r.record(id)
+	row := record.Rows[0]
+	if record.State != "done" || row.Outcome != "deleted" || row.PathsCut == 0 || len(row.Paths) == 0 {
+		t.Fatalf("state=%s outcome=%s listed=%d cut=%d", record.State, row.Outcome, len(row.Paths), row.PathsCut)
+	}
+}
+
+func TestJobDirDisposeDefaultOwner(t *testing.T) {
+	r := newTTLRig(t)
+	r.seedEvidence("j1", nil)
+	putEvent(t, r.a, "j1", "job.claim", map[string]any{"owner_lane": "default"})
+	putEvent(t, r.a, "j1", "job.spawned", map[string]any{"owner_lane": "default"})
+	r.age("j1")
+	wantRefused(t, r, "j1", "owner-unknown", "--lane", "default")
+	wantRefused(t, r, "j1", "owner-unknown")
+	_, id := r.planOf("j1", "--no-owner")
+	if out, code := r.apply(id, "j1", "--no-owner"); code != 0 || r.record(id).Rows[0].Owner != "" {
+		t.Fatalf("apply exit=%d: %s", code, out)
+	}
+}
+
+func TestJobDirDisposePlanInspectsWatchLock(t *testing.T) {
+	r := newTTLRig(t)
+	r.seedEvidence("j1", nil)
+	name := ".panewire-watch.lock"
+	r.write("j1", name, []byte("watch"))
+	path := filepath.Join(r.dir("j1"), name)
+	if err := os.Chmod(path, 0660); err != nil {
+		t.Fatal(err)
+	}
+	r.age("j1")
+	before := tree(t, r.a.Jobs)
+	_, id := r.planOf("j1")
+	if after := tree(t, r.a.Jobs); after != before {
+		t.Fatalf("plan changed files: before %s after %s", before, after)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if !tryLock(f) {
+		t.Fatal("cannot hold watch lock")
+	}
+	wantRefused(t, r, "j1", "watcher-active")
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := r.apply(id, "j1"); code != 0 || r.exists("j1") {
+		t.Fatalf("apply exit=%d: %s", code, out)
+	}
+}
+
+func TestJobDirDisposeLatestReadableOwners(t *testing.T) {
+	for _, receipt := range []string{"other", "owner"} {
+		t.Run("receipt-"+receipt, func(t *testing.T) {
+			r := newTTLRig(t)
+			r.seedEvidence("j1", nil)
+			putEvent(t, r.a, "j1", "job.spawned", map[string]any{"owner_lane": "owner"})
+			putEvent(t, r.a, "j1", "job.reclaim", map[string]any{"owner_lane": "other"})
+			putEvent(t, r.a, "j1", "job.spawned", map[string]any{"owner_lane": receipt})
+			r.write("j1", "events/9999-job.note.json", []byte("{"))
+			r.age("j1")
+			wantRefused(t, r, "j1", "owner-mismatch", "--no-owner")
+			if receipt != "other" {
+				wantRefused(t, r, "j1", "owner-mismatch", "--lane", "other", "--no-owner")
+				return
+			}
+			_, id := r.planOf("j1", "--lane", "other")
+			if out, code := r.apply(id, "j1", "--lane", "other"); code != 0 || r.exists("j1") {
+				t.Fatalf("apply exit=%d: %s", code, out)
+			}
+		})
+	}
+}
+
+func TestJobDirDisposeSurvivingOwner(t *testing.T) {
+	for _, kind := range []string{"job.completed", "job.lost", "job.escalate", eventBriefSent, "job.custom_evidence"} {
+		t.Run(kind, func(t *testing.T) {
+			r := newTTLRig(t)
+			r.seedEvidence("j1", nil)
+			delete(r.store.records, "j1")
+			r.write("j1", "events/0000-job.claim.json", []byte("{"))
+			r.write("j1", "events/0001-job.spawned.json", []byte("{"))
+			putEvent(t, r.a, "j1", kind, map[string]any{"owner_lane": "other"})
+			r.age("j1")
+			wantRefused(t, r, "j1", "owner-mismatch", "--no-owner")
+			r.planOf("j1", "--lane", "other")
+			r.now = r.base
+			putEvent(t, r.a, "j1", "job.reclaim", map[string]any{"owner_lane": "owner"})
+			r.age("j1")
+			r.planOf("j1")
+		})
+	}
+}
+
+func TestJobDirDisposeOwnerlessReclaim(t *testing.T) {
+	r := newTTLRig(t)
+	r.seedEvidence("j1", nil)
+	delete(r.store.records, "j1")
+	r.write("j1", "events/0001-job.spawned.json", []byte("{"))
+	putEvent(t, r.a, "j1", "job.reclaim", map[string]any{})
+	r.write("j1", "events/9999-job.note.json", []byte("{"))
+	r.age("j1")
+	wantRefused(t, r, "j1", "owner-mismatch", "--lane", "other", "--no-owner")
+	r.planOf("j1")
+
+	r.now = r.base
+	putEvent(t, r.a, "j1", "job.reclaim", map[string]any{"owner_lane": "default"})
+	r.age("j1")
+	wantRefused(t, r, "j1", "owner-unknown")
+	r.planOf("j1", "--no-owner")
+}
+
+func TestJobDirDisposeCorruptReclaim(t *testing.T) {
+	r := newTTLRig(t)
+	r.seedEvidence("j1", nil)
+	putEvent(t, r.a, "j1", "job.spawned", map[string]any{"owner_lane": "owner"})
+	r.write("j1", "events/0005-job.reclaim.json", []byte("{"))
+	r.write("j1", "events/0006-job.spawned.json", []byte("{"))
+	putEvent(t, r.a, "j1", "job.completed", map[string]any{"owner_lane": "other"})
+	r.age("j1")
+	wantRefused(t, r, "j1", "owner-mismatch")
+	wantRefused(t, r, "j1", "owner-mismatch", "--lane", "other", "--no-owner")
+}
