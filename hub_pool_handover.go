@@ -737,6 +737,9 @@ func handoverSuccessorRequest(old fleet.Submission, oldJob, newJob, exclude, hos
 	if err != nil {
 		return fleet.Submission{}, err
 	}
+	// No budget waits for this successor inside quotaReplaceWait: it gets the
+	// ordinary launch deadline (hk 11231).
+	next.DeadlineSeconds = successorDeadlineSeconds(old.DeadlineSeconds)
 	// The successor holds no local checkout, inherits the task and is placed
 	// automatically: drop -c, --task, a pinned -m and any earlier
 	// --parent-job, so exactly one names oldJob.

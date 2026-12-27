@@ -283,6 +283,26 @@ func quotaReplacementRequest(old fleet.Submission, oldJob, newJob, exclude strin
 	return next, nil
 }
 
+// successorDeadlineSeconds is the spawn deadline of a successor the hub
+// follows from a stored row rather than inside quotaReplaceBudget (hk
+// 11231): the stopped request's own when it is a launch-scale deadline (600
+// to the 3600 s validation ceiling), else the ordinary 600 s. The reviewer's
+// replacement keeps quotaReplaceDeadline because the hub waits for its
+// placement inside quotaReplaceWait; a hand-over or launch-fault successor
+// is claimed from its stored row and followed by the reconciler with no such
+// bound, and a chained one can inherit an earlier 150 s cut — too small for
+// a checkout on a loaded host — so a value below 600 is raised.
+func successorDeadlineSeconds(old int) int {
+	const (
+		ordinary = 600
+		ceiling  = 3600
+	)
+	if old >= ordinary && old <= ceiling {
+		return old
+	}
+	return ordinary
+}
+
 // replaceQuotaStoppedAck calls ackStop, once, when
 // the stop is durably owned: the successor is claimed (the reconcile pass
 // repairs the rest) or the replacement reached a decision that a resend cannot

@@ -64,6 +64,10 @@ func launchFaultSuccessorRequest(task hubSpawnTask, host string) (fleet.Submissi
 	if err != nil {
 		return fleet.Submission{}, "", err
 	}
+	// The launch-fault successor is followed from its stored row, not waited
+	// on inside quotaReplaceWait: it gets the ordinary launch deadline
+	// (hk 11231).
+	next.DeadlineSeconds = successorDeadlineSeconds(task.Request.DeadlineSeconds)
 	next.RequestID = launchFaultSuccessorRequestID(task.Request.RequestID)
 	for _, flag := range []string{"--task", "--parent-job"} {
 		for i := slices.Index(next.Args, flag); i >= 0 && i+1 < len(next.Args); i = slices.Index(next.Args, flag) {
