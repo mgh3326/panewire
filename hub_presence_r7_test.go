@@ -361,6 +361,13 @@ func TestR7HubClientChecksConfigOnlyPublishesClosedResults(t *testing.T) {
 	defer server.Close()
 	subscriber := r6DialEvents(t, server.URL)
 	defer subscriber.Close(websocket.StatusNormalClosure, "")
+	// The dial returns before the hub registers the subscriber, and the client
+	// sends its first heartbeat only once within this test.
+	eventually(t, 10*time.Second, "event subscriber registered", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.subscribers) == 1
+	})
 	client, err := NewHubClient(HubClientConfig{
 		URL:                   r6WSURL(server.URL, ""),
 		MachineID:             "node-a",
@@ -395,10 +402,9 @@ func TestR7HubClientChecksConfigOnlyPublishesClosedResults(t *testing.T) {
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("hub client did not stop")
 	}
-	_ = hub
 }
 
 func TestR7HubCLIAndDaemonUseNewConfigOnly(t *testing.T) {

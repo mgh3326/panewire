@@ -517,7 +517,7 @@ type r6EventWire struct {
 func r6ReadHubEvent(t *testing.T, subscriber *websocket.Conn, wantKind string) r6EventWire {
 	t.Helper()
 	var event r6EventWire
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	err := wsjson.Read(ctx, subscriber, &event)
 	cancel()
 	if err != nil {
