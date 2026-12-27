@@ -348,22 +348,35 @@ keeps the pane as `reason=session_mismatch` unless all these checks pass.
   The node's herdr session must also match any nonempty `herdr_session` on
   the receipt. The row's cwd and harness kind must be present and match the
   current `job.spawned` receipt's `cwd` and `harness_session.kind`.
-- No other job's latest spawn records the new conversation id. No other job
-  claims that id in a current `job.brief_sent` awaiting `job.spawned`.
-  A tied or later claim on the pane by another job in `job.pane_opened`,
-  `job.brief_submitting`, `job.brief_sent` or `job.spawned` keeps the pane
-  even if the other job later moved. Ledger order selects the current spawn.
-  When `done` adopts a delivered brief, the matching `job.brief_sent` in that
-  attempt dates the claim. Missing or inconsistent evidence keeps the pane.
-  The sweep reads each competing ledger in sequence order. Once an event
-  reaches the claim time, a later event in that ledger cannot predate it
-  by stepping the clock back. Across jobs, an earlier timestamp alone cannot
-  clear an outstanding pane claim. The other job must have reaped the pane
-  or spawned elsewhere. An unreadable ledger keeps the pane.
+- The sweep reads every other job's events in ledger sequence order.
+  Placement-only and taskless jobs can have readable histories. A directory
+  without `events/` is skipped. An empty or unreadable ledger, a failed owner
+  epoch read or a change of owner epoch across the read keeps the pane.
+  The latest `job.spawned` and the current unpublished `job.brief_sent` of
+  another job must both be free of the copied conversation id, on every
+  pane and route.
+- The current spawn in ledger order dates the claim. For a receipt adopted
+  by `done`, the matching delivery in that attempt dates it. Missing or
+  inconsistent delivery evidence keeps the pane. `job.pane_opened`,
+  `job.brief_submitting`, `job.brief_sent` or `job.spawned` claim the row's
+  pane id unless they name a different, nonempty `herdr_session`. A claim
+  tied with or later than this job's claim always keeps the pane, even
+  after cleanup. Once a competing ledger reaches that time, a clock step
+  back cannot put its subsequent claims before it.
+- An earlier timestamp alone cannot establish the order across jobs. A
+  different nonempty label rules out that earlier claim. A matching
+  `job.reaped` or a subsequent `job.spawned` on another pane releases it.
+  `job.spawn_retryable` proves cleanup only for the attempt that opened
+  the pane. A claim, reclaim, duplicate override or placement starts a new
+  attempt. `job.cleanup_pending` never proves release.
 - A full hour must pass from the first matching observation or, for `--keep`,
   the later of that observation and the day deadline. The ordinary grace
   and close deadlines still apply. A fresh refusal discards the observation.
   The close log records both `recorded_session` and `continued_session`.
+
+An earlier-stamped claim with the same or no label and no record that its
+pane closed keeps the pane as `session_mismatch`, outside the stale count,
+until someone runs `panewire reap --job`.
 
 Work can start between the final listing and `herdr pane close`. No listing
 can close that gap. After a herdr server restart the counter may repeat. If

@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/jobowner"
 )
 
 // herdr advances the pane's sequence on every status change, even if work
@@ -94,7 +96,7 @@ func (s *TaskPaneSweeper) closeOwnershipProof(a *App, j Job, agents []Agent, now
 	}
 	harness, _ := j.Receipt["harness_session"].(map[string]any)
 	if !s.continuedIdleHour(j, now) || ag.CWD == "" || ag.CWD != str(j.Receipt, "cwd") ||
-		ag.Kind == "" || ag.Kind != str(harness, "kind") || !a.continuedSessionFree(j, row.session) {
+		ag.Kind == "" || ag.Kind != str(harness, "kind") || !a.continuedSessionFree(j, row) {
 		return reason
 	}
 	return ""
@@ -102,7 +104,7 @@ func (s *TaskPaneSweeper) closeOwnershipProof(a *App, j Job, agents []Agent, now
 
 // Read the newest receipts again on every proof, including under the end
 // lock. A spawn may have taken the session while the screen was being saved.
-func (a *App) continuedSessionFree(j Job, session string) bool {
+func (a *App) continuedSessionFree(j Job, row continuedRow) bool {
 	entries, err := os.ReadDir(a.Jobs)
 	if err != nil {
 		return false
@@ -116,21 +118,27 @@ func (a *App) continuedSessionFree(j Job, session string) bool {
 		if !entry.IsDir() || !validID(id) || id == j.ID {
 			continue
 		}
-		other, err := a.job(id)
+		// Placement-only and taskless ledgers can prove a claim even
+		// when foldJob fails. Check ownership across the read as a.job does.
+		before, err := jobowner.Epoch(a.Jobs, id)
 		if err != nil {
-			if ledgerlessDir(a, id) {
+			return false
+		}
+		events, readErr := a.events(id)
+		if a.afterPaneClaimRead != nil {
+			a.afterPaneClaimRead(id)
+		}
+		after, err := jobowner.Epoch(a.Jobs, id)
+		if err != nil || before != after {
+			return false
+		}
+		if readErr != nil {
+			if os.IsNotExist(readErr) && ledgerlessDir(a, id) {
 				continue
 			}
 			return false
 		}
-		if paneRecordedSession(other) == session {
-			return false
-		}
-		if competingPaneClaim(other.Events, j.Pane, spawned) {
-			return false
-		}
-		pending, _ := pendingBriefSent(other.Events)
-		if paneRecordedSession(Job{Receipt: pending.Payload}) == session {
+		if len(events) == 0 || competingPaneClaim(events, row, spawned) {
 			return false
 		}
 	}
@@ -157,31 +165,51 @@ func continuedClaimTime(j Job) time.Time {
 	return time.Time{}
 }
 
-// A job's own sequence carries a later timestamp forward across a clock
-// rollback. Across jobs there is no shared sequence: an earlier wall time
-// alone cannot retire a competing claim, even after job.completed.
-func competingPaneClaim(events []Event, pane string, spawned time.Time) bool {
-	var reached, held bool
+// Carry the time boundary forward in ledger order even across a clock
+// rollback. Conversation ids are global. Pane ids are local to a herdr route.
+func competingPaneClaim(events []Event, row continuedRow, spawned time.Time) bool {
+	var receipt map[string]any
+	var reached bool
+	// A retry only releases its own attempt. It cannot clear a previous
+	// cleanup_pending, even when both attempts opened this same pane.
+	var prior, current bool
 	for _, ev := range sequenceGroups(events) {
-		if !ev.when.Before(spawned) {
-			reached = true
-		}
+		reached = reached || !ev.when.Before(spawned)
+		pane := str(ev.Payload, "pane_id")
 		switch ev.Kind {
+		case "job.claim", "job.claimed", "job.reclaim", "job.duplicate_override", "job.placement":
+			prior, current = prior || current, false
 		case eventPaneOpened, eventBriefSubmitting, eventBriefSent, "job.spawned":
-			claimed := str(ev.Payload, "pane_id")
-			if claimed == pane {
-				if reached {
-					return true
-				}
-				held = true
-			} else if ev.Kind == "job.spawned" && claimed != "" {
-				held = false
+			if ev.Kind == "job.spawned" {
+				receipt = ev.Payload
 			}
+			if pane != row.pane {
+				if ev.Kind == "job.spawned" && pane != "" {
+					prior, current = false, false
+				}
+				continue
+			}
+			if route := str(ev.Payload, "herdr_session"); route != "" && route != row.herdr {
+				continue
+			}
+			if reached {
+				return true
+			}
+			if label := str(ev.Payload, "label"); label == "" || label == row.name {
+				current = true
+			}
+		case "job.spawn_retryable":
+			// Written only after the cleanup proved this attempt's pane closed.
+			current = false
 		case "job.reaped":
-			if removed := str(ev.Payload, "pane_id"); removed == "" || removed == pane {
-				held = false
+			if pane == "" || pane == row.pane {
+				prior, current = false, false
 			}
 		}
 	}
-	return held
+	if prior || current || paneRecordedSession(Job{Receipt: receipt}) == row.session {
+		return true
+	}
+	pending, _ := pendingBriefSent(events)
+	return paneRecordedSession(Job{Receipt: pending.Payload}) == row.session
 }

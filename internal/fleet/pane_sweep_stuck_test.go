@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/jobowner"
 )
 
 func continuedSessionFixture(t *testing.T) *paneSweepFixture {
@@ -888,5 +890,130 @@ func TestEndedSweepContinuedSessionEndContention(t *testing.T) {
 				t.Fatalf("lost the proven hour: %v", f.info)
 			}
 		})
+	}
+}
+
+func TestEndedSweepContinuedSessionNeighborClaims(t *testing.T) {
+	type record struct {
+		kind string
+		data map[string]any
+	}
+	placement := record{"job.placement", map[string]any{"host": "remote"}}
+	taskless := record{"job.claim", map[string]any{"owner_lane": "owner"}}
+	claim := record{"job.claim", map[string]any{"task_id": "43"}}
+	opened := record{eventPaneOpened, map[string]any{"pane_id": "p-j", "label": "agent-j"}}
+	otherPane := record{eventPaneOpened, map[string]any{"pane_id": "p-other"}}
+	otherRoute := record{eventPaneOpened, map[string]any{"pane_id": "p-j", "herdr_session": "foreign"}}
+	noRoute := record{eventPaneOpened, map[string]any{"pane_id": "p-j"}}
+	otherLabel := record{eventPaneOpened, map[string]any{"pane_id": "p-j", "label": "agent-other"}}
+	sent := record{eventBriefSent, map[string]any{"pane_id": "p-other", "harness_session": map[string]any{"id": "copy"}}}
+	retry := record{"job.spawn_retryable", nil}
+	pending := record{"job.cleanup_pending", map[string]any{"pane_id": "p-j"}}
+	reclaim := record{"job.reclaim", claim.data}
+	otherReceipt := record{"job.spawned", map[string]any{
+		"herdr_session": "foreign", "pane_id": "p-j", "harness_session": sent.data["harness_session"],
+	}}
+	for _, tc := range []struct {
+		name               string
+		earlier, wantClose bool
+		events             []record
+	}{
+		{"placement only", false, true, []record{placement}},
+		{"taskless elsewhere", false, true, []record{taskless, otherPane, retry}},
+		{"taskless pending session", false, false, []record{taskless, sent}},
+		{"other route", false, true, []record{claim, otherRoute}},
+		{"missing route", false, false, []record{claim, noRoute}},
+		{"earlier retryable", true, true, []record{claim, opened, retry}},
+		{"later retryable", false, false, []record{claim, opened, retry}},
+		{"cleanup pending", true, false, []record{claim, opened, pending}},
+		{"retry of another attempt", true, false, []record{claim, opened, pending, reclaim, retry}},
+		{"earlier other label", true, true, []record{claim, otherLabel, pending}},
+		{"later other label", false, false, []record{claim, otherLabel}},
+		{"epoch change", false, false, []record{claim}},
+		{"earlier missing label", true, false, []record{claim, noRoute}},
+		{"later taskless same pane", false, false, []record{taskless, opened}},
+		{"tied retryable", false, false, []record{claim, opened, retry}},
+		{"both attempts opened", true, false, []record{claim, opened, pending, reclaim, opened, retry}},
+		{"reaped elsewhere", true, false, []record{claim, opened, record{"job.reaped", otherPane.data}}},
+		{"current receipt elsewhere", false, false, []record{claim, record{"job.spawned", sent.data}}},
+		{"superseded session elsewhere", false, true, []record{claim, record{"job.spawned", sent.data}, record{"job.spawned", otherPane.data}}},
+		{"other route same session", false, false, []record{claim, otherReceipt}},
+		{"unreadable record", false, false, []record{record{"", nil}}},
+		{"earlier reaped", true, true, []record{claim, opened, record{"job.reaped", opened.data}}},
+		{"later reaped", false, false, []record{claim, opened, record{"job.reaped", opened.data}}},
+	} {
+		for _, busy := range []bool{false, true} {
+			closeResult := "succeeds"
+			if busy {
+				closeResult = "fails"
+			}
+			t.Run(tc.name+"/"+closeResult, func(t *testing.T) {
+				f := continuedSessionFixture(t)
+				f.a.HerdrSession = "local"
+				putEvent(t, f.a, "j", "job.completed", map[string]any{})
+				f.endedSweep(1, time.Hour)
+				if tc.earlier {
+					f.now = f.now.Add(-2 * time.Minute)
+				}
+				if tc.name == "tied retryable" {
+					f.now = f.now.Add(-time.Minute) // Same claim and opening offsets as j.
+				}
+				for _, ev := range tc.events {
+					putEvent(t, f.a, "other", ev.kind, ev.data)
+				}
+				changed := false
+				if tc.name == "epoch change" {
+					f.a.afterPaneClaimRead = func(id string) {
+						if id == "other" && !changed {
+							if err := jobowner.Assign(f.a.Jobs, id, 2); err != nil {
+								t.Fatal(err)
+							}
+							changed = true
+						}
+					}
+				}
+				checkContinuedCollection(t, f, busy, tc.wantClose)
+				if tc.name == "epoch change" && !changed {
+					t.Fatal("competing ledger was never read")
+				}
+			})
+		}
+	}
+}
+
+// Exercise both the last screen read and the host alarm, including close
+// attempts that fail before the fake server removes the pane.
+func checkContinuedCollection(t *testing.T, f *paneSweepFixture, busy, wantClose bool) {
+	t.Helper()
+	read := false
+	f.onPaneRead(func() { read = true })
+	if busy {
+		base := f.runner.Do
+		f.runner.Do = func(c Command) Result {
+			if c.Name == "herdr" && strings.Join(c.Args, " ") == "pane close p-j" {
+				return Result{Code: 1, Err: "busy"}
+			}
+			return base(c)
+		}
+	}
+	f.info = nil
+	removed := f.endedSweep(1501, time.Hour)
+	var attempts, collected, stale int
+	if wantClose {
+		attempts = 1
+		if busy {
+			stale = 1
+		} else {
+			collected = 1
+		}
+	}
+	if read != wantClose || len(f.closed()) != attempts || len(removed) != collected || f.sweeper.staleOpen != stale {
+		t.Fatalf("read=%t attempts=%v removed=%v stale=%d info=%v", read, f.closed(), removed, f.sweeper.staleOpen, f.info)
+	}
+	if !wantClose && !f.infoHas("job=j", "reason=session_mismatch") {
+		t.Fatalf("missing refusal: %v", f.info)
+	}
+	if wantClose && busy && !f.infoHas("job=j", "reason=close_failed") {
+		t.Fatalf("missing close failure: %v", f.info)
 	}
 }
