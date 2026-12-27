@@ -132,6 +132,22 @@ func handoverTries(ctx context.Context, job, half string, beforeRetry func() boo
 	}
 }
 
+// handoverSameRepo reports whether the worktree's origin remote and the
+// origin a hand-over names are the same repository: the clone-identity rule
+// of worktree.prepare (nodeCloneRepoMatch), plus the checks' own tolerance —
+// a remote and an origin that are exactly equal once the remote is trimmed
+// stay the same even when they do not parse, as the checks always compared
+// them (hk 11237).
+func handoverSameRepo(remote, origin string) bool {
+	return strings.TrimSpace(remote) == origin || nodeCloneRepoMatch(remote, origin)
+}
+
+// handoverOriginMismatch logs the refusal of an origin check: the job and
+// the check half, never the URLs, which can hold credentials.
+func handoverOriginMismatch(job, half string) {
+	slog.Warn("hand-over origin mismatch", "job", job, "half", half)
+}
+
 // handoverIdentity validates the worktree root, branch, origin and the
 // receipt's worktree, with local reads only. Nothing here writes the checkout.
 // A failed read is answered git_failed and returned for the caller to retry.
@@ -167,7 +183,8 @@ func (client *HubClient) handoverIdentity(ctx context.Context, args nodeHandover
 	if failed != nil {
 		return unread(failed)
 	}
-	if strings.TrimSpace(origin) != args.Origin {
+	if !handoverSameRepo(origin, args.Origin) {
+		handoverOriginMismatch(args.Job, handoverHalfPrepare)
 		return refuse(handoverGitFailed)
 	}
 	prepared := nodeHandoverPrepared{args: args, top: top}
@@ -251,7 +268,8 @@ func (client *HubClient) handoverCheckLocal(ctx context.Context, prepared nodeHa
 	if failed != nil {
 		return unread(failed)
 	}
-	if strings.TrimSpace(origin) != args.Origin {
+	if !handoverSameRepo(origin, args.Origin) {
+		handoverOriginMismatch(args.Job, handoverHalfLocal)
 		return refuse(handoverGitFailed)
 	}
 	submodules, failed := read(top, "submodule", "foreach", "--quiet", "--recursive", `printf '%s\0' "$PWD"`)

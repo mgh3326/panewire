@@ -32,9 +32,15 @@ func handoverGit(t *testing.T, dir string, args ...string) string {
 }
 
 func handoverRepo(t *testing.T) (work, origin, commit string) {
+	return handoverRepoNamed(t, "origin.git")
+}
+
+// handoverRepoNamed is handoverRepo with the bare remote named name, so a
+// test can give the remote's path no .git suffix.
+func handoverRepoNamed(t *testing.T, name string) (work, origin, commit string) {
 	t.Helper()
 	root := t.TempDir()
-	origin, work = filepath.Join(root, "origin.git"), filepath.Join(root, "work")
+	origin, work = filepath.Join(root, name), filepath.Join(root, "work")
 	handoverGit(t, root, "init", "--bare", "-b", "main", origin)
 	handoverGit(t, root, "clone", origin, work)
 	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("one\n"), 0600); err != nil {

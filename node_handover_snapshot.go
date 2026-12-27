@@ -660,7 +660,8 @@ func (client *HubClient) handoverSnapshotBoundLocal(ctx context.Context, prepare
 	if failed != nil {
 		return unread(failed)
 	}
-	if strings.TrimSpace(origin) != args.Origin {
+	if !handoverSameRepo(origin, args.Origin) {
+		handoverOriginMismatch(args.Job, handoverHalfLocal)
 		return refuse(handoverGitFailed)
 	}
 	head, failed := read(top, "rev-parse", "--verify", "HEAD^{commit}")

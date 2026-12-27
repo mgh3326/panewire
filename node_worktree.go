@@ -197,6 +197,16 @@ func nodeOriginRepo(raw string) (string, bool) { return spawnargs.OriginRepo(raw
 // carry the scp-style user@host: form (spawnargs.CloneRemoteRepo).
 func nodeCloneRemoteRepo(raw string) (string, bool) { return spawnargs.CloneRemoteRepo(raw) }
 
+// nodeCloneRepoMatch reports whether a clone's origin remote and a requested
+// origin name the same repository: both parse to owner/repo and compare
+// case-insensitively. It is the rule prepareTarget's clone-identity check
+// applies before it reuses a clone (hk 11237).
+func nodeCloneRepoMatch(remote, origin string) bool {
+	remoteRepo, remoteOK := nodeCloneRemoteRepo(remote)
+	ownerRepo, originOK := nodeOriginRepo(origin)
+	return remoteOK && originOK && strings.EqualFold(remoteRepo, ownerRepo)
+}
+
 // nodeWorkRoot reads only `work_root` from the node's spawn.json. The file
 // carries spawn's other keys too, so this decodes loosely instead of going
 // through loadHubSpawnConfig — a node with spawn disabled still has one.
@@ -988,8 +998,7 @@ func (client *HubClient) nodeWorktreePrepareRun(ctx context.Context, tracker *no
 		if err != nil {
 			return nodeWorktreePrepareResult{Outcome: nodePrepareOriginMismatch}, ""
 		}
-		existing, ok := nodeCloneRemoteRepo(string(remote))
-		if !ok || !strings.EqualFold(existing, ownerRepo) {
+		if !nodeCloneRepoMatch(string(remote), args.Origin) {
 			return nodeWorktreePrepareResult{Outcome: nodePrepareOriginMismatch}, ""
 		}
 	case errors.Is(err, os.ErrNotExist):
