@@ -91,6 +91,12 @@ func (s *FleetSnapshot) cools(row CatalogRow, now time.Time) bool {
 	return now.Before(s.Cooling[devinPaidKey])
 }
 
+// coolsAccount reports whether a stop holds the one account key (hk 11292): the
+// hub keys such a hold by the account key in the place of the band key.
+func (s *FleetSnapshot) coolsAccount(key string, now time.Time) bool {
+	return key != "" && now.Before(s.Cooling[key])
+}
+
 type FleetStateMessage struct {
 	Host        string     `json:"host"`
 	Kind        string     `json:"kind"`

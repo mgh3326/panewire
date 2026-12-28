@@ -52,9 +52,10 @@ type quotaStopManager struct {
 	// PublishLimitObserved, hk 5562). Tests substitute them.
 	recordRung  func(job string, stop quotastop.Stop, now func() time.Time) error
 	publishRung func(ctx context.Context, job string, now func() time.Time) error
-	// hold asks the hub to keep new placements off a pool band until a time (a
-	// placement-only hold, fleetStateKindHold); nil sends none.
-	hold func(pool string, until time.Time)
+	// hold asks the hub to keep new placements off a pool band, or off one
+	// account of a pool, until a time (a placement-only hold, fleetStateKindHold);
+	// key is quotaHoldKey's. nil sends none.
+	hold func(key string, until time.Time)
 	// publishRetry is how long a failed publication waits before it is tried
 	// again; zero is rungPublishRetry.
 	publishRetry time.Duration
@@ -784,6 +785,16 @@ func (q *quotaStopManager) observe(ctx context.Context, c idleWakeCandidate, now
 	return quotaObserveDone, false
 }
 
+// jobAccount is the account key job's own record names, "" when it names none
+// or its ledger cannot be read.
+func (q *quotaStopManager) jobAccount(job string) string {
+	account, err := fleet.JobAccountKey(filepath.Join(q.root, "jobs"), job)
+	if err != nil {
+		q.logger.Warn("quota-stop job account unavailable", "job", job, "error", err)
+	}
+	return account
+}
+
 // rungPublishRetry is the wait between publications of a recorded limit, and
 // rungPublishUnknownReset how long a limit with no readable reset is retried.
 const (
@@ -800,7 +811,7 @@ func (q *quotaStopManager) keepRungOut(ctx context.Context, job string, stop quo
 	// is never turned into a close), and it does not wait for this node's quota
 	// loop or depend on which pools the node publishes.
 	if q.hold != nil {
-		q.hold(stop.Pool, stop.Reset)
+		q.hold(quotaHoldKey(stop.Pool, q.jobAccount(job)), stop.Reset)
 	}
 	if stop.Pool != "devin-free" || q.recordRung == nil || q.publishRung == nil {
 		return

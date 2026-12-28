@@ -1240,6 +1240,12 @@ func (a *App) selectFor(ctx context.Context, s Spawn, req selReq) (*selPlan, err
 			x := *c
 			x.accountKey, x.hosts, x.holders = binding.key, binding.hosts, binding.holders
 			p.cands = append(p.cands, &x)
+			// A stop of this account holds it alone. Judged before the reading,
+			// so a held account is never measured, as a held band is not.
+			if snapshot != nil && snapshot.coolsAccount(binding.key, p.at) {
+				x.reason, x.outcome = "pool_cooling", "dropped:pool_cooling"
+				continue
+			}
 			if policy.isCredit(row.Pool) {
 				if creditErr != nil {
 					x.reason, x.code, x.outcome = "quota_unknown", outcomeQuotaUnknown, "dropped:quota_unknown"

@@ -689,13 +689,19 @@ func (sp *selPresence) admitAccount(ctx context.Context, qr QuotaRequest, c *sel
 	return judgments, last
 }
 
+// judgedAccount reports a candidate bound to an account that selection read. A
+// held account was not read, so its refusal reads as a held band's does.
+func (c *selCand) judgedAccount() bool {
+	return c.accountKey != "" && c.reason != "pool_cooling"
+}
+
 func (a *App) selectionRefused(ctx context.Context, s Spawn, req selReq, p *selPlan) (*selPlan, error) {
 	// Binding absence describes a profile, not another quota. If accounts
 	// were found, their admission outcomes decide; missing logins or hosts
 	// only decide when there was no eligible account to judge.
 	accounts := make([]*selCand, 0, len(p.cands))
 	for _, c := range p.cands {
-		if c.accountKey != "" {
+		if c.judgedAccount() {
 			accounts = append(accounts, c)
 		}
 	}
@@ -724,7 +730,7 @@ func (a *App) selectionRefused(ctx context.Context, s Spawn, req selReq, p *selP
 		}
 	}
 	order := []string{outcomeQuotaUnknown, outcomeAuthUnavailable, outcomeNoEligibleHost, outcomePolicyUnavailable, outcomeNoRoleCandidate}
-	if !slices.ContainsFunc(p.cands, func(c *selCand) bool { return c.accountKey != "" }) {
+	if !slices.ContainsFunc(p.cands, (*selCand).judgedAccount) {
 		// No account was bound, so no measured account failure decided this.
 		// A host-side drop (repo_unmapped, caps, readiness) names the cause
 		// the operator can repair; AUTH_UNAVAILABLE would send them to sign

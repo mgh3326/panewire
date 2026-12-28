@@ -1956,7 +1956,7 @@ func (h *HubServer) handleAgentMessageContext(ctx context.Context, machineID, re
 				}
 				unsettledLoss = outcome == finalLossRetry
 			}
-			cooled := message.Kind == "job.lost" && h.observePoolCooling(event.Reason, received)
+			cooled := message.Kind == "job.lost" && h.observeJobLostCooling(machineID, event, received)
 			persisted := hubRelayPersistedEvent{Type: "pool.cooling.ack", JobID: event.JobID, Kind: message.Kind, Epoch: event.Epoch, ReportPath: event.ReportPath, Reason: event.Reason, EventID: 1, ProducerEventID: event.EventID}
 			// relayLoss files the event as a loss for its owner lane: what every
 			// job.lost gets, except an announced quota stop the hub carries on.
