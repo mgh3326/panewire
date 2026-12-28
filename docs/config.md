@@ -2017,12 +2017,12 @@ The optional `work` object in the v1 JSON block of `policy/model-routing`
 maps each lowercase name to an object with `seats` and `on_unavailable`.
 Change a list only on a recorded operator decision. The usual routing cache
 includes these entries. Each seat must be a unique `profile@effort` with a
-known effort. Invalid names, malformed or repeated seats and unknown
-`on_unavailable` values invalidate the document. Selection checks profiles
-against the seat policy and permits one seat per harness (`Kind`). An unknown
-profile or repeated harness discards the whole list with a warning and
-`work_seats_invalid`. Missing, empty and discarded lists use ordinary
-grade selection.
+canonical catalog profile and a known effort. Invalid names, malformed or
+repeated seats and unknown `on_unavailable` values invalidate the document.
+Selection checks profiles against the seat policy and permits one seat per
+harness (`Kind`). An unknown profile, launch alias or repeated harness
+discards the whole list with a warning and `work_seats_invalid`. Missing,
+empty and discarded lists use ordinary grade selection.
 
 A valid nonempty list filters catalog rows after role and grade checks and
 before gate and effort checks (`not_work_seat`). Task grade stays a floor.

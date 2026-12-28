@@ -3,6 +3,7 @@ package fleet
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -43,7 +44,7 @@ func (r WorkRule) validate(name string) error {
 	seen := make(map[string]bool)
 	for _, seat := range r.Seats {
 		profile, effort, _ := strings.Cut(seat, "@")
-		if !validID(profile) || effort == "" || rankEffort(effort) == len(effortRank) {
+		if !validID(profile) || effort == "" || !slices.Contains(catalogEfforts, effort) {
 			return fmt.Errorf("routing work %q: invalid seat %q (want profile@effort)", name, seat)
 		}
 		if seen[seat] {
@@ -89,8 +90,8 @@ func (a *App) resolveWork(name string, route *routing) *workSelection {
 	for _, seat := range w.Seats {
 		profile, _, _ := strings.Cut(seat, "@")
 		s, ok := a.Policy.Profiles[profile]
-		if !ok || kinds[s.Kind] {
-			a.warn("work_seats_invalid: work %s has an unknown profile or repeated harness at %s", name, seat)
+		if !ok || profile != s.Canon || kinds[s.Kind] {
+			a.warn("work_seats_invalid: work %s has an unknown profile, launch alias or repeated harness at %s", name, seat)
 			w.invalid = true
 			return w
 		}

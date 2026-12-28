@@ -17,6 +17,26 @@ func workDoc(entry string) string {
 	return routingDoc(strings.Replace(routingBlockV1, `"version": 1`, `"version": 1, "work":{"drawing":`+entry+`}`, 1))
 }
 
+func TestWorkCatalogEfforts(t *testing.T) {
+	for _, effort := range catalogEfforts {
+		if effort == "" {
+			continue
+		}
+		entry := fmt.Sprintf(`{"seats":["omp-argon4@%s"]}`, effort)
+		if _, err := parseRoutingDoc(workDoc(entry)); err != nil {
+			t.Errorf("%s: %v", entry, err)
+		}
+	}
+}
+
+func TestWorkEntryDecodeError(t *testing.T) {
+	for _, entry := range []string{`{"seats":"opus@high"}`, `{"seats":[7]}`, `{"on_unavailable":true}`} {
+		if _, err := parseRoutingDoc(workDoc(entry)); err == nil || !strings.Contains(err.Error(), "drawing") {
+			t.Errorf("%s: %v", entry, err)
+		}
+	}
+}
+
 func TestWorkRoutingValidationAndCache(t *testing.T) {
 	for _, entry := range []string{
 		`{"seats":["opus"]}`, `{"seats":["@high"]}`, `{"seats":["opus@"]}`,
@@ -78,7 +98,7 @@ func TestWorkMarker(t *testing.T) {
 }
 
 func TestWorkIgnoredLists(t *testing.T) {
-	for _, entry := range []string{"", `{}`, `{"seats":[]}`, `{"seats":["sonnet@high","opus@high"]}`, `{"seats":["absent@high"]}`} {
+	for _, entry := range []string{"", `{}`, `{"seats":[]}`, `{"seats":["sonnet@high","opus@high"]}`, `{"seats":["absent@high"]}`, `{"seats":["builder-opus@high"]}`} {
 		a, s, _ := consultFixture(t)
 		if entry != "" {
 			serveRouting(t, workDoc(entry))
