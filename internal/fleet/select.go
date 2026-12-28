@@ -1347,19 +1347,23 @@ func (a *App) selectFor(ctx context.Context, s Spawn, req selReq) (*selPlan, err
 			return p, ErrQuotaRefreshPending
 		}
 		if req.work.active() {
+			var next *workSelection
 			if req.work.OnUnavailable == workGrade {
 				retry := *req.work
 				retry.Fallback = true
-				req.work = &retry
-				return a.selectFor(ctx, s, req)
+				next = &retry
+			} else {
+				var void bool
+				if next, void = a.nextWork(req.work, req.route); void {
+					p.degraded = append(p.degraded, "work_seats_invalid")
+				}
 			}
-			next, void := a.nextWork(req.work, req.route)
 			if next != nil {
 				req.work = next
-				return a.selectFor(ctx, s, req)
-			}
-			if void {
-				p.degraded = append(p.degraded, "work_seats_invalid")
+				selection, err := a.selectFor(ctx, s, req)
+				// The next pass may not judge this list's seats, so an
+				// unread one here still marks its refusal.
+				return selection, markUnreadSeats(pres.quotaUnread, err)
 			}
 		}
 		if req.consultFallbackFamily != "" && !req.consultFamilyFallbackUsed && p.otherFamilyAdmissionFailed() {
@@ -1375,12 +1379,18 @@ func (a *App) selectFor(ctx context.Context, s Spawn, req selReq) (*selPlan, err
 			return retry, err
 		}
 		selection, err := a.selectionRefused(ctx, s, req, p)
-		if pres.quotaUnread && err != nil && !errors.Is(err, ErrQuotaRefreshPending) {
-			return selection, fmt.Errorf("%w: %w", ErrQuotaUnreadSeats, err)
-		}
-		return selection, err
+		return selection, markUnreadSeats(pres.quotaUnread, err)
 	}
 	return p, nil
+}
+
+// markUnreadSeats marks a refusal reached after quota-unread seats were set
+// aside (ErrQuotaUnreadSeats). A pending refresh stays as it is.
+func markUnreadSeats(unread bool, err error) error {
+	if !unread || err == nil || errors.Is(err, ErrQuotaRefreshPending) || errors.Is(err, ErrQuotaUnreadSeats) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrQuotaUnreadSeats, err)
 }
 
 func (p *selPlan) otherFamilyAdmissionFailed() bool {

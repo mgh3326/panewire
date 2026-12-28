@@ -556,6 +556,25 @@ func TestWorkNextListKeepsExclusions(t *testing.T) {
 	}
 }
 
+// A seat of the first list set aside as quota unread marks the refusal of the
+// pass that follows, which does not judge it.
+func TestWorkRetryKeepsUnreadSeats(t *testing.T) {
+	for _, entry := range []string{
+		fmt.Sprintf(nextRules, "wait"),
+		`{"drawing":{"seats":["codex-sol@high"],"on_unavailable":"grade"}}`,
+	} {
+		a, s, q := escalationFixture(t)
+		serveRouting(t, worksDoc(entry))
+		q.GateDo = exhaustedGatePools(nil)
+		a.SpawnSeatExcluded = func(_, profile, _ string) bool { return profile == "codex-sol" }
+		workTitle(t, "(work drawing) (grade A, T1)")
+		p, err := a.selectProfile(t.Context(), s)
+		if !errors.Is(err, ErrQuotaUnreadSeats) || p.chosen != nil || strings.Count(err.Error(), ErrQuotaUnreadSeats.Error()+":") != 1 {
+			t.Fatalf("%s: %v", entry, err)
+		}
+	}
+}
+
 func TestWorkNextListVoid(t *testing.T) {
 	for _, seats := range []string{`["absent@high"]`, `["builder-opus@high"]`, `["sonnet@high","opus@high"]`} {
 		a, s, q := consultFixture(t)
