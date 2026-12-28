@@ -133,21 +133,39 @@ func TestCIWorkflowsStartAndRemoveDatabases(t *testing.T) {
 	}
 	checks := []struct {
 		path, job, database, url string
+		workflowRevision         bool
 	}{
-		{".github/workflows/ci.yml", "postgres", "postgres", "postgres://postgres@localhost:55432/panewire?sslmode=disable"},
-		{".github/workflows/ci.yml", "mysql", "postgres", "postgres://postgres@localhost:55432/panewire?sslmode=disable"},
-		{".github/workflows/ci.yml", "mysql", "mysql", "mysql://root@127.0.0.1:53306/panewire"},
-		{".github/workflows/deploy.yml", "postgres", "postgres", "postgres://postgres@localhost:55432/panewire?sslmode=disable"},
-		{".github/workflows/schema-doc.yml", "schema-doc", "mysql", "mysql://root@127.0.0.1:53306/panewire"},
+		{".github/workflows/ci.yml", "postgres", "postgres", "postgres://postgres@localhost:55432/panewire?sslmode=disable", true},
+		{".github/workflows/ci.yml", "mysql", "postgres", "postgres://postgres@localhost:55432/panewire?sslmode=disable", true},
+		{".github/workflows/ci.yml", "mysql", "mysql", "mysql://root@127.0.0.1:53306/panewire", true},
+		{".github/workflows/deploy.yml", "postgres", "postgres", "postgres://postgres@localhost:55432/panewire?sslmode=disable", true},
+		{".github/workflows/schema-doc.yml", "schema-doc", "mysql", "mysql://root@127.0.0.1:53306/panewire", false},
 	}
 	for _, check := range checks {
 		t.Run(check.path+"/"+check.job+"/"+check.database, func(t *testing.T) {
 			job := readCIDBWorkflowJobs(t, check.path)[check.job]
 			start, cleanup, firstTest := -1, -1, -1
+			launcherCheckout := -1
 			urlSeen := false
 			for i, step := range job.Steps {
-				if step.Run == "scripts/ci-start-db.sh "+check.database {
+				launcherPath := "scripts/ci-start-db.sh " + check.database
+				if check.workflowRevision {
+					launcherPath = ".ci-launcher/" + launcherPath
+				}
+				if step.Run == launcherPath {
 					start = i
+				}
+				if step.With["path"] == ".ci-launcher" {
+					launcherCheckout = i
+					if step.With["ref"] != "${{ job.workflow_sha }}" ||
+						step.With["repository"] != "${{ job.workflow_repository }}" ||
+						step.With["sparse-checkout"] != "scripts/ci-start-db.sh" ||
+						step.With["sparse-checkout-cone-mode"] != "false" {
+						t.Errorf("workflow launcher checkout is not pinned to its source workflow: %+v", step.With)
+					}
+					if !strings.Contains(step.Uses, "actions/checkout@") {
+						t.Errorf("launcher source is not checked out with actions/checkout: %+v", step)
+					}
 				}
 				if strings.Contains(step.Run, "docker rm -f panewire-ci-"+check.database) && step.If == "always()" {
 					cleanup = i
@@ -167,8 +185,10 @@ func TestCIWorkflowsStartAndRemoveDatabases(t *testing.T) {
 					cleanupTail = false
 				}
 			}
-			if start < 0 || cleanup < 0 || firstTest < 0 || !(start < firstTest && cleanup > firstTest) || !cleanupTail {
-				t.Errorf("database start/test/cleanup ordering is invalid: start=%d test=%d cleanup=%d", start, firstTest, cleanup)
+			if start < 0 || cleanup < 0 || firstTest < 0 || !(start < firstTest && cleanup > firstTest) || !cleanupTail ||
+				(check.workflowRevision && (launcherCheckout < 0 || launcherCheckout >= start)) ||
+				(!check.workflowRevision && launcherCheckout >= 0) {
+				t.Errorf("database start/test/cleanup ordering is invalid: launcher checkout=%d start=%d test=%d cleanup=%d", launcherCheckout, start, firstTest, cleanup)
 			}
 			if !urlSeen {
 				t.Errorf("job does not use expected URL %q", check.url)
@@ -185,9 +205,11 @@ func TestCIWorkflowsStartAndRemoveDatabases(t *testing.T) {
 func readCIDBWorkflowJobs(t *testing.T, path string) map[string]struct {
 	Steps []struct {
 		Name string            `yaml:"name"`
+		Uses string            `yaml:"uses"`
 		If   string            `yaml:"if"`
 		Env  map[string]string `yaml:"env"`
 		Run  string            `yaml:"run"`
+		With map[string]string `yaml:"with"`
 	} `yaml:"steps"`
 } {
 	t.Helper()
@@ -199,9 +221,11 @@ func readCIDBWorkflowJobs(t *testing.T, path string) map[string]struct {
 		Jobs map[string]struct {
 			Steps []struct {
 				Name string            `yaml:"name"`
+				Uses string            `yaml:"uses"`
 				If   string            `yaml:"if"`
 				Env  map[string]string `yaml:"env"`
 				Run  string            `yaml:"run"`
+				With map[string]string `yaml:"with"`
 			} `yaml:"steps"`
 		} `yaml:"jobs"`
 	}

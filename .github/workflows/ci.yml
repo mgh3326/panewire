@@ -204,8 +204,15 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ inputs.ref }}
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ci-launcher
+          sparse-checkout: scripts/ci-start-db.sh
+          sparse-checkout-cone-mode: false
       - name: Start Postgres
-        run: scripts/ci-start-db.sh postgres
+        run: .ci-launcher/scripts/ci-start-db.sh postgres
       - uses: ./.github/actions/setup-go-cached
       - name: store contract and must-ack on Postgres
         if: ${{ github.event_name == 'pull_request' }}
@@ -270,10 +277,17 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ inputs.ref }}
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ci-launcher
+          sparse-checkout: scripts/ci-start-db.sh
+          sparse-checkout-cone-mode: false
       - name: Start Postgres
-        run: scripts/ci-start-db.sh postgres
+        run: .ci-launcher/scripts/ci-start-db.sh postgres
       - name: Start MySQL
-        run: scripts/ci-start-db.sh mysql
+        run: .ci-launcher/scripts/ci-start-db.sh mysql
       - uses: ./.github/actions/setup-go-cached
       - name: store copy round trips
         env:

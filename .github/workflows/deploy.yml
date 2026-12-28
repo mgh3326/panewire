@@ -225,8 +225,15 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ needs.candidate.outputs.sha }}
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ci-launcher
+          sparse-checkout: scripts/ci-start-db.sh
+          sparse-checkout-cone-mode: false
       - name: Start Postgres
-        run: scripts/ci-start-db.sh postgres
+        run: .ci-launcher/scripts/ci-start-db.sh postgres
       - uses: ./.github/actions/setup-go-cached
       # The deployed schema is the migrations already recorded in
       # panewire_schema_migrations; the candidate applies any new file on top.
