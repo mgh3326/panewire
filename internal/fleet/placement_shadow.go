@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -809,11 +810,152 @@ func (a *App) recordPlacementShadow(s Spawn, role string, tags []string, hosts, 
 // snap is the waste_first order taken during admission (snapErr its failure).
 // The event outcome and detail stay those of the host arms. A nil rec (shadow
 // off, dry run, or nothing to record) writes nothing.
-func (a *App) finishPlacementShadow(rec *shadowRecord, snap wasteSnap, snapErr string, st *hostAdmission, p *selPlan, usable []selHost, livePass int) {
+func (a *App) finishPlacementShadow(rec *shadowRecord, snap wasteSnap, snapErr string, st *hostAdmission, p *selPlan, usable []selHost, livePass int, passByHost map[*selCand]map[string]int) {
 	if rec == nil {
 		return
 	}
 	defer func() { _ = recover() }()
+	rec.sh.Accounts = safePlacementShadowAccounts(p, passByHost)
 	rec.sh.WasteFirst = a.runWasteFirst(snap, snapErr, p, usable, st, livePass)
 	a.fleetEventWriter().EmitEvent(fleetevent.Event{Kind: "placement_shadow", Job: rec.job, RequestID: a.RequestID, Outcome: rec.outcome, Reason: rec.reason, Detail: rec.detail, Shadow: rec.sh})
+}
+
+func safePlacementShadowAccounts(p *selPlan, passByHost map[*selCand]map[string]int) (accounts []fleetevent.ShadowAccountReason) {
+	return recoverPlacementShadowAccounts(func() []fleetevent.ShadowAccountReason {
+		return placementShadowAccounts(p, passByHost)
+	})
+}
+
+func recoverPlacementShadowAccounts(build func() []fleetevent.ShadowAccountReason) (accounts []fleetevent.ShadowAccountReason) {
+	defer func() {
+		if recover() != nil {
+			accounts = nil
+		}
+	}()
+	return build()
+}
+
+type placementShadowAccount struct {
+	account fleetevent.ShadowAccountReason
+	reasons map[string]bool
+	hosts   map[string]bool
+}
+
+func placementShadowAccounts(p *selPlan, passByHost map[*selCand]map[string]int) []fleetevent.ShadowAccountReason {
+	if p == nil {
+		return nil
+	}
+	byKey := map[string]*placementShadowAccount{}
+	chosen := ""
+	if p.chosen != nil {
+		chosen = p.chosen.accountKey
+	}
+	chosenRank := 0
+	pass2Ran := false
+	if p.chosen != nil {
+		for _, trace := range p.hosts {
+			pass2Ran = pass2Ran || trace.pass == 2
+			if trace.outcome == "chosen" {
+				chosenRank = trace.rank
+			}
+		}
+	} else {
+		for _, trace := range p.hosts {
+			pass2Ran = pass2Ran || trace.pass == 2
+		}
+	}
+	for _, c := range p.cands {
+		if c == nil || c.accountKey != "" && c.accountKey == chosen {
+			continue
+		}
+		if c.accountKey == "" && (c.reason != "pool_cooling" || c.shadowRequestFiltered) {
+			continue
+		}
+		key := c.row.Pool + "\x00" + c.accountKey
+		entry := byKey[key]
+		if entry == nil {
+			entry = &placementShadowAccount{account: fleetevent.ShadowAccountReason{Pool: c.row.Pool, AccountKey: c.accountKey, Hosts: []string{}}, reasons: map[string]bool{}, hosts: map[string]bool{}}
+			byKey[key] = entry
+		}
+		for _, host := range c.holders {
+			if host.name != "" {
+				entry.hosts[host.name] = true
+			}
+		}
+		if c.reason != "" {
+			entry.reasons[c.reason] = true
+			continue
+		}
+		if c.accountKey == "" {
+			continue
+		}
+		seenHost := false
+		for hostName, pass := range passByHost[c] {
+			seenHost = true
+			if pass == 2 && !pass2Ran {
+				entry.reasons["second_pass"] = true
+				continue
+			}
+			var trace *hostTrace
+			for i := range p.hosts {
+				if p.hosts[i].host.name == hostName {
+					trace = &p.hosts[i]
+					break
+				}
+			}
+			if trace == nil {
+				entry.reasons["host_down"] = true
+				continue
+			}
+			down := strings.HasPrefix(trace.outcome, "host_unavailable:") || strings.HasPrefix(trace.outcome, "host_down:")
+			for _, attempt := range trace.tries {
+				if attempt.cand == c && attempt.result == "skipped" && strings.HasPrefix(attempt.reason, "host_unavailable:") {
+					down = true
+				}
+			}
+			if down {
+				entry.reasons["host_down"] = true
+				continue
+			}
+			if p.chosen != nil && trace.rank > chosenRank {
+				entry.reasons["host_not_reached"] = true
+			} else if p.chosen != nil && trace.host.name == p.chosen.host {
+				entry.reasons["below_choice"] = true
+			}
+		}
+		if !seenHost && len(c.holders) > 0 {
+			entry.reasons["host_down"] = true
+		}
+	}
+	keys := make([]string, 0, len(byKey))
+	for key := range byKey {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := byKey[keys[i]].account, byKey[keys[j]].account
+		if a.Pool != b.Pool {
+			return a.Pool < b.Pool
+		}
+		return a.AccountKey < b.AccountKey
+	})
+	if len(keys) > fleetevent.MaxCandidates {
+		keys = keys[:fleetevent.MaxCandidates]
+	}
+	out := make([]fleetevent.ShadowAccountReason, 0, len(keys))
+	for _, key := range keys {
+		entry := byKey[key]
+		for host := range entry.hosts {
+			entry.account.Hosts = append(entry.account.Hosts, host)
+		}
+		for reason := range entry.reasons {
+			entry.account.Reasons = append(entry.account.Reasons, reason)
+		}
+		sort.Strings(entry.account.Hosts)
+		sort.Strings(entry.account.Reasons)
+		if len(entry.account.Reasons) > 8 {
+			entry.account.Reasons = entry.account.Reasons[:8]
+		}
+		out = append(out, entry.account)
+	}
+	return out
 }

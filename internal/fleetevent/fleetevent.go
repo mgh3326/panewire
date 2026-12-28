@@ -64,6 +64,17 @@ type PlacementShadow struct {
 	// WasteFirst is the account arm (hk 3651). It is not a host order, so it
 	// sits beside Arms and never changes the event outcome.
 	WasteFirst *WasteFirst `json:"waste_first,omitempty"`
+	// Accounts records why unchosen account candidates were passed over.
+	Accounts []ShadowAccountReason `json:"accounts,omitempty"`
+}
+
+// ShadowAccountReason records distinct reasons an unchosen account was not
+// selected across its host rungs.
+type ShadowAccountReason struct {
+	AccountKey string   `json:"account_key"`
+	Pool       string   `json:"pool"`
+	Hosts      []string `json:"hosts"`
+	Reasons    []string `json:"reasons"`
 }
 
 // WasteFirst records which account a pool-first order would have spent, next
@@ -416,6 +427,12 @@ func (p *PlacementShadow) bounded() *PlacementShadow {
 	}
 	out := &PlacementShadow{Role: Code(p.Role), WorkClass: Code(p.WorkClass), Live: p.Live.bounded(), Arms: map[string]ShadowArm{}, LoadMeasure: Code(p.LoadMeasure), Truncated: p.Truncated}
 	out.WasteFirst = p.WasteFirst.bounded()
+	for i, account := range p.Accounts {
+		if i == MaxCandidates {
+			break
+		}
+		out.Accounts = append(out.Accounts, account.bounded())
+	}
 	out.Truncated = out.Truncated || len(p.Live.Order) > MaxCandidates || len(p.Inputs) > MaxCandidates || len(p.Arms) > MaxShadowArms
 	names := make([]string, 0, len(p.Arms))
 	for name := range p.Arms {
@@ -435,6 +452,30 @@ func (p *PlacementShadow) bounded() *PlacementShadow {
 		}
 		in.Host, in.MemorySrc = Code(in.Host), Code(in.MemorySrc)
 		out.Inputs = append(out.Inputs, in)
+	}
+	return out
+}
+
+func (a ShadowAccountReason) bounded() ShadowAccountReason {
+	out := ShadowAccountReason{
+		AccountKey: Bound(Redact(a.AccountKey), maxAccountKey),
+		Pool:       Code(a.Pool),
+		Hosts:      []string{},
+		Reasons:    []string{},
+	}
+	for i, host := range a.Hosts {
+		if i == MaxCandidates {
+			break
+		}
+		out.Hosts = append(out.Hosts, Code(host))
+	}
+	reasons := append([]string(nil), a.Reasons...)
+	sort.Strings(reasons)
+	for i, reason := range reasons {
+		if i == 8 {
+			break
+		}
+		out.Reasons = append(out.Reasons, Code(Redact(reason)))
 	}
 	return out
 }

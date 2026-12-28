@@ -460,6 +460,7 @@ func (sp *selPresence) admitHostFirst(ctx context.Context, s Spawn, p *selPlan, 
 	// take their share in that order.
 	p.policyBandSeats = nil
 	bands := make([][2][]*selCand, len(ranked))
+	passByHost := make(map[*selCand]map[string]int)
 	secondBand := false
 	for i, h := range ranked {
 		var present []*selCand
@@ -484,6 +485,10 @@ func (sp *selPresence) admitHostFirst(ctx context.Context, s Spawn, p *selPlan, 
 			if c.behindCredit || c.announced.over() && !p.policy.isFree(c.row) {
 				band, secondBand = 1, true
 			}
+			if passByHost[c] == nil {
+				passByHost[c] = make(map[string]int)
+			}
+			passByHost[c][h.name] = band + 1
 			bands[i][band] = append(bands[i][band], c)
 			if band == 0 {
 				wb.add(c, h.name)
@@ -508,7 +513,7 @@ func (sp *selPresence) admitHostFirst(ctx context.Context, s Spawn, p *selPlan, 
 		}
 	}
 	snap, snapErr := wb.done(usable)
-	sp.a.finishPlacementShadow(shadow, snap, snapErr, st, p, usable, livePass)
+	sp.a.finishPlacementShadow(shadow, snap, snapErr, st, p, usable, livePass, passByHost)
 	for _, h := range sp.hosts {
 		if h.fit != "" {
 			p.hosts = append(p.hosts, hostTrace{host: h, missing: missingCaps(h.cfg, p.req.tags, h.probeFailed), outcome: h.fit})

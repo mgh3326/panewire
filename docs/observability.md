@@ -36,9 +36,14 @@ never logged. The completion receipts `done` writes are in
 A `placement_shadow` line carries `job`, `request_id` when known, and a `shadow`
 object: `role`, `work_class`, `live` (the live order), `arms` (a map of arm name
 to `outcome`, `first`, `order` and `shadow_error`), `inputs` (one row of
-readings per host) and `load_measure`. Orders and inputs are cut at 16 hosts
-(`truncated`). It carries numbers and host ids only. Loki labels stay `kind` and
-`outcome`; read the arms with `| json`.
+readings per host), `load_measure`, and optional `accounts`. `accounts` has one
+row for each unchosen account candidate, with its account key, pool, holder
+hosts, and sorted distinct reasons across its rungs. A pool-wide hold with no
+resolved account has an empty account key. Request-filtered rungs are omitted.
+The list is sorted by pool and account key and capped at 16 rows; each row has
+at most eight reasons. Orders and inputs are cut at 16 hosts (`truncated`).
+Loki labels stay `kind` and `outcome`; read the arms and account reasons with
+`| json`.
 
 ## Grafana에서 차트로 보는 kind
 

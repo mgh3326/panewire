@@ -380,6 +380,10 @@ type selCand struct {
 	announced   *AnnouncedResetRef
 	stale       bool
 	ignoreGrade bool
+	// shadowRequestFiltered marks a pool hold that masked a request-level
+	// static refusal. The shadow must omit that rung like any other request
+	// filter even though cooling supplied its live refusal reason.
+	shadowRequestFiltered bool
 	// headroom is the candidate's fit against the job's expected hours (the
 	// headroom key, select_headroom.go); nil when the job has no expected time.
 	headroom *headroomFit
@@ -1207,6 +1211,7 @@ func (a *App) selectFor(ctx context.Context, s Spawn, req selReq) (*selPlan, err
 			}
 		}
 		c.reason, c.seatName, c.seat = reason, seatName, seat
+		c.shadowRequestFiltered = reason == "pool_cooling" && probeReason != ""
 		c.sameFamily = seat != nil && req.ranksFamily() && req.authorFamily != "" && seat.Family == req.authorFamily
 		if reason == "" {
 			// Checked after the seat rules so a candidate those rules

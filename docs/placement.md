@@ -903,6 +903,20 @@ spent instead, next to the live choice. Live placement is unchanged.
 - **Failure.** A panic in the arm, or a failed snapshot, is `shadow_error` with
   the reason; the spawn goes on on the live choice.
 
+The `shadow.accounts` array records why each unchosen account candidate was
+passed over. Each row has `account_key`, `pool`, `hosts` (the hosts that hold
+the account), and sorted, distinct `reasons` across its rungs. A rung's own
+selection reason is kept when present; otherwise the reason is `second_pass`,
+`below_choice`, `host_not_reached` or `host_down`. Request-filtered rungs do
+not create entries. A pool-wide hold with no resolved account has an empty
+`account_key`. Rows sort by pool and account key, with at most 16 rows and
+eight reasons per row. The field is omitted when no account was passed over.
+Building it is best effort and cannot affect the live choice.
+
+```json
+"accounts":[{"account_key":"<account-key>","pool":"<pool>","hosts":["<host>"],"reasons":["pool_cooling"]}]
+```
+
 `waste_first` carries:
 
 - `outcome`: `agree` (the same account as live), `differs` (another account),
