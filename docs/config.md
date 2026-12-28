@@ -1637,7 +1637,8 @@ daily or longer windows reset early with their used share as projection.
 A pool over the line also waits for the second pass of the host walk
 ([placement.md](placement.md)): on every host, with or without credit, it is
 tried only when the first pass admitted nothing anywhere, together with the
-pools paced behind credit, so it takes the work when no first-pass pool can.
+pools paced behind credit, so it takes the work when no first-pass pool can. A
+free rung of the pool draws on no paid window and stays in the first pass.
 This rule only orders work. It never refuses or delays it, and running jobs
 keep using the pool. Sub-daily windows and admission still use the measured
 readings. A pool at its admission cutoff ranks last and a spent window still

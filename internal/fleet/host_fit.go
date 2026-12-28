@@ -427,8 +427,8 @@ func capsGap(hosts []selHost, required []string) string {
 // whose present candidates are all refused is skipped, not fatal.
 //
 // Two kinds of candidate wait for a fleet-wide second band: a subscription pool
-// paced behind credit, and a pool over its line under a standing announced
-// reset (hk 11294). Pass 1 walks the ranked hosts with every other candidate,
+// paced behind credit, and a paid rung of a pool over its line under a standing
+// announced reset (hk 11294). Pass 1 walks the ranked hosts with every other candidate,
 // credit included; pass 2 walks the same hosts with those, only when pass 1
 // chose nothing, so they are never refused or delayed. The comparator orders
 // rungs inside a host in each pass. A pool is paced behind credit
@@ -478,9 +478,10 @@ func (sp *selPresence) admitHostFirst(ctx context.Context, s Spawn, p *selPlan, 
 			}
 		}
 		for _, c := range present {
-			// Credit is a free-band candidate and walks in pass 1.
+			// Credit is a free-band candidate and walks in pass 1. So does a
+			// free rung under an over-line entry: it draws on no paid window.
 			band := 0
-			if c.behindCredit || c.announced.over() {
+			if c.behindCredit || c.announced.over() && !p.policy.isFree(c.row) {
 				band, secondBand = 1, true
 			}
 			bands[i][band] = append(bands[i][band], c)
