@@ -3,6 +3,7 @@ package fleet
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -160,6 +161,57 @@ func TestHostFirstAnnouncedOverLineTakesTheWorkNobodyElseCan_T11294(t *testing.T
 			}
 			if w.Outcome != shadowNoChoice || w.Choice != nil || w.LeftUnspent != nil {
 				t.Fatalf("waste_first must not name the over-line account: %+v", w)
+			}
+		})
+	}
+}
+
+// A free rung draws on no paid window, so its pool's line does not make it
+// wait; the pool's paid rung still does.
+func TestHostFirstAnnouncedOverLineFreeRungStaysInPassOne_T11294(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		freeRefused   bool
+		profile, host string
+	}{
+		{"the free rung is admitted", false, "devin-swe2-medium", "mac-b"},
+		{"the free rung is refused", true, "codex-luna", "cloud-small"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAnnFixture(t, []string{"devin", "codex"}, map[string][]annBucket{"devin": {{"7d", 75, hoursD(156)}}, "codex": {{"7d", 10, hoursD(30)}}})
+			free := CatalogRow{Profile: "devin-swe2-medium", Effort: "medium", Grade: "A", Pool: "devin", Gate: "default", ModelID: "swe-2-medium"}
+			f.q.CatalogRows = append(f.q.CatalogRows, free)
+			src := f.a.Source.(annSource)
+			src.hosts = []HostView{{Name: "mac-b", Connected: true, LoadRatio: ptrF(0.1)}, {Name: "cloud-small", Connected: true, LoadRatio: ptrF(0.5)}}
+			src.presence = []PresenceRecord{{HostID: "mac-b", AccountKey: f.keys["devin"], LastSeen: f.now}, {HostID: "cloud-small", AccountKey: f.keys["codex"], LastSeen: f.now}}
+			f.a.Config.Hosts = map[string]map[string]any{"mac-b": {"tags": []any{"macos"}}, "cloud-small": {"tags": []any{"linux"}}}
+			f.a.Config.HostOrder = []string{"mac-b", "cloud-small"}
+			f.a.Config.Local["spawn"] = false
+			e := f.entry("devin", 10*time.Hour, annBucket{"7d", 0, hoursD(156)})
+			e.SetAt = e.At.Add(-20 * time.Hour)
+			f.setDoc(t, e)
+			// The free rung is admitted on its free bucket, whatever the paid
+			// window projects to.
+			gate := f.q.GateDo
+			f.q.GateDo = func(r QuotaRequest) (string, error) {
+				if r.Profile != free.Profile {
+					return gate(r)
+				}
+				if tc.freeRefused {
+					return "", fail(3, "quota exhausted")
+				}
+				receipt, _ := json.Marshal(map[string]any{"schema": "scopefuel.gate.v1", "provider_id": "devin", "account_key": r.AccountKey, "profile": free.Profile, "ok": true, "exit_code": 0, "gate_basis": freeBasisPrefix + free.ModelID})
+				return string(receipt), nil
+			}
+			sel := f.selectNow(t)
+			if sel.chosen.row.Profile != tc.profile || sel.chosen.host != tc.host {
+				t.Fatalf("chosen %s on %s, want %s on %s", sel.chosen.row.Profile, sel.chosen.host, tc.profile, tc.host)
+			}
+			if got := hostPasses(sel); !slices.Equal(got, []string{"mac-b/1", "cloud-small/1"}) {
+				t.Fatalf("host rows %v", got)
+			}
+			if got := outcomeOf(t, sel, "devin-swe2"); got != "below_choice" {
+				t.Fatalf("paid over-line rung = %q, want below_choice", got)
 			}
 		})
 	}

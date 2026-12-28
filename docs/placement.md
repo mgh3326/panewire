@@ -81,7 +81,8 @@ kinds: a subscription pool paced behind credit (a subscription on pace to use up
 its window, on a host that also holds credit worth spending), and a pool over
 its line under a standing announced reset (`pace` `over`,
 [config.md](config.md#announced-quota-reset); on every host, with or without
-credit). Pass 2 walks the same hosts again with those candidates, in the order
+credit; a free rung of that pool draws on no paid window and stays in pass 1).
+Pass 2 walks the same hosts again with those candidates, in the order
 the pool order gives them on each host, and runs only when pass 1 admitted
 nothing on any host, so it orders work and never refuses or delays it. A pin that
 leaves one candidate pool is therefore still served. Credit is a pass-1 candidate
@@ -885,7 +886,7 @@ spent instead, next to the live choice. Live placement is unchanged.
   (`sortSelCands`: waste-risk pools first, then band, the headroom fit for a known job length (`plan --expected`, config.md), grade, urgency, quota room, a reviewer's or consult's other family before its own (config.md, `family_rule`) and the
   rest), the same comparison the live path uses. **Pass 2 is not modelled.**
   Pass 2 is the band of paced and over-line pools the live walk tries only when
-  pass 1 chose nothing, so this arm never names an over-line account. A live
+  pass 1 chose nothing, so this arm never names a paid rung over its line. A live
   choice that came from pass 2 is recorded with `pass: 2`.
 - **Usable hosts.** The ranked hosts the walk could still use. A host the walk
   found unreachable, or that reported no eligible host, is left out.
