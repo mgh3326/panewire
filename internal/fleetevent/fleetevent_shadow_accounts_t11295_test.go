@@ -3,8 +3,11 @@ package fleetevent
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPlacementShadowAccountsBoundsAndOmissionT11295(t *testing.T) {
@@ -29,5 +32,23 @@ func TestPlacementShadowAccountsBoundsAndOmissionT11295(t *testing.T) {
 	line, err := json.Marshal((&PlacementShadow{}).bounded())
 	if err != nil || strings.Contains(string(line), `"accounts"`) {
 		t.Fatalf("empty accounts field: %s (%v)", line, err)
+	}
+}
+
+func TestPlacementShadowAccountsRedactsReasonT11295(t *testing.T) {
+	const reason = "role_restricted: password=examplevalue"
+	dir := t.TempDir()
+	w := New(dir, "panewire", func() time.Time { return time.Unix(0, 0) })
+	if !w.EmitEvent(Event{Kind: "placement_shadow", Shadow: &PlacementShadow{Accounts: []ShadowAccountReason{{
+		AccountKey: "account", Pool: "pool", Hosts: []string{"host"}, Reasons: []string{reason},
+	}}}}) {
+		t.Fatal("event was not written")
+	}
+	line, err := os.ReadFile(filepath.Join(dir, "events", FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(line), "examplevalue") || !strings.Contains(string(line), "redacted") {
+		t.Fatalf("account reason was not safely redacted: %s", line)
 	}
 }

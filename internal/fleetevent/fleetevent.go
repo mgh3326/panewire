@@ -475,7 +475,7 @@ func (a ShadowAccountReason) bounded() ShadowAccountReason {
 		if i == 8 {
 			break
 		}
-		out.Reasons = append(out.Reasons, Code(reason))
+		out.Reasons = append(out.Reasons, Code(Redact(reason)))
 	}
 	return out
 }
