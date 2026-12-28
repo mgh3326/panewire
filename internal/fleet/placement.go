@@ -1829,6 +1829,10 @@ func (a *App) placeAuto(ctx context.Context, s Spawn, brief string) (bool, map[s
 			// target that was tried keeps what its attempt proved.
 			if c.outcome == "" {
 				c.outcome = "disconnected"
+				// The hub's Parks hook judges the last emitted records, before
+				// the completed one: emit the mark, or a parked pass reports a
+				// terminal refusal.
+				a.emitPlacementTrace(s, "")
 			}
 			p.wake["error"] = wakeErr.Error()
 			lastNote = wakeErr.Error()
