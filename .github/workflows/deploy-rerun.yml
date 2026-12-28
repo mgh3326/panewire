@@ -45,7 +45,7 @@ jobs:
           if [ -s "$dir/jobs.json" ]; then
             jq -r '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | [.id, ((.check_run_url // "") | split("/") | last)] | @tsv' "$dir/jobs.json" |
               while IFS=$'\t' read -r job_id check_id; do
-                gh api "repos/$REPO/actions/jobs/$job_id/logs" > "$dir/logs/$job_id.txt" 2>/dev/null || rm -f "$dir/logs/$job_id.txt"
+                gh api "repos/$REPO/actions/jobs/$job_id/logs" --allow-escape-sequences > "$dir/logs/$job_id.txt" 2>/dev/null || rm -f "$dir/logs/$job_id.txt"
                 if [ -n "$check_id" ]; then
                   gh api "repos/$REPO/check-runs/$check_id/annotations" > "$dir/annotations/$job_id.json" 2>/dev/null || rm -f "$dir/annotations/$job_id.json"
                 fi

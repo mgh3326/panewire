@@ -601,7 +601,7 @@ func checkDeployRerunWorkflow(raw []byte) error {
 	if rerun.If != deployRerunIf {
 		return fmt.Errorf("deploy-rerun must rerun only a failed or cancelled Deploy run, got %q", rerun.If)
 	}
-	var checkout, decide, rerunStep bool
+	var checkout, decide, rerunStep, logCapture bool
 	for _, step := range rerun.Steps {
 		if strings.Contains(step.Run, "${{") {
 			return fmt.Errorf("a run line takes a value from the event or context: %q", step.Run)
@@ -615,6 +615,12 @@ func checkDeployRerunWorkflow(raw []byte) error {
 		if strings.Contains(step.Run, "scripts/deploy-rerun-decide.sh") {
 			decide = true
 		}
+		if strings.Contains(step.Run, `actions/jobs/$job_id/logs`) {
+			logCapture = true
+			if !strings.Contains(step.Run, "--allow-escape-sequences") {
+				return errors.New("deploy-rerun must allow escaped bytes while saving job logs")
+			}
+		}
 		if strings.Contains(step.Run, "gh run rerun") {
 			rerunStep = true
 			if !strings.Contains(step.Run, "--failed") {
@@ -625,8 +631,8 @@ func checkDeployRerunWorkflow(raw []byte) error {
 			}
 		}
 	}
-	if !checkout || !decide || !rerunStep {
-		return errors.New("deploy-rerun must check out, decide, then rerun")
+	if !checkout || !decide || !rerunStep || !logCapture {
+		return errors.New("deploy-rerun must check out, save logs, decide, then rerun")
 	}
 	var warning bool
 	for _, step := range rerun.Steps {
@@ -683,6 +689,7 @@ func TestDeployRerunWorkflowMutantsFail(t *testing.T) {
 		{"cancelled run dropped", " || github.event.workflow_run.conclusion == 'cancelled'", ""},
 		{"any conclusion admitted", "github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled'", "github.event.workflow_run.conclusion != 'skipped'"},
 		{"rerun without the decision", "steps.decide.outputs.rerun == 'yes'", "always()"},
+		{"log capture rejects escaped bytes", "--allow-escape-sequences", ""},
 	} {
 		mutant := strings.Replace(raw, tc.old, tc.new, 1)
 		if mutant == raw {
