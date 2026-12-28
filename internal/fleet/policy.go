@@ -60,6 +60,13 @@ func (s Seat) gateName() string {
 	return s.Canon
 }
 
+// closesGate reports whether the launch check refuses a rung of this gate for
+// the seat without --allow-escalation or a family_effort opt-in: a seat with
+// its own gate name on any non-default gate, or an agy escalation rung.
+func (s Seat) closesGate(gate string) bool {
+	return gate != defaultGate && (s.Gate != "" || s.Kind == "agy" && gate == escalationGate)
+}
+
 // needsEffort reports whether the seat's launcher has to be told an effort.
 // An empty catalog effort is the profile's default rung; only launchers that
 // pass the effort to the harness refuse it. devin, opencode and agy launch by

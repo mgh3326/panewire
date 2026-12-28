@@ -2019,6 +2019,13 @@ Change a list only on a recorded operator decision. The usual routing cache
 includes these entries. Each seat must be a unique `profile@effort` with a
 canonical catalog profile and a known effort. Invalid names, malformed or
 repeated seats and unknown `on_unavailable` values invalidate the document.
+`on_unavailable` is `wait`, `grade` or the name of another entry of `work`.
+`wait` and `grade` are always those two words, so no entry may be named either.
+A named entry must exist, have at least one seat and have an `on_unavailable`
+that is empty, `wait` or `grade`: one hop, with no chain or self reference.
+A binary that predates named entries rejects a document whose `on_unavailable`
+names one, so enter such a value only after every host runs a version that
+accepts it.
 Selection checks profiles against the seat policy and permits one seat per
 harness (`Kind`). An unknown profile, launch alias or repeated harness
 discards the whole list with a warning and `work_seats_invalid`. Missing,
@@ -2026,16 +2033,25 @@ empty and discarded lists use ordinary grade selection.
 
 A valid nonempty list filters catalog rows after role and grade checks and
 before gate and effort checks (`not_work_seat`). Task grade stays a floor.
-Host order, readiness, gates, effort, quota, cooling, caps and admission
-cutoffs still apply. Within a host, tier, waste risk, credit pacing, headroom
+While a list is active, a listed rung whose catalog gate is `escalation` passes
+the gate check without `--allow-escalation`; a seat with its own gate name or
+of kind `agy` stays `gate_class`, because the launch check refuses it, and
+`consult_only` and unknown gates stay closed.
+Host order, readiness, the other gates, effort, quota, cooling, caps and
+admission cutoffs still apply. Within a host, tier, waste risk, credit pacing, headroom
 and quota room decide among seats regardless of their grades or list order.
 
 If no listed seat is admitted, `wait` (the default) returns the normal
 selection refusal and exit code. `grade` retries once using ordinary grade
-selection. A pending quota refresh waits under either setting. The selection
-record's `work` object and the plan's work line show the name, seats, policy
-and whether the list was used. The record adds `fallback: true` on a grade
-retry.
+selection, where an escalation rung is closed again. An entry name runs
+selection once more with that entry's seats and the same request, exclusions
+included, and then follows that entry's own `wait` or `grade`. If the named
+entry's seats are discarded, the first list's refusal stands as with `wait`,
+with `work_seats_invalid`. A pending quota refresh waits under every setting.
+The selection record's `work` object and the plan's work line show the name,
+seats, policy and whether the list was used. When a named entry gave the seats,
+they add `next` with its name, and the seats and policy shown are that entry's.
+The record adds `fallback: true` on a grade retry.
 
 ### Role names
 

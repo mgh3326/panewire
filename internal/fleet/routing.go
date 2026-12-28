@@ -158,7 +158,7 @@ func (p RoutingPolicy) validate() error {
 		return fmt.Errorf("routing policy has no roles")
 	}
 	for name, rule := range p.Work {
-		if err := rule.validate(name); err != nil {
+		if err := rule.validate(name, p.Work); err != nil {
 			return err
 		}
 	}
