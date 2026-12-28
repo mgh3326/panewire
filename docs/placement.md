@@ -76,18 +76,24 @@ per hour. A configured total supplies a dollar source for an entry with only a
 percentage. Plan output records `state=stale` and `stale_since` for aged dollar
 balances.
 
-Selection walks the ranked hosts twice. Pass 1 tries every candidate except a
-subscription pool paced behind credit (a subscription on pace to use up its
-window, on a host that also holds credit worth spending). Pass 2 walks the same
-hosts again with those candidates and runs only when pass 1 admitted nothing on
-any host. Credit is a pass-1 candidate with the free band. The first admitted host,
+Selection walks the ranked hosts twice. Pass 1 tries every candidate except two
+kinds: a subscription pool paced behind credit (a subscription on pace to use up
+its window, on a host that also holds credit worth spending), and a pool over
+its line under a standing announced reset (`pace` `over`,
+[config.md](config.md#announced-quota-reset); on every host, with or without
+credit). Pass 2 walks the same hosts again with those candidates, in the order
+the pool order gives them on each host, and runs only when pass 1 admitted
+nothing on any host, so it orders work and never refuses or delays it. A pin that
+leaves one candidate pool is therefore still served. Credit is a pass-1 candidate
+with the free band. The first admitted host,
 rung, and account wins. A host whose accounts are exhausted or unknown is
 skipped. A credit candidate left unchosen because pass 1 admitted another
 account records `below_choice`. A pool is paced behind credit only when that credit is present on its own host
 (T2997): credit on another host never demotes a paced pool. A paced pool on a
 higher-ranked host is therefore chosen in pass 1 even when the only credit is
 on a later host. Pass 1 is also host-first: a higher-ranked host's paced pool
-is admitted before a later host's ranked rung is reached.
+is admitted before a later host's ranked rung is reached, unless that pool is
+over an announced reset's line.
 
 Measured quota exhaustion is cached by account for the decision. Several
 hosts holding one account share one quota and do not repeat its exhausted
@@ -97,10 +103,12 @@ Explicit `-m PROFILE`, `--host`, and hub-directed spawns keep their existing
 placement and admission paths.
 
 The `job.placement` event's `selection` object and `plan --json` include
-`host_order` and each host's `rank`, `pass` (1, or 2 for a subscription pool
-paced behind credit), `tried` rungs, and `admission_outcome`. `plan --json`
+`host_order` and each host's `rank`, `pass` (1, or 2 for a pool paced behind
+credit or over its announced-reset line), `tried` rungs, and
+`admission_outcome`. `plan --json`
 lists a host once per pass that tried it; pass 2 rows exist only for hosts that
-hold a paced candidate. The `job.placement` selection and the placement record list each
+hold a pass 2 candidate. A host whose only candidates wait for pass 2 reads
+`no_candidate_present` in its pass 1 row. The `job.placement` selection and the placement record list each
 host once, keeping the pass 2 row (the record keeps pass 1 when it tried
 something).
 An attempt records `admitted`, `quota_exhausted`, `quota_unknown`, or `no_rung`.
@@ -876,8 +884,9 @@ spent instead, next to the live choice. Live placement is unchanged.
   flag (T2997), not the selection-wide one. They are sorted by the live comparator
   (`sortSelCands`: waste-risk pools first, then band, the headroom fit for a known job length (`plan --expected`, config.md), grade, urgency, quota room, a reviewer's or consult's other family before its own (config.md, `family_rule`) and the
   rest), the same comparison the live path uses. **Pass 2 is not modelled.**
-  Pass 2 is the paced-pool band the live walk tries only when pass 1 chose
-  nothing. A live choice that came from pass 2 is recorded with `pass: 2`.
+  Pass 2 is the band of paced and over-line pools the live walk tries only when
+  pass 1 chose nothing, so this arm never names an over-line account. A live
+  choice that came from pass 2 is recorded with `pass: 2`.
 - **Usable hosts.** The ranked hosts the walk could still use. A host the walk
   found unreachable, or that reported no eligible host, is left out.
 - **Quota state.** Read from the readings the live run already holds; the arm

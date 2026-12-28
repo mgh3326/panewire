@@ -304,7 +304,7 @@ type hostTrace struct {
 	host  selHost
 	rank  int
 	// pass is the band the row belongs to: 1 for the ranked candidates, 2 for
-	// the credit band tried only when pass 1 chose nothing.
+	// the waiting band tried only when pass 1 chose nothing.
 	pass    int
 	missing []string
 	tries   []hostTry
@@ -426,13 +426,14 @@ func capsGap(hosts []selHost, required []string) string {
 // host for the candidate, and an unreachable host is skipped for the rest. A host
 // whose present candidates are all refused is skipped, not fatal.
 //
-// Credit is a fleet-wide last band. Pass 1 walks the ranked hosts with every
-// candidate except plain credit and the pools ranked behind credit; pass 2
-// walks the same hosts with those, only when pass 1 chose nothing. Quota
-// policy, including expiring credit, still orders rungs inside a host in each
-// pass: expiring credit is waste-risk, so it stays in pass 1. A pool is paced
-// behind credit (behindCredit) only by credit present on its own host (T2997);
-// credit on another host is only the pass 2 last band and never demotes it.
+// Two kinds of candidate wait for a fleet-wide second band: a subscription pool
+// paced behind credit, and a pool over its line under a standing announced
+// reset (hk 11294). Pass 1 walks the ranked hosts with every other candidate,
+// credit included; pass 2 walks the same hosts with those, only when pass 1
+// chose nothing, so they are never refused or delayed. The comparator orders
+// rungs inside a host in each pass. A pool is paced behind credit
+// (behindCredit) only by credit present on its own host (T2997); the announced
+// line holds on every host, with or without credit.
 // See docs/placement.md for the selection order and trace fields.
 func (sp *selPresence) admitHostFirst(ctx context.Context, s Spawn, p *selPlan, pending []*selCand) {
 	ranked := rankSelectionHosts(sp.hosts)
@@ -459,7 +460,7 @@ func (sp *selPresence) admitHostFirst(ctx context.Context, s Spawn, p *selPlan, 
 	// take their share in that order.
 	p.policyBandSeats = nil
 	bands := make([][2][]*selCand, len(ranked))
-	pacedBand := false
+	secondBand := false
 	for i, h := range ranked {
 		var present []*selCand
 		for _, c := range pending {
@@ -477,11 +478,10 @@ func (sp *selPresence) admitHostFirst(ctx context.Context, s Spawn, p *selPlan, 
 			}
 		}
 		for _, c := range present {
-			// Credit is a free-band candidate and walks in pass 1. Only a
-			// subscription pool paced behind credit waits for pass 2.
+			// Credit is a free-band candidate and walks in pass 1.
 			band := 0
-			if c.behindCredit {
-				band, pacedBand = 1, true
+			if c.behindCredit || c.announced.over() {
+				band, secondBand = 1, true
 			}
 			bands[i][band] = append(bands[i][band], c)
 			if band == 0 {
@@ -492,7 +492,7 @@ func (sp *selPresence) admitHostFirst(ctx context.Context, s Spawn, p *selPlan, 
 	st := &hostAdmission{refusedOn: map[*selCand]string{}, exhausted: map[string]hostTry{}, down: map[string]string{}, failedOn: map[*selCand]map[string]bool{}}
 	sp.admitPass(ctx, s, p, pending, ranked, st, 1, func(i int) []*selCand { return bands[i][0] })
 	livePass := 1
-	if p.chosen == nil && pacedBand {
+	if p.chosen == nil && secondBand {
 		sp.admitPass(ctx, s, p, pending, ranked, st, 2, func(i int) []*selCand { return bands[i][1] })
 		if p.chosen != nil {
 			livePass = 2
@@ -546,7 +546,7 @@ func (sp *selPresence) admitPass(ctx context.Context, s Spawn, p *selPlan, pendi
 		present := cands(i)
 		if pass > 1 && len(present) == 0 {
 			// Pass 1 already traced this host's readiness; a host with no
-			// credit-band candidate has nothing to add.
+			// pass 2 candidate has nothing to add.
 			continue
 		}
 		t := hostTrace{host: h, rank: i + 1, pass: pass, missing: missingCaps(h.cfg, p.req.tags, h.probeFailed)}
