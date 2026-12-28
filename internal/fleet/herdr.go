@@ -1088,6 +1088,12 @@ func (a *App) confirmBrief(ctx context.Context, kind, pane, brief, initial strin
 				return confirmed, nil
 			}
 		}
+		// hk 11229: a Devin pane whose first prompt met the free limit is idle
+		// again, with the brief as its last turn above the limit banner. It
+		// landed; nothing more is typed here, and the stop is handled later.
+		if !residue && devinBriefLanded(kind, status, visible, initial, brief, a.Now()) {
+			return confirmed, nil
+		}
 		// hk 6483: the brief in a readable composer while the agent reports
 		// working never gets the idle retry, and the pane is left holding it at
 		// rc 76. One Return submits it. A blocked pane keeps today's refusal: it

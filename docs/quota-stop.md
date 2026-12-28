@@ -57,6 +57,8 @@ A reviewer waits once per job: a second stop after the resume is a `resume_limit
 
 panewire owns every stop of a launched pane on a provider limit (a quota window, the free-model rate limit, a request rate limit) from spawn to result. It detects the stop, applies `policy/quota-stop`, places the successor on a pool other than the one that stopped, keeps the limited rung out of new placements until the reset (hk 5562, above) and returns the successor's result to the requester under the job the requester knows. The requester is told only when no model can take the work (decisions 433 to 435). A pane before any built-up work (its first prompt, a reviewer) is handed over at once, except a reviewer whose reset is short, which is resumed once after its watcher adopted the wait (hk 5355, hk 5749). An implementer waits for a short reset and is otherwise handed over, as "Implementer" says. A consult is not carried on here: its seat is a pinned profile chosen by the consult ladder, and the manager and the watcher leave a consult label alone.
 
+A free-model limit on a Devin pane's first prompt lands the spawn (hk 11229): the limit answers the brief at once, so the pane is idle again with the brief as its last turn above the limit banner, and `confirmBrief` takes that as the landing with no Return sent. The stop is then handled here like any other, and the first-prompt rule above hands the pane over at once.
+
 | State | Event | Next state | Record written |
 |---|---|---|---|
 | running | the pane is idle on a provider-limit screen; an implementer's decision is wait (a short reset), or a reviewer's once its watcher adopted the wait ("Reviewer on a short reset") | held | hk note `quota-stop/<hash>`; the hub's placement hold |
