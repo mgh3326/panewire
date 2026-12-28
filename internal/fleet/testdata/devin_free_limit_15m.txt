@@ -1,0 +1,25 @@
+job-00-0123456789abcdef-checkout % echo panewire-ready-bf6279de1b941dd31aa164ba
+panewire-ready-bf6279de1b941dd31aa164ba
+job-00-0123456789abcdef-checkout % devin --model swe-2-1-medium --permission-mode dangerous --respect-workspace-trust f
+alse
+
+⠀⣴⣾⣶⡄⠀⠀⠀⠀
+⠀⠛⠿⠟⠻⣶⣾⣶⡄  Devin CLI
+⠀⣤⣶⣦⣴⠿⢿⠿⠃  v3000.18.13
+⠀⠻⢿⠿⠃⠀⠀⠀⠀
+
+ Pro · 8% remaining (resets in 5d 9h)
+
+┃ Your brief is the file /Users/owner/work/scratch-box/jobs/job-00-0123456789abcdef/brief-delivered.md (7615     07:34
+┃ bytes, sha256 d8ef63884e2e). Read the whole file now, then follow it exactly; it is your only instruction.
+
+ ▲ Free limit reached
+   Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will
+   reset in 15 minutes (at 22:51 UTC).
+
+ ⏺ ~/work/job-00-0123456789abcdef-checkout
+──────────────────────────────────────────────────────────────────────────── Read and follow the delivered project b… ─
+❭ Ask Devin to build features, fix bugs, or work on your code
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+SWE-2.1 Medium · bypass                                                 Type @ to mention files and add them as context
+
