@@ -30,9 +30,10 @@ const (
 	fleetStateKindPublisher = "publisher"
 	// fleetStateKindHold is a placement-only hold on a pool band (hk 5562) or on
 	// one account of a pool (hk 11292): the node saw a provider-limit stop and
-	// asks the hub to keep new placements off it until the stop's reset. It sets the hub's pool cooling and nothing
-	// else: no reading is stored and no exhausted-pool sweep runs, so a hold
-	// can never close or hand over a job (docs/quota-stop.md).
+	// asks the hub to keep new placements off it until the stop's reset. It sets
+	// the hub's pool cooling and nothing else: no reading is stored and no
+	// exhausted-pool sweep runs, so a hold can never close or hand over a job
+	// (docs/quota-stop.md).
 	fleetStateKindHold = "hold"
 
 	fleetStateQuotaKeysPerHost = 64
@@ -176,8 +177,9 @@ type FleetStatePublish struct {
 }
 
 // FleetStateHold is the value of a hold: the pool band or account key (the
-// publish's key) stays out of new placements until Until. A zero Until is a stop whose reset could not
-// be read; the hub holds it for its default cooling window.
+// publish's key) stays out of new placements until Until. A zero Until is a
+// stop whose reset could not be read; the hub holds it for its default cooling
+// window.
 type FleetStateHold struct {
 	Until time.Time `json:"until,omitzero"`
 }
