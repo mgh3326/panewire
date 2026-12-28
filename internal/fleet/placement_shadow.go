@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -814,6 +815,135 @@ func (a *App) finishPlacementShadow(rec *shadowRecord, snap wasteSnap, snapErr s
 		return
 	}
 	defer func() { _ = recover() }()
+	rec.sh.Accounts = safePlacementShadowAccounts(p)
 	rec.sh.WasteFirst = a.runWasteFirst(snap, snapErr, p, usable, st, livePass)
 	a.fleetEventWriter().EmitEvent(fleetevent.Event{Kind: "placement_shadow", Job: rec.job, RequestID: a.RequestID, Outcome: rec.outcome, Reason: rec.reason, Detail: rec.detail, Shadow: rec.sh})
+}
+
+func safePlacementShadowAccounts(p *selPlan) (accounts []fleetevent.ShadowAccountReason) {
+	return recoverPlacementShadowAccounts(func() []fleetevent.ShadowAccountReason {
+		return placementShadowAccounts(p)
+	})
+}
+
+func recoverPlacementShadowAccounts(build func() []fleetevent.ShadowAccountReason) (accounts []fleetevent.ShadowAccountReason) {
+	defer func() {
+		if recover() != nil {
+			accounts = nil
+		}
+	}()
+	return build()
+}
+
+type placementShadowAccount struct {
+	account fleetevent.ShadowAccountReason
+	reasons map[string]bool
+	hosts   map[string]bool
+}
+
+func placementShadowAccounts(p *selPlan) []fleetevent.ShadowAccountReason {
+	if p == nil {
+		return nil
+	}
+	byKey := map[string]*placementShadowAccount{}
+	chosen := ""
+	if p.chosen != nil {
+		chosen = p.chosen.accountKey
+	}
+	chosenRank := 0
+	pass2Ran := false
+	if p.chosen != nil {
+		for _, trace := range p.hosts {
+			pass2Ran = pass2Ran || trace.pass == 2
+			if trace.outcome == "chosen" {
+				chosenRank = trace.rank
+			}
+		}
+	} else {
+		for _, trace := range p.hosts {
+			pass2Ran = pass2Ran || trace.pass == 2
+		}
+	}
+	for _, c := range p.cands {
+		if c == nil || c.accountKey != "" && c.accountKey == chosen {
+			continue
+		}
+		if c.accountKey == "" && c.reason != "pool_cooling" {
+			continue
+		}
+		key := c.row.Pool + "\x00" + c.accountKey
+		entry := byKey[key]
+		if entry == nil {
+			entry = &placementShadowAccount{account: fleetevent.ShadowAccountReason{Pool: c.row.Pool, AccountKey: c.accountKey, Hosts: []string{}}, reasons: map[string]bool{}, hosts: map[string]bool{}}
+			byKey[key] = entry
+		}
+		for _, host := range c.holders {
+			if host.name != "" {
+				entry.hosts[host.name] = true
+			}
+		}
+		if c.reason != "" {
+			entry.reasons[c.reason] = true
+			continue
+		}
+		if c.accountKey == "" {
+			continue
+		}
+		secondPass := c.behindCredit || c.announced != nil && c.announced.over() && !p.policy.isFree(c.row)
+		if secondPass && !pass2Ran {
+			entry.reasons["second_pass"] = true
+			continue
+		}
+		seenHost, allDown := false, true
+		for _, trace := range p.hosts {
+			if !slices.ContainsFunc(c.hosts, func(host selHost) bool { return host.name == trace.host.name }) {
+				continue
+			}
+			seenHost = true
+			if strings.HasPrefix(trace.outcome, "host_unavailable:") || strings.HasPrefix(trace.outcome, "host_down:") {
+				entry.reasons["host_down"] = true
+				continue
+			}
+			allDown = false
+			if p.chosen != nil && trace.rank > chosenRank {
+				entry.reasons["host_not_reached"] = true
+			} else if p.chosen != nil && trace.host.name == p.chosen.host {
+				entry.reasons["below_choice"] = true
+			}
+		}
+		if seenHost && allDown || !seenHost && len(c.holders) > 0 {
+			entry.reasons["host_down"] = true
+		}
+	}
+	keys := make([]string, 0, len(byKey))
+	for key := range byKey {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := byKey[keys[i]].account, byKey[keys[j]].account
+		if a.Pool != b.Pool {
+			return a.Pool < b.Pool
+		}
+		return a.AccountKey < b.AccountKey
+	})
+	if len(keys) > fleetevent.MaxCandidates {
+		keys = keys[:fleetevent.MaxCandidates]
+	}
+	out := make([]fleetevent.ShadowAccountReason, 0, len(keys))
+	for _, key := range keys {
+		entry := byKey[key]
+		for host := range entry.hosts {
+			entry.account.Hosts = append(entry.account.Hosts, host)
+		}
+		for reason := range entry.reasons {
+			entry.account.Reasons = append(entry.account.Reasons, reason)
+		}
+		sort.Strings(entry.account.Hosts)
+		sort.Strings(entry.account.Reasons)
+		if len(entry.account.Reasons) > 8 {
+			entry.account.Reasons = entry.account.Reasons[:8]
+		}
+		out = append(out, entry.account)
+	}
+	return out
 }
