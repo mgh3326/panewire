@@ -469,6 +469,7 @@ func rankedPoolView(buckets []accountBucket, now time.Time, rankScope, group str
 		}
 		long := err == nil && w >= 24*time.Hour
 		reset, resetErr := time.Parse(time.RFC3339Nano, b.ResetsAt)
+		rankEarly := long && earlyWindow(w, reset.Sub(now))
 		early := false
 		if len(announced) > 0 && announced[0] != nil && rankScope == "account" && long && resetErr == nil && reset.After(announced[0].At) {
 			early, reset, v.Announced = true, now.Add(max(announced[0].At.Sub(now), announcedResetMinAhead)), announced[0]
@@ -502,11 +503,12 @@ func rankedPoolView(buckets []accountBucket, now time.Time, rankScope, group str
 		if long && (v.WorstLongProjected == nil || *x > *v.WorstLongProjected) {
 			v.WorstLongProjected = x
 		}
-		if rankLen != 0 && err == nil && w == rankLen && (v.RankProjected == nil || *x > *v.RankProjected) {
-			v.RankProjected = x
-		}
 		if rankLen == 0 || err != nil || w != rankLen {
 			continue
+		}
+		v.RankEarly = v.RankEarly || rankEarly
+		if v.RankProjected == nil || *x > *v.RankProjected {
+			v.RankProjected = x
 		}
 		h := reset.Sub(now).Hours()
 		u := (100 - *x) / h

@@ -1542,9 +1542,11 @@ class must remain readable.
 
 The projection is pacelever's pace: for each account-scope bucket in the
 quota status, used percentage ÷ elapsed share of its window, paced at the
-status document's `generated_at`; a bucket past its reset or under 5% into its
-window has none, and a pool's projection is its highest bucket's. Two policy
-keys use it, both defaulting to 100:
+status document's `generated_at`. For windows of a day or more, the elapsed
+share has a floor of 5%, so 2% used in the first 5% projects to 40%.
+A sub-daily bucket under 5% elapsed or any bucket past reset has no projection.
+A pool's projection is its highest bucket's. Two policy keys use it, both
+defaulting to 100:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -1557,8 +1559,10 @@ hours to reset, i.e. 100 − its projection — is at least
 `waste_risk.min_unused_pct`, however far the reset is. Free seats and
 `credit_pools` are never waste-risk: a credit pool is ordered by its balance
 and expiry inside the free band (below), and a free seat by the free bucket.
-Neither is a pool whose longest window cannot be paced (for example the first
-5% of a fresh window). Waste-risk subscription pools rank ahead of every band,
+A pool whose longest window cannot be paced is never at waste risk. If any
+projecting window of the longest duration is under 5% elapsed, the pool is
+also exempt regardless of projection, unless a standing announced reset is
+under its line. Waste-risk subscription pools rank ahead of every band,
 free and credit included, and
 among themselves by waste urgency first (a pool resetting sooner with the
 same unused share comes first), then grade fit, effort and score; every

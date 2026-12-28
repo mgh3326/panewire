@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -75,7 +76,7 @@ func TestSelectAgyUntouchedWeekly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sel.chosen.tierName != "waste" || !sel.chosen.risk || sel.chosen.urgency == nil || *sel.chosen.urgency < .59 {
+	if sel.chosen.tierName != "waste" || sel.chosen.risk || sel.chosen.urgency == nil || *sel.chosen.urgency < .59 {
 		t.Fatalf("untouched week: %+v", sel.chosen)
 	}
 }
@@ -135,7 +136,7 @@ func TestSelectUntouchedWeeklyAgainstCodexRisk(t *testing.T) {
 			p.classify(codex, mk("account", "", 3, 148*time.Hour+48*time.Minute))
 			candidates := []*selCand{codex, agy}
 			sortSelCands(candidates)
-			if !agy.risk || !codex.risk || candidates[0] != agy || *agy.urgency <= *codex.urgency {
+			if agy.risk || !codex.risk || candidates[0] != codex || *agy.urgency <= *codex.urgency {
 				t.Fatalf("agy=%+v codex=%+v", agy, codex)
 			}
 		})
@@ -265,5 +266,79 @@ func TestSelectFreePoolSeatGroupingThroughClassify(t *testing.T) {
 	sortSelCands(cs)
 	if cs[0] != aC || cs[1] != aB || cs[2] != bC {
 		t.Fatalf("unexpected order %s %s %s", cs[0].row.Profile, cs[1].row.Profile, cs[2].row.Profile)
+	}
+}
+
+func TestProjectFreshWindowBoundary(t *testing.T) {
+	now := creditNow
+	project := func(window string, left time.Duration) *float64 {
+		return projectAtReset(ptrF(32), window, now.Add(left).Format(time.RFC3339Nano), now)
+	}
+	if x := project("5h", 5*time.Hour-time.Minute); x != nil {
+		t.Fatalf("fresh sub-daily projection = %g", *x)
+	}
+	edge := 24 * time.Hour * 19 / 20
+	before, at := project("1d", edge+time.Nanosecond), project("1d", edge)
+	if before == nil || at == nil || *before != 640 || math.Abs(*before-*at) >= 1 {
+		t.Fatal("expected continuous projection of 640 at 5% elapsed")
+	}
+}
+
+func TestPoolFreshWindow(t *testing.T) {
+	now := creditNow
+	policy, err := LoadPoolPolicy("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := CatalogRow{Pool: "claude", Grade: "A"}
+	for _, tc := range []struct {
+		used, want float64
+		left       time.Duration
+	}{
+		{0, 0, 167 * time.Hour},
+		{2, 40, 167 * time.Hour},
+		{32, 640, 162*time.Hour + 42*time.Minute},
+	} {
+		reset := now.Add(tc.left).Format(time.RFC3339)
+		b := accountBucket{Scope: "account", Window: "7d", UsedPct: ptrF(tc.used), ResetsAt: reset}
+		live := rankedPoolView([]accountBucket{b}, now, "account", "")
+		doc := fmt.Sprintf(`{"schema":"scopefuel.v1","generated_at":%q,"providers":[{"id":"claude","status":"ok","pool_class":"spend","buckets":[{"scope":{"kind":"account"},"window":"7d","used_pct":%g,"resets_at":%q}]}]}`, now.Format(time.RFC3339), tc.used, reset)
+		q := CLIQuota{Runner: &fakeRunner{Do: func(Command) Result { return Result{Out: doc} }}, Binary: "quota"}
+		pools, err := q.Pools(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sim, _, err := simPoolView(simPool{Window: "7d", UsedPct: b.UsedPct, ResetsAt: reset}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if live == nil {
+			t.Fatal("missing live view")
+		}
+		for name, v := range map[string]PoolView{"live": *live, "cli": pools[row.Pool], "simulate": sim} {
+			risk, unused := policy.wasteRisk(row, false, v, true)
+			if !v.RankEarly || v.RankProjected == nil || *v.RankProjected != tc.want || risk || unused == nil || math.Abs(*unused-(100-tc.want)) > 1e-6 {
+				t.Fatalf("%s used=%g: view=%+v risk=%t unused=%v", name, tc.used, v, risk, unused)
+			}
+		}
+		for _, pace := range []string{"under", "over"} {
+			ref := &AnnouncedResetRef{Window: "7d", At: now.Add(time.Hour), Pace: pace, OverPct: 120}
+			v := rankedPoolView([]accountBucket{b}, now, "account", "", ref)
+			if risk, _ := policy.wasteRisk(row, false, *v, true); risk != (pace == "under") {
+				t.Fatalf("announced %s: risk=%t", pace, risk)
+			}
+		}
+	}
+}
+
+func TestPoolFreshWindowLongestOnly(t *testing.T) {
+	now := creditNow
+	fresh := accountBucket{Scope: "account", Window: "1d", UsedPct: ptrF(1), ResetsAt: now.Add(23 * time.Hour).Format(time.RFC3339)}
+	for _, window := range []string{"1d", "7d"} {
+		older := accountBucket{Scope: "account", Window: window, UsedPct: ptrF(30), ResetsAt: now.Add(12 * time.Hour).Format(time.RFC3339)}
+		v := rankedPoolView([]accountBucket{older, fresh}, now, "account", "")
+		if v == nil || v.RankEarly != (window == "1d") {
+			t.Fatalf("fresh day alongside %s: %+v", window, v)
+		}
 	}
 }

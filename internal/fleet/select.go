@@ -750,7 +750,7 @@ func (p PoolPolicy) paced(row CatalogRow, free, risk bool, v PoolView) bool {
 // window's (a day or more) projected unused share at reset is at least the
 // policy minimum and, when the policy sets a horizon above 0, that reset
 // falls within it. A standing reset on or under the line bypasses the
-// minimum. The unused
+// minimum and the first 5% waiting period. The unused
 // share is (100 − projected) of that window, i.e. waste urgency × hours to
 // reset. Free seats and credit pools are never at waste risk: a credit pool is
 // ordered by its expiry inside the credit band (selPlan.classify), and a pool
@@ -771,6 +771,9 @@ func (p PoolPolicy) wasteRisk(row CatalogRow, free bool, v PoolView, ok bool) (b
 	// Zero unused meets a zero minimum, but an over-line pool must stay
 	// paced and eligible until a measured window runs out.
 	if v.Announced != nil && v.Announced.Pace == "over" {
+		return false, &unused
+	}
+	if v.RankEarly && !v.Announced.under() {
 		return false, &unused
 	}
 	return v.Announced.under() || unused >= *wr.MinUnusedPct, &unused

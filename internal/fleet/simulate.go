@@ -219,7 +219,9 @@ func (v *PoolView) pace(used, projected *float64, window string, left float64, n
 	v.Urgency, v.ResetHours, v.RankProjected, v.ShortUsed = nil, nil, nil, nil
 	// Sub-daily windows never rank a pool; an unlabeled window ranks (the
 	// fixture's only window is its longest by definition).
-	if w, e := windowDuration(window); e == nil && w < 24*time.Hour {
+	w, e := windowDuration(window)
+	v.RankEarly = p != nil && e == nil && w >= 24*time.Hour && earlyWindow(w, resetsAt.Sub(now))
+	if e == nil && w < 24*time.Hour {
 		v.ShortUsed = used
 		return
 	}
