@@ -44,7 +44,7 @@ The unit must let the drain finish before systemd sends SIGKILL:
 |---|---|---|
 | `KillSignal` | `SIGTERM` (the default) | the drain starts on it |
 | `TimeoutStopSec` | **45 s** at least | 20 s drain, 1 s node close, 2 s listener close, then the store close and flush (about 20 s of margin) |
-| `KillMode` | `mixed` when a wrapper starts the hub | see below |
+| `KillMode` | `mixed` when the main process is a wrapper that forwards SIGTERM and waits for the hub to exit; else the default | see below |
 | `Restart` | `always` | unchanged |
 
 The hub must get one SIGTERM. With the default `KillMode=control-group` systemd
@@ -52,9 +52,28 @@ signals every process of the unit. When the main process is a wrapper that also
 passes signals on (a secrets CLI, for example), the hub gets two, and the second
 ends it at once: work in flight is cut and the stop checkpoint is not written.
 `panewire hub ready` then answers HTTP 503 for the whole life of the next hub,
-because it cannot tell which nodes were connected before the stop. The next
-clean stop and start repairs it. `KillMode=mixed` signals the main process only.
-A unit that runs the hub directly may keep the default.
+because it cannot tell which nodes were connected before the stop.
+
+`KillMode=mixed` signals the main process only, and sends SIGKILL to the rest of
+the unit once that process is gone. It is right only for a wrapper that forwards
+SIGTERM **and** waits for the hub to exit. A wrapper that does not forward, or
+that exits first, gets the hub killed with no drain and no checkpoint. Keep the
+default when the wrapper does not forward, when it `exec`s the hub, or when the
+unit runs the hub directly. A wrapper that exits first must be fixed: neither
+setting is safe with it.
+
+To repair a hub that answers 503 this way, correct the unit first. Then:
+
+- **`hub ready` without an operation:** check that every expected node is
+  connected again, then stop and start the hub cleanly once. The new checkpoint
+  holds only nodes connected to the hub in the ten minutes before that stop, so
+  a node that has not come back is not checked.
+- **An operation in progress:** a restart does not repair it. The operation is
+  bound to the instance that ended without a checkpoint, so `hub pin-stop` and
+  `hub ready --operation` keep failing for that operation ID, and replay and
+  recover keep the ID. If the failed dump hook blocked the start, start the
+  incumbent by hand. Restart it cleanly once, then deploy again under a new
+  operation ID.
 
 ## A stale node socket
 
