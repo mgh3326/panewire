@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Decide whether a Deploy run that was lost or stalled gets one automatic rerun
-# of its failed macOS jobs (hk 11017). It reads only the API answers that
+# Decide whether a failed Deploy run with at most three failed top-level tests,
+# or a Deploy run that was lost or stalled, gets one automatic rerun of its
+# failed macOS jobs. It reads only the API answers that
 # .github/workflows/deploy-rerun.yml saved, so the table test in
 # deploy_rerun_test.go runs it without GitHub.
 #
@@ -21,11 +22,12 @@
 # A cancelled run reruns only when every job that did not succeed is a macOS
 # job whose annotations say its time limit ended or its runner was lost. A
 # manual cancel, or a run superseded by a newer commit, carries no such
-# annotation and is refused. A failed run reruns a macOS job that shows a
-# test timeout, a time-limit or lost-runner annotation, or a log that cannot be
-# read and whose job was cancelled. A plain failure is refused.
+# annotation and is refused. Failed runs may rerun when every unsuccessful job
+# has a failed test or positive stall evidence. A DATA RACE or more than three
+# distinct failed top-level tests refuses; plain build and vet failures refuse.
 #
-# It prints two lines, rerun=yes or rerun=no and reason=<why>, and exits 0.
+# It prints rerun=yes|no, reason=<why>, and failed_tests=<sorted names>.
+# Test names contain only ASCII letters, digits and underscore.
 # Exit 2 is a usage error.
 set -u
 
@@ -37,8 +39,21 @@ jobs="$dir/jobs.json"
 main_head_file="$dir/main_head"
 
 decide() {
-	printf 'rerun=%s\nreason=%s\n' "$1" "$2"
+	printf 'rerun=%s\nreason=%s\nfailed_tests=%s\n' "$1" "$2" "${3:-}"
 	exit 0
+}
+
+# failed_test_names LOG: identify Go test names, discard subtest suffixes, and
+# accept only the safe identifier alphabet. Log contents remain data.
+failed_test_names() {
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+			$'\xEF\xBB\xBF'*) line=${line#$'\xEF\xBB\xBF'} ;;
+		esac
+		if [[ "$line" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z\ )?---\ FAIL:\ (Test[A-Za-z0-9_]*)(/[^[:space:]]*)?\  ]]; then
+			printf '%s\n' "${BASH_REMATCH[2]}"
+		fi
+	done < "$1" | sort -u
 }
 
 # runner_lost JOB_ID: true when the job's annotations say its time limit ended
@@ -89,8 +104,9 @@ if ! jq -e '(.jobs | type == "array") and (.total_count == (.jobs | length))' "$
 fi
 
 # Every job that did not succeed, except the final deploy-ok job and skipped
-# ones, must be a macOS job, and none may have failed by a test.
+# ones, must be a macOS job. A failed run can contain test failures and stalls.
 stalled=""
+failed_tests=""
 while IFS=$'\t' read -r job_id name job_conclusion; do
 	base=${name%% \(*}
 	case "$base" in
@@ -98,9 +114,6 @@ while IFS=$'\t' read -r job_id name job_conclusion; do
 		*) decide no "job '$name' ended '${job_conclusion:-unknown}' and is not a macOS job" ;;
 	esac
 	log="$dir/logs/$job_id.txt"
-	if [ -s "$log" ] && grep -q -- '--- FAIL' "$log"; then
-		decide no "job '$name' failed a test (a --- FAIL line in its log)"
-	fi
 	timed=no
 	if [ -s "$log" ] && grep -qE 'panic: test timed out|has timed out after' "$log"; then
 		timed=yes
@@ -109,12 +122,40 @@ while IFS=$'\t' read -r job_id name job_conclusion; do
 	if runner_lost "$job_id"; then
 		lost=yes
 	fi
+	tests=""
+	has_fail=no
+	if [ -s "$log" ]; then
+		if grep -q 'DATA RACE' "$log"; then
+			decide no "job '$name' log contains DATA RACE"
+		fi
+		if grep -q -- '--- FAIL' "$log"; then
+			has_fail=yes
+		fi
+		tests=$(failed_test_names "$log")
+		if [ "$has_fail" = yes ] && [ -z "$tests" ]; then
+			decide no "job '$name' log has an unparseable --- FAIL line"
+		fi
+	fi
 
 	if [ "$conclusion" = cancelled ]; then
+		if [ -n "$tests" ]; then
+			decide no "job '$name' failed a test (a --- FAIL line in its log)"
+		fi
 		if [ "$lost" != yes ]; then
 			decide no "the run was cancelled and job '$name' carries no time-limit or runner-lost annotation, so this is a manual cancel or a superseded run"
 		fi
 		reason="$name lost or stalled (run cancelled, job annotated)"
+	elif [ -n "$tests" ]; then
+		while IFS= read -r test_name; do
+			[ -n "$test_name" ] || continue
+			case ",$failed_tests," in
+				*,"$test_name",*) ;;
+				*) failed_tests="${failed_tests:+$failed_tests,}$test_name" ;;
+			esac
+		done <<EOF
+$tests
+EOF
+		reason=""
 	elif [ "$timed" = yes ]; then
 		reason="$name lost or stalled (panic: test timed out, no --- FAIL)"
 	elif [ "$lost" = yes ]; then
@@ -126,8 +167,23 @@ while IFS=$'\t' read -r job_id name job_conclusion; do
 	else
 		decide no "job '$name' has no positive stall evidence (no test timeout, no time-limit or runner-lost annotation)"
 	fi
-	stalled="${stalled:+$stalled; }$reason"
+	if [ -n "$reason" ]; then
+		stalled="${stalled:+$stalled; }$reason"
+	fi
 done < <(jq -r '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped" and .name != "post deploy-ok") | [.id, .name, (.conclusion // "")] | @tsv' "$jobs")
+
+if [ -n "$failed_tests" ]; then
+	failed_tests=$(printf '%s\n' "$failed_tests" | tr ',' '\n' | sort -u | paste -sd, -)
+	count=$(printf '%s\n' "$failed_tests" | tr ',' '\n' | sed '/^$/d' | wc -l | tr -d '[:space:]')
+	if [ "$count" -gt 3 ]; then
+		decide no "run failed $count distinct top-level tests, maximum is 3" "$failed_tests"
+	fi
+	reason="failed top-level tests: $failed_tests"
+	if [ -n "$stalled" ]; then
+		reason="$reason; $stalled"
+	fi
+	decide yes "rerun the failed jobs once: $reason" "$failed_tests"
+fi
 
 if [ -z "$stalled" ]; then
 	decide no "no macOS job failed, so there is nothing to rerun"
