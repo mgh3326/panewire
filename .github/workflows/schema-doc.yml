@@ -17,6 +17,7 @@ on:
       - '.tbls/**'
       - '.tbls.yml'
       - '.github/workflows/schema-doc.yml'
+      - 'scripts/ci-start-db.sh'
   workflow_dispatch:
 
 concurrency:
@@ -29,18 +30,11 @@ permissions:
 jobs:
   schema-doc:
     runs-on: ubuntu-latest
-    services:
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
-          MYSQL_DATABASE: panewire
-        ports: ["127.0.0.1:53306:3306"]
-        options: >-
-          --health-cmd "mysqladmin ping -h 127.0.0.1" --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Start MySQL
+        run: scripts/ci-start-db.sh mysql
 
       - name: Set up Go
         uses: ./.github/actions/setup-go-cached
@@ -148,3 +142,6 @@ jobs:
           name: node-schema-doc-arbiter_state
           path: schema-doc-node/arbiter_state/
           if-no-files-found: error
+      - name: Remove MySQL
+        if: always()
+        run: docker rm -f panewire-ci-mysql || true
