@@ -8,9 +8,11 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/mgh3326/panewire/internal/fleet"
+	"github.com/mgh3326/panewire/internal/fleetevent"
 	"github.com/mgh3326/panewire/internal/parkreason"
 )
 
@@ -41,8 +43,9 @@ func (s parkWakeSource) Presence(context.Context) ([]fleet.PresenceRecord, error
 }
 
 // parkWakeHub is a hub whose coordinator does not spawn and whose two other
-// nodes, set up as machineA and as a wake target, are not connected.
-func parkWakeHub(t *testing.T, machineA map[string]any) (*HubServer, *httptest.Server) {
+// nodes, set up as machineA and as a wake target, are not connected. The
+// returned read lists the terminal spawn refusal events its passes emitted.
+func parkWakeHub(t *testing.T, machineA map[string]any) (*HubServer, *httptest.Server, func() []string) {
 	t.Helper()
 	t.Setenv(crashReportDSNEnv, "")
 	// The pass writes fleet events under the state home; keep them out of the tree.
@@ -54,9 +57,18 @@ func parkWakeHub(t *testing.T, machineA map[string]any) (*HubServer, *httptest.S
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = h.Close() })
+	var mu sync.Mutex
+	var refusals []string
 	h.spawnNewApp = func(out, errout io.Writer) (*fleet.App, error) {
 		app := retryDispatchApp(t, out, errout)
 		app.Source = parkWakeSource{retrySource{now: app.Now()}, app}
+		app.EventSink = func(event fleetevent.Event) {
+			mu.Lock()
+			defer mu.Unlock()
+			if event.Kind == "spawn" && event.Outcome == "refused" {
+				refusals = append(refusals, event.Detail)
+			}
+		}
 		app.Config = fleet.Config{
 			Local:     map[string]any{"spawn": false},
 			Hosts:     map[string]map[string]any{"machine-a": machineA, "machine-b": {"wake": "panewire"}},
@@ -66,7 +78,11 @@ func parkWakeHub(t *testing.T, machineA map[string]any) (*HubServer, *httptest.S
 	}
 	server := httptest.NewServer(h.Handler())
 	t.Cleanup(server.Close)
-	return h, server
+	return h, server, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(refusals)
+	}
 }
 
 // parkWakeClaim claims one automatic request with a time limit of limit
@@ -110,7 +126,7 @@ func TestWakeRefusalParksWhileNodesAreDisconnected_t11424(t *testing.T) {
 		{"one node has no wake setting", map[string]any{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h, server := parkWakeHub(t, tc.machineA)
+			h, server, refusals := parkWakeHub(t, tc.machineA)
 			saved := parkWakePlace(t, h, parkWakeClaim(t, h, 3600))
 			if saved.Status != "accepted" || !slices.Contains(parkreason.Split(saved.ParkReason), spawnParkNodeDisconnected) {
 				t.Fatalf("status=%s reason=%q outcome=%+v, want a node_disconnected park", saved.Status, saved.ParkReason, saved.Outcome)
@@ -135,6 +151,11 @@ func TestWakeRefusalParksWhileNodesAreDisconnected_t11424(t *testing.T) {
 			if n := parkWakeNotices(t, h); n != 0 {
 				t.Fatalf("%d notices stored for a parked request, want none", n)
 			}
+			// A parked pass is not a refusal, on the first pass or a recheck.
+			h.executeSpawnTask(t.Context(), saved)
+			if got := refusals(); len(got) != 0 {
+				t.Fatalf("%d terminal refusal events for a parked request: %q", len(got), got)
+			}
 
 			// The coordinator runs before the node connects: the park's timer is at
 			// least 24 s ahead, so only the connect event can place it in time.
@@ -156,7 +177,7 @@ func TestWakeRefusalParksWhileNodesAreDisconnected_t11424(t *testing.T) {
 
 // Acceptance 4: without a time limit the same refusal ends the request.
 func TestWakeRefusalWithoutLimitEndsRetryable_t11424(t *testing.T) {
-	h, _ := parkWakeHub(t, map[string]any{"wake": "panewire"})
+	h, _, refusals := parkWakeHub(t, map[string]any{"wake": "panewire"})
 	task := parkWakeClaim(t, h, 0)
 	// Every submission gets a limit; a row without one is an older hub's.
 	if _, err := h.inbox.store.db.Exec(`UPDATE spawn_operations SET expires_ms=0 WHERE request_id=?`, task.Request.RequestID); err != nil {
@@ -169,11 +190,14 @@ func TestWakeRefusalWithoutLimitEndsRetryable_t11424(t *testing.T) {
 	if n := parkWakeNotices(t, h); n != 1 {
 		t.Fatalf("%d notices stored, want the one SPAWN_FAILED", n)
 	}
+	if got := refusals(); len(got) != 1 {
+		t.Fatalf("%d terminal refusal events, want one: %q", len(got), got)
+	}
 }
 
 // Acceptance 5: a request parked this way still ends given_up at its limit.
 func TestWakeRefusalParkIsGivenUpAtItsLimit_t11424(t *testing.T) {
-	h, _ := parkWakeHub(t, map[string]any{"wake": "panewire"})
+	h, _, _ := parkWakeHub(t, map[string]any{"wake": "panewire"})
 	clock := expiryClock(h, expiryNow())
 	saved := parkWakePlace(t, h, parkWakeClaim(t, h, 300))
 	if saved.Status != "accepted" || saved.ParkReason == "" {
