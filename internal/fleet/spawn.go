@@ -1946,7 +1946,7 @@ func (a *App) checkSpawnAdmission(ctx context.Context, s Spawn, seat Seat, qr Qu
 		return Launch{}, err
 	}
 	familyGate := s.route.familyAdmitsGate(launch.row())
-	if (seat.Gate != "" || seat.Kind == "agy" && launch.Gate == escalationGate) && launch.Gate != defaultGate && !s.AllowEscalation && !familyGate {
+	if seat.closesGate(launch.Gate) && !s.AllowEscalation && !familyGate {
 		return Launch{}, fail(exitSeatRefused, "%s is a %s rung; pass --allow-escalation", seat.Canon, launch.Gate)
 	}
 	return launch, nil

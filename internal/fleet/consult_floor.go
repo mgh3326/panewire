@@ -198,7 +198,7 @@ func (a *App) staticDrop(row CatalogRow, req selReq, floor string, rungs rungInd
 	switch {
 	case row.Gate != "default" && row.Gate != "escalation" && row.Gate != "consult_only":
 		return "gate_unknown", "", nil
-	case row.Gate != "default" && !req.allowEscalation && !req.route.familyAdmitsGate(row):
+	case row.Gate != "default" && !req.allowEscalation && !req.route.familyAdmitsGate(row) && !req.work.opensGate(row, a.Policy.Profiles[row.Profile]):
 		return "gate_class", "", nil
 	case aboveEffort(row.Effort, roleCap) && !req.allowEscalation:
 		return reasonAboveRoleEffort, "", nil

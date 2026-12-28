@@ -285,7 +285,11 @@ func (a *App) printPlan(asJSON bool, out map[string]any, sel *selPlan, pp *place
 		fmt.Fprintf(a.Out, "routing role=%s version=%d policy_source=%s%s\n", firstNonempty(rt.role, "-"), rt.version, rt.source, map[bool]string{true: " downgraded_from=" + rt.downgradedFrom}[rt.downgradedFrom != ""])
 	}
 	if w := sel.req.work; w != nil {
-		fmt.Fprintf(a.Out, "work %s seats=%s on_unavailable=%s used=%t fallback=%t\n", w.Name, firstNonempty(strings.Join(w.Seats, ","), "none"), w.OnUnavailable, w.Used, w.Fallback)
+		next := ""
+		if w.Next != "" {
+			next = " next=" + w.Next
+		}
+		fmt.Fprintf(a.Out, "work %s seats=%s on_unavailable=%s used=%t fallback=%t%s\n", w.Name, firstNonempty(strings.Join(w.Seats, ","), "none"), w.OnUnavailable, w.Used, w.Fallback, next)
 	}
 	if fe := sel.familyEffort; fe != nil {
 		// The chosen rung's role effort came from family_effort, which also

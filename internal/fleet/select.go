@@ -631,6 +631,10 @@ func (a *App) seatFor(row CatalogRow, req selReq) (string, *Seat, string) {
 			reason = "effort_mismatch"
 		} else if roles, ok := seat.seatRoles(row.Effort); !ok {
 			reason = "seat_rung"
+		} else if req.work.active() && !req.allowEscalation && seat.closesGate(row.Gate) {
+			// A launch alias with its own gate, standing in for a listed
+			// profile the work list opened (workSelection.opensGate).
+			reason = "gate_class"
 		} else {
 			switch {
 			case slices.Contains(req.excludeProfiles, name) || slices.Contains(req.excludeProfiles, seat.Canon):
@@ -1342,11 +1346,21 @@ func (a *App) selectFor(ctx context.Context, s Spawn, req selReq) (*selPlan, err
 		if pres.refreshPending {
 			return p, ErrQuotaRefreshPending
 		}
-		if req.work.active() && req.work.OnUnavailable == "grade" {
-			retry := *req.work
-			retry.Fallback = true
-			req.work = &retry
-			return a.selectFor(ctx, s, req)
+		if req.work.active() {
+			if req.work.OnUnavailable == workGrade {
+				retry := *req.work
+				retry.Fallback = true
+				req.work = &retry
+				return a.selectFor(ctx, s, req)
+			}
+			next, void := a.nextWork(req.work, req.route)
+			if next != nil {
+				req.work = next
+				return a.selectFor(ctx, s, req)
+			}
+			if void {
+				p.degraded = append(p.degraded, "work_seats_invalid")
+			}
 		}
 		if req.consultFallbackFamily != "" && !req.consultFamilyFallbackUsed && p.otherFamilyAdmissionFailed() {
 			req.excludeFamilies = slices.DeleteFunc(slices.Clone(req.excludeFamilies), func(family string) bool {
