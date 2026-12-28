@@ -44,9 +44,17 @@ The unit must let the drain finish before systemd sends SIGKILL:
 |---|---|---|
 | `KillSignal` | `SIGTERM` (the default) | the drain starts on it |
 | `TimeoutStopSec` | **45 s** at least | 20 s drain, 1 s node close, 2 s listener close, then the store close and flush (about 20 s of margin) |
+| `KillMode` | `mixed` when a wrapper starts the hub | see below |
 | `Restart` | `always` | unchanged |
 
-`KillMode=control-group` is fine for the hub: it has no detached children.
+The hub must get one SIGTERM. With the default `KillMode=control-group` systemd
+signals every process of the unit. When the main process is a wrapper that also
+passes signals on (a secrets CLI, for example), the hub gets two, and the second
+ends it at once: work in flight is cut and the stop checkpoint is not written.
+`panewire hub ready` then answers HTTP 503 for the whole life of the next hub,
+because it cannot tell which nodes were connected before the stop. The next
+clean stop and start repairs it. `KillMode=mixed` signals the main process only.
+A unit that runs the hub directly may keep the default.
 
 ## A stale node socket
 
