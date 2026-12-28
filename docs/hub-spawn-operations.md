@@ -271,9 +271,9 @@ a rc 80 `no remote candidate completed` refusal names the reasons its tried
 hosts' own refusal codes give, and any other refusal is read from its text by
 `spawnParkReason`, as is a pass that recorded no candidates. A rc 81
 `wake target did not accept spawn` refusal is read by the same candidate
-records when one of them carries `disconnected`, and parks with every reason
-they name, `node_disconnected` among them (hk 11424). A disconnected host set
-to `wake = "panewire"` records `not_chosen`, so it alone does not count.
+records when one of them carries `disconnected`, as a wake target whose wake
+failed does too, and parks with every reason they name, `node_disconnected`
+among them (hk 11424).
 
 | Placement refusal | `reason` | Class | Woken early by |
 |---|---|---|---|

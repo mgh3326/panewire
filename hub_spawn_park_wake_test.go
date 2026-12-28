@@ -41,10 +41,8 @@ func (s parkWakeSource) Presence(context.Context) ([]fleet.PresenceRecord, error
 }
 
 // parkWakeHub is a hub whose coordinator does not spawn and whose two other
-// nodes are not connected: machine-a has no wake setting, so its candidate
-// record reads disconnected, and machine-b is wake-configured, so it is the
-// wake target the hub, with no waker, cannot wake.
-func parkWakeHub(t *testing.T) (*HubServer, *httptest.Server) {
+// nodes, set up as machineA and as a wake target, are not connected.
+func parkWakeHub(t *testing.T, machineA map[string]any) (*HubServer, *httptest.Server) {
 	t.Helper()
 	t.Setenv(crashReportDSNEnv, "")
 	// The pass writes fleet events under the state home; keep them out of the tree.
@@ -61,7 +59,7 @@ func parkWakeHub(t *testing.T) (*HubServer, *httptest.Server) {
 		app.Source = parkWakeSource{retrySource{now: app.Now()}, app}
 		app.Config = fleet.Config{
 			Local:     map[string]any{"spawn": false},
-			Hosts:     map[string]map[string]any{"machine-a": {}, "machine-b": {"wake": "panewire"}},
+			Hosts:     map[string]map[string]any{"machine-a": machineA, "machine-b": {"wake": "panewire"}},
 			HostOrder: []string{"machine-a", "machine-b"},
 		}
 		return app, nil
@@ -104,49 +102,61 @@ func parkWakeNotices(t *testing.T, h *HubServer) int {
 // and its tried hosts and stores no notice; a node that connects wakes it and
 // it is placed without a second submission.
 func TestWakeRefusalParksWhileNodesAreDisconnected_t11424(t *testing.T) {
-	h, server := parkWakeHub(t)
-	saved := parkWakePlace(t, h, parkWakeClaim(t, h, 3600))
-	if saved.Status != "accepted" || !slices.Contains(parkreason.Split(saved.ParkReason), spawnParkNodeDisconnected) {
-		t.Fatalf("status=%s reason=%q outcome=%+v, want a node_disconnected park", saved.Status, saved.ParkReason, saved.Outcome)
-	}
-	code, _, body := t14HTTP(t, http.MethodGet, server.URL+"/v1/spawns/"+saved.Request.RequestID, t14OperatorToken, nil)
-	var answer struct {
-		Status, Reason string
-		NextCheckAt    string `json:"next_check_at"`
-	}
-	if code != http.StatusOK || json.Unmarshal(body, &answer) != nil || answer.Status != "parked" || answer.Reason != spawnParkNodeDisconnected || answer.NextCheckAt == "" {
-		t.Fatalf("status read %d %s, want parked %s with a next check", code, body, spawnParkNodeDisconnected)
-	}
-	var tried []string
-	for _, attempt := range saved.Tried {
-		tried = append(tried, attempt.Host+" "+attempt.Reason)
-	}
-	if !slices.Contains(tried, "machine-a disconnected") {
-		t.Fatalf("tried = %q, want machine-a disconnected", tried)
-	}
-	if n := parkWakeNotices(t, h); n != 0 {
-		t.Fatalf("%d notices stored for a parked request, want none", n)
-	}
+	for _, tc := range []struct {
+		name     string
+		machineA map[string]any
+	}{
+		{"every node is a wake target", map[string]any{"wake": "panewire"}},
+		{"one node has no wake setting", map[string]any{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, server := parkWakeHub(t, tc.machineA)
+			saved := parkWakePlace(t, h, parkWakeClaim(t, h, 3600))
+			if saved.Status != "accepted" || !slices.Contains(parkreason.Split(saved.ParkReason), spawnParkNodeDisconnected) {
+				t.Fatalf("status=%s reason=%q outcome=%+v, want a node_disconnected park", saved.Status, saved.ParkReason, saved.Outcome)
+			}
+			code, _, body := t14HTTP(t, http.MethodGet, server.URL+"/v1/spawns/"+saved.Request.RequestID, t14OperatorToken, nil)
+			var answer struct {
+				Status, Reason string
+				NextCheckAt    string `json:"next_check_at"`
+			}
+			if code != http.StatusOK || json.Unmarshal(body, &answer) != nil || answer.Status != "parked" || answer.Reason != spawnParkNodeDisconnected || answer.NextCheckAt == "" {
+				t.Fatalf("status read %d %s, want parked %s with a next check", code, body, spawnParkNodeDisconnected)
+			}
+			var tried []string
+			for _, attempt := range saved.Tried {
+				tried = append(tried, attempt.Host+" "+attempt.Reason)
+			}
+			for _, want := range []string{"machine-a disconnected", "machine-b disconnected"} {
+				if !slices.Contains(tried, want) {
+					t.Fatalf("tried = %q, want %q", tried, want)
+				}
+			}
+			if n := parkWakeNotices(t, h); n != 0 {
+				t.Fatalf("%d notices stored for a parked request, want none", n)
+			}
 
-	// The coordinator runs before the node connects: the park's timer is at
-	// least 24 s ahead, so only the connect event can place it in time.
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	h.startSpawnCoordinator(ctx)
-	node := t14NamedNode(t, h, server, "machine-a", true, true)
-	sent := t14ReadNodeSpawn(t, node)
-	if hubSpawnArg(sent.Args, "--job") != "test-job" {
-		t.Fatalf("dispatched args: %v", sent.Args)
-	}
-	placed := parkedTask(t, h, saved.Request.RequestID)
-	if placed.Node == nil || placed.Node.Machine != "machine-a" || placed.Attempt != saved.Attempt {
-		t.Fatalf("the parked request was not placed on the connected node: status=%s node=%+v attempt=%d", placed.Status, placed.Node, placed.Attempt)
+			// The coordinator runs before the node connects: the park's timer is at
+			// least 24 s ahead, so only the connect event can place it in time.
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			h.startSpawnCoordinator(ctx)
+			node := t14NamedNode(t, h, server, "machine-a", true, true)
+			sent := t14ReadNodeSpawn(t, node)
+			if hubSpawnArg(sent.Args, "--job") != "test-job" {
+				t.Fatalf("dispatched args: %v", sent.Args)
+			}
+			placed := parkedTask(t, h, saved.Request.RequestID)
+			if placed.Node == nil || placed.Node.Machine != "machine-a" || placed.Attempt != saved.Attempt {
+				t.Fatalf("the parked request was not placed on the connected node: status=%s node=%+v attempt=%d", placed.Status, placed.Node, placed.Attempt)
+			}
+		})
 	}
 }
 
 // Acceptance 4: without a time limit the same refusal ends the request.
 func TestWakeRefusalWithoutLimitEndsRetryable_t11424(t *testing.T) {
-	h, _ := parkWakeHub(t)
+	h, _ := parkWakeHub(t, map[string]any{"wake": "panewire"})
 	task := parkWakeClaim(t, h, 0)
 	// Every submission gets a limit; a row without one is an older hub's.
 	if _, err := h.inbox.store.db.Exec(`UPDATE spawn_operations SET expires_ms=0 WHERE request_id=?`, task.Request.RequestID); err != nil {
@@ -163,7 +173,7 @@ func TestWakeRefusalWithoutLimitEndsRetryable_t11424(t *testing.T) {
 
 // Acceptance 5: a request parked this way still ends given_up at its limit.
 func TestWakeRefusalParkIsGivenUpAtItsLimit_t11424(t *testing.T) {
-	h, _ := parkWakeHub(t)
+	h, _ := parkWakeHub(t, map[string]any{"wake": "panewire"})
 	clock := expiryClock(h, expiryNow())
 	saved := parkWakePlace(t, h, parkWakeClaim(t, h, 300))
 	if saved.Status != "accepted" || saved.ParkReason == "" {
