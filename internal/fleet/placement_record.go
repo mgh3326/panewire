@@ -578,7 +578,7 @@ func selectionCandidates(sel map[string]any, chosen string) []PlacementCandidate
 		host, _ := raw.(map[string]any)
 		name := str(host, "host")
 		if pass, _ := host["pass"].(int); pass > 1 {
-			// The credit band retries a host pass 1 already listed. Merge its
+			// Pass 2 retries a host pass 1 already listed. Merge its
 			// row so the refusal it carries is not lost: it replaces a pass 1
 			// row that tried nothing, and otherwise pass 1 keeps the entry.
 			if i, ok := at[name]; ok {

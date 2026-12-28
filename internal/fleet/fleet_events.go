@@ -192,8 +192,8 @@ func (a *App) placementEvent(s Spawn, rec map[string]any, err error) {
 }
 
 // selectionTerms projects the ordered host/rung trace without account keys,
-// free-text gate reasons or other selection metadata. A host appears once: the
-// credit band's pass 2 row replaces the pass 1 row in its place when it tried a rung, so the event
+// free-text gate reasons or other selection metadata. A host appears once: its
+// pass 2 row replaces the pass 1 row in its place when it tried a rung, so the event
 // does not spend MaxCandidates on a host twice.
 func selectionTerms(sel map[string]any) []fleetevent.HostSelection {
 	var out []fleetevent.HostSelection

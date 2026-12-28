@@ -128,6 +128,10 @@ func (r *AnnouncedResetRef) under() bool {
 	return r != nil && r.Pace == "under"
 }
 
+func (r *AnnouncedResetRef) over() bool {
+	return r != nil && r.Pace == "over"
+}
+
 func (r *AnnouncedResetRef) record() map[string]any {
 	out := map[string]any{"id": r.ID, "at": r.At.UTC().Format(time.RFC3339)}
 	if r.Pace != "" {
