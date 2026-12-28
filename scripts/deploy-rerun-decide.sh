@@ -46,8 +46,14 @@ decide() {
 # failed_test_names LOG: identify Go test names, discard subtest suffixes, and
 # accept only the safe identifier alphabet. Log contents remain data.
 failed_test_names() {
-	sed -nE 's/^--- FAIL: (Test[A-Za-z0-9_]*)(\/[^[:space:]]*)? .*/\1/p' "$1" |
-		sort -u
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+			$'\xEF\xBB\xBF'*) line=${line#$'\xEF\xBB\xBF'} ;;
+		esac
+		if [[ "$line" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z\ )?---\ FAIL:\ (Test[A-Za-z0-9_]*)(/[^[:space:]]*)?\  ]]; then
+			printf '%s\n' "${BASH_REMATCH[2]}"
+		fi
+	done < "$1" | sort -u
 }
 
 # runner_lost JOB_ID: true when the job's annotations say its time limit ended
@@ -117,11 +123,18 @@ while IFS=$'\t' read -r job_id name job_conclusion; do
 		lost=yes
 	fi
 	tests=""
+	has_fail=no
 	if [ -s "$log" ]; then
 		if grep -q 'DATA RACE' "$log"; then
 			decide no "job '$name' log contains DATA RACE"
 		fi
+		if grep -q -- '--- FAIL' "$log"; then
+			has_fail=yes
+		fi
 		tests=$(failed_test_names "$log")
+		if [ "$has_fail" = yes ] && [ -z "$tests" ]; then
+			decide no "job '$name' log has an unparseable --- FAIL line"
+		fi
 	fi
 
 	if [ "$conclusion" = cancelled ]; then

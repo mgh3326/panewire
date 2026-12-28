@@ -249,7 +249,7 @@ func TestDeployRerunDecision(t *testing.T) {
 		{
 			name: "one failed top-level test reruns",
 			mutate: func(t *testing.T, ev *rerunEvidence) {
-				ev.logs[5] = "--- FAIL: TestRelayAck (0.01s)\n"
+				ev.logs[5] = "2026-12-28T02:05:00.9235420Z --- FAIL: TestRelayAck (0.01s)\n"
 			},
 			rerun:  true,
 			reason: "TestRelayAck",
@@ -258,7 +258,7 @@ func TestDeployRerunDecision(t *testing.T) {
 			name: "one test failure beside a lost runner reruns",
 			mutate: func(t *testing.T, ev *rerunEvidence) {
 				setRerunJob(t, ev, 4, "failure")
-				ev.logs[4] = "--- FAIL: TestRelayAck (0.01s)\n"
+				ev.logs[4] = "2026-12-28T02:05:00.9235420Z --- FAIL: TestRelayAck (0.01s)\n"
 				setRerunJob(t, ev, 5, "cancelled")
 				delete(ev.logs, 5)
 				ev.annotations = map[int]string{5: timeLimitAnnotation}
@@ -269,7 +269,7 @@ func TestDeployRerunDecision(t *testing.T) {
 		{
 			name: "subtests count as their top-level test",
 			mutate: func(_ *testing.T, ev *rerunEvidence) {
-				ev.logs[5] = "--- FAIL: TestRelayAck/subtestOne (0.01s)\n--- FAIL: TestRelayAck/subtestTwo (0.01s)\n"
+				ev.logs[5] = "2026-12-28T02:05:00.9235420Z --- FAIL: TestRelayAck/subtestOne (0.01s)\n2026-12-28T02:05:00.9235421Z --- FAIL: TestRelayAck/subtestTwo (0.01s)\n"
 			},
 			rerun:  true,
 			reason: "TestRelayAck",
@@ -279,8 +279,8 @@ func TestDeployRerunDecision(t *testing.T) {
 			mutate: func(t *testing.T, ev *rerunEvidence) {
 				setRerunJob(t, ev, 4, "failure")
 				setRerunJob(t, ev, 5, "failure")
-				ev.logs[4] = "--- FAIL: TestCharlie (0.01s)\n--- FAIL: TestAlpha (0.01s)\n"
-				ev.logs[5] = "--- FAIL: TestBravo (0.01s)\n"
+				ev.logs[4] = "2026-12-28T02:05:00.9235420Z --- FAIL: TestCharlie (0.01s)\n2026-12-28T02:05:01.0000000Z --- FAIL: TestAlpha (0.01s)\n"
+				ev.logs[5] = "2026-12-28T02:05:02.0000000Z --- FAIL: TestBravo (0.01s)\n"
 			},
 			rerun:  true,
 			reason: "TestAlpha,TestBravo,TestCharlie",
@@ -290,8 +290,19 @@ func TestDeployRerunDecision(t *testing.T) {
 			mutate: func(t *testing.T, ev *rerunEvidence) {
 				setRerunJob(t, ev, 4, "failure")
 				setRerunJob(t, ev, 5, "failure")
-				ev.logs[4] = "--- FAIL: TestAlpha (0.01s)\n--- FAIL: TestBravo (0.01s)\n"
-				ev.logs[5] = "--- FAIL: TestCharlie (0.01s)\n--- FAIL: TestDelta (0.01s)\n"
+				ev.logs[4] = "2026-12-28T02:05:00.9235420Z --- FAIL: TestAlpha (0.01s)\n2026-12-28T02:05:01.0000000Z --- FAIL: TestBravo (0.01s)\n"
+				ev.logs[5] = "2026-12-28T02:05:02.0000000Z --- FAIL: TestCharlie (0.01s)\n2026-12-28T02:05:03.0000000Z --- FAIL: TestDelta (0.01s)\n"
+			},
+			rerun:  false,
+			reason: "4 distinct top-level tests",
+		},
+		{
+			name: "four test failures refuse even beside timeout evidence",
+			mutate: func(t *testing.T, ev *rerunEvidence) {
+				setRerunJob(t, ev, 4, "failure")
+				setRerunJob(t, ev, 5, "failure")
+				ev.logs[4] = "2026-12-28T02:05:00.9235420Z --- FAIL: TestAlpha (0.01s)\n2026-12-28T02:05:01Z --- FAIL: TestBravo (0.01s)\n"
+				ev.logs[5] = "2026-12-28T02:05:02Z --- FAIL: TestCharlie (0.01s)\n2026-12-28T02:05:03Z --- FAIL: TestDelta (0.01s)\npanic: test timed out after 15m0s\n"
 			},
 			rerun:  false,
 			reason: "4 distinct top-level tests",
@@ -299,19 +310,28 @@ func TestDeployRerunDecision(t *testing.T) {
 		{
 			name: "DATA RACE refuses despite a test failure",
 			mutate: func(_ *testing.T, ev *rerunEvidence) {
-				ev.logs[5] = "--- FAIL: TestRelayAck (0.01s)\nWARNING: DATA RACE\n"
+				ev.logs[5] = "2026-12-28T02:05:00.9235420Z --- FAIL: TestRelayAck (0.01s)\n2026-12-28T02:05:00.9300000Z WARNING: DATA RACE\n"
 			},
 			rerun:  false,
 			reason: "DATA RACE",
 		},
 		{
-			name: "shell characters in a test name are not returned",
+			name: "unparseable shell characters refuse despite a lost runner",
 			mutate: func(_ *testing.T, ev *rerunEvidence) {
-				ev.logs[5] = "--- FAIL: TestRelayAck;touch_bad (0.01s)\n"
+				ev.logs[5] = "2026-12-28T02:05:00.9235420Z --- FAIL: TestRelayAck;touch_bad (0.01s)\n"
+				ev.annotations = map[int]string{5: timeLimitAnnotation}
 			},
 			rerun:     false,
-			reason:    "no positive stall evidence",
+			reason:    "unparseable --- FAIL",
 			reasonNot: "touch_bad",
+		},
+		{
+			name: "timestamped BOM-prefixed test failure reruns",
+			mutate: func(_ *testing.T, ev *rerunEvidence) {
+				ev.logs[5] = "\uFEFF2026-12-28T02:05:00.9235420Z --- FAIL: TestRelayAck (0.01s)\n"
+			},
+			rerun:  true,
+			reason: "TestRelayAck",
 		},
 		{
 			name: "failed Linux job beside a stalled shard",
@@ -356,6 +376,17 @@ func TestDeployRerunDecision(t *testing.T) {
 			},
 			rerun:  true,
 			reason: "run cancelled, job annotated",
+		},
+		{
+			name: "cancelled run with a failed test and lost annotation refuses",
+			mutate: func(t *testing.T, ev *rerunEvidence) {
+				ev.run["conclusion"] = "cancelled"
+				setRerunJob(t, ev, 5, "cancelled")
+				ev.logs[5] = "2026-12-28T02:05:00.9235420Z --- FAIL: TestRelayAck (0.01s)\n"
+				ev.annotations = map[int]string{5: timeLimitAnnotation}
+			},
+			rerun:  false,
+			reason: "failed a test",
 		},
 		{
 			name: "cancelled run and cancelled job without an annotation (manual cancel) is refused",
