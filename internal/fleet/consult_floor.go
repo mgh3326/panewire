@@ -191,6 +191,9 @@ func (a *App) staticDrop(row CatalogRow, req selReq, floor string, rungs rungInd
 			return "grade_insufficient", "", nil
 		}
 	}
+	if req.work.active() && !slices.Contains(req.work.Seats, row.Profile+"@"+row.Effort) {
+		return "not_work_seat", "", nil
+	}
 	roleCap := req.route.roleEffortFor(row)
 	switch {
 	case row.Gate != "default" && row.Gate != "escalation" && row.Gate != "consult_only":

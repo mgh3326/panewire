@@ -30,6 +30,7 @@ const routingDocKey = "policy/model-routing"
 // RoutingPolicy is the machine-readable v1 block of policy/model-routing.
 // Unknown fields are ignored so the desk can extend the document.
 type RoutingPolicy struct {
+	Work    map[string]WorkRule    `json:"work,omitempty"`
 	Version int                    `json:"version"`
 	Roles   map[string]RoutingRule `json:"roles"`
 }
@@ -155,6 +156,11 @@ func (p RoutingPolicy) validate() error {
 	}
 	if len(p.Roles) == 0 {
 		return fmt.Errorf("routing policy has no roles")
+	}
+	for name, rule := range p.Work {
+		if err := rule.validate(name); err != nil {
+			return err
+		}
 	}
 	for name, r := range p.Roles {
 		if len(r.Allowed) == 0 {
@@ -359,6 +365,7 @@ type routing struct {
 	version int    // table version; 0 for builtin_default
 	source  string // hk, cache@vN or builtin_default
 	rule    *RoutingRule
+	work    map[string]WorkRule
 	allowed []string // nil = any profile
 	// downgradedFrom names the role whose exhaustion led to this downgrade
 	// selection.
@@ -393,7 +400,7 @@ func (a *App) routeFor(ctx context.Context, seatRole, override string) (*routing
 		return &routing{role: role, source: routingSourceBuiltin}, nil
 	}
 	role := firstNonempty(override, seatRole)
-	r := &routing{role: role, version: p.Version, source: source}
+	r := &routing{role: role, version: p.Version, source: source, work: p.Work}
 	if role == "" {
 		return r, nil
 	}

@@ -492,6 +492,8 @@ func (p *selPlan) runningJob(accountKey string) string {
 }
 
 type selReq struct {
+	work            *workSelection
+	workAmbiguous   bool
 	grade           string
 	designSession   bool
 	t               string
@@ -1083,6 +1085,11 @@ func (a *App) selectProfile(ctx context.Context, s Spawn) (*selPlan, error) {
 	if _, ok := gradeOrder[req.grade]; !ok && !req.route.top() {
 		return nil, fail(exitSeatRefused, "unreadable task grade %q", req.grade)
 	}
+	if s.Role == "implementer" && req.route.role == s.Role {
+		name, ambiguous := titleWork(task.Title)
+		req.workAmbiguous = ambiguous
+		req.work = a.resolveWork(name, req.route)
+	}
 	req.urgency, req.urgencySource = resolveUrgency(s.Urgency, task)
 	req.expected, req.expectedUnreadable = taskExpected(task)
 	return a.selectFor(ctx, s, req)
@@ -1115,6 +1122,12 @@ func (a *App) selectFor(ctx context.Context, s Spawn, req selReq) (*selPlan, err
 	}
 	if a.LiveAccountJobs != nil {
 		p.runningJobs, p.runningJobsErr = a.LiveAccountJobs(ctx, a.RequestID)
+	}
+	if req.workAmbiguous {
+		p.degraded = append(p.degraded, "work_marker_ambiguous")
+	}
+	if req.work != nil && req.work.invalid {
+		p.degraded = append(p.degraded, "work_seats_invalid")
 	}
 	if req.expectedUnreadable {
 		p.degraded = append(p.degraded, "expected_unreadable")
@@ -1195,7 +1208,7 @@ func (a *App) selectFor(ctx context.Context, s Spawn, req selReq) (*selPlan, err
 	}
 	staticPassing, fallbackRungs := 0, 0
 	for _, row := range rows {
-		c := &selCand{row: row, tier: -1, ignoreGrade: req.route.top(), policySeat: policy.isSeat(row, req.grade)}
+		c := &selCand{row: row, tier: -1, ignoreGrade: req.route.top() || req.work.active(), policySeat: policy.isSeat(row, req.grade)}
 		cooling := snapshot != nil && snapshot.cools(row, p.at)
 		reason, seatName, seat := a.staticDrop(row, req, floor, rungs, cooling)
 		probeReason := reason
@@ -1328,6 +1341,12 @@ func (a *App) selectFor(ctx context.Context, s Spawn, req selReq) (*selPlan, err
 	if p.chosen == nil {
 		if pres.refreshPending {
 			return p, ErrQuotaRefreshPending
+		}
+		if req.work.active() && req.work.OnUnavailable == "grade" {
+			retry := *req.work
+			retry.Fallback = true
+			req.work = &retry
+			return a.selectFor(ctx, s, req)
 		}
 		if req.consultFallbackFamily != "" && !req.consultFamilyFallbackUsed && p.otherFamilyAdmissionFailed() {
 			req.excludeFamilies = slices.DeleteFunc(slices.Clone(req.excludeFamilies), func(family string) bool {
@@ -1941,6 +1960,9 @@ func (p *selPlan) record() map[string]any {
 		}
 		chosen["why"] = why
 		rec["chosen"] = chosen
+	}
+	if p.req.work != nil {
+		rec["work"] = p.req.work.record()
 	}
 	if len(p.degraded) > 0 {
 		rec["degraded"] = p.degraded

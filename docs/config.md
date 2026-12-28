@@ -1939,7 +1939,7 @@ carries `policy_file` and `policy_overrides`.
 
 ### `panewire plan`
 
-`panewire plan [--grade G] --t T0..T3 [--role R] [--tags a,b] [--effort E]
+`panewire plan [--grade G] --t T0..T3 [--role R] [--work NAME] [--tags a,b] [--effort E]
 [--urgency normal|urgent] [--exclude-host a,b] [--exclude-pool P,P] [--author-family F]
 [--allow-escalation] [--json]` answers "right now, which host and which
 model would a spawn get" without a task or brief. It is live and read-only:
@@ -2000,6 +2000,42 @@ E6 — there is nothing to resolve, so selection drops the row as
 `no_launch_effort` and tries the next candidate instead of failing the whole
 plan on it (hk 4605). A profile named explicitly (`spawn -m`) still takes the
 catalog's own refusal, `catalog row has no launch effort`.
+
+### Work seats
+
+For automatic implementer selection, put `(work drawing)` anywhere in the
+task title alongside `(grade A, T1)`. Each automatic spawn, replacement or
+respawn reads the title. The markers can appear in either order and match
+case-insensitively. Names normalize to lowercase and must match
+`[a-z][a-z0-9-]{1,31}`. Malformed marks are ignored. Different names in one
+title cancel the mark and add `work_marker_ambiguous` to the degraded notes.
+Reviewers, consults, explicit model choices, resolve and ladder steps ignore
+the mark. Use `panewire plan --grade A --t T1 --work drawing` to preview it.
+Only the implementer role accepts `--work`, and only on `plan`.
+
+The optional `work` object in the v1 JSON block of `policy/model-routing`
+maps each lowercase name to an object with `seats` and `on_unavailable`.
+Change a list only on a recorded operator decision. The usual routing cache
+includes these entries. Each seat must be a unique `profile@effort` with a
+canonical catalog profile and a known effort. Invalid names, malformed or
+repeated seats and unknown `on_unavailable` values invalidate the document.
+Selection checks profiles against the seat policy and permits one seat per
+harness (`Kind`). An unknown profile, launch alias or repeated harness
+discards the whole list with a warning and `work_seats_invalid`. Missing,
+empty and discarded lists use ordinary grade selection.
+
+A valid nonempty list filters catalog rows after role and grade checks and
+before gate and effort checks (`not_work_seat`). Task grade stays a floor.
+Host order, readiness, gates, effort, quota, cooling, caps and admission
+cutoffs still apply. Within a host, tier, waste risk, credit pacing, headroom
+and quota room decide among seats regardless of their grades or list order.
+
+If no listed seat is admitted, `wait` (the default) returns the normal
+selection refusal and exit code. `grade` retries once using ordinary grade
+selection. A pending quota refresh waits under either setting. The selection
+record's `work` object and the plan's work line show the name, seats, policy
+and whether the list was used. The record adds `fallback: true` on a grade
+retry.
 
 ### Role names
 

@@ -35,12 +35,14 @@ type planOpts struct {
 
 	// expected is the job's expected duration for the headroom key (--expected).
 	expected string
+	work     string
 }
 
 func (a *App) planCmd(ctx context.Context, args []string) (err error) {
 	defer func() { a.refusalEvent("plan", "", err) }()
 	var o planOpts
 	f := flags("plan")
+	f.StringVar(&o.work, "work", "", "task work name (implementer only)")
 	f.StringVar(&o.grade, "grade", "", "task grade (C, B, A, A+, S, S+, SS); for consult, the asker's grade, optional")
 	f.StringVar(&o.t, "t", "", "task scale T0..T3")
 	f.StringVar(&o.role, "role", "implementer", "seat role")
@@ -59,6 +61,12 @@ func (a *App) planCmd(ctx context.Context, args []string) (err error) {
 	}
 	if f.NArg() > 0 {
 		return fail(exitUsage, "plan takes no positional arguments")
+	}
+	if flagPassed(f, "work") {
+		if o.role != "implementer" || !workName.MatchString(o.work) {
+			return fail(exitUsage, "--work needs --role implementer and a valid work name")
+		}
+		o.work = strings.ToLower(o.work)
 	}
 	expected, unreadable := parseExpected(o.expected)
 	if unreadable {
@@ -119,6 +127,7 @@ func (a *App) planCmd(ctx context.Context, args []string) (err error) {
 		a.printPlan(o.json, map[string]any{"mode": "plan", "routing_role": o.role, "outcome_code": outcomeForError(e)}, nil, nil, nil, "", e)
 		return e
 	}
+	req.work = a.resolveWork(o.work, req.route)
 	// The selection and the host walk share one read of the announced resets.
 	ctx, _ = a.withAnnouncedResets(ctx)
 	sel, selErr := a.selectFor(ctx, s, req)
@@ -274,6 +283,9 @@ func (a *App) printPlan(asJSON bool, out map[string]any, sel *selPlan, pp *place
 	fmt.Fprintf(a.Out, "plan grade=%s t=%s role=%s urgency=%s tiers=%s\n", sel.req.grade, sel.req.t, sel.req.role, sel.req.urgency, strings.Join(sel.order, ">"))
 	if rt := sel.req.route; rt != nil {
 		fmt.Fprintf(a.Out, "routing role=%s version=%d policy_source=%s%s\n", firstNonempty(rt.role, "-"), rt.version, rt.source, map[bool]string{true: " downgraded_from=" + rt.downgradedFrom}[rt.downgradedFrom != ""])
+	}
+	if w := sel.req.work; w != nil {
+		fmt.Fprintf(a.Out, "work %s seats=%s on_unavailable=%s used=%t fallback=%t\n", w.Name, firstNonempty(strings.Join(w.Seats, ","), "none"), w.OnUnavailable, w.Used, w.Fallback)
 	}
 	if fe := sel.familyEffort; fe != nil {
 		// The chosen rung's role effort came from family_effort, which also
