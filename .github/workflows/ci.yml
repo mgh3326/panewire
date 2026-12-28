@@ -200,19 +200,19 @@ jobs:
     needs: [store-paths]
     if: ${{ !cancelled() && ((github.event_name != 'pull_request' && contains(fromJSON('["all","postgres"]'), inputs.suite || 'all')) || (github.event_name == 'pull_request' && needs.store-paths.outputs.store != 'false')) }}
     runs-on: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PANEWIRE_POST_LINUX_RUNNER) || 'ubuntu-latest' }}
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-          POSTGRES_DB: panewire
-        ports: ["55432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ inputs.ref }}
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ci-launcher
+          sparse-checkout: scripts/ci-start-db.sh
+          sparse-checkout-cone-mode: false
+      - name: Start Postgres
+        run: .ci-launcher/scripts/ci-start-db.sh postgres
       - uses: ./.github/actions/setup-go-cached
       - name: store contract and must-ack on Postgres
         if: ${{ github.event_name == 'pull_request' }}
@@ -256,6 +256,9 @@ jobs:
           if grep -- '--- SKIP' "$RUNNER_TEMP/postgres-migrate.log" | grep -qiv mysql; then
             echo "a Postgres test skipped"; exit 1
           fi
+      - name: Remove Postgres
+        if: always()
+        run: docker rm -f panewire-ci-postgres || true
 
   mysql:
     # The hub inbox's MySQL backend (docs/hub-mysql.md, hk 4898 phase 1b): the
@@ -270,27 +273,21 @@ jobs:
     needs: [store-paths]
     if: ${{ !cancelled() && ((github.event_name != 'pull_request' && contains(fromJSON('["all","mysql"]'), inputs.suite || 'all')) || (github.event_name == 'pull_request' && needs.store-paths.outputs.store != 'false')) }}
     runs-on: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PANEWIRE_POST_LINUX_RUNNER) || 'ubuntu-latest' }}
-    services:
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
-          MYSQL_DATABASE: panewire
-        ports: ["127.0.0.1:53306:3306"]
-        options: >-
-          --health-cmd "mysqladmin ping -h 127.0.0.1" --health-interval 5s --health-timeout 5s --health-retries 20
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-          POSTGRES_DB: panewire
-        ports: ["55432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ inputs.ref }}
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ci-launcher
+          sparse-checkout: scripts/ci-start-db.sh
+          sparse-checkout-cone-mode: false
+      - name: Start Postgres
+        run: .ci-launcher/scripts/ci-start-db.sh postgres
+      - name: Start MySQL
+        run: .ci-launcher/scripts/ci-start-db.sh mysql
       - uses: ./.github/actions/setup-go-cached
       - name: store copy round trips
         env:
@@ -350,6 +347,12 @@ jobs:
           go test -count=1 -v -run "$pattern" . 2>&1 | tee "$RUNNER_TEMP/mysql-store.log" || status=$?
           scripts/ci-db-results.sh mysql "$RUNNER_TEMP/mysql-store.log" "$RUNNER_TEMP/backend-tests.txt"
           exit "$status"
+      - name: Remove MySQL
+        if: always()
+        run: docker rm -f panewire-ci-mysql || true
+      - name: Remove Postgres
+        if: always()
+        run: docker rm -f panewire-ci-postgres || true
 
   ci-ok:
     # Aggregate gate check: PR CI reports a check run named ci-ok. On
