@@ -197,7 +197,21 @@ func spawnParkReason(rc int, text string) string {
 // read as spawnParkReason reads it.
 func spawnParkReasonFor(rc int, text string, tried []fleet.PlacementCandidateRecord) string {
 	// A mock lane's refusal is never parked, whichever record carries it.
-	if rc != 80 || len(tried) == 0 || !strings.Contains(text, "no remote candidate completed") || strings.Contains(text, "mock_lane_remote_refused") {
+	if strings.Contains(text, "mock_lane_remote_refused") {
+		return spawnParkReason(rc, text)
+	}
+	// A wake target that does not accept is capacity when this pass saw a
+	// disconnected candidate: the node may connect again within seconds, and
+	// its connect event wakes the park (hk 11424). An escalation in the text
+	// still ends the request, as does a pass whose records name no
+	// disconnected candidate.
+	if rc == 81 && strings.HasPrefix(text, "wake target did not accept spawn") && len(tried) != 0 && !strings.Contains(text, "role_exhausted_escalate") {
+		if reason := spawnParkReasonOfRefusals(tried); slices.Contains(parkreason.Split(reason), spawnParkNodeDisconnected) {
+			return reason
+		}
+		return spawnParkReason(rc, text)
+	}
+	if rc != 80 || len(tried) == 0 || !strings.Contains(text, "no remote candidate completed") {
 		return spawnParkReason(rc, text)
 	}
 	return spawnParkReasonOfRefusals(tried)

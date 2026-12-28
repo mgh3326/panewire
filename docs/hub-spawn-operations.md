@@ -269,7 +269,12 @@ has a limit (`expires_ms>0`), the request is parked instead of ending
 `retryable`. The refusal is read by `spawnParkReasonFor` (`hub_spawn_park.go`):
 a rc 80 `no remote candidate completed` refusal names the reasons its tried
 hosts' own refusal codes give, and any other refusal is read from its text by
-`spawnParkReason`, as is a pass that recorded no candidates.
+`spawnParkReason`, as is a pass that recorded no candidates. A rc 81
+`wake target did not accept spawn` refusal is read by the same candidate
+records when one of them carries `disconnected`, so a moment in which every
+node reads disconnected parks as `node_disconnected` (and every other named
+blocker) instead of ending the request `retryable` seconds before the nodes
+return (hk 11424).
 
 | Placement refusal | `reason` | Class | Woken early by |
 |---|---|---|---|
@@ -277,7 +282,7 @@ hosts' own refusal codes give, and any other refusal is read from its text by
 | every eligible candidate is in a pool at its concurrency cap | `pool_cap` | self-clearing | a job leaving a node's active set |
 | `QUOTA_*`, `quota_exhausted`, `quota_unconfirmed`, rc 86/87/89; rc 80 with a tried host whose code is `quota…` | `quota` | self-clearing | a finished quota refresh |
 | rc 80 with a tried host whose code is `checkout_refused:branch_in_use`, the rest not accepting or excluded (hk 6702) | `branch_in_use` | needs person (free the branch) | its timer only: the holding worktree may end |
-| a node did not connect / is not connected (`hub_node_unavailable`) | `node_disconnected` | self-clearing for ten minutes, then needs person (node down 10 min or more) | a node connect |
+| a node did not connect / is not connected (`hub_node_unavailable`), or a rc 81 wake-target refusal whose pass saw a `disconnected` candidate | `node_disconnected` | self-clearing for ten minutes, then needs person (node down 10 min or more) | a node connect |
 | rc 81: no awake host admitted / no host admitted / no candidate accepted | `host_full` | self-clearing | a node connect, a job leaving a node |
 | `role_no_candidate` (no profile passes), `NO_ELIGIBLE_HOST`, a bare `not_accepting` (the node's own acceptance) | `no_eligible_host` | self-clearing | a node connect |
 | a tried host's `not_accepting(on_battery)` (a listed laptop on battery) | `host_not_accepting(on_battery)` | needs person (connect power, or turn on its battery switch) | a battery switch turned on |
