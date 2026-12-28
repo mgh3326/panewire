@@ -6,7 +6,8 @@ usage() {
   exit 2
 }
 
-database=${1:-}
+[[ "$#" -eq 1 ]] || usage
+database=$1
 case "$database" in
   postgres)
     image=postgres:17

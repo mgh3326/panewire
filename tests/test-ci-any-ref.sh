@@ -228,17 +228,31 @@ def validate(wf_text: str, ci_text: str) -> None:
     assert 'resolve-ci-ref "${{ inputs.ref }}"' not in wf_text, \
         "inputs.ref must not be expanded into the run script"
 
-    # exact checkout: candidate checkouts honor inputs.ref, while the sparse
-    # launcher checkout stays pinned to the reusable workflow's source revision.
-    n_checkout = len(re.findall(r"uses: actions/checkout@[\w.:-]+", ci_text))
-    n_candidate_ref = len(re.findall(r"ref: \$\{\{ inputs\.ref \}\}", ci_text))
-    n_workflow_ref = len(re.findall(r"ref: \$\{\{ job\.workflow_sha \}\}", ci_text))
-    n_launcher_path = len(re.findall(r"path: \.ci-launcher", ci_text))
-    n_workflow_repository = len(re.findall(r"repository: \$\{\{ job\.workflow_repository \}\}", ci_text))
-    assert n_checkout > 0 and n_checkout == n_candidate_ref + n_workflow_ref, \
-        f"every checkout must pin either inputs.ref or the workflow revision ({n_candidate_ref}+{n_workflow_ref}/{n_checkout})"
-    assert n_workflow_ref == n_launcher_path == n_workflow_repository == 2, \
-        f"both database jobs must sparsely checkout their workflow launcher ({n_workflow_ref}/{n_launcher_path}/{n_workflow_repository})"
+    # Keep each candidate checkout pinned to the selected sha and each sparse
+    # launcher checkout pinned to the reusable workflow's source revision.
+    checkout_blocks = [
+        block for block in re.split(r"(?m)(?=^      - )", ci_text)
+        if re.search(r"(?m)^      - uses: actions/checkout@", block)
+    ]
+    launcher_count = 0
+    for block in checkout_blocks:
+        refs = re.findall(r"(?m)^          ref: (.+)$", block)
+        repositories = re.findall(r"(?m)^          repository: (.+)$", block)
+        launcher = re.search(r"(?m)^          path: \.ci-launcher$", block) is not None
+        assert len(refs) == 1, f"checkout step must have exactly one ref: {block}"
+        if launcher:
+            launcher_count += 1
+            assert refs[0] == "${{ job.workflow_sha }}", \
+                f"launcher checkout must use the workflow revision, got {refs[0]!r}"
+            assert repositories == ["${{ job.workflow_repository }}"], \
+                f"launcher checkout must use the workflow repository, got {repositories}"
+        else:
+            assert refs[0] == "${{ inputs.ref }}", \
+                f"candidate checkout must use inputs.ref, got {refs[0]!r}"
+            assert not repositories, \
+                f"candidate checkout must not override the repository, got {repositories}"
+    assert launcher_count == 2, \
+        f"both database jobs must sparsely checkout their workflow launcher, got {launcher_count}"
     for text in (ci_text, wf_text):
         assert not re.search(r"\bgit (merge(?!-base)|pull|rebase|reset)\b", text), \
             "workflow must not merge or move the checkout onto main"
@@ -256,6 +270,28 @@ def expect_red(wf_text: str, ci_text: str, name: str) -> None:
     except AssertionError:
         return
     raise AssertionError(f"mutant({name}) went undetected")
+
+
+def replace_checkout_ref(ci_text: str, job: str, old_ref: str, new_ref: str, occurrence: int = 0) -> str:
+    match = re.search(rf"(?ms)^  {job}:\n(.*?)(?=^  \w|\Z)", ci_text)
+    assert match, f"missing job {job!r} for checkout mutant"
+    blocks = re.split(r"(?m)(?=^      - )", match.group(1))
+    found = 0
+    for index, block in enumerate(blocks):
+        if not re.search(r"(?m)^      - uses: actions/checkout@", block):
+            continue
+        if old_ref not in block:
+            continue
+        if found == occurrence:
+            blocks[index] = re.sub(
+                r"(?m)^          ref: .+$",
+                f"          ref: {new_ref}",
+                block,
+                count=1,
+            )
+            return ci_text[:match.start(1)] + "".join(blocks) + ci_text[match.end(1):]
+        found += 1
+    raise AssertionError(f"checkout ref {old_ref!r} occurrence {occurrence} not found in {job!r}")
 
 
 # Mutant 1: merge main into the checkout -> must be RED.
@@ -371,7 +407,38 @@ mutant_deploy_perm = wf.replace(
 )
 expect_red(mutant_deploy_perm, ci, "deploy-without-statuses")
 
-print("structural checks ok (incl. 15 mutants)")
+# The workflow checkout must keep the candidate pin while the launcher uses
+# the reusable workflow's own revision.
+mutant_build_launcher = replace_checkout_ref(
+    ci,
+    "vet",
+    "${{ inputs.ref }}",
+    "${{ job.workflow_sha }}",
+)
+mutant_build_launcher = replace_checkout_ref(
+    mutant_build_launcher,
+    "postgres",
+    "${{ job.workflow_sha }}",
+    "${{ inputs.ref }}",
+)
+expect_red(wf, mutant_build_launcher, "build-launcher-ref-swapped")
+
+mutant_postgres_refs = replace_checkout_ref(
+    ci,
+    "postgres",
+    "${{ inputs.ref }}",
+    "${{ job.workflow_sha }}",
+)
+mutant_postgres_refs = replace_checkout_ref(
+    mutant_postgres_refs,
+    "postgres",
+    "${{ job.workflow_sha }}",
+    "${{ inputs.ref }}",
+    occurrence=1,
+)
+expect_red(wf, mutant_postgres_refs, "postgres-candidate-launcher-ref-swapped")
+
+print("structural checks ok (incl. 17 mutants)")
 PY
 
 # --- live-ish harness: resolver + checkout simulation against a fixture repo ---

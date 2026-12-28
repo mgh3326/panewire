@@ -17,6 +17,7 @@ on:
       - '.tbls/**'
       - '.tbls.yml'
       - '.github/workflows/schema-doc.yml'
+      - 'scripts/ci-start-db.sh'
   workflow_dispatch:
 
 concurrency:

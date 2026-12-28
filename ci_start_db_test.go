@@ -1,6 +1,7 @@
 package panewire
 
 import (
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -114,10 +115,33 @@ esac
 }
 
 func TestCIStartDBUsage(t *testing.T) {
-	cmd := exec.Command("scripts/ci-start-db.sh", "unknown")
-	out, err := cmd.CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "usage:") {
-		t.Fatalf("unknown argument: error=%v output=%q", err, out)
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "no arguments"},
+		{name: "unknown", args: []string{"unknown"}},
+		{name: "too many valid", args: []string{"postgres", "mysql"}},
+		{name: "valid then unknown", args: []string{"mysql", "unknown"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			log := filepath.Join(dir, "docker.log")
+			writeCIDBFixture(t, filepath.Join(dir, "docker"), "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$FAKE_DOCKER_LOG\"\n")
+			cmd := exec.Command("scripts/ci-start-db.sh", tc.args...)
+			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "FAKE_DOCKER_LOG="+log)
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), "usage:") {
+				t.Fatalf("error=%v output=%q; want usage error", err, out)
+			}
+			calls, readErr := os.ReadFile(log)
+			if readErr == nil && len(calls) > 0 {
+				t.Fatalf("usage error called docker: %q", calls)
+			}
+			if readErr != nil && !os.IsNotExist(readErr) {
+				t.Fatalf("read docker log: %v", readErr)
+			}
+		})
 	}
 }
 
@@ -193,13 +217,57 @@ func TestCIWorkflowsStartAndRemoveDatabases(t *testing.T) {
 			if !urlSeen {
 				t.Errorf("job does not use expected URL %q", check.url)
 			}
+			parsedURL, err := url.Parse(check.url)
+			if err != nil {
+				t.Fatalf("parse database URL: %v", err)
+			}
+			wantPort := parsedURL.Port() + ":5432"
+			if check.database == "mysql" {
+				wantPort = parsedURL.Hostname() + ":" + parsedURL.Port() + ":3306"
+			}
+			if gotPort := runCIDBLauncherAndReadPort(t, check.database); gotPort != wantPort {
+				t.Errorf("launcher publishes %q for %s, URL %q requires %q", gotPort, check.database, check.url, wantPort)
+			}
 		})
 	}
-	for _, line := range []string{"55432:5432", "127.0.0.1:53306:3306"} {
-		if !strings.Contains(mustReadCIFile(t, "scripts/ci-start-db.sh"), line) {
-			t.Errorf("launcher does not publish expected port %q", line)
-		}
+}
+
+func runCIDBLauncherAndReadPort(t *testing.T, database string) string {
+	t.Helper()
+	dir := t.TempDir()
+	log := filepath.Join(dir, "docker.log")
+	writeCIDBFixture(t, filepath.Join(dir, "docker"), `#!/usr/bin/env bash
+set -eu
+printf '%s\n' "$*" >> "$FAKE_DOCKER_LOG"
+case "$1" in
+  pull|rm) exit 0 ;;
+  inspect) echo healthy ;;
+  exec) echo server-version ;;
+esac
+`)
+	cmd := exec.Command("scripts/ci-start-db.sh", database)
+	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "FAKE_DOCKER_LOG="+log)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("run launcher for %s: %v; output %q", database, err, out)
 	}
+	calls, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatalf("read fake docker log: %v", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "run" {
+			continue
+		}
+		for i := 0; i+1 < len(fields); i++ {
+			if fields[i] == "-p" {
+				return fields[i+1]
+			}
+		}
+		t.Fatalf("docker run for %s has no -p argument: %q", database, line)
+	}
+	t.Fatalf("launcher for %s did not run a container: %q", database, calls)
+	return ""
 }
 
 func readCIDBWorkflowJobs(t *testing.T, path string) map[string]struct {
