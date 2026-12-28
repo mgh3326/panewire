@@ -99,6 +99,7 @@ type PoolView struct {
 	Urgency            *float64
 	ResetHours         *float64
 	RankProjected      *float64
+	RankEarly          bool // Any projecting longest window is under 5% elapsed.
 	WorstLongProjected *float64
 	ShortUsed          *float64
 	// Credit is a prepaid credit pool's hand-entered balance, nil when the
@@ -1006,6 +1007,7 @@ func (q CLIQuota) Pools(ctx context.Context) (map[string]PoolView, error) {
 				if ranking && w > longestW {
 					longestW = w
 					v.Urgency, v.ResetHours, v.RankProjected = nil, nil, nil
+					v.RankEarly = false
 				}
 				if werr == nil && !ranking && b.UsedPct != nil && (v.ShortUsed == nil || *b.UsedPct > *v.ShortUsed) {
 					v.ShortUsed = b.UsedPct
@@ -1017,11 +1019,12 @@ func (q CLIQuota) Pools(ctx context.Context) (map[string]PoolView, error) {
 					if ranking && (v.WorstLongProjected == nil || *x > *v.WorstLongProjected) {
 						v.WorstLongProjected = x
 					}
-					if ranking && w == longestW && (v.RankProjected == nil || *x > *v.RankProjected) {
-						v.RankProjected = x
-					}
 					if ranking && w == longestW {
+						if v.RankProjected == nil || *x > *v.RankProjected {
+							v.RankProjected = x
+						}
 						if reset, e := time.Parse(time.RFC3339Nano, b.ResetsAt); e == nil {
+							v.RankEarly = v.RankEarly || earlyWindow(w, reset.Sub(now))
 							if hours := reset.Sub(now).Hours(); hours > 0 {
 								if u := (100 - *x) / hours; v.Urgency == nil || u > *v.Urgency {
 									urg, left := u, hours
@@ -1054,12 +1057,16 @@ func (q CLIQuota) Pools(ctx context.Context) (map[string]PoolView, error) {
 	return pools, nil
 }
 
-// projectAtReset is pacelever's Pace expressed as a percentage: the used
-// share divided by the elapsed share of the window. A bucket that is past its
-// reset or unreadable has no projection. A long window less than 5% elapsed
-// projects its used share; a sub-daily one has no projection yet. Unlike
-// Pace, an over-consumed reading above 100% still projects, so the pool is
-// excluded rather than treated as unpaceable.
+const minElapsedShare = 0.05
+
+func earlyWindow(window, left time.Duration) bool {
+	return float64(left) > (1-minElapsedShare)*float64(window)
+}
+
+// projectAtReset divides the used percentage by the elapsed share, floored
+// at 5% for windows of a day or more. Sub-daily windows under 5% elapsed,
+// unreadable buckets and buckets past reset have no projection. Readings
+// above 100% still project.
 func projectAtReset(used *float64, window, resetsAt string, now time.Time) *float64 {
 	if used == nil || math.IsNaN(*used) || math.IsInf(*used, 0) || *used < 0 {
 		return nil
@@ -1077,12 +1084,11 @@ func projectAtReset(used *float64, window, resetsAt string, now time.Time) *floa
 	if left <= 0 || fraction > 1 {
 		return nil
 	}
-	if fraction < 0.05 {
+	if earlyWindow(w, left) {
 		if w < 24*time.Hour {
 			return nil
 		}
-		x := *used
-		return &x
+		fraction = minElapsedShare
 	}
 	x := *used / fraction
 	return &x

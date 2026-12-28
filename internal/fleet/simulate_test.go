@@ -246,3 +246,26 @@ func TestSimulateReplaysBareRecordedSelection(t *testing.T) {
 		}
 	}
 }
+
+func TestSimulateFreshWindowChoice(t *testing.T) {
+	for _, tc := range []struct {
+		used, other, chosen, tier string
+		projected                 float64
+	}{
+		{"32", "used=36,reset=+130h12m", "codex-luna", "ranked", 640},
+		{"32", "used=100", "sonnet", "ranked", 640},
+		{"0", "used=100", "sonnet", "waste", 0},
+		{"2", "used=100", "sonnet", "waste", 40},
+		{"2", "used=30,reset=+84h", "codex-luna", "waste", 40},
+	} {
+		rec, _, err := runSimulate(t, "--selection", simulateFixturePath(t),
+			"--set", "claude:window=7d,used="+tc.used+",reset=+162h42m", "--set", "codex:"+tc.other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := candOutcome(rec, "sonnet", "high")
+		if rec["chosen"].(map[string]any)["seat"] != tc.chosen || row["waste_risk"] != false || row["tier"] != tc.tier || row["projected_pct"] != tc.projected || (tc.projected >= 100 && row["paced"] != true) {
+			t.Fatalf("%+v: %v", tc, rec)
+		}
+	}
+}
