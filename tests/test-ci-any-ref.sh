@@ -228,11 +228,17 @@ def validate(wf_text: str, ci_text: str) -> None:
     assert 'resolve-ci-ref "${{ inputs.ref }}"' not in wf_text, \
         "inputs.ref must not be expanded into the run script"
 
-    # exact checkout: every checkout in ci.yml honors inputs.ref; no merge anywhere.
+    # exact checkout: candidate checkouts honor inputs.ref, while the sparse
+    # launcher checkout stays pinned to the reusable workflow's source revision.
     n_checkout = len(re.findall(r"uses: actions/checkout@[\w.:-]+", ci_text))
-    n_ref = len(re.findall(r"ref: \$\{\{ inputs\.ref \}\}", ci_text))
-    assert n_checkout > 0 and n_checkout == n_ref, \
-        f"every checkout must pin inputs.ref ({n_ref}/{n_checkout})"
+    n_candidate_ref = len(re.findall(r"ref: \$\{\{ inputs\.ref \}\}", ci_text))
+    n_workflow_ref = len(re.findall(r"ref: \$\{\{ job\.workflow_sha \}\}", ci_text))
+    n_launcher_path = len(re.findall(r"path: \.ci-launcher", ci_text))
+    n_workflow_repository = len(re.findall(r"repository: \$\{\{ job\.workflow_repository \}\}", ci_text))
+    assert n_checkout > 0 and n_checkout == n_candidate_ref + n_workflow_ref, \
+        f"every checkout must pin either inputs.ref or the workflow revision ({n_candidate_ref}+{n_workflow_ref}/{n_checkout})"
+    assert n_workflow_ref == n_launcher_path == n_workflow_repository == 2, \
+        f"both database jobs must sparsely checkout their workflow launcher ({n_workflow_ref}/{n_launcher_path}/{n_workflow_repository})"
     for text in (ci_text, wf_text):
         assert not re.search(r"\bgit (merge(?!-base)|pull|rebase|reset)\b", text), \
             "workflow must not merge or move the checkout onto main"
