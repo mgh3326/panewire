@@ -475,6 +475,24 @@ func CurrentAttempt(jobs, job string) (string, error) {
 	return NoAttempt, nil
 }
 
+// JobAccountKey is the account key the job's newest spawn receipt records on
+// the node's jobs root, "" when it records none or the job has no ledger; a
+// ledger that cannot be read is an error.
+func JobAccountKey(jobs, job string) (string, error) {
+	a := &App{Jobs: jobs, Now: time.Now}
+	evs, err := a.ledgerEvents(job)
+	if err != nil {
+		return "", err
+	}
+	account := ""
+	for _, ev := range sequenceGroups(evs) {
+		if ev.Kind == "job.spawned" {
+			account = str(ev.Payload, "account_key")
+		}
+	}
+	return account, nil
+}
+
 // quotaStopAnnounceEndLocked is quotaStopAnnounce for a caller that already
 // holds the job's end lock (the watcher's end, endUnlessHubClose).
 func (a *App) quotaStopAnnounceEndLocked(ctx context.Context, j Job, stop quotastop.Stop, attempt string) error {

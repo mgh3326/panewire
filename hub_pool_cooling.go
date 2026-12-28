@@ -1,6 +1,9 @@
 package panewire
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"maps"
 	"strconv"
 	"strings"
@@ -112,26 +115,91 @@ func withinTimeSkew(a, b time.Time, skew time.Duration) bool {
 	return !a.Before(b.Add(-skew)) && !a.After(b.Add(skew))
 }
 
+// quotaHoldKey is the pool_cooling key a provider-limit stop of pool holds:
+// account, when the stopped job's record names an account key of that pool, else
+// the pool's band (hk 11292, docs/fleet-state.md "Hold"). Devin's two bands hold
+// by band whatever the account.
+func quotaHoldKey(pool, account string) string {
+	if quotaAccountHoldable(pool) && fleetStateAccountKeyPattern.MatchString(account) && strings.HasPrefix(account, pool+":") {
+		return account
+	}
+	return fleet.BandKey(pool)
+}
+
+// quotaAccountHoldable reports whether a stop of pool can hold one account.
+func quotaAccountHoldable(pool string) bool {
+	return pool != "devin" && pool != "devin-free"
+}
+
 // Pool cooling is held in hub memory and is lost on hub restart.
 func (h *HubServer) observePoolCooling(reason string, now time.Time) bool {
-	pool, _ := quotaStopReasonFields(reason)
+	pool, until, ok := h.quotaStopCooling(reason, now)
+	if ok {
+		// A stop of the catalog pool devin is a paid-band stop: the SWE-2 free
+		// rungs draw on the free band and cool apart under their own key, so the
+		// paid stop holds only the paid band (fleet.BandKey, hk 4582).
+		h.coolUntil(fleet.BandKey(pool), until, now)
+	}
+	return ok
+}
+
+// observeJobLostCooling is observePoolCooling for a job.lost, which names its
+// job: the hub's record of that job's placement on machine names the account to
+// hold (hk 11292). It runs on the node's websocket reader, which must not wait
+// on the store, so a pool that can hold one account is cooled by a worker that
+// reads the record, a moment after the return.
+func (h *HubServer) observeJobLostCooling(machine string, event hubJobEventPayload, received time.Time) bool {
+	pool, until, ok := h.quotaStopCooling(event.Reason, received)
+	if !ok {
+		return false
+	}
+	if h.inbox == nil || !quotaAccountHoldable(pool) || !until.After(received) {
+		h.coolUntil(fleet.BandKey(pool), until, received)
+		return true
+	}
+	h.closeMu.Lock()
+	defer h.closeMu.Unlock()
+	if !h.closed {
+		h.spawnWorkers.Add(1)
+		go func() {
+			defer h.spawnWorkers.Done()
+			account := h.placedJobAccount(h.closeCtx, machine, event.JobID)
+			h.coolUntil(quotaHoldKey(pool, account), until, received)
+		}()
+	}
+	return true
+}
+
+// placedJobAccount is the account of the hub's record of job's placement on
+// machine, "" when the hub did not place the job there or cannot read it.
+func (h *HubServer) placedJobAccount(ctx context.Context, machine, job string) string {
+	task, err := h.inbox.store.latestSpawnForJob(ctx, job)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) && h.logger != nil {
+			h.logger.Warn("quota stop account lookup failed", "job", job, "error", err)
+		}
+		return ""
+	}
+	if spawnHolderHost(task) != machine {
+		return ""
+	}
+	return placedAccountKeyOf(task)
+}
+
+// quotaStopCooling reads what a quota stop's reason cools: the pool (or the
+// account key a hold names in its place) and until when. ok is false for a
+// reason that cools nothing.
+func (h *HubServer) quotaStopCooling(reason string, now time.Time) (pool string, until time.Time, ok bool) {
+	pool, reset := quotaStopReasonFields(reason)
 	if pool == "commandcode" {
 		if _, creditStop := quotaStopReasonValidatedCreditExhaustedAt(reason, now); creditStop {
-			return false
+			return "", time.Time{}, false
 		}
 	}
-	if pool == "" {
-		return false
+	if pool == "" || !fleetStateTokenPattern.MatchString(fleet.BandKey(pool)) {
+		return "", time.Time{}, false
 	}
-	_, reset := quotaStopReasonFields(reason)
-	// A stop of the catalog pool devin is a paid-band stop: the SWE-2 free
-	// rungs draw on the free band and cool apart under their own key, so the
-	// paid stop holds only the paid band (fleet.BandKey, hk 4582).
-	pool = fleet.BandKey(pool)
-	if !fleetStateTokenPattern.MatchString(pool) {
-		return false
-	}
-	until := now.Add(5 * time.Minute)
+	until = now.Add(5 * time.Minute)
 	if announced, ok := quotaStopReasonAt(reason); ok && reset == "" {
 		// A stop with no observed reset cools for five minutes from when it was
 		// announced (hk 5777): the relay no longer writes that default itself.
@@ -147,18 +215,23 @@ func (h *HubServer) observePoolCooling(reason string, now time.Time) bool {
 			until = parsed
 		}
 	}
+	return pool, until, true
+}
+
+// coolUntil cools key until the later of until and its standing deadline; a
+// deadline that is not ahead of now cools nothing.
+func (h *HubServer) coolUntil(key string, until, now time.Time) {
 	if !until.After(now) {
-		return true
+		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.poolCooling == nil {
 		h.poolCooling = make(map[string]time.Time)
 	}
-	if until.After(h.poolCooling[pool]) {
-		h.poolCooling[pool] = until
+	if until.After(h.poolCooling[key]) {
+		h.poolCooling[key] = until
 	}
-	return true
 }
 
 func (h *HubServer) fleetSnapshot(now time.Time) fleetStateSnapshot {

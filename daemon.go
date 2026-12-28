@@ -322,7 +322,7 @@ func (d *Daemon) Start(ctx context.Context) (startErr error) {
 			}
 			manager.quota.enqueue = manager.enqueue
 			manager.quota.announceNode = quotaNodeAnnounceSession(d.cfg.Hub.Client)
-			manager.quota.hold = func(pool string, until time.Time) { d.cfg.Hub.Client.PublishPoolHold(pool, until) }
+			manager.quota.hold = func(key string, until time.Time) { d.cfg.Hub.Client.PublishPoolHold(key, until) }
 			d.idleWake = manager
 			if err := d.initStallSafety(); err != nil {
 				return err

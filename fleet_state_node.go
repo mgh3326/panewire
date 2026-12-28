@@ -336,7 +336,7 @@ func (client *HubClient) fleetQuotaConfirmedAt(ctx context.Context, key string, 
 	return o.ConfirmedAt.UTC()
 }
 
-// poolHold is a hold the node owes the hub: the band's absolute deadline, when
+// poolHold is a hold the node owes the hub: its key's absolute deadline, when
 // it was last sent, and whether the last send failed or a reconnect asks for it
 // again.
 type poolHold struct {
@@ -355,16 +355,17 @@ const (
 	holdRetryEvery  = 5 * time.Second
 )
 
-// PublishPoolHold asks the hub to keep new placements off pool's band until
-// until, from the first sighting of a provider-limit stop (hk 5562). It is a
+// PublishPoolHold asks the hub to keep new placements off key until until,
+// where key is a pool (held as its band) or one account key (hk 11292), from the
+// first sighting of a provider-limit stop (hk 5562). It is a
 // placement-only hold: the hub sets its pool cooling and runs no exhausted-pool
 // sweep, so it never closes or hands over a job. The hold is kept until its
 // deadline and sent again until then (runPoolHolds): a full queue, a failed
 // write or a reconnect does not lose it. A known reset that is already past
 // (a banner left on an idle pane) holds nothing; only a reset that could not be
 // read (zero until) gets the fixed window, from the first observation. It
-// reports whether a hold stands for the band.
-func (client *HubClient) PublishPoolHold(pool string, until time.Time) bool {
+// reports whether a hold stands for the key.
+func (client *HubClient) PublishPoolHold(key string, until time.Time) bool {
 	now := client.nowUTC().Truncate(time.Millisecond)
 	deadline := until.UTC().Truncate(time.Millisecond)
 	if until.IsZero() {
@@ -372,7 +373,7 @@ func (client *HubClient) PublishPoolHold(pool string, until time.Time) bool {
 	} else if !deadline.After(now) {
 		return false
 	}
-	band := fleet.BandKey(pool)
+	band := fleet.BandKey(key)
 	client.fleetStateMu.Lock()
 	if client.poolHolds == nil {
 		client.poolHolds = map[string]*poolHold{}
