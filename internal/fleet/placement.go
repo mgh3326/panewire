@@ -1824,6 +1824,12 @@ func (a *App) placeAuto(ctx context.Context, s Spawn, brief string) (bool, map[s
 			wakeErr = a.waitForNode(ctx, w, h, req.WaitSeconds)
 		}
 		if wakeErr != nil {
+			// A sleeper has no outcome yet: its record says it was not reached,
+			// as an offline host's without a wake setting does (hk 11424). A
+			// target that was tried keeps what its attempt proved.
+			if c.outcome == "" {
+				c.outcome = "disconnected"
+			}
 			p.wake["error"] = wakeErr.Error()
 			lastNote = wakeErr.Error()
 			continue
