@@ -15,7 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Tests for the automatic rerun of a lost or stalled Deploy run (hk 11017):
+// Tests for the automatic rerun of a lost, stalled, or flaky Deploy run (hk 11415):
 // .github/workflows/deploy-rerun.yml, scripts/deploy-rerun-decide.sh, and the
 // run-name of deploy.yml that carries the candidate sha.
 
@@ -167,12 +167,15 @@ func runRerunDecision(t *testing.T, ev rerunEvidence) (bool, string) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("decision printed %d lines, want rerun= and reason=: %q", len(lines), out)
+	if len(lines) != 3 {
+		t.Fatalf("decision printed %d lines, want rerun=, reason= and failed_tests=: %q", len(lines), out)
 	}
 	reason, ok := strings.CutPrefix(lines[1], "reason=")
 	if !ok {
 		t.Fatalf("second line is not a reason: %q", lines[1])
+	}
+	if _, ok := strings.CutPrefix(lines[2], "failed_tests="); !ok {
+		t.Fatalf("third line is not failed_tests=: %q", lines[2])
 	}
 	switch decided, _ := strings.CutPrefix(lines[0], "rerun="); decided {
 	case "yes":
@@ -185,15 +188,15 @@ func runRerunDecision(t *testing.T, ev rerunEvidence) (bool, string) {
 	}
 }
 
-// TestDeployRerunDecision is the table test of the rerun decision. A lost or
-// stalled macOS job reruns; a test failure, a plain failure, a manual cancel,
-// a superseded run and each unreadable answer are refused with their reasons.
+// TestDeployRerunDecision is the table test of rerun decisions for test flakes,
+// stalls, plain failures, manual cancels, superseded runs and unreadable data.
 func TestDeployRerunDecision(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		mutate func(*testing.T, *rerunEvidence)
-		rerun  bool
-		reason string // a substring the reason must contain
+		name      string
+		mutate    func(*testing.T, *rerunEvidence)
+		rerun     bool
+		reason    string // a substring the reason must contain
+		reasonNot string
 	}{
 		{
 			name:   "15 minute panic with no --- FAIL reruns",
@@ -244,15 +247,71 @@ func TestDeployRerunDecision(t *testing.T) {
 			reason: "no positive stall evidence",
 		},
 		{
-			name: "--- FAIL in one shard beside a lost runner",
+			name: "one failed top-level test reruns",
+			mutate: func(t *testing.T, ev *rerunEvidence) {
+				ev.logs[5] = "--- FAIL: TestRelayAck (0.01s)\n"
+			},
+			rerun:  true,
+			reason: "TestRelayAck",
+		},
+		{
+			name: "one test failure beside a lost runner reruns",
 			mutate: func(t *testing.T, ev *rerunEvidence) {
 				setRerunJob(t, ev, 4, "failure")
 				ev.logs[4] = "--- FAIL: TestRelayAck (0.01s)\n"
 				setRerunJob(t, ev, 5, "cancelled")
 				delete(ev.logs, 5)
+				ev.annotations = map[int]string{5: timeLimitAnnotation}
+			},
+			rerun:  true,
+			reason: "TestRelayAck",
+		},
+		{
+			name: "subtests count as their top-level test",
+			mutate: func(_ *testing.T, ev *rerunEvidence) {
+				ev.logs[5] = "--- FAIL: TestRelayAck/subtestOne (0.01s)\n--- FAIL: TestRelayAck/subtestTwo (0.01s)\n"
+			},
+			rerun:  true,
+			reason: "TestRelayAck",
+		},
+		{
+			name: "three distinct tests across jobs rerun",
+			mutate: func(t *testing.T, ev *rerunEvidence) {
+				setRerunJob(t, ev, 4, "failure")
+				setRerunJob(t, ev, 5, "failure")
+				ev.logs[4] = "--- FAIL: TestCharlie (0.01s)\n--- FAIL: TestAlpha (0.01s)\n"
+				ev.logs[5] = "--- FAIL: TestBravo (0.01s)\n"
+			},
+			rerun:  true,
+			reason: "TestAlpha,TestBravo,TestCharlie",
+		},
+		{
+			name: "four distinct failed tests refuse with count",
+			mutate: func(t *testing.T, ev *rerunEvidence) {
+				setRerunJob(t, ev, 4, "failure")
+				setRerunJob(t, ev, 5, "failure")
+				ev.logs[4] = "--- FAIL: TestAlpha (0.01s)\n--- FAIL: TestBravo (0.01s)\n"
+				ev.logs[5] = "--- FAIL: TestCharlie (0.01s)\n--- FAIL: TestDelta (0.01s)\n"
 			},
 			rerun:  false,
-			reason: "--- FAIL",
+			reason: "4 distinct top-level tests",
+		},
+		{
+			name: "DATA RACE refuses despite a test failure",
+			mutate: func(_ *testing.T, ev *rerunEvidence) {
+				ev.logs[5] = "--- FAIL: TestRelayAck (0.01s)\nWARNING: DATA RACE\n"
+			},
+			rerun:  false,
+			reason: "DATA RACE",
+		},
+		{
+			name: "shell characters in a test name are not returned",
+			mutate: func(_ *testing.T, ev *rerunEvidence) {
+				ev.logs[5] = "--- FAIL: TestRelayAck;touch_bad (0.01s)\n"
+			},
+			rerun:     false,
+			reason:    "no positive stall evidence",
+			reasonNot: "touch_bad",
 		},
 		{
 			name: "failed Linux job beside a stalled shard",
@@ -435,6 +494,9 @@ func TestDeployRerunDecision(t *testing.T) {
 			if !strings.Contains(reason, tc.reason) {
 				t.Errorf("reason %q does not say %q", reason, tc.reason)
 			}
+			if tc.reasonNot != "" && strings.Contains(reason, tc.reasonNot) {
+				t.Errorf("reason %q unexpectedly contains %q", reason, tc.reasonNot)
+			}
 		})
 	}
 }
@@ -447,7 +509,7 @@ func TestDeployRerunDecisionScriptSyntax(t *testing.T) {
 }
 
 // deployRerunIf is the rerun job's condition: a failed or a cancelled Deploy
-// run (hk 11017). A cancelled run is admitted because a job time limit cancels
+// run (hk 11415). A cancelled run is admitted because a job time limit cancels
 // the whole run; the decision script still refuses a manual cancel.
 const deployRerunIf = "${{ github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled' }}"
 
@@ -534,6 +596,25 @@ func checkDeployRerunWorkflow(raw []byte) error {
 	}
 	if !checkout || !decide || !rerunStep {
 		return errors.New("deploy-rerun must check out, decide, then rerun")
+	}
+	var warning bool
+	for _, step := range rerun.Steps {
+		if step.Name != "Warn about failed tests before rerun" {
+			continue
+		}
+		warning = true
+		if step.If != "${{ steps.decide.outputs.rerun == 'yes' && steps.decide.outputs.failed_tests != '' }}" {
+			return errors.New("test warning must run only for a rerun with failed tests")
+		}
+		if step.Env["FAILED_TESTS"] != "${{ steps.decide.outputs.failed_tests }}" {
+			return errors.New("test warning must pass test names through FAILED_TESTS env")
+		}
+		if !strings.Contains(step.Run, "$FAILED_TESTS") || strings.Contains(step.Run, "${{") {
+			return errors.New("test warning must use the FAILED_TESTS env without an event expression")
+		}
+	}
+	if !warning {
+		return errors.New("deploy-rerun has no failed-test warning step")
 	}
 	return nil
 }
