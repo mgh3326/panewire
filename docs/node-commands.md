@@ -1345,7 +1345,10 @@ the scan never enter the result or the log.
 On Linux the node reads `cwd`, `exe` and open descriptor links under
 `/proc`. It tolerates permission denials for these kernel process names:
 `sshd`, `sshd-session`, `(sd-pam)`, `sd-pam`, `ssh-agent`, `gpg-agent`
-and `tailscaled`. Their readable paths still count. On macOS the node lists
+and `tailscaled`. It also tolerates permission denials when `comm` is
+`systemd`, `PPid` in `status` is 1 and a path in `cgroup` ends in
+`/user@<uid>.service/init.scope` for the node's effective UID. All readable
+paths still count. On macOS the node lists
 eligible processes with `ps`, excluding zombies, and reads one `lsof` scan
 with a 32 MiB output limit. The scan includes per-thread working directories.
 A process with an unreadable working directory, open file or executable

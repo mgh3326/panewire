@@ -41,13 +41,13 @@ func nodeScanProcWorktree(ctx context.Context, proc fs.FS, uid int, tree string)
 // A process with no userspace resources, or a process of another effective
 // UID, needs no link reads. The directory owner changes for non-dumpable
 // processes, so status is the source of the effective UID.
-func nodeProcWorktreeCandidate(proc fs.FS, dir string, uid int) (bool, error) {
+func nodeProcWorktreeCandidate(proc fs.FS, dir string, uid int) (candidate bool, parentPID string, err error) {
 	status, err := fs.ReadFile(proc, path.Join(dir, "status"))
 	if errors.Is(err, syscall.ESRCH) {
-		return false, fs.ErrNotExist
+		return false, "", fs.ErrNotExist
 	}
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	var effectiveUID, state, threads, kernel string
 	for line := range strings.SplitSeq(string(status), "\n") {
@@ -57,6 +57,8 @@ func nodeProcWorktreeCandidate(proc fs.FS, dir string, uid int) (bool, error) {
 			if fields := strings.Fields(value); len(fields) == 4 {
 				effectiveUID = fields[1]
 			}
+		case "PPid":
+			parentPID = strings.TrimSpace(value)
 		case "State":
 			state = strings.TrimSpace(value)
 		case "Threads":
@@ -66,7 +68,7 @@ func nodeProcWorktreeCandidate(proc fs.FS, dir string, uid int) (bool, error) {
 		}
 	}
 	got, err := strconv.Atoi(effectiveUID)
-	return got == uid && kernel != "1" && !(strings.HasPrefix(state, "Z ") && threads == "1"), err
+	return got == uid && kernel != "1" && !(strings.HasPrefix(state, "Z ") && threads == "1"), parentPID, err
 }
 
 func nodeProcWorktreeLegacyKernelThread(proc fs.FS, dir string) bool {
@@ -122,7 +124,7 @@ func nodeProcWorktreeLinkMatches(proc fs.FS, name, target, tree string) (bool, e
 }
 
 func nodeReadProcWorktree(ctx context.Context, proc fs.FS, dir string, uid int, tree string) (bool, bool) {
-	candidate, err := nodeProcWorktreeCandidate(proc, dir, uid)
+	candidate, parentPID, err := nodeProcWorktreeCandidate(proc, dir, uid)
 	if errors.Is(err, fs.ErrNotExist) || err == nil && !candidate {
 		return false, true
 	}
@@ -168,18 +170,18 @@ func nodeReadProcWorktree(ctx context.Context, proc fs.FS, dir string, uid int, 
 			return true, true
 		}
 	}
-	if !failed && (!denied || nodeProcWorktreeKnownDaemon(proc, dir)) {
+	if !failed && (!denied || nodeProcWorktreeKnownDaemon(proc, dir, parentPID, uid)) {
 		return false, true
 	}
 	if uid == 0 && nodeProcWorktreeLegacyKernelThread(proc, dir) {
 		return false, true
 	}
 	// A process may have exited (or become a zombie) during the link reads.
-	candidate, err = nodeProcWorktreeCandidate(proc, dir, uid)
+	candidate, _, err = nodeProcWorktreeCandidate(proc, dir, uid)
 	return false, errors.Is(err, fs.ErrNotExist) || err == nil && !candidate
 }
 
-func nodeProcWorktreeKnownDaemon(proc fs.FS, dir string) bool {
+func nodeProcWorktreeKnownDaemon(proc fs.FS, dir, parentPID string, uid int) bool {
 	comm, err := fs.ReadFile(proc, path.Join(dir, "comm"))
 	if err != nil {
 		return false
@@ -187,6 +189,22 @@ func nodeProcWorktreeKnownDaemon(proc fs.FS, dir string) bool {
 	switch strings.TrimSuffix(string(comm), "\n") {
 	case "sshd", "sshd-session", "(sd-pam)", "sd-pam", "ssh-agent", "gpg-agent", "tailscaled":
 		return true
+	case "systemd":
+		if parentPID != "1" {
+			return false
+		}
+		cgroup, err := fs.ReadFile(proc, path.Join(dir, "cgroup"))
+		if err != nil {
+			return false
+		}
+		scope := "/user@" + strconv.Itoa(uid) + ".service/init.scope"
+		for line := range strings.SplitSeq(string(cgroup), "\n") {
+			// Both cgroup versions use hierarchy:controllers:path.
+			fields := strings.SplitN(line, ":", 3)
+			if len(fields) == 3 && strings.HasSuffix(fields[2], scope) {
+				return true
+			}
+		}
 	}
 	return false
 }
