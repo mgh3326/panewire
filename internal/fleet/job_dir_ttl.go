@@ -182,6 +182,11 @@ type jobDirShape struct {
 	// sizes is the size of each entry of paths, -1 for a directory. Only a
 	// disposal shows and compares them (sameInventory).
 	sizes []int64
+	// workCopy is an entry named .git, a directory or a regular file;
+	// workFiles are the regular files jobDirWorkFile names. A symlink is
+	// neither (job_dir_work_files.go).
+	workCopy  bool
+	workFiles []string
 }
 
 func (s jobDirShape) same(o jobDirShape) bool {
@@ -335,6 +340,11 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 			return keep("watcher-active")
 		case a.Now().Sub(newest) < p.TTL:
 			return keep("too-young")
+		}
+		for _, reason := range jobDirWorkReasons(id, shape) {
+			if !waives(reason) {
+				return keep(reason)
+			}
 		}
 		v.remove, v.reason, v.waived = true, "confirmed", waived
 		return v
@@ -544,6 +554,13 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 		}
 		if owed {
 			return keep("relay-owed")
+		}
+	}
+	// (f), the last condition, so that a dir an earlier one keeps still shows
+	// that reason and still has its files uploaded.
+	for _, reason := range jobDirWorkReasons(id, v.shape) {
+		if !waives(reason) {
+			return keep(reason)
 		}
 	}
 	v.remove, v.reason, v.waived = true, "confirmed", waived
@@ -1036,6 +1053,14 @@ func jobDirShapeOfIgnoringEvents(dir string, metadataEvents []string) (jobDirSha
 		}
 		s.paths = append(s.paths, filepath.ToSlash(rel))
 		s.sizes = append(s.sizes, size)
+		// info is the entry itself, so a symlink is neither kind. The name .git
+		// is read without case, as git on a case-insensitive volume reads it.
+		if strings.EqualFold(entry.Name(), ".git") && (info.IsDir() || info.Mode().IsRegular()) {
+			s.workCopy = true
+		}
+		if info.Mode().IsRegular() && jobDirWorkFile(entry.Name()) {
+			s.workFiles = append(s.workFiles, filepath.ToSlash(rel))
+		}
 		return nil
 	})
 	return s, err
