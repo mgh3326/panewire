@@ -109,6 +109,9 @@ type JobDirTTL struct {
 	// refused holds the path and sha256 of each upload hk refused; they are
 	// not sent again while the process runs.
 	refused map[jobDirRefusal]bool
+	// toldFailing is whether the current streak of failing TellKeptWork passes
+	// has logged its warning (job_dir_kept_told.go).
+	toldFailing bool
 	// beforeRecheck runs between the scan and the locked re-check of a dir
 	// the scan would delete; tests only.
 	beforeRecheck func(job string)

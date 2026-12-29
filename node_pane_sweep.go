@@ -342,11 +342,18 @@ func (client *HubClient) sweepJobDirs(ctx context.Context, expiry *fleet.JobDirT
 		client.nodeLoopNoteError(nodeJobDirTTL)
 		return
 	}
-	// The pass has returned and holds none of its locks: its listing is written
-	// now (node_job_dir_listing.go).
 	if listing := client.expireJobDirs(ctx, app, expiry); listing != nil {
-		client.writeJobDirListing(ctx, *listing)
+		client.reportJobDirPass(ctx, app, expiry, *listing)
 	}
+}
+
+// reportJobDirPass is what follows a TTL pass that ran. The pass has returned
+// and holds none of its locks: its listing is written now, when one is due
+// (node_job_dir_listing.go), and, in every hour, the owner lanes are told of
+// the folders it kept for their work (fleet job_dir_kept_told.go).
+func (client *HubClient) reportJobDirPass(ctx context.Context, app *fleet.App, expiry *fleet.JobDirTTL, listing fleet.JobDirListing) {
+	client.writeJobDirListing(ctx, listing)
+	expiry.TellKeptWork(ctx, app, listing)
 }
 
 // expireJobDirs runs the job dir TTL (docs/job-dir-ttl.md), deleting, only

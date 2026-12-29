@@ -249,7 +249,42 @@ This is the last condition: a directory an earlier one keeps is kept for that
 reason, and its reports and results are still uploaded. It holds wherever the
 gate decides — the node's pass, the at-end attempt, the CLI, the dry run and
 the locked re-check before a delete. The lane that owns a `work-files`
-directory can [dispose of it](#disposing-of-a-folder-the-gate-cannot-confirm-hk-10916).
+directory can [dispose of it](#disposing-of-a-folder-the-gate-cannot-confirm-hk-10916),
+and the node [tells that lane](#telling-the-owner-lane-hk-11787) that the
+directory is there.
+
+### Telling the owner lane (hk 11787)
+
+Condition (f) keeps a directory for good, so the node says so, once. After each
+of its hourly TTL passes it sends each owner lane one `lane.event` of type
+`findings` for the folders that pass kept as `work-copy` or `work-files`. It
+does this after the pass has returned, holding none of its locks, also in the
+hours that write no [kept listing](#kept-listing-hk-10937). A dry run, the CLI
+pass, the at-end attempt and a disposal send and record nothing.
+
+- The message names the host and, for each folder, its name, the reason and
+  its size in bytes. It says that nothing deletes these folders by itself. For
+  `work-files` it says to copy what is still needed and gives the
+  [dispose command](#disposing-of-a-folder-the-gate-cannot-confirm-hk-10916)
+  with the lane and those folders (and `--no-owner` when one names no owner);
+  for `work-copy`, which that command refuses, to push or move the work and
+  then remove the copy.
+- The lane is the listing's `owner`. A folder with none, or with the
+  placeholder `default`, goes to the lane the stale-pane notice falls back to.
+- A message names at most 20 folders, the largest first. The rest wait for the
+  next pass.
+- The record of a told folder is `<inbox root>/job-dir-told/<job>.json` (mode
+  0600: the job, the reason and the time), outside the folder, so it is no
+  activity there. It is written only after the send succeeded or was answered
+  as a duplicate. A folder with a record is not told again, whatever its reason
+  or contents become. A pass removes the record of a folder the jobs root no
+  longer lists, and no other; a failed or incomplete listing removes none.
+- The event id is made of the host, the lane and the set of folder names, so a
+  node stopped between the send and the record does not tell twice.
+- A failed send or record logs one warning for a streak of failing passes and
+  is tried again after the next pass.
+
+This changes nothing the pass decides, lists or deletes.
 
 ### Leftovers without `events/`
 

@@ -35,6 +35,9 @@ type JobDirListing struct {
 	Reasons      map[string]JobDirReasonTotal
 	RowsCut      int
 	Rows         []JobDirListingRow
+	// work is every row condition (f) kept, those past the row limit too, in
+	// the order of Rows (job_dir_kept_told.go). The body does not hold it.
+	work []JobDirListingRow
 }
 
 // JobDirReasonTotal is the kept folders of one reason and their known bytes.
@@ -97,8 +100,9 @@ func (b *jobDirListingBuilder) keep(root, path, id string, v jobDirVerdict) {
 // finish is the listing of the pass that ended with sum, keeping at most limit
 // rows.
 func (b *jobDirListingBuilder) finish(at time.Time, root string, ttl time.Duration, sum JobDirTTLSummary, limit int) JobDirListing {
+	// The rows are sorted in place, so b.rows is in the listing's order too.
 	rows, cut := jobDirListingRows(b.rows, limit)
-	return JobDirListing{At: at, Root: root, TTL: ttl, Kept: sum.Keep, KeptBytes: b.keptBytes, Deleted: sum.Delete, DeletedBytes: sum.Bytes, Reasons: b.reasons, RowsCut: cut, Rows: rows}
+	return JobDirListing{At: at, Root: root, TTL: ttl, Kept: sum.Keep, KeptBytes: b.keptBytes, Deleted: sum.Delete, DeletedBytes: sum.Bytes, Reasons: b.reasons, RowsCut: cut, Rows: rows, work: jobDirKeptWork(b.rows)}
 }
 
 // jobDirListingRows sorts rows by bytes, largest first, a null last, then by
