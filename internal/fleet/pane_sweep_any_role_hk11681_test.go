@@ -102,3 +102,21 @@ func TestStalePaneNoticeOfAWaitingImplementer_hk11681(t *testing.T) {
 		})
 	}
 }
+
+// The notice names the newest loss: one that gives no reason is still a loss,
+// and an older one's reason is not its own.
+func TestStalePaneNoticeOfALossWithNoReason_hk11681(t *testing.T) {
+	f := newPaneSweepFixture(t)
+	f.leftJob("j", "implementer")
+	putEvent(t, f.a, "j", "job.lost", map[string]any{"reason": "quota_stop"})
+	putEvent(t, f.a, "j", "job.reprompted", map[string]any{"reason": "quota_stop_resumed"})
+	putEvent(t, f.a, "j", "job.lost", map[string]any{})
+	f.sweeper.TaskState = func(context.Context, string) (TaskStatus, error) {
+		return TaskStatus{State: "developing", JobID: "j"}, nil
+	}
+	f.sweeper.PaneDelivered = func(context.Context, string) (time.Time, bool, error) { return time.Time{}, false, nil }
+	panes := f.stalePass(f.activity("j").Add(24 * time.Hour))
+	if len(panes) != 1 || panes[0].Reason != "lost: no reason recorded" {
+		t.Fatalf("rows %+v; %s", panes, f.warnings())
+	}
+}

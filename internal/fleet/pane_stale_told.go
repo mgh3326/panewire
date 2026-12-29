@@ -179,7 +179,7 @@ func (s *TaskPaneSweeper) stalePane(ctx context.Context, a *App, job staleJob, n
 	var last time.Time
 	kind := ""
 	for _, ev := range ledgerOrder(events) {
-		if ev.Kind != StalePaneToldKind && !ev.when.Before(last) {
+		if ev.Kind != StalePaneToldKind && ev.Kind != paneSweepEndIntentKind && !ev.when.Before(last) {
 			last, kind = ev.when, ev.Kind
 		}
 	}

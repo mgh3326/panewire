@@ -384,3 +384,37 @@ func TestFailedSpawnRevokedWithNoPaneRecorded_hk11681(t *testing.T) {
 		})
 	}
 }
+
+// The task is asked again after the screen save and the settle: its binding can
+// come back to the worker meanwhile.
+func TestFailedSpawnCompletedAsksTheTaskAgainBeforeTheClose_hk11681(t *testing.T) {
+	for name, change := range map[string]func(f *failedSpawnFixture){
+		"bound to this job": func(f *failedSpawnFixture) { f.bind("j") },
+		"unreadable":        func(f *failedSpawnFixture) { f.taskErr = errors.New("hk down") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFailedSpawnFixture(t)
+			f.refusedSpawn("j", "42")
+			f.record("j", "job.completed", map[string]any{})
+			f.bind("other")
+			f.a.Sleep = func(context.Context, time.Duration) error {
+				change(f)
+				return nil
+			}
+			f.passAt("j", 25*time.Hour)
+			f.wantKeptEnded("j")
+		})
+	}
+}
+
+// A job.lost that names no reason does not take an older one's.
+func TestFailedSpawnRecordTakesOnlyTheNewestLossReason_hk11681(t *testing.T) {
+	f := newFailedSpawnFixture(t)
+	pane := f.refusedSpawn("j", "42")
+	f.record("j", "job.lost", map[string]any{"reason": "quota_stop"})
+	f.record("j", "job.reprompted", map[string]any{})
+	f.record("j", "job.lost", map[string]any{})
+	before := f.kinds("j")
+	f.passAt("j", 25*time.Hour)
+	f.wantSweptEnd("j", pane, "lost", "job_lost", "job_lost", before)
+}

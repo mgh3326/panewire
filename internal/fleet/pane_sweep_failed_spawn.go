@@ -180,14 +180,14 @@ func (a *App) repairFailedSpawnRecord(ctx context.Context, f failedSpawn, state 
 	return a.putJobRecord(ctx, f.job.ID, fields)
 }
 
-// paneSweepLostReason is the reason of the job's newest job.lost that names
-// one, "" when none does.
+// paneSweepLostReason is the reason of the current attempt's newest job.lost,
+// "" when that record names none or the attempt has none: an older loss's
+// reason is not this one's.
 func paneSweepLostReason(j Job) string {
+	attempt := ledgerSeq(viewLedger(j.Events).Attempt)
 	for _, ev := range slices.Backward(ledgerOrder(j.Events)) {
-		if ev.Kind == "job.lost" {
-			if reason := str(ev.Payload, "reason"); reason != "" {
-				return reason
-			}
+		if ev.Kind == "job.lost" && (attempt < 0 || ledgerSeq(ev.name) > attempt) {
+			return str(ev.Payload, "reason")
 		}
 	}
 	return ""
@@ -553,6 +553,16 @@ func (s *TaskPaneSweeper) endFailedSpawn(ctx context.Context, a *App, f failedSp
 			}
 		}
 		if !failedSpawnEndRecorded(rec) {
+			// The task's binding lives in hk, where no ledger or listing shows
+			// it move: it is asked again after the screen save and the settle.
+			if f.completed {
+				readCtx, cancel := context.WithTimeout(ctx, paneSweepNoPRCloseTimeout)
+				kept := s.failedSpawnTaskKeeps(readCtx, a, f.job)
+				cancel()
+				if kept != "" {
+					return false, kept
+				}
+			}
 			second, err := herdr.readFailedSpawn(ctx, f)
 			if err != nil {
 				return false, "herdr_unreadable"

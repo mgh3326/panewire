@@ -34,7 +34,9 @@ func paneSweepTakenOverSubject(j Job) bool {
 // is why the job's chain could not be judged.
 func (s *TaskPaneSweeper) paneSweepTakenOver(ctx context.Context, a *App, j Job, status TaskStatus, agents []Agent, now time.Time) (holder, kept string) {
 	bound := status.JobID
-	if !paneSweepTakenOverSubject(j) || bound == "" || bound == j.ID || !s.paneSweepTakenOverLeft(ctx, a, j, agents, now) {
+	// An ended task keeps the rules for ended tasks, also one in a state the
+	// sweep writes no end for (TaskStatus.Ended).
+	if status.Ended() || !paneSweepTakenOverSubject(j) || bound == "" || bound == j.ID || !s.paneSweepTakenOverLeft(ctx, a, j, agents, now) {
 		return "", ""
 	}
 	switch ancestor, err := s.boundToAncestor(ctx, a, j, bound); {
@@ -55,7 +57,8 @@ func (s *TaskPaneSweeper) paneSweepTakenOverLeft(ctx context.Context, a *App, j 
 		return paneSweepMatches(j, ag) && slices.Contains(paneSweepIdleStatus, ag.Status)
 	})
 	recent := slices.ContainsFunc(j.Events, func(ev Event) bool {
-		return ev.Kind != StalePaneToldKind && now.Sub(ev.when) < paneSweepTakenOverAge
+		// Neither record of the sweep's own says the job is in use.
+		return ev.Kind != StalePaneToldKind && ev.Kind != paneSweepEndIntentKind && now.Sub(ev.when) < paneSweepTakenOverAge
 	})
 	if !idle || recent || s.PaneDelivered == nil || !paneSweepNoOpenQuestion(a, j, now) {
 		return false
@@ -72,41 +75,113 @@ func paneSweepTakenOverEnd(taskState, holder string) paneSweepEnd {
 }
 
 // paneSweepTakenOverFence checks the rule again right before the close. The
-// binding and the chain are read first, since they may ask hk; then, with the
-// job's events lock held as paneSweepNoPRFence holds it, the job, the row, the
-// question and the activity. The caller closes the pane and then calls release.
-// A non-empty reason keeps the pane, and then nothing is held.
-func (s *TaskPaneSweeper) paneSweepTakenOverFence(ctx, lockCtx context.Context, a *App, j Job, task string, end paneSweepEnd, agents []Agent) (release func(), reason string) {
+// binding and the chain are read first, since they may ask hk, and the agent
+// rows after them, so a pane that went to work during those reads is seen. The
+// end intent is recorded next: a node stopped after the close finishes the reap
+// from it (finishTakenOver). Then, with the pane held against a new delivery
+// and the job's events lock held as paneSweepNoPRFence holds it, the job, the
+// row, the question and the activity are judged. The caller closes the pane and
+// then calls release. It returns the job as read under the lock. A non-empty
+// reason keeps the pane, and then nothing is held.
+func (s *TaskPaneSweeper) paneSweepTakenOverFence(ctx, lockCtx context.Context, a *App, j Job, task string, end paneSweepEnd, continued bool) (latest Job, release func(), reason string) {
 	readCtx, cancel := context.WithTimeout(ctx, paneSweepNoPRCloseTimeout)
 	defer cancel()
 	read := s.readTask(readCtx, task)
 	if read.err != nil {
-		return nil, "task_read_failed"
+		return Job{}, nil, "task_read_failed"
 	}
-	if _, ended := paneSweepTaskEnd(read.status); ended || read.status.JobID != end.boundTo {
-		return nil, "job_changed"
+	if _, ended := paneSweepTaskEnd(read.status); ended || read.status.Ended() || read.status.JobID != end.boundTo {
+		return Job{}, nil, "job_changed"
 	}
 	if ancestor, err := s.boundToAncestor(readCtx, a, j, end.boundTo); err != nil {
-		return nil, "pr_state_unknown"
+		return Job{}, nil, "pr_state_unknown"
 	} else if ancestor {
-		return nil, "job_changed"
+		return Job{}, nil, "job_changed"
+	}
+	agents, err := a.agents(ctx)
+	if err != nil {
+		return Job{}, nil, "herdr_unreadable"
+	}
+	seen, err := a.job(j.ID)
+	if err != nil {
+		return Job{}, nil, "job_unreadable"
+	}
+	if err := a.recordPaneSweepEndIntent(ctx, seen, end); err != nil {
+		a.warn("pane sweep end intent not recorded: %v", err)
+		return Job{}, nil, "job_changed"
+	}
+	freePane := func() {}
+	if s.PaneHold != nil {
+		free, ok := s.PaneHold(j.Pane)
+		if !ok {
+			return Job{}, nil, "job_changed"
+		}
+		freePane = free
 	}
 	unlock, err := a.ledger().LockEvents(lockCtx, j.ID)
 	if err != nil {
-		return nil, "job_changed"
+		freePane()
+		return Job{}, nil, "job_changed"
 	}
-	latest, err := a.job(j.ID)
-	switch {
+	release = sync.OnceFunc(func() { unlock(); freePane() })
+	latest, err = a.job(j.ID)
+	switch now := a.Now(); {
 	case err != nil:
 		reason = "job_unreadable"
 	case !s.closeStillEnded(ctx, j, latest, task, end, false) ||
-		!s.paneSweepTakenOverLeft(readCtx, a, latest, agents, a.Now()):
+		s.closeOwnershipProof(a, latest, agents, now, continued) != "" ||
+		!s.paneSweepTakenOverLeft(readCtx, a, latest, agents, now):
 		reason = "job_changed"
 	default:
-		return sync.OnceFunc(unlock), ""
+		return latest, release, ""
 	}
-	unlock()
-	return nil, reason
+	release()
+	return Job{}, nil, reason
+}
+
+// finishTakenOver reaps a taken-over job whose pane is gone, from the intent
+// recorded before its close (paneSweepEndIntent names the current attempt and
+// owner grant only). The pane must be gone from both listings. A record that
+// cannot be written leaves the job for the next pass.
+func (s *TaskPaneSweeper) finishTakenOver(ctx context.Context, a *App, j Job, task string, end paneSweepEnd) paneSweepClose {
+	if s.Exclusive != nil {
+		defer s.Exclusive()()
+	}
+	tryCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	current, unlock, refusal := a.lockUnchangedEnd(tryCtx, j)
+	if refusal != "" {
+		return paneSweepKept(refusal)
+	}
+	defer unlock()
+	if !s.closeStillEnded(ctx, j, current, task, end, false) {
+		return paneSweepKept("job_changed")
+	}
+	agents, err := a.agents(ctx)
+	if err != nil {
+		return paneSweepKept("herdr_unreadable")
+	}
+	if paneOwnershipProof(current, agents) != "pane_unlisted" {
+		return paneSweepKept("job_changed")
+	}
+	panes, err := a.panes(ctx)
+	if err != nil {
+		return paneSweepKept("herdr_unreadable")
+	}
+	if slices.ContainsFunc(panes, func(p Pane) bool { return p.Pane == current.Pane }) {
+		return paneSweepUnproven("pane_unlisted")
+	}
+	if reason := a.paneSweepMovedLoss(ctx, current, panes); reason != "" {
+		return paneSweepUnproven(reason)
+	}
+	if !a.sameJobOwnerEpoch(current) {
+		return paneSweepKept("job_changed")
+	}
+	s.reapSweptPaneHeld(ctx, a, current, current, task, end, jobSession{}, false, a.Now())
+	if after, err := a.job(j.ID); err != nil || !after.Reaped {
+		return paneSweepKept("reap_unfinished")
+	}
+	return paneSweepClose{swept: SweptPane{Job: j.ID, Pane: j.Pane, Role: paneSweepRole(j), Reason: SweepPaneGone}}
 }
 
 // announceTakenOverClose tells the job's owner lane, in the form of the

@@ -3,6 +3,7 @@ package fleet
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -273,4 +274,151 @@ func TestPaneSweepFinishesATakenOverClose_hk11681(t *testing.T) {
 	if len(notices) != 1 || !strings.Contains(emitArg(notices[0], "--text"), "(task taken over by k)") {
 		t.Fatalf("notices = %q", notices)
 	}
+}
+
+// The rows are read again after the hk reads, which take long enough for the
+// worker to take up work that no record and no delivery shows.
+func TestPaneSweepTakenOverSeesAPaneThatWentToWork_hk11681(t *testing.T) {
+	r := newTakenOver(t, nil)
+	r.resumed()
+	base, reads := r.sweeper.TaskState, 0
+	r.sweeper.TaskState = func(ctx context.Context, task string) (TaskStatus, error) {
+		// The second read is the one right before the close.
+		if reads++; reads == 2 {
+			r.status[r.pane] = "working"
+		}
+		return base(ctx, task)
+	}
+	r.at(61)
+	r.wantKept("job_changed")
+}
+
+// An ended task keeps the rules for ended tasks, also in a state the sweep
+// writes no end for.
+func TestPaneSweepTakenOverLeavesAnEndedTaskAlone_hk11681(t *testing.T) {
+	for _, state := range []string{"deployed", "completed", "duplicate", "canceled"} {
+		for _, from := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s from read %d", state, from), func(t *testing.T) {
+				r := newTakenOver(t, nil)
+				r.resumed()
+				base, reads := r.sweeper.TaskState, 0
+				r.sweeper.TaskState = func(ctx context.Context, task string) (TaskStatus, error) {
+					status, err := base(ctx, task)
+					if reads++; reads >= from {
+						status.State = state
+					}
+					return status, err
+				}
+				r.at(61)
+				r.wantKept("")
+			})
+		}
+	}
+}
+
+// A node stopped as the pane closed: herdr's answer is lost, so only what was
+// written before the close can finish the reap.
+func TestPaneSweepFinishesATakeoverCutAtTheClose_hk11681(t *testing.T) {
+	cut := func(t *testing.T) *takenOver {
+		t.Helper()
+		r := newTakenOver(t, nil)
+		r.resumed()
+		base := r.runner.Do
+		r.runner.Do = func(c Command) Result {
+			res := base(c)
+			if c.Name == "herdr" && strings.HasPrefix(strings.Join(c.Args, " "), "pane close ") {
+				res.Code = 1
+			}
+			return res
+		}
+		r.at(61)
+		if got := r.closed(); !slices.Equal(got, []string{r.pane}) || r.reaped("j") != nil {
+			t.Fatalf("closed %v, reaped %v; %q", got, r.reaped("j"), r.info)
+		}
+		r.restart()
+		return r
+	}
+	t.Run("the next pass finishes", func(t *testing.T) {
+		r := cut(t)
+		r.at(65)
+		r.wantClosed()
+		r.wantNothingTwice()
+	})
+	t.Run("the task is back with the job", func(t *testing.T) {
+		r := cut(t)
+		r.bound = "j"
+		r.at(65)
+		if r.reaped("j") != nil || len(r.ownerNotices()) != 0 {
+			t.Fatalf("reaped %v, notices %q", r.reaped("j"), r.ownerNotices())
+		}
+		wantPools(t, r.a, "j", "example")
+	})
+}
+
+// A reaped job is never written again, so a takeover whose hk write fails stays
+// unreaped, and holds its lease, until the write succeeds.
+func TestPaneSweepRetriesATakeoverRecordHKRefused_hk11681(t *testing.T) {
+	for name, lost := range map[string]bool{"live": false, "lost": true} {
+		t.Run(name, func(t *testing.T) {
+			r := newTakenOver(t, nil)
+			if lost {
+				putEvent(t, r.a, "j", "job.lost", map[string]any{"reason": "decision_unanswered"})
+			} else {
+				r.resumed()
+			}
+			r.store.putErr = errors.New("hk down")
+			r.at(61)
+			if got := r.closed(); !slices.Equal(got, []string{r.pane}) || r.reaped("j") != nil {
+				t.Fatalf("closed %v, reaped %v; %q", got, r.reaped("j"), r.info)
+			}
+			wantPools(t, r.a, "j", "example")
+			r.restart()
+			r.at(65)
+			if r.reaped("j") != nil {
+				t.Fatalf("reaped with the write still failing: %v", r.reaped("j"))
+			}
+			r.store.putErr = nil
+			r.at(70)
+			r.wantClosed()
+			r.wantNothingTwice()
+		})
+	}
+}
+
+// No delivery may start between the last delivery read and the close, so the
+// pane is held across both; a pane that cannot be held keeps.
+func TestPaneSweepTakenOverHoldsThePaneThroughTheClose_hk11681(t *testing.T) {
+	t.Run("held", func(t *testing.T) {
+		r := newTakenOver(t, nil)
+		r.resumed()
+		held, lastRead, atClose := false, false, false
+		r.sweeper.PaneHold = func(string) (func(), bool) {
+			held = true
+			return func() { held = false }, true
+		}
+		delivered := r.sweeper.PaneDelivered
+		r.sweeper.PaneDelivered = func(ctx context.Context, pane string) (time.Time, bool, error) {
+			lastRead = held
+			return delivered(ctx, pane)
+		}
+		base := r.runner.Do
+		r.runner.Do = func(c Command) Result {
+			if c.Name == "herdr" && strings.HasPrefix(strings.Join(c.Args, " "), "pane close ") {
+				atClose = held
+			}
+			return base(c)
+		}
+		r.at(61)
+		r.wantClosed()
+		if !lastRead || !atClose || held {
+			t.Fatalf("held at the last delivery read %t, at the close %t, still held %t", lastRead, atClose, held)
+		}
+	})
+	t.Run("a delivery is being typed", func(t *testing.T) {
+		r := newTakenOver(t, nil)
+		r.resumed()
+		r.sweeper.PaneHold = func(string) (func(), bool) { return nil, false }
+		r.at(61)
+		r.wantKept("job_changed")
+	})
 }
