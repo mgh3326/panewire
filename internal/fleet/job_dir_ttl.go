@@ -186,8 +186,8 @@ type jobDirShape struct {
 	// disposal shows and compares them (sameInventory).
 	sizes []int64
 	// workCopy is an entry named .git, a directory or a regular file;
-	// workFiles are the regular files jobDirWorkFile names. A symlink is
-	// neither (job_dir_work_files.go).
+	// workFiles excludes a top-level header-only worktree patch. A symlink
+	// is neither kind (job_dir_work_files.go).
 	workCopy  bool
 	workFiles []string
 }
@@ -1062,6 +1062,9 @@ func jobDirShapeOfIgnoringEvents(dir string, metadataEvents []string) (jobDirSha
 			s.workCopy = true
 		}
 		if info.Mode().IsRegular() && jobDirWorkFile(entry.Name()) {
+			if rel == AbandonedWorktreeFile && headerOnlyWorktreePatch(path, info) {
+				return nil
+			}
 			s.workFiles = append(s.workFiles, filepath.ToSlash(rel))
 		}
 		return nil
