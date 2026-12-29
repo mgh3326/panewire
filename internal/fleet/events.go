@@ -79,6 +79,33 @@ func hubRevocation(ev Event) bool {
 	return ev.Kind == "job.revoked" && ev.Kind == ev.Type && ev.Epoch > 0
 }
 
+// relayCopies marks, by index into events, each job.completed and job.escalate
+// record that is the relay copy `panewire emit` files next to the ledger record
+// it copies (emitRecord, emit.go, and docs/reps.md). A copy has no payload and
+// is matched one to one with an earlier event of the same kind that has one. A
+// payload-less event with no such earlier event left (an old ledger, or a
+// completion only the emitter wrote) is not a copy: it stands for its own
+// round, so no job loses one. Round counts (outcomeRounds, the -rN snapshot in
+// lifecycle.go) count the events this marks false.
+func relayCopies(events []Event) []bool {
+	copies := make([]bool, len(events))
+	open := map[string]int{}
+	for i, ev := range events {
+		if ev.Kind != "job.completed" && ev.Kind != "job.escalate" {
+			continue
+		}
+		if ev.Payload != nil {
+			open[ev.Kind]++
+			continue
+		}
+		if open[ev.Kind] > 0 {
+			open[ev.Kind]--
+			copies[i] = true
+		}
+	}
+	return copies
+}
+
 // hubReassigned reports whether the hub reassigned the job, by the ledger as
 // it is now (the caller's snapshot is not consulted: it may predate the
 // revocation, or be ordered by timestamps). A hub revocation is written without

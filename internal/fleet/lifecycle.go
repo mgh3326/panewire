@@ -195,9 +195,12 @@ func (a *App) lifecycleWithOptions(ctx context.Context, kind string, args []stri
 	// every receipt exists; it is not a branch of its own. rounds and usedPath
 	// pick the -rN snapshot name for a later answer at the same path.
 	rounds, usedPath, announced := 0, false, false
-	for _, ev := range j.Events {
+	copies := relayCopies(j.Events)
+	for i, ev := range j.Events {
 		if ev.Kind == eventKind {
-			rounds++
+			if !copies[i] {
+				rounds++
+			}
 			if str(ev.Payload, "report_sha256") == digest && str(ev.Payload, "question") == *question {
 				announced = true
 			}

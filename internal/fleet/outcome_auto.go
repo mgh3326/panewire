@@ -191,13 +191,14 @@ func jobSpawnedAt(j Job) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// outcomeRounds counts the review rounds the job's completions and escalations
+// made. The relay copy of each one is not a round of its own (relayCopies), so
+// a job with one completion counts once.
 func outcomeRounds(j Job) int {
 	rounds := 0
-	for _, ev := range j.Events {
-		switch ev.Kind {
-		case "job.completed":
-			rounds++
-		case "job.escalate":
+	copies := relayCopies(j.Events)
+	for i, ev := range j.Events {
+		if (ev.Kind == "job.completed" || ev.Kind == "job.escalate") && !copies[i] {
 			rounds++
 		}
 	}
