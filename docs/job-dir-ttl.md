@@ -241,9 +241,15 @@ confirms of it (operator decision 662):
 A directory that holds both is named `work-copy`. A symlink is never followed
 and does not count by its name.
 
-One exception: in a directory whose job id starts with `mwr-`, a top-level
-regular file named exactly `abandoned-worktree.patch` does not count. A tool
-writes it and it can be rebuilt.
+Two exceptions apply to a top-level regular file named exactly
+`abandoned-worktree.patch`:
+
+- For any job, a header-only file records a clean worktree and does not count.
+  The gate must read the whole file, at most 4096 bytes. The first line must
+  start with `# panewire abandoned worktree ` (including the trailing space)
+  and every line must be empty or start with `#`.
+- For a job whose id starts with `mwr-`, the file never counts, whatever it
+  contains. A tool writes it and can rebuild it.
 
 This is the last condition: a directory an earlier one keeps is kept for that
 reason, and its reports and results are still uploaded. It holds wherever the

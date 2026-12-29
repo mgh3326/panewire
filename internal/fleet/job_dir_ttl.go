@@ -186,8 +186,8 @@ type jobDirShape struct {
 	// disposal shows and compares them (sameInventory).
 	sizes []int64
 	// workCopy is an entry named .git, a directory or a regular file;
-	// workFiles are the regular files jobDirWorkFile names. A symlink is
-	// neither (job_dir_work_files.go).
+	// workFiles excludes a top-level header-only worktree patch. A symlink
+	// is neither kind (job_dir_work_files.go).
 	workCopy  bool
 	workFiles []string
 }
@@ -925,7 +925,7 @@ func (p *JobDirTTL) expire(ctx context.Context, a *App, root, id string, scan jo
 	if err != nil {
 		return kept("unreadable")
 	}
-	if !p.sameInventory(before, scan.shape) {
+	if !p.sameInventory(id, before, scan.shape) {
 		return kept("changed-during-pass")
 	}
 	if reason := confineJobDir(root, path, id); reason != "" {
@@ -953,7 +953,7 @@ func (p *JobDirTTL) expire(ctx context.Context, a *App, root, id string, scan jo
 	if p.afterRename != nil {
 		p.afterRename(id, tomb)
 	}
-	if after, err := jobDirShapeOfIgnoringEvents(tomb, again.shape.metadataEvents); err != nil || !p.sameInventory(after, before) {
+	if after, err := jobDirShapeOfIgnoringEvents(tomb, again.shape.metadataEvents); err != nil || !p.sameInventory(id, after, before) {
 		if err = os.Rename(tomb, dir); err != nil {
 			// Never deleted, never retried: the next pass lists it as a
 			// tombstone for the operator.
@@ -984,7 +984,11 @@ func (p *JobDirTTL) expire(ctx context.Context, a *App, root, id string, scan jo
 
 // sameInventory is the re-check's comparison. A disposal also compares each
 // path's size, because its plan showed them.
-func (p *JobDirTTL) sameInventory(x, y jobDirShape) bool {
+func (p *JobDirTTL) sameInventory(id string, x, y jobDirShape) bool {
+	// A header can become a diff or unreadable without changing size or mtime.
+	if !p.disposal.passesOver("work-files") && x.hasWorkFiles(id) != y.hasWorkFiles(id) {
+		return false
+	}
 	return x.same(y) && (p.disposal == nil || slices.Equal(x.sizes, y.sizes))
 }
 
@@ -1062,6 +1066,9 @@ func jobDirShapeOfIgnoringEvents(dir string, metadataEvents []string) (jobDirSha
 			s.workCopy = true
 		}
 		if info.Mode().IsRegular() && jobDirWorkFile(entry.Name()) {
+			if rel == AbandonedWorktreeFile && headerOnlyWorktreePatch(path, info) {
+				return nil
+			}
 			s.workFiles = append(s.workFiles, filepath.ToSlash(rel))
 		}
 		return nil
