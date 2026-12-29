@@ -99,8 +99,11 @@ func wantToldOnce(t *testing.T, f *paneSweepFixture, panes []StalePane, id, lane
 	}
 	args := notices[0]
 	text := emitArg(args, "--text")
+	// The desk is told about a job with no owner lane, which `jobs close` refuses.
+	command := "`panewire jobs close --lane " + lane + " --job " + id + "`"
+	offered := lane != stalePaneFallbackLane
 	if emitArg(args, "--lane") != lane || emitArg(args, "--kind") != "lane.event" || !strings.Contains(text, "not closed: "+reason+".") ||
-		!strings.Contains(text, "`panewire jobs close --lane "+lane+" --job "+id+"`") || strings.ContainsAny(text, "\r\n") || slices.Contains(args, "--pane") {
+		strings.Contains(text, command) != offered || strings.ContainsAny(text, "\r\n") || slices.Contains(args, "--pane") {
 		t.Fatalf("notice = %q", args)
 	}
 	if closed := f.closed(); len(closed) != 0 {
@@ -267,8 +270,8 @@ func TestStalePaneRecordedPane_hk11660(t *testing.T) {
 		{"an earlier attempt's when the newest wrote none", []Event{ev("job.claim", ""), ev("job.spawned", "old"), ev("job.reclaim", "")}, "old", true},
 		{"none", []Event{ev("job.claim", "")}, "", false},
 	} {
-		if pane, spawned := stalePaneRecorded(tc.events); pane != tc.pane || spawned != tc.spawned {
-			t.Errorf("%s: %q %v, want %q %v", tc.name, pane, spawned, tc.pane, tc.spawned)
+		if got := stalePaneRecorded(tc.events); got.pane != tc.pane || got.spawned != tc.spawned {
+			t.Errorf("%s: %q %v, want %q %v", tc.name, got.pane, got.spawned, tc.pane, tc.spawned)
 		}
 	}
 }

@@ -284,9 +284,9 @@ checked again with the job's events lock held through `herdr pane close`, so no
 join or re-prompt is written between that check and the close; a lock another
 writer holds keeps the pane as `job_changed`. The hk task is not changed. The owner
 lane gets the [completed-author notice](#close), which says
-`no PR recorded, completed 1h ago`. A `--keep` job, a replaced job, a
-reviewer, a consult, a binding moved to another job and a task with any change
-keep the rules above and below.
+`no PR recorded, completed <N>h ago`, the whole hours since the job ended. A
+`--keep` job, a replaced job, a reviewer, a consult, a binding moved to another
+job and a task with any change keep the rules above and below.
 
 A task-derived end, and a completed author whose task carries no job binding,
 waits while its worktree is on an open PR. The sweep reads the task's handoffkeep
@@ -501,7 +501,7 @@ its task is still live tells the job's owner lane once, after `herdr pane close`
 succeeded: one info lane event (event id `completed-author-close-<job>-<pane>`,
 cause `completed_author_close`) naming the job, its task, the pane, the reason
 and where the last screen was saved (only the places it was). The reason names
-what was checked: `no PR recorded, completed 1h ago` for a close as a
+what was checked: `no PR recorded, completed <N>h ago` for a close as a
 completed author without a PR (Candidate selection), even one made on an idle
 pane before the deadline; `no open PR matched its worktree` only when the
 open-PR match ran over the task's changes; a `--keep` pane closed at its day
@@ -647,7 +647,7 @@ A job folder on the host counts when all of these hold on the pass:
 | # | Condition | Otherwise |
 |---|---|---|
 | 1 | the job has no `job.reaped` after its newest claim, and its role is not `lead` | not listed |
-| 2 | herdr lists exactly one agent whose name is the job id, and its pane id is the one the ledger records last (`job.spawned`, else `job.pane_opened`, else `job.cleanup_refused` or `job.cleanup_pending`), the newest claim's records first | not listed |
+| 2 | herdr lists exactly one agent whose name is the job's label in the ledger (the job id when the ledger has none), and its pane id is the one the ledger records last (`job.spawned`, else `job.pane_opened`, else `job.cleanup_refused` or `job.cleanup_pending`), the newest claim's records first. The label is that record's, else that claim's. A tab that record names must be the row's too, and no other job may have a newer record of that label and pane (labels and pane ids are used again) | not listed |
 | 3 | that row reads `idle` or `done` | not listed |
 | 4 | the job's newest activity is at least 24 h old: the newest event of the ledger, of any kind except this step's own record, or the newest delivery the node's journals show for the pane | not listed |
 | 5 | the job has no announced quota stop whose reset is still ahead or less than 24 h past | not listed |
@@ -665,14 +665,22 @@ close the pane — the first of these that holds:
 
 | Reason | When |
 |---|---|
-| `role not swept` | the job's role, as recorded, is none of `implementer`, `reviewer`, `consult`, and the pass did not judge the pane (an older `worker` receipt is judged as an implementer's when it has a spawn record) |
+| `role not swept` | the job's role is none of `implementer`, `reviewer`, `consult`, and the pass did not judge the pane. The role of a pane named by a `job.spawned` is read as the sweep reads it (an older `worker` or `tester` receipt is an implementer's, a `counsel` one a consult's); any other is read as recorded |
 | `failed spawn` | no `job.spawned` names the pane |
 | `no end recorded` | no record ends the job for the sweep ([Candidate selection](#candidate-selection)) |
 | the pass's keep reason | for example `task_bound` or `open_pr` |
 | `not judged` | none of the above, and the pass logged no reason |
 
-It ends with what to do: finish the job with `panewire done`, or close it with
-`panewire jobs close --lane <owner> --job <job>`.
+It names the job by its id and ends with what to do:
+
+| Job | What the notice says |
+|---|---|
+| no end record | finish it with `panewire done`, or close it as below |
+| it records an owner lane and is not `--keep` | close it with `panewire jobs close --lane <owner> --job <job>` |
+| no owner lane, or `--keep` | close the pane by hand on that host, because `jobs close` refuses it: `no owner lane` or `--keep` |
+
+A job with an end record is offered no `panewire done`: it is not finished
+again.
 
 **Once.** The event id is `stale-pane-<job>-<unix seconds of the newest
 activity>`. After the emit succeeds, or answers that the id is a duplicate,

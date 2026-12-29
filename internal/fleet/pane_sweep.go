@@ -243,6 +243,9 @@ type paneSweepEnd struct {
 	// noPR: a completed author bound to its live task, closed because it
 	// proved to have no PR (pane_sweep_no_pr.go).
 	noPR bool
+	// noPRAge is how long before the pass that closed it such an author's job
+	// ended.
+	noPRAge time.Duration
 	// keepWorktree: the reap leaves the worktree and its hand-over refs alone
 	// (pane_sweep_failed_spawn.go).
 	keepWorktree bool
@@ -948,7 +951,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			case author && status.JobID == j.ID && !status.Ended() &&
 				!slices.Contains([]string{"merged", "deployed", "completed", "dropped", "duplicate"}, status.State):
 				reason = s.paneSweepNoPRKeep(ctx, a, j, task, status, endAt, now, agents, prs)
-				end.noPR = reason == ""
+				end.noPR, end.noPRAge = reason == "", now.Sub(endAt)
 			case end.byJob && status.JobID != "" && status.JobID != j.ID:
 				// A binding that still names this job's parent or an ancestor
 				// is a failed rebind, not a move: the author waits on its open
@@ -2096,7 +2099,7 @@ func (a *App) announceReplacedClose(ctx context.Context, j Job, successor string
 func completedAuthorCloseBasis(j Job, end paneSweepEnd) string {
 	switch {
 	case end.noPR:
-		return fmt.Sprintf("no PR recorded, completed %dh ago", int(paneSweepNoPRAge/time.Hour))
+		return fmt.Sprintf("no PR recorded, completed %dh ago", int(end.noPRAge/time.Hour))
 	case end.prChecked:
 		return "no open PR matched its worktree"
 	case end.taskRebound:
