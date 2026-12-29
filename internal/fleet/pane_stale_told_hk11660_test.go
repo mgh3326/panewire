@@ -127,8 +127,8 @@ func TestStalePaneNamesAJobOfAnotherRole_hk11660(t *testing.T) {
 	at := f.activity("w").Add(6 * 7 * 24 * time.Hour)
 
 	panes := f.stalePass(at)
-	wantToldOnce(t, f, panes, "w", "owner", "role not swept")
-	want := StalePane{Job: "w", Owner: "owner", Role: "worker", Pane: "p-w", LastKind: "job.completed", Reason: "role not swept"}
+	wantToldOnce(t, f, panes, "w", "owner", "failed spawn")
+	want := StalePane{Job: "w", Owner: "owner", Role: "worker", Pane: "p-w", LastKind: "job.completed", Reason: "failed spawn"}
 	got := panes[0]
 	got.LastActivity, got.ToldAt = time.Time{}, nil
 	if got != want {
@@ -187,6 +187,9 @@ func TestStalePaneNamesTheSweepsOwnKeepReason_hk11660(t *testing.T) {
 // listed: no notice, no record and no row.
 func TestStalePaneConditions_hk11660(t *testing.T) {
 	quota := func(t *testing.T, f *paneSweepFixture, reset time.Time) {
+		// --keep, so that the sweep, which takes an ended job of any role,
+		// leaves the lost builder for this step.
+		putEvent(t, f.a, "j", "job.spawned", map[string]any{"pane_id": "p-j", "tab_id": "t-p-j", "label": "j", "keep": true})
 		putEvent(t, f.a, "j", "job.lost", map[string]any{"reason": "quota_stop", "pool": "some-pool", "reset_at": reset.Format(time.RFC3339)})
 	}
 	// at is when the pass runs; every break gets it first.

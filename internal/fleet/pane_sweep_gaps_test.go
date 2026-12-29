@@ -91,9 +91,9 @@ func TestPaneSweepKeepsARevivedJob(t *testing.T) {
 	}
 }
 
-// Only a worker or tester is swept, closed or not.
+// A lead's pane is never swept, ended or not.
 func TestPaneSweepNeverClosesAProtectedRoleForItsClosing(t *testing.T) {
-	for _, role := range []string{"builder", "lead", "captain"} {
+	for _, role := range []string{"lead"} {
 		t.Run(role, func(t *testing.T) {
 			f := newPaneSweepFixture(t)
 			f.job("j", role, "42")

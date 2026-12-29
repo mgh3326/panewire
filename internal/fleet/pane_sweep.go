@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/panewire/internal/durable"
+	"github.com/mgh3326/panewire/internal/herdrpanes"
 )
 
 // The node's task pane sweep (docs/pane-sweep.md) closes the pane of a job
@@ -240,6 +241,9 @@ type paneSweepEnd struct {
 	// notice may say that no open PR matched (hk 7510).
 	prChecked   bool
 	taskRebound bool
+	// boundTo is the job that holds the task of a live or lost implementer
+	// closed as taken over (pane_sweep_taken_over.go).
+	boundTo string
 	// noPR: a completed author bound to its live task, closed because it
 	// proved to have no PR (pane_sweep_no_pr.go).
 	noPR bool
@@ -249,6 +253,9 @@ type paneSweepEnd struct {
 	// keepWorktree: the reap leaves the worktree and its hand-over refs alone
 	// (pane_sweep_failed_spawn.go).
 	keepWorktree bool
+	// endRecorded: the ledger already holds the job's end, so the reap writes
+	// no second one (pane_sweep_failed_spawn.go).
+	endRecorded bool
 }
 
 const paneSweepEndIntentKind = "job.pane_sweep_end_intent"
@@ -269,8 +276,19 @@ func (a *App) recordPaneSweepEndIntent(ctx context.Context, j Job, end paneSweep
 		"attempt": attempt, "owner_epoch": j.OwnerEpoch, "state": end.state,
 		"reason": end.reason, "task_state": end.taskState, "merged": end.merged,
 		"discard": end.discard, "by_job": end.byJob, "due": end.due,
-		"pr_checked": end.prChecked, "task_rebound": end.taskRebound,
+		"pr_checked": end.prChecked, "task_rebound": end.taskRebound, "bound_to": end.boundTo,
 	})
+}
+
+// cancelPaneSweepEndIntent withdraws the attempt's end intent: the close it
+// was written for did not happen, so a pane found gone later is not that close.
+func (a *App) cancelPaneSweepEndIntent(ctx context.Context, j Job) {
+	err := a.event(context.WithoutCancel(ctx), j.ID, paneSweepEndIntentKind, map[string]any{
+		"attempt": viewLedger(j.Events).Attempt, "owner_epoch": j.OwnerEpoch, "cancelled": true,
+	})
+	if err != nil {
+		a.warn("pane sweep end intent not withdrawn for job %s: %v", j.ID, err)
+	}
 }
 
 func paneSweepEndMatches(payload map[string]any, end paneSweepEnd) bool {
@@ -278,7 +296,7 @@ func paneSweepEndMatches(payload map[string]any, end paneSweepEnd) bool {
 		str(payload, "task_state") == end.taskState && payloadBool(payload, "merged") == end.merged &&
 		payloadBool(payload, "discard") == end.discard && payloadBool(payload, "by_job") == end.byJob &&
 		payloadBool(payload, "due") == end.due && payloadBool(payload, "pr_checked") == end.prChecked &&
-		payloadBool(payload, "task_rebound") == end.taskRebound
+		payloadBool(payload, "task_rebound") == end.taskRebound && str(payload, "bound_to") == end.boundTo
 }
 
 func payloadBool(payload map[string]any, key string) bool {
@@ -297,6 +315,9 @@ func paneSweepEndIntent(j Job) (paneSweepEnd, bool) {
 		if uint64(epoch) != j.OwnerEpoch {
 			continue
 		}
+		if payloadBool(ev.Payload, "cancelled") {
+			break
+		}
 		state, reason := str(ev.Payload, "state"), str(ev.Payload, "reason")
 		if (state != "completed" && state != "lost") || reason == "" {
 			continue
@@ -306,6 +327,7 @@ func paneSweepEndIntent(j Job) (paneSweepEnd, bool) {
 			merged: payloadBool(ev.Payload, "merged"), discard: payloadBool(ev.Payload, "discard"),
 			byJob: payloadBool(ev.Payload, "by_job"), due: payloadBool(ev.Payload, "due"),
 			prChecked: payloadBool(ev.Payload, "pr_checked"), taskRebound: payloadBool(ev.Payload, "task_rebound"),
+			boundTo: str(ev.Payload, "bound_to"),
 		}, true
 	}
 	return paneSweepEnd{}, false
@@ -577,13 +599,21 @@ type TaskPaneSweeper struct {
 	// consult report rule reads it (pane_sweep_consult_report.go), and a nil
 	// reader means that rule completes nothing. The node's own sweeper sets it.
 	PaneDelivered func(ctx context.Context, pane string) (at time.Time, ok bool, err error)
+	// PaneHold keeps the node from starting a delivery into pane until release
+	// runs, so none starts between a takeover's last delivery read and its
+	// close. ok is false while one is being typed. Nil where nothing types
+	// into panes on its own.
+	PaneHold func(pane string) (release func(), ok bool)
 	// endedDirs holds the jobs whose at-end dir delete is still owed, by job
 	// id, with the time the end was recorded (job_dir_end.go).
 	endedDirs map[string]time.Time
 	// paneKept is why the newest pass kept each candidate's pane, by job id,
 	// and staleUntold is when a job's stale-pane notice was last tried without
 	// being recorded (pane_stale_told.go).
-	paneKept    map[string]string
+	paneKept map[string]string
+	// paneLost is, by job id, the reason of the job.lost of an implementer the
+	// newest pass left open because its task still names it.
+	paneLost    map[string]string
 	staleUntold map[string]time.Time
 }
 
@@ -597,12 +627,13 @@ func (s *TaskPaneSweeper) info(message string, attrs ...any) {
 // pane starts its idle time again.
 func paneSweepKey(j Job) string { return j.ID + "\x00" + j.Pane }
 
-// paneSweepCandidate admits a job whose pane the sweep may close: a spawn role
-// from spawnRoles, and either an implementer (judged by its task), a
-// job that ended locally, or a job a successor replaced. A builder, captain or
-// lead pane is its lane's, not the sweep's.
+// paneSweepCandidate admits a job whose pane the sweep may close: a pane a
+// job.spawned names, and either an implementer (judged by its task), a job of
+// any other role but lead that its own record ended, or a job a successor
+// replaced. A live job of another role is no candidate, and a lead's pane is
+// never the sweep's.
 func paneSweepCandidate(j Job) bool {
-	return !j.Reaped && !j.Keep && j.Pane != "" && j.Label != "" && slices.Contains(spawnRoles, paneSweepRole(j)) &&
+	return !j.Reaped && !j.Keep && j.Pane != "" && j.Label != "" && paneSweepRole(j) != "lead" &&
 		(paneSweepTaskRole(j) || paneSweepClosed(j) || paneSweepReplaced(j))
 }
 
@@ -704,7 +735,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	// Before any early return: a duplicate label refuses spawns whether or not
 	// a pane is due.
 	s.reportWorkspaceDuplicates(ctx, a)
-	s.paneKept = map[string]string{}
+	s.paneKept, s.paneLost = map[string]string{}, map[string]string{}
 	entries, err := os.ReadDir(a.Jobs)
 	if errors.Is(err, os.ErrNotExist) {
 		clear(s.idleSince)
@@ -827,6 +858,30 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	// A refusal belongs to one job. An older job may still name a pane
 	// whose current owner tried and failed to close it.
 	excludedJobs := map[string]bool{}
+	// settle records what one close attempt did.
+	settle := func(j Job, task string, end paneSweepEnd, attempt paneSweepClose) {
+		if attempt.reason != "" {
+			s.info("task pane kept", "job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", attempt.reason)
+			s.paneKept[j.ID] = attempt.reason
+			if end.due || (!j.Keep && paneSweepCounted(attempt.reason)) {
+				counts[attempt.reason]++
+			}
+			// An unowned pane is the close's refusal, not a collection failure:
+			// the alarm count leaves it out even when the reason is otherwise
+			// diagnostic, and even when only the fresh pre-close listing saw the
+			// reassignment (hk 4919).
+			if !paneSweepCounted(attempt.reason) || attempt.unowned {
+				excludedJobs[paneSweepKey(j)] = true
+			}
+			return
+		}
+		attrs := []any{"job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", attempt.swept.Reason}
+		if attempt.continuedSession != "" {
+			attrs = append(attrs, "continued_session", attempt.continuedSession, "recorded_session", paneRecordedSession(j))
+		}
+		s.info("task pane closed", attrs...)
+		swept = append(swept, attempt.swept)
+	}
 	for _, j := range candidates {
 		replaced := paneSweepReplaced(j)
 		closed := paneSweepClosed(j) || replaced
@@ -888,6 +943,40 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			// sighting of an earlier end, so a task that ends again starts a
 			// fresh deadline instead of reusing the old one.
 			delete(s.endedSince, paneSweepKey(j))
+			// A live implementer, or a lost one, whose task another job took
+			// is over on its own conditions (pane_sweep_taken_over.go).
+			if task != "" && taskErr == nil && !replaced {
+				// A close whose reap is still owed: the pane is gone by now.
+				// A takeover that no longer holds leaves the job to the rules
+				// below.
+				if intent, ok := paneSweepEndIntent(j); ok && intent.reason == paneSweepTaskRebound &&
+					paneSweepTakenOverSubject(j) && paneOwnershipProof(j, agents) == "pane_unlisted" {
+					holder, kept := s.paneSweepTakeoverHolder(ctx, a, j, task)
+					if kept != "" {
+						settle(j, task, intent, paneSweepKept(kept))
+						continue
+					}
+					if holder != "" {
+						settle(j, task, intent, s.finishTakenOver(ctx, a, j, task, intent))
+						continue
+					}
+				}
+				holder, kept := s.paneSweepTakenOver(ctx, a, j, status, agents, now)
+				if kept != "" {
+					s.info("task pane kept", "job", j.ID, "task", task, "task_state", status.State, "pane", j.Pane, "reason", kept)
+					s.paneKept[j.ID] = kept
+					excludedJobs[paneSweepKey(j)] = true
+					continue
+				}
+				if holder != "" {
+					end = paneSweepTakenOverEnd(status.State, holder)
+					settle(j, task, end, s.closePane(ctx, a, j, task, end, agents, now))
+					continue
+				}
+			}
+			if paneSweepNonClosingLoss(j) && task != "" && taskErr == nil && status.JobID == j.ID {
+				s.paneLost[j.ID] = firstNonempty(paneSweepLostReason(j), "no reason recorded")
+			}
 			if !closed && !lossPaneGone {
 				continue
 			}
@@ -985,28 +1074,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			}
 		}
 		end.due = due
-		attempt := s.closePane(ctx, a, j, task, end, agents, now)
-		if attempt.reason != "" {
-			s.info("task pane kept", "job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", attempt.reason)
-			s.paneKept[j.ID] = attempt.reason
-			if due || (!j.Keep && paneSweepCounted(attempt.reason)) {
-				counts[attempt.reason]++
-			}
-			// An unowned pane is the close's refusal, not a collection failure:
-			// the alarm count leaves it out even when the reason is otherwise
-			// diagnostic, and even when only the fresh pre-close listing saw the
-			// reassignment (hk 4919).
-			if !paneSweepCounted(attempt.reason) || attempt.unowned {
-				excludedJobs[paneSweepKey(j)] = true
-			}
-		} else {
-			attrs := []any{"job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", attempt.swept.Reason}
-			if attempt.continuedSession != "" {
-				attrs = append(attrs, "continued_session", attempt.continuedSession, "recorded_session", paneRecordedSession(j))
-			}
-			s.info("task pane closed", attrs...)
-			swept = append(swept, attempt.swept)
-		}
+		settle(j, task, end, s.closePane(ctx, a, j, task, end, agents, now))
 	}
 	// The count is what the host still holds after this pass's closes: a pane
 	// closed here is not a pane the host is collecting, and reporting it would
@@ -1021,7 +1089,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 // keeps an admitted candidate.
 func paneSweepCounted(reason string) bool {
 	switch reason {
-	case "open_pr", "grace", "no_task", "job_changed", SweepPaneGone:
+	case "open_pr", "grace", "no_task", "job_changed", "reap_unfinished", SweepPaneGone:
 		return false
 	}
 	return !strings.HasPrefix(reason, "pane-")
@@ -1662,9 +1730,22 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 		if reason == "session_mismatch" && s.continuedIdleHour(j, now) {
 			delete(s.continuedIdle, key)
 		}
+		// A taken-over job closes on an idle row only: a row that has gone
+		// since is judged again, not reaped here.
+		if end.reason == paneSweepTaskRebound {
+			return paneSweepUnproven(reason)
+		}
 		return s.paneUnlisted(ctx, a, j, task, end, swept, reason)
 	}
 	continued := paneOwnershipProof(j, agents) == "session_mismatch"
+	// A pane gone before the close: a taken-over job closes on an idle row
+	// only, so it is judged again, not reaped here.
+	gone := func(current Job, reason string) paneSweepClose {
+		if end.reason == paneSweepTaskRebound {
+			return paneSweepUnproven(reason)
+		}
+		return s.paneUnlistedHeld(ctx, a, current, task, swept, reason)
+	}
 	screenAt, err := a.savePaneScreen(ctx, j, task)
 	if err != nil {
 		return paneSweepKept("screen_save_failed")
@@ -1718,7 +1799,7 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	}
 	if reason := s.closeOwnershipProof(a, current, fresh, now, continued); reason != "" {
 		delete(s.continuedIdle, key)
-		return s.paneUnlistedHeld(ctx, a, current, task, swept, reason)
+		return gone(current, reason)
 	}
 	// The session must be read before the close removes the live reference;
 	// it can take time, so the final pane proof follows it.
@@ -1729,7 +1810,7 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	}
 	if reason := s.closeOwnershipProof(a, current, fresh, now, continued); reason != "" {
 		delete(s.continuedIdle, key)
-		return s.paneUnlistedHeld(ctx, a, current, task, swept, reason)
+		return gone(current, reason)
 	}
 	release, closeTimeout := func() {}, time.Duration(0)
 	if end.noPR {
@@ -1740,6 +1821,14 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 		defer unlock()
 		release, closeTimeout = unlock, paneSweepNoPRCloseTimeout
 	}
+	if end.reason == paneSweepTaskRebound {
+		latest, unlock, reason := s.paneSweepTakenOverFence(ctx, tryCtx, a, current, task, end, continued)
+		if reason != "" {
+			return paneSweepKept(reason)
+		}
+		defer unlock()
+		current, release, closeTimeout = latest, unlock, paneSweepNoPRCloseTimeout
+	}
 	if !a.sameJobOwnerEpoch(current) {
 		return paneSweepKept("job_changed")
 	}
@@ -1747,6 +1836,12 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	// The reap writes the ledger, so the events lock goes first.
 	release()
 	if check(closed, "herdr") != nil {
+		// herdr said no and still lists the pane: it did not close. With no
+		// answer the close may yet land, so the takeover's intent stays.
+		refused := herdrpanes.ErrorCode([]byte(closed.Out)) != "" || herdrpanes.ErrorCode([]byte(closed.Err)) != ""
+		if end.reason == paneSweepTaskRebound && refused && a.paneStillListed(ctx, j.Pane) {
+			a.cancelPaneSweepEndIntent(ctx, current)
+		}
 		return paneSweepKept("close_failed")
 	}
 	s.reapSweptPaneHeld(ctx, a, current, current, task, end, session, haveSession, now)
@@ -1766,10 +1861,11 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 // as one with no PR while its task is still live (the job's own end, not the
 // task's), so the owner may still be talking to it. An idle pane's early close is the
 // ordinary end of a READY, a job a successor names (--keep or not) has the
-// replaced close's notice, and a close
-// after the task ended tells the owner nothing new.
+// replaced close's notice, a close after the task ended tells the owner nothing
+// new, and a job of another role than implementer is closed as a reviewer's is,
+// without one.
 func paneSweepAuthorCloseNoticed(j Job, end paneSweepEnd) bool {
-	return (end.due || end.noPR) && end.byJob && paneSweepAwaitsPR(j) && paneSweepReplacedBy(j) == ""
+	return (end.due || end.noPR) && end.byJob && paneSweepTaskRole(j) && paneSweepAwaitsPR(j) && paneSweepReplacedBy(j) == ""
 }
 
 // closeStillEnded reports that the job's latest record still carries the end
@@ -1787,6 +1883,9 @@ func (s *TaskPaneSweeper) closeStillEnded(ctx context.Context, j, latest Job, ta
 		}
 	} else if !paneSweepCandidate(latest) {
 		return false
+	}
+	if end.reason == paneSweepTaskRebound {
+		return paneSweepTakenOverSubject(latest)
 	}
 	if paneSweepClosed(latest) || paneSweepReplaced(latest) || (allowNonClosingLoss && paneSweepNonClosingLoss(latest)) {
 		return true
@@ -1856,6 +1955,15 @@ func (s *TaskPaneSweeper) paneUnlistedHeld(ctx context.Context, a *App, j Job, t
 	} else {
 		var hasIntent bool
 		end, hasIntent = paneSweepEndIntent(j)
+		// A takeover's close was issued: its end, and the worktree it keeps,
+		// stand until a read shows the task no longer names another job.
+		if hasIntent && end.reason == paneSweepTaskRebound {
+			holder, kept := s.paneSweepTakeoverHolder(ctx, a, j, task)
+			if kept != "" {
+				return paneSweepKept(kept)
+			}
+			end.boundTo, hasIntent = holder, holder != ""
+		}
 		if !hasIntent {
 			end = paneSweepJobEnd(j, "")
 			if task != "" {
@@ -1875,6 +1983,12 @@ func (s *TaskPaneSweeper) paneUnlistedHeld(ctx context.Context, a *App, j Job, t
 	s.reapSweptPaneHeld(ctx, a, j, j, task, end, jobSession{}, false, a.Now())
 	swept.Reason = SweepPaneGone
 	return paneSweepClose{swept: swept}
+}
+
+// paneStillListed reports that herdr's pane list was read and names pane.
+func (a *App) paneStillListed(ctx context.Context, pane string) bool {
+	panes, err := a.panes(ctx)
+	return err == nil && slices.ContainsFunc(panes, func(p Pane) bool { return p.Pane == pane })
 }
 
 // paneSweepMovedLoss checks whether another pane still carries the agent
@@ -1938,12 +2052,21 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 			return
 		}
 	}
-	needsFinal := successor == "" && paneSweepLossNeedsFinal(latest)
+	needsFinal := successor == "" && !end.endRecorded && paneSweepLossNeedsFinal(latest)
 	jobState := end.state
 	if needsFinal {
 		jobState = "lost"
 	}
-	markErr := a.markSweptJob(ctx, latest, jobState)
+	var endReason []string
+	if end.reason == paneSweepTaskRebound {
+		endReason = []string{end.reason}
+	}
+	markErr := a.markSweptJob(ctx, latest, jobState, endReason...)
+	// No later pass writes a reaped job's record, and one left spawned holds
+	// the task's role: a taken-over job stays until hk has its end.
+	if end.reason == paneSweepTaskRebound && markErr != nil && !errors.Is(markErr, errJobReassigned) && !IsJobOwnerMismatch(markErr) {
+		return
+	}
 	if needsFinal {
 		if err := a.settlePaneSweepFinalLoss(ctx, latest, markErr); err != nil {
 			a.warn("pane sweep final loss not recorded: %v", err)
@@ -1970,6 +2093,13 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 		// is removed or written to here, and the owner hears once.
 		s.info("task worktree kept", "job", latest.ID, "reason", "replaced")
 		a.announceReplacedClose(ctx, latest, successor)
+		return
+	}
+	if end.reason == paneSweepTaskRebound {
+		// The work is the other job's: the worktree stays, as a replaced
+		// job's does, and the owner hears once.
+		s.info("task worktree kept", "job", latest.ID, "reason", end.reason)
+		a.announceTakenOverClose(ctx, latest, end.boundTo)
 		return
 	}
 	if end.keepWorktree {
@@ -2221,7 +2351,7 @@ func jobRecordClaimable(state string) bool {
 // hold, or whose job the hub reassigned (checked just before
 // the write) is left alone; a failed read or write is a warning plus
 // job.record_failed, and the sweep goes on.
-func (a *App) markSweptJob(ctx context.Context, j Job, endState string) error {
+func (a *App) markSweptJob(ctx context.Context, j Job, endState string, endReason ...string) error {
 	ctx = withJobEpoch(ctx, j)
 	store, err := a.jobStore()
 	if err != nil {
@@ -2247,7 +2377,11 @@ func (a *App) markSweptJob(ctx context.Context, j Job, endState string) error {
 		a.warn("job %s swept: the hub reassigned the job; its hk record is left to the new owner", j.ID)
 		return errJobReassigned
 	}
-	err = a.putJobRecord(ctx, j.ID, map[string]any{"state": endState, "at": a.Now().UTC()})
+	fields := map[string]any{"state": endState, "at": a.Now().UTC()}
+	if len(endReason) > 0 {
+		fields["end_reason"] = endReason[0]
+	}
+	err = a.putJobRecord(ctx, j.ID, fields)
 	if err != nil {
 		a.jobRecordFailed(ctx, j.ID, endState, err)
 	}

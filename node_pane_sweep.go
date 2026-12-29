@@ -193,6 +193,7 @@ func (client *HubClient) nodeTaskPaneSweeper() *fleet.TaskPaneSweeper {
 			// A consult report is not completed over a later prompt
 			// (hk 10040).
 			PaneDelivered: client.paneDeliveredLast,
+			PaneHold:      client.paneTyping.hold,
 			Exclusive: func() func() {
 				client.nodeCommandMu.Lock()
 				return client.nodeCommandMu.Unlock

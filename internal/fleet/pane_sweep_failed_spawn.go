@@ -15,8 +15,9 @@ import (
 // The node's end of a failed spawn (hk 10039). A spawn that fails after its
 // pane opened writes a cleanup record and never job.spawned, so no other rule
 // of the pass takes its job: the pane stays open, the hk record stays claimed
-// and the quota lease is never released. docs/pane-sweep.md states the rule and
-// its table.
+// and the quota lease is never released. The same holds for a job revoked,
+// handed off or lost before its job.spawned was written, with or without a
+// cleanup record. docs/pane-sweep.md states the rule and its tables.
 
 // SweepFailedSpawn is the hk end_reason, and the final job.lost reason, of a
 // failed spawn the node ends.
@@ -55,12 +56,22 @@ type failedSpawn struct {
 	// lost: this rule's final job.lost is already written, and only the lease
 	// release and the reap are owed.
 	lost bool
+	// ended: the ledger already holds the job's end (a revocation, a hand-off,
+	// another loss or a completion), so this rule writes no second one.
+	ended bool
+	// completed: the worker ran, so its task decides whether the job is over
+	// (failedSpawnTaskKeeps).
+	completed bool
 }
 
 // failedSpawnOf reads j's ledger in sequence order. The job is a failed spawn
-// when its newest claim is followed by a cleanup record and by no job.spawned,
-// no terminal event and no reap. This rule's own job.lost is no such end: the
-// job stays one until job.reaped is written.
+// when its newest claim is followed by no job.spawned and no reap, and by
+// either a cleanup record or an end without a completion (revoked, handed off,
+// lost): a claim with neither may still be starting. An end stands until a
+// re-prompt revives the job. A join or an escalation, and a completion that is
+// only half written, keep it unjudged until the job is revoked or handed off.
+// This rule's own job.lost is no end: the job stays one until job.reaped is
+// written.
 func failedSpawnOf(j Job) (failedSpawn, bool) {
 	events := ledgerOrder(j.Events)
 	claim := -1
@@ -75,6 +86,9 @@ func failedSpawnOf(j Job) (failedSpawn, bool) {
 	}
 	f := failedSpawn{claimed: events[claim].when}
 	cleanup, closedPane, opened := false, "", map[string]string{}
+	// The pane and label of the newest job.pane_opened or job.brief_submitting.
+	openedPane, openedLabel := "", ""
+	held, settling, revived := false, false, false
 	for _, ev := range events[claim+1:] {
 		if session := str(ev.Payload, "herdr_session"); session != "" {
 			f.session = session
@@ -82,6 +96,9 @@ func failedSpawnOf(j Job) (failedSpawn, bool) {
 		switch ev.Kind {
 		case eventPaneOpened, eventBriefSubmitting:
 			opened[str(ev.Payload, "pane_id")] = str(ev.Payload, "tab_id")
+			if pane := str(ev.Payload, "pane_id"); pane != "" {
+				openedPane, openedLabel = pane, str(ev.Payload, "label")
+			}
 		case "job.lane_registered":
 			f.hubLane, f.hubMachine = str(ev.Payload, "hub_lane"), str(ev.Payload, "hub_lane_machine")
 		case failedSpawnClosedKind:
@@ -95,21 +112,118 @@ func failedSpawnOf(j Job) (failedSpawn, bool) {
 				f.label = label
 			}
 		case "job.lost":
-			if str(ev.Payload, "reason") != SweepFailedSpawn || !payloadBool(ev.Payload, "final") {
-				return failedSpawn{}, false
+			if str(ev.Payload, "reason") == SweepFailedSpawn && payloadBool(ev.Payload, "final") {
+				f.lost = true
+				continue
 			}
-			f.lost = true
-		case "job.spawned", "job.reaped", "job.completed", "job.completion", "job.joined",
-			"job.revoked", "job.handed_off", "job.escalate", eventRecordSettled:
+			f.ended, revived = true, false
+		case "job.revoked", "job.handed_off":
+			// The owner, or the hub, let the job go: nothing before holds it.
+			f.ended, revived, held, settling, f.completed = true, false, false, false, false
+		case "job.completed":
+			f.ended, f.completed, revived = true, true, false
+		case "job.completion", eventRecordSettled:
+			settling = true
+		case "job.joined", "job.escalate":
+			held = true
+		case "job.reprompted":
+			revived = revived || f.ended
+		case "job.spawned", "job.reaped":
 			return failedSpawn{}, false
 		}
+	}
+	if held || revived || (settling && !f.completed) {
+		return failedSpawn{}, false
+	}
+	if !cleanup {
+		f.pane, f.label = openedPane, openedLabel
 	}
 	if f.label == "" {
 		f.label = str(events[claim].Payload, "agent_label")
 	}
 	f.tab, f.paneClosed = opened[f.pane], f.pane != "" && closedPane == f.pane
 	f.job = f.ofAttempt(j)
-	return f, cleanup
+	return f, cleanup || f.lost || (f.ended && !f.completed)
+}
+
+// reapEnd is the end the reap records: the one the ledger already holds, else
+// this rule's own.
+func (f failedSpawn) reapEnd() paneSweepEnd {
+	end := paneSweepEnd{state: "lost", reason: SweepFailedSpawn, byJob: true}
+	if f.ended && !f.lost {
+		end = paneSweepJobEnd(f.job, "")
+		end.endRecorded = true
+	}
+	end.keepWorktree = true
+	return end
+}
+
+// repairFailedSpawnRecord brings an hk record still claimed or spawned to the
+// end the ledger holds, with the ledger's own reason. hk completes only a
+// spawned record, so a claimed one of a worker that completed is written
+// spawned first.
+func (a *App) repairFailedSpawnRecord(ctx context.Context, f failedSpawn, state string, now time.Time) error {
+	end := f.reapEnd()
+	fields := map[string]any{"state": end.state, "at": now.UTC()}
+	switch {
+	case end.state == "lost":
+		fields["end_reason"] = end.reason
+		if reason := paneSweepLostReason(f.job); f.job.Ended == "job.lost" && reason != "" {
+			fields["end_reason"] = reason
+		}
+	case state == "claimed":
+		spawned, _ := localSpawnRepair(map[string]any{"pane_id": f.pane, "label": f.label, "owner_lane": f.job.Owner, "parent_job": f.job.Inherited})
+		if err := a.putJobRecord(ctx, f.job.ID, spawned); err != nil {
+			return err
+		}
+	}
+	return a.putJobRecord(ctx, f.job.ID, fields)
+}
+
+// paneSweepLostReason is the reason of the current attempt's newest job.lost,
+// "" when that record names none or the attempt has none: an older loss's
+// reason is not this one's.
+func paneSweepLostReason(j Job) string {
+	attempt := ledgerSeq(viewLedger(j.Events).Attempt)
+	for _, ev := range slices.Backward(ledgerOrder(j.Events)) {
+		if ev.Kind == "job.lost" && (attempt < 0 || ledgerSeq(ev.name) > attempt) {
+			return str(ev.Payload, "reason")
+		}
+	}
+	return ""
+}
+
+// failedSpawnTaskKeeps is why the task of a failed spawn whose worker ran keeps
+// it, "" when the job is over: its task ended, another job that is not its
+// ancestor holds it, or it has none. A task that cannot be read keeps it.
+func (s *TaskPaneSweeper) failedSpawnTaskKeeps(ctx context.Context, a *App, j Job) string {
+	task := j.Task
+	if task == "" {
+		var err error
+		if task, err = s.inheritedTask(ctx, a, j, map[string]paneSweepInherited{}); err != nil {
+			return "task_read_failed"
+		}
+	}
+	if task == "" {
+		return ""
+	}
+	read := s.readTask(ctx, task)
+	if read.err != nil {
+		return "task_read_failed"
+	}
+	if read.status.Ended() {
+		return ""
+	}
+	if bound := read.status.JobID; bound != "" && bound != j.ID {
+		ancestor, err := s.boundToAncestor(ctx, a, j, bound)
+		if err != nil {
+			return "pr_state_unknown"
+		}
+		if !ancestor {
+			return ""
+		}
+	}
+	return "task_bound"
 }
 
 // ofAttempt is j as the failed attempt's records name it. The fold keeps an
@@ -124,11 +238,12 @@ func (f failedSpawn) ofAttempt(j Job) Job {
 }
 
 // quiet reports that no event is younger than failedSpawnQuietAge. Neither
-// this rule's own record of a close nor a stale-pane notice is a sign that the
-// job is in use.
+// the sweep's own records of a close or a reap nor a stale-pane notice is a
+// sign that the job is in use.
 func (f failedSpawn) quiet(now time.Time) bool {
 	return !slices.ContainsFunc(f.job.Events, func(ev Event) bool {
-		return ev.Kind != failedSpawnClosedKind && ev.Kind != StalePaneToldKind && now.Sub(ev.when) < failedSpawnQuietAge
+		return ev.Kind != failedSpawnClosedKind && ev.Kind != paneSweepEndIntentKind && ev.Kind != StalePaneToldKind &&
+			now.Sub(ev.when) < failedSpawnQuietAge
 	})
 }
 
@@ -303,7 +418,7 @@ func (s *TaskPaneSweeper) endFailedSpawns(ctx context.Context, a *App, failed []
 		}
 		closed, kept := s.endFailedSpawn(ctx, a, f, now)
 		if closed {
-			swept = append(swept, SweptPane{Job: f.job.ID, Pane: f.pane, Role: paneSweepRole(f.job), Reason: SweepFailedSpawn})
+			swept = append(swept, SweptPane{Job: f.job.ID, Pane: f.pane, Role: paneSweepRole(f.job), Reason: f.reapEnd().reason})
 		}
 		if kept != "" {
 			s.info("failed spawn kept", "job", f.job.ID, "pane", f.pane, "reason", kept)
@@ -347,7 +462,9 @@ func (a *App) failedSpawnScreen(ctx context.Context, f failedSpawn, first failed
 
 // endFailedSpawn ends one failed spawn: the pane close when the lists prove the
 // pane the job's own, then the hk record, the final job.lost, the lease release
-// and the reap, hk first as endAbandonedJob does. It reports whether it closed
+// and the reap, hk first as endAbandonedJob does. A job whose ledger already
+// holds its end gets no second one: its hk record is brought to that end, then
+// the lease release and the reap. It reports whether it closed
 // the pane, and kept names why the job is left for a later pass ("" once it is
 // reaped). An end hk already holds is the job's fate, so neither the pane nor a
 // question is judged again for it.
@@ -375,6 +492,11 @@ func (s *TaskPaneSweeper) endFailedSpawn(ctx context.Context, a *App, f failedSp
 	if !decided {
 		if asked() {
 			return false, "open_question"
+		}
+		if f.completed {
+			if kept := s.failedSpawnTaskKeeps(ctx, a, f.job); kept != "" {
+				return false, kept
+			}
 		}
 		if first, err = herdr.readFailedSpawn(ctx, f); err != nil {
 			return false, "herdr_unreadable"
@@ -431,6 +553,16 @@ func (s *TaskPaneSweeper) endFailedSpawn(ctx context.Context, a *App, f failedSp
 			}
 		}
 		if !failedSpawnEndRecorded(rec) {
+			// The task's binding lives in hk, where no ledger or listing shows
+			// it move: it is asked again after the screen save and the settle.
+			if f.completed {
+				readCtx, cancel := context.WithTimeout(ctx, paneSweepNoPRCloseTimeout)
+				kept := s.failedSpawnTaskKeeps(readCtx, a, f.job)
+				cancel()
+				if kept != "" {
+					return false, kept
+				}
+			}
 			second, err := herdr.readFailedSpawn(ctx, f)
 			if err != nil {
 				return false, "herdr_unreadable"
@@ -464,48 +596,58 @@ func (s *TaskPaneSweeper) endFailedSpawn(ctx context.Context, a *App, f failedSp
 				}
 			}
 		}
-		if write {
-			if a.hubReassigned(latest) {
-				return closed, "hub_reassigned"
+		if f.ended {
+			// The hub gave a reassigned job's record to another node.
+			if write && !a.hubReassigned(latest) {
+				if err := a.repairFailedSpawnRecord(ctx, f, str(rec, "state"), now); err != nil {
+					a.warn("job %s hk record not repaired: %v", id, err)
+					return closed, "hk_write_failed"
+				}
 			}
-			if err := a.putJobRecord(ctx, id, map[string]any{"state": "lost", "at": now.UTC(), "end_reason": SweepFailedSpawn}); err != nil {
+		} else {
+			if write {
+				if a.hubReassigned(latest) {
+					return closed, "hub_reassigned"
+				}
+				if err := a.putJobRecord(ctx, id, map[string]any{"state": "lost", "at": now.UTC(), "end_reason": SweepFailedSpawn}); err != nil {
+					a.warn("job %s not ended (%s): %v", id, SweepFailedSpawn, err)
+					return closed, "hk_write_failed"
+				}
+			}
+			lost := map[string]any{
+				"pane_id": f.pane, "reason": SweepFailedSpawn, "final": true,
+				"owner_epoch": latest.OwnerEpoch, "agent_label": f.label,
+			}
+			// The node relays a final loss to the hub only with its owner lane, and
+			// takes an absent epoch for 1 (hub_jobs_client.go). As the shared path
+			// (settlePaneSweepFinalLoss), no loss is announced for work hk holds
+			// completed or for a job another took over; the record stays local, for
+			// a later pass to finish the reap by.
+			if str(rec, "state") != "completed" && !endReasonNamesSuccessor(rec) {
+				lost["owner_lane"] = latest.Owner
+			}
+			if s.BeforeFailedSpawnLoss != nil {
+				s.BeforeFailedSpawnLoss()
+			}
+			// A revocation and a successor are recorded without the job's end and
+			// operation locks, so both are read under the events lock, as
+			// recordPaneSweepFinalLoss does.
+			if _, err := a.ledger().AppendEventIf(ctx, id, "job.lost", lost, nil, func() error {
+				events, err := a.events(id)
+				if err != nil {
+					return err
+				}
+				if !a.sameJobOwnerEpoch(latest) || viewLedger(events).Attempt != viewLedger(latest.Events).Attempt {
+					return errors.New("job ownership or attempt changed during its end")
+				}
+				if viewLedger(events).Reassigned || paneSweepReplacedBy(Job{Events: events}) != "" {
+					delete(lost, "owner_lane")
+				}
+				return nil
+			}); err != nil {
 				a.warn("job %s not ended (%s): %v", id, SweepFailedSpawn, err)
-				return closed, "hk_write_failed"
+				return closed, "ledger_write_failed"
 			}
-		}
-		lost := map[string]any{
-			"pane_id": f.pane, "reason": SweepFailedSpawn, "final": true,
-			"owner_epoch": latest.OwnerEpoch, "agent_label": f.label,
-		}
-		// The node relays a final loss to the hub only with its owner lane, and
-		// takes an absent epoch for 1 (hub_jobs_client.go). As the shared path
-		// (settlePaneSweepFinalLoss), no loss is announced for work hk holds
-		// completed or for a job another took over; the record stays local, for
-		// a later pass to finish the reap by.
-		if str(rec, "state") != "completed" && !endReasonNamesSuccessor(rec) {
-			lost["owner_lane"] = latest.Owner
-		}
-		if s.BeforeFailedSpawnLoss != nil {
-			s.BeforeFailedSpawnLoss()
-		}
-		// A revocation and a successor are recorded without the job's end and
-		// operation locks, so both are read under the events lock, as
-		// recordPaneSweepFinalLoss does.
-		if _, err := a.ledger().AppendEventIf(ctx, id, "job.lost", lost, nil, func() error {
-			events, err := a.events(id)
-			if err != nil {
-				return err
-			}
-			if !a.sameJobOwnerEpoch(latest) || viewLedger(events).Attempt != viewLedger(latest.Events).Attempt {
-				return errors.New("job ownership or attempt changed during its end")
-			}
-			if viewLedger(events).Reassigned || paneSweepReplacedBy(Job{Events: events}) != "" {
-				delete(lost, "owner_lane")
-			}
-			return nil
-		}); err != nil {
-			a.warn("job %s not ended (%s): %v", id, SweepFailedSpawn, err)
-			return closed, "ledger_write_failed"
 		}
 		if latest, err = a.job(id); err != nil {
 			return closed, "job_unreadable"
@@ -519,11 +661,11 @@ func (s *TaskPaneSweeper) endFailedSpawn(ctx context.Context, a *App, f failedSp
 		return closed, "quota_retained"
 	}
 	latest = f.ofAttempt(latest)
-	end := paneSweepEnd{state: "lost", reason: SweepFailedSpawn, byJob: true, keepWorktree: true}
+	end := f.reapEnd()
 	s.reapSweptPaneHeld(ctx, a, latest, latest, "", end, jobSession{}, false, now)
 	if reaped, err := a.job(id); err != nil || !reaped.Reaped {
 		return closed, "reap_unfinished"
 	}
-	s.info("node ended a failed spawn", "job", id, "pane", f.pane, "closed", closed || f.paneClosed, "reason", SweepFailedSpawn)
+	s.info("node ended a failed spawn", "job", id, "pane", f.pane, "closed", closed || f.paneClosed, "reason", end.reason)
 	return closed, ""
 }

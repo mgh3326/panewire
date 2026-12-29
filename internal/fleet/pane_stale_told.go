@@ -163,8 +163,8 @@ func stalePaneJobs(a *App, entries []os.DirEntry, named map[string][]Agent) []st
 // that job waits for the next pass.
 func (s *TaskPaneSweeper) stalePane(ctx context.Context, a *App, job staleJob, named map[string][]Agent) (StalePane, Job, bool) {
 	id, events, paneID := job.id, job.events, job.rec.pane
-	// The fold's one error is a ledger with no receipt and no task, which a
-	// failed launch leaves. The job it returns is complete all the same.
+	// The fold's one error is a ledger with no claim, receipt or task. The job
+	// it returns is complete all the same.
 	j, _ := foldJob(id, events)
 	role := firstNonempty(j.SpawnRole, j.Role)
 	if j.Reaped || role == "lead" {
@@ -179,7 +179,7 @@ func (s *TaskPaneSweeper) stalePane(ctx context.Context, a *App, job staleJob, n
 	var last time.Time
 	kind := ""
 	for _, ev := range ledgerOrder(events) {
-		if ev.Kind != StalePaneToldKind && !ev.when.Before(last) {
+		if ev.Kind != StalePaneToldKind && ev.Kind != paneSweepEndIntentKind && !ev.when.Before(last) {
 			last, kind = ev.when, ev.Kind
 		}
 	}
@@ -204,7 +204,7 @@ func (s *TaskPaneSweeper) stalePane(ctx context.Context, a *App, job staleJob, n
 	}
 	return StalePane{
 		Job: id, Task: j.Task, Owner: cmp.Or(j.Owner, stalePaneFallbackLane), Role: role, Pane: paneID,
-		LastActivity: last.UTC(), LastKind: kind, Reason: stalePaneReason(j, role, job.rec.spawned, s.paneKept[id]),
+		LastActivity: last.UTC(), LastKind: kind, Reason: stalePaneReason(j, role, job.rec.spawned, s.paneKept[id], s.paneLost[id]),
 	}, j, true
 }
 
@@ -269,28 +269,39 @@ func stalePaneRecorded(events []Event) staleRecord {
 }
 
 // stalePaneReason is why the sweep does not close the pane. kept is the reason
-// this pass's sweep logged for keeping it, "" when the sweep never judged it.
-func stalePaneReason(j Job, role string, spawned bool, kept string) string {
+// this pass's sweep logged for keeping it, "" when the sweep never judged it,
+// and lost the reason of a job.lost its task still names the job after.
+func stalePaneReason(j Job, role string, spawned bool, kept, lost string) string {
 	if spawned {
 		// A spawn record's older role name, such as worker, is the role the
 		// sweep folds it to.
 		role = paneSweepRole(j)
 	}
+	ended := paneSweepClosed(j) || paneSweepReplaced(j)
 	switch {
-	case kept == "" && !slices.Contains(spawnRoles, role):
+	// Of another role the sweep takes only an ended job, and no --keep one.
+	case kept == "" && !slices.Contains(spawnRoles, role) && (!ended || j.Keep):
 		return "role not swept"
 	case !spawned:
 		return "failed spawn"
-	case !paneSweepClosed(j) && !paneSweepReplaced(j):
-		return "no end recorded"
+	case !ended && lost != "":
+		return stalePaneLostPrefix + lost
+	case !ended:
+		return stalePaneNoEnd
 	}
 	return cmp.Or(kept, "not judged")
 }
 
+const (
+	stalePaneNoEnd      = "no end recorded"
+	stalePaneLostPrefix = "lost: "
+)
+
 // stalePaneAdvice is what the notice says to do. `jobs close` refuses a job
 // that names no owner lane or is --keep, and a job with an end record is not
-// finished again.
-func stalePaneAdvice(j Job) string {
+// finished again, except one whose job.lost left its task with it. For a job
+// the sweep still closes once its task moves on, the notice says so.
+func stalePaneAdvice(j Job, reason string) string {
 	closing := fmt.Sprintf("it with `panewire jobs close --lane %s --job %s`", j.Owner, j.ID)
 	refused := ""
 	switch {
@@ -302,7 +313,21 @@ func stalePaneAdvice(j Job) string {
 	if refused != "" {
 		closing = fmt.Sprintf("the pane by hand on that host, because `jobs close` refuses it: %s", refused)
 	}
-	if j.Terminal {
+	switch {
+	case reason == stalePaneNoEnd || strings.HasPrefix(reason, stalePaneLostPrefix):
+		advice := "Finish it with `panewire done`, or "
+		if refused != "" {
+			advice += "close " + closing
+		} else {
+			advice += fmt.Sprintf("give it up with `panewire jobs close --lane %s --job %s`", j.Owner, j.ID)
+		}
+		// Only an implementer is closed for its task, and no --keep one for a
+		// takeover (pane_sweep_taken_over.go).
+		if paneSweepTaskRole(j) && !j.Keep && (j.Task != "" || j.Inherited != "") {
+			advice += "; when its task ends or another job takes the task, the sweep closes the pane itself"
+		}
+		return advice
+	case j.Terminal:
 		return "Close " + closing
 	}
 	return "Finish the job with `panewire done`, or close " + closing
@@ -346,7 +371,7 @@ func (s *TaskPaneSweeper) tellStalePane(ctx context.Context, a *App, pane *Stale
 		task = "task " + pane.Task
 	}
 	text := fmt.Sprintf("[panewire] pane left without use: job %s, %s, role %s, host %s, pane %s, %d hours since the last activity, last event %s, not closed: %s. %s",
-		pane.Job, task, cmp.Or(pane.Role, "none"), host, pane.Pane, int(now.Sub(pane.LastActivity)/time.Hour), pane.LastKind, pane.Reason, stalePaneAdvice(j))
+		pane.Job, task, cmp.Or(pane.Role, "none"), host, pane.Pane, int(now.Sub(pane.LastActivity)/time.Hour), pane.LastKind, pane.Reason, stalePaneAdvice(j, pane.Reason))
 	eventID := fmt.Sprintf("stale-pane-%s-%d", pane.Job, pane.LastActivity.Unix())
 	r := a.call(ctx, "panewire", "emit", "--kind", "lane.event", "--lane", pane.Owner, "--type", "findings",
 		"--event-id", eventID, "--inbox-root", filepath.Dir(a.Jobs), "--text", text)

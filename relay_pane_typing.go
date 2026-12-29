@@ -17,13 +17,43 @@ type relayPaneTyping struct {
 	mu    sync.Mutex
 	open  map[string]int
 	typed map[string]time.Time
+	// held has one channel per pane the pane sweep holds, closed on release.
+	held map[string]chan struct{}
+}
+
+// hold keeps a delivery to pane from starting until the returned func runs,
+// so none starts between the sweep's last delivery read and its close of the
+// pane. It answers false while one is in flight or the pane is held already.
+func (t *relayPaneTyping) hold(pane string) (func(), bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.open[pane] > 0 || t.held[pane] != nil {
+		return nil, false
+	}
+	if t.held == nil {
+		t.held = map[string]chan struct{}{}
+	}
+	freed := make(chan struct{})
+	t.held[pane] = freed
+	return sync.OnceFunc(func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		delete(t.held, pane)
+		close(freed)
+	}), true
 }
 
 // begin marks a delivery to pane as in flight until the returned func runs,
-// which must be after the delivery's journal row is written.
+// which must be after the delivery's journal row is written. It waits while
+// the pane sweep holds the pane.
 func (t *relayPaneTyping) begin(pane string) func() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	for freed := t.held[pane]; freed != nil; freed = t.held[pane] {
+		t.mu.Unlock()
+		<-freed
+		t.mu.Lock()
+	}
 	if t.open == nil {
 		t.open = map[string]int{}
 	}

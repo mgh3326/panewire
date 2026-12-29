@@ -240,6 +240,7 @@ func (a *App) job(id string) (Job, error) {
 // timestamp order (ledgerView).
 func foldJob(id string, evs []Event) (Job, error) {
 	j := Job{ID: id, Events: evs}
+	claimed := false
 	// The fields the attempt decides (pane, receipt, report, role, end) are
 	// folded in the view's sequence order, so a respawn stamped earlier by a
 	// stepped clock is still the current attempt (hk 5224).
@@ -247,6 +248,7 @@ func foldJob(id string, evs []Event) (Job, error) {
 		p := ev.Payload
 		switch ev.Kind {
 		case "job.claim", "job.claimed", "job.reclaim":
+			claimed = true
 			j.Owner = str(p, "owner_lane")
 			j.Parent = str(p, "parent_lane")
 			if r := str(p, "role"); r != "" {
@@ -303,7 +305,9 @@ func foldJob(id string, evs []Event) (Job, error) {
 		}
 	}
 	j.Reassigned = viewLedger(evs).Reassigned
-	if j.Receipt == nil && j.Task == "" {
+	// A claim that names no task is a job all the same: a failed launch leaves
+	// one, and the sweep ends it (pane_sweep_failed_spawn.go).
+	if !claimed && j.Receipt == nil && j.Task == "" {
 		return j, fail(exitStateConflict, "no claim or receipt for job %s", id)
 	}
 	return j, nil
