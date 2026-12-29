@@ -156,7 +156,9 @@ func (s *TaskPaneSweeper) paneSweepShellFence(ctx, lockCtx context.Context, a *A
 // the job's own tab was never closed, so the intent is withdrawn. Another pane
 // under the same id, or an agent under the job's name, proves neither: the job
 // and the intent stay until it is gone. The worktree stays for the reopened
-// task.
+// task, under a silent close's hold (silent_worktree_hold.go) that is written
+// before anything ends the job; a refusal takes it away again, a reap that
+// only waits for hk leaves it.
 func (s *TaskPaneSweeper) finishLeftoverShell(ctx context.Context, a *App, j Job, task string, end paneSweepEnd) paneSweepClose {
 	if s.Exclusive != nil {
 		defer s.Exclusive()()
@@ -168,6 +170,16 @@ func (s *TaskPaneSweeper) finishLeftoverShell(ctx context.Context, a *App, j Job
 		return paneSweepKept(refusal)
 	}
 	defer unlock()
+	if err := a.holdSilentWorktree(current, task); err != nil {
+		a.warn("worktree of job %s cannot be marked to keep; not reaped: %v", current.ID, err)
+		return paneSweepKept("worktree_hold_failed")
+	}
+	refused := true
+	defer func() {
+		if refused {
+			a.releaseSilentWorktree(current)
+		}
+	}()
 	opened, session := paneOpened(current)
 	if !a.paneSweepSameSession(session, str(current.Receipt, "herdr_session")) {
 		return paneSweepUnproven("pane_unlisted")
@@ -206,7 +218,8 @@ func (s *TaskPaneSweeper) finishLeftoverShell(ctx context.Context, a *App, j Job
 	if !a.sameJobOwnerEpoch(current) {
 		return paneSweepKept("job_changed")
 	}
-	end.keepWorktree = true
+	refused = false
+	end.keepWorktree, end.awaitHK = true, true
 	s.reapSweptPaneHeld(ctx, a, current, current, task, end, jobSession{}, false, a.Now())
 	if after, err := a.job(j.ID); err != nil || !after.Reaped {
 		return paneSweepKept("reap_unfinished")

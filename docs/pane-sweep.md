@@ -512,6 +512,13 @@ still in the job's own tab withdraws that intent instead. Another pane under the
 same id, or an agent under the job's name, keeps the job and the intent until it
 is gone.
 
+That live job's recovery first writes a [silent close's worktree
+hold](#silent-jobs) for the reopened task, keeping the job and the intent
+(`worktree_hold_failed`) if it cannot, and removes that hold again if it refuses
+the job before the reap. It writes `job.reaped` only once hk has the end, the
+job was reassigned or the owner grant is another's; until then the job, the
+intent and the hold stay.
+
 This rule takes no shell of a `--keep` job, a `lead` or a live job, nor of a job
 whose end waits for the pane to be gone: a recorded takeover or silent close, or
 a loss that closes no pane. A failed spawn has
@@ -963,7 +970,9 @@ branch delete. A branch checkout â€” a successor spec's local branch (hk 5118) â
 keeps its commits on that branch: the branch is deleted only when its tip is
 already on origin. A `-c` worktree keeps its requester's own directory name and
 stays under the rules above. The one exception to "whatever the task did" is a
-worktree a [silent close](#silent-jobs) left: it stays while that task is open.
+worktree under a [silent close](#silent-jobs)'s hold, which a
+[leftover shell](#leftover-shells) recovery writes too: it stays while that task
+is open.
 
 ## Duplicate workspaces
 
@@ -1021,7 +1030,8 @@ directory; an orphan whose job directory is gone has it saved as
 beside `jobs/`. The gone job directory is not made again, and nothing deletes
 `orphan-checkouts/` on a timer. A directory that is not the owning job's own
 `<job>-checkout` is kept `task_open_kept`, and so is one a
-[silent close](#silent-jobs) left while its task is open.
+[silent close](#silent-jobs) left, or one held by the recovery of a
+[leftover shell](#leftover-shells)'s close, while its task is open.
 
 `--dry-run` reports each row as `would_remove` without changing anything. The
 answer is one JSON document of `{path, job, outcome, reason}` rows: `removed`,

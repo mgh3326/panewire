@@ -253,6 +253,9 @@ type paneSweepEnd struct {
 	// keepWorktree: the reap leaves the worktree and its hand-over refs alone
 	// (pane_sweep_failed_spawn.go).
 	keepWorktree bool
+	// awaitHK: the reap waits until hk has the job's end
+	// (finishLeftoverShell).
+	awaitHK bool
 	// endRecorded: the ledger already holds the job's end, so the reap writes
 	// no second one (pane_sweep_failed_spawn.go).
 	endRecorded bool
@@ -896,7 +899,9 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 		if attempt.reason != "" {
 			s.info("task pane kept", "job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", attempt.reason)
 			s.paneKept[j.ID] = attempt.reason
-			if end.due || (!j.Keep && paneSweepCounted(attempt.reason)) {
+			// An open PR's keep is never counted, also for a leftover shell,
+			// which is judged past the deadline.
+			if attempt.reason != "open_pr" && (end.due || (!j.Keep && paneSweepCounted(attempt.reason))) {
 				counts[attempt.reason]++
 			}
 			// An unowned pane is the close's refusal, not a collection failure:
@@ -2276,8 +2281,9 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	}
 	markErr := a.markSweptJob(ctx, latest, jobState, endReason...)
 	// No later pass writes a reaped job's record, and one left spawned holds
-	// the task's role: a taken-over or silent job stays until hk has its end.
-	if paneSweepIdleRowOnly(end) && markErr != nil && !errors.Is(markErr, errJobReassigned) && !IsJobOwnerMismatch(markErr) {
+	// the task's role: a taken-over or silent job, or a leftover shell's close
+	// finished for a reopened task, stays until hk has its end.
+	if (paneSweepIdleRowOnly(end) || end.awaitHK) && markErr != nil && !errors.Is(markErr, errJobReassigned) && !IsJobOwnerMismatch(markErr) {
 		return
 	}
 	if needsFinal {
