@@ -190,6 +190,9 @@ func TestCodexLateHooksAndTrust(t *testing.T) {
 		{name: "label", change: func(row *Agent) { row.Name = "other" }},
 		{name: "kind", change: func(row *Agent) { row.Kind = "cmd" }},
 		{name: "cwd", change: func(row *Agent) { row.CWD = "/other" }},
+		{name: "working first poll"},
+		{name: "working at settle"},
+		{name: "session first poll"},
 		{name: "working", change: func(row *Agent) { row.Status = "working" }},
 		{name: "session", change: func(row *Agent) { row.Session = json.RawMessage(`"live"`) }},
 		{name: "duplicate"},
@@ -212,6 +215,14 @@ func TestCodexLateHooksAndTrust(t *testing.T) {
 					return Result{}
 				case started && strings.HasPrefix(args, "agent list"):
 					row := Agent{Pane: "w:p1", Name: s.Label, CWD: s.CWD, Kind: "codex", Status: "idle"}
+					if sent && reads == 0 {
+						switch tc.name {
+						case "working first poll", "working at settle":
+							row.Status = "working"
+						case "session first poll":
+							row.Session = json.RawMessage(`{"value":"live"}`)
+						}
+					}
 					if reads > 0 && tc.change != nil {
 						tc.change(&row)
 					}
@@ -223,6 +234,9 @@ func TestCodexLateHooksAndTrust(t *testing.T) {
 					return Result{Out: string(raw)}
 				case sent && strings.HasPrefix(args, "pane read"):
 					reads++
+					if tc.name == "working at settle" && reads == 1 {
+						return Result{Out: codexScreenEmpty()}
+					}
 					if tc.gone && reads >= 3 {
 						return Result{Out: codexScreenEmpty()}
 					}
@@ -256,6 +270,9 @@ func TestCodexLateHooksAndTrust(t *testing.T) {
 			note := "hooks_review"
 			if tc.screen == trust {
 				note = "trust_prompt"
+				if code(err) != exitSubmitUnconfirmed || SpawnRefusalCode(err.Error(), code(err)) != "submit_unconfirmed" || !strings.Contains(SpawnRefusalFix(err), "capture") {
+					t.Fatalf("retained trust pane classified as %s, hint %s", SpawnRefusalCode(err.Error(), code(err)), SpawnRefusalFix(err))
+				}
 			}
 			if code(err) != exitSubmitUnconfirmed || !strings.Contains(err.Error(), note) || closed || !slices.Contains(kinds, "job.cleanup_pending") || slices.Contains(kinds, "job.spawn_retryable") {
 				t.Fatalf("ambiguous spawn=%v closed=%v events=%v", err, closed, kinds)
@@ -269,7 +286,13 @@ func TestCodexHooksQuotedInBrief(t *testing.T) {
 	if lateCodexPrompt(menu+codexScreenEmpty()) != "" {
 		t.Fatal("live composer mistaken for dialog")
 	}
-	brief := "Explain this screen:\n" + strings.ReplaceAll(menu, "› ", "  ")
+	brief := "Explain this screen:\n" + menu
+	if !briefInComposer("codex", "› "+brief, brief) || !briefReadyToReturn("codex", "› "+brief, brief) {
+		t.Fatal("the menu selection marker split the composed brief")
+	}
+	if !submittedBrief("codex", "› "+brief+"\n• Reading\n"+codexScreenEmpty(), brief) {
+		t.Fatal("the menu selection marker split the submitted brief")
+	}
 	for _, composer := range []bool{true, false} {
 		a, f := lateComposerApp(t, "codex", func(f *lateComposerFixture) string {
 			if composer && f.returns == 0 {

@@ -1435,7 +1435,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	pool := ""
 	var harnessSession HarnessSession
 	briefMayHaveBeenSent := false
-	var startupScreen string
+	var confirm briefConfirm
 	// unstarted: the launch failed before a harness started in pane, so the
 	// pane has no agent record and its cleanup closes the tab this attempt made.
 	unstarted := false
@@ -1467,8 +1467,11 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 				capture := a.captureFailure(cleanup, s.Job, pane)
 				var closeErr error
 				switch {
-				case startupScreen != "":
-					if capture != startupScreen {
+				case confirm.StartupScreen != "":
+					startupScreen := confirm.StartupScreen
+					if confirm.KeepStartupPane {
+						closeErr = fail(exitStateConflict, "Codex reported work or a session during submission")
+					} else if capture != startupScreen {
 						closeErr = fail(exitStateConflict, "Codex startup prompt changed before cleanup")
 					} else {
 						closeErr = a.closeFailedSpawnPane(cleanup, s, pane, seat.Kind, harnessSession, briefMayHaveBeenSent, false, startupScreen)
@@ -1792,8 +1795,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 			a.stage("landing", startedLanding)
 		}
 	}()
-	confirm, e := a.confirmBrief(ctx, seat.Kind, pane, pointer, initialScreen)
-	startupScreen = confirm.StartupScreen
+	confirm, e = a.confirmBrief(ctx, seat.Kind, pane, pointer, initialScreen)
 	if e != nil {
 		return e
 	}

@@ -285,17 +285,17 @@ func herdrListError(m map[string]json.RawMessage, list string) error {
 	}
 	return nil
 }
-func (a *App) status(ctx context.Context, pane string) (string, error) {
+func (a *App) paneAgent(ctx context.Context, pane string) (Agent, error) {
 	agents, e := a.agents(ctx)
 	if e != nil {
-		return "", e
+		return Agent{}, e
 	}
 	for _, ag := range agents {
 		if ag.Pane == pane {
-			return ag.Status, nil
+			return ag, nil
 		}
 	}
-	return "", fail(exitConfig, "pane absent from agent list")
+	return Agent{}, fail(exitConfig, "pane absent from agent list")
 }
 
 var ansi = regexp.MustCompile("\x1b\\[[0-?]*[ -/]*[@-~]")
@@ -954,11 +954,11 @@ func codexStartupPrompt(screen, cwd string) error {
 // sendBriefTracking marks the input as possibly delivered immediately before
 // the first mutating command; a lost transport response cannot prove it failed.
 func (a *App) sendBriefTracking(ctx context.Context, kind, pane, brief string, mayHaveSent func()) (string, error) {
-	before, e := a.status(ctx, pane)
+	before, e := a.paneAgent(ctx, pane)
 	if e != nil {
 		return "", e
 	}
-	if before != "idle" && before != "done" {
+	if before.Status != "idle" && before.Status != "done" {
 		return "", fail(exitSubmitUnconfirmed, "agent must be idle before initial brief")
 	}
 	initial, e := a.visible(ctx, pane)
@@ -1006,9 +1006,10 @@ func (a *App) submitInitialBrief(ctx context.Context, kind, pane, brief string, 
 // readable composer that needed the one late Return. The spawn records it, so
 // the late-composer case can be counted.
 type briefConfirm struct {
-	StartupScreen string // a late Codex dialog, still subject to the close proof
-	LateComposer  bool   // the brief was still in the composer after the landing proof
-	LateReturn    bool   // the one late Return was sent to a working pane
+	KeepStartupPane bool   // working or session evidence rules out identity-only cleanup
+	StartupScreen   string // a late Codex dialog, still subject to the close proof
+	LateComposer    bool   // the brief was still in the composer after the landing proof
+	LateReturn      bool   // the one late Return was sent to a working pane
 }
 
 // confirmBrief waits, within the submit window, for the sent brief to start a
@@ -1041,6 +1042,26 @@ func (a *App) confirmBrief(ctx context.Context, kind, pane, brief, initial strin
 	settled := false
 	lateReturned := false
 	useWait := kind != "cmd"
+	// A session seen during submission can disappear from later lists.
+	// Its disappearance cannot re-establish a sessionless startup pane.
+	sessionSeen := false
+	pollStatus := func() (string, error) {
+		row, err := a.paneAgent(ctx, pane)
+		sessionSeen = sessionSeen || row.SessionID() != ""
+		return row.Status, err
+	}
+	checkStartup := func(screen, status string) error {
+		if kind != "codex" {
+			return nil
+		}
+		prompt := lateCodexPrompt(screen)
+		if prompt == "" || submittedBrief(kind, screen, brief) {
+			return nil
+		}
+		confirmed.StartupScreen = screen
+		confirmed.KeepStartupPane = status == "working" || sessionSeen
+		return fail(exitSubmitUnconfirmed, "BRIEF_SUBMISSION_UNCONFIRMED: %s session=%s pane=%s", prompt, a.herdrSession(), pane)
+	}
 	for n := 1; n <= polls && a.Now().Before(deadline); n++ {
 		status := ""
 		wake := ""
@@ -1057,7 +1078,7 @@ func (a *App) confirmBrief(ctx context.Context, kind, pane, brief, initial strin
 			}
 		}
 		if status == "" {
-			status, e = a.status(ctx, pane)
+			status, e = pollStatus()
 			if e != nil {
 				return confirmed, e
 			}
@@ -1081,6 +1102,13 @@ func (a *App) confirmBrief(ctx context.Context, kind, pane, brief, initial strin
 		// A pasted chip or the brief in the composer is not proof. Require the
 		// cold idle pane to start working, corroborated by no unsubmitted chip.
 		residue = briefInComposer(kind, visible, brief)
+		if !residue {
+			// A real dialog contradicts a working transition, even if the
+			// launch status raced ahead of the TUI. Never publish or retry it.
+			if e = checkStartup(visible, status); e != nil {
+				return confirmed, e
+			}
+		}
 		if !residue && (status == "working" || submittedBrief(kind, visible, brief) && !submittedBrief(kind, initial, brief)) {
 			// hk 6483: a loaded host can report working before its TUI draws the
 			// typed text, so this read can miss a brief still in the composer.
@@ -1103,9 +1131,12 @@ func (a *App) confirmBrief(ctx context.Context, kind, pane, brief, initial strin
 				}
 				residue = briefInComposer(kind, visible, brief)
 				if !residue {
+					if e = checkStartup(visible, status); e != nil {
+						return confirmed, e
+					}
 					return confirmed, nil
 				}
-				status, e = a.status(ctx, pane)
+				status, e = pollStatus()
 				if e != nil {
 					return confirmed, e
 				}
@@ -1119,14 +1150,6 @@ func (a *App) confirmBrief(ctx context.Context, kind, pane, brief, initial strin
 		// landed; nothing more is typed here, and the stop is handled later.
 		if !residue && devinBriefLanded(kind, status, visible, initial, brief, a.Now()) {
 			return confirmed, nil
-		}
-		// Only an unanswered startup dialog can qualify for guarded cleanup.
-		// Keep the submission ambiguous until the pane has actually closed.
-		if kind == "codex" && status != "working" && !residue {
-			if prompt := lateCodexPrompt(visible); prompt != "" && !submittedBrief(kind, visible, brief) {
-				confirmed.StartupScreen = visible
-				return confirmed, fail(exitSubmitUnconfirmed, "BRIEF_SUBMISSION_UNCONFIRMED: session=%s pane=%s; %s", a.herdrSession(), pane, prompt)
-			}
 		}
 		// hk 6483: the brief in a readable composer while the agent reports
 		// working never gets the idle retry, and the pane is left holding it at
@@ -1263,6 +1286,31 @@ func submitKeyAllowed(kind, status string, residue bool) bool {
 	return true
 }
 
+// A pasted screen can carry its own selection arrow. When the rows
+// following an earlier prompt spell the full brief, its arrows are payload.
+// Keep the last real prompt as the boundary for all three submission checks.
+func codexBriefPrompt(lines []string, index int, brief string) bool {
+	if !strings.HasPrefix(strings.TrimSpace(lines[index]), "› ") {
+		return false
+	}
+	if !strings.Contains(brief, "› ") {
+		return true
+	}
+	for start := index - 1; start >= 0; start-- {
+		if CodexDividerLine(lines[start]) || strings.HasPrefix(lines[start], "• ") {
+			break
+		}
+		if !strings.HasPrefix(strings.TrimSpace(lines[start]), "› ") {
+			continue
+		}
+		payload := compact(strings.TrimPrefix(strings.TrimSpace(lines[start]), "› ") + strings.Join(lines[start+1:index+1], ""))
+		if strings.HasPrefix(compact(brief), payload) {
+			return false
+		}
+	}
+	return true
+}
+
 // A prompt marker alone can be the editor. Require the exact payload followed
 // by an assistant turn; this also proves a brief that finished between reads.
 func submittedBrief(kind, screen, brief string) bool {
@@ -1274,14 +1322,14 @@ func submittedBrief(kind, screen, brief string) bool {
 	}
 	lines := cleanScreen(screen)
 	for i, line := range lines {
-		if !strings.HasPrefix(strings.TrimSpace(line), "› ") {
+		if !codexBriefPrompt(lines, i, brief) {
 			continue
 		}
 		for j := i + 1; j < len(lines); j++ {
 			if CodexDividerLine(lines[j]) {
 				continue
 			}
-			if strings.HasPrefix(strings.TrimSpace(lines[j]), "› ") {
+			if codexBriefPrompt(lines, j, brief) {
 				break
 			}
 			if strings.HasPrefix(strings.TrimSpace(lines[j]), "• ") {
@@ -1318,7 +1366,7 @@ func briefInComposer(kind, screen, brief string) bool {
 	}
 	lines := cleanScreen(screen)
 	for i := len(lines) - 1; i >= 0; i-- {
-		if strings.HasPrefix(strings.TrimSpace(lines[i]), "› ") {
+		if codexBriefPrompt(lines, i, brief) {
 			end := codexComposerEnd(lines, i)
 			tail := lines[i:end]
 			return strings.Contains(compact(strings.Join(tail, "")), compact(brief)) && !submittedBrief(kind, strings.Join(tail, "\n"), brief)
@@ -1353,7 +1401,7 @@ func briefReadyToReturn(kind, screen, brief string) bool {
 	}
 	lines := cleanScreen(screen)
 	for i := len(lines) - 1; i >= 0; i-- {
-		if !strings.HasPrefix(strings.TrimSpace(lines[i]), "› ") {
+		if !codexBriefPrompt(lines, i, brief) {
 			continue
 		}
 		end := codexComposerEnd(lines, i)
