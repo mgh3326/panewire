@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -497,5 +498,312 @@ func TestPaneSweepKeepsTheShellOfAJobItMustNotClose_hk11766(t *testing.T) {
 				t.Fatalf("screen read %v; %q", f.paneRead(), f.info)
 			}
 		})
+	}
+}
+
+// Pane and tab ids are local to a herdr session: a shell that another session
+// lists under the recorded ids and label is not the job's.
+func TestPaneSweepKeepsAShellOfAnotherHerdrSession_hk11766(t *testing.T) {
+	for _, tc := range []struct {
+		name, opened, spawned string
+		closes                bool
+	}{
+		{name: "the pane record names another", opened: "other"},
+		{name: "the spawn receipt names another", spawned: "other"},
+		{name: "both name the node's", opened: "default", spawned: "default", closes: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HERDR_SESSION", "")
+			f := newPaneSweepFixture(t)
+			f.job("j", "reviewer", "", map[string]any{"herdr_session": tc.spawned})
+			h := newShellHerdr(f)
+			pane := h.rows("j")
+			putEvent(t, f.a, "j", eventPaneOpened, map[string]any{"pane_id": pane, "tab_id": "t-" + pane, "herdr_session": tc.opened})
+			putEvent(t, f.a, "j", "job.completed", map[string]any{})
+			f.passAt(f.endOf("j").Add(48 * time.Hour))
+			if tc.closes {
+				shellClosedOnce(t, f, "j", pane, 1)
+				return
+			}
+			shellKept(t, f, "j")
+			if f.paneRead() {
+				t.Fatalf("the screen of another session's pane was read; %q", f.info)
+			}
+		})
+	}
+}
+
+// An agent row that claims the pane on one listing the sweep already holds
+// keeps it, though the next listing no longer has it.
+func TestPaneSweepKeepsAShellAnyListingClaims_hk11766(t *testing.T) {
+	for name, listing := range map[string]int{
+		"the first listing after the settle":       1,
+		"the listing after the session usage read": 4,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, _, _, end := completedShell(t)
+			settled, listed := false, 0
+			sleep := f.a.Sleep
+			f.a.Sleep = func(ctx context.Context, d time.Duration) error {
+				settled = true
+				return sleep(ctx, d)
+			}
+			base := f.runner.Do
+			f.runner.Do = func(c Command) Result {
+				if settled && c.Name == "herdr" && strings.Join(c.Args, " ") == "agent list" {
+					if listed++; listed == listing {
+						return herdrList(t, "agents", []Agent{{Pane: "p-other", Tab: "t-other", Name: "agent-j", Status: "working"}})
+					}
+				}
+				return base(c)
+			}
+			f.passAt(end.Add(24 * time.Hour))
+			shellKept(t, f, "j")
+			if listed < listing {
+				t.Fatalf("only %d listings after the settle; %q", listed, f.info)
+			}
+		})
+	}
+}
+
+// A newer completion written while the screen is saved or the shell settles
+// is the job's end: the day starts from it.
+func TestPaneSweepWaitsAgainAfterASecondCompletion_hk11766(t *testing.T) {
+	f := newPaneSweepFixture(t)
+	f.job("j", "reviewer", "")
+	h := newShellHerdr(f)
+	pane := h.shell("j")
+	putEvent(t, f.a, "j", "job.completed", map[string]any{})
+	sleep := f.a.Sleep
+	f.a.Sleep = func(ctx context.Context, d time.Duration) error {
+		f.a.Sleep = sleep
+		putEvent(t, f.a, "j", "job.reprompted", map[string]any{})
+		putEvent(t, f.a, "j", "job.completed", map[string]any{})
+		return sleep(ctx, d)
+	}
+	f.passAt(f.endOf("j").Add(24 * time.Hour))
+	shellKept(t, f, "j")
+	if !f.infoHas("task pane kept", "job=j", "reason=job_changed") {
+		t.Fatalf("info lines = %q", f.info)
+	}
+	second := f.endOf("j")
+	f.passAt(second.Add(24*time.Hour - time.Second))
+	shellKept(t, f, "j")
+	f.passAt(second.Add(24 * time.Hour))
+	shellClosedOnce(t, f, "j", pane, 2)
+}
+
+// The last proof comes after the intent is written, which can wait: a command
+// typed meanwhile keeps the pane, and the intent is withdrawn.
+func TestPaneSweepKeepsAShellThatStartsWorkDuringTheIntentWrite_hk11766(t *testing.T) {
+	f, h, _, end := completedShell(t)
+	saved, started := false, false
+	base := f.runner.Do
+	f.runner.Do = func(c Command) Result {
+		if c.Name == "herdr" && strings.HasPrefix(strings.Join(c.Args, " "), "pane read ") {
+			saved = true
+		}
+		return base(c)
+	}
+	// The ledger reads its clock as it writes; after the screen read the first
+	// write is the close's intent.
+	clock := f.a.Arbiter.Now
+	f.a.Arbiter.Now = func() time.Time {
+		if saved && !started {
+			started, h.info = true, shellInfo("1627", "2000", "2000")
+		}
+		return clock()
+	}
+	f.passAt(end.Add(24 * time.Hour))
+	shellKept(t, f, "j")
+	j, err := f.a.job("j")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, open := paneSweepEndIntent(j); !started || open {
+		t.Fatalf("command started %v, intent still open %v; %q", started, open, f.info)
+	}
+}
+
+// A live implementer's shell closes because its task ended; the node stops
+// before the reap and the task opens again with the same job. The closed pane
+// still gets its job.reaped, and the worktree stays. A pane the close never
+// took, busy or not, keeps the job, and the intent is withdrawn.
+func TestPaneSweepFinishesALeftoverCloseOfAReopenedTask_hk11766(t *testing.T) {
+	for name, landed := range map[string]bool{"the pane is gone": true, "the shell is still there": false, "a command runs in the shell": false} {
+		t.Run(name, func(t *testing.T) {
+			f := newPaneSweepFixture(t)
+			g := newSweepGitFake(t)
+			f.withGit(g)
+			f.job("j", "implementer", "42", map[string]any{"cwd": g.worktree(t, "j-checkout")})
+			f.tasks["42"], f.category["42"] = "deployed", "completed"
+			h := newShellHerdr(f)
+			pane := h.shell("j")
+			h.fail["pane close"] = Result{Code: 1, Err: "node stopped"}
+			first := f.now
+			f.passAt(first)
+			f.passAt(first.Add(24 * time.Hour))
+			if len(f.closed()) != 1 || f.reaped("j") != nil {
+				t.Fatalf("closed %v, reaped %v; %q", f.closed(), f.reaped("j"), f.info)
+			}
+			if landed {
+				h.drop(pane)
+			}
+			if name == "a command runs in the shell" {
+				h.info = shellInfo("1627", "2000", "2000")
+			}
+			f.restart()
+			f.sweeper.TaskState = func(context.Context, string) (TaskStatus, error) {
+				return TaskStatus{State: "developing", Category: "started", JobID: "j"}, nil
+			}
+			f.passAt(first.Add(25 * time.Hour))
+			f.passAt(first.Add(26 * time.Hour))
+			if landed {
+				shellClosedOnce(t, f, "j", pane, 0)
+				if slices.ContainsFunc(f.runner.Calls, func(c Command) bool {
+					return c.Name == "git" && slices.Contains(c.Args, "remove")
+				}) {
+					t.Fatalf("the reopened task's worktree was removed; %q", f.info)
+				}
+				return
+			}
+			j, err := f.a.job("j")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, open := paneSweepEndIntent(j); open || f.reaped("j") != nil {
+				t.Fatalf("intent open %v, reaped %v; %q", open, f.reaped("j"), f.info)
+			}
+		})
+	}
+}
+
+// Until the reap, another pane may hold the closed pane's id, or another agent
+// the job's name. Neither withdraws the intent: the job is reaped once they are
+// gone.
+func TestPaneSweepKeepsTheIntentWhileAnotherHoldsThePane_hk11766(t *testing.T) {
+	for _, name := range []string{"another pane has the id", "an agent has the job's name"} {
+		t.Run(name, func(t *testing.T) {
+			f, h, pane, task := closedButNotReaped(t)
+			task("developing", nil)
+			switch name {
+			case "another pane has the id":
+				h.panes = append(h.panes, Pane{Pane: pane, Tab: "t-other"})
+				h.tabs = append(h.tabs, Tab{ID: "t-other", Label: "other"})
+			case "an agent has the job's name":
+				h.agents = append(h.agents, Agent{Pane: "p-other", Tab: "t-other", Name: "agent-j", Status: "working"})
+			}
+			f.passAt(f.now.Add(time.Hour))
+			j, err := f.a.job("j")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, open := paneSweepEndIntent(j); !open || f.reaped("j") != nil {
+				t.Fatalf("intent open %v, reaped %v; %q", open, f.reaped("j"), f.info)
+			}
+			h.drop(pane)
+			h.agents = slices.DeleteFunc(h.agents, func(ag Agent) bool { return ag.Name == "agent-j" })
+			f.passAt(f.now.Add(time.Hour))
+			shellClosedOnce(t, f, "j", pane, 0)
+		})
+	}
+}
+
+// A task that cannot be read is not a task that still ends the job: the job
+// waits, however old its loss, and is finished as the next read says.
+func TestPaneSweepWaitsForTheTaskBeforeFinishingAClose_hk11766(t *testing.T) {
+	f, _, pane, task := closedButNotReaped(t)
+	putEvent(t, f.a, "j", "job.lost", map[string]any{"pane_id": pane, "reason": "watch ended"})
+	task("", errors.New("hk is down"))
+	f.passAt(f.now.Add(48 * time.Hour))
+	if f.reaped("j") != nil || !f.infoHas("task pane kept", "job=j", "reason=task_read_failed") {
+		t.Fatalf("reaped %v; %q", f.reaped("j"), f.info)
+	}
+	task("developing", nil)
+	f.passAt(f.now.Add(time.Hour))
+	// A reap for a reopened task logs nothing about the worktree.
+	if f.reaped("j") == nil || f.infoHas("task worktree", "job=j") {
+		t.Fatalf("reaped %v; %q", f.reaped("j"), f.info)
+	}
+}
+
+// closedButNotReaped is an implementer whose task ended and whose leftover
+// shell a stopped node closed without reaping the job. task sets what the next
+// reads of its task answer.
+func closedButNotReaped(t *testing.T) (f *paneSweepFixture, h *shellHerdr, pane string, task func(state string, err error)) {
+	t.Helper()
+	f = newPaneSweepFixture(t)
+	g := newSweepGitFake(t)
+	f.withGit(g)
+	f.job("j", "implementer", "42", map[string]any{"cwd": g.worktree(t, "j-checkout")})
+	f.tasks["42"], f.category["42"] = "deployed", "completed"
+	h = newShellHerdr(f)
+	pane = h.shell("j")
+	h.fail["pane close"] = Result{Code: 1, Err: "node stopped"}
+	first := f.now
+	f.passAt(first)
+	f.passAt(first.Add(24 * time.Hour))
+	if len(f.closed()) != 1 || f.reaped("j") != nil {
+		t.Fatalf("closed %v, reaped %v; %q", f.closed(), f.reaped("j"), f.info)
+	}
+	h.drop(pane)
+	f.restart()
+	return f, h, pane, func(state string, err error) {
+		f.sweeper.TaskState = func(context.Context, string) (TaskStatus, error) {
+			category := "started"
+			if state == "deployed" {
+				category = "completed"
+			}
+			return TaskStatus{State: state, Category: category, JobID: "j"}, err
+		}
+	}
+}
+
+// An implementer keeps its shell while an open PR matches its worktree, also on
+// the ends whose ordinary close does not wait for one.
+func TestPaneSweepKeepsTheShellOfAnOpenPR_hk11766(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(t *testing.T, f *paneSweepFixture)
+	}{
+		{"its task moved to another job", func(t *testing.T, f *paneSweepFixture) {
+			putEvent(t, f.a, "j", "job.completed", map[string]any{})
+			f.sweeper.TaskState = func(context.Context, string) (TaskStatus, error) {
+				return TaskStatus{State: "developing", Category: "started", JobID: "unrelated"}, nil
+			}
+		}},
+		{"it was revoked", func(t *testing.T, f *paneSweepFixture) {
+			f.tasks["42"], f.category["42"] = "developing", "started"
+			putEvent(t, f.a, "j", "job.revoked", map[string]any{})
+		}},
+		{"a quota hand-over loss", func(t *testing.T, f *paneSweepFixture) {
+			f.tasks["42"], f.category["42"] = "developing", "started"
+			putEvent(t, f.a, "j", "job.lost", map[string]any{"pane_id": "p-j", "reason": "quota_stop", "pool": "example"})
+		}},
+	} {
+		for state, reason := range map[string]string{"open": "open_pr", "merged": ""} {
+			t.Run(tc.name+", PR "+state, func(t *testing.T) {
+				f := newPaneSweepFixture(t)
+				g := newSweepGitFake(t)
+				f.withGit(g)
+				f.job("j", "implementer", "42", map[string]any{"cwd": g.worktree(t, "j-checkout")})
+				f.prChanges["42"] = []PRChange{{Number: 7, State: state, Head: paneSweepTestHead}}
+				h := newShellHerdr(f)
+				pane := h.shell("j")
+				tc.end(t, f)
+				ends := len(f.eventsOf("j", endKinds...))
+				first := f.now
+				f.passAt(first)
+				f.passAt(first.Add(48 * time.Hour))
+				if reason == "" {
+					shellClosedOnce(t, f, "j", pane, ends)
+					return
+				}
+				shellKept(t, f, "j")
+				if !f.infoHas("task pane kept", "job=j", "reason="+reason) {
+					t.Fatalf("info lines = %q", f.info)
+				}
+			})
+		}
 	}
 }

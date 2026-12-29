@@ -263,7 +263,10 @@ type paneSweepEnd struct {
 	// endAt is when the end took effect, as the pass dates it for an ordinary
 	// close; leftoverShell marks the close of a bare shell the job's agent left
 	// (pane_sweep_leftover_shell.go).
-	endAt         time.Time
+	endAt time.Time
+	// shellPR reads why a leftover shell of this end must stay for an open PR
+	// its own rules did not check; nil when there is nothing more to read.
+	shellPR       func() string
 	leftoverShell bool
 }
 
@@ -979,6 +982,24 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			if !replaced {
 				delete(s.endedSince, paneSweepKey(j))
 			}
+			// A leftover shell's close whose reap is still owed, on a live job
+			// its task no longer ends, is finished or withdrawn. A task that
+			// cannot be read says neither, so the intent waits. A replaced job
+			// stays ended and recovers on the close's own path.
+			if intent, ok := paneSweepEndIntent(j); ok && intent.leftoverShell && !closed {
+				if taskErr != nil {
+					s.info("task pane kept", "job", j.ID, "task", task, "pane", j.Pane, "reason", "task_read_failed")
+					s.paneKept[j.ID] = "task_read_failed"
+					if !j.Keep {
+						counts["task_read_failed"]++
+					}
+					continue
+				}
+				if task != "" {
+					settle(j, task, intent, s.finishLeftoverShell(ctx, a, j, task, intent))
+					continue
+				}
+			}
 			// A silent close whose reap is still owed finishes once the pane is
 			// gone. It did not happen only if the job's own agent is still
 			// there: another agent may hold a used pane id, so any other row
@@ -1142,6 +1163,15 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			}
 		}
 		end.due, end.endAt = due, endAt
+		// The ordinary close does not wait on a PR for every end (a task moved
+		// to another job, a loss, a hand-off, a revoke), but a shell's worktree
+		// is still its open PR's. A replaced job's PR is its successor's.
+		if !end.prChecked && !end.noPR && !replaced && paneSweepTaskRole(j) {
+			end.shellPR = func() string {
+				reason, _, _ := s.paneSweepPRCheck(ctx, a, j, task, taskErr, prs)
+				return reason
+			}
+		}
 		settle(j, task, end, s.closePane(ctx, a, j, task, end, agents, now))
 	}
 	// The count is what the host still holds after this pass's closes: a pane
@@ -1807,8 +1837,13 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 		if paneSweepIdleRowOnly(end) {
 			return paneSweepUnproven(reason)
 		}
-		if reason == "pane_unlisted" && paneSweepLeftoverShellDue(j, end, now) {
+		if reason == "pane_unlisted" && paneSweepLeftoverShellDue(j, end, now) && !paneSweepAgentClaims(j, agents) {
 			if read, ok := a.readLeftoverShell(ctx, j); ok {
+				if end.shellPR != nil {
+					if kept := end.shellPR(); kept != "" {
+						return paneSweepKept(kept)
+					}
+				}
 				shell = &read
 				// The job keeps the end it has: the reap writes no second one.
 				end.leftoverShell, end.endRecorded = true, true
@@ -1828,12 +1863,16 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 		return s.paneUnlistedHeld(ctx, a, current, task, swept, reason)
 	}
 	// prove is the close's proof on a fresh listing: the pane is the job's own,
-	// or it is still the same leftover shell.
+	// or neither that listing nor a new read says it is another than the same
+	// leftover shell.
 	prove := func(current Job, agents []Agent) string {
 		if shell == nil {
 			return s.closeOwnershipProof(a, current, agents, now, continued)
 		}
-		if again, ok := a.readLeftoverShell(ctx, current); !ok || again != *shell || paneSweepNonClosingLoss(current) {
+		if paneSweepAgentClaims(current, agents) {
+			return "pane_unlisted"
+		}
+		if again, ok := a.readLeftoverShell(ctx, current); !ok || again != *shell {
 			return "pane_unlisted"
 		}
 		return ""
@@ -1899,6 +1938,12 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	if !s.closeStillEnded(ctx, j, current, task, end, false) || (paneSweepWaitsOnPR(current) && !paneSweepWaitsOnPR(j)) {
 		return paneSweepKept("job_changed")
 	}
+	// A shell was judged on the end the pass saw. A newer record, such as a
+	// second completion, starts the wait again.
+	if shell != nil && !paneSweepSameRecords(j, current) {
+		delete(s.endedSince, key)
+		return paneSweepKept("job_changed")
+	}
 	if reason := prove(current, fresh); reason != "" {
 		delete(s.continuedIdle, key)
 		return gone(current, reason)
@@ -1914,24 +1959,10 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 		delete(s.continuedIdle, key)
 		return gone(current, reason)
 	}
-	release, closeTimeout := func() {}, time.Duration(0)
-	if shell != nil {
-		// Recorded before the close, as a silent close's intent is: a node
-		// stopped in between still reaps the job as this shell.
-		if err := a.recordPaneSweepEndIntent(ctx, current, end); err != nil {
-			a.warn("pane sweep end intent not recorded: %v", err)
-			return paneSweepKept("job_changed")
-		}
-		if current, err = a.job(j.ID); err != nil {
-			return paneSweepKept("job_unreadable")
-		}
-	}
-	if end.noPR {
+	release, closeTimeout, closeCtx := func() {}, time.Duration(0), ctx
+	if end.noPR && shell == nil {
 		unlock, reason := s.paneSweepNoPRFence(ctx, tryCtx, a, current, task, end, fresh)
 		if reason != "" {
-			if shell != nil {
-				a.cancelPaneSweepEndIntent(ctx, current)
-			}
 			return paneSweepKept(reason)
 		}
 		defer unlock()
@@ -1953,10 +1984,22 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 		defer unlock()
 		current, release, closeTimeout = latest, unlock, paneSweepNoPRCloseTimeout
 	}
+	if shell != nil {
+		latest, bounded, unlock, reason := s.paneSweepShellFence(ctx, tryCtx, a, current, end, *shell, fresh)
+		switch reason {
+		case "":
+		case "pane_unlisted":
+			return paneSweepUnproven(reason)
+		default:
+			return paneSweepKept(reason)
+		}
+		defer unlock()
+		current, release, closeTimeout, closeCtx = latest, unlock, paneSweepNoPRCloseTimeout, bounded
+	}
 	if !a.sameJobOwnerEpoch(current) {
 		return paneSweepKept("job_changed")
 	}
-	closed := a.callWithTimeout(ctx, closeTimeout, "herdr", "pane", "close", j.Pane)
+	closed := a.callWithTimeout(closeCtx, closeTimeout, "herdr", "pane", "close", j.Pane)
 	// The reap writes the ledger, so the events lock goes first.
 	release()
 	if check(closed, "herdr") != nil {

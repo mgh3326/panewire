@@ -480,8 +480,21 @@ must hold; otherwise the pane is kept as `reason=pane_unlisted`:
 | 4 | `herdr pane process-info` was read: `foreground_process_group_id` equals `shell_pid`, both greater than 0, and the only foreground process is the shell itself, by pid |
 | 5 | two reads of 2 to 4, across the sweep's settle (2 s), give the same answer |
 
-The first read comes before the screen is saved; the second follows the settle
-and is made under the close's locks, before `herdr pane close`.
+The first read comes before the screen is saved; another follows the settle.
+The last one is made under the close's locks, after the end intent is written,
+right before `herdr pane close`. An agent row that claims the pane on any
+listing the pass holds keeps it.
+
+An implementer's shell also stays while an open PR matches its worktree
+(`open_pr`), or that cannot be read (`pr_state_unknown`), even where the ordinary
+close does not wait on the PR: a task moved to another job, a loss, a hand-off, a
+revoke. A replaced job does not wait: the PR is its successor's.
+
+Pane and tab ids are local to a herdr session, so a pane whose `job.pane_opened`
+record or spawn receipt names another session than the node reads is kept, and
+its screen is not read. A record written to the job while the pass works, such
+as a second completion, keeps the pane: the 24 h then count from the end the next
+pass reads.
 
 The close is the ordinary [one](#close): the owner epoch and the end are checked
 again under the locks, the screen is saved first (a screen that cannot be saved
@@ -492,7 +505,12 @@ end it has: no second end is written, so a loss that was not final gets no final
 one. No lane is told, by the completed author's notice or the replaced job's.
 The end intent (`job.pane_sweep_end_intent`) is written before the close, and
 withdrawn when herdr refuses it, so a node stopped after the close still reaps
-the job as a leftover shell.
+the job as a leftover shell. So does a live job whose task is open again by then:
+once the pane is gone it gets its `job.reaped`, and its worktree stays. While the
+task cannot be read, the job waits. A pane
+still in the job's own tab withdraws that intent instead. Another pane under the
+same id, or an agent under the job's name, keeps the job and the intent until it
+is gone.
 
 This rule takes no shell of a `--keep` job, a `lead` or a live job, nor of a job
 whose end waits for the pane to be gone: a recorded takeover or silent close, or
