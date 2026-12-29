@@ -2,6 +2,9 @@ package fleet
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -89,10 +92,25 @@ func paneSweepReportPublished(j Job) bool {
 	sha := ""
 	for _, ev := range ledgerOrder(j.Events) {
 		if ev.Kind == "job.completed" {
-			sha = str(ev.Payload, "report_sha256")
+			sha = paneSweepCompletionDigest(j.ID, ev)
 		}
 	}
 	return sha != "" && publishedDocument(j.Events, sha) != ""
+}
+
+// paneSweepCompletionDigest is the sha256 of the report one job.completed
+// record of job names, "" when it names none. `done` writes two: its own, with
+// a payload, and then the copy `panewire emit` files for the relay, which has
+// no payload and names a published report by its hk key (reportDocumentKey).
+func paneSweepCompletionDigest(job string, ev Event) string {
+	if ev.Payload != nil {
+		return str(ev.Payload, "report_sha256")
+	}
+	sha := strings.TrimSuffix(path.Base(ev.ReportPath), ".md")
+	if raw, err := hex.DecodeString(sha); err != nil || len(raw) != sha256.Size || ev.ReportPath != reportDocumentKey(job, sha) {
+		return ""
+	}
+	return sha
 }
 
 // paneSweepJoined reports any job.joined record, with or without a PR number.

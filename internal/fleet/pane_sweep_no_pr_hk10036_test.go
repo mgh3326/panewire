@@ -2,7 +2,9 @@ package fleet
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -26,6 +28,11 @@ const (
 	hk10036Other    = "ed1435bc1a8d0fe7f91cf6bb949454f1ac4a77a3"
 )
 
+// hk10036Copy is a relay copy as `panewire emit` files it after done's own
+// record (emitRecord, emit.go), names replaced: no payload, and the report
+// named at the top level (hk 11667).
+const hk10036Copy = `{"type":"job.completed","kind":"job.completed","job_id":"j","epoch":1,"created_at":"2026-12-28T07:25:53Z","agent_label":"j","owner_lane":"lane","label":"j","host":"host","report_path":"reports/j/sha256/1111111111111111111111111111111111111111111111111111111111111111.md","report_last_line":"done","pane_id":"w1:p1"}`
+
 // hk10036Rig is a completed author whose task 42 is open and names it, with a
 // published report, no change in hk, no PR ref on origin and an idle pane:
 // every condition of the rule holds.
@@ -36,14 +43,19 @@ type hk10036Rig struct {
 	state     string            // the task's state
 	pulls     map[string]string // PR ref on origin → its commit
 	branchErr bool              // `git branch --show-current` fails
+	options   hk10036Options
 }
 
-type hk10036Options struct{ noReceipt, noWorktree, keep bool }
+type hk10036Options struct {
+	noReceipt, noWorktree, keep bool
+	noCopy                      bool          // emit filed no copy of the completion
+	copyPath                    func() string // the copy's report_path, in place of the report's key
+}
 
 func newHK10036(t *testing.T, o hk10036Options) *hk10036Rig {
 	t.Helper()
 	r := &hk10036Rig{f: newPaneSweepFixture(t), g: newSweepGitFake(t), state: "developing",
-		pulls: map[string]string{"refs/pull/7/head": hk10036Other}}
+		pulls: map[string]string{"refs/pull/7/head": hk10036Other}, options: o}
 	r.f.withGit(r.g)
 	base := r.f.runner.Do
 	r.f.runner.Do = func(c Command) Result {
@@ -67,18 +79,62 @@ func newHK10036(t *testing.T, o hk10036Options) *hk10036Rig {
 	}
 	r.pane = r.f.job("j", "implementer", "42", extra)
 	if o.noReceipt {
-		putEvent(t, r.f.a, "j", "job.completed", map[string]any{"report_sha256": hk10036SHA})
+		r.announce(t, hk10036SHA)
 	} else {
 		r.complete(t, hk10036SHA)
 	}
 	return r
 }
 
-// complete writes one completion and the receipt that hk holds its report.
+// complete writes one completion as `done` does: the receipt that hk holds its
+// report, then the two records that announce it.
 func (r *hk10036Rig) complete(t *testing.T, sha string) {
 	t.Helper()
 	putEvent(t, r.f.a, "j", eventReportPublished, map[string]any{"report_sha256": sha, "document": reportDocumentKey("j", sha)})
-	putEvent(t, r.f.a, "j", "job.completed", map[string]any{"report_sha256": sha})
+	r.announce(t, sha)
+}
+
+// announce writes done's job.completed record and then the relay copy.
+func (r *hk10036Rig) announce(t *testing.T, sha string) {
+	t.Helper()
+	putEvent(t, r.f.a, "j", "job.completed", map[string]any{"report": "report.md", "report_sha256": sha, "question": "",
+		"owner_lane": "owner", "parent_lane": "parent", "label": "agent-j", "pane_id": r.pane, "document": reportDocumentKey("j", sha)})
+	if r.options.noCopy {
+		return
+	}
+	path := reportDocumentKey("j", sha)
+	if r.options.copyPath != nil {
+		path = r.options.copyPath()
+	}
+	r.relayCopy(t, path)
+}
+
+// relayCopy files hk10036Copy as the job's next record, at the rig's time and
+// with path as its report_path; "" leaves the field out.
+func (r *hk10036Rig) relayCopy(t *testing.T, path string) {
+	t.Helper()
+	var record map[string]any
+	if err := json.Unmarshal([]byte(hk10036Copy), &record); err != nil {
+		t.Fatal(err)
+	}
+	record["created_at"] = r.f.a.Now().UTC().Format(time.RFC3339)
+	record["label"], record["agent_label"], record["pane_id"] = "agent-j", "agent-j", r.pane
+	record["report_path"] = path
+	if path == "" {
+		delete(record, "report_path")
+	}
+	body, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(r.f.a.Jobs, "j", "events")
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%05d-job.completed.json", len(files))), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // lsRemote answers the one ls-remote the rule makes, as git does: the PR refs
@@ -191,6 +247,10 @@ func TestPaneSweepKeepsACompletedAuthorWhenOneNoPRConditionFails_hk10036(t *test
 			r.f.prChanges["42"] = []PRChange{{Number: 306, State: state, Head: hk10036Other}}
 		}
 	}
+	copyOf := func(path string) hk10036Options {
+		return hk10036Options{copyPath: func() string { return path }}
+	}
+	short := strings.Repeat("1", 63)
 	for _, tc := range []struct {
 		name    string
 		options hk10036Options
@@ -204,8 +264,22 @@ func TestPaneSweepKeepsACompletedAuthorWhenOneNoPRConditionFails_hk10036(t *test
 		{name: "1 a second short of an hour", early: time.Second, reason: "task_bound", local: true},
 		{name: "2 no publish receipt", options: hk10036Options{noReceipt: true}, reason: "task_bound", local: true},
 		{name: "2 receipt for an older completion only", reason: "task_bound", local: true, break_: func(t *testing.T, r *hk10036Rig) {
-			putEvent(t, r.f.a, "j", "job.completed", map[string]any{"report_sha256": hk10036NewerSHA})
+			r.announce(t, hk10036NewerSHA)
 		}},
+		// A later completion with no payload record is still the newest one:
+		// the first report's receipt does not speak for it (hk 11667).
+		{name: "2 newer copy alone names an unpublished report", reason: "task_bound", local: true, break_: func(t *testing.T, r *hk10036Rig) {
+			r.relayCopy(t, reportDocumentKey("j", hk10036NewerSHA))
+		}},
+		{name: "2 copy names a local path", options: copyOf("/work/jobs/j/report.md"), reason: "task_bound", local: true},
+		{name: "2 copy names a local path that ends in the key", options: copyOf("/work/" + reportDocumentKey("j", hk10036SHA)), reason: "task_bound", local: true},
+		{name: "2 copy names another job's key", options: copyOf(reportDocumentKey("k", hk10036SHA)), reason: "task_bound", local: true},
+		{name: "2 copy names a key of 63 digits", options: copyOf(reportDocumentKey("j", short)), reason: "task_bound", local: true, break_: func(t *testing.T, r *hk10036Rig) {
+			// A receipt for those digits, so only their count keeps the pane.
+			putEvent(t, r.f.a, "j", eventReportPublished, map[string]any{"report_sha256": short, "document": reportDocumentKey("j", short)})
+		}},
+		{name: "2 copy names no report", options: copyOf(""), reason: "task_bound", local: true},
+		{name: "2 the payload record is the only completion", options: hk10036Options{noCopy: true}},
 		{name: "3 task in review", reason: "task_bound", local: true, break_: func(_ *testing.T, r *hk10036Rig) { r.state = "reviewing" }},
 		{name: "3 open change", reason: "task_bound", break_: change("open")},
 		{name: "3 merged change", reason: "task_bound", break_: change("merged")},

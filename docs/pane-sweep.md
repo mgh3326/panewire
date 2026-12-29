@@ -271,7 +271,7 @@ apply when all of these hold, each proved on the same pass:
 | # | Condition | If it cannot be proved |
 |---|---|---|
 | 1 | one hour or more since the job's end time (its newest completion; a revival or reprompt restarts it) | keep, `task_bound` |
-| 2 | the ledger holds a `job.report_published` receipt for the newest completion | keep, `task_bound` |
+| 2 | the ledger holds a `job.report_published` receipt for the newest completion (the relay's copy of the completion names the report by its key) | keep, `task_bound` |
 | 3 | the task's state is not `reviewing`, and hk's change list for the task was read and is empty (open, merged or closed changes all count as a PR) | keep: read failed `pr_state_unknown`, otherwise `task_bound` |
 | 4 | the job has no `job.joined` record | keep, `task_bound` |
 | 5 | no `refs/pull/*/head` on the worktree's origin equals the worktree HEAD or its branch tip on origin (one `git ls-remote`, bounded like the sweep's other git reads; hk can miss a PR link) | match: keep, `task_bound`; read failed or no readable worktree: `pr_state_unknown` |
