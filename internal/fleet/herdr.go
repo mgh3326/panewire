@@ -921,6 +921,26 @@ func codexQueueShownAbove(lines []string, composer int) bool {
 	return false
 }
 
+// The startup phrases alone can be quoted in a turn. Require the menu
+// and its last key hint at the bottom of the visible pane, including wraps.
+var hooksMenu = regexp.MustCompile(`(?m)^ *(?:› )?1\. review hooks\s+` +
+	`(?:› )?2\. trust all and continue\s+(?:› )?3\. continue without trusting` +
+	`(?:\s+\(hooks\s+\S+\s+run\))?\s+enter confirm · esc skip\z`)
+var trustMenu = regexp.MustCompile(`(?m)^ *(?:› )?1\. (?:` +
+	`trust and continue\s+(?:› )?2\. quit\s+enter continue(?: and create sandbox)? · esc quit|` +
+	`yes, continue\s+(?:› )?2\. no, quit\s+press enter to continue)\z`)
+
+func lateCodexPrompt(screen string) string {
+	screen = strings.ToLower(strings.TrimSpace(strings.Join(cleanScreen(screen), "\n")))
+	switch {
+	case codexHooksReviewPrompt(screen) && hooksMenu.MatchString(screen):
+		return "hooks_review"
+	case codexTrustPrompt(screen) && trustMenu.MatchString(screen):
+		return "trust_prompt"
+	}
+	return ""
+}
+
 func codexStartupPrompt(screen, cwd string) error {
 	if codexTrustPrompt(screen) {
 		return trustPromptError(cwd)
@@ -947,6 +967,11 @@ func (a *App) sendBriefTracking(ctx context.Context, kind, pane, brief string, m
 	}
 	if e = a.refuseAccountPrompt(kind, pane, initial); e != nil {
 		return "", e
+	}
+	if kind == "codex" {
+		if e = codexStartupPrompt(initial, "pane "+pane); e != nil {
+			return "", e
+		}
 	}
 	if e = a.submitInitialBrief(ctx, kind, pane, brief, mayHaveSent); e != nil {
 		return "", e
@@ -981,8 +1006,9 @@ func (a *App) submitInitialBrief(ctx context.Context, kind, pane, brief string, 
 // readable composer that needed the one late Return. The spawn records it, so
 // the late-composer case can be counted.
 type briefConfirm struct {
-	LateComposer bool // the brief was still in the composer after the landing proof
-	LateReturn   bool // the one late Return was sent to a working pane
+	StartupScreen string // a late Codex dialog, still subject to the close proof
+	LateComposer  bool   // the brief was still in the composer after the landing proof
+	LateReturn    bool   // the one late Return was sent to a working pane
 }
 
 // confirmBrief waits, within the submit window, for the sent brief to start a
@@ -1094,6 +1120,14 @@ func (a *App) confirmBrief(ctx context.Context, kind, pane, brief, initial strin
 		if !residue && devinBriefLanded(kind, status, visible, initial, brief, a.Now()) {
 			return confirmed, nil
 		}
+		// Only an unanswered startup dialog can qualify for guarded cleanup.
+		// Keep the submission ambiguous until the pane has actually closed.
+		if kind == "codex" && status != "working" && !residue {
+			if prompt := lateCodexPrompt(visible); prompt != "" && !submittedBrief(kind, visible, brief) {
+				confirmed.StartupScreen = visible
+				return confirmed, fail(exitSubmitUnconfirmed, "BRIEF_SUBMISSION_UNCONFIRMED: session=%s pane=%s; %s", a.herdrSession(), pane, prompt)
+			}
+		}
 		// hk 6483: the brief in a readable composer while the agent reports
 		// working never gets the idle retry, and the pane is left holding it at
 		// rc 76. One Return submits it. A blocked pane keeps today's refusal: it
@@ -1119,6 +1153,18 @@ func (a *App) confirmBrief(ctx context.Context, kind, pane, brief, initial strin
 		// Retry the submit key, never paste a second copy of an ambiguous payload.
 		// The cadence is wall-clock: one poll can take seconds on a loaded host.
 		if !a.Now().Before(nextReturn) && n < polls && a.Now().Before(deadline) && submitKeyAllowed(kind, status, residue) {
+			// The retry follows a sleep. A startup menu can have replaced
+			// the composer since the poll that found the residue.
+			if kind == "codex" {
+				visible, e = a.visible(ctx, pane)
+				if e != nil {
+					return confirmed, e
+				}
+				if !briefInComposer(kind, visible, brief) {
+					// Let the next poll judge the new screen with fresh status.
+					continue
+				}
+			}
 			nextReturn = a.Now().Add(retry)
 			if e = a.pressReturn(ctx, kind, pane); e != nil {
 				return confirmed, e

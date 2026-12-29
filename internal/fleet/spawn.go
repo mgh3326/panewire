@@ -1435,6 +1435,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	pool := ""
 	var harnessSession HarnessSession
 	briefMayHaveBeenSent := false
+	var startupScreen string
 	// unstarted: the launch failed before a harness started in pane, so the
 	// pane has no agent record and its cleanup closes the tab this attempt made.
 	unstarted := false
@@ -1463,9 +1464,22 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
 			if pane != "" {
-				a.captureFailure(cleanup, s.Job, pane)
+				capture := a.captureFailure(cleanup, s.Job, pane)
 				var closeErr error
 				switch {
+				case startupScreen != "":
+					if capture != startupScreen {
+						closeErr = fail(exitStateConflict, "Codex startup prompt changed before cleanup")
+					} else {
+						closeErr = a.closeFailedSpawnPane(cleanup, s, pane, seat.Kind, harnessSession, briefMayHaveBeenSent, false, startupScreen)
+					}
+					if closeErr != nil {
+						a.recordCleanupRefused(cleanup, s, pane, seat.Kind, closeErr)
+					} else if lateCodexPrompt(startupScreen) == "hooks_review" {
+						err = fail(exitTrustPrompt, "HOOKS_REVIEW_REQUIRED: brief typed and not taken by Codex at its Hooks need review screen; pane closed")
+					} else {
+						err = fail(exitTrustPrompt, "WORKSPACE_TRUST_REQUIRED: brief typed and not taken by Codex at its directory trust prompt; pane closed")
+					}
 				case unstarted:
 					closeErr = a.closeUnstartedSpawn(cleanup, s, tab, pane, seat.Kind)
 				case agentStartCut, harnessNotStarted, submitUnrecorded:
@@ -1779,6 +1793,7 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 		}
 	}()
 	confirm, e := a.confirmBrief(ctx, seat.Kind, pane, pointer, initialScreen)
+	startupScreen = confirm.StartupScreen
 	if e != nil {
 		return e
 	}
@@ -2060,20 +2075,21 @@ func (a *App) machine() string {
 	}
 	return "local"
 }
-func (a *App) captureFailure(ctx context.Context, job, pane string) {
+func (a *App) captureFailure(ctx context.Context, job, pane string) string {
 	r := a.call(ctx, "herdr", "pane", "read", pane, "--source", "visible", "--lines", "80")
 	if r.Code != 0 {
-		return
+		return ""
 	}
 	dir := filepath.Join(a.Jobs, job)
 	if os.MkdirAll(dir, 0700) != nil {
-		return
+		return r.Out
 	}
 	f, e := os.CreateTemp(dir, "spawn-failure-*.txt")
 	if e == nil {
 		_, _ = f.WriteString(r.Out)
 		_ = f.Close()
 	}
+	return r.Out
 }
 func safeReport(root, job, parent, path string) error {
 	if !filepath.IsAbs(path) {

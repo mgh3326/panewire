@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -142,5 +143,168 @@ func TestCodexHooksMentionedInAgentOutputIsNotTheReviewScreen(t *testing.T) {
 	}
 	if !codexHooksReviewPrompt(readFixture(t, "codex-hooks-review-40col.txt")) {
 		t.Fatal("upstream hooks review snapshot missed")
+	}
+}
+
+func TestCodexHooksAndTrustBeforeTyping(t *testing.T) {
+	for _, name := range []string{"codex-hooks-review-40col.txt", "codex-trust-current.txt", "codex-trust-legacy.txt"} {
+		t.Run(name, func(t *testing.T) {
+			screen := readFixture(t, name)
+			a, s, f, reads := newCodexHooksFixture(t, codexScreenEmpty()+"  GPT-6.1 Example high · ~/tree\n")
+			original := f.Do
+			f.Do = func(c Command) Result {
+				r := original(c)
+				if strings.HasPrefix(strings.Join(c.Args, " "), "pane read") && *reads >= 3 {
+					return Result{Out: screen}
+				}
+				return r
+			}
+			if err := a.Spawn(t.Context(), s); code(err) != exitTrustPrompt {
+				t.Fatalf("spawn: %v", err)
+			}
+			if kinds := eventKindsOf(t, a, s.Job); slices.Contains(kinds, "job.brief_sent") || !slices.Contains(kinds, "job.spawn_retryable") {
+				t.Fatalf("events %v", kinds)
+			}
+			sent := false
+			if _, err := a.sendBriefTracking(t.Context(), "codex", "w:p1", "brief", func() { sent = true }); code(err) != exitTrustPrompt || sent {
+				t.Fatalf("send: %v, marked sent=%t", err, sent)
+			}
+			if input := jobInput(t, f); len(input) != 0 {
+				t.Fatalf("input %v", input)
+			}
+		})
+	}
+}
+
+func TestCodexLateHooksAndTrust(t *testing.T) {
+	hooks := readFixture(t, "codex-hooks-review-40col.txt")
+	trust := readFixture(t, "codex-trust-current.txt")
+	for _, tc := range []struct {
+		name, screen, note string
+		change             func(*Agent)
+		gone, closeFails   bool
+	}{
+		{name: "hooks", screen: hooks, note: "hooks_review"},
+		{name: "trust", screen: trust, note: "trust_prompt"},
+		{name: "legacy", screen: readFixture(t, "codex-trust-legacy.txt"), note: "trust_prompt"},
+		{name: "label", change: func(row *Agent) { row.Name = "other" }},
+		{name: "kind", change: func(row *Agent) { row.Kind = "cmd" }},
+		{name: "cwd", change: func(row *Agent) { row.CWD = "/other" }},
+		{name: "working", change: func(row *Agent) { row.Status = "working" }},
+		{name: "session", change: func(row *Agent) { row.Session = json.RawMessage(`"live"`) }},
+		{name: "duplicate"},
+		{name: "trust session", screen: trust, change: func(row *Agent) { row.Session = json.RawMessage(`{"value":"new"}`) }},
+		{name: "gone", gone: true},
+		{name: "close failed", closeFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, s, f, _ := newCodexHooksFixture(t, codexScreenEmpty()+"  GPT-6.1 Example high · ~/tree\n")
+			original := f.Do
+			started, sent, closed := false, false, false
+			reads := 0
+			f.Do = func(c Command) Result {
+				args := strings.Join(c.Args, " ")
+				switch {
+				case strings.HasPrefix(args, "agent start"):
+					started = true
+				case strings.HasPrefix(args, "agent prompt"):
+					sent = true
+					return Result{}
+				case started && strings.HasPrefix(args, "agent list"):
+					row := Agent{Pane: "w:p1", Name: s.Label, CWD: s.CWD, Kind: "codex", Status: "idle"}
+					if reads > 0 && tc.change != nil {
+						tc.change(&row)
+					}
+					rows := []Agent{row}
+					if sent && tc.name == "duplicate" {
+						rows = append(rows, row)
+					}
+					raw, _ := json.Marshal(map[string]any{"agents": rows})
+					return Result{Out: string(raw)}
+				case sent && strings.HasPrefix(args, "pane read"):
+					reads++
+					if tc.gone && reads >= 3 {
+						return Result{Out: codexScreenEmpty()}
+					}
+					if tc.screen != "" {
+						return Result{Out: tc.screen}
+					}
+					return Result{Out: hooks}
+				case args == "pane close w:p1":
+					if tc.closeFails {
+						return Result{Code: 1, Err: "close failed"}
+					}
+					closed = true
+					return Result{}
+				}
+				return original(c)
+			}
+			err := a.Spawn(t.Context(), s)
+			kinds := eventKindsOf(t, a, s.Job)
+			if !sent || len(jobInput(t, f)) != 1 || !slices.Contains(kinds, "job.brief_sent") || slices.Contains(kinds, "job.spawned") {
+				t.Fatalf("sent=%v inputs=%d events=%v err=%v", sent, len(jobInput(t, f)), kinds, err)
+			}
+			if tc.note != "" {
+				if !strings.Contains(err.Error(), "brief typed and not taken") || strings.Contains(SpawnRefusalFix(err), "withheld") {
+					t.Fatalf("late refusal described a withheld brief: %v, %v", err, SpawnRefusalFix(err))
+				}
+				if code(err) != exitTrustPrompt || SpawnRefusalCode(err.Error(), code(err)) != tc.note || !closed || !slices.Contains(kinds, "job.spawn_retryable") || slices.Contains(kinds, "job.cleanup_pending") {
+					t.Fatalf("refusal=%v closed=%v events=%v", err, closed, kinds)
+				}
+				return
+			}
+			note := "hooks_review"
+			if tc.screen == trust {
+				note = "trust_prompt"
+			}
+			if code(err) != exitSubmitUnconfirmed || !strings.Contains(err.Error(), note) || closed || !slices.Contains(kinds, "job.cleanup_pending") || slices.Contains(kinds, "job.spawn_retryable") {
+				t.Fatalf("ambiguous spawn=%v closed=%v events=%v", err, closed, kinds)
+			}
+		})
+	}
+}
+
+func TestCodexHooksQuotedInBrief(t *testing.T) {
+	menu := readFixture(t, "codex-hooks-review-40col.txt")
+	if lateCodexPrompt(menu+codexScreenEmpty()) != "" {
+		t.Fatal("live composer mistaken for dialog")
+	}
+	brief := "Explain this screen:\n" + strings.ReplaceAll(menu, "› ", "  ")
+	for _, composer := range []bool{true, false} {
+		a, f := lateComposerApp(t, "codex", func(f *lateComposerFixture) string {
+			if composer && f.returns == 0 {
+				return "› " + brief
+			}
+			return "› " + brief + "\n• Reading\n" + codexScreenEmpty()
+		}, func(f *lateComposerFixture) string {
+			if composer && f.returns == 0 {
+				return "working"
+			}
+			return "idle"
+		})
+		wantReturns := 0
+		if composer {
+			wantReturns = 1
+		}
+		if _, err := a.confirmBrief(t.Context(), "codex", "w:p1", brief, ""); err != nil || f.returns != wantReturns {
+			t.Fatalf("composer=%t returns=%d err=%v", composer, f.returns, err)
+		}
+	}
+}
+
+// The idle retry sleeps after reading the composer. A chooser drawn during
+// that sleep must never receive the retry key.
+func TestBriefHooksReplaceComposerBeforeReturn(t *testing.T) {
+	menu := readFixture(t, "codex-hooks-review-40col.txt")
+	a, f := lateComposerApp(t, "codex", func(f *lateComposerFixture) string {
+		if f.reads == 1 {
+			return codexScreenBriefInComposer()
+		}
+		return menu
+	}, func(*lateComposerFixture) string { return "idle" })
+	a.Config.Local["brief_submit_retry_ms"] = int64(1000)
+	confirm, err := a.confirmBrief(t.Context(), "codex", "w:p1", claudeTestBrief, "")
+	if code(err) != exitSubmitUnconfirmed || confirm.StartupScreen != menu || f.returns != 0 {
+		t.Fatalf("returns=%d err=%v", f.returns, err)
 	}
 }

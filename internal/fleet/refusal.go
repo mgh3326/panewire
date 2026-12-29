@@ -87,6 +87,11 @@ func IsSpawnRefusalCode(code string) bool {
 func findSpawnRefusal(text string, rc int) (spawnRefusal, bool) {
 	for _, row := range spawnRefusals {
 		if row.match == "" && row.rc == rc || row.match != "" && strings.Contains(text, row.match) {
+			if rc == exitTrustPrompt && strings.Contains(text, "brief typed and not taken") {
+				// The old hint's second clause says the brief was withheld.
+				advice, _, _ := strings.Cut(row.hint, ";")
+				row.hint = advice + "."
+			}
 			return row, true
 		}
 	}
