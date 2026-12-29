@@ -702,7 +702,26 @@ gates every other role.
 
 The node also examines an active job after its pane has stayed outside the
 working state for `--stall-safety-limit` (default `30m`). A foreground
-command other than the agent or shell resets that interval. Under decision
+command other than the agent or shell resets that interval. A session helper,
+such as an MCP server, is not a command: a foreground process does not count
+when it started no later than 60 seconds after the agent process of the pane
+(the earliest-started one). The start times come from one `ps` read for the
+pane's processes, bounded at 5 seconds; a start that cannot be read, or a pid
+that is gone or was reused, counts as a command. A command that never ends does
+not hide a stall for ever: once the same set of counted processes (pid and
+start time) has been there for 6h while the pane is not working, it no longer
+resets the interval, which then counts from when the set was first seen. A
+changed set or a return to work starts that time again. The stored pane status
+and the listed one agree when both are `idle` or `done`; any other difference
+leaves the pane unexamined. A job with an owner lane whose pane has been listed
+outside `working` for the stall limit or longer, and is left before an
+examination, logs one INFO `stall safety left pane unexamined` with `job`,
+`pane`, `idle_s` and `reason`: `foreground_command` (with up to four process
+names in `processes`, never a command line), `process_unreadable`,
+`state_mismatch` or `job_unreadable`. It is written once per pane, idle stretch
+and reason, and a return to work clears it. The skips this section describes as
+meant (READY or findings recorded, an owner wait, a pushed order, a terminal
+task, `background_shells`) do not log it. Under decision
 559 A, a worker ends its turn after READY and after each findings reply, so an
 idle pane after either event is normal. Those events suppress a stall while no
 new order has been first delivered to the pane after the event. A replay keeps
