@@ -176,13 +176,7 @@ func (s *TaskPaneSweeper) stalePane(ctx context.Context, a *App, job staleJob, n
 	if !idle || row.Pane != paneID || job.rec.tab != "" && row.Tab != job.rec.tab {
 		return StalePane{}, Job{}, false
 	}
-	var last time.Time
-	kind := ""
-	for _, ev := range ledgerOrder(events) {
-		if ev.Kind != StalePaneToldKind && ev.Kind != paneSweepEndIntentKind && !ev.when.Before(last) {
-			last, kind = ev.when, ev.Kind
-		}
-	}
+	last, kind := paneLedgerActivity(events)
 	if s.PaneDelivered != nil {
 		at, delivered, err := s.PaneDelivered(ctx, paneID)
 		if err != nil {
@@ -206,6 +200,17 @@ func (s *TaskPaneSweeper) stalePane(ctx context.Context, a *App, job staleJob, n
 		Job: id, Task: j.Task, Owner: cmp.Or(j.Owner, stalePaneFallbackLane), Role: role, Pane: paneID,
 		LastActivity: last.UTC(), LastKind: kind, Reason: stalePaneReason(j, role, job.rec.spawned, s.paneKept[id], s.paneLost[id]),
 	}, j, true
+}
+
+// paneLedgerActivity is the time and kind of the newest ledger event that shows
+// the job in use: any but the node's own stale-pane notice and close intent.
+func paneLedgerActivity(events []Event) (last time.Time, kind string) {
+	for _, ev := range ledgerOrder(events) {
+		if ev.Kind != StalePaneToldKind && ev.Kind != paneSweepEndIntentKind && !ev.when.Before(last) {
+			last, kind = ev.when, ev.Kind
+		}
+	}
+	return last, kind
 }
 
 // staleRecord is where a job's ledger puts its pane.
@@ -371,7 +376,8 @@ func (s *TaskPaneSweeper) tellStalePane(ctx context.Context, a *App, pane *Stale
 		task = "task " + pane.Task
 	}
 	text := fmt.Sprintf("[panewire] pane left without use: job %s, %s, role %s, host %s, pane %s, %d hours since the last activity, last event %s, not closed: %s. %s",
-		pane.Job, task, cmp.Or(pane.Role, "none"), host, pane.Pane, int(now.Sub(pane.LastActivity)/time.Hour), pane.LastKind, pane.Reason, stalePaneAdvice(j, pane.Reason))
+		pane.Job, task, cmp.Or(pane.Role, "none"), host, pane.Pane, int(now.Sub(pane.LastActivity)/time.Hour), pane.LastKind, pane.Reason, stalePaneAdvice(j, pane.Reason)) +
+		s.silentCloseWarning(ctx, a, pane.Job, pane.LastActivity, now)
 	eventID := fmt.Sprintf("stale-pane-%s-%d", pane.Job, pane.LastActivity.Unix())
 	r := a.call(ctx, "panewire", "emit", "--kind", "lane.event", "--lane", pane.Owner, "--type", "findings",
 		"--event-id", eventID, "--inbox-root", filepath.Dir(a.Jobs), "--text", text)

@@ -59,7 +59,8 @@ func TestPaneSweepKeepsAnEndedLead_hk11681(t *testing.T) {
 }
 
 // The notice of an implementer the sweep still waits on: a job.lost that left
-// its task with it, or no end at all. No age closes such a pane.
+// its task with it, or no end at all. The notice says when the sweep closes it
+// as silent (hk 11700), which a --keep job never is.
 func TestStalePaneNoticeOfAWaitingImplementer_hk11681(t *testing.T) {
 	const (
 		closes = "; when its task ends or another job takes the task, the sweep closes the pane itself"
@@ -69,9 +70,10 @@ func TestStalePaneNoticeOfAWaitingImplementer_hk11681(t *testing.T) {
 	for _, tc := range []struct {
 		name, lost, want string
 		keep             bool
+		closes           bool
 	}{
-		{name: "lost", lost: "decision_unanswered", want: "not closed: lost: decision_unanswered. " + giveUp + closes},
-		{name: "no end", want: "not closed: no end recorded. " + giveUp + closes},
+		{name: "lost", lost: "decision_unanswered", want: "not closed: lost: decision_unanswered. " + giveUp + closes, closes: true},
+		{name: "no end", want: "not closed: no end recorded. " + giveUp + closes, closes: true},
 		{name: "lost and keep", lost: "decision_unanswered", keep: true, want: "not closed: lost: decision_unanswered. " + byHand},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -87,7 +89,11 @@ func TestStalePaneNoticeOfAWaitingImplementer_hk11681(t *testing.T) {
 				return TaskStatus{State: "developing", JobID: "j"}, nil
 			}
 			f.sweeper.PaneDelivered = func(context.Context, string) (time.Time, bool, error) { return time.Time{}, false, nil }
-			panes := f.stalePass(f.activity("j").Add(24 * time.Hour))
+			activity := f.activity("j")
+			panes := f.stalePass(activity.Add(24 * time.Hour))
+			if tc.closes {
+				tc.want += ". The sweep closes this pane at " + activity.Add(48*time.Hour).UTC().Format(time.RFC3339) + "; a prompt to the pane restarts the time"
+			}
 			notices := f.findings()
 			if len(panes) != 1 || len(notices) != 1 {
 				t.Fatalf("rows %+v, notices %q; %s", panes, notices, f.warnings())
@@ -96,8 +102,8 @@ func TestStalePaneNoticeOfAWaitingImplementer_hk11681(t *testing.T) {
 				t.Fatalf("notice text = %q, want it to end %q", text, tc.want)
 			}
 			f.stalePass(f.now.Add(30 * 24 * time.Hour))
-			if len(f.closed()) != 0 || f.reaped("j") != nil {
-				t.Fatalf("closed %v; %q", f.closed(), f.info)
+			if closed := len(f.closed()) == 1 && f.reaped("j") != nil; closed != tc.closes || !closed && len(f.closed()) != 0 {
+				t.Fatalf("closed %v, want close %v; %q", f.closed(), tc.closes, f.info)
 			}
 		})
 	}

@@ -93,7 +93,10 @@ type CheckoutSweep struct {
 	// <OrphanPatches>/<job>/, when its job directory is gone. Empty keeps such
 	// a checkout, since its work could not be saved.
 	OrphanPatches string
-	Info          func(message string, attrs ...any)
+	// TaskState reads the task that holds a silently closed job's worktree
+	// (silent_worktree_hold.go). Nil keeps every held worktree.
+	TaskState TaskStateReader
+	Info      func(message string, attrs ...any)
 }
 
 func (s *CheckoutSweep) info(message string, attrs ...any) {
@@ -119,7 +122,7 @@ func (s *CheckoutSweep) Pass(ctx context.Context, a *App) ([]CheckoutSweepRow, e
 	if err != nil {
 		return nil, err
 	}
-	ts := &TaskPaneSweeper{WorkRoot: s.WorkRoot}
+	ts := &TaskPaneSweeper{WorkRoot: s.WorkRoot, TaskState: s.TaskState}
 	// The end the removal paths read: a job-owned checkout is discarded
 	// whatever it holds, and the reason lands in the patch header.
 	end := paneSweepEnd{state: "lost", reason: "checkout_sweep"}

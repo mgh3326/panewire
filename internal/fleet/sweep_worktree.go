@@ -107,6 +107,11 @@ func (s *TaskPaneSweeper) worktreePlan(ctx context.Context, a *App, j Job, cwd s
 	if !owned && !end.merged && !end.discard {
 		return "", "", false, sweepWorktreeTaskOpen
 	}
+	// Nor does any end take the work a silently closed job left for its task
+	// while that task is open (silent_worktree_hold.go).
+	if s.silentWorktreeHeld(ctx, a, cwd) {
+		return "", "", false, sweepWorktreeTaskOpen
+	}
 	if s.worktreeInUse(ctx, a, j, cwd) {
 		return "", "", false, sweepWorktreeShared
 	}
