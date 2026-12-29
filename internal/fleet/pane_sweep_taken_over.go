@@ -48,6 +48,33 @@ func (s *TaskPaneSweeper) paneSweepTakenOver(ctx context.Context, a *App, j Job,
 	return bound, ""
 }
 
+// paneSweepTakeoverHolder reads the job's task again and names the job that
+// holds it now, one that is neither j nor its ancestor: "" with no kept reason
+// means no takeover holds. An unread task, one the job's chain does not name,
+// or a chain that does not resolve keeps the job.
+func (s *TaskPaneSweeper) paneSweepTakeoverHolder(ctx context.Context, a *App, j Job, task string) (holder, kept string) {
+	if task == "" {
+		return "", "task_read_failed"
+	}
+	ctx, cancel := context.WithTimeout(ctx, paneSweepNoPRCloseTimeout)
+	defer cancel()
+	read := s.readTask(ctx, task)
+	if read.err != nil {
+		return "", "task_read_failed"
+	}
+	bound := read.status.JobID
+	if bound == "" || bound == j.ID {
+		return "", ""
+	}
+	switch ancestor, err := s.boundToAncestor(ctx, a, j, bound); {
+	case err != nil:
+		return "", "pr_state_unknown"
+	case ancestor:
+		return "", ""
+	}
+	return bound, ""
+}
+
 // paneSweepTakenOverLeft reports that the job's pane is left: its row is idle
 // or done, it asks no open question, and neither the ledger nor the node's
 // delivery journals show activity in the last paneSweepTakenOverAge. A journal
@@ -57,8 +84,11 @@ func (s *TaskPaneSweeper) paneSweepTakenOverLeft(ctx context.Context, a *App, j 
 		return paneSweepMatches(j, ag) && slices.Contains(paneSweepIdleStatus, ag.Status)
 	})
 	recent := slices.ContainsFunc(j.Events, func(ev Event) bool {
-		// Neither record of the sweep's own says the job is in use.
-		return ev.Kind != StalePaneToldKind && ev.Kind != paneSweepEndIntentKind && now.Sub(ev.when) < paneSweepTakenOverAge
+		// The sweep's own notice and intent say nothing of the job's use. A
+		// withdrawn intent does count, so a refused close waits before it is
+		// tried again.
+		own := ev.Kind == StalePaneToldKind || ev.Kind == paneSweepEndIntentKind && !payloadBool(ev.Payload, "cancelled")
+		return !own && now.Sub(ev.when) < paneSweepTakenOverAge
 	})
 	if !idle || recent || s.PaneDelivered == nil || !paneSweepNoOpenQuestion(a, j, now) {
 		return false
@@ -78,7 +108,7 @@ func paneSweepTakenOverEnd(taskState, holder string) paneSweepEnd {
 // binding and the chain are read first, since they may ask hk, and the agent
 // rows after them, so a pane that went to work during those reads is seen. The
 // end intent is recorded next: a node stopped after the close finishes the reap
-// from it (finishTakenOver). Then, with the pane held against a new delivery
+// from it (finishTakenOver), and a refusal from here on withdraws it. Then, with the pane held against a new delivery
 // and the job's events lock held as paneSweepNoPRFence holds it, the job, the
 // row, the question and the activity are judged. The caller closes the pane and
 // then calls release. It returns the job as read under the lock. A non-empty
@@ -114,6 +144,7 @@ func (s *TaskPaneSweeper) paneSweepTakenOverFence(ctx, lockCtx context.Context, 
 	if s.PaneHold != nil {
 		free, ok := s.PaneHold(j.Pane)
 		if !ok {
+			a.cancelPaneSweepEndIntent(ctx, seen)
 			return Job{}, nil, "job_changed"
 		}
 		freePane = free
@@ -121,6 +152,7 @@ func (s *TaskPaneSweeper) paneSweepTakenOverFence(ctx, lockCtx context.Context, 
 	unlock, err := a.ledger().LockEvents(lockCtx, j.ID)
 	if err != nil {
 		freePane()
+		a.cancelPaneSweepEndIntent(ctx, seen)
 		return Job{}, nil, "job_changed"
 	}
 	release = sync.OnceFunc(func() { unlock(); freePane() })
@@ -136,13 +168,15 @@ func (s *TaskPaneSweeper) paneSweepTakenOverFence(ctx, lockCtx context.Context, 
 		return latest, release, ""
 	}
 	release()
+	a.cancelPaneSweepEndIntent(ctx, seen)
 	return Job{}, nil, reason
 }
 
 // finishTakenOver reaps a taken-over job whose pane is gone, from the intent
 // recorded before its close (paneSweepEndIntent names the current attempt and
-// owner grant only). The pane must be gone from both listings. A record that
-// cannot be written leaves the job for the next pass.
+// owner grant only). The pane must be gone from both listings, and the task,
+// read under the end lock right before the reap, must still name another job.
+// A record that cannot be written leaves the job for the next pass.
 func (s *TaskPaneSweeper) finishTakenOver(ctx context.Context, a *App, j Job, task string, end paneSweepEnd) paneSweepClose {
 	if s.Exclusive != nil {
 		defer s.Exclusive()()
@@ -174,6 +208,14 @@ func (s *TaskPaneSweeper) finishTakenOver(ctx context.Context, a *App, j Job, ta
 	if reason := a.paneSweepMovedLoss(ctx, current, panes); reason != "" {
 		return paneSweepUnproven(reason)
 	}
+	holder, kept := s.paneSweepTakeoverHolder(ctx, a, current, task)
+	if kept != "" {
+		return paneSweepKept(kept)
+	}
+	if holder == "" {
+		return paneSweepKept("job_changed")
+	}
+	end.boundTo = holder
 	if !a.sameJobOwnerEpoch(current) {
 		return paneSweepKept("job_changed")
 	}

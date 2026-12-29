@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/panewire/internal/durable"
+	"github.com/mgh3326/panewire/internal/herdrpanes"
 )
 
 // The node's task pane sweep (docs/pane-sweep.md) closes the pane of a job
@@ -279,6 +280,17 @@ func (a *App) recordPaneSweepEndIntent(ctx context.Context, j Job, end paneSweep
 	})
 }
 
+// cancelPaneSweepEndIntent withdraws the attempt's end intent: the close it
+// was written for did not happen, so a pane found gone later is not that close.
+func (a *App) cancelPaneSweepEndIntent(ctx context.Context, j Job) {
+	err := a.event(context.WithoutCancel(ctx), j.ID, paneSweepEndIntentKind, map[string]any{
+		"attempt": viewLedger(j.Events).Attempt, "owner_epoch": j.OwnerEpoch, "cancelled": true,
+	})
+	if err != nil {
+		a.warn("pane sweep end intent not withdrawn for job %s: %v", j.ID, err)
+	}
+}
+
 func paneSweepEndMatches(payload map[string]any, end paneSweepEnd) bool {
 	return str(payload, "state") == end.state && str(payload, "reason") == end.reason &&
 		str(payload, "task_state") == end.taskState && payloadBool(payload, "merged") == end.merged &&
@@ -302,6 +314,9 @@ func paneSweepEndIntent(j Job) (paneSweepEnd, bool) {
 		epoch, _ := number(ev.Payload, "owner_epoch")
 		if uint64(epoch) != j.OwnerEpoch {
 			continue
+		}
+		if payloadBool(ev.Payload, "cancelled") {
+			break
 		}
 		state, reason := str(ev.Payload, "state"), str(ev.Payload, "reason")
 		if (state != "completed" && state != "lost") || reason == "" {
@@ -932,11 +947,19 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			// is over on its own conditions (pane_sweep_taken_over.go).
 			if task != "" && taskErr == nil && !replaced {
 				// A close whose reap is still owed: the pane is gone by now.
+				// A takeover that no longer holds leaves the job to the rules
+				// below.
 				if intent, ok := paneSweepEndIntent(j); ok && intent.reason == paneSweepTaskRebound &&
-					status.JobID != "" && status.JobID != j.ID &&
 					paneSweepTakenOverSubject(j) && paneOwnershipProof(j, agents) == "pane_unlisted" {
-					settle(j, task, intent, s.finishTakenOver(ctx, a, j, task, intent))
-					continue
+					holder, kept := s.paneSweepTakeoverHolder(ctx, a, j, task)
+					if kept != "" {
+						settle(j, task, intent, paneSweepKept(kept))
+						continue
+					}
+					if holder != "" {
+						settle(j, task, intent, s.finishTakenOver(ctx, a, j, task, intent))
+						continue
+					}
 				}
 				holder, kept := s.paneSweepTakenOver(ctx, a, j, status, agents, now)
 				if kept != "" {
@@ -1813,6 +1836,12 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	// The reap writes the ledger, so the events lock goes first.
 	release()
 	if check(closed, "herdr") != nil {
+		// herdr said no and still lists the pane: it did not close. With no
+		// answer the close may yet land, so the takeover's intent stays.
+		refused := herdrpanes.ErrorCode([]byte(closed.Out)) != "" || herdrpanes.ErrorCode([]byte(closed.Err)) != ""
+		if end.reason == paneSweepTaskRebound && refused && a.paneStillListed(ctx, j.Pane) {
+			a.cancelPaneSweepEndIntent(ctx, current)
+		}
 		return paneSweepKept("close_failed")
 	}
 	s.reapSweptPaneHeld(ctx, a, current, current, task, end, session, haveSession, now)
@@ -1926,9 +1955,16 @@ func (s *TaskPaneSweeper) paneUnlistedHeld(ctx context.Context, a *App, j Job, t
 	} else {
 		var hasIntent bool
 		end, hasIntent = paneSweepEndIntent(j)
-		// A takeover's intent is finished by finishTakenOver alone: another
-		// end that finds the pane gone is not that takeover.
-		if !hasIntent || end.reason == paneSweepTaskRebound {
+		// A takeover's close was issued: its end, and the worktree it keeps,
+		// stand until a read shows the task no longer names another job.
+		if hasIntent && end.reason == paneSweepTaskRebound {
+			holder, kept := s.paneSweepTakeoverHolder(ctx, a, j, task)
+			if kept != "" {
+				return paneSweepKept(kept)
+			}
+			end.boundTo, hasIntent = holder, holder != ""
+		}
+		if !hasIntent {
 			end = paneSweepJobEnd(j, "")
 			if task != "" {
 				if read := s.readTask(ctx, task); read.err == nil {
@@ -1947,6 +1983,12 @@ func (s *TaskPaneSweeper) paneUnlistedHeld(ctx context.Context, a *App, j Job, t
 	s.reapSweptPaneHeld(ctx, a, j, j, task, end, jobSession{}, false, a.Now())
 	swept.Reason = SweepPaneGone
 	return paneSweepClose{swept: swept}
+}
+
+// paneStillListed reports that herdr's pane list was read and names pane.
+func (a *App) paneStillListed(ctx context.Context, pane string) bool {
+	panes, err := a.panes(ctx)
+	return err == nil && slices.ContainsFunc(panes, func(p Pane) bool { return p.Pane == pane })
 }
 
 // paneSweepMovedLoss checks whether another pane still carries the agent

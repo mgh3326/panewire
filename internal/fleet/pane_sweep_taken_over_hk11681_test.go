@@ -422,3 +422,166 @@ func TestPaneSweepTakenOverHoldsThePaneThroughTheClose_hk11681(t *testing.T) {
 		r.wantKept("job_changed")
 	})
 }
+
+// cutTakeover is a takeover whose pane closed and whose reap is still owed,
+// seen by a restarted sweeper: herdr's answer to the close is lost.
+func cutTakeover(t *testing.T, lost bool) *takenOver {
+	t.Helper()
+	r := newTakenOver(t, nil)
+	if lost {
+		putEvent(t, r.a, "j", "job.lost", map[string]any{"reason": "decision_unanswered"})
+	} else {
+		r.resumed()
+	}
+	base := r.runner.Do
+	r.runner.Do = func(c Command) Result {
+		res := base(c)
+		if c.Name == "herdr" && strings.HasPrefix(strings.Join(c.Args, " "), "pane close ") {
+			res.Code = 1
+		}
+		return res
+	}
+	r.at(61)
+	if got := r.closed(); !slices.Equal(got, []string{r.pane}) || r.reaped("j") != nil {
+		t.Fatalf("closed %v, reaped %v; %q", got, r.reaped("j"), r.info)
+	}
+	r.runner.Do = base
+	r.restart()
+	return r
+}
+
+func (r *takenOver) wantNotTakenOver() {
+	r.t.Helper()
+	if r.reaped("j") != nil || len(r.ownerNotices()) != 0 {
+		r.t.Fatalf("reaped %v, notices %q; %q", r.reaped("j"), r.ownerNotices(), r.info)
+	}
+	if rec := r.store.record(r.t, "j"); str(rec, "state") != "spawned" {
+		r.t.Fatalf("hk record = %v", rec)
+	}
+	wantPools(r.t, r.a, "j", "example")
+}
+
+// The task is read again under the end lock: the binding can move while the
+// pass reads herdr.
+func TestPaneSweepFinishingATakeoverAsksTheTaskLast_hk11681(t *testing.T) {
+	r := cutTakeover(t, false)
+	base := r.runner.Do
+	r.runner.Do = func(c Command) Result {
+		if c.Name == "herdr" && strings.Join(c.Args, " ") == "pane list" {
+			r.bound = "j"
+		}
+		return base(c)
+	}
+	r.at(65)
+	r.wantNotTakenOver()
+}
+
+// A recorded close is not finished for an ancestor that holds the task now.
+func TestPaneSweepDoesNotFinishATakeoverForAnAncestor_hk11681(t *testing.T) {
+	r := cutTakeover(t, false)
+	r.bound = "parent"
+	r.store.records["j"]["parent_job"] = "parent"
+	r.at(65)
+	r.wantNotTakenOver()
+}
+
+// A lost job's takeover is not replaced by its loss while the task cannot be
+// read: that end would remove the worktree.
+func TestPaneSweepKeepsATakeoverIntentOverAnUnreadTask_hk11681(t *testing.T) {
+	r := cutTakeover(t, true)
+	r.unread = true
+	r.at(130)
+	if r.reaped("j") != nil || len(r.ownerNotices()) != 0 {
+		t.Fatalf("reaped %v, notices %q; %q", r.reaped("j"), r.ownerNotices(), r.info)
+	}
+	wantPools(t, r.a, "j", "example")
+	r.unread = false
+	r.at(135)
+	r.wantClosed()
+	r.wantNothingTwice()
+}
+
+// A close that did not happen leaves no intent: a pane that goes away later,
+// for another reason, is not that close.
+func TestPaneSweepWithdrawsTheIntentOfARefusedClose_hk11681(t *testing.T) {
+	for name, refuse := range map[string]func(r *takenOver){
+		"a delivery being typed": func(r *takenOver) {
+			r.sweeper.PaneHold = func(string) (func(), bool) { return nil, false }
+		},
+		"a question asked under the lock": func(r *takenOver) {
+			r.sweeper.PaneHold = func(string) (func(), bool) {
+				r.askQuestion(r.pane, r.now)
+				return func() {}, true
+			}
+		},
+		"herdr refuses the close": func(r *takenOver) {
+			base := r.runner.Do
+			r.runner.Do = func(c Command) Result {
+				if c.Name == "herdr" && strings.HasPrefix(strings.Join(c.Args, " "), "pane close ") {
+					return Result{Code: 1, Out: `{"error":{"code":"close_refused"}}`}
+				}
+				return base(c)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newTakenOver(t, nil)
+			r.resumed()
+			refuse(r)
+			r.at(61)
+			if r.reaped("j") != nil {
+				t.Fatalf("reaped %v", r.reaped("j"))
+			}
+			// The pane goes away by itself.
+			r.shut[r.pane] = true
+			r.at(65)
+			r.wantNotTakenOver()
+		})
+	}
+}
+
+// A close herdr gave no answer to may still land, so its intent stays, and the
+// takeover is finished once the pane is gone.
+func TestPaneSweepKeepsTheIntentOfAnUnansweredClose_hk11681(t *testing.T) {
+	r := newTakenOver(t, nil)
+	r.resumed()
+	base := r.runner.Do
+	r.runner.Do = func(c Command) Result {
+		if c.Name == "herdr" && strings.HasPrefix(strings.Join(c.Args, " "), "pane close ") {
+			return Result{Code: -1, Err: "timed out"}
+		}
+		return base(c)
+	}
+	r.at(61)
+	if r.reaped("j") != nil {
+		t.Fatalf("reaped %v", r.reaped("j"))
+	}
+	// The close lands late.
+	r.runner.Do = base
+	r.shut[r.pane] = true
+	r.at(65)
+	if str(r.reaped("j"), "reason") != paneSweepTaskRebound {
+		t.Fatalf("reaped %v; %q", r.reaped("j"), r.info)
+	}
+	r.wantWorktreeKept()
+}
+
+// A refused close is tried again an hour later, not on the next pass.
+func TestPaneSweepWaitsBeforeTryingARefusedCloseAgain_hk11681(t *testing.T) {
+	r := newTakenOver(t, nil)
+	r.resumed()
+	tries := 0
+	base := r.runner.Do
+	r.runner.Do = func(c Command) Result {
+		if c.Name == "herdr" && strings.HasPrefix(strings.Join(c.Args, " "), "pane close ") {
+			tries++
+			return Result{Code: 1, Out: `{"error":{"code":"close_refused"}}`}
+		}
+		return base(c)
+	}
+	r.at(61)
+	r.at(65)
+	if tries != 1 {
+		t.Fatalf("close tried %d times within the hour", tries)
+	}
+}

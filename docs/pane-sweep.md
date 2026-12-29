@@ -527,7 +527,7 @@ over when it is not `--keep` and all of these hold on the pass:
 | 2 | the task's `refs.job_id` is not empty, is not this job, and is not its parent or ancestor | keep; a chain that does not resolve is `pr_state_unknown` |
 | 3 | the pane's row is the job's own and `idle` or `done` | keep |
 | 4 | the pane asks no open question | keep |
-| 5 | the newest ledger event other than the sweep's own `job.stale_pane_told` and `job.pane_sweep_end_intent`, and the newest delivery the node's journals show for the pane, are at least an hour old | keep; journals that cannot be read, or none, keep too |
+| 5 | the newest ledger event other than the sweep's own `job.stale_pane_told` and `job.pane_sweep_end_intent` (a withdrawn intent does count), and the newest delivery the node's journals show for the pane, are at least an hour old | keep; journals that cannot be read, or none, keep too |
 
 No quota stop, announced or resumed, holds the pane: the other job owns the
 work. The close is the ordinary one (ownership proof, screen saved). Under the
@@ -536,10 +536,18 @@ a pane that went to work during the hk reads is kept. The node then holds the
 pane against a new relay delivery, a delivery in flight keeps it, and 3 to 5
 are judged with the job's events lock held; both are kept through
 `herdr pane close`. The end intent (`job.pane_sweep_end_intent`) is written
-before the close. A node stopped after it, or a failed hk write, is finished by
-a later pass from that intent: the pane is gone from both listings, the
-attempt and owner grant are the intent's, and the task still names another job.
-The job is not reaped, and keeps its lease, until hk has its end. The job ends `lost` with `end_reason` `task_rebound`, `job.reaped`
+before the close, and withdrawn by a second record (`cancelled`) when a later
+check refuses the close, or herdr answers it with an error and still lists the
+pane; a close with no answer may yet land and keeps the intent. A withdrawn
+intent counts as activity, so the close is tried again an hour later. A node
+stopped after the intent,
+or a failed hk write, is finished by a later pass from that intent: the pane is
+gone from both listings, the attempt and owner grant are the intent's, and the
+task, read again right before the reap, still names another job that is not an
+ancestor. An unread task keeps the job and its intent; once the task no longer
+names such a job, the other rules judge the job. The job is not reaped, and
+keeps its lease, until hk has its end; a record hk already holds as terminal
+keeps its own `end_reason`, which hk never rewrites. The job ends `lost` with `end_reason` `task_rebound`, `job.reaped`
 names the same reason, its lease is released, and its worktree is kept as a
 replaced job's is. The owner lane gets one info line, `[panewire] closed <job>
 (task taken over by <holder>) on <host>`, under the event id
