@@ -36,7 +36,10 @@ PR number), panewire writes one bench rep for that job:
 
 - `profile`, `effort`, `model_id`, `harness`, `grade` and `tier` from the job
   receipt and the task title's `(grade X, Tn)` marker;
-- `rounds` from the job's `job.completed`/`job.escalate` records;
+- `rounds` from the job's `job.completed`/`job.escalate` records, not counting
+  the relay copy `panewire emit` files beside each one (a payload-less record
+  matched to an earlier payload-bearing one of its kind). Rows written before
+  this release count each completion twice; no stored row is rewritten.
 - `findings_by_severity`, `critical_findings` and `high_findings` from the job
   result or the job directory's `findings.json`/`result.json`;
 - `time_to_merge_s` and `spawn_to_merge_s` from the change's `opened_at` and

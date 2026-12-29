@@ -47,8 +47,11 @@ func newDeferredFailure(j Job, task, ended string) deferredFailure {
 	if pr != "" || head != "" {
 		snapshot.Events = append(snapshot.Events, Event{Kind: "job.joined", Payload: map[string]any{"pr": pr, "head": head}})
 	}
-	for _, ev := range j.Events {
-		if ev.Kind == "job.completed" || ev.Kind == "job.escalate" {
+	// Only the rounds are kept: a relay copy would count again on retry, since
+	// the snapshot's events carry no payload to match it with (relayCopies).
+	copies := relayCopies(j.Events)
+	for i, ev := range j.Events {
+		if (ev.Kind == "job.completed" || ev.Kind == "job.escalate") && !copies[i] {
 			snapshot.Events = append(snapshot.Events, Event{Kind: ev.Kind})
 		}
 	}
