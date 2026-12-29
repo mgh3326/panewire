@@ -115,6 +115,10 @@ func TestPaneSweepKeepsARecoveredJobUntilHKHasItsEnd_hk11788(t *testing.T) {
 		if got := f.holds("j"); !slices.Equal(got, []string{"j.json"}) {
 			t.Fatalf("%s: holds = %v", step, got)
 		}
+		// The pane is closed, so no open one is counted.
+		if metric := readPaneSweepMetric(t, f.a); strings.Contains(metric, "panewire_ended_job_panes_open{") {
+			t.Fatalf("%s: metric = %s", step, metric)
+		}
 	}
 	f.store.getErr = errors.New("hk unavailable")
 	f.passAt(f.now.Add(time.Hour))

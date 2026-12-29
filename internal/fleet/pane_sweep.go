@@ -900,8 +900,10 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			s.info("task pane kept", "job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", attempt.reason)
 			s.paneKept[j.ID] = attempt.reason
 			// An open PR's keep is never counted, also for a leftover shell,
-			// which is judged past the deadline.
-			if attempt.reason != "open_pr" && (end.due || (!j.Keep && paneSweepCounted(attempt.reason))) {
+			// which is judged past the deadline. Nor is a reap still owed: its
+			// pane is closed.
+			uncounted := attempt.reason == "open_pr" || attempt.reason == "reap_unfinished"
+			if !uncounted && (end.due || (!j.Keep && paneSweepCounted(attempt.reason))) {
 				counts[attempt.reason]++
 			}
 			// An unowned pane is the close's refusal, not a collection failure:
