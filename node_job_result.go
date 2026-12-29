@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
+	"github.com/mgh3326/panewire/internal/fleet"
 )
 
 const nodeCommandJobResult = "job.result"
@@ -103,7 +104,9 @@ func nodeJobBookkeepingEvent(name string) bool {
 	switch kind {
 	case "job.claim", "job.reclaim", "job.placement", "job.task_link", "job.duplicate_override",
 		"job.spawn_retryable", "job.spawn_aborted", "job.record_failed", "job.cleanup_pending", "job.cleanup_refused", "job.brief_sent",
-		"job.pane_opened", "job.brief_submitting":
+		"job.pane_opened", "job.brief_submitting",
+		// The node's note that it told the owner of a pane left without use.
+		fleet.StalePaneToldKind:
 		return true
 	}
 	return strings.HasPrefix(kind, "lease.") || strings.HasPrefix(kind, "quota_pool.")

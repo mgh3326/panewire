@@ -256,7 +256,10 @@ type HubClient struct {
 	jobDirTTLPass  func(context.Context) // fixture seam; nil runs the real pass.
 
 	// jobDirListing is the job dir listing's write state (node_job_dir_listing.go).
-	jobDirListing      jobDirListingWriter
+	jobDirListing jobDirListingWriter
+	// stalePaneListing is the stale-pane list's write state
+	// (node_stale_pane_listing.go).
+	stalePaneListing   stalePaneListingWriter
 	quotaPoolReconcile bool
 	quotaReconcile     quotaPoolReconcileHooks
 	quotaEmptySince    map[string]time.Time

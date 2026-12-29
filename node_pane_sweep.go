@@ -241,8 +241,14 @@ func (client *HubClient) sweepTaskPanes(ctx context.Context, sweeper *fleet.Task
 	client.taskPaneSweepMu.Lock()
 	app, reason := client.taskPaneSweepApp(sweeper)
 	var err error
+	var stale []fleet.StalePane
+	listed := false
 	if reason == "" {
-		err = sweeper.Pass(ctx, app)
+		if err = sweeper.Pass(ctx, app); err == nil {
+			// The panes left without use are listed after the closes, on the
+			// node's own pass only (internal/fleet/pane_stale_told.go).
+			stale, listed = sweeper.TellStalePanes(ctx, app)
+		}
 	}
 	client.taskPaneSweepMu.Unlock()
 	if reason != "" {
@@ -253,6 +259,9 @@ func (client *HubClient) sweepTaskPanes(ctx context.Context, sweeper *fleet.Task
 	if err != nil {
 		slog.Warn("task pane sweep failed", "reason", "jobs-unreadable")
 		client.nodeLoopNoteError(nodeTaskPaneSweep)
+	}
+	if listed {
+		client.writeStalePaneListing(ctx, stale)
 	}
 	// Reports an ended job announced but never published are retried here, on
 	// their own budget and outside taskPaneSweepMu: an upload that waits on hk
