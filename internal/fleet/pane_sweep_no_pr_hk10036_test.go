@@ -16,8 +16,8 @@ import (
 )
 
 // hk 10036: a completed author bound to its open task was kept for as long as
-// the task stayed open, although it never had a PR. It now closes 24 h after its
-// newest completion (docs/pane-sweep.md, "Completed authors without a PR").
+// the task stayed open, although it never had a PR. It now closes one hour after
+// its newest completion (docs/pane-sweep.md, "Completed authors without a PR").
 
 const (
 	hk10036SHA      = "1111111111111111111111111111111111111111111111111111111111111111"
@@ -38,7 +38,7 @@ type hk10036Rig struct {
 	branchErr bool              // `git branch --show-current` fails
 }
 
-type hk10036Options struct{ noReceipt, noWorktree bool }
+type hk10036Options struct{ noReceipt, noWorktree, keep bool }
 
 func newHK10036(t *testing.T, o hk10036Options) *hk10036Rig {
 	t.Helper()
@@ -61,6 +61,9 @@ func newHK10036(t *testing.T, o hk10036Options) *hk10036Rig {
 	extra := map[string]any{}
 	if !o.noWorktree {
 		extra["cwd"] = r.g.worktree(t, "j")
+	}
+	if o.keep {
+		extra["keep"] = true
 	}
 	r.pane = r.f.job("j", "implementer", "42", extra)
 	if o.noReceipt {
@@ -140,18 +143,21 @@ func (r *hk10036Rig) wantClosed(t *testing.T) {
 	}
 }
 
-func TestPaneSweepClosesACompletedAuthorWithNoPRAfterADay_hk10036(t *testing.T) {
+func TestPaneSweepClosesACompletedAuthorWithNoPRAfterAnHour_hk10036(t *testing.T) {
 	r := newHK10036(t, hk10036Options{})
 	r.g.originTip = hk10036Tip
 	at := r.completedAt(t)
 
-	r.passAt(t, at.Add(paneSweepNoPRAge-time.Nanosecond))
+	// Short of the hour an idle pane reaches the rule only after its idle
+	// grace, so an earlier pass sees it idle first.
+	r.passAt(t, at.Add(time.Hour-11*time.Minute))
+	r.passAt(t, at.Add(time.Hour-time.Nanosecond))
 	r.wantKept(t, "task_bound")
 	if r.f.prRead != 0 || r.originReads() != 0 {
-		t.Fatalf("before the day: %d change reads and %d origin reads, want none", r.f.prRead, r.originReads())
+		t.Fatalf("before the hour: %d change reads and %d origin reads, want none", r.f.prRead, r.originReads())
 	}
 
-	r.passAt(t, at.Add(paneSweepNoPRAge))
+	r.passAt(t, at.Add(time.Hour))
 	r.wantClosed(t)
 	if r.f.prRead != 1 || r.originReads() != 1 {
 		t.Fatalf("closing pass: %d change reads and %d origin reads, want one each", r.f.prRead, r.originReads())
@@ -160,13 +166,13 @@ func TestPaneSweepClosesACompletedAuthorWithNoPRAfterADay_hk10036(t *testing.T) 
 		t.Fatalf("job.reaped = %v", reaped)
 	}
 
-	r.passAt(t, at.Add(paneSweepNoPRAge+5*time.Minute))
+	r.passAt(t, at.Add(time.Hour+5*time.Minute))
 	notices := r.f.ownerNotices()
 	if len(notices) != 1 || !slices.Contains(notices[0], "completed-author-close-j-"+strings.ReplaceAll(r.pane, ":", "-")) {
 		t.Fatalf("owner notices = %q, want one", notices)
 	}
 	text := notices[0][slices.Index(notices[0], "--text")+1]
-	if !strings.Contains(text, "reason=job_completed, no PR recorded, completed 24h ago; last screen: ") {
+	if !strings.Contains(text, "reason=job_completed, no PR recorded, completed 1h ago; last screen: ") {
 		t.Fatalf("notice text = %q", text)
 	}
 	for _, req := range r.f.hk.Requests() {
@@ -177,8 +183,8 @@ func TestPaneSweepClosesACompletedAuthorWithNoPRAfterADay_hk10036(t *testing.T) 
 }
 
 // Each condition fails alone, from a rig where every other one holds: the pane
-// stays, with the table's reason. The local conditions cost neither the change
-// read nor git.
+// stays, with the table's reason, at the hour and still 23 hours after the
+// completion. The local conditions cost neither the change read nor git.
 func TestPaneSweepKeepsACompletedAuthorWhenOneNoPRConditionFails_hk10036(t *testing.T) {
 	change := func(state string) func(t *testing.T, r *hk10036Rig) {
 		return func(_ *testing.T, r *hk10036Rig) {
@@ -188,13 +194,14 @@ func TestPaneSweepKeepsACompletedAuthorWhenOneNoPRConditionFails_hk10036(t *test
 	for _, tc := range []struct {
 		name    string
 		options hk10036Options
-		early   time.Duration // how long before the day the pass runs
+		early   time.Duration // how long before the hour the pass runs; runs once
 		break_  func(t *testing.T, r *hk10036Rig)
 		reason  string // "" closes
 		local   bool   // kept without reading hk's changes or origin
+		ask     bool   // the pane asks a question a minute before the pass
 	}{
 		{name: "every condition holds"},
-		{name: "1 a second short of a day", early: time.Second, reason: "task_bound", local: true},
+		{name: "1 a second short of an hour", early: time.Second, reason: "task_bound", local: true},
 		{name: "2 no publish receipt", options: hk10036Options{noReceipt: true}, reason: "task_bound", local: true},
 		{name: "2 receipt for an older completion only", reason: "task_bound", local: true, break_: func(t *testing.T, r *hk10036Rig) {
 			putEvent(t, r.f.a, "j", "job.completed", map[string]any{"report_sha256": hk10036NewerSHA})
@@ -222,26 +229,80 @@ func TestPaneSweepKeepsACompletedAuthorWhenOneNoPRConditionFails_hk10036(t *test
 		{name: "5 no worktree", options: hk10036Options{noWorktree: true}, reason: "pr_state_unknown"},
 		{name: "6 working pane", reason: "task_bound", local: true, break_: func(_ *testing.T, r *hk10036Rig) { r.f.status[r.pane] = "working" }},
 		{name: "6 renamed pane", reason: "task_bound", local: true, break_: func(_ *testing.T, r *hk10036Rig) { r.f.names[r.pane] = "somebody-else" }},
-		{name: "6 open question", reason: "task_bound", local: true, break_: func(t *testing.T, r *hk10036Rig) {
-			r.f.askQuestion(r.pane, r.completedAt(t).Add(paneSweepNoPRAge-time.Minute))
-		}},
+		{name: "6 open question", reason: "task_bound", local: true, ask: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := newHK10036(t, tc.options)
-			if tc.break_ != nil {
-				tc.break_(t, r)
-			}
-			r.passAt(t, r.completedAt(t).Add(paneSweepNoPRAge-tc.early))
-			if tc.reason == "" {
-				r.wantClosed(t)
-				return
-			}
-			r.wantKept(t, tc.reason)
-			if tc.local && (r.f.prRead != 0 || r.originReads() != 0) {
-				t.Fatalf("%d change reads and %d origin reads, want none", r.f.prRead, r.originReads())
-			}
-		})
+		afters := []time.Duration{time.Hour, 23 * time.Hour}
+		if tc.early != 0 {
+			afters = []time.Duration{time.Hour - tc.early}
+		}
+		for _, after := range afters {
+			t.Run(tc.name+" at "+after.String(), func(t *testing.T) {
+				r := newHK10036(t, tc.options)
+				if tc.break_ != nil {
+					tc.break_(t, r)
+				}
+				now := r.completedAt(t).Add(after)
+				if tc.early != 0 {
+					// The idle grace runs first, or it is what keeps the pane.
+					r.passAt(t, now.Add(-11*time.Minute))
+				}
+				if tc.ask {
+					// An unanswered question stays open only for the
+					// decision timeout, so it is asked close to the pass.
+					r.f.askQuestion(r.pane, now.Add(-time.Minute))
+				}
+				r.passAt(t, now)
+				if tc.reason == "" {
+					r.wantClosed(t)
+					return
+				}
+				r.wantKept(t, tc.reason)
+				if tc.local && (r.f.prRead != 0 || r.originReads() != 0) {
+					t.Fatalf("%d change reads and %d origin reads, want none", r.f.prRead, r.originReads())
+				}
+			})
+		}
 	}
+}
+
+// A re-prompt and a new completion restart the hour: it is counted from the
+// newest completion, not from the first.
+func TestPaneSweepCountsTheNoPRHourFromTheNewestCompletion_hk10036(t *testing.T) {
+	r := newHK10036(t, hk10036Options{})
+	first := r.completedAt(t)
+	// This pass starts the idle grace, so the rule is what keeps the pane below.
+	r.passAt(t, first)
+	r.f.now = first.Add(50 * time.Minute)
+	putEvent(t, r.f.a, "j", "job.reprompted", map[string]any{})
+	r.f.now = first.Add(55 * time.Minute)
+	r.complete(t, hk10036NewerSHA)
+	newest := r.completedAt(t)
+	if newest.Sub(first) < 55*time.Minute {
+		t.Fatalf("newest completion %v, first %v: the second one did not land", newest, first)
+	}
+
+	for _, now := range []time.Time{first.Add(time.Hour), newest.Add(time.Hour - time.Nanosecond)} {
+		r.f.info = nil
+		r.passAt(t, now)
+		r.wantKept(t, "task_bound")
+	}
+	r.passAt(t, newest.Add(time.Hour))
+	r.wantClosed(t)
+}
+
+// A --keep author without a PR keeps its day (decision 268): the hour of the
+// rule above is not its deadline.
+func TestPaneSweepKeepsAKeptAuthorWithNoPRUntilItsDay_hk10036(t *testing.T) {
+	r := newHK10036(t, hk10036Options{keep: true})
+	at := r.completedAt(t)
+	for _, after := range []time.Duration{time.Hour, 24*time.Hour - time.Nanosecond} {
+		r.passAt(t, at.Add(after))
+		if closed := r.f.closed(); len(closed) != 0 || r.f.reaped("j") != nil {
+			t.Fatalf("--keep pane closed %v after %v; info %q", closed, after, r.f.info)
+		}
+	}
+	r.passAt(t, at.Add(24*time.Hour))
+	r.wantClosed(t)
 }
 
 // What lands after the decision and before the close keeps the pane, whether it
@@ -374,8 +435,8 @@ func TestPaneSweepKeepsTheNoPRPaneWhileAWriterHoldsTheEventsLock_hk10036(t *test
 	r.wantClosed(t)
 }
 
-// A hub-ordered pass with a longer age than a day has no deadline yet, so the
-// pane closes on its idle grace. The owner still hears of it.
+// A hub-ordered pass with a longer age than the rule's hour has no deadline
+// yet, so the pane closes on its idle grace. The owner still hears of it.
 func TestPaneSweepTellsTheOwnerOfAnIdleNoPRClose_hk10036(t *testing.T) {
 	r := newHK10036(t, hk10036Options{})
 	at := r.completedAt(t)
