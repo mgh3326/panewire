@@ -19,6 +19,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/mgh3326/panewire/internal/fleet"
 )
 
 // Stall-detect v1 observes worker panes and records what it sees. It never
@@ -625,7 +627,9 @@ func scanStallJobEvents(eventsDir, jobID string) (stallJobScan, bool) {
 			continue
 		}
 		at := event.eventTime(info)
-		if at.After(job.LastEventAt) {
+		// A stale-pane notice is the node's own note, not the job's activity
+		// (internal/fleet/pane_stale_told.go).
+		if event.eventKind() != fleet.StalePaneToldKind && at.After(job.LastEventAt) {
 			job.LastEventAt = at
 		}
 		seq, _ := hubEventSequence(entry.Name())
@@ -1943,6 +1947,9 @@ func stallLastFileActivity(inboxRoot string, job stallJobRow, lstat func(string)
 	if info, err := os.Lstat(eventsDir); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
 		if entries, err := os.ReadDir(eventsDir); err == nil {
 			for _, entry := range entries {
+				if strings.HasSuffix(entry.Name(), "-"+fleet.StalePaneToldKind+".json") {
+					continue
+				}
 				if info, err := entry.Info(); err == nil && info.ModTime().After(latest) {
 					latest = info.ModTime()
 				}

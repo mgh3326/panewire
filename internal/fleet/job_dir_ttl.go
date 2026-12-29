@@ -380,8 +380,17 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 			return keep("failure-refresh-pending")
 		}
 		archivedReceipts := validatedArchiveReportReceipts(ctx, path, id, j)
-		if len(archivedReceipts) > 0 {
-			shape, err = jobDirShapeOfIgnoringEvents(path, slices.Sorted(maps.Keys(archivedReceipts)))
+		// An archived receipt and a stale-pane notice are the node's own
+		// records: neither is activity that makes the dir younger.
+		ownRecords := slices.Collect(maps.Keys(archivedReceipts))
+		for _, ev := range j.Events {
+			if ev.Kind == StalePaneToldKind {
+				ownRecords = append(ownRecords, ev.name)
+			}
+		}
+		if len(ownRecords) > 0 {
+			slices.Sort(ownRecords)
+			shape, err = jobDirShapeOfIgnoringEvents(path, ownRecords)
 			if err != nil {
 				v.shapeOK = false
 				return keep("unreadable")
@@ -394,7 +403,7 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 			return keep("credit-publication-pending")
 		}
 		for _, ev := range j.Events {
-			if !archivedReceipts[ev.name] && ev.when.After(newest) {
+			if !slices.Contains(ownRecords, ev.name) && ev.when.After(newest) {
 				newest = ev.when
 			}
 		}

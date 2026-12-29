@@ -577,6 +577,11 @@ type TaskPaneSweeper struct {
 	// endedDirs holds the jobs whose at-end dir delete is still owed, by job
 	// id, with the time the end was recorded (job_dir_end.go).
 	endedDirs map[string]time.Time
+	// paneKept is why the newest pass kept each candidate's pane, by job id,
+	// and staleUntold is when a job's stale-pane notice was last tried without
+	// being recorded (pane_stale_told.go).
+	paneKept    map[string]string
+	staleUntold map[string]time.Time
 }
 
 func (s *TaskPaneSweeper) info(message string, attrs ...any) {
@@ -696,6 +701,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 	// Before any early return: a duplicate label refuses spawns whether or not
 	// a pane is due.
 	s.reportWorkspaceDuplicates(ctx, a)
+	s.paneKept = map[string]string{}
 	entries, err := os.ReadDir(a.Jobs)
 	if errors.Is(err, os.ErrNotExist) {
 		clear(s.idleSince)
@@ -838,6 +844,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 		case task == "":
 			if !closed && !lossPaneGone {
 				s.info("task pane kept", "job", j.ID, "pane", j.Pane, "reason", "no_task")
+				s.paneKept[j.ID] = "no_task"
 				excludedJobs[paneSweepKey(j)] = true
 				continue
 			}
@@ -849,6 +856,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			}
 			if read.err != nil && !closed && !lossPaneGone {
 				s.info("task pane kept", "job", j.ID, "task", task, "pane", j.Pane, "reason", "task_read_failed")
+				s.paneKept[j.ID] = "task_read_failed"
 				if !j.Keep {
 					counts["task_read_failed"]++
 				}
@@ -913,15 +921,18 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			// working: no grace, no owner-age wait, and no open-PR keep (the
 			// rule below comes first). A working pane is never forced.
 			if !paneSweepReadyToClose(j, agents) {
-				s.info("task pane kept", "job", j.ID, "task", task, "pane", j.Pane, "reason", s.notIdleReason(j, agents))
+				s.paneKept[j.ID] = s.notIdleReason(j, agents)
+				s.info("task pane kept", "job", j.ID, "task", task, "pane", j.Pane, "reason", s.paneKept[j.ID])
 				continue
 			}
 		case due:
 		case !idle:
-			s.info("task pane kept", "job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", s.notIdleReason(j, agents))
+			s.paneKept[j.ID] = s.notIdleReason(j, agents)
+			s.info("task pane kept", "job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", s.paneKept[j.ID])
 			continue
 		case now.Sub(graceSince) < s.Grace:
 			s.info("task pane kept", "job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", "grace", "idle_seconds", int(now.Sub(graceSince).Seconds()))
+			s.paneKept[j.ID] = "grace"
 			continue
 		}
 		// A completed author can wait on its task binding beyond both timing
@@ -960,6 +971,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 					attrs = append(attrs, "pr", number)
 				}
 				s.info("task pane kept", attrs...)
+				s.paneKept[j.ID] = reason
 				if due && reason != "open_pr" {
 					counts[reason]++
 				}
@@ -973,6 +985,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 		attempt := s.closePane(ctx, a, j, task, end, agents, now)
 		if attempt.reason != "" {
 			s.info("task pane kept", "job", j.ID, "task", task, "task_state", end.taskState, "pane", j.Pane, "reason", attempt.reason)
+			s.paneKept[j.ID] = attempt.reason
 			if due || (!j.Keep && paneSweepCounted(attempt.reason)) {
 				counts[attempt.reason]++
 			}

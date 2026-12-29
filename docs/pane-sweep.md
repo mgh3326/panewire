@@ -628,6 +628,70 @@ holds finished panes (operator decision for hk 4904).
 
 Each pass logs the count as `stale` on its `ended job panes open` line.
 
+The alarm stays as it is and counts only the sweep's own candidates; the full
+list of a host's panes left without use is the next section.
+
+## Panes left without use
+
+The sweep judges only the panes it may close. A pane of another role, or of a
+job that stopped with no end event, is neither closed nor counted, and on a
+host the hub does not alarm nobody hears of a stale pane. So the node runs one
+more step at the end of its own local pass, after the closes, on a fresh
+`herdr agent list` (`internal/fleet/pane_stale_told.go`, hk 11660). A
+hub-ordered `pane.sweep` does not run it, and neither does a local pass that
+could not read the jobs root. The step closes nothing, ends nothing and types
+into no pane, and it changes neither `ended_panes` nor the alarm above.
+
+A job folder on the host counts when all of these hold on the pass:
+
+| # | Condition | Otherwise |
+|---|---|---|
+| 1 | the job has no `job.reaped` after its newest claim, and its role is not `lead` | not listed |
+| 2 | herdr lists exactly one agent whose name is the job id, and its pane id is the one the ledger records last (`job.spawned`, else `job.pane_opened`, else `job.cleanup_refused` or `job.cleanup_pending`), the newest claim's records first | not listed |
+| 3 | that row reads `idle` or `done` | not listed |
+| 4 | the job's newest activity is at least 24 h old: the newest event of the ledger, of any kind except this step's own record, or the newest delivery the node's journals show for the pane | not listed |
+| 5 | the job has no announced quota stop whose reset is still ahead or less than 24 h past | not listed |
+
+Every role but `lead` counts, live and ended jobs alike, `--keep` included, and
+an author waiting for its PR too. A ledger or journal that cannot be read
+leaves that job for the next pass with a warning, and an unreadable agent list
+leaves the whole step; neither ever sends a notice.
+
+**The notice.** Each stale pane is told once to the job's owner lane,
+`operator-desk` when the job names none, as a `lane.event` of type `findings`.
+The one line names the job, its task or `no task`, role, host, pane, hours
+since the last activity and the last event kind, and why the sweep does not
+close the pane — the first of these that holds:
+
+| Reason | When |
+|---|---|
+| `role not swept` | the job's role, as recorded, is none of `implementer`, `reviewer`, `consult`, and the pass did not judge the pane (an older `worker` receipt is judged as an implementer's when it has a spawn record) |
+| `failed spawn` | no `job.spawned` names the pane |
+| `no end recorded` | no record ends the job for the sweep ([Candidate selection](#candidate-selection)) |
+| the pass's keep reason | for example `task_bound` or `open_pr` |
+| `not judged` | none of the above, and the pass logged no reason |
+
+It ends with what to do: finish the job with `panewire done`, or close it with
+`panewire jobs close --lane <owner> --job <job>`.
+
+**Once.** The event id is `stale-pane-<job>-<unix seconds of the newest
+activity>`. After the emit succeeds, or answers that the id is a duplicate,
+the step writes `job.stale_pane_told` with that activity time to the ledger,
+and the job is not told again until it has newer activity and another idle
+day. A failed emit writes no record and is tried again on a later pass, at
+most once an hour per job. The record is no end, revival or activity: the
+sweep, the failed-spawn quiet age, the stall scan, the hub job index,
+`job.result`'s activity count, `panewire prune` and the job dir TTL all skip
+it.
+
+**The list.** A host's stale panes are one hk document,
+`ops/stale-panes/<machine id>`, replaced as a whole: the machine, the time,
+the count, and per pane the job, task, owner lane, role, pane, last activity,
+last event kind, reason and when it was told (`null` until then). The node
+writes it when anything but the time changed, and once a day otherwise, so an
+empty list with a recent time says the step runs. A failed write warns and is
+tried again on the next pass.
+
 ## Worktree
 
 After it closes a job's pane, the sweep removes the worktree the node
