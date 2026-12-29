@@ -107,6 +107,16 @@ func (client *HubClient) nodeCheckoutSweep(ctx context.Context, args nodeCheckou
 	} else {
 		slog.Warn("checkout sweep: hk unavailable; orphans are kept")
 	}
+	// A silently closed job's worktree is kept while its task is open; without
+	// a reader every such worktree is kept.
+	sweep.TaskState = client.nodeTaskState
+	if sweep.TaskState == nil {
+		if env, err := client.nodeHandoffkeepEnv(); err == nil {
+			if reader, err := fleet.NewTaskStateReader(env.URL, env.Token, env.CFID, env.CFSecret); err == nil {
+				sweep.TaskState = reader
+			}
+		}
+	}
 	rows, err := sweep.Pass(ctx, app)
 	if err != nil {
 		slog.Warn("checkout sweep failed", "reason", "pass-failed")

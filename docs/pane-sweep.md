@@ -22,7 +22,8 @@ The node's pass applies these; every close has the proofs of its own section. A
 | implementer live, or lost, and its task names another job | [Task taken over](#task-taken-over) | an hour without activity, on an idle pane |
 | replaced | [Replaced jobs](#replaced-jobs) | the first pass that finds it not working |
 | `--keep` implementer, reviewer or consult | the ordinary close | a day after its end |
-| implementer live, or lost, with its task open and naming it; any other live job; `job.joined`; `--keep` of another role | nobody: a lane, told by [Panes left without use](#panes-left-without-use) | never by age |
+| implementer live, or lost, with its task open, not `reviewing`, and naming it | [Silent jobs](#silent-jobs) | 48 h after its last activity, on an idle pane |
+| the same with its task `reviewing`, an open PR or a `job.joined`; any other live job; any other `job.joined`; `--keep` of another role | nobody: a lane, told by [Panes left without use](#panes-left-without-use) | never by age |
 
 ## Reviewer and consult ends
 
@@ -553,6 +554,65 @@ replaced job's is. The owner lane gets one info line, `[panewire] closed <job>
 (task taken over by <holder>) on <host>`, under the event id
 `rebound-close-<job>`. The hk task is not changed.
 
+## Silent jobs
+
+An implementer can stop without `panewire done`, or be `job.lost` for a reason
+that closes no pane (for example `decision_unanswered`), while its open task
+still names it. No end of the task or takeover will come until somebody acts, so
+the sweep closes the pane 48 hours after the job's last activity (operator
+decision 661, hk 11700, `internal/fleet/pane_sweep_silent.go`). All of these
+hold on the pass:
+
+| # | Condition | If it does not hold |
+|---|---|---|
+| 1 | the job is an implementer, not `--keep`, not reaped, not replaced, and is live or its `job.lost` closes no pane | the other rules |
+| 2 | its hk task was read, has not ended, is not `reviewing`, and its `refs.job_id` names this job | an unread task keeps it (`task_read_failed`); otherwise the other rules |
+| 3 | the task's change list was read and holds no open change, and the ledger has no `job.joined` | keep, `open_pr` or `task_bound`; unread: `pr_state_unknown` |
+| 4 | the newest activity is at least 48 h old. Activity is what [the stale step](#panes-left-without-use) counts: every ledger event but `job.stale_pane_told` and `job.pane_sweep_end_intent`, and the newest delivery the node's journals show for the pane | keep |
+| 5 | the ledger holds, for that activity, a `job.stale_pane_told` whose notice named the close time (`close_at`), at least 24 h old, so a host that slept or a notice that failed never closes an unwarned pane. A record without `close_at` does not count | keep |
+| 6 | no quota stop the job ever announced has a reset that is ahead or less than 48 h past | keep |
+| 7 | the pane's row is `idle` or `done` and the [ownership proof](#ownership-proof) holds | keep |
+
+An open question does not hold the pane. A ledger or delivery journal that
+cannot be read, or no journal, keeps it.
+
+The close is the ordinary one: screen saved to hk, `herdr pane close`, record,
+lease release, `job.reaped` with the reason `silent`. Under the locks the
+[takeover](#task-taken-over) holds, right before the close, the task and the
+agent rows are read again, then 4 to 7 and the join are judged once more. A
+live job ends `lost` with the reason `silent`, in hk and as a `job.lost` with
+`final: true`. A job already lost keeps its own end and gets no second one, and
+so does an escalated one: it gets no `job.lost`, and its hk record stays or
+becomes `escalated`. The hk task is not changed, and the harness session file is
+not touched.
+
+A close herdr refuses withdraws its end intent, and so does a later pass that
+finds the job's own agent still in the pane. Any other row under that pane id,
+such as another session, leaves the intent and the worktree hold as they are. A
+node stopped after the close, or a failed hk write, is finished by a later pass
+from that intent, while the task has not ended; that pass writes the hold again
+first, and does not reap while it cannot.
+
+**The worktree** and its branch stay while the task is open, uncommitted work
+included. A `-c` worktree would stay anyway (`task_open_kept`, see
+[Worktree](#worktree)), but a job-owned `<job>-checkout` would be removed by the
+next [checkout sweep](#checkout-sweep) whatever its task says. So before the
+close the node writes `<inbox root>/silent-worktrees/<hash of the path>/<job>.json`
+(mode 0600, beside `jobs/`, so the job dir TTL does not take it) naming the
+task, and keeps the pane (`worktree_hold_failed`) if it cannot. Every worktree
+removal of the sweep passes reads it: the directory is kept `task_open_kept`
+while the named task has not ended or cannot be read.
+
+**The notice.** The owner lane, `operator-desk` when the job names none, gets
+one `findings` event, id `silent-close-<job>-<unix seconds of the activity>`:
+job, task, host, hours of silence, the last event kind, the reason of an earlier
+`job.lost` if any, where the screen is, the worktree path, the harness and
+session id the ledger recorded, and that the task is still open with no job
+working on it (or which job it names by then, that it has ended, or that its
+state could not be read). It is sent before `job.reaped` is written, so a node
+stopped in between sends the same id again. A failed send warns and is not
+repeated.
+
 ## Timing
 
 The local pass runs every `--task-pane-sweep-interval` (default `5m`). A
@@ -728,8 +788,9 @@ list of a host's panes left without use is the next section.
 ## Panes left without use
 
 The sweep closes what it can decide. A pane of a live job, or of a job that
-stopped with no end event while its task still names it, is neither closed nor
-counted, and on a host the hub does not alarm nobody hears of a stale pane. So the node runs one
+stopped with no end event while its task still names it, is for a day or more
+neither closed nor counted, and on a host the hub does not alarm nobody hears of
+a stale pane. So the node runs one
 more step at the end of its own local pass, after the closes, on a fresh
 `herdr agent list` (`internal/fleet/pane_stale_told.go`, hk 11660). A
 hub-ordered `pane.sweep` does not run it, and neither does a local pass that
@@ -776,10 +837,20 @@ It names the job by its id and ends with what to do:
 | no owner lane, or `--keep` | close the pane by hand on that host, because `jobs close` refuses it: `no owner lane` or `--keep` |
 
 A job with an end record is offered no `panewire done`, but for `lost: <reason>`:
-it is not finished again. No time limit closes a pane left to a lane.
+it is not finished again.
+
+For a job that meets conditions 1 to 3 of [Silent jobs](#silent-jobs) the notice
+ends with the UTC time the sweep closes the pane, and says that a prompt to the
+pane restarts the time. That time is 48 h after the activity, not earlier than
+24 h after the notice, nor than 48 h after an announced quota reset. When hk
+cannot say whether 1 to 3 hold, the sentence states them as its condition. Every
+other pane left to a lane has no time limit.
 
 **Once.** The event id is `stale-pane-<job>-<unix seconds of the newest
-activity>`. After the emit succeeds, or answers that the id is a duplicate,
+activity>`, with `-close` after it when the notice names a silent close's time;
+the record then holds that time as `close_at`. A job told without one, which
+[Silent jobs](#silent-jobs) conditions 1 to 3 have since come to cover, is told
+once more, with the time; this needs hk to answer. After the emit succeeds, or answers that the id is a duplicate,
 the step writes `job.stale_pane_told` with that activity time to the ledger,
 and the job is not told again until it has newer activity and another idle
 day. A failed emit writes no record and is tried again on a later pass, at
@@ -831,7 +902,8 @@ checkout's HEAD is kept under `refs/panewire/abandoned/<job>` instead of a
 branch delete. A branch checkout — a successor spec's local branch (hk 5118) —
 keeps its commits on that branch: the branch is deleted only when its tip is
 already on origin. A `-c` worktree keeps its requester's own directory name and
-stays under the rules above.
+stays under the rules above. The one exception to "whatever the task did" is a
+worktree a [silent close](#silent-jobs) left: it stays while that task is open.
 
 ## Duplicate workspaces
 
@@ -888,7 +960,8 @@ directory; an orphan whose job directory is gone has it saved as
 `<inbox root>/orphan-checkouts/<job>/abandoned-worktree.patch` (mode 0600),
 beside `jobs/`. The gone job directory is not made again, and nothing deletes
 `orphan-checkouts/` on a timer. A directory that is not the owning job's own
-`<job>-checkout` is kept `task_open_kept`.
+`<job>-checkout` is kept `task_open_kept`, and so is one a
+[silent close](#silent-jobs) left while its task is open.
 
 `--dry-run` reports each row as `would_remove` without changing anything. The
 answer is one JSON document of `{path, job, outcome, reason}` rows: `removed`,

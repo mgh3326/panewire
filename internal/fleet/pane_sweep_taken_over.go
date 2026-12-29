@@ -132,6 +132,22 @@ func (s *TaskPaneSweeper) paneSweepTakenOverFence(ctx, lockCtx context.Context, 
 	if err != nil {
 		return Job{}, nil, "herdr_unreadable"
 	}
+	return s.paneSweepIntentFence(ctx, lockCtx, a, j, end, func(latest Job) string {
+		if !s.closeStillEnded(ctx, j, latest, task, end, false) ||
+			s.closeOwnershipProof(a, latest, agents, a.Now(), continued) != "" ||
+			!s.paneSweepTakenOverLeft(readCtx, a, latest, agents, a.Now()) {
+			return "job_changed"
+		}
+		return ""
+	})
+}
+
+// paneSweepIntentFence records the end intent, so a node stopped after the
+// close finishes the reap from it, holds the pane against a new delivery, takes
+// the job's events lock and reads the job again for judge. The caller closes
+// the pane and then calls release. A non-empty reason from judge, or a step that
+// failed, keeps the pane: the intent is withdrawn and nothing is held.
+func (s *TaskPaneSweeper) paneSweepIntentFence(ctx, lockCtx context.Context, a *App, j Job, end paneSweepEnd, judge func(latest Job) string) (latest Job, release func(), reason string) {
 	seen, err := a.job(j.ID)
 	if err != nil {
 		return Job{}, nil, "job_unreadable"
@@ -156,15 +172,9 @@ func (s *TaskPaneSweeper) paneSweepTakenOverFence(ctx, lockCtx context.Context, 
 		return Job{}, nil, "job_changed"
 	}
 	release = sync.OnceFunc(func() { unlock(); freePane() })
-	latest, err = a.job(j.ID)
-	switch now := a.Now(); {
-	case err != nil:
+	if latest, err = a.job(j.ID); err != nil {
 		reason = "job_unreadable"
-	case !s.closeStillEnded(ctx, j, latest, task, end, false) ||
-		s.closeOwnershipProof(a, latest, agents, now, continued) != "" ||
-		!s.paneSweepTakenOverLeft(readCtx, a, latest, agents, now):
-		reason = "job_changed"
-	default:
+	} else if reason = judge(latest); reason == "" {
 		return latest, release, ""
 	}
 	release()
