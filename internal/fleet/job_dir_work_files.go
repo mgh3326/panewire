@@ -59,10 +59,14 @@ func jobDirWorkReasons(id string, s jobDirShape) []string {
 	if s.workCopy {
 		reasons = append(reasons, "work-copy")
 	}
-	if slices.ContainsFunc(s.workFiles, func(rel string) bool {
-		return rel != AbandonedWorktreeFile || !strings.HasPrefix(id, "mwr-")
-	}) {
+	if s.hasWorkFiles(id) {
 		reasons = append(reasons, "work-files")
 	}
 	return reasons
+}
+
+func (s jobDirShape) hasWorkFiles(id string) bool {
+	return slices.ContainsFunc(s.workFiles, func(rel string) bool {
+		return rel != AbandonedWorktreeFile || !strings.HasPrefix(id, "mwr-")
+	})
 }

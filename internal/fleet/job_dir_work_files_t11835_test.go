@@ -85,4 +85,18 @@ func TestJobDirWorkFilesPatchContents(t *testing.T) {
 		}
 		wantKeep(t, r, r.run(p), "j1", "work-files")
 	})
+	t.Run("before rename", func(t *testing.T) {
+		r := seed(t)
+		p := &JobDirTTL{TTL: DefaultJobDirTTL, Apply: true}
+		diff := header + "+diff\n"
+		p.beforeRename = func(id string) {
+			r.write(id, patch, []byte(diff))
+			r.age(id)
+		}
+		wantKeep(t, r, r.run(p), "j1", "changed-during-pass")
+		got, err := os.ReadFile(filepath.Join(r.dir("j1"), patch))
+		if err != nil || string(got) != diff {
+			t.Fatalf("restored patch = %q, %v, want %q", got, err, diff)
+		}
+	})
 }
