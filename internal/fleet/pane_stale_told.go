@@ -96,10 +96,15 @@ func (s *TaskPaneSweeper) TellStalePanes(ctx context.Context, a *App) (panes []S
 		if !listed {
 			continue
 		}
-		if at, told := stalePaneToldAt(j.Events, pane.LastActivity); told {
-			pane.ToldAt = &at
+		if at, told := stalePaneToldAt(j.Events, pane.LastActivity); !told {
+			s.tellStalePane(ctx, a, &pane, j, false)
 		} else {
-			s.tellStalePane(ctx, a, &pane, j)
+			pane.ToldAt = &at
+			// A notice that named no close time warned of none, so a job
+			// the silent rule has come to cover is told once more.
+			if _, _, warned := paneSweepWarning(j.Events, pane.LastActivity); !warned {
+				s.tellStalePane(ctx, a, &pane, j, true)
+			}
 		}
 		panes = append(panes, pane)
 	}
@@ -357,10 +362,16 @@ func stalePaneToldAt(events []Event, activity time.Time) (time.Time, bool) {
 // tellStalePane sends the notice and records it, setting pane.ToldAt. An emit
 // that fails, or a record that cannot be written, is tried again no sooner
 // than an hour later; the event id makes a repeated emit a duplicate, which
-// counts as sent.
-func (s *TaskPaneSweeper) tellStalePane(ctx context.Context, a *App, pane *StalePane, j Job) {
+// counts as sent. A notice that names a silent close has its own id, so its
+// record stands only for a message that named one. closeOnly sends nothing but
+// such a notice, and only when hk showed that the rule covers the job.
+func (s *TaskPaneSweeper) tellStalePane(ctx context.Context, a *App, pane *StalePane, j Job, closeOnly bool) {
 	now := a.Now()
 	if tried, ok := s.staleUntold[pane.Job]; ok && now.Sub(tried) < stalePaneRetry {
+		return
+	}
+	warning, closeAt, unread := s.silentCloseWarning(ctx, a, pane.Job, pane.LastActivity, now)
+	if closeOnly && (warning == "" || unread) {
 		return
 	}
 	if s.staleUntold == nil {
@@ -376,20 +387,27 @@ func (s *TaskPaneSweeper) tellStalePane(ctx context.Context, a *App, pane *Stale
 		task = "task " + pane.Task
 	}
 	text := fmt.Sprintf("[panewire] pane left without use: job %s, %s, role %s, host %s, pane %s, %d hours since the last activity, last event %s, not closed: %s. %s",
-		pane.Job, task, cmp.Or(pane.Role, "none"), host, pane.Pane, int(now.Sub(pane.LastActivity)/time.Hour), pane.LastKind, pane.Reason, stalePaneAdvice(j, pane.Reason)) +
-		s.silentCloseWarning(ctx, a, pane.Job, pane.LastActivity, now)
+		pane.Job, task, cmp.Or(pane.Role, "none"), host, pane.Pane, int(now.Sub(pane.LastActivity)/time.Hour), pane.LastKind, pane.Reason, stalePaneAdvice(j, pane.Reason)) + warning
 	eventID := fmt.Sprintf("stale-pane-%s-%d", pane.Job, pane.LastActivity.Unix())
+	record := map[string]any{"activity_at": pane.LastActivity.Format(time.RFC3339Nano)}
+	if warning != "" {
+		eventID += "-close"
+		record[stalePaneCloseKey] = closeAt.Format(time.RFC3339)
+	}
+	record["event_id"] = eventID
 	r := a.call(ctx, "panewire", "emit", "--kind", "lane.event", "--lane", pane.Owner, "--type", "findings",
 		"--event-id", eventID, "--inbox-root", filepath.Dir(a.Jobs), "--text", text)
 	if err := check(r, "panewire emit"); err != nil && !strings.Contains(r.Err, "duplicate event_id") {
 		a.warn("stale pane notice of job %s not sent: %v", pane.Job, err)
 		return
 	}
-	if err := a.event(ctx, pane.Job, StalePaneToldKind, map[string]any{"activity_at": pane.LastActivity.Format(time.RFC3339Nano), "event_id": eventID}); err != nil {
+	if err := a.event(ctx, pane.Job, StalePaneToldKind, record); err != nil {
 		a.warn("stale pane notice of job %s not recorded: %v", pane.Job, err)
 		return
 	}
 	delete(s.staleUntold, pane.Job)
-	at := now.UTC()
-	pane.ToldAt = &at
+	if pane.ToldAt == nil {
+		at := now.UTC()
+		pane.ToldAt = &at
+	}
 }

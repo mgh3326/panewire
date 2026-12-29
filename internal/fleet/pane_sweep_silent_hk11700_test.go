@@ -307,7 +307,7 @@ func TestSilentPaneKeeps_hk11700(t *testing.T) {
 			// the close: the stale step tells no --keep or working job apart.
 			at := r.activity("j")
 			r.now = at.Add(23 * hour)
-			putEvent(t, r.a, "j", StalePaneToldKind, map[string]any{"activity_at": at.Format(time.RFC3339Nano)})
+			putEvent(t, r.a, "j", StalePaneToldKind, map[string]any{"activity_at": at.Format(time.RFC3339Nano), "close_at": at.Add(48 * hour).Format(time.RFC3339)})
 			if tc.after != nil {
 				tc.after(r)
 			}
@@ -396,7 +396,7 @@ func TestSilentPaneRestartsOnADeliveryBeforeTheClose_hk11700(t *testing.T) {
 	delivered := r.delivered
 	r.stalePass(delivered.Add(24 * hour))
 	stale := r.notices("stale-pane-")
-	if len(stale) != 2 || emitArg(stale[1], "--event-id") != fmt.Sprintf("stale-pane-j-%d", delivered.Unix()) ||
+	if len(stale) != 2 || emitArg(stale[1], "--event-id") != fmt.Sprintf("stale-pane-j-%d-close", delivered.Unix()) ||
 		!strings.Contains(emitArg(stale[1], "--text"), "closes this pane at "+delivered.Add(48*hour).UTC().Format(time.RFC3339)) {
 		t.Fatalf("notices = %q", stale)
 	}
@@ -463,6 +463,200 @@ func TestSilentPaneWithdrawsARefusedClose_hk11700(t *testing.T) {
 	r.wantNotSilent()
 }
 
+// cutClose warns, then closes at 48 hours with herdr's answer lost: the pane is
+// gone, the reap is still owed and the node restarts.
+func (r *silentRig) cutClose() time.Time {
+	r.t.Helper()
+	at := r.warn()
+	base := r.runner.Do
+	r.runner.Do = func(c Command) Result {
+		res := base(c)
+		if c.Name == "herdr" && strings.HasPrefix(strings.Join(c.Args, " "), "pane close ") {
+			res.Code = 1
+		}
+		return res
+	}
+	r.run(at, 48*hour)
+	if got := r.closed(); !slices.Equal(got, []string{r.pane}) || r.reaped("j") != nil {
+		r.t.Fatalf("closed %v, reaped %v; %q", got, r.reaped("j"), r.info)
+	}
+	r.runner.Do = base
+	r.restart()
+	return at
+}
+
+func (r *silentRig) wantHeld() {
+	r.t.Helper()
+	held, err := os.ReadDir(silentWorktreeHoldDir(r.a, r.cwd))
+	if err != nil || len(held) != 1 || held[0].Name() != "j.json" {
+		r.t.Fatalf("worktree hold = %v, %v", held, err)
+	}
+}
+
+// A node stopped between the end intent and the hold writes the hold before it
+// finishes the reap, and does not reap while it cannot.
+func TestSilentPaneRecoveryHoldsTheWorktree_hk11700(t *testing.T) {
+	r := newSilent(t, nil)
+	at := r.cutClose()
+	holds := filepath.Dir(silentWorktreeHoldDir(r.a, r.cwd))
+	if err := os.RemoveAll(holds); err != nil {
+		t.Fatal(err)
+	}
+	// A file where the directory belongs: the hold cannot be written.
+	if err := os.WriteFile(holds, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	r.run(at, 49*hour)
+	if r.reaped("j") != nil {
+		t.Fatalf("reaped without a worktree hold: %v", r.reaped("j"))
+	}
+	if err := os.Remove(holds); err != nil {
+		t.Fatal(err)
+	}
+	r.run(at, 50*hour)
+	r.wantClosed(at, paneSweepSilentReason)
+	r.wantHeld()
+}
+
+// A used pane id now lists another agent: that does not show the close failed,
+// so the intent and the hold stay, and the reap finishes once the pane is gone.
+func TestSilentPaneKeepsTheHoldWhenAnotherAgentHasThePane_hk11700(t *testing.T) {
+	for name, tc := range map[string]struct {
+		spawned map[string]any
+		take    func(r *silentRig)
+	}{
+		"another session": {take: func(r *silentRig) { r.sessions[r.pane] = `{"value":"other"}` }},
+		"no session recorded": {spawned: map[string]any{"harness_session": nil},
+			take: func(r *silentRig) { r.names[r.pane] = "someone" }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newSilent(t, tc.spawned)
+			at := r.cutClose()
+			delete(r.shut, r.pane)
+			tc.take(r)
+			r.run(at, 49*hour)
+			if intents := r.ledgerEvents(paneSweepEndIntentKind); len(intents) != 1 {
+				t.Fatalf("intent withdrawn: %+v", intents)
+			}
+			r.wantHeld()
+			r.shut[r.pane] = true
+			r.run(at, 50*hour)
+			if str(r.reaped("j"), "reason") != paneSweepSilentReason {
+				t.Fatalf("job.reaped = %v; %q", r.reaped("j"), r.info)
+			}
+			r.wantHeld()
+		})
+	}
+}
+
+// An escalated job closes like any other and keeps that end: no job.lost, and
+// its hk record stays or becomes escalated.
+func TestSilentPaneGivesAnEscalatedJobNoSecondEnd_hk11700(t *testing.T) {
+	for name, record := range map[string]string{
+		"hk has the escalation": "escalated",
+		"hk missed the write":   "spawned",
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newSilent(t, nil)
+			putEvent(t, r.a, "j", "job.escalate", map[string]any{"pane_id": r.pane})
+			r.store.records["j"]["state"] = record
+			at := r.warn()
+			r.run(at, 48*hour)
+			if got := r.closed(); !slices.Equal(got, []string{r.pane}) || str(r.reaped("j"), "reason") != paneSweepSilentReason {
+				t.Fatalf("closed %v, reaped %v; %q", got, r.reaped("j"), r.info)
+			}
+			if losses := r.ledgerEvents("job.lost"); len(losses) != 0 {
+				t.Fatalf("an escalated job got a second end: %+v", losses)
+			}
+			if rec := r.store.record(t, "j"); str(rec, "state") != "escalated" {
+				t.Fatalf("hk record = %v", rec)
+			}
+		})
+	}
+}
+
+// A node stopped between the notice and job.reaped must still have sent it.
+func TestSilentPaneSendsTheNoticeBeforeTheReapRecord_hk11700(t *testing.T) {
+	r := newSilent(t, nil)
+	at := r.warn()
+	base := r.runner.Do
+	sent := 0
+	r.runner.Do = func(c Command) Result {
+		if c.Name == "panewire" && strings.HasPrefix(emitArg(c.Args, "--event-id"), "silent-close-") {
+			sent++
+			if reaped := r.reaped("j"); reaped != nil {
+				t.Errorf("notice sent after job.reaped: %v", reaped)
+			}
+		}
+		return base(c)
+	}
+	r.run(at, 48*hour)
+	if sent != 1 || r.reaped("j") == nil {
+		t.Fatalf("notices %d, reaped %v", sent, r.reaped("j"))
+	}
+}
+
+// The notice says of the task only what the read showed.
+func TestSilentPaneNoticeStatesTheTaskItRead_hk11700(t *testing.T) {
+	for want, set := range map[string]func(r *silentRig){
+		"the task has ended":               func(r *silentRig) { r.state = "done" },
+		"the task state could not be read": func(r *silentRig) { r.unread = true },
+	} {
+		r := newSilent(t, nil)
+		set(r)
+		r.sweeper.announceSilentClose(t.Context(), r.a, Job{ID: "j", Receipt: map[string]any{}}, "42",
+			paneSweepEnd{silentActivity: r.start, silentKind: "job.spawned"})
+		notices := r.notices("silent-close-")
+		if len(notices) != 1 || !strings.HasSuffix(emitArg(notices[0], "--text"), want) {
+			t.Fatalf("notices = %q, want the text to end %q", notices, want)
+		}
+	}
+}
+
+// Only a notice that named the close time warns of it. A job told without one,
+// by an older release or while the rule did not cover it, is told once more and
+// closes a day after that.
+func TestSilentPaneIsWarnedBeforeItCloses_hk11700(t *testing.T) {
+	for name, unwarned := range map[string]func(r *silentRig, at time.Time){
+		"told by an older release": func(r *silentRig, at time.Time) {
+			r.now = at.Add(23 * hour)
+			putEvent(r.t, r.a, "j", StalePaneToldKind, map[string]any{"activity_at": at.Format(time.RFC3339Nano),
+				"event_id": fmt.Sprintf("stale-pane-j-%d", at.Unix())})
+		},
+		"told while the task was reviewing": func(r *silentRig, at time.Time) {
+			r.state = "reviewing"
+			r.stalePass(at.Add(24 * hour))
+			r.state = "developing"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newSilent(t, nil)
+			at := r.activity("j")
+			unwarned(r, at)
+			r.run(at, 72*hour)
+			r.wantKept()
+			r.stalePass(at.Add(72 * hour))
+			notices := r.notices("stale-pane-")
+			if len(notices) == 0 {
+				t.Fatalf("no notice; %q %s", r.info, r.warnings())
+			}
+			last := notices[len(notices)-1]
+			if emitArg(last, "--event-id") != fmt.Sprintf("stale-pane-j-%d-close", at.Unix()) ||
+				!strings.Contains(emitArg(last, "--text"), "closes this pane at "+at.Add(96*hour).UTC().Format(time.RFC3339)) {
+				t.Fatalf("notices = %q", notices)
+			}
+			r.run(at, 96*hour-time.Second)
+			r.wantKept()
+			r.stalePass(at.Add(96*hour - time.Second))
+			if again := r.notices("stale-pane-"); len(again) != len(notices) {
+				t.Fatalf("warned twice: %q", again)
+			}
+			r.run(at, 96*hour)
+			r.wantClosed(at, paneSweepSilentReason)
+		})
+	}
+}
+
 // A close herdr never answered and that did not land is withdrawn by the next
 // pass that finds the pane, so a later hand close is not finished as silent.
 func TestSilentPaneForgetsACloseThatDidNotLand_hk11700(t *testing.T) {
@@ -494,23 +688,7 @@ func TestSilentPaneFinishesAnInterruptedClose_hk11700(t *testing.T) {
 		if lost {
 			r.decisionUnanswered()
 		}
-		at := r.warn()
-		base := r.runner.Do
-		// The close lands and herdr's answer is lost.
-		r.runner.Do = func(c Command) Result {
-			res := base(c)
-			if c.Name == "herdr" && strings.HasPrefix(strings.Join(c.Args, " "), "pane close ") {
-				res.Code = 1
-			}
-			return res
-		}
-		r.run(at, 48*hour)
-		if got := r.closed(); !slices.Equal(got, []string{r.pane}) || r.reaped("j") != nil {
-			t.Fatalf("closed %v, reaped %v; %q", got, r.reaped("j"), r.info)
-		}
-		r.runner.Do = base
-		r.restart()
-		return r, at
+		return r, r.cutClose()
 	}
 	for name, lost := range map[string]bool{"live": false, "lost": true} {
 		t.Run(name, func(t *testing.T) {
@@ -607,6 +785,11 @@ func TestStalePaneSaysWhenTheSilentRuleCloses_hk11700(t *testing.T) {
 		{name: "task names nobody", told: 24 * hour, setup: func(r *silentRig) { r.bound = "" }},
 		{name: "another role", told: 24 * hour, spawned: map[string]any{"role": "builder"}},
 		{name: "PR unread", told: 24 * hour, setup: func(r *silentRig) { r.prErr = errors.New("hk down") }, closeAt: 48 * hour, unread: true},
+		{name: "joined, task unread", told: 24 * hour, setup: func(r *silentRig) {
+			putEvent(r.t, r.a, "j", "job.joined", map[string]any{"pr": "7"})
+			putEvent(r.t, r.a, "j", "job.reprompted", map[string]any{})
+			r.unread = true
+		}},
 		{name: "task unread", told: 24 * hour, setup: func(r *silentRig) { r.unread = true }, closeAt: 48 * hour, unread: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

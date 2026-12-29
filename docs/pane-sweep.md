@@ -569,7 +569,7 @@ hold on the pass:
 | 2 | its hk task was read, has not ended, is not `reviewing`, and its `refs.job_id` names this job | an unread task keeps it (`task_read_failed`); otherwise the other rules |
 | 3 | the task's change list was read and holds no open change, and the ledger has no `job.joined` | keep, `open_pr` or `task_bound`; unread: `pr_state_unknown` |
 | 4 | the newest activity is at least 48 h old. Activity is what [the stale step](#panes-left-without-use) counts: every ledger event but `job.stale_pane_told` and `job.pane_sweep_end_intent`, and the newest delivery the node's journals show for the pane | keep |
-| 5 | the ledger holds `job.stale_pane_told` for that activity, at least 24 h old, so a host that slept or a notice that failed never closes an unwarned pane | keep |
+| 5 | the ledger holds, for that activity, a `job.stale_pane_told` whose notice named the close time (`close_at`), at least 24 h old, so a host that slept or a notice that failed never closes an unwarned pane. A record without `close_at` does not count | keep |
 | 6 | no quota stop the job ever announced has a reset that is ahead or less than 48 h past | keep |
 | 7 | the pane's row is `idle` or `done` and the [ownership proof](#ownership-proof) holds | keep |
 
@@ -581,12 +581,17 @@ lease release, `job.reaped` with the reason `silent`. Under the locks the
 [takeover](#task-taken-over) holds, right before the close, the task and the
 agent rows are read again, then 4 to 7 and the join are judged once more. A
 live job ends `lost` with the reason `silent`, in hk and as a `job.lost` with
-`final: true`. A job already lost keeps its own end and gets no second one. The
-hk task is not changed, and the harness session file is not touched.
+`final: true`. A job already lost keeps its own end and gets no second one, and
+so does an escalated one: it gets no `job.lost`, and its hk record stays or
+becomes `escalated`. The hk task is not changed, and the harness session file is
+not touched.
 
-A close herdr refuses, or one a later pass finds did not land, withdraws its end
-intent. A node stopped after the close, or a failed hk write, is finished by a
-later pass from that intent, while the task has not ended.
+A close herdr refuses withdraws its end intent, and so does a later pass that
+finds the job's own agent still in the pane. Any other row under that pane id,
+such as another session, leaves the intent and the worktree hold as they are. A
+node stopped after the close, or a failed hk write, is finished by a later pass
+from that intent, while the task has not ended; that pass writes the hold again
+first, and does not reap while it cannot.
 
 **The worktree** and its branch stay while the task is open, uncommitted work
 included. A `-c` worktree would stay anyway (`task_open_kept`, see
@@ -603,7 +608,9 @@ one `findings` event, id `silent-close-<job>-<unix seconds of the activity>`:
 job, task, host, hours of silence, the last event kind, the reason of an earlier
 `job.lost` if any, where the screen is, the worktree path, the harness and
 session id the ledger recorded, and that the task is still open with no job
-working on it (or which job it names by then). A failed send warns and is not
+working on it (or which job it names by then, that it has ended, or that its
+state could not be read). It is sent before `job.reaped` is written, so a node
+stopped in between sends the same id again. A failed send warns and is not
 repeated.
 
 ## Timing
@@ -840,7 +847,10 @@ cannot say whether 1 to 3 hold, the sentence states them as its condition. Every
 other pane left to a lane has no time limit.
 
 **Once.** The event id is `stale-pane-<job>-<unix seconds of the newest
-activity>`. After the emit succeeds, or answers that the id is a duplicate,
+activity>`, with `-close` after it when the notice names a silent close's time;
+the record then holds that time as `close_at`. A job told without one, which
+[Silent jobs](#silent-jobs) conditions 1 to 3 have since come to cover, is told
+once more, with the time; this needs hk to answer. After the emit succeeds, or answers that the id is a duplicate,
 the step writes `job.stale_pane_told` with that activity time to the ledger,
 and the job is not told again until it has newer activity and another idle
 day. A failed emit writes no record and is tried again on a later pass, at

@@ -84,13 +84,18 @@ func paneSweepQuotaReset(events []Event) time.Time {
 	return latest
 }
 
-// paneSweepWarning is the stale-pane notice that covers activity: the newest
-// activity a notice named at or after it, and when that notice was recorded. A
+// stalePaneCloseKey is the field of a stale-pane record that holds the close
+// time its notice named. A record without it warned of no close: an older
+// release's, or one sent while the rule did not cover the job.
+const stalePaneCloseKey = "close_at"
+
+// paneSweepWarning is the close warning that covers activity: the newest
+// activity such a notice named at or after it, and when it was recorded. A
 // delivery journal that pruned its newest row leaves the notice's later time
 // as the activity, as the stale step reads it (stalePaneToldAt).
 func paneSweepWarning(events []Event, activity time.Time) (covered, told time.Time, ok bool) {
 	for _, ev := range events {
-		if ev.Kind != StalePaneToldKind {
+		if ev.Kind != StalePaneToldKind || str(ev.Payload, stalePaneCloseKey) == "" {
 			continue
 		}
 		at, err := time.Parse(time.RFC3339Nano, str(ev.Payload, "activity_at"))
@@ -187,7 +192,8 @@ func (s *TaskPaneSweeper) paneSweepSilentFence(ctx, lockCtx context.Context, a *
 // recordPaneSweepSilentLoss ends a live job as lost with the reason silent. The
 // record names the owner lane, epoch and agent label, without which the node
 // does not relay it; a job hk holds completed or another job took over is not
-// announced, as for a failed spawn. A job that has an end by now keeps it.
+// announced, as for a failed spawn. A job that has an end by now keeps it, and
+// a standing escalation is one.
 func (a *App) recordPaneSweepSilentLoss(ctx context.Context, j Job) error {
 	if j.Terminal {
 		return nil
@@ -213,7 +219,7 @@ func (a *App) recordPaneSweepSilentLoss(ctx context.Context, j Job) error {
 		if err != nil {
 			return err
 		}
-		if view := viewLedger(events); view.Ended != "" || view.Revoked {
+		if view := viewLedger(events); view.Ended != "" || view.Revoked || failedEndOf(Job{Events: events}) == "escalated" {
 			return ended
 		}
 		if !a.sameJobOwnerEpoch(j) || viewLedger(events).Attempt != viewLedger(j.Events).Attempt || paneSweepReplacedBy(Job{Events: events}) != "" {
@@ -240,9 +246,16 @@ func (s *TaskPaneSweeper) announceSilentClose(ctx context.Context, a *App, j Job
 		earlier = ", earlier job.lost: " + reason
 	}
 	harness, _ := j.Receipt["harness_session"].(map[string]any)
-	standing := "is still open with no job working on it"
-	if read := s.readTask(ctx, task); read.err == nil && read.status.JobID != "" && read.status.JobID != j.ID {
-		standing = "now names job " + read.status.JobID
+	standing := "state could not be read"
+	if read := s.readTask(ctx, task); read.err == nil {
+		switch _, ended := paneSweepTaskEnd(read.status); {
+		case ended || read.status.Ended():
+			standing = "has ended"
+		case read.status.JobID != "" && read.status.JobID != j.ID:
+			standing = "now names job " + read.status.JobID
+		default:
+			standing = "is still open with no job working on it"
+		}
 	}
 	text := fmt.Sprintf("[panewire] closed the pane of silent job %s, task %s, on %s: %d hours of silence, last event %s%s; last screen: %s; worktree (kept): %s; harness %s, session %s; the task %s",
 		j.ID, task, host, int(a.Now().Sub(end.silentActivity)/time.Hour), end.silentKind, earlier,
@@ -258,22 +271,22 @@ func (s *TaskPaneSweeper) announceSilentClose(ctx context.Context, a *App, j Job
 
 // silentCloseWarning is what a stale-pane notice adds for a job the rule will
 // close: when, and what restarts the time. unread says hk could not answer
-// whether the rule applies, so the sentence states its conditions. "" for every
-// other job.
-func (s *TaskPaneSweeper) silentCloseWarning(ctx context.Context, a *App, id string, activity, now time.Time) string {
+// whether the rule applies, so the sentence states its conditions. The sentence
+// is "" for every other job.
+func (s *TaskPaneSweeper) silentCloseWarning(ctx context.Context, a *App, id string, activity, now time.Time) (sentence string, closeAt time.Time, unread bool) {
 	j, err := a.job(id)
 	if err != nil || !paneSweepCandidate(j) || !paneSweepSilentSubject(j) {
-		return ""
+		return "", time.Time{}, false
 	}
 	if _, failed := failedSpawnOf(j); failed {
-		return ""
+		return "", time.Time{}, false
 	}
 	listed, unread := s.paneSweepSilentListed(ctx, a, j)
 	if !listed && !unread {
-		return ""
+		return "", time.Time{}, false
 	}
 	// The latest of the three waits paneSweepSilentDue applies.
-	closeAt := activity.Add(paneSweepSilentAge)
+	closeAt = activity.Add(paneSweepSilentAge)
 	if warned := now.Add(paneSweepSilentWarning); warned.After(closeAt) {
 		closeAt = warned
 	}
@@ -284,12 +297,16 @@ func (s *TaskPaneSweeper) silentCloseWarning(ctx context.Context, a *App, id str
 	if unread {
 		subject = "hk could not be read; if its task is open, not reviewing, names this job and has no open PR, the sweep closes this pane"
 	}
-	return fmt.Sprintf(". %s at %s; a prompt to the pane restarts the time", subject, closeAt.UTC().Format(time.RFC3339))
+	closeAt = closeAt.UTC()
+	return fmt.Sprintf(". %s at %s; a prompt to the pane restarts the time", subject, closeAt.Format(time.RFC3339)), closeAt, unread
 }
 
 // paneSweepSilentListed answers conditions 1 to 3 for a subject. unread says
 // that its task or change list could not be read.
 func (s *TaskPaneSweeper) paneSweepSilentListed(ctx context.Context, a *App, j Job) (listed, unread bool) {
+	if paneSweepJoined(j) {
+		return false, false
+	}
 	task := j.Task
 	if task == "" {
 		var err error

@@ -962,7 +962,9 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			// fresh deadline instead of reusing the old one.
 			delete(s.endedSince, paneSweepKey(j))
 			// A silent close whose reap is still owed finishes once the pane is
-			// gone; one whose pane is still listed did not happen.
+			// gone. It did not happen only if the job's own agent is still
+			// there: another agent may hold a used pane id, so any other row
+			// keeps the intent and the worktree hold.
 			if intent, ok := paneSweepEndIntent(j); ok && intent.reason == paneSweepSilentReason && paneSweepSilentSubject(j) {
 				switch paneOwnershipProof(j, agents) {
 				case "pane_unlisted":
@@ -971,7 +973,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 						settle(j, task, intent, s.paneUnlisted(ctx, a, j, task, intent, gone, "pane_unlisted"))
 						continue
 					}
-				default:
+				case "":
 					a.cancelPaneSweepEndIntent(ctx, j)
 					a.releaseSilentWorktree(j)
 				}
@@ -2046,6 +2048,13 @@ func (s *TaskPaneSweeper) paneUnlistedHeld(ctx context.Context, a *App, j Job, t
 			}
 			_, ended := paneSweepTaskEnd(read.status)
 			hasIntent = !ended && !read.status.Ended()
+			// The node may have stopped between the intent and the hold.
+			if hasIntent {
+				if err := a.holdSilentWorktree(j, task); err != nil {
+					a.warn("worktree of silent job %s cannot be marked to keep; not reaped: %v", j.ID, err)
+					return paneSweepKept("worktree_hold_failed")
+				}
+			}
 		}
 		if !hasIntent {
 			end = paneSweepJobEnd(j, "")
@@ -2145,10 +2154,13 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	case paneSweepTaskRebound:
 		endReason = []string{end.reason}
 	case paneSweepSilentReason:
-		// A job already lost keeps its own end.
-		if latest.Terminal {
+		// A job already lost or escalated keeps its own end.
+		switch {
+		case latest.Terminal:
 			endReason = []string{firstNonempty(paneSweepLostReason(latest), "job_lost")}
-		} else {
+		case failedEndOf(latest) == "escalated":
+			jobState, endReason = "escalated", []string{"escalated"}
+		default:
 			endReason = []string{end.reason}
 		}
 	}
@@ -2178,6 +2190,11 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	} else if err := a.removeLane(ctx, j); err != nil {
 		a.warn("lane retained: %v", err)
 	}
+	// Before the reap is on record: a node stopped in between finishes the
+	// reap later and sends the same event id again.
+	if end.reason == paneSweepSilentReason && successor == "" {
+		s.announceSilentClose(ctx, a, latest, task, end)
+	}
 	if err := a.event(ctx, j.ID, "job.reaped", map[string]any{"pane_id": j.Pane, "reason": end.reason}); err != nil {
 		a.warn("job.reaped not recorded: %v", err)
 	} else {
@@ -2201,7 +2218,6 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	}
 	if end.reason == paneSweepSilentReason {
 		s.info("task worktree kept", "job", latest.ID, "reason", end.reason)
-		s.announceSilentClose(ctx, a, latest, task, end)
 		return
 	}
 	if end.keepWorktree {
