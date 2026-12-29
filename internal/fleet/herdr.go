@@ -382,8 +382,9 @@ func (a *App) modelProof(ctx context.Context, s Seat, l Launch, cwd, pane, brief
 const ompLandedProofWait = 15 * time.Second
 
 type processInfo struct {
-	ShellPID  int `json:"shell_pid"`
-	Processes []struct {
+	ShellPID        int `json:"shell_pid"`
+	ForegroundGroup int `json:"foreground_process_group_id"`
+	Processes       []struct {
 		PID     int      `json:"pid"`
 		Argv0   string   `json:"argv0"`
 		Argv    []string `json:"argv"`
