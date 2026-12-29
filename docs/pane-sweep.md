@@ -270,7 +270,7 @@ apply when all of these hold, each proved on the same pass:
 
 | # | Condition | If it cannot be proved |
 |---|---|---|
-| 1 | 24 h or more since the job's end time (its newest completion; a revival or reprompt restarts it) | keep, `task_bound` |
+| 1 | one hour or more since the job's end time (its newest completion; a revival or reprompt restarts it) | keep, `task_bound` |
 | 2 | the ledger holds a `job.report_published` receipt for the newest completion | keep, `task_bound` |
 | 3 | the task's state is not `reviewing`, and hk's change list for the task was read and is empty (open, merged or closed changes all count as a PR) | keep: read failed `pr_state_unknown`, otherwise `task_bound` |
 | 4 | the job has no `job.joined` record | keep, `task_bound` |
@@ -284,7 +284,7 @@ checked again with the job's events lock held through `herdr pane close`, so no
 join or re-prompt is written between that check and the close; a lock another
 writer holds keeps the pane as `job_changed`. The hk task is not changed. The owner
 lane gets the [completed-author notice](#close), which says
-`no PR recorded, completed 24h ago`. A `--keep` job, a replaced job, a
+`no PR recorded, completed 1h ago`. A `--keep` job, a replaced job, a
 reviewer, a consult, a binding moved to another job and a task with any change
 keep the rules above and below.
 
@@ -501,7 +501,7 @@ its task is still live tells the job's owner lane once, after `herdr pane close`
 succeeded: one info lane event (event id `completed-author-close-<job>-<pane>`,
 cause `completed_author_close`) naming the job, its task, the pane, the reason
 and where the last screen was saved (only the places it was). The reason names
-what was checked: `no PR recorded, completed 24h ago` for a close as a
+what was checked: `no PR recorded, completed 1h ago` for a close as a
 completed author without a PR (Candidate selection), even one made on an idle
 pane before the deadline; `no open PR matched its worktree` only when the
 open-PR match ran over the task's changes; a `--keep` pane closed at its day

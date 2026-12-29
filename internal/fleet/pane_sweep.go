@@ -44,8 +44,9 @@ const paneSweepOwnerAge = time.Hour
 const paneSweepKeepAge = 24 * time.Hour
 
 // paneSweepNoPRAge is how long after its newest completion a completed author
-// with no PR keeps its pane while its task stays open (pane_sweep_no_pr.go).
-const paneSweepNoPRAge = 24 * time.Hour
+// with no PR keeps its pane while its task stays open (pane_sweep_no_pr.go):
+// the same hour as any other ended job (operator decision 659).
+const paneSweepNoPRAge = paneSweepOwnerAge
 
 // paneSweepStaleAge is how old a job's end must be for its still-open, not
 // working pane to count as stale: the count each node reports to the hub, whose
