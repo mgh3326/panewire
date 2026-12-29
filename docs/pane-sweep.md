@@ -6,6 +6,24 @@ pane owns the close: the sweep proves the pane is still that job's own, saves
 its last screen to handoffkeep, and closes it. A pane that proves nothing is
 kept and counted by reason.
 
+## Which rule closes a pane
+
+The node's pass applies these; every close has the proofs of its own section. A
+`lead`'s pane is closed by none, except a launch that failed.
+
+| Job state | Who closes it | When |
+|---|---|---|
+| launch failed: no `job.spawned`, a cleanup record, no end | [Failed spawns](#failed-spawns) | 24 h without an event |
+| launch failed with an end; or revoked, handed off or lost before `job.spawned` with no cleanup record | [Failed spawns](#failed-spawns) | 24 h without an event |
+| live reviewer or consult: pane gone, no result past its limit, or a report left | the pass ends it ([Reviewer and consult ends](#reviewer-and-consult-ends)), then as ended | the limit plus 15 min; then an hour |
+| ended, any role but implementer and `lead` | the ordinary [close](#close) ([Candidate selection](#candidate-selection)) | an hour after the end; sooner on an idle pane |
+| implementer: task ended, or revoked, handed off or lost to a quota hand-over | the ordinary close | the same; an end read from the task waits while an open PR holds it |
+| implementer completed, task open | the ordinary close once the task names another job or the job has [no PR](#candidate-selection); a task that names nobody only needs no open PR | the same |
+| implementer live, or lost, and its task names another job | [Task taken over](#task-taken-over) | an hour without activity, on an idle pane |
+| replaced | [Replaced jobs](#replaced-jobs) | the first pass that finds it not working |
+| `--keep` implementer, reviewer or consult | the ordinary close | a day after its end |
+| implementer live, or lost, with its task open and naming it; any other live job; `job.joined`; `--keep` of another role | nobody: a lane, told by [Panes left without use](#panes-left-without-use) | never by age |
+
 ## Reviewer and consult ends
 
 Before it judges any pane, the pass ends a reviewer or consult job that never
@@ -128,17 +146,40 @@ A spawn that fails after its pane opened writes `job.cleanup_pending`, and
 usually `job.cleanup_refused`, and never `job.spawned`. Without this rule no
 pass takes such a job: its pane stays open, its hk record stays `claimed` and
 its quota lease is not released (hk 10039,
-`internal/fleet/pane_sweep_failed_spawn.go`).
+`internal/fleet/pane_sweep_failed_spawn.go`). A job revoked, handed off or lost
+before its `job.spawned` was written may hold no cleanup record at all, only
+`job.pane_opened` or `job.brief_submitting` (hk 10224).
 
-A job is a **failed spawn** when its ledger has a cleanup record after its newest
-claim, no `job.spawned` after that claim, and no terminal or reaped event after
-it. Every role counts. The pass judges it only when its newest event of any kind
-is at least 24 h old: before that the hub, a retry or a reconciliation may still
-own it. No flag or setting changes the age.
+A job is a **failed spawn** when its newest claim is followed by no
+`job.spawned` and no `job.reaped`, and by either a cleanup record, or a
+revocation, hand-off or loss. A claim with neither may still be starting. Every
+role counts. The pass judges it only when its newest event of any kind is at
+least 24 h old: before that the hub, a retry or a reconciliation may still own
+it. No flag or setting changes the age.
 
-The pane is the newest non-empty `pane_id` of the cleanup records; the label is
-theirs, else the claim's. The lists are the agent, pane and tab lists of the
-herdr session the attempt's records name, else the node's.
+The end the ledger holds decides what the pass does:
+
+| Terminal event after the claim | Pane | Job |
+|---|---|---|
+| none, or this rule's own `job.lost` | the table below | end |
+| `job.revoked`, `job.handed_off`, any other `job.lost` | the table below | no second end event and no hk end; release the lease if it is still held, then reap |
+| `job.completed` (the spawn was recorded failed but the worker ran) | the table below, only when the job's hk task is ended, or names another job that is not its ancestor, or the job has no task; otherwise keep | as the row above |
+| `job.joined`, `job.escalate` | keep | keep |
+| `job.reaped` | not judged | not judged |
+
+A later `job.revoked` or `job.handed_off` overrides an earlier join or
+escalation. A re-prompt after an end makes the job live again, and a completion
+only half written (`job.record_settled` without `job.completed`) is not judged.
+A `job.completed` with no cleanup record is not a failed spawn. A task that
+cannot be read keeps the job for the next pass (`task_read_failed`), as does a
+chain that does not resolve (`pr_state_unknown`); a task that is open and names
+this job, an ancestor or nobody keeps it as `task_bound`.
+
+The pane is the newest non-empty `pane_id` of the cleanup records, and the label
+theirs; with no cleanup record, the pane and label of the newest
+`job.pane_opened` or `job.brief_submitting`. A record with no label leaves the
+claim's. The lists are the agent, pane and tab lists of the herdr session the
+attempt's records name, else the node's.
 
 The pane is in its **own tab** when the tab list has that tab once, it carries the
 label, and it is the tab the attempt's `job.pane_opened` or
@@ -173,8 +214,16 @@ same agent name, so both rows that close need it.
   neither list, whatever else still carries the label, and does not wait another
   day for the record. A failed close writes none, so an agent or tab that carries
   the label still keeps the job: the pane may only have moved to another id.
+- A job whose ledger already holds its end writes no `job.lost` and no
+  `failed_spawn` end. An hk record still `claimed` or `spawned` is repaired to
+  the ledger's end with the ledger's own reason: `lost` with the `job.lost`
+  reason, else `job_revoked`, `job_abandoned`, `job_superseded` or
+  `job_handed_off` (never a revocation's free text), or `completed`, written
+  `spawned` first when the record is `claimed`, since hk completes only a
+  spawned record. A failed write keeps the job (`hk_write_failed`). The reap
+  records the same reason.
 - The end runs under the end lock and then the job's operation lock, with the
-  ledger re-read there and unchanged. An hk record that is `claimed` or `spawned`
+  ledger re-read there and unchanged. For a job with no end, an hk record that is `claimed` or `spawned`
   becomes `lost` with `end_reason` `failed_spawn`; no record, or a record already
   terminal, is left as it is. Then come the final `job.lost` with the same
   reason, the quota lease release and the reap. The `job.lost` names the claim's
@@ -199,7 +248,7 @@ same agent name, so both rows that close need it.
   `failed spawn kept` with why.
 
 A job with a `job.spawned` after its newest claim is judged by the other rules
-of this document.
+of this document, also when that record was written after the job's end.
 
 ## Completed job revived
 
@@ -232,12 +281,16 @@ interval may never be seen working; one that keeps the pane busy longer is.
 
 ## Candidate selection
 
-The local pass considers jobs that are not reaped whose role is `implementer`,
-`reviewer` or `consult`. A reviewer or consult is a candidate once its own job
-record ended it — a `job.revoked`, `job.completed`, `job.handed_off`, or
-`job.lost`, including a quota stop the hub hands to a replacement in a new
-pane (watch_quota_stop.go). An implementer is a candidate while it could end:
-its bound hk task is read, and the job's own record decides too.
+The local pass considers jobs that are not reaped whose pane a `job.spawned`
+names, of every role but `lead`, a job with no recorded role among them. A job
+of any role but implementer is a candidate once its own job record ended it — a
+`job.revoked`, `job.completed`, `job.handed_off`, or `job.lost`, including a
+quota stop the hub hands to a replacement in a new pane (watch_quota_stop.go) —
+and is judged by that end alone: no task, no open PR, no completed-author
+notice. While it is live it is no candidate. An implementer is a candidate while
+it could end: its bound hk task is read, and the job's own record decides too.
+A `--keep` job is swept only when its role is `implementer`, `reviewer` or
+`consult`.
 
 An implementer's task is the claim's task id, or, for a fix author whose claim
 names no task, the parent job's task from the node's job record or handoffkeep
@@ -247,7 +300,8 @@ present, `merged`/`done` and `dropped` state names decide. A task read that
 fails keeps the pane as `reason=task_read_failed`. A job's own `job.revoked`,
 `job.completed` or `job.handed_off` record is an end; a reprompted job is
 live again. A lost implementer ends only when its `job.lost` announces a quota
-hand-over — the replacement works a new pane; any other loss keeps the pane.
+hand-over — the replacement works a new pane; any other loss keeps the pane
+while its task names it (see [Task taken over](#task-taken-over)).
 
 Under decision 559 A, an implementer ends its turn after READY and after each
 findings reply. Its pane can stay idle until the next lane event delivers
@@ -459,6 +513,31 @@ forever (hk 5308).
   repeat is one event.
 - A `--keep` job keeps its own rule (hk 5295).
 
+## Task taken over
+
+A new job can take an implementer's task over without a `job.replaced`, leaving
+the older one with no end: live and idle, or with a `job.lost` that closes no
+pane (`internal/fleet/pane_sweep_taken_over.go`, hk 11681). The older job is
+over when it is not `--keep` and all of these hold on the pass:
+
+| # | Condition | If it does not hold |
+|---|---|---|
+| 1 | its hk task was read and has not ended (an ended task closes the job by the rules above) | keep: `task_read_failed` |
+| 2 | the task's `refs.job_id` is not empty, is not this job, and is not its parent or ancestor | keep; a chain that does not resolve is `pr_state_unknown` |
+| 3 | the pane's row is the job's own and `idle` or `done` | keep |
+| 4 | the pane asks no open question | keep |
+| 5 | the newest ledger event other than `job.stale_pane_told`, and the newest delivery the node's journals show for the pane, are at least an hour old | keep; journals that cannot be read, or none, keep too |
+
+No quota stop, announced or resumed, holds the pane: the other job owns the
+work. The close is the ordinary one (ownership proof, screen saved). Conditions
+1 and 2 are read again under the job's end lock, and 3 to 5 again with the
+job's events lock held through `herdr pane close`, as for a completed author
+with no PR. The job ends `lost` with `end_reason` `task_rebound`, `job.reaped`
+names the same reason, its lease is released, and its worktree is kept as a
+replaced job's is. The owner lane gets one info line, `[panewire] closed <job>
+(task taken over by <holder>) on <host>`, under the event id
+`rebound-close-<job>`. The hk task is not changed.
+
 ## Timing
 
 The local pass runs every `--task-pane-sweep-interval` (default `5m`). A
@@ -496,7 +575,7 @@ replaced job's screen is never uploaded: it stays in `<job dir>/pane-screen.txt`
 (see Replaced jobs). A completed author's screen is kept in both: hk's document
 and `<job dir>/pane-screen.txt` (hk 7498); the local copy goes with the job dir.
 
-A completed author's pane closed on its deadline, or as one with no PR, while
+A completed implementer's pane closed on its deadline, or as one with no PR, while
 its task is still live tells the job's owner lane once, after `herdr pane close`
 succeeded: one info lane event (event id `completed-author-close-<job>-<pane>`,
 cause `completed_author_close`) naming the job, its task, the pane, the reason
@@ -633,9 +712,9 @@ list of a host's panes left without use is the next section.
 
 ## Panes left without use
 
-The sweep judges only the panes it may close. A pane of another role, or of a
-job that stopped with no end event, is neither closed nor counted, and on a
-host the hub does not alarm nobody hears of a stale pane. So the node runs one
+The sweep closes what it can decide. A pane of a live job, or of a job that
+stopped with no end event while its task still names it, is neither closed nor
+counted, and on a host the hub does not alarm nobody hears of a stale pane. So the node runs one
 more step at the end of its own local pass, after the closes, on a fresh
 `herdr agent list` (`internal/fleet/pane_stale_told.go`, hk 11660). A
 hub-ordered `pane.sweep` does not run it, and neither does a local pass that
@@ -665,8 +744,9 @@ close the pane — the first of these that holds:
 
 | Reason | When |
 |---|---|
-| `role not swept` | the job's role is none of `implementer`, `reviewer`, `consult`, and the pass did not judge the pane. The role of a pane named by a `job.spawned` is read as the sweep reads it (an older `worker` or `tester` receipt is an implementer's, a `counsel` one a consult's); any other is read as recorded |
+| `role not swept` | the job's role is none of `implementer`, `reviewer`, `consult`, the job is live or `--keep`, and the pass did not judge the pane. The role of a pane named by a `job.spawned` is read as the sweep reads it (an older `worker` or `tester` receipt is an implementer's, a `counsel` one a consult's); any other is read as recorded |
 | `failed spawn` | no `job.spawned` names the pane |
+| `lost: <reason>` | an implementer whose `job.lost` closes no pane and whose task's `refs.job_id` still names it; `<reason>` is the `job.lost`'s |
 | `no end recorded` | no record ends the job for the sweep ([Candidate selection](#candidate-selection)) |
 | the pass's keep reason | for example `task_bound` or `open_pr` |
 | `not judged` | none of the above, and the pass logged no reason |
@@ -675,12 +755,13 @@ It names the job by its id and ends with what to do:
 
 | Job | What the notice says |
 |---|---|
+| reason `no end recorded` or `lost: <reason>` | finish it with `panewire done`, or give it up with `panewire jobs close --lane <owner> --job <job>` (by hand as below where `jobs close` refuses). For an implementer with a task and no `--keep` it adds that the sweep closes the pane itself when its task ends or another job takes the task |
 | no end record | finish it with `panewire done`, or close it as below |
 | it records an owner lane and is not `--keep` | close it with `panewire jobs close --lane <owner> --job <job>` |
 | no owner lane, or `--keep` | close the pane by hand on that host, because `jobs close` refuses it: `no owner lane` or `--keep` |
 
-A job with an end record is offered no `panewire done`: it is not finished
-again.
+A job with an end record is offered no `panewire done`, but for `lost: <reason>`:
+it is not finished again. No time limit closes a pane left to a lane.
 
 **Once.** The event id is `stale-pane-<job>-<unix seconds of the newest
 activity>`. After the emit succeeds, or answers that the id is a duplicate,

@@ -429,12 +429,8 @@ func TestFailedSpawnRuleLeavesOtherJobs(t *testing.T) {
 	}
 	cases := map[string]func(f *failedSpawnFixture){
 		"spawned after the claim":              event("job.spawned", map[string]any{"pane_id": "p-j", "tab_id": "t-p-j", "label": "agent-j", "role": "implementer", "task_id": "42"}),
-		"completed":                            event("job.completed", map[string]any{}),
 		"joined":                               event("job.joined", map[string]any{}),
-		"revoked":                              event("job.revoked", map[string]any{}),
-		"handed off":                           event("job.handed_off", map[string]any{}),
 		"escalated":                            event("job.escalate", map[string]any{}),
-		"lost for another reason":              event("job.lost", map[string]any{"reason": "pane_gone", "final": true}),
 		"reaped":                               event("job.reaped", map[string]any{}),
 		"reclaimed with no new cleanup record": func(f *failedSpawnFixture) { f.reclaim("j") },
 	}

@@ -61,7 +61,13 @@ func TestStalePaneAdvice_hk11668(t *testing.T) {
 			putEvent(t, f.a, "j", "job.claim", claim)
 			putEvent(t, f.a, "j", "job.spawned", map[string]any{"pane_id": "p-j", "label": "j", "keep": tc.keep})
 			if tc.ended {
-				putEvent(t, f.a, "j", "job.completed", map[string]any{})
+				// A --keep job is completed. Any other is joined: an end record
+				// the sweep does not close a pane for.
+				kind := "job.joined"
+				if tc.keep {
+					kind = "job.completed"
+				}
+				putEvent(t, f.a, "j", kind, map[string]any{})
 			}
 			f.status["p-j"], f.names["p-j"] = "idle", "j"
 			panes := f.stalePass(f.activity("j").Add(24 * time.Hour))
