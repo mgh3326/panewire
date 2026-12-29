@@ -15,14 +15,16 @@ import (
 )
 
 // The worktree of a job the sweep closed as silent is kept while its task is
-// open (docs/pane-sweep.md, "Silent jobs"). Without a record of that, a
+// open (docs/pane-sweep.md, "Silent jobs"), and so is one of a job whose
+// leftover shell's close is finished after its task opened again ("Leftover
+// shells"). Without a record of that, a
 // job-owned checkout is removed whatever its task says (sweepJobCheckout). The
 // record lies beside the jobs root, not in the job directory, which is deleted
 // at job end while the checkout stays; every removal the node's passes make
 // asks it (worktreePlan).
 
 // silentWorktreeDir is the directory under the jobs inbox root that holds one
-// directory per held worktree, with one record per silently closed job.
+// directory per held worktree, with one record per holding job.
 const silentWorktreeDir = "silent-worktrees"
 
 type silentWorktree struct {
@@ -59,7 +61,7 @@ func (a *App) holdSilentWorktree(j Job, task string) error {
 }
 
 // releaseSilentWorktree drops j's record again: the close it was written for
-// did not happen.
+// did not happen, or its recovery was refused.
 func (a *App) releaseSilentWorktree(j Job) {
 	cwd := str(j.Receipt, "cwd")
 	if cwd == "" {
@@ -70,7 +72,7 @@ func (a *App) releaseSilentWorktree(j Job) {
 	}
 }
 
-// silentWorktreeHeld reports that an open task of a silently closed job holds
+// silentWorktreeHeld reports that an open task of a holding job holds
 // cwd. A record or a task that cannot be read holds it.
 func (s *TaskPaneSweeper) silentWorktreeHeld(ctx context.Context, a *App, cwd string) bool {
 	dir := silentWorktreeHoldDir(a, cwd)
