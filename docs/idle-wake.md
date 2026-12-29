@@ -60,13 +60,23 @@ sequence orders authoritative snapshots, so a stable-revision
 subscription events may omit both values; they retain the last comparable
 snapshot markers and are accepted in stream order.
 
-Both upstream values remain reset evidence. When an authoritative snapshot
-moves either value backwards, loses a previously nonzero value, or reports two
-different states for one source state sequence, an unsettled candidate is
-cancelled because continuity is unknown. The conflicting snapshot becomes a
-baseline rather than a wake, so the next fully sequenced
-`working -> idle|done` transition can recover. A stale sequenced event is
-ignored. A candidate already durably marked settled remains retryable. A pane
+Both upstream values remain reset evidence: an authoritative snapshot that
+moves either value backwards, loses a previously nonzero value, reports two
+different states for one source state sequence, or first introduces a source
+state sequence across a status change. Continuity before such a snapshot is
+unknown, so an unsettled candidate cannot count the time already waited. When
+the snapshot still reports the pane `idle` or `done`, the window starts again:
+the same candidate (same `state_change_seq` and event ID) takes the snapshot's
+time as `changed_at` and settles one full settle time later, all of it proven in
+the new namespace. The node logs one INFO line per restarted window,
+`idle-wake window restarted after source reset`, with `pane` and
+`waited_seconds`. A later reset inside the new window restarts it again, and a
+return to work cancels it as usual. When the snapshot reports any other status,
+the candidate is cancelled as `source_namespace_reset`. The conflicting
+snapshot never creates a candidate of its own: a pane with none stays a
+baseline, so the next fully sequenced `working -> idle|done` transition can
+recover. A stale sequenced event is ignored. A candidate already durably marked
+settled is left as it is and remains retryable. A pane
 missing from a complete `agent.list` snapshot is recorded as `unknown` and its
 unsettled candidate is cancelled. Loss of the panewire SQLite journal creates
 a new namespace; an already-idle first snapshot is only a baseline and cannot
@@ -141,9 +151,12 @@ hub.
    persistence, and confirm the retry produces one event in the originally
    pinned lane and zero in the later lane.
 7. Restart only the isolated herdr server so its revision namespace changes.
-   An event already settled remains at one; an unsettled event spanning the
-   reset produces zero; the next fully observed working-to-idle transition
-   adds exactly one. Restarting the node after that must not change the count.
+   An event already settled remains at one. An unsettled event spanning the
+   reset, with the pane still reported `idle` or `done`, produces exactly one,
+   a full settle time after the first snapshot of the new namespace; with any
+   other status it produces zero. The next fully observed working-to-idle
+   transition adds exactly one. Restarting the node after that must not change
+   the count.
 8. Repeat against the parentless owner pane and require zero durable rows and
    zero receipts. Also test an unknown pane and two active-job records naming
    one pane; both must remain zero.

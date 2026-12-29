@@ -22,6 +22,7 @@ The node's pass applies these; every close has the proofs of its own section. A
 | implementer live, or lost, and its task names another job | [Task taken over](#task-taken-over) | an hour without activity, on an idle pane |
 | replaced | [Replaced jobs](#replaced-jobs) | the first pass that finds it not working |
 | `--keep` implementer, reviewer or consult | the ordinary close | a day after its end |
+| ended or replaced, not `--keep`, the ordinary close due, but its agent is gone and the pane is a bare shell | [Leftover shells](#leftover-shells) | 24 h after the end |
 | implementer live, or lost, with its task open, not `reviewing`, and naming it | [Silent jobs](#silent-jobs) | 48 h after its last activity, on an idle pane |
 | the same with its task `reviewing`, an open PR or a `job.joined`; any other live job; any other `job.joined`; `--keep` of another role | nobody: a lane, told by [Panes left without use](#panes-left-without-use) | never by age |
 
@@ -456,8 +457,74 @@ The close checks ownership on the pass's listing before saving the screen,
 then under the node's command lock on fresh listings before and after reading
 session usage. The last check immediately precedes `herdr pane close`.
 
-No row at all keeps the pane as `reason=pane_unlisted` — unless `herdr pane
-list` also lost the pane, in which case the job is reaped as `pane_gone`.
+No row at all is no proof. If `herdr pane list` also lost the pane, the job is
+reaped as `pane_gone`. A pane it still lists closes only as a
+[leftover shell](#leftover-shells), and is otherwise kept as
+`reason=pane_unlisted`.
+
+## Leftover shells
+
+When an ended job's agent exits, its pane falls back to a bare shell: no agent
+row names it, while `herdr pane list` still carries it. The shell stands in the
+job's worktree, so a tool that removes merged worktrees keeps that one as in
+use. The pass closes such a shell where it has already decided that the job's
+pane may close by the ordinary close: the job ended, and every keep and PR rule
+passed (`internal/fleet/pane_sweep_leftover_shell.go`, hk 11766). All of these
+must hold; otherwise the pane is kept as `reason=pane_unlisted`:
+
+| # | Condition |
+|---|---|
+| 1 | the job's end is at least 24 h old, by the end time the ordinary close uses (no flag or setting) |
+| 2 | no agent row has the pane id, and none has the job's label as its name |
+| 3 | the pane list has the pane exactly once; its tab is the one the newest attempt's `job.pane_opened` recorded (a ledger that records none never closes); the tab list has that tab once, with the job's label, and it holds only this pane |
+| 4 | `herdr pane process-info` was read: `foreground_process_group_id` equals `shell_pid`, both greater than 0, and the only foreground process is the shell itself, by pid |
+| 5 | two reads of 2 to 4, across the sweep's settle (2 s), give the same answer |
+
+The first read comes before the screen is saved; another follows the settle.
+The last one is made under the close's locks, after the end intent is written,
+right before `herdr pane close`. An agent row that claims the pane on any
+listing the pass holds keeps it.
+
+An implementer's shell also stays while an open PR matches its worktree
+(`open_pr`), or that cannot be read (`pr_state_unknown`), even where the ordinary
+close does not wait on the PR: a task moved to another job, a loss, a hand-off, a
+revoke. A replaced job does not wait: the PR is its successor's.
+
+Pane and tab ids are local to a herdr session, so a pane whose `job.pane_opened`
+record or spawn receipt names another session than the node reads is kept, and
+its screen is not read. A record written to the job while the pass works, such
+as a second completion, keeps the pane: the 24 h then count from the end the next
+pass reads.
+
+The close is the ordinary [one](#close): the owner epoch and the end are checked
+again under the locks, the screen is saved first (a screen that cannot be saved
+keeps the pane, and a failed close is tried again), then `herdr pane close`, the
+record, the lease release and one `job.reaped`. That record carries
+`leftover_shell: true`, and the log line `leftover_shell=true`. The job keeps the
+end it has: no second end is written, so a loss that was not final gets no final
+one. No lane is told, by the completed author's notice or the replaced job's.
+The end intent (`job.pane_sweep_end_intent`) is written before the close, and
+withdrawn when herdr refuses it, so a node stopped after the close still reaps
+the job as a leftover shell. So does a live job whose task is open again by then:
+once the pane is gone it gets its `job.reaped`, and its worktree stays. While the
+task cannot be read, the job waits. A pane
+still in the job's own tab withdraws that intent instead. Another pane under the
+same id, or an agent under the job's name, keeps the job and the intent until it
+is gone.
+
+That live job's recovery first writes a [silent close's worktree
+hold](#silent-jobs) for the reopened task, keeping the job and the intent
+(`worktree_hold_failed`) if it cannot, and removes that hold again if it refuses
+the job before the reap. It writes `job.reaped` only once hk has the end, the
+job was reassigned or the owner grant is another's; until then the job, the
+intent and the hold stay.
+
+This rule takes no shell of a `--keep` job, a `lead` or a live job, nor of a job
+whose end waits for the pane to be gone: a recorded takeover or silent close, or
+a loss that closes no pane. A failed spawn has
+[its own rule](#failed-spawns). An end read from the task, or a replaced job with no end of its
+own, is dated by the first pass that saw it, so a daemon restart starts its 24 h
+again.
 
 ## Report republish
 
@@ -903,7 +970,9 @@ branch delete. A branch checkout — a successor spec's local branch (hk 5118) �
 keeps its commits on that branch: the branch is deleted only when its tip is
 already on origin. A `-c` worktree keeps its requester's own directory name and
 stays under the rules above. The one exception to "whatever the task did" is a
-worktree a [silent close](#silent-jobs) left: it stays while that task is open.
+worktree under a [silent close](#silent-jobs)'s hold, which a
+[leftover shell](#leftover-shells) recovery writes too: it stays while that task
+is open.
 
 ## Duplicate workspaces
 
@@ -961,7 +1030,8 @@ directory; an orphan whose job directory is gone has it saved as
 beside `jobs/`. The gone job directory is not made again, and nothing deletes
 `orphan-checkouts/` on a timer. A directory that is not the owning job's own
 `<job>-checkout` is kept `task_open_kept`, and so is one a
-[silent close](#silent-jobs) left while its task is open.
+[silent close](#silent-jobs) left, or one held by the recovery of a
+[leftover shell](#leftover-shells)'s close, while its task is open.
 
 `--dry-run` reports each row as `would_remove` without changing anything. The
 answer is one JSON document of `{path, job, outcome, reason}` rows: `removed`,

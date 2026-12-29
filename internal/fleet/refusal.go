@@ -87,6 +87,11 @@ func IsSpawnRefusalCode(code string) bool {
 func findSpawnRefusal(text string, rc int) (spawnRefusal, bool) {
 	for _, row := range spawnRefusals {
 		if row.match == "" && row.rc == rc || row.match != "" && strings.Contains(text, row.match) {
+			if rc == exitTrustPrompt && strings.Contains(text, "brief typed and not taken") {
+				// The old hint's second clause says the brief was withheld.
+				advice, _, _ := strings.Cut(row.hint, ";")
+				row.hint = advice + "."
+			}
 			return row, true
 		}
 	}
@@ -179,6 +184,8 @@ var spawnRefusals = []spawnRefusal{
 	{match: "agent not in foreground", code: "foreground_missing", hint: "Inspect the failed pane with panewire find JOB, verify the selected harness binary starts on that host, then repeat the same command after cleanup succeeds."},
 	{match: "refusing broad workspace trust", code: "trust_too_broad", hint: "Pass -c with the specific worktree path; do not grant trust to a broad parent directory."},
 	{match: "malformed workspace trust store", code: "trust_store_malformed", hint: "Repair the selected harness's workspace trust store on the executing host, preserving unrelated entries, then repeat the same command."},
+	// A late trust dialog can leave a typed brief in an open pane.
+	{match: "BRIEF_SUBMISSION_UNCONFIRMED: trust_prompt", code: "submit_unconfirmed", hint: "Inspect the retained pane and the saved spawn-failure capture before retrying. Verify cleanup first."},
 	{match: "trust", code: "trust_store", hint: "Inspect the selected harness's workspace trust store on the executing host and approve only this worktree, then repeat the same command."},
 	{match: "entries; run herdr workspace list", code: "herdr_workspace_ambiguous", hint: spawnWorkspaceHint},
 	{match: "workspace", code: "workspace_unresolved", hint: spawnWorkspaceHint},

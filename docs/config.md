@@ -702,7 +702,26 @@ gates every other role.
 
 The node also examines an active job after its pane has stayed outside the
 working state for `--stall-safety-limit` (default `30m`). A foreground
-command other than the agent or shell resets that interval. Under decision
+command other than the agent or shell resets that interval. A session helper,
+such as an MCP server, is not a command: a foreground process does not count
+when it started no later than 60 seconds after the agent process of the pane
+(the earliest-started one). The start times come from one `ps` read for the
+pane's processes, bounded at 5 seconds; a start that cannot be read, or a pid
+that is gone or was reused, counts as a command. A command that never ends does
+not hide a stall for ever: once the same set of counted processes (pid and
+start time) has been there for 6h while the pane is not working, it no longer
+resets the interval, which then counts from when the set was first seen. A
+changed set or a return to work starts that time again. The stored pane status
+and the listed one agree when both are `idle` or `done`; any other difference
+leaves the pane unexamined. A job with an owner lane whose pane has been listed
+outside `working` for the stall limit or longer, and is left before an
+examination, logs one INFO `stall safety left pane unexamined` with `job`,
+`pane`, `idle_s` and `reason`: `foreground_command` (with up to four process
+names in `processes`, never a command line), `process_unreadable`,
+`state_mismatch` or `job_unreadable`. It is written once per pane, idle stretch
+and reason, and a return to work clears it. The skips this section describes as
+meant (READY or findings recorded, an owner wait, a pushed order, a terminal
+task, `background_shells`) do not log it. Under decision
 559 A, a worker ends its turn after READY and after each findings reply, so an
 idle pane after either event is normal. Those events suppress a stall while no
 new order has been first delivered to the pane after the event. A replay keeps
@@ -2950,7 +2969,7 @@ HTTP 409 warns and drops the conflicting file. Local attempt markers under
 | 70 | Configuration or trust refusal, including `POLICY_UNAVAILABLE`. |
 | 74 | Active job duplicate, including an hk `job_id_taken` claim refusal. |
 | 75 | Unreadable duplicate state (the ledger's record of a duplicate job has no state or an unreadable `job.spawned` receipt; a released job has no receipt and is reclaimed), changed artifact, or a `--parent-job` that resolves neither locally nor in hk within the bound. Also a hub request in `deadline_exceeded`: its ownership is unresolved. |
-| 76 | `BRIEF_SUBMISSION_UNCONFIRMED`: no working transition or submitted brief turn on the launch session and pane. A late Return for readable composer residue refreshes pane status after the settle re-check; if the pane became blocked during that settle, neither the late Return nor the idle retry presses Return into its dialog. Codex retries a submit key once only for composer residue; other harnesses retain one submit-key retry when submission remains unconfirmed. The pane may still run: before it waits, the node records `job.brief_sent` (the pane and the digest of `jobs/<job>/brief-delivered.md`), and once the failed spawn has finished its cleanup (a spawn holds the job's operation lock, the one `done` takes, from before its claim until it is published or its failure cleanup has recorded the attempt's end, so a fast `done` waits for the spawn's own `job.spawned`; (`job.spawn_retryable` or `job.cleanup_pending` is in the ledger, read in ledger order), a `panewire done` from that pane adopts it as the job's spawn receipt (a local `job.spawned`, so the completion, usage read and pane sweep see the pane) and repairs the claimed hk record, instead of refusing with `no_spawn_evidence`. |
+| 76 | `BRIEF_SUBMISSION_UNCONFIRMED`: no working transition or submitted brief turn on the launch session and pane. A late Codex startup dialog adds `hooks_review` or `trust_prompt` when the node cannot prove and close the pane. The node records `job.cleanup_pending` and the hub holds the request on that host. A late Return for readable composer residue refreshes pane status after the settle re-check; if the pane became blocked during that settle, neither the late Return nor the idle retry presses Return into its dialog. Codex retries a submit key once only for composer residue; other harnesses retain one submit-key retry when submission remains unconfirmed. The pane may still run: before it waits, the node records `job.brief_sent` (the pane and the digest of `jobs/<job>/brief-delivered.md`), and once the failed spawn has finished its cleanup (a spawn holds the job's operation lock, the one `done` takes, from before its claim until it is published or its failure cleanup has recorded the attempt's end, so a fast `done` waits for the spawn's own `job.spawned`; (`job.spawn_retryable` or `job.cleanup_pending` is in the ledger, read in ledger order), a `panewire done` from that pane adopts it as the job's spawn receipt (a local `job.spawned`, so the completion, usage read and pane sweep see the pane) and repairs the claimed hk record, instead of refusing with `no_spawn_evidence`. |
 | 77 | `NO_ROLE_CANDIDATE` or seat, grade, family, or E6 refusal; quota gate exit 5 is remapped here. `role_restricted:` preserves the gate reason and names the rule that refused. 역할 제한 이유가 표시되면 그 사유가 가리키는 역할 또는 프로필을 선택하세요. |
 | 78 | `preflight`: at least one checked remote host failed a check; the reasons are on stdout and in the error. |
 | 79 | Mock isolation refusal. |
@@ -2963,16 +2982,20 @@ HTTP 409 warns and drops the conflicting file. Local attempt markers under
 | 87 | `QUOTA_EXHAUSTED`: every eligible account is measured exhausted and the role escalates to the parent lane. |
 | 88 | `AUTH_UNAVAILABLE`: no usable current account binding on eligible hosts. |
 | 89 | `QUOTA_UNKNOWN`: quota remains unknown after one bounded account refresh. |
-| 90 | `WORKSPACE_TRUST_REQUIRED`: Codex is waiting at its directory trust prompt; initial brief is withheld. Or `HOOKS_REVIEW_REQUIRED`: Codex is waiting at its "Hooks need review" screen; initial brief is withheld. |
+| 90 | `WORKSPACE_TRUST_REQUIRED` (directory trust) or `HOOKS_REVIEW_REQUIRED` (hooks review). Before typing, panewire withholds the brief. After typing, it reports that Codex never took the brief only once the guarded close succeeds. Once claimed, the job stays on its host. The hub can retry an eligible harness there. |
 | 91 | `spawn status`: the hub request is `parked` (no host can take it now); the request stays queued on the hub. |
 | 124 | A time-bounded CLI call reached its context deadline. |
 | 255 | SSH could not reach a remote host (repository check, clone or spawn leg). Never returned for a `via = "hub"` host. |
 
-`HOOKS_REVIEW_REQUIRED` shares status 90 with the trust prompt: both mean Codex is
-waiting for the host owner at a first-run screen and the brief was withheld. Codex shows
-"Hooks need review" at launch when hooks are new or changed. panewire fails at the first
-read of the screen instead of waiting for the footer deadline (rc 70, `Codex model/effort
-footer not proven`). It never accepts, dismisses or answers the screen. Fix: the host
+`HOOKS_REVIEW_REQUIRED` shares status 90 with the trust prompt. Codex shows
+"Hooks need review" when hooks are new or changed. At launch panewire refuses
+on the first read, including the last check before typing. If the dialog appears
+after typing, panewire sends no further keys. It checks that the choices and key
+hint end the screen and that the brief appears neither in the composer nor as a
+submitted turn. Across the cleanup settle, the same screen must remain on a
+single matching pane (label, harness and working directory) with no session ID
+and no work in progress. Only a successful close makes the attempt retryable.
+Fix: the host
 owner reviews the hooks in Codex on the executing host (the executing `CODEX_HOME`), then
 repeats the same spawn. The hub records the refusal as `spawn_failed:hooks_review`.
 

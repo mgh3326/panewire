@@ -271,6 +271,11 @@ func TestJobDirDisposeEveryWaivableReason(t *testing.T) {
 			r.write("lead notes", "notes.md", []byte("scratch\n"))
 			r.age("lead notes")
 		}},
+		{reason: "work-files", name: "j1", waived: []string{"work-files"}, seed: func(r *ttlRig) {
+			r.seedJob("j1")
+			r.write("j1", "model.glb", []byte("x"))
+			r.age("j1")
+		}},
 	}
 	var covered []string
 	for _, c := range cases {
@@ -311,12 +316,12 @@ func TestJobDirDisposeEveryWaivableReason(t *testing.T) {
 
 // The waivable set is the closed list of the contract (hk 10916).
 func TestJobDirDisposeWaivableSetIsClosed(t *testing.T) {
-	want := []string{"evidence-unconfirmed", "evidence-unclassified", "report-unconfirmed", "report-sha-mismatch", "result-unconfirmed", "report-path-unreadable", "not-a-job", "hk-missing", "pane-unknown", "pane-session-unknown", "events-unreadable", "submission-unreadable", "submission-mismatch", "invalid-id"}
+	want := []string{"evidence-unconfirmed", "evidence-unclassified", "report-unconfirmed", "report-sha-mismatch", "result-unconfirmed", "report-path-unreadable", "not-a-job", "hk-missing", "pane-unknown", "pane-session-unknown", "events-unreadable", "submission-unreadable", "submission-mismatch", "invalid-id", "work-files"}
 	if !slices.Equal(jobDirWaivable, want) {
 		t.Fatalf("jobDirWaivable = %v, want %v", jobDirWaivable, want)
 	}
 	// A reason outside the set is not passed over, whoever asks.
-	for _, reason := range []string{"a-reason-added-later", "pane-live", "too-young", "hk-unreadable", "hk-not-terminal", "holds-git", ""} {
+	for _, reason := range []string{"a-reason-added-later", "pane-live", "too-young", "hk-unreadable", "hk-not-terminal", "work-copy", "holds-git", ""} {
 		d := &jobDirDisposal{waive: []string{reason}}
 		if d.passesOver(reason) {
 			t.Errorf("a disposal passes over %q", reason)

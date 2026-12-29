@@ -38,6 +38,9 @@ func newStallSafetyState(store *Store) (*stallSafetyState, error) {
 	if err := ensureStallAccountLookTable(store.db); err != nil {
 		return nil, err
 	}
+	if err := ensureStallIdleTable(store.db); err != nil {
+		return nil, err
+	}
 	return &stallSafetyState{store: store}, nil
 }
 
@@ -175,14 +178,18 @@ func (s *stallSafetyState) observeFrom(ctx context.Context, job, pane, attempt s
 
 // markWorking ends the pane's episodes on a confirmed working event, so the
 // next idle stretch starts a new episode. It also drops the account look: a
-// look that outlived a brief working spell would hide the new episode's notice.
+// look that outlived a brief working spell would hide the new episode's notice,
+// and the idle stretch's row, whose command ages and logged reasons are over.
 func (s *stallSafetyState) markWorking(ctx context.Context, pane string) error {
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	if _, err := s.store.db.ExecContext(ctx, `DELETE FROM stall_safety_episodes WHERE pane=?`, pane); err != nil {
 		return err
 	}
-	_, err := s.store.db.ExecContext(ctx, `DELETE FROM stall_account_looks WHERE pane=?`, pane)
+	if _, err := s.store.db.ExecContext(ctx, `DELETE FROM stall_account_looks WHERE pane=?`, pane); err != nil {
+		return err
+	}
+	_, err := s.store.db.ExecContext(ctx, `DELETE FROM stall_safety_idle WHERE pane=?`, pane)
 	return err
 }
 
@@ -193,7 +200,7 @@ func (s *stallSafetyState) retainPanes(ctx context.Context, agents []HerdrAgentS
 	}
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
-	rows, err := s.store.db.QueryContext(ctx, `SELECT DISTINCT pane FROM stall_safety_episodes`)
+	rows, err := s.store.db.QueryContext(ctx, `SELECT pane FROM stall_safety_episodes UNION SELECT pane FROM stall_safety_idle`)
 	if err != nil {
 		return err
 	}
@@ -215,6 +222,9 @@ func (s *stallSafetyState) retainPanes(ctx context.Context, agents []HerdrAgentS
 	}
 	for _, pane := range missing {
 		if _, err := s.store.db.ExecContext(ctx, `DELETE FROM stall_safety_episodes WHERE pane=?`, pane); err != nil {
+			return err
+		}
+		if _, err := s.store.db.ExecContext(ctx, `DELETE FROM stall_safety_idle WHERE pane=?`, pane); err != nil {
 			return err
 		}
 	}

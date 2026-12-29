@@ -180,6 +180,7 @@ directory is kept. Any read error or doubt keeps it.
 | (c) | In the herdr session the receipt recorded, `herdr pane list` (the full inventory, plain shells included) names no pane with the job's recorded pane id or label, and neither does `herdr agent list`. The agent list alone never proves a pane gone: a shell pane whose agent exited is only in the pane list. A job that recorded neither a pane nor a label, a receipt that names no `herdr_session` (one from before it was recorded), or a list that cannot be read keeps it. A pane list answer that carries an error (an `error` member or `"ok":false`), or any row that is not an object with a pane id (`null`, `{}`), cannot be read. Only the pane list is read that strictly; the agent list still vetoes. The agent list is decoded leniently: an `error` member is ignored, and any decoded agent with the job's pane id or label keeps the directory (`pane-live`), even beside an `error` member. `"agents": null`, a `null` row and a `{}` row read as no agent. An agent answer with no `agents` key, or malformed JSON, cannot be decoded and keeps the directory (`pane-unreadable`). A hub-side dir skips this check: the job never ran here, so no pane of it can be in this host's herdr. | `pane-live`, `pane-unknown`, `pane-session-unknown`, `pane-unreadable` |
 | (b) | The hk job record is `completed` or `lost` — `failed` or `refused` too for a hub-side dir. `escalated` and every live state keep it. A hub-side dir hk holds no record for goes once it is past the TTL (condition (d) already ran): the placement never became a claimed job. | `hk-not-terminal`, `hk-missing`, `hk-unreadable` |
 | (e) | hk confirms every artifact in the directory (below). | `report-…`, `result-unconfirmed`, `hk-unreadable`, `evidence-unconfirmed`, `evidence-unclassified` |
+| (f) | The directory holds no git work copy and no work file ([below](#work-copies-and-work-files-hk-11784)). | `work-copy`, `work-files` |
 
 hk confirms an artifact when:
 
@@ -223,6 +224,32 @@ hk confirms an artifact when:
   `final-build` class — a jobs root the policy's `herdr-inbox/jobs` root
   does not match, such as `/srv/jobs` — keeps the directory
   (`evidence-unclassified`), since its mirror requirement is unknown.
+
+### Work copies and work files (hk 11784)
+
+A finished job's directory that holds one of these is kept, whatever hk
+confirms of it (operator decision 662):
+
+- **a git work copy** (`work-copy`): an entry named `.git` (in any letter
+  case), a directory or a regular file, anywhere in the directory, its top
+  level included;
+- **a work file** (`work-files`): a regular file anywhere in the directory,
+  `evidence/` and `final/` included, whose name ends, in any letter case, in
+  `.fbx`, `.blend`, `.glb`, `.zip`, `.patch` or `.diff`. That hk confirms
+  such a file under `evidence/` does not change this.
+
+A directory that holds both is named `work-copy`. A symlink is never followed
+and does not count by its name.
+
+One exception: in a directory whose job id starts with `mwr-`, a top-level
+regular file named exactly `abandoned-worktree.patch` does not count. A tool
+writes it and it can be rebuilt.
+
+This is the last condition: a directory an earlier one keeps is kept for that
+reason, and its reports and results are still uploaded. It holds wherever the
+gate decides — the node's pass, the at-end attempt, the CLI, the dry run and
+the locked re-check before a delete. The lane that owns a `work-files`
+directory can [dispose of it](#disposing-of-a-folder-the-gate-cannot-confirm-hk-10916).
 
 ### Leftovers without `events/`
 
@@ -305,6 +332,8 @@ the causes:
   (above) and nothing else publishes: `report-unconfirmed` or
   `result-unconfirmed`.
 
+- A git work copy or a work file (condition (f)): `work-copy` or
+  `work-files`.
 - A receipt that records a label but no `herdr_session` (one from before the
   session was recorded): `pane-session-unknown`.
 - A receipt that records neither a pane nor a label: `pane-unknown`.
@@ -328,8 +357,8 @@ from `pass` in `internal/fleet/pane_sweep.go`). The attempt is `ExpireEnded`,
 the TTL pass's own `decide` and `expire`, with two differences:
 
 - **no age wait**: the job ended just now, so (d) is skipped;
-- **two more gates**, after the artifacts check: the job's own ledger holds
-  `job.reaped` (`not-reaped`), and the relay owes the hub no row of the job
+- **two more gates**, after the artifacts check and before (f): the job's own
+  ledger holds `job.reaped` (`not-reaped`), and the relay owes the hub no row of the job
   (`relay-owed`, `relay-unknown` without a reader, `relay-unreadable` on an
   outbox error). The node's reader (`jobRelayOwed`, `node_pane_sweep.go`)
   walks the relay scan and asks the outbox for each row's state, with the key
@@ -481,12 +510,14 @@ Waivable, and nothing else is:
 | `pane-session-unknown` | the receipt names a pane and no session; if this host's session lists that pane id or label, the answer is `pane-live` |
 | `events-unreadable`, `submission-unreadable`, `submission-mismatch` | the job's ledger or submission cannot be read or names another job |
 | `invalid-id` | the name is no job id (only a plain directory directly under the root, never a dot name) |
+| `work-files` | nothing in hk: the folder holds a work file, which keeps it ([condition (f)](#work-copies-and-work-files-hk-11784)) |
 
 Never waived, among them: `too-young`, `protected`, `watcher-active`,
 `pane-live`, `pane-unreadable`, `hk-not-terminal`, `hk-unreadable`,
 `hub-close-open`, `failure-refresh-pending`, `credit-publication-pending`,
 `relay-owed`, `spawn-pending`, `spawn-status-unreadable`, `symlink`, `outside-root`,
-`unreadable`, `tombstone`, `locked`, `lock-unavailable`. The waivable set is
+`unreadable`, `tombstone`, `locked`, `lock-unavailable`, and `work-copy`, which
+the command answers as `holds-git`. The waivable set is
 closed: a reason added to the gate later refuses the folder until it is added
 to the set.
 
@@ -523,7 +554,7 @@ record as `hk-missing`. A `submission.json` that is there but cannot be read
 of.
 
 For a name that is no job id there is no hk or herdr lookup: age, inventory,
-`keep`, the watcher and the command's own refusals apply.
+`keep`, the watcher, condition (f) and the command's own refusals apply.
 
 `relay-owed` is read from the node's outbox, which this command does not open,
 as `panewire reap` does not. With the default relay window (24 h) no folder
