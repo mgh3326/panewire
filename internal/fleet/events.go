@@ -27,6 +27,9 @@ type Event struct {
 	// ResultID is the flat result_id a `panewire emit` job.* record stores at
 	// top level; envelope events carry it inside Payload instead.
 	ResultID string `json:"result_id"`
+	// ReportPath is the flat report_path of a job.* record with no payload, such
+	// as the copy `panewire emit` files for the relay.
+	ReportPath string `json:"report_path"`
 	// Outcome is the flat outcome a `panewire job close` record carries
 	// (completed, abandoned or superseded); other events leave it empty.
 	Outcome string `json:"outcome"`
