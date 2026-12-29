@@ -20,7 +20,7 @@ const FailedSpawnUnconfirmed = "pane identity or status is unconfirmed"
 // when the pane identity still matches. A confirmed session must still match.
 // Before a Codex brief is sent, an unconfirmed session can use pane identity.
 func (a *App) closeFailedSpawn(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession, briefMayHaveBeenSent, readinessTimedOut bool) error {
-	err := a.closeFailedSpawnPane(ctx, s, pane, kind, expected, briefMayHaveBeenSent, readinessTimedOut)
+	err := a.closeFailedSpawnPane(ctx, s, pane, kind, expected, briefMayHaveBeenSent, readinessTimedOut, "")
 	if err == nil && s.registeredLane != nil {
 		// The pane is closed, so its lane row routes to nothing. A failure
 		// leaves the row for the hub's release of rows whose panes are gone.
@@ -237,17 +237,34 @@ func keepPaneNotice(err error, pane string) error {
 	return fmt.Errorf("%w%s", err, note)
 }
 
-func (a *App) closeFailedSpawnPane(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession, briefMayHaveBeenSent, readinessTimedOut bool) error {
+// A typed brief normally rules out identity-only cleanup. For a late Codex
+// startup dialog the failure capture must still match the confirmation poll,
+// and the same dialog must survive the guarded close's settle without a session.
+func (a *App) closeFailedSpawnPane(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession, briefMayHaveBeenSent, readinessTimedOut bool, startupScreen string) error {
+	startup := startupScreen != ""
+	if startup && (kind != "codex" || expected.ID != "unknown") {
+		return fail(exitStateConflict, "Codex startup pane already has a session")
+	}
 	allowUnknown := kind == "codex" && !briefMayHaveBeenSent && (readinessTimedOut || expected.ID == "unknown")
+	read := func() (Agent, error) {
+		row, err := a.failedSpawnPane(ctx, s, pane, kind, expected, briefMayHaveBeenSent && !startup, allowUnknown)
+		if err != nil {
+			return Agent{}, err
+		}
+		if startup && (row.Status == "working" || row.SessionID() != "") {
+			return Agent{}, fail(exitStateConflict, "Codex startup pane is working or has a session")
+		}
+		return row, nil
+	}
 	for {
-		first, err := a.failedSpawnPane(ctx, s, pane, kind, expected, briefMayHaveBeenSent, allowUnknown)
+		first, err := read()
 		if err != nil {
 			return err
 		}
 		if err = a.Sleep(ctx, FailedSpawnCloseSettle); err != nil {
 			return err
 		}
-		second, err := a.failedSpawnPane(ctx, s, pane, kind, expected, briefMayHaveBeenSent, allowUnknown)
+		second, err := read()
 		if err != nil {
 			return err
 		}
@@ -257,6 +274,15 @@ func (a *App) closeFailedSpawnPane(ctx context.Context, s Spawn, pane, kind stri
 		firstSession := FindHarnessSession([]Agent{first}, pane, kind)
 		secondSession := FindHarnessSession([]Agent{second}, pane, kind)
 		if firstSession == secondSession {
+			if startup {
+				current, err := a.visible(ctx, pane)
+				if err != nil {
+					return err
+				}
+				if current != startupScreen {
+					break
+				}
+			}
 			return a.must(ctx, "herdr", "pane", "close", pane)
 		}
 		if !allowUnknown || expected.ID != "unknown" || firstSession.ID != "unknown" || secondSession.ID == "unknown" {

@@ -74,6 +74,7 @@ var jobDirWaivable = []string{
 	"submission-unreadable",
 	"submission-mismatch",
 	"invalid-id",
+	"work-files",
 }
 
 // jobDirDisposal is one disposal judgement of the gate: the reasons it may pass
@@ -323,10 +324,12 @@ func (d *jobDirDisposer) judge(ctx context.Context, root, name string, listed ma
 		row.owner = owners[max(other, 0)]
 	}
 	switch {
+	// work-copy is the gate's last condition, so such a folder passed every
+	// other one and is refused like any folder that holds git.
+	case v.reason == "work-copy", v.remove && jobDirHoldsGit(v.shape.paths):
+		return refuse("holds-git")
 	case !v.remove:
 		return refuse(v.reason)
-	case jobDirHoldsGit(v.shape.paths):
-		return refuse("holds-git")
 	}
 	if reason := jobDirLockRefusal(dir); reason != "" {
 		return refuse(reason)
