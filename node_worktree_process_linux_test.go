@@ -134,3 +134,69 @@ func TestNodeWorktreeProcessDeletedOutsideHardlink(t *testing.T) {
 		t.Fatalf("deleted file outside the worktree matched: matches=%t err=%v", matches, err)
 	}
 }
+
+func TestNodeWorktreeProcessUserManager(t *testing.T) {
+	const (
+		status  = "Uid:\t0\t42\t0\t0\n"
+		parent  = "PPid:\t1\n"
+		scope   = "/user.slice/user-42.slice/user@42.service/init.scope"
+		unified = "0::" + scope + "\n"
+	)
+	fixture := func(comm, ppid, cgroup string) nodeProcFixture {
+		proc := nodeProcFixture{deny: "2/cwd", MapFS: fstest.MapFS{
+			"2/status": {Data: []byte(status + ppid)},
+			"2/comm":   {Data: []byte(comm + "\n")},
+			"2/cwd":    {Mode: fs.ModeSymlink, Data: []byte("/")},
+			"2/exe":    {Mode: fs.ModeSymlink, Data: []byte("/bin/systemd")},
+			"2/fd/3":   {Mode: fs.ModeSymlink, Data: []byte("/dev/null")},
+		}}
+		if cgroup != "" {
+			proc.MapFS["2/cgroup"] = &fstest.MapFile{Data: []byte(cgroup)}
+		}
+		return proc
+	}
+	for _, tc := range []struct {
+		name, comm, ppid, cgroup string
+		complete                 bool
+	}{
+		{"user manager", "systemd", parent, unified, true},
+		{"v1", "systemd", parent, "5:cpu:/other\n3:name=systemd:" + scope + "\n1:memory:/other\n", true},
+		{"other name", "other", parent, unified, false},
+		{"other parent", "systemd", "PPid:\t11\n", unified, false},
+		{"missing parent", "systemd", "", unified, false},
+		{"application", "systemd", parent, "0::/user@42.service/app.slice/x.service\n", false},
+		{"other uid", "systemd", parent, "0::/user@43.service/init.scope\n", false},
+		{"system scope", "systemd", parent, "0::/init.scope\n", false},
+		{"unreadable cgroup", "systemd", parent, "", false},
+		{"missing path field", "systemd", parent, scope, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := fixture(tc.comm, tc.ppid, tc.cgroup)
+			use, complete := nodeScanProcWorktree(t.Context(), proc, 42, "/tree")
+			if use || complete != tc.complete {
+				t.Fatalf("got (%t, %t), want (false, %t)", use, complete, tc.complete)
+			}
+		})
+	}
+	for _, link := range []string{"2/cwd", "2/exe", "2/fd/3"} {
+		t.Run(link, func(t *testing.T) {
+			proc := fixture("systemd", parent, unified)
+			if link == "2/cwd" {
+				proc.deny = "2/exe"
+			}
+			proc.MapFS[link].Data = []byte("/tree/file")
+			use, complete := nodeScanProcWorktree(t.Context(), proc, 42, "/tree")
+			if !use || !complete {
+				t.Fatalf("got (%t, %t), want (true, true)", use, complete)
+			}
+		})
+	}
+	t.Run("missing executable despite denial", func(t *testing.T) {
+		proc := fixture("systemd", parent, unified)
+		delete(proc.MapFS, "2/exe")
+		use, complete := nodeScanProcWorktree(t.Context(), proc, 42, "/tree")
+		if use || complete {
+			t.Fatalf("got (%t, %t), want (false, false)", use, complete)
+		}
+	})
+}
