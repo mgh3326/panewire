@@ -78,6 +78,11 @@ const (
 	nodeRemovePaneScanFailed    = "pane-scan-failed"
 	nodeRemoveUnmerged          = "unmerged-or-unpushed"
 	nodeRemoveOutsideWorkRoot   = "outside-work-root"
+	// The next four are answered only to a request with untouched_s.
+	nodeRemoveTooRecent             = "too-recent"
+	nodeRemoveTouchedUnknown        = "touched-unknown"
+	nodeRemoveProcessInUse          = "process-in-use"
+	nodeRemoveProcessScanIncomplete = nodeEvidenceProcessScanIncomplete
 
 	nodeQuotaRefreshed = "refreshed"
 )
@@ -113,6 +118,9 @@ type nodeWorktreeRemoveArgs struct {
 	Base        string   `json:"base"`
 	Regenerable []string `json:"regenerable"`
 	Disposable  []string `json:"disposable,omitempty"`
+	// A nil Expendable was not sent; an empty one was.
+	Expendable []string `json:"expendable,omitempty"`
+	UntouchedS *int64   `json:"untouched_s,omitempty"`
 }
 
 type nodeQuotaRefreshArgs struct {
@@ -141,7 +149,12 @@ type nodeWorktreeRemoveResult struct {
 	Files       []string      `json:"files,omitempty"`
 	Disposable  []string      `json:"disposable,omitempty"`
 	RetryAfterS int           `json:"retry_after_s,omitempty"`
-	hold        *nodeWorktreeHold
+	// The totals and changed answer only a request with expendable; an empty
+	// changed list is still sent.
+	FilesTotal   *int     `json:"files_total,omitempty"`
+	Changed      []string `json:"changed,omitzero"`
+	ChangedTotal *int     `json:"changed_total,omitempty"`
+	hold         *nodeWorktreeHold
 }
 
 type nodeQuotaRefreshResult struct {
@@ -633,21 +646,7 @@ func nodeWorktreeRemovalCleanliness(ctx context.Context, git relayCommandRunner,
 			return false, nil, nil
 		}
 		name := strings.TrimPrefix(entry, "?? ")
-		if strings.Contains(name, "/") {
-			return false, nil, nil
-		}
-		matched := false
-		for _, d := range disposable {
-			if name == d {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false, nil, nil
-		}
-		fi, err := os.Lstat(filepath.Join(dir, name))
-		if err != nil || fi.IsDir() {
+		if !nodeDisposableFile(dir, name, disposable) {
 			return false, nil, nil
 		}
 		disposableFound = append(disposableFound, name)
@@ -1967,6 +1966,9 @@ func nodeDiscardPreparedWorktree(git relayCommandRunner, clone, dir string) {
 
 func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktreeRemoveArgs) (any, string) {
 	git := client.nodeGitRunner()
+	if args.UntouchedS != nil {
+		git = nodeGitWithoutOptionalLocks(git)
+	}
 	if ok, err := nodeGitVersionOK(ctx, git); err != nil {
 		return nodeWorktreeRemoveResult{Outcome: nodeOutcomeGitFailed}, ""
 	} else if !ok {
@@ -2040,15 +2042,20 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 		return nodeWorktreeRemoveResult{Outcome: nodeRemoveNotDetached}, ""
 	case !args.Detached && entry.Branch == "":
 		return nodeWorktreeRemoveResult{Outcome: nodeRemoveDetached}, ""
-	case args.Detached && (!nodeSamePath(filepath.Dir(worktree.Path), workRoot) || !nodeReviewerDirPattern.MatchString(filepath.Base(worktree.Path))):
+	case args.Detached && args.UntouchedS == nil && (!nodeSamePath(filepath.Dir(worktree.Path), workRoot) || !nodeReviewerDirPattern.MatchString(filepath.Base(worktree.Path))):
 		return nodeWorktreeRemoveResult{Outcome: nodeRemoveOutsideWorkRoot}, ""
 	}
-	clean, toDelete, err := nodeWorktreeRemovalCleanliness(ctx, git, worktree.Path, args.Disposable)
+	if args.UntouchedS != nil {
+		if outcome := client.nodeWorktreeUntouchedRefusal(ctx, git, workRoot, worktree.Path, *args.UntouchedS); outcome != "" {
+			return nodeWorktreeRemoveResult{Outcome: outcome}, ""
+		}
+	}
+	first, err := nodeWorktreeCheckClean(ctx, git, worktree.Path, args)
 	if err != nil {
 		return nodeWorktreeRemoveResult{Outcome: nodeRemoveStatusCheckFailed}, ""
 	}
-	if !clean {
-		return nodeWorktreeRemoveResult{Outcome: nodeOutcomeDirty}, ""
+	if !first.clean {
+		return nodeWorktreeDirtyResult(args, first.unexpected), ""
 	}
 	if !args.Detached {
 		// origin/* refs are a cache: refresh them before they prove "merged" or
@@ -2075,7 +2082,7 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 	if inUse {
 		return nodeWorktreeRemoveResult{Outcome: nodeRemovePaneInUse}, ""
 	}
-	return client.nodeWorktreeRemoveGuarded(ctx, git, workRoot, worktree, entry.Branch, args, toDelete), ""
+	return client.nodeWorktreeRemoveGuarded(ctx, git, workRoot, worktree, entry.Branch, args, first), ""
 }
 
 // nodePaneInUse reports whether any live pane — agent or plain shell — sits
