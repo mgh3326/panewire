@@ -137,6 +137,9 @@ type stallSafetyManager struct {
 	gitRead          func(context.Context, string, ...string) ([]byte, error)
 	pushedGitTimeout time.Duration
 	pushedLogged     map[string]time.Time
+	// foreground holds, per pane, the commands the last busy read counted
+	// (guarded by confirmMu; job_inactivity_unexamined.go).
+	foreground map[string][]fleet.StallCommand
 	// relayNotice reads the pane's newest relay delivery for the blocked-notice
 	// rule (job_inactivity_blocked_notice.go).
 	relayNotice func(context.Context, HubActiveJob, string) (stallRelayNotice, error)
@@ -281,7 +284,9 @@ func newStallSafetyManager(q *quotaStopManager, _ *idleWakeManager, limit time.D
 	}
 	m.busy = func(ctx context.Context, job HubActiveJob, agent HerdrAgentState) (bool, error) {
 		a := &fleet.App{Runner: fleet.ExecRunner{Timeout: 5 * time.Second}, HerdrSession: q.session(job.JobID, agent.PaneID)}
-		return a.StallForegroundBusy(ctx, agent.PaneID, agent.Harness)
+		commands, err := a.StallForegroundCommands(ctx, agent.PaneID, agent.Harness)
+		m.setForeground(agent.PaneID, commands)
+		return len(commands) > 0, err
 	}
 	m.read = q.read
 	m.explain = func(ctx context.Context, pane string) (string, error) {
@@ -555,6 +560,9 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 			if err := m.state.clearAccountLook(ctx, agent.PaneID); err != nil {
 				return err
 			}
+			if err := m.state.clearIdle(ctx, agent.PaneID); err != nil {
+				return err
+			}
 		}
 		job, ok, err := m.lookup(ctx, agent.PaneID)
 		activeJob := ok
@@ -566,6 +574,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 			if ctx.Err() == nil {
 				m.logger.Warn("quota-stop job scan failed", "pane", agent.PaneID, "error", err)
 			}
+			m.noteUnexamined(ctx, agent.PaneID, stallReasonJobUnreadable, nil, now, nil)
 			continue
 		}
 		if !ok {
@@ -576,6 +585,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 				continue
 			}
 			if completed, found, err := m.completedJob(ctx, agent.PaneID); err != nil {
+				m.noteUnexamined(ctx, agent.PaneID, stallReasonJobUnreadable, nil, now, nil)
 				continue
 			} else if found {
 				_, newOrder, orderAt, err := m.completedTurnOrder(ctx, completed, agent.PaneID)
@@ -593,6 +603,11 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 					} else if shown {
 						accountFound = append(accountFound, found)
 					}
+				} else if err != nil && completed.OwnerLane != "" {
+					if err := m.state.noteIdle(ctx, agent.PaneID, completed.JobID, now); err != nil {
+						return err
+					}
+					m.noteUnexamined(ctx, agent.PaneID, stallReasonJobUnreadable, nil, now, nil)
 				}
 			}
 			if ok {
@@ -611,6 +626,11 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		}
 		if !ok || job.OwnerLane == "" {
 			continue
+		}
+		if agent.Status != "working" && agent.Status != "unknown" {
+			if err := m.state.noteIdle(ctx, agent.PaneID, job.JobID, now); err != nil {
+				return err
+			}
 		}
 		// The account look comes before the skips below (READY recorded, an owner
 		// wait, a pushed order, a terminal task): a pane at the account choice
@@ -636,12 +656,14 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 			}
 			continue
 		}
-		attempt, _, err := m.signalled(ctx, job)
+		attempt, signalled, err := m.signalled(ctx, job)
 		if err != nil {
+			m.noteUnexamined(ctx, agent.PaneID, stallReasonJobUnreadable, nil, now, nil)
 			continue
 		}
 		escalated, err := m.escalated(ctx, job)
 		if err != nil {
+			m.noteUnexamined(ctx, agent.PaneID, stallReasonJobUnreadable, nil, now, nil)
 			continue
 		}
 		if escalated {
@@ -652,6 +674,7 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		}
 		completionFound, newOrder, orderAt, err := m.completedTurnOrder(ctx, job, agent.PaneID)
 		if err != nil {
+			m.noteUnexamined(ctx, agent.PaneID, stallReasonJobUnreadable, nil, now, nil)
 			continue
 		}
 		if !completionFound {
@@ -672,13 +695,43 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 			}
 			continue
 		}
+		// meant reports that a later rule leaves this pane alone on purpose: a
+		// recorded READY or ESC, a wait on the owner lane, or an order its author
+		// already handled. Such a skip logs nothing.
+		meant := func() bool {
+			if signalled && !completionFound {
+				return true
+			}
+			if asked, err := m.askedOwner(ctx, job, agent.PaneID); err == nil && asked {
+				return true
+			}
+			return handledOrderEligible && now.Before(orderAt.Add(stallPushedOrderLimit)) && m.handledOrderReason(ctx, job, agent, orderAt) != ""
+		}
 		seq, status, err := m.sequence(ctx, agent.PaneID)
-		if err != nil || seq <= 0 || status != agent.Status {
+		if err != nil || seq <= 0 || !stallStatusesAgree(status, agent.Status) {
+			m.noteUnexamined(ctx, agent.PaneID, stallReasonStateMismatch, nil, now, meant)
 			continue
 		}
 		busy, err := m.busy(ctx, job, agent)
+		commands := m.takeForeground(agent.PaneID)
 		if err != nil {
+			m.noteUnexamined(ctx, agent.PaneID, stallReasonProcessUnreadable, nil, now, meant)
 			continue
+		}
+		var heldSince time.Time
+		switch {
+		case !busy:
+			err = m.state.dropCommands(ctx, agent.PaneID)
+		case len(commands) > 0:
+			busy, heldSince, err = m.state.holdCommands(ctx, agent.PaneID, commands, now)
+		}
+		if err != nil {
+			return err
+		}
+		if !heldSince.IsZero() {
+			if err := m.state.backdateEpisode(ctx, job.JobID, agent.PaneID, attempt, seq, heldSince); err != nil {
+				return err
+			}
 		}
 		startAt := now
 		if completionFound && newOrder {
@@ -688,11 +741,17 @@ func (m *stallSafetyManager) scan(ctx context.Context, agents []HerdrAgentState,
 		if err != nil {
 			return err
 		}
+		if busy {
+			m.noteUnexamined(ctx, agent.PaneID, stallReasonForegroundCommand, commands, now, meant)
+		}
 		if !due {
 			continue
 		}
 		if completedNewOrder {
 			terminal, deferred := m.completedTask(ctx, job, now, orderAt, true)
+			if deferred && m.completedTaskReadFailed(job.JobID) {
+				m.noteUnexamined(ctx, agent.PaneID, stallReasonJobUnreadable, nil, now, nil)
+			}
 			if terminal || deferred {
 				continue
 			}
@@ -786,6 +845,14 @@ func (m *stallSafetyManager) completedTaskReadExpired(jobID string, orderAt, now
 	entry, ok := m.completedTasks[jobID]
 	return ok && entry.failed && entry.orderAt.Equal(orderAt) &&
 		!entry.failureSince.IsZero() && !now.Before(entry.failureSince.Add(stallSafetyTaskReadGrace))
+}
+
+// completedTaskReadFailed reports whether the job's last hk task read failed,
+// as opposed to a pass with no read budget left.
+func (m *stallSafetyManager) completedTaskReadFailed(jobID string) bool {
+	m.confirmMu.Lock()
+	defer m.confirmMu.Unlock()
+	return m.completedTasks[jobID].failed
 }
 
 // claudeRunningShells recognizes complete Claude Code running-shell markers
@@ -923,6 +990,14 @@ func (m *stallSafetyManager) prioritizeCompletedTaskRefreshes(ctx context.Contex
 				m.logger.Warn("quota-stop job scan failed", "pane", agent.PaneID, "error", err)
 			}
 			skipped[agent.PaneID] = true
+			// The pane leaves this pass here, so its stretch is kept up here too.
+			if agent.Status == "working" || agent.Status == "unknown" {
+				if err := m.state.clearIdle(ctx, agent.PaneID); err != nil {
+					m.logger.Warn("stall safety idle stretch unavailable", "pane", agent.PaneID, "error", err)
+				}
+			} else {
+				m.noteUnexamined(ctx, agent.PaneID, stallReasonJobUnreadable, nil, now, nil)
+			}
 			continue
 		}
 		if ok {
