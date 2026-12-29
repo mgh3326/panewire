@@ -91,13 +91,8 @@ func (s *TaskPaneSweeper) TellStalePanes(ctx context.Context, a *App) (panes []S
 	for _, ag := range agents {
 		named[ag.Name] = append(named[ag.Name], ag)
 	}
-	// ReadDir is sorted by name, so the list is in job order.
-	for _, entry := range entries {
-		id := entry.Name()
-		if !entry.IsDir() || !validID(id) {
-			continue
-		}
-		pane, j, listed := s.stalePane(ctx, a, id, named)
+	for _, job := range stalePaneJobs(a, entries, named) {
+		pane, j, listed := s.stalePane(ctx, a, job, named)
 		if !listed {
 			continue
 		}
@@ -120,19 +115,54 @@ func stalePaneIdleRow(named map[string][]Agent, name string) (Agent, bool) {
 	return rows[0], true
 }
 
-// stalePane judges job id against herdr's agents by name. listed is false when
-// the pane is not left without use, or when the ledger or the delivery journal
-// cannot say: that job waits for the next pass.
-func (s *TaskPaneSweeper) stalePane(ctx context.Context, a *App, id string, named map[string][]Agent) (StalePane, Job, bool) {
-	events, err := a.events(id)
-	if err != nil {
-		// Only the ledger names the label, so the warning is for the job whose
-		// id an idle agent carries.
-		if _, idle := stalePaneIdleRow(named, id); idle && !ledgerlessDir(a, id) {
-			a.warn("stale pane of job %s not judged: %v", id, err)
+// staleJob is one job folder whose ledger names a pane.
+type staleJob struct {
+	id     string
+	events []Event
+	rec    staleRecord
+}
+
+// stalePaneJobs is the jobs that may hold their recorded pane, in job order
+// (ReadDir is sorted by name). Labels and pane ids are used again, unlike job
+// ids: of the jobs whose records name one agent in one pane, only the one with
+// the newest record has it, whether or not it is listed itself.
+func stalePaneJobs(a *App, entries []os.DirEntry, named map[string][]Agent) []staleJob {
+	var jobs []staleJob
+	newest := map[[2]string]time.Time{}
+	for _, entry := range entries {
+		id := entry.Name()
+		if !entry.IsDir() || !validID(id) {
+			continue
 		}
-		return StalePane{}, Job{}, false
+		events, err := a.events(id)
+		if err != nil {
+			// Only the ledger names the label, so the warning is for the job
+			// whose id an idle agent carries.
+			if _, idle := stalePaneIdleRow(named, id); idle && !ledgerlessDir(a, id) {
+				a.warn("stale pane of job %s not judged: %v", id, err)
+			}
+			continue
+		}
+		rec := stalePaneRecorded(events)
+		if rec.pane == "" {
+			continue
+		}
+		rec.label = cmp.Or(rec.label, id)
+		if key := [2]string{rec.pane, rec.label}; rec.at.After(newest[key]) {
+			newest[key] = rec.at
+		}
+		jobs = append(jobs, staleJob{id, events, rec})
 	}
+	return slices.DeleteFunc(jobs, func(job staleJob) bool {
+		return job.rec.at.Before(newest[[2]string{job.rec.pane, job.rec.label}])
+	})
+}
+
+// stalePane judges one job against herdr's agents by name. listed is false when
+// the pane is not left without use, or when the delivery journal cannot say:
+// that job waits for the next pass.
+func (s *TaskPaneSweeper) stalePane(ctx context.Context, a *App, job staleJob, named map[string][]Agent) (StalePane, Job, bool) {
+	id, events, paneID := job.id, job.events, job.rec.pane
 	// The fold's one error is a ledger with no receipt and no task, which a
 	// failed launch leaves. The job it returns is complete all the same.
 	j, _ := foldJob(id, events)
@@ -140,9 +170,10 @@ func (s *TaskPaneSweeper) stalePane(ctx context.Context, a *App, id string, name
 	if j.Reaped || role == "lead" {
 		return StalePane{}, Job{}, false
 	}
-	paneID, label, spawned := stalePaneRecorded(events)
-	row, idle := stalePaneIdleRow(named, cmp.Or(label, id))
-	if !idle || paneID == "" || row.Pane != paneID {
+	row, idle := stalePaneIdleRow(named, job.rec.label)
+	// Another tab is another pane under a used id, as the sweep judges it
+	// (paneSweepMatches).
+	if !idle || row.Pane != paneID || job.rec.tab != "" && row.Tab != job.rec.tab {
 		return StalePane{}, Job{}, false
 	}
 	var last time.Time
@@ -173,17 +204,26 @@ func (s *TaskPaneSweeper) stalePane(ctx context.Context, a *App, id string, name
 	}
 	return StalePane{
 		Job: id, Task: j.Task, Owner: cmp.Or(j.Owner, stalePaneFallbackLane), Role: role, Pane: paneID,
-		LastActivity: last.UTC(), LastKind: kind, Reason: stalePaneReason(j, role, spawned, s.paneKept[id]),
+		LastActivity: last.UTC(), LastKind: kind, Reason: stalePaneReason(j, role, job.rec.spawned, s.paneKept[id]),
 	}, j, true
+}
+
+// staleRecord is where a job's ledger puts its pane.
+type staleRecord struct {
+	// tab and label are "" when the records name none.
+	pane, tab, label string
+	// at is the time of the record that names the pane.
+	at time.Time
+	// spawned reports that the pane comes from a job.spawned.
+	spawned bool
 }
 
 // stalePaneRecorded is the pane the job's ledger records last: its
 // job.spawned, else its job.pane_opened, else a failed launch's cleanup
 // record. The newest claim's records come first; an earlier attempt's only
-// when it wrote none. label is the name those records give the pane's agent,
-// else that attempt's claim's, "" when neither has one. spawned reports that
-// the pane comes from a job.spawned.
-func stalePaneRecorded(events []Event) (pane, label string, spawned bool) {
+// when it wrote none. The label is the name those records give the pane's
+// agent, else that attempt's claim's.
+func stalePaneRecorded(events []Event) staleRecord {
 	ordered := ledgerOrder(events)
 	claim := 0
 	for i, ev := range ordered {
@@ -192,35 +232,40 @@ func stalePaneRecorded(events []Event) (pane, label string, spawned bool) {
 			claim = i
 		}
 	}
-	type record struct{ pane, label string }
 	for _, attempt := range [][]Event{ordered[claim:], ordered[:claim]} {
-		var receipt, opened, cleanup record
+		var receipt, opened, cleanup staleRecord
 		claimed := ""
 		for _, ev := range attempt {
-			id := str(ev.Payload, "pane_id")
 			name := cmp.Or(str(ev.Payload, "label"), str(ev.Payload, "agent_label"))
 			switch ev.Kind {
 			case "job.claim", "job.claimed", "job.reclaim":
 				claimed = name
 			}
+			id := str(ev.Payload, "pane_id")
 			if id == "" {
 				continue
 			}
+			rec := staleRecord{pane: id, tab: str(ev.Payload, "tab_id"), label: name, at: ev.when}
 			switch ev.Kind {
 			case "job.spawned":
-				receipt = record{id, name}
+				rec.spawned = true
+				receipt = rec
 			case eventPaneOpened:
-				opened = record{id, name}
+				opened = rec
 			case "job.cleanup_pending", "job.cleanup_refused":
 				// A job.cleanup_pending names no label.
-				cleanup = record{id, cmp.Or(name, cleanup.label)}
+				rec.label = cmp.Or(name, cleanup.label)
+				cleanup = rec
 			}
 		}
-		if found := cmp.Or(receipt, opened, cleanup); found.pane != "" {
-			return found.pane, cmp.Or(found.label, claimed), receipt.pane != ""
+		for _, found := range []staleRecord{receipt, opened, cleanup} {
+			if found.pane != "" {
+				found.label = cmp.Or(found.label, claimed)
+				return found
+			}
 		}
 	}
-	return "", "", false
+	return staleRecord{}
 }
 
 // stalePaneReason is why the sweep does not close the pane. kept is the reason

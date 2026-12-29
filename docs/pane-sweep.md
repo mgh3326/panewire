@@ -647,7 +647,7 @@ A job folder on the host counts when all of these hold on the pass:
 | # | Condition | Otherwise |
 |---|---|---|
 | 1 | the job has no `job.reaped` after its newest claim, and its role is not `lead` | not listed |
-| 2 | herdr lists exactly one agent whose name is the job's label in the ledger (the job id when the ledger has none), and its pane id is the one the ledger records last (`job.spawned`, else `job.pane_opened`, else `job.cleanup_refused` or `job.cleanup_pending`), the newest claim's records first. The label is that record's, else that claim's | not listed |
+| 2 | herdr lists exactly one agent whose name is the job's label in the ledger (the job id when the ledger has none), and its pane id is the one the ledger records last (`job.spawned`, else `job.pane_opened`, else `job.cleanup_refused` or `job.cleanup_pending`), the newest claim's records first. The label is that record's, else that claim's. A tab that record names must be the row's too, and no other job may have a newer record of that label and pane (labels and pane ids are used again) | not listed |
 | 3 | that row reads `idle` or `done` | not listed |
 | 4 | the job's newest activity is at least 24 h old: the newest event of the ledger, of any kind except this step's own record, or the newest delivery the node's journals show for the pane | not listed |
 | 5 | the job has no announced quota stop whose reset is still ahead or less than 24 h past | not listed |

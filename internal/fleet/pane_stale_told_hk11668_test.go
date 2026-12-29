@@ -135,6 +135,68 @@ func TestStalePaneIsFoundByItsLabel_hk11668(t *testing.T) {
 	}
 }
 
+// A later job takes an older one's label and pane id: the agent there is the
+// later job's, so the older one is never listed against it.
+func TestStalePaneOfAUsedLabelBelongsToTheNewestJob_hk11668(t *testing.T) {
+	// The older job sorts first and the newer last, then the other way round.
+	for _, ids := range [][2]string{{"a-old", "z-new"}, {"z-old", "a-new"}} {
+		old, later := ids[0], ids[1]
+		for _, tc := range []struct {
+			name   string
+			newer  func(t *testing.T, f *paneSweepFixture, at time.Time)
+			listed bool
+		}{
+			{name: "newer job left too", newer: func(*testing.T, *paneSweepFixture, time.Time) {}, listed: true},
+			{name: "newer job in use", newer: func(t *testing.T, f *paneSweepFixture, at time.Time) {
+				putEventAt(t, f.a, later, "job.reprompted", map[string]any{}, at.Add(-time.Hour))
+			}},
+			{name: "newer job is a lead", newer: func(t *testing.T, f *paneSweepFixture, at time.Time) {
+				putEventAt(t, f.a, later, "job.spawned", map[string]any{"pane_id": "p-j", "label": "shared", "role": "lead"}, at.Add(-47*time.Hour))
+			}},
+		} {
+			t.Run(old+"/"+tc.name, func(t *testing.T) {
+				f := newPaneSweepFixture(t)
+				at := staleStart.Add(49 * time.Hour)
+				for i, id := range []string{old, later} {
+					when := staleStart.Add(time.Duration(i) * time.Hour)
+					if err := os.MkdirAll(filepath.Join(f.a.Jobs, id, "events"), 0700); err != nil {
+						t.Fatal(err)
+					}
+					putEventAt(t, f.a, id, "job.claim", map[string]any{"owner_lane": "owner-" + id, "role": "builder"}, when)
+					putEventAt(t, f.a, id, "job.spawned", map[string]any{"pane_id": "p-j", "label": "shared"}, when)
+				}
+				tc.newer(t, f, at)
+				f.status["p-j"], f.names["p-j"] = "idle", "shared"
+				panes := f.stalePass(at)
+				if !tc.listed {
+					if len(panes) != 0 || len(f.findings()) != 0 {
+						t.Fatalf("rows %+v, notices %q", panes, f.findings())
+					}
+					return
+				}
+				if len(panes) != 1 || panes[0].Job != later || len(f.findings()) != 1 || emitArg(f.findings()[0], "--lane") != "owner-"+later {
+					t.Fatalf("rows %+v, notices %q, want only %s", panes, f.findings(), later)
+				}
+			})
+		}
+	}
+}
+
+// A recorded tab that is not the row's means the pane id was used again.
+func TestStalePaneInAnotherTabIsNotTheJobs_hk11668(t *testing.T) {
+	for tab, listed := range map[string]bool{"t-p-j": true, "t-earlier": false} {
+		t.Run(tab, func(t *testing.T) {
+			f := newPaneSweepFixture(t)
+			f.leftJob("j", "builder")
+			putEvent(t, f.a, "j", "job.spawned", map[string]any{"pane_id": "p-j", "tab_id": tab, "label": "j"})
+			panes := f.stalePass(f.activity("j").Add(24 * time.Hour))
+			if (len(panes) == 1) != listed || (len(f.findings()) == 1) != listed {
+				t.Fatalf("rows %+v, notices %q, want listed %v", panes, f.findings(), listed)
+			}
+		})
+	}
+}
+
 // The completed-author notice gives the job's real age at a no-PR close.
 func TestCompletedAuthorWithNoPRNoticeGivesItsAge_hk11668(t *testing.T) {
 	r := newHK10036(t, hk10036Options{})

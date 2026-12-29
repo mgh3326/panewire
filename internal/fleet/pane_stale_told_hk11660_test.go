@@ -270,8 +270,8 @@ func TestStalePaneRecordedPane_hk11660(t *testing.T) {
 		{"an earlier attempt's when the newest wrote none", []Event{ev("job.claim", ""), ev("job.spawned", "old"), ev("job.reclaim", "")}, "old", true},
 		{"none", []Event{ev("job.claim", "")}, "", false},
 	} {
-		if pane, _, spawned := stalePaneRecorded(tc.events); pane != tc.pane || spawned != tc.spawned {
-			t.Errorf("%s: %q %v, want %q %v", tc.name, pane, spawned, tc.pane, tc.spawned)
+		if got := stalePaneRecorded(tc.events); got.pane != tc.pane || got.spawned != tc.spawned {
+			t.Errorf("%s: %q %v, want %q %v", tc.name, got.pane, got.spawned, tc.pane, tc.spawned)
 		}
 	}
 }
