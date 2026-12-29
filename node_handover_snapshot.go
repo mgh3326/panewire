@@ -269,11 +269,19 @@ var (
 	errHandoverSnapshotPaneChanged = errors.New("pane left the stopped state")
 )
 
+// Moving a linked checkout into holding can break its relative .git link.
+// Scope the original admin directory to this checkout, never to a submodule.
+type heldSnapshotAdminKey string
+
 // handoverSnapshotGit runs one git command in top. Literal pathspecs keep a
 // file name from being read as a pattern; the fsmonitor hook never runs; a
 // credential prompt cannot wait on a terminal.
 func handoverSnapshotGit(ctx context.Context, top string, env []string, stdin string, args ...string) (string, error) {
-	cmd := nodeGitCommand(ctx, append([]string{"-C", top, "--literal-pathspecs", "-c", "core.fsmonitor=false"}, args...)...)
+	options := []string{"-C", top, "--literal-pathspecs", "-c", "core.fsmonitor=false"}
+	if admin, ok := ctx.Value(heldSnapshotAdminKey(top)).(string); ok {
+		options = append(options, "--git-dir="+admin, "--work-tree="+top)
+	}
+	cmd := nodeGitCommand(ctx, append(options, args...)...)
 	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0")
 	cmd.Env = append(cmd.Env, env...)
 	if stdin != "" {

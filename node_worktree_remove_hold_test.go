@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -549,15 +550,32 @@ func TestNodeWorktreeRemoveHoldRelativeLinks(t *testing.T) {
 	if !bytes.Contains(help, []byte("relative-paths")) {
 		t.Skip("installed Git does not support relative worktree paths")
 	}
-	dir := filepath.Join(fixture.workRoot, "relative")
-	nodeGit(t, fixture.clone, "worktree", "add", "--relative-paths", "-qb", "relative", dir, "main")
-	head := nodeGit(t, dir, "rev-parse", "HEAD")
-	result, code := nodeRun(t, fixture.client(), nodeCommandWorktreeRemove, fixture.removeArgs(dir, head, nil))
-	if code != "" || result["outcome"] != nodeRemoveRemoved {
-		t.Fatalf("result=%v code=%q", result, code)
-	}
-	if strings.Contains(worktreeListing(t, fixture), dir) {
-		t.Fatal("relative worktree registration survived")
+	for _, snapshot := range []bool{false, true} {
+		name := fmt.Sprintf("relative-%t", snapshot)
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(fixture.workRoot, name)
+			nodeGit(t, fixture.clone, "worktree", "add", "--relative-paths", "-qb", name, dir, "main")
+			head := nodeGit(t, dir, "rev-parse", "HEAD")
+			args := fixture.removeArgs(dir, head, nil)
+			client := fixture.client()
+			if snapshot {
+				client.nodeWorktreeProcessScan = func(context.Context, string) (bool, bool) { return false, true }
+				writeWorktreeFile(t, dir, "saved", "staged")
+				nodeGit(t, dir, "add", "saved")
+				saved, err := handoverSnapshotPush(t.Context(), dir, t.TempDir(), "sample", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				args["snapshot"] = nodeRemoveSnapshot{saved.Commit, saved.Ref, "sample", 1}
+			}
+			result, code := nodeRun(t, client, nodeCommandWorktreeRemove, args)
+			if code != "" || result["outcome"] != nodeRemoveRemoved {
+				t.Fatalf("result=%v code=%q", result, code)
+			}
+			if strings.Contains(worktreeListing(t, fixture), dir) {
+				t.Fatal("relative worktree registration survived")
+			}
+		})
 	}
 }
 

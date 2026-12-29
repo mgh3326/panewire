@@ -123,15 +123,28 @@ func nodeWorktreeSnapshotLook(ctx context.Context, git relayCommandRunner, dir, 
 	if err != nil {
 		return found, failed
 	}
-	localPaths := make(map[string]bool, len(local))
+	deferToHeld := make(map[string]bool, len(local))
 	for _, name := range local {
-		localPaths[name] = true
+		deferToHeld[name] = true
+	}
+	// An assume-unchanged file can still match the snapshot even though
+	// diff reports the older index blob. Let the held tree decide it.
+	if !held && len(out) > 0 {
+		flags, err := git(ctx, "-C", dir, "ls-files", "-v", "-z")
+		if err != nil {
+			return found, failed
+		}
+		for _, entry := range handoverNULs(string(flags)) {
+			if len(entry) > 2 && entry[0] >= 'a' && entry[0] <= 'z' && entry[1] == ' ' {
+				deferToHeld[entry[2:]] = true
+			}
+		}
 	}
 	var mismatch []string
 	for _, name := range handoverNULs(string(out)) {
 		// Intent-to-add is visible in a worktree diff but absent from
 		// the snapshot builder's tree. Judge it with the other local files.
-		if !held && localPaths[name] {
+		if !held && deferToHeld[name] {
 			continue
 		}
 		mismatch = append(mismatch, name)

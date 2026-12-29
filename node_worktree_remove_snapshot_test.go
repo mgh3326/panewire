@@ -193,6 +193,32 @@ func TestWorktreeRemoveSnapshotOrigin(t *testing.T) {
 	}
 }
 
+func TestWorktreeRemoveSnapshotCrossDeviceIgnored(t *testing.T) {
+	f := newSnapshotRemoval(t)
+	nodeGit(t, f.dir, "restore", "code.cs")
+	saved, err := handoverSnapshotPush(t.Context(), f.dir, t.TempDir(), "sample", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.proof.Commit, f.proof.Ref = saved.Commit, saved.Ref
+	nodeGit(t, f.dir, "config", "core.excludesFile", filepath.Join(f.root, "ignore"))
+	writeWorktreeFile(t, f.root, "ignore", "*.ignored\n")
+	f.client.nodeWorktreeHoldRename = func(from int, src string, to int, dst string) error {
+		writeWorktreeFile(t, f.dir, "late.ignored", "keep")
+		return unix.EXDEV
+	}
+	f.check(t, nodeRemoveIgnoredFiles)
+	if body, err := os.ReadFile(filepath.Join(f.dir, "late.ignored")); err != nil || string(body) != "keep" {
+		t.Fatalf("ignored file lost: %q %v", body, err)
+	}
+}
+
+func TestWorktreeRemoveSnapshotMatchingFlaggedEdit(t *testing.T) {
+	f := newSnapshotRemoval(t)
+	nodeGit(t, f.dir, "update-index", "--assume-unchanged", "code.cs")
+	f.check(t, nodeRemoveRemoved)
+}
+
 func TestWorktreeRemoveSnapshotMismatch(t *testing.T) {
 	for _, name := range []string{"ordinary", "hidden", "late", "glob", "untracked late", "cross-device"} {
 		t.Run(name, func(t *testing.T) {
