@@ -536,16 +536,22 @@ func TestIdleWakeHerdrRevisionNamespaceLossFailsClosedWithoutDuplicate(t *testin
 		t.Fatalf("post-restart new sequence=%+v", rig.requests)
 	}
 
-	// A reset before settle cancels continuity and produces zero route request.
+	// A reset before settle loses the time already waited: nothing routes when
+	// the first window would have ended. The pane is still idle, so the window
+	// starts again from the reset snapshot (hk 11786).
 	other := newIdleWakeTestRig(t, time.Minute)
 	other.observe("working", 90, other.now)
 	other.observe("idle", 91, other.now.Add(time.Second))
 	if err := other.manager.Observe(context.Background(), HerdrAgentState{PaneID: "workspace:pane-1", Status: "idle", Revision: 1, Authoritative: true}, other.now.Add(30*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	other.manager.Tick(context.Background(), other.now.Add(2*time.Minute))
+	other.manager.Tick(context.Background(), other.now.Add(90*time.Second-time.Millisecond))
 	if len(other.requests) != 0 {
 		t.Fatalf("unproven cross-namespace settle requested route: %+v", other.requests)
+	}
+	other.manager.Tick(context.Background(), other.now.Add(90*time.Second))
+	if len(other.requests) != 1 {
+		t.Fatalf("restarted window route requests=%d, want 1", len(other.requests))
 	}
 
 	// Revision disappearing entirely is also one namespace loss, not a reset

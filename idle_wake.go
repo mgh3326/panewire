@@ -354,14 +354,38 @@ func (m *idleWakeManager) Observe(ctx context.Context, observation HerdrAgentSta
 		// Authoritative snapshots can establish a fresh baseline.
 		return tx.Commit()
 	}
+	// restartedSeq is the candidate whose window this reset restarted, or 0.
+	var restartedSeq, restartedFrom int64
 	if upstreamReset {
 		generation++
 		// A not-yet-settled candidate cannot prove continuous non-working
-		// across a lost herdr revision namespace. Already-settled candidates
-		// retain their right to route and remain idempotent.
-		if _, err = tx.ExecContext(ctx, `UPDATE idle_wake_candidates SET decision=?,decision_reason=? WHERE pane_id=? AND decision='' AND settled_at IS NULL`, idleWakeDecisionCancelled, "source_namespace_reset", observation.PaneID); err != nil {
+		// across a lost herdr revision namespace. A pane this snapshot still
+		// shows idle or done can prove it in the new namespace alone, so the
+		// same row's window starts again from the snapshot (hk 11786); any
+		// other status cancels it. Already-settled candidates retain their
+		// right to route and remain idempotent.
+		if eligibleIdleWakeStatus(observation.Status) {
+			err = tx.QueryRowContext(ctx, `SELECT state_change_seq,changed_at FROM idle_wake_candidates WHERE pane_id=? AND decision='' AND settled_at IS NULL`, observation.PaneID).Scan(&restartedSeq, &restartedFrom)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if restartedSeq != 0 {
+				if _, err = tx.ExecContext(ctx, `UPDATE idle_wake_candidates SET changed_at=?,due_at=? WHERE pane_id=? AND state_change_seq=?`, at.UnixMilli(), at.Add(m.settle).UnixMilli(), observation.PaneID, restartedSeq); err != nil {
+					return err
+				}
+			}
+		} else if _, err = tx.ExecContext(ctx, `UPDATE idle_wake_candidates SET decision=?,decision_reason=? WHERE pane_id=? AND decision='' AND settled_at IS NULL`, idleWakeDecisionCancelled, "source_namespace_reset", observation.PaneID); err != nil {
 			return err
 		}
+	}
+	commit := func() error {
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if restartedSeq != 0 {
+			m.logger.Info("idle-wake window restarted after source reset", "pane", observation.PaneID, "waited_seconds", int64(at.Sub(time.UnixMilli(restartedFrom)).Seconds()))
+		}
+		return nil
 	}
 	sequence := state.StateChangeSeq
 	if statusChanged {
@@ -383,11 +407,16 @@ func (m *idleWakeManager) Observe(ctx context.Context, observation HerdrAgentSta
 				episode = 0
 			}
 		}
+		// The restarted candidate keeps its key and event_id, so the pane's
+		// episode stays on it for the quota scan's join.
+		if restartedSeq != 0 {
+			episode = uint64(restartedSeq)
+		}
 		_, err = tx.ExecContext(ctx, `UPDATE idle_wake_panes SET workspace_id=?,label=?,upstream_revision=?,upstream_state_change_seq=?,upstream_state_local_seq=?,upstream_state_status=?,upstream_state_revision=?,upstream_generation=?,episode_seq=? WHERE pane_id=?`, workspace, label, nextRevision, nextSourceSequence, int64(confirmedSeq), confirmedStatus, confirmedRevision, generation, int64(episode), observation.PaneID)
 		if err != nil {
 			return err
 		}
-		return tx.Commit()
+		return commit()
 	}
 
 	if !upstreamReset && eligibleIdleWakeStatus(state.Status) {
@@ -397,6 +426,9 @@ func (m *idleWakeManager) Observe(ctx context.Context, observation HerdrAgentSta
 	}
 	if eligibleIdleWakeStatus(observation.Status) && (upstreamReset || !eligibleIdleWakeStatus(state.Status)) {
 		episode = sequence
+	}
+	if restartedSeq != 0 {
+		episode = uint64(restartedSeq)
 	}
 	if !eligibleIdleWakeStatus(observation.Status) {
 		if _, err = tx.ExecContext(ctx, `UPDATE idle_wake_candidates SET decision=?,decision_reason=? WHERE pane_id=? AND decision='' AND settled_at IS NULL`, idleWakeDecisionCancelled, "state_flap", observation.PaneID); err != nil {
@@ -420,7 +452,7 @@ func (m *idleWakeManager) Observe(ctx context.Context, observation HerdrAgentSta
 	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	return commit()
 }
 
 // ObserveSnapshot applies one complete agent.list view and then records panes
