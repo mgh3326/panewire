@@ -87,9 +87,7 @@ func (client *HubClient) nodeEvidenceGitRunner() relayCommandRunner {
 	if run == nil {
 		run = defaultNodeEvidenceCommandRunner()
 	}
-	return func(ctx context.Context, args ...string) ([]byte, error) {
-		return run(ctx, append([]string{"--no-optional-locks"}, args...)...)
-	}
+	return nodeGitWithoutOptionalLocks(run)
 }
 
 // defaultNodeEvidenceCommandRunner fails a git that exits 0 after reporting

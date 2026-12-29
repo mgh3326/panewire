@@ -494,7 +494,7 @@ func nodeWorktreePrepareFields(raw json.RawMessage) bool {
 }
 
 // nodeWorktreeRemoveFields accepts the required fields plus any subset of the
-// optional detached and disposable arguments.
+// optional detached, disposable, expendable and untouched_s arguments.
 func nodeWorktreeRemoveFields(raw json.RawMessage) bool {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil || fields == nil {
@@ -508,7 +508,7 @@ func nodeWorktreeRemoveFields(raw json.RawMessage) bool {
 		delete(fields, name)
 	}
 	for key, value := range fields {
-		if (key != "detached" && key != "disposable") || isJSONNull(value) {
+		if (key != "detached" && key != "disposable" && key != "expendable" && key != "untouched_s") || isJSONNull(value) {
 			return false
 		}
 	}
@@ -673,6 +673,15 @@ func parseNodeCommandArgs(op string, raw json.RawMessage) (any, bool) {
 		if valid && args.Disposable != nil {
 			valid = valid && validNodeDisposableList(args.Disposable)
 		}
+		if valid && args.Expendable != nil {
+			valid = !args.Detached && len(args.Expendable) <= nodeWorktreeExpendableMax
+			for _, glob := range args.Expendable {
+				valid = valid && validNodeGlob(glob)
+			}
+		}
+		if valid && args.UntouchedS != nil {
+			valid = args.Detached && *args.UntouchedS >= nodeWorktreeUntouchedMinS && *args.UntouchedS <= nodeWorktreeUntouchedMaxS
+		}
 		return args, valid
 	case nodeCommandQuotaRefresh:
 		var args nodeQuotaRefreshArgs
@@ -801,19 +810,23 @@ func canonicalNodeCommandResult(op string, raw json.RawMessage) (json.RawMessage
 		target = result
 	case nodeCommandWorktreeRemove:
 		var result nodeWorktreeRemoveResult
-		if !decodeNodeCommandStrict(raw, &result) {
+		if !decodeNodeCommandStrict(raw, &result) || !validNodeWorktreeRemovePaths(result) {
 			break
 		}
 		switch result.Outcome {
 		case nodeRemoveRemoved:
 			valid = result.Worktree != nil && result.Worktree.Head != "" && result.RetryAfterS == 0 && result.Files == nil && (result.Disposable == nil || validNodeDisposableList(result.Disposable))
+		case nodeOutcomeDirty:
+			// files is there only beside files_total.
+			valid = result.Worktree == nil && result.RetryAfterS == 0 && result.Disposable == nil && (result.Files == nil || result.FilesTotal != nil)
 		case nodeOutcomeBusy:
 			valid = result.RetryAfterS > 0 && result.Worktree == nil && result.Files == nil && result.Disposable == nil
 		case nodeRemoveIgnoredFiles:
 			valid = len(result.Files) > 0 && result.Worktree == nil && result.RetryAfterS == 0 && result.Disposable == nil
 		case nodeRemoveWorktreeGone, nodeRemoveWorktreeChanged, nodeRemoveUnregistered,
 			nodeRemoveLocked, nodeRemoveDetached, nodeRemoveNotDetached, nodeRemoveStatusCheckFailed,
-			nodeOutcomeDirty, nodeRemovePaneInUse, nodeRemovePaneScanFailed,
+			nodeRemoveTooRecent, nodeRemoveTouchedUnknown, nodeRemoveProcessInUse, nodeRemoveProcessScanIncomplete,
+			nodeRemovePaneInUse, nodeRemovePaneScanFailed,
 			nodeRemoveUnmerged, nodeRemoveOutsideWorkRoot, nodeOutcomeGitFailed,
 			nodeOutcomeGitTooOld, nodeOutcomeCancelled:
 			valid = result.Worktree == nil && result.Files == nil && result.RetryAfterS == 0 && result.Disposable == nil

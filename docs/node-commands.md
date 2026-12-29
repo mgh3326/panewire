@@ -1625,7 +1625,7 @@ cancelled never takes the lock. A node with no configured work root answers
 
 ### `worktree.remove`
 
-`args: {cwd, expect_head, base, regenerable, detached?, disposable?}` — `cwd` inside the linked
+`args: {cwd, expect_head, base, regenerable, detached?, disposable?, expendable?, untouched_s?}` — `cwd` inside the linked
 worktree, `expect_head` the 40-hex commit it must still be on, `base` the
 merged-into branch (a `regenerable` pattern must contain a literal
 character: wildcard-only patterns such as `*` are invalid_args), and `regenerable` an allowlist of ignored paths that
@@ -1704,6 +1704,78 @@ still apply. The branch fetch, release check, and deletion are skipped. A
 nonmatching directory returns `outside-work-root`; a branch returns
 `not_detached`. `base` remains required.
 
+`expendable` and `untouched_s` are optional. Hub and node both validate them,
+and a node from before them refuses the request as `invalid_args`. Without
+them every answer is as described above.
+
+#### `expendable`
+
+A list of at most 32 globs, each valid by the `regenerable` rule, that name
+changed files which may go with a merged worktree. Branch mode only: with
+`detached: true` it is `invalid_args`. A changed path that matches does not
+make the worktree `dirty`.
+
+A changed path is every path `git status` reports as modified, deleted, added,
+type-changed or untracked, staged or not, listed file by file (untracked
+directories are opened). A rename or copy counts by both of its paths. An
+unmerged path, a changed submodule (whatever its `ignore` setting) and an
+untracked directory that is a git repository of its own are always `dirty`.
+
+The globs are matched against files:
+
+- a slash-free glob (`*.meta`) matches the last segment of the path;
+- a glob whose only slash is the trailing one (`ProjectSettings/`) matches
+  every changed file below a directory of that name at any depth;
+- a glob with a leading or middle slash (`/a.meta`, `Game/*.asset`) matches the
+  whole path, and with a trailing slash (`/Library/`) everything below that
+  path.
+
+This differs from `regenerable`, where a directory pattern approves only a
+wholly ignored directory, never the files in it.
+
+Every other guard stays: work root, registration, lock, ignored files (an
+expendable glob approves none), merged or fully pushed after a fetch, and
+panes. The check on the held checkout judges by the same rule and the same
+list; a path that changed between the two looks and is not expendable restores
+the checkout and answers `dirty`. The node adds no `--force` and no `-D`. The
+held removal needs none, because the registration points at a vacant path. The
+in-place removal (submodules, a cross-device move) would, so there an
+expendable change still answers `dirty`, and `files` names those paths.
+
+With `expendable` sent, even empty:
+
+- `removed` carries `changed`, the changed paths relative to the worktree root
+  as the deciding look saw them (the held checkout's, or the only one for an
+  in-place removal), sorted, and `changed_total`. A deleted `disposable` file
+  is a changed path too.
+- `dirty` carries `files`, the paths that were not expendable, sorted, and
+  `files_total`.
+
+Each list holds at most 200 paths, and fewer when the 28 KiB reply would not
+hold them; the total counts them all.
+
+#### `untouched_s`
+
+Whole seconds, 86400 to 31536000, only with `detached: true` (else
+`invalid_args`). It takes a detached worktree of any name, and replaces the
+`mwr-` name rule by these, judged under the clone's lock in this order:
+
+1. the resolved directory is a direct child of the work root, else
+   `outside-work-root`;
+2. its `touched_at`, by the rule of
+   [`worktree.inspect` evidence](#worktreeinspect), is at least `untouched_s`
+   old, else `too-recent`; a time that cannot be read is `touched-unknown`;
+3. the process scan behind `process_in_use` finds no use, else
+   `process-in-use`; a scan that did not finish is `process-scan-incomplete`.
+
+A directory named `mwr-*` sent with `untouched_s` is judged by these rules.
+Everything else is as in detached mode, `expect_head` included. The age is
+judged before the checkout is moved, and the process scan runs again right
+before the move (or the in-place removal). Git reads of such a request take no
+optional lock, so a refused call does not rewrite the index and make the
+worktree newer. The node does not check that the commit is on a remote; that
+is the caller's part.
+
 The per-clone lock is `flock` on macOS and Linux, released by the kernel
 when a holder dies. Other platforms use an exclusive-create file instead; a
 crashed holder leaves `<clone>.git-op.lock` behind and every op on that clone
@@ -1715,20 +1787,25 @@ running a git op on the clone, then delete the lock file.
 | `removed` | Worktree removed and, in branch mode, `git branch -d` attempted; `worktree` describes what was removed, and `disposable` names any deleted disposable files. |
 | `worktree-gone` | `cwd` is not a linked worktree. |
 | `worktree-changed` | HEAD or common repository differs from the first inspection or `expect_head`. |
-| `outside-work-root` | The resolved path or common git dir is outside the work root, or a detached-mode directory fails the reviewer name or location guard. |
+| `outside-work-root` | The resolved path or common git dir is outside the work root, or a detached-mode directory fails the reviewer name or location guard (with `untouched_s`, the location guard). |
 | `unregistered` | Resolves as a worktree but is not in `git worktree list`. |
 | `locked` | `git worktree lock` holds it. |
 | `detached` | Detached HEAD in the default branch mode. |
 | `not_detached` | Detached mode requires a detached worktree. |
 | `status-check-failed` | `git status` could not be read. |
-| `dirty` | Uncommitted or untracked files. |
+| `dirty` | Uncommitted or untracked files. With `expendable`, `files` and `files_total` name the ones it does not cover. |
 | `ignored-files` | Ignored files not in `regenerable`; `files` names them. |
 | `unmerged-or-unpushed` | The branch is neither merged into `origin/<base>` nor fully pushed. |
 | `pane-in-use` | A pane (agent or shell) still sits inside the worktree. |
 | `pane-scan-failed` | `herdr pane list` failed; usage is unknown so removal refuses. |
+| `too-recent` | `untouched_s`: the worktree was touched more recently. |
+| `touched-unknown` | `untouched_s`: `touched_at` cannot be read. |
+| `process-in-use` | `untouched_s`: a process uses the worktree. |
+| `process-scan-incomplete` | `untouched_s`: the process scan could not rule out use. |
 | `busy` / `cancelled` / `git-failed` / `git_too_old` | As in `worktree.prepare`. |
 
-The refusal outcomes mirror mergewake's reap receipt reasons verbatim.
+The refusal outcomes of a request without `expendable` and `untouched_s`
+mirror mergewake's reap receipt reasons verbatim.
 
 ### `worktree.prune`
 
