@@ -1625,7 +1625,7 @@ cancelled never takes the lock. A node with no configured work root answers
 
 ### `worktree.remove`
 
-`args: {cwd, expect_head, base, regenerable, detached?, disposable?, expendable?, untouched_s?}` — `cwd` inside the linked
+`args: {cwd, expect_head, base, regenerable, detached?, disposable?, expendable?, untouched_s?, snapshot?}` — `cwd` inside the linked
 worktree, `expect_head` the 40-hex commit it must still be on, `base` the
 merged-into branch (a `regenerable` pattern must contain a literal
 character: wildcard-only patterns such as `*` are invalid_args), and `regenerable` an allowlist of ignored paths that
@@ -1635,7 +1635,7 @@ path; a glob whose only slash is the trailing one (`name/`) matches a
 wholly ignored directory named `name` at any depth, so `__pycache__/`
 approves `a/b/__pycache__/` but never an ignored regular file; a slash-free glob (`*.log`) matches the last
 segment of an ignored file path and never a directory. A wholly ignored directory is reported by git as one `dir/` entry and is approved only by a pattern ending in `/`; a directory that holds a non-ignored file is reported file by file and is not approved as a whole. The node re-resolves the
-worktree under the per-clone lock, then removes it only when all hold: the
+worktree under the per-clone lock, then by default removes it only when all hold: the
 resolved worktree path and common git dir are under the node's configured
 work root, it appears in `git worktree list`, is not locked, is not
 detached, is clean, every ignored file matches `regenerable`, the branch is
@@ -1754,6 +1754,44 @@ With `expendable` sent, even empty:
 Each list holds at most 200 paths, and fewer when the 28 KiB reply would not
 hold them; the total counts them all.
 
+#### snapshot
+
+In branch mode the caller can supply `snapshot: {commit, ref, job, task}` for
+the original checkout after a hand-over. All four fields are required and the
+object accepts only those fields. Give the 40 lower-case hex digits of the
+snapshot commit, a valid job name, a positive integer task number for the log,
+and either `refs/panewire/handover/<job>/<commit>` with those exact values or
+`refs/pull/<n>/head`. An older node or a request with `detached: true` answers
+`invalid_args`. Sending `disposable` or `expendable` with `snapshot`, even as an
+empty list, also answers `invalid_args`. The required `regenerable` list still
+governs ignored files.
+
+1. Under the clone lock, after checking the registration, lock and branch,
+   the node scans for processes as for `untouched_s`. It reads the exact ref
+   from origin with `ls-remote` and fetches it without updating local refs.
+   The hand-over ref must name the commit. A pull head must equal it or
+   descend from it. The snapshot commit must have exactly one parent,
+   the checkout's HEAD. Any failed proof answers `snapshot-unavailable`. This
+   proves HEAD was pushed and replaces the base fetch and branch release test.
+2. A first diff against the commit checks tracked paths before the move.
+   Any tracked difference answers `snapshot-mismatch`. All non-ignored
+   untracked files and intent-to-add entries answer `untracked-unsaved`. Unsaved files keep the checkout
+   for now. Tracked differences take precedence. The usual ignored-file and
+   pane checks follow, then the process scan runs again just before the move.
+3. In holding, the node rebuilds the tracked tree with the hand-over's temporary
+   index and compares paths with renames off, catching even assume-unchanged
+   edits. An older staged version whose worktree contents match the snapshot
+   is acceptable because the snapshot captured only worktree contents.
+   The node checks local-only and ignored files again. These checks decide
+   removal and a refusal restores the checkout. In-place removal still answers
+   `dirty` for changed tracked files, with their paths in `files` and the
+   count in `files_total`.
+
+Both file refusals use the sorted `files` and `files_total` bounds of `dirty`.
+A refused tree build answers `snapshot-mismatch` with the reason in the node
+log and no file list. On `removed`, `snapshot` is the commit string and the
+node omits `changed` and `changed_total`.
+
 #### `untouched_s`
 
 Whole seconds, 86400 to 31536000, only with `detached: true` (else
@@ -1794,17 +1832,20 @@ running a git op on the clone, then delete the lock file.
 | `not_detached` | Detached mode requires a detached worktree. |
 | `status-check-failed` | `git status` could not be read. |
 | `dirty` | Uncommitted or untracked files. With `expendable`, `files` and `files_total` name the ones it does not cover. |
+| `snapshot-unavailable` | Origin or the snapshot's relationship to HEAD could not be verified. |
+| `snapshot-mismatch` | Tracked content differs, or the snapshot builder refused the checkout. |
+| `untracked-unsaved` | Local-only files would be lost. |
 | `ignored-files` | Ignored files not in `regenerable`; `files` names them. |
 | `unmerged-or-unpushed` | The branch is neither merged into `origin/<base>` nor fully pushed. |
 | `pane-in-use` | A pane (agent or shell) still sits inside the worktree. |
 | `pane-scan-failed` | `herdr pane list` failed; usage is unknown so removal refuses. |
 | `too-recent` | `untouched_s`: the worktree was touched more recently. |
 | `touched-unknown` | `untouched_s`: `touched_at` cannot be read. |
-| `process-in-use` | `untouched_s`: a process uses the worktree. |
-| `process-scan-incomplete` | `untouched_s`: the process scan could not rule out use. |
+| `process-in-use` | `untouched_s` or `snapshot`: a process uses the worktree. |
+| `process-scan-incomplete` | `untouched_s` or `snapshot`: the process scan could not rule out use. |
 | `busy` / `cancelled` / `git-failed` / `git_too_old` | As in `worktree.prepare`. |
 
-The refusal outcomes of a request without `expendable` and `untouched_s`
+The refusal outcomes of a request without `expendable`, `snapshot` or `untouched_s`
 mirror mergewake's reap receipt reasons verbatim.
 
 ### `worktree.prune`

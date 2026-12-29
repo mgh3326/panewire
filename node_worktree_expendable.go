@@ -115,9 +115,9 @@ func nodeDisposableFile(dir, name string, disposable []string) bool {
 type nodeWorktreeCleanliness struct {
 	clean      bool
 	disposable []string // disposable root files that are present
-	// The rest is set only when expendable was sent, each list sorted.
+	// The path lists are sorted.
 	changed    []string // every changed path; never nil then
-	expended   []string // changed paths that only expendable covers
+	expended   []string // changes that require removal in holding
 	unexpected []string // changed paths that nothing covers
 }
 
@@ -158,7 +158,7 @@ func nodeWorktreeCheckClean(ctx context.Context, git relayCommandRunner, dir str
 // the paths that were not expendable.
 func nodeWorktreeDirtyResult(args nodeWorktreeRemoveArgs, paths []string) nodeWorktreeRemoveResult {
 	result := nodeWorktreeRemoveResult{Outcome: nodeOutcomeDirty}
-	if args.Expendable != nil {
+	if args.Expendable != nil || args.Snapshot != nil {
 		total := len(paths)
 		result.FilesTotal = &total
 		result.Files = nodeBoundRemovePaths(result, paths)
@@ -190,7 +190,7 @@ func validNodeWorktreeRemovePaths(result nodeWorktreeRemoveResult) bool {
 	if result.Changed != nil && (result.Outcome != nodeRemoveRemoved || !within(result.Changed, result.ChangedTotal)) {
 		return false
 	}
-	return result.FilesTotal == nil || result.Outcome == nodeOutcomeDirty && within(result.Files, result.FilesTotal)
+	return result.FilesTotal == nil || (result.Outcome == nodeOutcomeDirty || result.Outcome == nodeRemoveSnapshotMismatch || result.Outcome == nodeRemoveUntrackedUnsaved) && within(result.Files, result.FilesTotal)
 }
 
 // nodeBoundRemovePaths cuts paths to the list bound, and further until they fit

@@ -78,7 +78,7 @@ const (
 	nodeRemovePaneScanFailed    = "pane-scan-failed"
 	nodeRemoveUnmerged          = "unmerged-or-unpushed"
 	nodeRemoveOutsideWorkRoot   = "outside-work-root"
-	// The next four are answered only to a request with untouched_s.
+	// The age checks apply to untouched_s. A snapshot also checks processes.
 	nodeRemoveTooRecent             = "too-recent"
 	nodeRemoveTouchedUnknown        = "touched-unknown"
 	nodeRemoveProcessInUse          = "process-in-use"
@@ -119,8 +119,9 @@ type nodeWorktreeRemoveArgs struct {
 	Regenerable []string `json:"regenerable"`
 	Disposable  []string `json:"disposable,omitempty"`
 	// A nil Expendable was not sent; an empty one was.
-	Expendable []string `json:"expendable,omitempty"`
-	UntouchedS *int64   `json:"untouched_s,omitempty"`
+	Expendable []string            `json:"expendable,omitempty"`
+	UntouchedS *int64              `json:"untouched_s,omitempty"`
+	Snapshot   *nodeRemoveSnapshot `json:"snapshot,omitempty"`
 }
 
 type nodeQuotaRefreshArgs struct {
@@ -149,7 +150,9 @@ type nodeWorktreeRemoveResult struct {
 	Files       []string      `json:"files,omitempty"`
 	Disposable  []string      `json:"disposable,omitempty"`
 	RetryAfterS int           `json:"retry_after_s,omitempty"`
-	// The totals and changed answer only a request with expendable; an empty
+	Snapshot    string        `json:"snapshot,omitempty"`
+	reason      string
+	// Changed and changed_total answer only a request with expendable; an empty
 	// changed list is still sent.
 	FilesTotal   *int     `json:"files_total,omitempty"`
 	Changed      []string `json:"changed,omitzero"`
@@ -1964,7 +1967,13 @@ func nodeDiscardPreparedWorktree(git relayCommandRunner, clone, dir string) {
 	}
 }
 
-func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktreeRemoveArgs) (any, string) {
+func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktreeRemoveArgs) (answer any, code string) {
+	if snapshot := args.Snapshot; snapshot != nil {
+		defer func() {
+			result, _ := answer.(nodeWorktreeRemoveResult)
+			snapshot.log(result, code)
+		}()
+	}
 	git := client.nodeGitRunner()
 	if args.UntouchedS != nil {
 		git = nodeGitWithoutOptionalLocks(git)
@@ -2050,14 +2059,19 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 			return nodeWorktreeRemoveResult{Outcome: outcome}, ""
 		}
 	}
-	first, err := nodeWorktreeCheckClean(ctx, git, worktree.Path, args)
-	if err != nil {
-		return nodeWorktreeRemoveResult{Outcome: nodeRemoveStatusCheckFailed}, ""
+	if args.Snapshot != nil {
+		if outcome := client.nodeWorktreeProcessRefusal(ctx, worktree.Path); outcome != "" {
+			return nodeWorktreeRemoveResult{Outcome: outcome}, ""
+		}
+		if !args.Snapshot.proven(ctx, git, worktree.Path, worktree.Head) {
+			return nodeWorktreeRemoveResult{Outcome: nodeRemoveSnapshotUnavailable}, ""
+		}
 	}
-	if !first.clean {
-		return nodeWorktreeDirtyResult(args, first.unexpected), ""
+	first, refusal := nodeWorktreeRemovalLook(ctx, git, worktree.Path, args, false)
+	if refusal.Outcome != "" {
+		return refusal, ""
 	}
-	if !args.Detached {
+	if !args.Detached && args.Snapshot == nil {
 		// origin/* refs are a cache: refresh them before they prove "merged" or
 		// "pushed", and fail closed when the remote cannot be read.
 		if _, err := git(ctx, "-C", main, "fetch", "--prune", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*"); err != nil {
@@ -2082,7 +2096,11 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 	if inUse {
 		return nodeWorktreeRemoveResult{Outcome: nodeRemovePaneInUse}, ""
 	}
-	return client.nodeWorktreeRemoveGuarded(ctx, git, workRoot, worktree, entry.Branch, args, first), ""
+	result := client.nodeWorktreeRemoveGuarded(ctx, git, workRoot, worktree, entry.Branch, args, first)
+	if args.Snapshot != nil && result.Outcome == nodeRemoveRemoved {
+		result.Snapshot = args.Snapshot.Commit
+	}
+	return result, ""
 }
 
 // nodePaneInUse reports whether any live pane — agent or plain shell — sits

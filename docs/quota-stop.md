@@ -280,6 +280,8 @@ decides with the §Implementer rule (the job's start, the task's priority and
      patch saves those files and later work. Ignored files are not
      preserved. The ordinary cleanup rules apply; this path creates no keep
      mark or lock.
+     For removal of the original checkout after the hand-over, see
+     [the snapshot checks for `worktree.remove`](node-commands.md#snapshot).
   3. **Close.** The reconciler closes the old pane through `pane.close_op` to
      the job's node at its epoch, keeping `pane.close`'s open-question guard
      for an implementer. The node writes the old record `lost` with
