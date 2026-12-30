@@ -15,7 +15,7 @@ import (
 func TestStallClaudeBackgroundShells(t *testing.T) {
 	for _, tc := range []struct {
 		name, fixture, harness string
-		above                  bool
+		wantReason             string
 		elapsed                time.Duration
 		wantStall              bool
 	}{
@@ -23,7 +23,9 @@ func TestStallClaudeBackgroundShells(t *testing.T) {
 		{name: "manage footer", fixture: "claude_background_shells_manage.txt", harness: "claude", elapsed: 31 * time.Minute},
 		{name: "single done footer", fixture: "claude_background_shells_single_done.txt", harness: "claude", elapsed: 31 * time.Minute},
 		{name: "single manage footer", fixture: "claude_background_shells_single_manage.txt", harness: "claude", elapsed: 31 * time.Minute},
-		{name: "six hour bound", fixture: "claude_background_shells_done.txt", harness: "claude", elapsed: 6*time.Hour + time.Minute, wantStall: true},
+		{name: "manage with agents", fixture: "claude_background_shells_agents.txt", harness: "claude", elapsed: 31 * time.Minute},
+		{name: "manage with agents past bound", fixture: "claude_background_shells_agents.txt", harness: "claude", elapsed: 6*time.Hour + time.Minute, wantStall: true, wantReason: "1 background shells still running for more than 6h"},
+		{name: "six hour bound", fixture: "claude_background_shells_done.txt", harness: "claude", elapsed: 6*time.Hour + time.Minute, wantStall: true, wantReason: "2 background shells still running for more than 6h"},
 		{name: "ordinary output", fixture: "claude_background_shells_output.txt", harness: "claude", elapsed: 31 * time.Minute, wantStall: true},
 		{name: "numeric footer text", fixture: "claude_background_shells_numeric.txt", harness: "claude", elapsed: 31 * time.Minute, wantStall: true},
 		{name: "codex footer", fixture: "claude_background_shells_done.txt", harness: "codex", elapsed: 31 * time.Minute, wantStall: true},
@@ -73,7 +75,7 @@ func TestStallClaudeBackgroundShells(t *testing.T) {
 				if strings.Contains(detectedScreen, "[stall reason:") {
 					t.Fatalf("synthetic stall evidence reached quota classification: %q", detectedScreen)
 				}
-				if !strings.Contains(rig.owner[0].Text, "2 background shells still running for more than 6h") {
+				if !strings.Contains(rig.owner[0].Text, tc.wantReason) {
 					t.Fatalf("stall reason does not name shells: %q", rig.owner[0].Text)
 				}
 			}
@@ -89,6 +91,14 @@ func TestClaudeRunningShellsMarkers(t *testing.T) {
 	}{
 		{name: "singular done footer", screen: "✻ Baked for 34s · done 2:17 AM · 1 shell still running\n❯", wantCount: 1, wantFound: true},
 		{name: "singular manage footer", screen: "⏵⏵ bypass permissions on · PR #1048 · 1 shell · ↓ to manage", wantCount: 1, wantFound: true},
+		{name: "background agents", screen: "  ⏵⏵ bypass permissions on · PR #10 · 1 shell · ← 2 agents · ↓ to manage", wantCount: 1, wantFound: true},
+		{name: "single agent", screen: "  ⏵⏵ bypass permissions on · PR #10 · 1 shell · ← 1 agent · ↓ to manage", wantCount: 1, wantFound: true},
+		{name: "multiple shells with agents", screen: "  ⏵⏵ bypass permissions on · PR #10 · 2 shells · ← 2 agents · ↓ to manage", wantCount: 2, wantFound: true},
+		{name: "interrupt after agents", screen: "  ⏵⏵ bypass permissions on · PR #10 · 1 shell · ← 2 agents · esc to interrupt · ↓ to manage"},
+		{name: "zero shells with agents", screen: "  ⏵⏵ bypass permissions on · PR #10 · 0 shells · ← 2 agents · ↓ to manage"},
+		{name: "zero agents", screen: "  ⏵⏵ bypass permissions on · PR #10 · 1 shell · ← 0 agents · ↓ to manage"},
+		{name: "free text before agents", screen: "  ⏵⏵ bypass permissions on · PR #10 · 1 shell · some text · ← 2 agents · ↓ to manage"},
+		{name: "agents without shells", screen: "  ⏵⏵ bypass permissions on · PR #10 · ← 2 agents · ↓ to manage"},
 		{name: "plural done footer", screen: "✻ Churned for 2m 9s · done 1:25 PM · 2 shells still running\n❯", wantCount: 2, wantFound: true},
 		{name: "plural manage footer", screen: "⏵⏵ bypass permissions on · PR #1003 · 2 shells · ↓ to manage\n❯", wantCount: 2, wantFound: true},
 		{name: "zero shells manage footer", screen: "⏵⏵ bypass permissions on · PR #1003 · 0 shells · ↓ to manage\n❯"},

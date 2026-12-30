@@ -1,0 +1,10 @@
+✻ Worked for 42s · 1 shell still running
+────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────
+  Job: sample-index
+  Branch: example/index-labels
+  PR #10: Label sample entries
+  Checks: pending
+  Review: waiting
+  ⏵⏵ bypass permissions on · PR #10 · 1 shell · ← 2 agents · ↓ to manage
