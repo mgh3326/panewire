@@ -281,6 +281,100 @@ func TestCodexLateHooksAndTrust(t *testing.T) {
 	}
 }
 
+// The first poll finds the brief still in the composer and the second finds a
+// chooser on an idle, sessionless row. Work or a session id that only the first
+// poll saw must still keep the pane.
+func TestCodexLateChooserRemembersEarlierPolls(t *testing.T) {
+	hooks := readFixture(t, "codex-hooks-review-40col.txt")
+	trust := readFixture(t, "codex-trust-current.txt")
+	for _, tc := range []struct {
+		name, screen                                   string
+		listStatus, listSession, waitStatus, waitReply string
+		closed                                         bool
+	}{
+		{name: "working from agent list", screen: hooks, listStatus: "working"},
+		{name: "working from agent wait", screen: hooks, waitStatus: "working"},
+		{name: "session from agent list", screen: trust, listSession: "live"},
+		{name: "session from agent wait", screen: hooks, waitStatus: "blocked", waitReply: "live"},
+		{name: "session from an idle agent wait reply", screen: trust, waitStatus: "idle", waitReply: "live"},
+		{name: "no evidence", screen: hooks, waitStatus: "blocked", closed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, s, f, _ := newCodexHooksFixture(t, codexScreenEmpty()+"  GPT-6.1 Example high · ~/tree\n")
+			original := f.Do
+			brief, closed := "", false
+			reads, waits := 0, 0
+			f.Do = func(c Command) Result {
+				args := strings.Join(c.Args, " ")
+				switch {
+				case strings.HasPrefix(args, "agent prompt"):
+					brief = c.Args[len(c.Args)-1]
+					return Result{}
+				case brief != "" && strings.HasPrefix(args, "agent wait") && strings.Contains(args, "--until working"):
+					waits++
+					if waits > 1 || tc.waitStatus == "" {
+						return Result{Code: 1, Err: `{"error":{"code":"timeout"}}`}
+					}
+					row := Agent{Pane: "w:p1", Status: tc.waitStatus}
+					if tc.waitReply != "" {
+						row.Session = json.RawMessage(`{"value":"` + tc.waitReply + `"}`)
+					}
+					raw, _ := json.Marshal(map[string]any{"result": map[string]any{"type": "agent_info", "agent": row}})
+					return Result{Out: string(raw)}
+				// Sessionless before the brief too, or no case could close.
+				case strings.HasPrefix(args, "agent list"):
+					row := Agent{Pane: "w:p1", Name: s.Label, CWD: s.CWD, Kind: "codex", Status: "idle"}
+					// Only the confirmation's first poll, which follows its
+					// first agent wait, reports the evidence.
+					if waits == 1 {
+						row.Status = firstNonempty(tc.listStatus, row.Status)
+						if tc.listSession != "" {
+							row.Session = json.RawMessage(`{"value":"` + tc.listSession + `"}`)
+						}
+					}
+					raw, _ := json.Marshal(map[string]any{"agents": []Agent{row}})
+					return Result{Out: string(raw)}
+				case brief != "" && strings.HasPrefix(args, "pane read"):
+					if reads++; reads == 1 {
+						return Result{Out: "› " + brief + "\nContext 0%\n"}
+					}
+					return Result{Out: tc.screen}
+				case args == "pane close w:p1":
+					closed = true
+					return Result{}
+				}
+				return original(c)
+			}
+			err := a.Spawn(t.Context(), s)
+			kinds := eventKindsOf(t, a, s.Job)
+			if tc.closed {
+				if code(err) != exitTrustPrompt || !closed || !slices.Contains(kinds, "job.spawn_retryable") || slices.Contains(kinds, "job.cleanup_pending") {
+					t.Fatalf("spawn=%v closed=%v events=%v", err, closed, kinds)
+				}
+				return
+			}
+			if code(err) != exitSubmitUnconfirmed || closed || !slices.Contains(kinds, "job.cleanup_pending") || slices.Contains(kinds, "job.spawn_retryable") {
+				t.Fatalf("spawn=%v closed=%v events=%v", err, closed, kinds)
+			}
+			// The refusal is the evidence one: the guarded close was not tried.
+			events, err := a.events(s.Job)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var refused []string
+			for _, ev := range events {
+				if ev.Kind == "job.cleanup_refused" {
+					reason, _ := ev.Payload["reason"].(string)
+					refused = append(refused, reason)
+				}
+			}
+			if len(refused) != 1 || !strings.Contains(refused[0], "Codex reported work or a session during submission") {
+				t.Fatalf("cleanup refusals %q", refused)
+			}
+		})
+	}
+}
+
 func TestCodexHooksQuotedInBrief(t *testing.T) {
 	menu := readFixture(t, "codex-hooks-review-40col.txt")
 	if lateCodexPrompt(menu+codexScreenEmpty()) != "" {

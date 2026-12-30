@@ -1009,17 +1009,17 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 			}
 			// A silent close whose reap is still owed finishes once the pane is
 			// gone. It did not happen only if the job's own agent is still
-			// there: another agent may hold a used pane id, so any other row
-			// keeps the intent and the worktree hold.
+			// there (paneSweepSilentOwnAgent): another agent may hold a used
+			// pane id, so any other row keeps the intent and the worktree hold.
 			if intent, ok := paneSweepEndIntent(j); ok && intent.reason == paneSweepSilentReason && paneSweepSilentSubject(j) {
-				switch paneOwnershipProof(j, agents) {
-				case "pane_unlisted":
+				switch {
+				case paneOwnershipProof(j, agents) == "pane_unlisted":
 					if task != "" && taskErr == nil {
 						gone := SweptPane{Job: j.ID, Pane: j.Pane, Role: paneSweepRole(j), Reason: intent.reason}
 						settle(j, task, intent, s.paneUnlisted(ctx, a, j, task, intent, gone, "pane_unlisted"))
 						continue
 					}
-				case "":
+				case paneSweepSilentOwnAgent(j, agents):
 					a.cancelPaneSweepEndIntent(ctx, j)
 					a.releaseSilentWorktree(j)
 				}
