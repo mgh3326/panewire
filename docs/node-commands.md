@@ -2003,6 +2003,8 @@ sending anything, in this order:
    adds or changes with a credential name is `credential_name`, and one that
    becomes a Git LFS pointer is `filtered`: the push runs no hook, so it sends
    no LFS object. A file added in one commit and deleted in a later one counts.
+   A commit that holds a NUL byte is `save_failed`: git shows its message only
+   up to there, and a push sends all of it.
 2. The node saves those commits as one `text/plain` attachment on
    `task:<task>`: each commit's headers and message, and its diff against each
    parent with full binary patches. It starts with the same constant text as

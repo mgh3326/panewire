@@ -317,6 +317,17 @@ func TestWorktreeRemoveKeptCommitsRefusals(t *testing.T) {
 				nodeGit(t, f.dir, "commit", "-q", "--allow-empty", "-m", "note\n\n"+token)
 				f.head = nodeGit(t, f.dir, "rev-parse", "HEAD")
 			}},
+		// git would show hk nothing after the NUL, and push all of it.
+		{name: "NUL byte in a commit message", reason: "save_failed",
+			setup: func(t *testing.T, f *keptFixture) {
+				dir := t.TempDir()
+				who := " sample <sample@example.invalid> 1798600000 +0000"
+				writeWorktreeFile(t, dir, "commit", "tree "+nodeGit(t, f.dir, "rev-parse", "HEAD^{tree}")+"\nparent "+f.head+
+					"\nauthor"+who+"\ncommitter"+who+"\n\nnote\x00"+token)
+				oid := nodeGit(t, f.dir, "hash-object", "-t", "commit", "-w", "--literally", filepath.Join(dir, "commit"))
+				nodeGit(t, f.dir, "reset", "-q", "--hard", oid)
+				f.head = oid
+			}},
 		{name: "over the limit", reason: "too_large",
 			setup: func(t *testing.T, f *keptFixture) {
 				f.commit(t, "big.txt", strings.Repeat(strings.Repeat("a", 1023)+"\n", 48<<10))

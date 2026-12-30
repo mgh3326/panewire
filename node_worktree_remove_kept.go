@@ -148,12 +148,21 @@ func nodeKeptLook(ctx context.Context, top, head string, pull int64, ref string)
 
 // nodeKeptCheck refuses, over each commit and against each of its parents, a
 // credential name and a Git LFS pointer: a push without hooks sends no LFS
-// object. It returns, per commit, the paths to write as text in the patch.
+// object. It also refuses a commit that holds a NUL byte: git shows it only up
+// to there, and a push sends all of it. It returns, per commit, the paths to
+// write as text in the patch.
 func nodeKeptCheck(ctx context.Context, top string, commits []string) (map[string][]string, error) {
 	text := map[string][]string{}
 	blobs := map[string][]string{} // blob → the paths it was added or changed at
 	var credentials []string
 	for _, commit := range commits {
+		object, err := nodeKeptGit(ctx, top, "", "cat-file", "commit", commit)
+		if err != nil {
+			return nil, err
+		}
+		if strings.ContainsRune(object, 0) {
+			return nil, errors.New("commit holds a NUL byte")
+		}
 		out, err := nodeKeptGit(ctx, top, "", "diff-tree", "-r", "-m", "--root", "--no-commit-id",
 			"--raw", "--numstat", "-z", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
 			"--ignore-submodules=none", commit)
