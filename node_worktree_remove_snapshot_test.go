@@ -271,6 +271,29 @@ func TestWorktreeRemoveSnapshotMismatch(t *testing.T) {
 	}
 }
 
+func TestWorktreeRemoveSnapshotRecreatedIntent(t *testing.T) {
+	f := newSnapshotRemoval(t)
+	const name = "a.meta"
+	nodeGit(t, f.dir, "rm", "-q", name)
+	saved, err := handoverSnapshotPush(t.Context(), f.dir, t.TempDir(), "sample", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.proof.Commit, f.proof.Ref = saved.Commit, saved.Ref
+	f.client.nodeWorktreeHoldRename = func(from int, src string, to int, dst string) error {
+		if src == filepath.Base(f.dir) {
+			writeWorktreeFile(t, f.dir, name, "unsaved recreation")
+			nodeGit(t, f.dir, "add", "-N", name)
+		}
+		return unix.Renameat(from, src, to, dst)
+	}
+	f.check(t, nodeRemoveUntrackedUnsaved, name)
+	body, err := os.ReadFile(filepath.Join(f.dir, name))
+	if err != nil || string(body) != "unsaved recreation" {
+		t.Fatalf("recreated file lost: %q %v", body, err)
+	}
+}
+
 func TestWorktreeRemoveSnapshotLocalOnly(t *testing.T) {
 	for _, name := range []string{"note", "sub/note", "intent"} {
 		t.Run(name, func(t *testing.T) {

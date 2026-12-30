@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -585,17 +584,29 @@ func handoverSnapshotLocalOnly(ctx context.Context, top string) ([]string, error
 		return nil, err
 	}
 	paths := handoverNULs(others)
-	added, err := handoverSnapshotGit(ctx, top, nil, "", "diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=A")
+	// Compare both views of the index with an empty tree. Against HEAD a
+	// deleted path recreated with add -N looks like a modification, so an
+	// additions-only diff would miss its unsaved contents. With no stdin,
+	// hash-object hashes zero bytes using the repository's object format.
+	empty, err := handoverSnapshotGit(ctx, top, nil, "", "hash-object", "-t", "tree", "--stdin")
 	if err != nil {
 		return nil, err
 	}
-	withIntent, err := handoverSnapshotGit(ctx, top, nil, "", "diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=A", "--ita-visible-in-index")
+	diff := []string{"diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=A", strings.TrimSpace(empty)}
+	added, err := handoverSnapshotGit(ctx, top, nil, "", append(diff, "--ita-invisible-in-index")...)
 	if err != nil {
 		return nil, err
 	}
-	staged := handoverNULs(added)
+	withIntent, err := handoverSnapshotGit(ctx, top, nil, "", append(diff, "--ita-visible-in-index")...)
+	if err != nil {
+		return nil, err
+	}
+	staged := make(map[string]bool)
+	for _, path := range handoverNULs(added) {
+		staged[path] = true
+	}
 	for _, path := range handoverNULs(withIntent) {
-		if !slices.Contains(staged, path) {
+		if !staged[path] {
 			paths = append(paths, path)
 		}
 	}
