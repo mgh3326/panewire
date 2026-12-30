@@ -70,6 +70,16 @@ func writeQuotaStatusTable(out io.Writer, now time.Time, host quotaStatusHost, c
 			if len(rows) == 0 {
 				rows = append(rows, quotaStatusRow{window: "-", used: "-", resets: "-"})
 			}
+			// A reading that carries a provider-credit balance (commandcode)
+			// gets one more row for it; a balance that alone refuses the
+			// account shows the gate's refusal beside the number.
+			if r.Balance != nil {
+				row := quotaStatusRow{window: "balance", used: fmt.Sprintf("%g", *r.Balance), resets: "-"}
+				if r.Refused != "" {
+					row.resets = r.Refused
+				}
+				rows = append(rows, row)
+			}
 		}
 		for _, row := range rows {
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", host.Host, r.Pool, account, row.window, row.used, row.resets, freshness, band)

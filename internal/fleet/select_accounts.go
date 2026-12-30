@@ -485,9 +485,9 @@ func (p *selPlan) classify(c *selCand, v PoolView) {
 			// the store caches readings, so the balance at hand can predate the
 			// rejection and must not lift the mark. A reading with no balance
 			// says nothing, so the mark holds.
-			if v.Balance != nil && *v.Balance < 1 {
-				c.reason = fmt.Sprintf("credit_exhausted balance=%g", *v.Balance)
-				c.code, c.outcome = outcomeQuotaExhausted, "dropped:"+c.reason
+			if why := CreditBalanceRefusal(c.row.Pool, v.Balance); why != "" {
+				c.reason = why
+				c.code, c.outcome = outcomeQuotaExhausted, "dropped:"+why
 				c.tier = -1
 				return
 			}

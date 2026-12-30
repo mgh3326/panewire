@@ -30,6 +30,13 @@ type quotaReading struct {
 	AgeSeconds *float64      `json:"age_seconds"`
 	Stale      bool          `json:"stale"`
 	Buckets    []quotaBucket `json:"buckets"`
+	// Balance is the account's remaining provider credits when the stored
+	// reading carries one (commandcode's commandcode:balance, decision 403);
+	// left out when unknown, never shown as zero. Refused is the refusal the
+	// balance alone produces, in the gate's form (fleet.CreditBalanceRefusal);
+	// left out when the balance does not refuse.
+	Balance *float64 `json:"balance,omitempty"`
+	Refused string   `json:"refused,omitempty"`
 	// Class, Credit and Presence are set only for a credit pool's line: the
 	// operator's pool class, the manual credit entry's state (live, expired,
 	// absent, or unknown when the store could not be read) and whether this
@@ -140,6 +147,7 @@ func runNativeQuotaStatus(ctx context.Context, jsonOutput bool, out, errOut io.W
 	for i := range readings {
 		r := &readings[i]
 		r.AnnouncedReset = fleet.AnnouncedResetStatusOf(resets, r.Pool, r.Account, r.statusWindows(), generatedAt)
+		r.Refused = fleet.CreditBalanceRefusal(r.Pool, r.Balance)
 	}
 	statusHost := quotaStatusHost{Host: host, Readings: readings}
 	if jsonOutput {
