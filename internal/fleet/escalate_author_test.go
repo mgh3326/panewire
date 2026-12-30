@@ -37,6 +37,84 @@ func TestLadderStepSameModelNextEffort(t *testing.T) {
 	}
 }
 
+func TestLadderProfileSuffix(t *testing.T) {
+	rows := []CatalogRow{
+		{Pool: "devin", Profile: "devin-swe21", Effort: "high", Grade: "A", Gate: defaultGate},
+		{Pool: "devin", Profile: "devin-swe21-max", Effort: "max", Grade: "A", Gate: escalationGate},
+		{Pool: "agy", Profile: "agy-hydrogen-xhigh", Effort: "xhigh", Grade: "A", Gate: escalationGate},
+		{Pool: "devin", Profile: "devin-swe2", Effort: "high", Grade: "A", Gate: defaultGate},
+		{Pool: "devin", Profile: "devin-swe2-flash", Effort: "high", Grade: "A", Gate: defaultGate},
+		{Pool: "devin", Profile: "devin-swe2-medium", Effort: "medium", Grade: "A", Gate: defaultGate},
+	}
+	for _, tc := range []struct {
+		pool, profile, recorded, kind, want, effort string
+	}{
+		{"devin", "devin-swe21-medium", "high", ladderSameModelNextEffort, "devin-swe21", "high"},
+		{"devin", "devin-swe21", "medium", ladderSameModelNextEffort, "devin-swe21-max", "max"},
+		{"agy", "agy-hydrogen-high", "", ladderSameModelNextEffort, "agy-hydrogen-xhigh", "xhigh"},
+		{"devin", "devin-swe2-flash-medium", "", ladderSameModelNextEffort, "devin-swe2-flash", "high"},
+		{"devin", "devin-swe2-flash-max", "", ladderNextModelAtEntry, "devin-swe2-medium", "medium"},
+	} {
+		t.Run(tc.profile, func(t *testing.T) {
+			a, _, _ := selFixture(t, "A", rows, nil, nil)
+			from := LadderPick{Pool: tc.pool, Profile: tc.profile, Effort: tc.recorded, Family: tc.pool}
+			step, ok, err := a.NextLadderRung(t.Context(), from, "A", "T1")
+			if err != nil || !ok || step.Kind != tc.kind || step.Pick.Profile != tc.want || step.Pick.Effort != tc.effort {
+				t.Fatalf("want %s to %s@%s, got %+v ok=%v err=%v", tc.kind, tc.want, tc.effort, step, ok, err)
+			}
+		})
+	}
+}
+
+func TestLadderProfileSuffixEligibility(t *testing.T) {
+	retired := "2026-01-01"
+	rows := []CatalogRow{
+		{Pool: "devin", Profile: "devin-swe21-high", Effort: "high", Grade: gradeUnrated, Gate: defaultGate},
+		{Pool: "devin", Profile: "devin-swe21-high", Effort: "high", Grade: "A", Gate: defaultGate, RetiredAt: &retired},
+		{Pool: "devin", Profile: "devin-swe21-high", Effort: "high", Grade: "A", Gate: "consult_only"},
+		{Pool: "devin", Profile: "devin-swe21-high", Effort: "high", Grade: "B", Gate: defaultGate},
+		{Pool: "other", Profile: "devin-swe21-high", Effort: "high", Grade: "A", Gate: defaultGate},
+		{Pool: "devin", Profile: "devin-swe21", Effort: "high", Grade: "A", Gate: defaultGate},
+	}
+	a, _, q := selFixture(t, "A", rows, nil, nil)
+	from := LadderPick{Pool: "devin", Profile: "devin-swe21-medium", Family: "devin"}
+	step, ok, err := a.NextLadderRung(t.Context(), from, "A", "T1")
+	if err != nil || !ok || step.Pick.Profile != "devin-swe21" || step.Pick.Pool != "devin" {
+		t.Fatalf("want eligible bare row, got %+v ok=%v err=%v", step, ok, err)
+	}
+	q.CatalogRows = append(rows, CatalogRow{Pool: "devin", Profile: "devin-swe21-high", Effort: "high", Grade: "A", Gate: defaultGate})
+	step, ok, err = a.NextLadderRung(t.Context(), from, "A", "T1")
+	if err != nil || !ok || step.Pick.Profile != "devin-swe21-high" || step.Pick.Pool != "devin" {
+		t.Fatalf("want preferred suffixed row, got %+v ok=%v err=%v", step, ok, err)
+	}
+}
+
+func TestLadderProfileSuffixOtherFamily(t *testing.T) {
+	rows := []CatalogRow{
+		{Pool: "agy", Profile: "agy-helium-xhigh", Effort: "xhigh", Grade: "A", Gate: escalationGate},
+		{Pool: "agy", Profile: "agy-hydrogen-medium", Effort: "medium", Grade: "A", Gate: defaultGate},
+		{Pool: "devin", Profile: "devin-swe2", Effort: "high", Grade: "A", Gate: defaultGate, ModelID: "swe-2"},
+	}
+	a, _, q := selFixture(t, "A", rows, nil, []string{"devin"})
+	q.GateDo = gatePools(map[string]string{"devin-swe2": "devin"})
+	from := LadderPick{Pool: "agy", Profile: "agy-helium-high", Family: "google"}
+	step, ok, err := a.NextLadderRung(t.Context(), from, "A", "T1")
+	if err != nil || !ok || step.Kind != ladderNextModelAtEntry || step.Pick.Profile != "agy-hydrogen-medium" {
+		t.Fatalf("want next model at the agy cap, got %+v ok=%v err=%v", step, ok, err)
+	}
+	for _, profile := range []string{"agy-helium-high", "agy-helium-unknown"} {
+		q.CatalogRows = rows
+		if profile == "agy-helium-high" {
+			q.CatalogRows = []CatalogRow{rows[0], rows[2]}
+		}
+		from.Profile = profile
+		step, ok, err := a.NextLadderRung(t.Context(), from, "A", "T1")
+		if err != nil || !ok || step.Kind != ladderOtherFamilySameGrade || step.Pick.Profile != "devin-swe2" {
+			t.Fatalf("from %s want other family, got %+v ok=%v err=%v", profile, step, ok, err)
+		}
+	}
+}
+
 // At the family's cap the next model enters at its entry effort; a rung above
 // the cap is never a step, even when the catalog has one.
 func TestLadderStepStopsAtFamilyCap(t *testing.T) {
