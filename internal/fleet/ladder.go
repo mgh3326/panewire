@@ -54,6 +54,7 @@ type LadderFamily struct {
 	Ends       string            `json:"ends,omitempty"`
 	FreeUntil  any               `json:"free_until,omitempty"`
 	Models     []string          `json:"models"`
+	EffortVia  string            `json:"effort_via"`
 	Efforts    []string          `json:"efforts,omitempty"`
 	LadderCap  string            `json:"ladder_cap,omitempty"`
 	CapByModel map[string]string `json:"ladder_cap_by_model,omitempty"`
@@ -127,6 +128,9 @@ func (a *App) NextLadderRung(ctx context.Context, from LadderPick, grade, t stri
 		return LadderStep{}, false, fail(exitConfig, "POLICY_UNAVAILABLE: bench catalog unreadable: %v", err)
 	}
 	fam, known := families.Families[from.Pool]
+	if fam.EffortVia == "profile_suffix" {
+		from.Profile, from.Effort = fam.ladderPosition(rows, from)
+	}
 	if known && slices.Contains(fam.Models, from.Profile) {
 		if pick, ok := ladderNextEffort(rows, from, fam, grade); ok {
 			return LadderStep{Kind: ladderSameModelNextEffort, Pick: pick}, true, nil
@@ -143,6 +147,27 @@ func (a *App) NextLadderRung(ctx context.Context, from LadderPick, grade, t stri
 		return LadderStep{}, false, err
 	}
 	return LadderStep{Kind: ladderOtherFamilySameGrade, Pick: pick.pick()}, true, nil
+}
+
+// ladderPosition resolves a suffix pool's starting model and effort. A bare
+// model is an exact match even if its last word is itself an effort.
+func (fam LadderFamily) ladderPosition(rows []CatalogRow, from LadderPick) (string, string) {
+	if slices.Contains(fam.Models, from.Profile) {
+		for _, row := range rows {
+			if row.Pool == from.Pool && row.Profile == from.Profile && row.Effort != "" {
+				return from.Profile, row.Effort
+			}
+		}
+		return from.Profile, from.Effort
+	}
+	var model, effort string
+	for _, candidate := range fam.Models {
+		suffix, ok := strings.CutPrefix(from.Profile, candidate+"-")
+		if ok && len(candidate) > len(model) && slices.Contains(fam.Efforts, suffix) {
+			model, effort = candidate, suffix
+		}
+	}
+	return model, effort
 }
 
 // ladderNextEffort is step 1: the same model one effort step up, up to the
@@ -176,7 +201,7 @@ func ladderNextEffort(rows []CatalogRow, from LadderPick, fam LadderFamily, grad
 		return LadderPick{}, false
 	}
 	for _, effort := range efforts[start+1 : min(limit, len(efforts))] {
-		if row, ok := ladderRow(rows, from.Profile, effort, grade); ok {
+		if row, ok := fam.ladderRow(rows, from.Pool, from.Profile, effort, grade); ok {
 			return ladderPick(row, from.Family), true
 		}
 	}
@@ -195,17 +220,31 @@ func ladderNextModel(rows []CatalogRow, from LadderPick, fam LadderFamily, grade
 		return LadderPick{}, false
 	}
 	for _, model := range fam.Models[at+1:] {
-		if row, ok := ladderRow(rows, model, entry, grade); ok {
+		if row, ok := fam.ladderRow(rows, from.Pool, model, entry, grade); ok {
 			return ladderPick(row, from.Family), true
 		}
 	}
 	return LadderPick{}, false
 }
 
-// ladderRow is the live catalog rung a step may take: not retired, an ordinary
-// or escalation gate (never consult-only), and a grade that covers the task.
-func ladderRow(rows []CatalogRow, profile, effort, grade string) (CatalogRow, bool) {
+// ladderRow prefers an eligible explicit effort profile to a bare model.
+func (fam LadderFamily) ladderRow(rows []CatalogRow, pool, model, effort, grade string) (CatalogRow, bool) {
+	if fam.EffortVia != "profile_suffix" {
+		return eligibleLadderRow(rows, "", model, effort, grade)
+	}
+	if row, ok := eligibleLadderRow(rows, pool, model+"-"+effort, effort, grade); ok {
+		return row, true
+	}
+	return eligibleLadderRow(rows, pool, model, effort, grade)
+}
+
+// eligibleLadderRow applies the existing gate and grade rules. Only suffix
+// pools require a pool match.
+func eligibleLadderRow(rows []CatalogRow, pool, profile, effort, grade string) (CatalogRow, bool) {
 	for _, row := range rows {
+		if pool != "" && row.Pool != pool {
+			continue
+		}
 		if row.Profile != profile || row.Effort != effort || row.RetiredAt != nil {
 			continue
 		}

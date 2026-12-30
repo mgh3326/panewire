@@ -151,6 +151,16 @@ The CLI reads the author's hk job record (`profile`, `effort`, `pool`,
    - at the top of the family, one try on a seat of another family at the same
      task grade, resolved by the ordinary selection core.
 
+For pools with `effort_via: profile_suffix` (devin and agy), steps 1 and 2
+use the longest listed model that matches the profile exactly or with a
+known effort suffix. The suffix gives the current effort. For a bare model,
+the ladder uses its catalog effort, then the recorded effort, then `medium`.
+At either step it prefers an eligible `model-effort` row over a bare model
+row in the same pool. Both must list the requested effort. For example,
+`devin-swe21-medium` climbs to `devin-swe21` at high, then to
+`devin-swe21-max`. The agy cap is high except for `agy-hydrogen`, which
+can climb to xhigh.
+
 A step never goes to a rung graded below the task and never to a consult-only
 rung. When no step is left the CLI still sends the request with no rung, so
 the hub owns the design-lane record for that outcome too.
