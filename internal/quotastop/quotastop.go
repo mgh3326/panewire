@@ -130,12 +130,13 @@ var (
 	creditAnthropic = regexp.MustCompile(`(?i)credit balance is too low`)
 	creditOpenAI    = regexp.MustCompile(`(?i)^(?:(?:⏺\s*)?(?:(?:(?:original )?error|api error):\s*)?429\b.*(?:insufficient_quota|exceeded your current quota)|(?:error:\s*)?you exceeded your current quota)`)
 	// creditCommandcode is the Command Code provider's rejection as omp renders
-	// it as an error row. It anchors on the status and omp's error prefixes,
-	// never on the sentence anywhere in ordinary output. The sentence itself
+	// it as an error row, optionally behind omp's retry-failed banner prefix.
+	// It anchors on the status and omp's error prefixes, never on the sentence
+	// anywhere in ordinary output. The sentence itself
 	// may wrap, so creditCommandcodeRowStart also gates its continuation.
-	creditCommandcode         = regexp.MustCompile(`(?i)^(?:⏺\s*)?(?:api error:\s*)?(?:(?:original )?error:\s*)?(?:400|429)\s+you have insufficient credits to make this request`)
-	creditCommandcodeHeadFlat = regexp.MustCompile(`(?i)^(?:⏺)?(?:apierror:)?(?:(?:original)?error:)?(?:400|429)`)
-	creditCommandcodeRowStart = regexp.MustCompile(`(?i)^(?:⏺\s*)?(?:api error:\s*)?(?:(?:original )?error:\s*)?(?:400|429)\b`)
+	creditCommandcode         = regexp.MustCompile(`(?i)^(?:(?-i:✘ Retry failed after \d+ attempts: ))?(?:⏺\s*)?(?:api error:\s*)?(?:(?:original )?error:\s*)?(?:400|429)\s+you have insufficient credits to make this request`)
+	creditCommandcodeHeadFlat = regexp.MustCompile(`(?i)^(?:✘retryfailedafter\d+attempts:)?(?:⏺)?(?:apierror:)?(?:(?:original)?error:)?(?:400|429)`)
+	creditCommandcodeRowStart = regexp.MustCompile(`(?i)^(?:(?-i:✘ Retry failed after \d+ attempts: ))?(?:⏺\s*)?(?:api error:\s*)?(?:(?:original )?error:\s*)?(?:400|429)\b`)
 	// limitCommandcode is the Command Code provider's window limit as omp
 	// renders it as the error row ("Error: 429 You've reached your 5-hour usage
 	// limit for your plan. Your limit resets at 2026-11-18T08:31:56.856Z. Please
@@ -147,12 +148,13 @@ var (
 	// rendered error row (the status, omp's "Error:" / "API Error:" prefix and
 	// the "⏺" mark), never on the sentence anywhere in ordinary output.
 	limitCommandcodeNamed = regexp.MustCompile(`^you'vereachedyour[a-z-]+usagelimit`)
-	// limitCommandcodeStart is the row's first words alone: a narrow pane wraps
-	// the row before the window is named, and the rest joins from the rows
+	// The retry-failed banner prefix is optional here exactly as for a credit
+	// rejection. limitCommandcodeStart is the row's first words alone: a narrow
+	// pane wraps the row before the window is named, and the rest joins from the rows
 	// below (statusBlockOf). It starts a status only while the row still reads
 	// as the start of the sentence (limitMessagePrefix); classification
 	// needs limitCommandcodeFull on the joined row.
-	limitCommandcodeStart = regexp.MustCompile(`(?i)^(?:⏺\s*)?(?:(?:api )?error:\s*)?429\s+you[’']ve\b`)
+	limitCommandcodeStart = regexp.MustCompile(`(?i)^(?:(?-i:✘ Retry failed after \d+ attempts: ))?(?:⏺\s*)?(?:(?:api )?error:\s*)?429\s+you[’']ve\b`)
 	// limitCommandcodeReset is the row's own reset: an RFC 3339 timestamp.
 	// It is read from the row with its whitespace removed, so a timestamp the
 	// pane wrapped at its edge still reads whole.
@@ -438,22 +440,29 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 		raw := rows[i]
 		line := strings.TrimSpace(raw)
 		indent := len(raw) - len(strings.TrimLeft(raw, " \t"))
+		trimmedLine := line
+		acceptStatus := func(candidate string) bool {
+			if strings.HasPrefix(candidate, "✘") && !strings.HasPrefix(trimmedLine, "✘") {
+				return false
+			}
+			return isStatus(candidate)
+		}
 		prevEdge := afterEdge
 		afterEdge = ruleLine(line) && afterPrompt
 		afterPrompt = promptChrome(line)
 		// chrome counts the rows under a Claude limit row that belong to it, and
 		// menu reports the dialog among them.
 		chrome, menu := 0, false
-		if stripped := strings.TrimLeft(line, statusPrefixes); claude.MatchString(stripped) && isStatus(stripped) {
+		if stripped := strings.TrimLeft(line, statusPrefixes); claude.MatchString(stripped) && acceptStatus(stripped) {
 			chrome, menu = claudeLimitChrome(rows[i+1:])
 		}
 		// The dialog closes the screen: any row under it is later output, except
 		// a new limit row, which starts a new status.
-		if dialog && line != "" && !isStatus(strings.TrimLeft(line, statusPrefixes)) {
+		if dialog && line != "" && !acceptStatus(strings.TrimLeft(line, statusPrefixes)) {
 			later = true
 		}
 		switch {
-		case statusArea && indent == 0 && line != "" && !isStatus(strings.TrimLeft(line, statusPrefixes)):
+		case statusArea && indent == 0 && line != "" && !acceptStatus(strings.TrimLeft(line, statusPrefixes)):
 			// Flush-left rows under the continue footer are not Claude's status area
 			// (hk 8475 review): a typed turn, a composer, or transcript output shows
 			// the pane has moved on, and the stop ends even with no composer after it.
@@ -465,7 +474,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 			if userTurn(line) && !promptChrome(line) {
 				open, gap = true, false
 			}
-		case statusArea && !isStatus(strings.TrimLeft(line, statusPrefixes)):
+		case statusArea && !acceptStatus(strings.TrimLeft(line, statusPrefixes)):
 			// Indented rows under the continue footer are the statusline hook's and
 			// the permission row, chrome whatever their wording. They are not kept in
 			// the block, so no statusline text can change the stop's pool or reset. A
@@ -485,7 +494,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 			// guidance below it (hk 8566). Only the banner's own words join, and
 			// only directly under it; any other row is output.
 			status += " " + line
-		case open && !menu && !promptChrome(line) && !userTurn(line) && !freshLimitAfterTurn(raw, line, gap, isStatus):
+		case open && !menu && !promptChrome(line) && !userTurn(line) && !freshLimitAfterTurn(raw, line, gap, acceptStatus):
 			// Under a user turn with no rule yet: agent output or a message
 			// row of unknown ownership. A flush-left status after a blank row
 			// is the exception: it is how a new limit follows a user turn. The
@@ -503,26 +512,29 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 			tail = append(tail, "────")
 		case userTurn(line):
 			open, gap = true, false
+			if found && commandcodeRetryBanner(status) {
+				later = true
+			}
 		default:
 			dailyRow := devinDailyPaidRow(line)
 			line = strings.TrimLeft(line, statusPrefixes)
-			if found && creditCommandcodeRow(status) && !creditCommandcodeComplete(status) && creditCommandcodeWrapContinues(status, line) {
+			if found && creditCommandcodeRow(status) && creditCommandcodeWrapContinues(status, line) {
 				// The Command Code error can wrap at any row boundary, including
 				// inside its provider type suffix. Continue only while the joined
 				// text remains a prefix of a complete provider error.
 				status += " " + line
 				tail = nil
-			} else if found && creditCommandcodeRow(status) && !creditCommandcodeComplete(status) && !isStatus(line) {
+			} else if found && creditCommandcodeRow(status) && !creditCommandcodeComplete(status) && !acceptStatus(line) {
 				// An invalid continuation closes this candidate. Do not reinterpret
 				// a trailing insufficient_quota fragment as a new OpenAI error.
 				later = true
-			} else if found && creditCommandcodeComplete(status) && ompModelFooterRow(line) {
+			} else if found && commandcodeCompleteStatus(status) && ompCommandcodeChromeRow(line) {
 				tail = append(tail, line)
 			} else if found && creditCommandcodeComplete(status) && creditCommandcodeContinuationRow(line) {
 				// Keep omp's known wrapped error tail with the status row even if
 				// a fragment such as insufficient_quota resembles OpenAI's error.
 				tail = append(tail, line)
-			} else if isStatus(line) && (!devinDailyPaidRow(line) || dailyRow) {
+			} else if acceptStatus(line) && (!devinDailyPaidRow(line) || dailyRow) {
 				status, tail, found, later, open = line, nil, true, false, false
 				dialog = menu
 				i += chrome
@@ -734,7 +746,31 @@ func creditCommandcodeComplete(text string) bool {
 	return false
 }
 
+var commandcodeRetryBannerStart = regexp.MustCompile(`^✘ Retry failed after \d+ attempts: `)
+
+func commandcodeRetryBanner(line string) bool {
+	return commandcodeRetryBannerStart.MatchString(line)
+}
+
+func commandcodeCompleteStatus(status string) bool {
+	if creditCommandcodeRow(status) {
+		return creditCommandcodeComplete(status)
+	}
+	return limitCommandcodeStart.MatchString(status) && limitMessageDone(status)
+}
+
+func ompCommandcodeChromeRow(line string) bool {
+	return line == "Dismissed when you send your next message." || ompBriefLabelRow(line) || ompModelFooterRow(line)
+}
+
+func ompBriefLabelRow(line string) bool {
+	return strings.HasPrefix(line, "📨 BRIEF:")
+}
+
 func ompModelFooterRow(line string) bool {
+	if rest, ok := strings.CutPrefix(line, "π > "); ok {
+		line = rest
+	}
 	var model string
 	for _, glyph := range []string{"○", "◔", "◑", "◒", "◕", "◉", "⬢"} {
 		if rest, ok := strings.CutPrefix(line, glyph+" "); ok {
@@ -782,6 +818,7 @@ func creditCommandcodeFlat(text string) string {
 
 var creditCommandcodeMessages = []string{
 	"youhaveinsufficientcreditstomakethisrequest.pleasepurchasemorecreditstocontinueusingtheservice.(type=invalid_request_error)",
+	"youhaveinsufficientcreditstomakethisrequest.pleasepurchasemorecreditstocontinueusingtheservice.(type=invalid_request_errorparam=bad_request)",
 	"youhaveinsufficientcreditstomakethisrequest.(type=invalid_request_error",
 	"youhaveinsufficientcreditstomakethisrequest.pleasepurchasemorecreditstocontinueusingtheservice.(type=rate_limit_errorparam=insufficient_quota)",
 	"youhaveinsufficientcreditstomakethisrequest.(type=rate_limit_errorparam=insufficient_quota)",
@@ -834,7 +871,7 @@ var (
 	}()
 	limitRetryMessage = limitFlat("Retry failed after 1 attempts: Provider requested 5075005ms wait, exceeds retry.maxDelayMs")
 	limitFlatNumber   = regexp.MustCompile(`\d[0-9:.\-+tz]*`)
-	limitFlatPrefix   = regexp.MustCompile(`^⏺?(?:(?:api)?error:)?`)
+	limitFlatPrefix   = regexp.MustCompile(`^(?:✘retryfailedafterattempts:)?⏺?(?:(?:api)?error:)?`)
 )
 
 // limitFlat lower-cases text, drops whitespace and every number or timestamp,
