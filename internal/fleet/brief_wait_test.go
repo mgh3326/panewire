@@ -165,7 +165,7 @@ func TestBriefWaitTimeoutAcceptsBothStreams(t *testing.T) {
 	body := `{"error":{"code":"timeout","message":"timed out"}}`
 	for name, r := range map[string]Result{"stdout": {Code: 1, Out: body}, "stderr": {Code: 1, Err: body}} {
 		t.Run(name, func(t *testing.T) {
-			if got := briefWaitOutcome(r); got != "timeout" {
+			if got, _ := briefWaitOutcome(r); got != "timeout" {
 				t.Fatalf("outcome=%q", got)
 			}
 		})
