@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/mgh3326/panewire/internal/fleet"
+	"github.com/mgh3326/panewire/internal/quotastop"
 	"github.com/mgh3326/panewire/internal/textbound"
 )
 
@@ -194,6 +195,13 @@ func Prompt(ctx context.Context, store *Store, client *HerdrClient, req PromptRe
 		return recordFailureForRequestWithPane(ctx, store, id, req, promptHash, body, req.StorePromptBody, sendPane, pre.Revision, digest(pre.Text), "ambiguous", err)
 	} else if shown {
 		return recordFailureForRequestWithPane(ctx, store, id, req, promptHash, body, req.StorePromptBody, sendPane, pre.Revision, digest(pre.Text), "passed", &codedError{ExitDeliveryFailure, errors.New("target_not_ready: account_prompt: the pane waits at Claude's account choice and nothing was sent; choose the account in the pane, then send again")})
+	}
+	// hk 11936: nor into agy's plan-limit dialog, whose preselected row buys a
+	// plan.
+	if shown, err := promptShowsAgyQuotaDialog(ctx, client, sendPane); err != nil {
+		return recordFailureForRequestWithPane(ctx, store, id, req, promptHash, body, req.StorePromptBody, sendPane, pre.Revision, digest(pre.Text), "ambiguous", err)
+	} else if shown {
+		return recordFailureForRequestWithPane(ctx, store, id, req, promptHash, body, req.StorePromptBody, sendPane, pre.Revision, digest(pre.Text), "passed", &codedError{ExitDeliveryFailure, errors.New("target_not_ready: agy_quota_dialog: the pane waits at agy's plan-limit dialog and nothing was sent; close the dialog with Esc, then send again")})
 	}
 	d := Delivery{DeliveryID: id, Sender: req.Sender, TargetInput: req.Target, ResolvedPaneID: pane.PaneID, ResolvedWorkspaceID: pane.WorkspaceID,
 		SourcePath: req.Path, PromptSHA256: promptHash, BodyStored: req.StorePromptBody, RequestedAtMS: time.Now().UnixMilli(),
@@ -796,6 +804,16 @@ func promptShowsAccountChoice(ctx context.Context, c *HerdrClient, p paneIdentit
 		return accountPromptShown(p.Harness, screen.Text), err
 	}
 	return accountPromptShown(p.Harness, decodeRead(raw).Text), nil
+}
+
+// promptShowsAgyQuotaDialog reads an agy pane's visible screen for the
+// plan-limit dialog (hk 11936). Other harnesses are not read.
+func promptShowsAgyQuotaDialog(ctx context.Context, c *HerdrClient, p paneIdentity) (bool, error) {
+	if !strings.EqualFold(p.Harness, "agy") {
+		return false, nil
+	}
+	screen, err := readPane(ctx, c, p, "visible")
+	return quotastop.AgyQuotaDialogShown(p.Harness, screen.Text), err
 }
 
 // promptSend types body into the resolved pane. A pane-level harness (cmd) is

@@ -1,0 +1,40 @@
+  entries exist. Re-running TestWorktreeRemoveLeftoversRefusals/unmerged.
+
+○ Thought for 4.8s (Target test passed successfully on the initial attempt. Executing broader acceptance verificat...)
+○ Running (test -z "$(gofmt -l .)" && go vet ./... && GOMAXPROCS=4 go test -p 2 . -run 'Workt...) (ctrl+o to expand)
+
+⚠ You've reached your Antigravity Starter Quota limit. Resets Jan 6 at 12:07 PM.
+Google AI Plus users receive the minimum base limits on Antigravity. You can upgrade to Google AI Pro or above to
+receive higher rate limits.
+Upgrade your plan:
+https://antigravity.google/g1-upgrade?utm_campaign=argon_cli_limit
+Error ID: 00000000-0000-0000-0000-000000000000-147
+
+● Ran (git status -sb && git diff --stat) (ctrl+o to expand)
+
+⚠ You've reached your Antigravity Starter Quota limit. Resets Jan 6 at 12:07 PM.
+Google AI Plus users receive the minimum base limits on Antigravity. You can upgrade to Google AI Pro or above to
+receive higher rate limits.
+Upgrade your plan:
+https://antigravity.google/g1-upgrade?utm_campaign=argon_cli_limit
+Error ID: 00000000-0000-0000-0000-000000000000-151
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Antigravity CLI  quota limit reached
+Quota limit reached  (Antigravity Starter Quota)
+
+> Upgrade your plan
+  Google AI Plus users receive the minimum base limits on Antigravity. You can upgrade to Google AI Pro or above to
+  receive higher rate limits.
+  Add AI credits
+  Purchase top-up credits in your browser
+  Switch model
+  Continue with another available model (/model)
+  Not now
+  Wait until quota resets Jan 6 at 12:07 PM
+
+Keyboard: ↑/↓ Navigate  enter Select  esc Close
+
+                                                                              Gemini Helium · high · 1 task(s) · /tasks

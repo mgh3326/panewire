@@ -22,6 +22,7 @@ import (
 	"github.com/mgh3326/panewire/internal/envfile"
 	"github.com/mgh3326/panewire/internal/herdrpanes"
 	"github.com/mgh3326/panewire/internal/loginscreen"
+	"github.com/mgh3326/panewire/internal/quotastop"
 )
 
 func (a *App) launchArgs(s Seat, l Launch) ([]string, []string, error) {
@@ -966,7 +967,7 @@ func (a *App) sendBriefTracking(ctx context.Context, kind, pane, brief string, m
 	if e != nil {
 		return "", e
 	}
-	if e = a.refuseAccountPrompt(kind, pane, initial); e != nil {
+	if e = a.refusePaneDialog(kind, pane, initial); e != nil {
 		return "", e
 	}
 	if kind == "codex" {
@@ -1220,12 +1221,12 @@ func (a *App) pressReturn(ctx context.Context, kind, pane string) error {
 	// The caller's screen can be a second old, so the pane is read again right
 	// before the keypress (hk 11019), at the agent level the key goes to. The
 	// confirm loop's own pane reads are not part of this check.
-	if kind == "claude" {
+	if kind == "claude" || kind == "agy" {
 		screen, e := a.agentVisible(ctx, pane)
 		if e != nil {
 			return e
 		}
-		if e = a.refuseAccountPrompt(kind, pane, screen); e != nil {
+		if e = a.refusePaneDialog(kind, pane, screen); e != nil {
 			return e
 		}
 	}
@@ -1239,6 +1240,18 @@ func (a *App) refuseAccountPrompt(kind, pane, screen string) error {
 		return nil
 	}
 	return fail(exitSubmitUnconfirmed, "BRIEF_SUBMISSION_UNCONFIRMED: session=%s pane=%s; account_prompt: the pane waits at Claude's account choice, so nothing more is typed or pressed", a.herdrSession(), pane)
+}
+
+// refusePaneDialog is the check before the brief is typed or Return is pressed:
+// refuseAccountPrompt, and agy's plan-limit dialog (hk 11936), whose
+// preselected row buys a plan. The confirm polls do not ask about agy's dialog:
+// an agy brief lands on a working report, and a limit met on that first turn is
+// the quota stop's to handle.
+func (a *App) refusePaneDialog(kind, pane, screen string) error {
+	if quotastop.AgyQuotaDialogShown(kind, screen) {
+		return fail(exitSubmitUnconfirmed, "BRIEF_SUBMISSION_UNCONFIRMED: session=%s pane=%s; agy_quota_dialog: the pane waits at agy's plan-limit dialog, so nothing more is typed or pressed", a.herdrSession(), pane)
+	}
+	return a.refuseAccountPrompt(kind, pane, screen)
 }
 
 // briefWaitOutcome accepts only the lifecycle responses understood by deliver.
