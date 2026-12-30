@@ -1,0 +1,40 @@
+● Edited 1 file (login_screen_retry_t11931_test.go)
+● Ran (gofmt -l . && test -z "$(gofmt -l .)" && GOMAXPROCS=4 go test -p 2 -run 'TestLo...) failed (ctrl+o to expand)
+
+  I fixed the missing job_id and pane fields on the fake job.spawn.result frame in login_screen_retry_t11931_test.go
+  (and matched the --job argument to job-11931). I'm now running the targeted root tests followed by GOMAXPROCS=4 go
+  test -p 2 -timeout 10m ./internal/fleet.
+
+⚠ You've reached your Antigravity Starter Quota limit. Resets Jan 6 at 12:07 PM.
+Google AI Plus users receive the minimum base limits on Antigravity. You can upgrade to Google AI Pro or above to
+receive higher rate limits.
+Upgrade your plan:
+https://antigravity.google/g1-upgrade?utm_campaign=argon_cli_limit
+Error ID: 00000000-0000-0000-0000-000000000000-108
+
+⚠ You've reached your Antigravity Starter Quota limit. Resets Jan 6 at 12:07 PM.
+Google AI Plus users receive the minimum base limits on Antigravity. You can upgrade to Google AI Pro or above to
+receive higher rate limits.
+Upgrade your plan:
+https://antigravity.google/g1-upgrade?utm_campaign=argon_cli_limit
+Error ID: 00000000-0000-0000-0000-000000000000-110
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Antigravity CLI  quota limit reached
+Quota limit reached  (Antigravity Starter Quota)
+
+> Upgrade your plan
+  Google AI Plus users receive the minimum base limits on Antigravity. You can upgrade to Google AI Pro or above to
+  receive higher rate limits.
+  Add AI credits
+  Purchase top-up credits in your browser
+  Switch model
+  Continue with another available model (/model)
+  Not now
+  Wait until quota resets Jan 6 at 12:07 PM
+
+Keyboard: ↑/↓ Navigate  enter Select  esc Close
+
+                                                                                                   Gemini Helium · high

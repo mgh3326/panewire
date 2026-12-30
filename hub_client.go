@@ -27,6 +27,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"github.com/mgh3326/panewire/internal/fleet"
 	"github.com/mgh3326/panewire/internal/jobowner"
+	"github.com/mgh3326/panewire/internal/quotastop"
 	"github.com/mgh3326/panewire/internal/spawnargs"
 )
 
@@ -1022,6 +1023,11 @@ func relayInjectForHarnessGuarded(ctx context.Context, pane, harness, text strin
 	// session.
 	if accountPromptShown(harness, presend.visible) {
 		return relayInjectResult{Outcome: relayInjectMaybeInPane, Harness: harness, Evidence: relayAccountPromptEvidence}
+	}
+	// hk 11936: agy's plan-limit dialog preselects "Upgrade your plan", so the
+	// Enter of a send there buys a plan.
+	if quotastop.AgyQuotaDialogShown(harness, presend.visible) {
+		return relayInjectResult{Outcome: relayInjectMaybeInPane, Harness: harness, Evidence: "presend:agy_quota_dialog"}
 	}
 	if guard != nil && !guard(presend.visible) {
 		return relayInjectResult{Outcome: relayInjectMaybeInPane, Harness: harness, Evidence: "presend:guard_rejected"}

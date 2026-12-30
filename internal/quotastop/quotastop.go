@@ -175,6 +175,13 @@ func ClassifyAgent(screen, agent string, now time.Time, local *time.Location) (S
 	if local == nil {
 		local = time.Local
 	}
+	// agy's plan limit is read for an agy pane alone: to any other pane its
+	// text is ordinary output (hk 11936).
+	if strings.EqualFold(agent, "agy") {
+		if out, ok := classifyAgy(screen, now, local); ok {
+			return out, true
+		}
+	}
 	if _, block, dialog, ok := statusBlockOf(screen, limitRow); ok {
 		out, ok := classifyStatus(block, now, local)
 		// The dialog's rows are not in the block, so no option or offer date

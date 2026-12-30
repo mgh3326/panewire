@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"slices"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/loginscreen"
 )
 
 const FailedSpawnCloseSettle = 2 * time.Second
@@ -298,6 +300,74 @@ func (a *App) closeFailedSpawnPane(ctx context.Context, s Spawn, pane, kind stri
 func matchesSpawnAgent(agent Agent, s Spawn, kind string) bool {
 	return agent.Name == s.Label && agent.Kind == kind && agent.CWD != "" &&
 		filepath.Clean(agent.CWD) == filepath.Clean(s.CWD)
+}
+
+// closeLoginScreenSpawn closes a pane whose confirmBrief stopped on a screen
+// matching loginscreen.Matches. A login screen takes no brief, so no work can
+// have begun there and a start that recorded no session id may still close it.
+// Two reads one settle apart must confirm the pane row's identity, a
+// non-working status, no session id (or the recorded one) and a screen still
+// matching the login table for kind; the screens need not match byte for byte.
+func (a *App) closeLoginScreenSpawn(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession) error {
+	first, err := a.loginScreenSpawnPane(ctx, s, pane, kind, expected)
+	if err != nil {
+		return err
+	}
+	if err = a.Sleep(ctx, FailedSpawnCloseSettle); err != nil {
+		return err
+	}
+	second, err := a.loginScreenSpawnPane(ctx, s, pane, kind, expected)
+	if err != nil {
+		return err
+	}
+	if seqText(first.StateChangeSeq) != seqText(second.StateChangeSeq) || first.Status != second.Status ||
+		FindHarnessSession([]Agent{first}, pane, kind) != FindHarnessSession([]Agent{second}, pane, kind) {
+		return fail(exitStateConflict, "failed spawn pane changed during settle; inspect panewire find %s before cleanup", s.Label)
+	}
+	return a.must(ctx, "herdr", "pane", "close", pane)
+}
+
+func (a *App) loginScreenSpawnPane(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession) (Agent, error) {
+	agents, err := a.agents(ctx)
+	if err != nil {
+		return Agent{}, err
+	}
+	matches := 0
+	var matched Agent
+	for _, agent := range agents {
+		if agent.Pane != pane {
+			continue
+		}
+		matches++
+		if !matchesSpawnAgent(agent, s, kind) || agent.Focused || agent.Status == "working" ||
+			!loginScreenSessionMatches(agent, pane, kind, expected) {
+			return Agent{}, fail(exitStateConflict, "failed spawn %s; inspect panewire find %s on the executing host before cleanup", FailedSpawnUnconfirmed, s.Label)
+		}
+		matched = agent
+	}
+	if matches == 0 {
+		return Agent{}, fail(exitStateConflict, "failed spawn pane has no agent identity; inspect panewire find %s before cleanup", s.Label)
+	}
+	if matches != 1 {
+		return Agent{}, fail(exitStateConflict, "duplicate pane identity; inspect the executing node before cleanup")
+	}
+	screen, err := a.visible(ctx, pane)
+	if err != nil {
+		return Agent{}, err
+	}
+	if !loginscreen.Matches(kind, screen) {
+		return Agent{}, fail(exitStateConflict, "login screen no longer matches before cleanup")
+	}
+	return matched, nil
+}
+
+func loginScreenSessionMatches(agent Agent, pane, kind string, expected HarnessSession) bool {
+	live := FindHarnessSession([]Agent{agent}, pane, kind)
+	hasExpected := expected.Kind == kind && expected.ID != "" && expected.ID != "unknown" && expected.Source != ""
+	if agent.SessionID() == "" && live.ID == "unknown" {
+		return !hasExpected
+	}
+	return hasExpected && live == expected
 }
 
 func (a *App) failedSpawnPane(ctx context.Context, s Spawn, pane, kind string, expected HarnessSession, briefMayHaveBeenSent, allowUnknown bool) (Agent, error) {

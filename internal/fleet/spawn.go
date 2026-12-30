@@ -21,6 +21,7 @@ import (
 	"github.com/mgh3326/panewire/internal/arbiter"
 	"github.com/mgh3326/panewire/internal/durable"
 	"github.com/mgh3326/panewire/internal/jobowner"
+	"github.com/mgh3326/panewire/internal/loginscreen"
 )
 
 type Spawn struct {
@@ -1482,6 +1483,13 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 						err = fail(exitTrustPrompt, "HOOKS_REVIEW_REQUIRED: brief typed and not taken by Codex at its Hooks need review screen; pane closed")
 					} else {
 						err = fail(exitTrustPrompt, "WORKSPACE_TRUST_REQUIRED: brief typed and not taken by Codex at its directory trust prompt; pane closed")
+					}
+				case confirm.LoginScreen:
+					if !loginscreen.Matches(seat.Kind, capture) {
+						closeErr = fail(exitStateConflict, "login screen changed before cleanup")
+						a.recordCleanupRefused(cleanup, s, pane, seat.Kind, closeErr)
+					} else if closeErr = a.closeLoginScreenSpawn(cleanup, s, pane, seat.Kind, harnessSession); closeErr != nil {
+						a.recordCleanupRefused(cleanup, s, pane, seat.Kind, closeErr)
 					}
 				case unstarted:
 					closeErr = a.closeUnstartedSpawn(cleanup, s, tab, pane, seat.Kind)
