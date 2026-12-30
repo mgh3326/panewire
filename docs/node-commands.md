@@ -1765,7 +1765,8 @@ and either `refs/panewire/handover/<job>/<commit>` with those exact values or
 `refs/pull/<n>/head`. An older node or a request with `detached: true` answers
 `invalid_args`. Sending `disposable` or `expendable` with `snapshot`, even as an
 empty list, also answers `invalid_args`. The required `regenerable` list still
-governs ignored files.
+governs ignored files. Update the hub before the nodes: an older hub refuses a
+reason or field that a newer node answers with.
 
 1. Under the clone lock, after checking the registration, lock and branch,
    the node scans for processes as for `untouched_s`. It reads the exact ref
@@ -1780,8 +1781,13 @@ governs ignored files.
    files and intent-to-add entries. When there are files to save, it first
    rebuilds the tracked tree as in step 3 to catch edits hidden by the index.
    It checks ignored files again and refuses a change in the local-only path
-   set before uploading. The process scan just before the move excludes only
-   the node's own open descriptor pinning this checkout.
+   set before uploading. Saved files stay in the checkout, and git does not
+   remove one in place with them there, so a checkout with any that can only be
+   removed in place (submodules, or a holding directory on another device,
+   which is compared before the save) answers `untracked-unsaved` `in_place`
+   with nothing sent. No file is deleted to make git agree. The process scan
+   just before the move excludes only the node's own open descriptor pinning
+   this checkout.
 3. In holding, the node rebuilds the tracked tree with the hand-over's temporary
    index and compares paths with renames off, catching even assume-unchanged
    edits. An older staged version whose worktree contents match the snapshot
@@ -1790,17 +1796,24 @@ governs ignored files.
    bytes and permission bits with the save. A refusal restores the checkout.
    In-place removal repeats the comparison at its last look and still answers
    `dirty` for tracked changes, with their paths in `files` and the count in
-   `files_total`.
+   `files_total`. A move that fails as cross-device after a save answers
+   `in_place` there too, ahead of `dirty`.
 
 The node checks the whole set before uploading. It takes at most 64 regular
 files and 16 MiB in total, opening them relative to the checkout without
 following symlinks. It accepts text (sniffed as text with no NUL in the first
-8 KiB), PNG, JPEG, GIF, WebP, PDF, WAV and MP3. Names ending in `.dump`, `.sql`,
+8 KiB), PNG, JPEG, GIF, WebP, PDF, WAV and MP3. As in hk, an MP3 starts with an
+ID3v2 tag header or with two consecutive MPEG Layer III frames of one version
+and sample rate. Names ending in `.dump`, `.sql`,
 `.tar`, `.tgz`, `.zip` or `.gz` are refused. The case-insensitive credential
 base names are `.env`, `.env.*`, `*.env`, `.netrc`, `.npmrc`, `.pypirc`,
 `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `id_rsa*`,
 `id_ed25519*`, `id_ecdsa*`, `credentials`, `credentials.*`, `auth.json`,
 `token`, `token.*`, `*.token`, `secrets`, `secrets.*`.
+
+A removal with `snapshot` has 40 seconds on the node: the 20 of any removal
+and the 20 of its save, so the checks before the save take none of its time.
+The hub waits 80 seconds for it, and a caller has to wait longer than that.
 
 Within 20 seconds the node uploads the exact bytes of each nonempty file to
 `task:<task>` under its base name, using `text/plain` for text and the sniffed
@@ -1826,7 +1839,11 @@ means create an empty file. Check the SHA-256 and restore the permission bits.
   `too_many`, `too_large`, `credential_name` or `type_not_accepted` fails
   preflight and sends nothing.
 - `secret_like_content` means hk refused a secret. `save_failed` covers every
-  other hk error, a digest mismatch or an expired save budget.
+  other hk error, a digest mismatch or an expired save budget. It also covers a
+  job name that makes no valid hk document key (two dots in a row), which is
+  refused before anything is sent.
+- `in_place` means the checkout can only be removed in place (step 2), and
+  `files` names its local-only files.
 - `changed_after_save` names added, missing or altered local-only files.
 
 Both file refusals use the sorted `files` and `files_total` bounds of `dirty`.
@@ -1915,8 +1932,9 @@ Time: save, read-back and document share 40 seconds. The command is bounded at
 checkout back, and answers `leftovers-unsaved` `save_failed`. A removal that
 has already passed the last check gets 30 seconds of its own to drop the
 registration, whatever the check took. The hub waits 125 seconds (90 + 30 + 5)
-for a `worktree.remove` with `leftovers`, and its caller should wait 140; other
-removals keep their waits.
+for a `worktree.remove` with `leftovers`, and its caller should wait 140. A
+removal with `snapshot` waits as [described there](#snapshot); other removals
+keep their waits.
 
 Answers:
 

@@ -317,6 +317,10 @@ type HubClient struct {
 	nodeWorktreeHoldRename   func(int, string, int, string) error // fixture seam; nil uses renameat.
 	// fixture seam; zero uses 30s for the held check and drop.
 	nodeWorktreeRemoveTimeout time.Duration
+	// nodeTimeout is the fixture seam for a node command's deadlines, and
+	// nodeWorktreeSameDevice for the device the holding directory is on.
+	nodeTimeout            func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+	nodeWorktreeSameDevice func(*os.File, *os.File) (bool, error)
 
 	// ladderClockBound is a fixture seam for the final ladder-close gate's
 	// clock-lag allowance; nil is ladderActBeforeClockBound. It reports false

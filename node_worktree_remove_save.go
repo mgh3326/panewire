@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,7 +24,22 @@ func (c *HubClient) snapshotSaveBudget() time.Duration {
 	if c.nodeSnapshotSaveTimeout > 0 {
 		return c.nodeSnapshotSaveTimeout
 	}
-	return 20 * time.Second
+	return nodeSnapshotSaveTimeout
+}
+
+const (
+	nodeSnapshotSaveTimeout = 20 * time.Second
+	// The checks come first and the save may take all of its own time after
+	// them, so a removal with snapshot gets both.
+	nodeSnapshotRunTimeout = nodeCommandRunTimeout + nodeSnapshotSaveTimeout
+)
+
+// nodeDeadline bounds a node command, or a part of one, by budget.
+func (c *HubClient) nodeDeadline(ctx context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
+	if c.nodeTimeout != nil {
+		return c.nodeTimeout(ctx, budget)
+	}
+	return context.WithTimeout(ctx, budget)
 }
 
 const (
@@ -107,6 +123,14 @@ func nodeSnapshotMIME(base string, data []byte) string {
 		return ""
 	}
 	mime, _, _ := strings.Cut(http.DetectContentType(data), ";")
+	// hk's rule for MP3: net/http takes any file that starts with "ID3" for one
+	// and knows none without that tag.
+	if mime == "audio/mpeg" && !nodeID3Header(data) {
+		mime = "application/octet-stream"
+	}
+	if mime == "application/octet-stream" && nodeMP3Frames(data) {
+		mime = "audio/mpeg"
+	}
 	switch mime {
 	case "text/plain", "text/html", "application/json", "application/x-ndjson":
 		if !bytes.Contains(data[:min(len(data), 8<<10)], []byte{0}) {
@@ -116,6 +140,60 @@ func nodeSnapshotMIME(base string, data []byte) string {
 		return mime
 	}
 	return ""
+}
+
+// nodeHKDocumentKey is hk's document key rule. A job name may hold two dots in
+// a row, which a key may not.
+func nodeHKDocumentKey(key string) bool {
+	return nodeHKDocumentKeyPattern.MatchString(key) && !strings.HasPrefix(key, "/") && !strings.Contains(key, "..")
+}
+
+var nodeHKDocumentKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._\-/]{1,512}$`)
+
+// nodeID3Header reports whether data begins with an ID3v2 tag header: version 2
+// to 4, revision 0, and a size of four 7-bit bytes.
+func nodeID3Header(data []byte) bool {
+	return len(data) >= 10 && string(data[:3]) == "ID3" && data[3] >= 2 && data[3] <= 4 && data[4] == 0 &&
+		data[6]|data[7]|data[8]|data[9] < 0x80
+}
+
+// nodeMP3Frames reports whether data begins with two consecutive MPEG Layer III
+// frames of one version and sample rate, the second exactly where the first
+// says it ends.
+func nodeMP3Frames(data []byte) bool {
+	size, kind, ok := nodeMP3Frame(data)
+	if !ok || size >= len(data) {
+		return false
+	}
+	_, next, ok := nodeMP3Frame(data[size:])
+	return ok && next == kind
+}
+
+// nodeMP3Frame reads a Layer III frame header: the frame's size in bytes and a
+// value naming its version and sample rate. Free-format and reserved values are
+// not accepted.
+func nodeMP3Frame(data []byte) (size int, kind byte, ok bool) {
+	if len(data) < 4 || data[0] != 0xff || data[1]&0xe0 != 0xe0 {
+		return 0, 0, false
+	}
+	version, layer := data[1]>>3&3, data[1]>>1&3
+	bitrate, rate, padding := int(data[2]>>4), int(data[2]>>2&3), int(data[2]>>1&1)
+	if version == 1 || layer != 1 || bitrate == 0 || bitrate == 15 || rate == 3 {
+		return 0, 0, false
+	}
+	// kbit/s and Hz of MPEG 1; MPEG 2 and 2.5 have their own bit rates and
+	// half and a quarter of the sample rates.
+	hz := [3]int{44100, 48000, 32000}[rate]
+	kind = version<<2 | byte(rate)
+	switch version {
+	case 3: // MPEG 1
+		return 144000*[15]int{0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320}[bitrate]/hz + padding, kind, true
+	case 2: // MPEG 2
+		hz /= 2
+	default: // MPEG 2.5
+		hz /= 4
+	}
+	return 72000*[15]int{0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160}[bitrate]/hz + padding, kind, true
 }
 
 // Pin before Git enumerates local names. A later look must use this same
@@ -256,6 +334,16 @@ func (c *HubClient) nodeSaveLocalFiles(ctx context.Context, root *os.File, snaps
 	if !nodeSnapshotCheckoutMatches(root, root.Name()) {
 		return nil, "", nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}
 	}
+	// The document holds no file content, so it and its key are known before
+	// anything is sent.
+	body, err := json.Marshal(doc)
+	if err != nil {
+		return failed(err, paths...)
+	}
+	key := "handover-untracked/" + snapshot.Job + "/sha256/" + digest(string(body))
+	if !nodeHKDocumentKey(key) {
+		return nil, "", nodeUnsaved("save_failed", paths...)
+	}
 	env, err := c.nodeHandoffkeepEnv()
 	if err != nil {
 		return failed(err, paths...)
@@ -279,11 +367,6 @@ func (c *HubClient) nodeSaveLocalFiles(ctx context.Context, root *os.File, snaps
 			}
 		}
 	}
-	body, err := json.Marshal(doc)
-	if err != nil {
-		return failed(err, paths...)
-	}
-	key := "handover-untracked/" + snapshot.Job + "/sha256/" + digest(string(body))
 	if err := evidence.StoreTaskEvidence(ctx, key, snapshot.Job, snapshot.Task, string(body)); err != nil || ctx.Err() != nil {
 		return failed(err, paths...)
 	}
@@ -344,7 +427,7 @@ func validNodeSnapshotSave(result nodeWorktreeRemoveResult) bool {
 	if result.Outcome == nodeRemoveUntrackedUnsaved {
 		switch result.Reason {
 		case "not_regular", "unreadable", "too_many", "too_large", "credential_name", "type_not_accepted",
-			"save_failed", "secret_like_content", "changed_after_save":
+			"save_failed", "secret_like_content", "changed_after_save", "in_place":
 		default:
 			return false
 		}

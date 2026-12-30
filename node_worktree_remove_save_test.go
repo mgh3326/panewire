@@ -25,6 +25,7 @@ type snapshotHK struct {
 	attachments map[string]string
 	documents   map[string]string
 	types       map[string]string
+	onRequest   func() // runs as each request arrives
 }
 
 func fakeSnapshotHK(t *testing.T, f *snapshotRemovalFixture, fault string) *snapshotHK {
@@ -34,6 +35,9 @@ func fakeSnapshotHK(t *testing.T, f *snapshotRemovalFixture, fault string) *snap
 		h.Lock()
 		defer h.Unlock()
 		h.requests++
+		if h.onRequest != nil {
+			h.onRequest()
+		}
 		if r.Header.Get("Authorization") != "Bearer node-fixture" {
 			t.Error("wrong node authorization")
 			w.WriteHeader(http.StatusForbidden)

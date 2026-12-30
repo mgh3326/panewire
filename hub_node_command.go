@@ -78,8 +78,14 @@ func hubNodeCommandWaitFor(op string) time.Duration {
 }
 
 func hubNodeCommandWaitForArgs(op string, args any) time.Duration {
-	if remove, ok := args.(nodeWorktreeRemoveArgs); ok && remove.Leftovers != nil {
-		return nodeLeftoversHubWait
+	if remove, ok := args.(nodeWorktreeRemoveArgs); ok {
+		switch {
+		case remove.Leftovers != nil:
+			return nodeLeftoversHubWait
+		case remove.Snapshot != nil:
+			// The node's run budget is longer by the save's.
+			return hubNodeCommandWaitFor(op) + nodeSnapshotSaveTimeout
+		}
 	}
 	return hubNodeCommandWaitFor(op)
 }

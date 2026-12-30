@@ -66,7 +66,7 @@ type nodeWorktreeChange struct {
 // file. A rename or copy gives both of its paths.
 func nodeWorktreeChanges(ctx context.Context, git relayCommandRunner, dir string) ([]nodeWorktreeChange, error) {
 	// --ignore-submodules=none: no configuration may hide a changed submodule.
-	out, err := git(ctx, "-C", dir, "status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none")
+	out, err := git(ctx, "-C", dir, "status", "--no-show-stash", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none")
 	if err != nil {
 		return nil, err
 	}

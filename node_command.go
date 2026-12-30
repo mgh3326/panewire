@@ -1163,8 +1163,13 @@ func nodeCommandRunBudget(op string) time.Duration {
 func nodeCommandRunBudgetFor(op string, raw json.RawMessage) time.Duration {
 	if op == nodeCommandWorktreeRemove {
 		if decoded, ok := decodeNodeCommandArgs(op, raw); ok {
-			if args, ok := decoded.(nodeWorktreeRemoveArgs); ok && args.Leftovers != nil {
-				return nodeLeftoversRunTimeout + time.Second
+			if args, ok := decoded.(nodeWorktreeRemoveArgs); ok {
+				switch {
+				case args.Leftovers != nil:
+					return nodeLeftoversRunTimeout + time.Second
+				case args.Snapshot != nil:
+					return nodeSnapshotRunTimeout
+				}
 			}
 		}
 	}
@@ -1175,7 +1180,7 @@ func (client *HubClient) handleNodeCommand(ctx context.Context, peer *hubClientC
 	// A command such as job.done uploads a result; a stop waits for it.
 	endWork, _ := client.beginWork(false)
 	defer endWork()
-	runContext, cancel := context.WithTimeout(ctx, nodeCommandRunBudgetFor(message.CommandOp, message.CommandArgs))
+	runContext, cancel := client.nodeDeadline(ctx, nodeCommandRunBudgetFor(message.CommandOp, message.CommandArgs))
 	defer cancel()
 	reply := nodeCommandReply{Type: "node.command.result", RequestID: message.RequestID, Op: message.CommandOp}
 	result, code := client.runNodeCommand(runContext, message.CommandOp, message.CommandArgs)
