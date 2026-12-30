@@ -654,9 +654,13 @@ becomes `escalated`. The hk task is not changed, and the harness session file is
 not touched.
 
 A close herdr refuses withdraws its end intent, and so does a later pass that
-finds the job's own agent still in the pane. Any other row under that pane id,
-such as another session, leaves the intent and the worktree hold as they are. A
-node stopped after the close, or a failed hk write, is finished by a later pass
+finds the job's own agent still in the pane: a row the
+[ownership proof](#ownership-proof) accepts; for a recorded session, a continued
+conversation with the job's name and tab, `idle` or `done`, with a conversation
+id and a `state_change_seq`; with no recorded session, the job's name and tab in
+any status. This allows no close. Any other row under that pane id, such as
+another agent, leaves the intent and the worktree hold as they are. A node
+stopped after the close, or a failed hk write, is finished by a later pass
 from that intent, while the task has not ended; that pass writes the hold again
 first, and does not reap while it cannot.
 
