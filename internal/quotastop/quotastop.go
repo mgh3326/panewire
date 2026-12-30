@@ -279,9 +279,9 @@ func classifyStatus(screen string, now time.Time, local *time.Location) (Stop, b
 	}
 	if m := dateReset.FindStringSubmatch(screen); m != nil {
 		clock := strings.ToUpper(strings.ReplaceAll(m[3], " ", ""))
-		layout := "Jan 2 2006 3PM"
+		layout := "3PM"
 		if strings.Contains(clock, ":") {
-			layout = "Jan 2 2006 3:04PM"
+			layout = "3:04PM"
 		}
 		month := m[1]
 		if len(month) > 3 {
@@ -298,15 +298,7 @@ func classifyStatus(screen string, now time.Time, local *time.Location) (Stop, b
 				return out, true
 			}
 		}
-		year := now.In(zone).Year()
-		value := month + " " + m[2] + " " + strconv.Itoa(year) + " " + clock
-		parsed, err := time.ParseInLocation(layout, value, zone)
-		if err == nil {
-			if parsed.Before(now) {
-				parsed = parsed.AddDate(1, 0, 0)
-			}
-			out.Reset = parsed.UTC()
-		}
+		out.Reset = yearlessReset(month+" "+m[2], clock, layout, now, zone)
 		return out, true
 	}
 	if m := codexDate.FindStringSubmatch(screen); m != nil {

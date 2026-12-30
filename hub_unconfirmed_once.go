@@ -238,7 +238,7 @@ func (h *HubServer) replayLegacyUnconfirmed(ctx context.Context, record handoffk
 	}
 	// An idle re-delivery is bounded by the time of its drop, not its receipt
 	// (hk 3411, relayReplayRetireReasonAged).
-	receiptAge := source != relayReplaySourceIdle && source != relayReplaySourceAccountChoice
+	receiptAge := source != relayReplaySourceIdle && source != relayReplaySourceAccountChoice && source != relayReplaySourceAgyQuotaDialog
 	if h.replayInboxAged(record, receiptAge) {
 		return
 	}
@@ -324,6 +324,8 @@ func (h *HubServer) replayLegacyUnconfirmed(ctx context.Context, record handoffk
 		label = relayIdleRedeliveryLabel(record)
 	case relayReplaySourceAccountChoice:
 		label = relayAccountChoiceLabel(record)
+	case relayReplaySourceAgyQuotaDialog:
+		label = relayAgyQuotaDialogLabel(record)
 	}
 	directive.Text = label + directive.Text
 	if !agent.queueRelay(directive) {

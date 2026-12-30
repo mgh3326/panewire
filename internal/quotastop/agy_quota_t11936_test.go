@@ -121,7 +121,9 @@ func TestAgyResetYear_t11936(t *testing.T) {
 	for _, tc := range []struct{ now, want time.Time }{
 		{time.Date(2026, 12, 30, 12, 0, 0, 0, t11936Zone), t11936Reset},
 		{time.Date(2027, 1, 5, 12, 0, 0, 0, t11936Zone), t11936Reset},
-		{time.Date(2027, 1, 6, 12, 8, 0, 0, t11936Zone), time.Date(2028, 1, 6, 12, 7, 0, 0, t11936Zone).UTC()},
+		// A passed reset still on the screen stays passed, not a year out.
+		{time.Date(2027, 1, 6, 12, 7, 30, 0, t11936Zone), t11936Reset},
+		{time.Date(2027, 1, 6, 12, 8, 0, 0, t11936Zone), t11936Reset},
 	} {
 		if got, ok := ClassifyAgent(screen, "agy", tc.now, t11936Zone); !ok || !got.Reset.Equal(tc.want) {
 			t.Errorf("at %s: reset=%s ok=%t, want %s", tc.now, got.Reset, ok, tc.want)

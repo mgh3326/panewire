@@ -7,7 +7,6 @@ package quotastop
 
 import (
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -167,20 +166,12 @@ func agyJoin(rows []string) string {
 	return strings.Join(strings.Fields(strings.Join(rows, " ")), " ")
 }
 
-// agyReset is the next such host-local date from now on, or zero when the text
-// does not read. The year after is tried too, for a passed date and for a date
-// this year does not have.
+// agyReset is the host-local reset the text names (yearlessReset), or zero when
+// it does not read.
 func agyReset(pattern *regexp.Regexp, block string, now time.Time, local *time.Location) time.Time {
 	m := pattern.FindStringSubmatch(block)
 	if m == nil {
 		return time.Time{}
 	}
-	year := now.In(local).Year()
-	for _, y := range []int{year, year + 1} {
-		value := m[1] + " " + m[2] + " " + strconv.Itoa(y) + " " + m[3] + m[4]
-		if at, err := time.ParseInLocation("Jan 2 2006 3:04PM", value, local); err == nil && !at.Before(now) {
-			return at.UTC()
-		}
-	}
-	return time.Time{}
+	return yearlessReset(m[1]+" "+m[2], m[3]+m[4], "3:04PM", now, local)
 }

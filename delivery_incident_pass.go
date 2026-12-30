@@ -149,7 +149,7 @@ func (h *HubServer) joinDeliveryIncident(ctx context.Context, row noticeMember, 
 	}
 	machine, pane := h.noticeDestination(row)
 	key := incidentKey{design: design, machine: machine, fault: row.fault}
-	if row.fault == relayDroppedAccountPrompt {
+	if refusedAtDialog(row.fault) {
 		key.machine = paneNoticeScope(machine, pane)
 		slot, err := store.noticeSlot(ctx, key)
 		if err != nil {
@@ -317,7 +317,7 @@ func (h *HubServer) noticeDeliveryIncident(ctx context.Context, incident *delive
 	if folded := len(due) - 1; folded > 0 {
 		// The rows are longest due first, so the named one is the earliest.
 		scope := "host"
-		if incident.key.fault == relayDroppedAccountPrompt {
+		if refusedAtDialog(incident.key.fault) {
 			scope = "pane"
 		}
 		text += fmt.Sprintf(" (+%d more unconfirmed for this %s since %s UTC)", folded, scope, time.UnixMilli(named.dueAt).UTC().Format("15:04"))

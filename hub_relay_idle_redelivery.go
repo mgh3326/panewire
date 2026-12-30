@@ -19,6 +19,8 @@ import "strings"
 const (
 	relayReplaySourceIdle          = "idle"
 	relayReplaySourceAccountChoice = "idle_account_choice"
+	// relayReplaySourceAgyQuotaDialog is the same for agy's plan-limit dialog.
+	relayReplaySourceAgyQuotaDialog = "idle_agy_quota_dialog"
 )
 
 // redeliverWorkingExpiredOnIdle runs on an idle-wake route request: the pane
@@ -45,7 +47,7 @@ func (h *HubServer) redeliverWorkingExpiredOnIdle(machine string, request idleWa
 }
 
 // requestWorkingExpiredRevive asks for the revived copy of the oldest
-// untyped row (working-expired, or held back by an account choice) among the lanes routed to the pane. Only a wake newer
+// untyped row (working-expired, or held back by a dialog) among the lanes routed to the pane. Only a wake newer
 // than the last one that asked for a row of the pane asks for another, so a
 // retried request for a wake already used, or for an older one, asks for
 // nothing. A wake that finds no row is not used up.
@@ -147,4 +149,10 @@ func relayFirstSentStamp(record handoffkeepRelayEvent) string {
 		return when.In(relayUnconfirmedLabelZone).Format("2006-01-02 15:04:05 MST")
 	}
 	return "unknown-time"
+}
+
+// relayAgyQuotaDialogLabel is relayIdleRedeliveryLabel for a row held back
+// while the pane showed agy's plan-limit dialog (hk 11940).
+func relayAgyQuotaDialogLabel(record handoffkeepRelayEvent) string {
+	return "[held while this pane waited at agy's plan-limit dialog - first sent " + relayFirstSentStamp(record) + " - delivered now that it is idle] "
 }

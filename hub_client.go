@@ -1025,7 +1025,7 @@ func relayInjectForHarnessGuarded(ctx context.Context, pane, harness, text strin
 	// hk 11936: agy's plan-limit dialog preselects "Upgrade your plan", so the
 	// Enter of a send there buys a plan.
 	if quotastop.AgyQuotaDialogShown(harness, presend.visible) {
-		return relayInjectResult{Outcome: relayInjectMaybeInPane, Harness: harness, Evidence: "presend:agy_quota_dialog"}
+		return relayInjectResult{Outcome: relayInjectMaybeInPane, Harness: harness, Evidence: relayAgyQuotaDialogEvidence}
 	}
 	if guard != nil && !guard(presend.visible) {
 		return relayInjectResult{Outcome: relayInjectMaybeInPane, Harness: harness, Evidence: "presend:guard_rejected"}

@@ -774,8 +774,8 @@ func (manager *relayBusyManager) stopWithoutRetryBatch(item relayHeld, harness, 
 	switch {
 	case strings.HasPrefix(evidence, "presend:unproven:read_failed"):
 		reason = relayDroppedPaneReadFailed
-	case evidence == relayAccountPromptEvidence:
-		reason = relayDroppedAccountPrompt
+	case relayDialogDropReason(evidence) != "":
+		reason = relayDialogDropReason(evidence)
 	}
 	manager.emit("relay.dropped", relayDroppedPayload{JobID: item.JobID, Pane: item.Pane, Lane: item.Lane, OriginalEventID: item.EventID, Reason: reason, Harness: harness, BatchUncertain: batchUncertain})
 }
@@ -1426,16 +1426,17 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 			result = manager.inject(retryContext, group, text)
 			retryCancel()
 		}
-		// hk 11019: the pane shows Claude's account choice. Only when no earlier
-		// attempt can have sent input either is the row untyped; otherwise the
-		// refusal keeps the earlier send's doubt.
-		if earlierMaySent && result.Evidence == relayAccountPromptEvidence {
-			result.Evidence = relayAccountPromptAfterSendEvidence
+		// hk 11019, hk 11940: the pane shows Claude's account choice or agy's
+		// plan-limit dialog. Only when no earlier attempt can have sent input
+		// either is the row untyped; otherwise the refusal keeps the earlier
+		// send's doubt.
+		if earlierMaySent {
+			result.Evidence = relayEvidenceAfterSend(result.Evidence)
 		}
-		accountPrompt := result.Evidence == relayAccountPromptEvidence
+		refusal, dialogReason := result.Evidence, relayDialogDropReason(result.Evidence)
 		// A rejected send that does not prove the pane untouched counts as
 		// typed too. Read the evidence before the stale prefix hides presend:.
-		mayHaveTyped := !accountPrompt && (result.Outcome != relayInjectRetryable || previousUncertain ||
+		mayHaveTyped := dialogReason == "" && (result.Outcome != relayInjectRetryable || previousUncertain ||
 			(!promptRejectProvesUntyped(result.Harness) && !strings.HasPrefix(result.Evidence, "presend:")))
 		if staleScreen != "" {
 			result.Evidence = relayStaleWorkingEvidence + result.Evidence
@@ -1448,12 +1449,12 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 		if recordErr == nil {
 			manager.client.endPaneSends(parent, group[0].Pane, sends)
 		}
-		if accountPrompt {
+		if dialogReason != "" {
 			// Each row ends under its own reason, which the hub reads as
 			// "nothing typed": no budget copy, one copy at a later idle wake.
 			for _, item := range group {
-				manager.emit("relay.unconfirmed", relayAckPayload{JobID: item.JobID, Pane: item.Pane, Reason: relayDroppedAccountPrompt, OriginalEventID: item.EventID})
-				manager.stopWithoutRetryBatch(item, result.Harness, relayAccountPromptEvidence, false)
+				manager.emit("relay.unconfirmed", relayAckPayload{JobID: item.JobID, Pane: item.Pane, Reason: dialogReason, OriginalEventID: item.EventID})
+				manager.stopWithoutRetryBatch(item, result.Harness, refusal, false)
 			}
 			continue
 		}

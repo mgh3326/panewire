@@ -133,8 +133,8 @@ func (h *HubServer) retryObligation(ctx context.Context, o openObligation, recor
 	store := h.inbox.store
 	event := relayEventFromRecord(record)
 	lane := record.Kind == "lane.event"
-	// A job.* report refused at the account choice is revived too (hk 11019).
-	revive := (lane || o.fault == relayDroppedAccountPrompt) && o.revivable(now)
+	// A job.* report refused at a dialog is revived too (hk 11019, hk 11940).
+	revive := (lane || refusedAtDialog(o.fault)) && o.revivable(now)
 	// What blocks a revive is brief: the node's hold, an open send, a
 	// registration.
 	blocked := obligationRecheckMin
@@ -297,13 +297,15 @@ func (h *HubServer) retryObligation(ctx context.Context, o openObligation, recor
 		directive := h.inboxRelayDirective(record.Kind, event, route, record.ID)
 		label := relayUnconfirmedLabel(record)
 		if revive {
-			// Nothing was typed for a working expiry or an account choice, so
+			// Nothing was typed for a working expiry or a dialog refusal, so
 			// their copy warns of no duplicate.
 			switch o.fault {
 			case relayDroppedWorkingExpired:
 				label = relayIdleRedeliveryLabel(record)
 			case relayDroppedAccountPrompt:
 				label = relayAccountChoiceLabel(record)
+			case relayDroppedAgyQuotaDialog:
+				label = relayAgyQuotaDialogLabel(record)
 			}
 		}
 		directive.Text = label + directive.Text

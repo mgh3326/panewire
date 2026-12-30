@@ -323,6 +323,17 @@ block do not match. A screen that cannot be read is handled as before
 A held batch refused before the text is not an uncertain batch: each row is
 dropped as `pane_account_prompt`.
 
+agy's plan-limit dialog ([quota-stop.md](quota-stop.md), "agy's plan limit",
+hk 11936) is the other screen only a person can clear. A node relay refused
+there before the text (`presend:agy_quota_dialog`) is treated as above, under
+its own reason `pane_agy_quota_dialog` (hk 11940): everything this section says
+of a `pane_account_prompt` row holds for it, including a retry after a possible
+earlier send staying maybe typed. The differences are the wording: the resume
+hand-over reason is `agy_quota_dialog`, the copy is labelled `[held while this
+pane waited at agy's plan-limit dialog - first sent ... - delivered now that it
+is idle]`, and the notice asks a person to close the dialog with Esc. The later
+copy meets the same check, so nothing is typed while the dialog is still open.
+
 A hub with an inbox store keeps a `pane_account_prompt` row without spending a
 budget copy on it, and at a later idle wake of the pane queues one copy, labelled
 `[held while this pane waited at Claude's account choice - first sent ... -
@@ -434,7 +445,7 @@ notices"). A hub with no store is [the exception](#a-hub-with-no-inbox-store).
 | `maybe_in_pane`, `delivery_uncertain_check_pane`, `unproven` | at the node's first report, or at the drop that settles a `prompt_failed` or unproven pane read as maybe typed |
 | `ack_timeout`, `pane_read_failed`, `inject_failed_max_attempts` | when the retries end and the row is exhausted |
 | `working_wait_expired` | when the row is exhausted, which is the first pass after its drop |
-| `pane_account_prompt` | when the row is exhausted, which is the first pass after its drop; once per pane ([The account choice](#the-account-choice)) |
+| `pane_account_prompt`, `pane_agy_quota_dialog` | when the row is exhausted, which is the first pass after its drop; once per pane ([The account choice](#the-account-choice)) |
 | `unconfirmed` (a spent copy an older build retired) | when the pass exhausts it |
 | `unrouted` | not on its own; see below for the failure it replaced |
 | `job_ended` | never |
@@ -470,7 +481,8 @@ Rows due for one `(design lane, machine, fault)` are the members of one open
 incident; the harness the node reports for the pane is text on it. A second
 worker lane on the same host with the same fault joins the same incident.
 
-- A `pane_account_prompt` incident is the pane's, not the host's: the machine
+- A `pane_account_prompt` or `pane_agy_quota_dialog` incident is the pane's, not
+  the host's: the machine
   in its key is `<machine> <pane>`, and its count reads `more unconfirmed for
   this pane`. Its window does not end by time. An accepted delivery to the pane
   ends it; until then a later refusal is logged and marked told.
@@ -560,8 +572,8 @@ incident. Nothing is hidden: the obligation, the handoffkeep row and `relay.lane
 With `--delivery-policy off`, or no store, the hub keeps no obligations and so
 no incidents. It tells the design lane from the node's drop
 (`inject_failed_max_attempts`, `maybe_in_pane`, `pane_read_failed`,
-`delivery_uncertain_check_pane`, `working_wait_expired` or
-`pane_account_prompt`), as before hk 6821:
+`delivery_uncertain_check_pane`, `working_wait_expired`,
+`pane_account_prompt` or `pane_agy_quota_dialog`), as before hk 6821:
 the producer id is `delivery-unconfirmed-<durable event id>`, a failed write is
 retried after 2 s, 10 s, 1 min and 5 min, and one notice per (design lane,
 worker lane) every 30 minutes counts the drops folded since, `(+N more
@@ -570,8 +582,8 @@ memory only: a restart forgets them. It asks once, at the drop, and holds
 nothing: an orphaned job counts with the completed ones (`why=job_ended`), only
 the live jobs' tasks are read, and only a parent or a live job's owner is told.
 
-A `pane_account_prompt` drop is told once per pane until an accepted delivery to
-it, outside the lane window, and is replayed at the pane's idle wake as a
+A `pane_account_prompt` or `pane_agy_quota_dialog` drop is told once per pane
+until an accepted delivery to it, outside the lane window, and is replayed at the pane's idle wake as a
 `working_wait_expired` one is. That hub replays a row once: a replay refused
 again is not queued a second time, and a restart forgets which panes were told.
 

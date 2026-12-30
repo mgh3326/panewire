@@ -1,7 +1,8 @@
 package panewire
 
-// The node's side of Claude's account-choice screens (hk 11019): nothing is
-// typed or pressed in a pane that shows one. Contract:
+// The node's side of the screens only a person can clear: Claude's account
+// choice (hk 11019) and agy's plan-limit dialog (hk 11936). Nothing is typed or
+// pressed in a pane that shows one. Contract:
 // docs/relay-harness-delivery.md, "The account choice".
 
 import (
@@ -17,6 +18,37 @@ const relayAccountPromptEvidence = "presend:account_prompt"
 // relayAccountPromptAfterSendEvidence is an account choice met by a retry
 // whose earlier attempt may have sent input: the text may be in the pane.
 const relayAccountPromptAfterSendEvidence = "after_send:account_prompt"
+
+// relayAgyQuotaDialogEvidence and relayAgyQuotaDialogAfterSendEvidence are the
+// same two verdicts for agy's plan-limit dialog (hk 11940).
+const (
+	relayAgyQuotaDialogEvidence          = "presend:agy_quota_dialog"
+	relayAgyQuotaDialogAfterSendEvidence = "after_send:agy_quota_dialog"
+)
+
+// relayDialogDropReason is the dropped reason of an inject refused at one of
+// those screens with nothing typed, "" for any other evidence.
+func relayDialogDropReason(evidence string) string {
+	switch evidence {
+	case relayAccountPromptEvidence:
+		return relayDroppedAccountPrompt
+	case relayAgyQuotaDialogEvidence:
+		return relayDroppedAgyQuotaDialog
+	}
+	return ""
+}
+
+// relayEvidenceAfterSend is evidence once an earlier attempt may have sent
+// input: a refusal at one of those screens no longer says nothing was typed.
+func relayEvidenceAfterSend(evidence string) string {
+	switch evidence {
+	case relayAccountPromptEvidence:
+		return relayAccountPromptAfterSendEvidence
+	case relayAgyQuotaDialogEvidence:
+		return relayAgyQuotaDialogAfterSendEvidence
+	}
+	return evidence
+}
 
 // relayProvesUntyped reports whether the attempt that ended in result sent the
 // pane neither text nor a key: a rejected send that types nothing, or a presend
