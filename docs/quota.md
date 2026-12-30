@@ -2,7 +2,7 @@
 
 `panewire quota`가 쿼터 인터페이스입니다. 판정, launch lookup, 측정은 panewire의 native 구현만 사용합니다.
 
-- `panewire quota status [--json]`은 측정 가능한 native 풀의 저장된 값을 읽습니다. 측정이나 게시를 실행하지 않습니다. 이 host가 presence를 게시하는 credit pool도 각각 한 줄로 보여 줍니다 ([Credit pool presence](#credit-pool-presence)). 텍스트 출력은 HOST, POOL, ACCOUNT, WINDOW, USED, RESETS IN, FRESHNESS, BAND 열을 가진 표로, pool과 window마다 한 행입니다. 기계용 출력은 `--json`(Status JSON v2)이며 텍스트 표와 독립입니다.
+- `panewire quota status [--json]`은 측정 가능한 native 풀의 저장된 값을 읽습니다. 측정이나 게시를 실행하지 않습니다. 이 host가 presence를 게시하는 credit pool도 각각 한 줄로 보여 줍니다 ([Credit pool presence](#credit-pool-presence)). 텍스트 출력은 HOST, POOL, ACCOUNT, WINDOW, USED, RESETS IN, FRESHNESS, BAND 열을 가진 표로, pool과 window마다 한 행이며 잔여 credits를 아는 commandcode account에는 `balance` 행이 하나 더 붙습니다. 기계용 출력은 `--json`(Status JSON v2)이며 텍스트 표와 독립입니다.
 - `panewire quota announced-reset set|list|clear`는 provider가 미리 공지한 쿼터 reset 시각을 기록합니다. 기록이 유효한 동안 선택은 그 시각으로 pool 순위를 매기며, admission은 바뀌지 않습니다 ([Announced quota reset](config.md#announced-quota-reset)).
 - `panewire quota refresh POOL`은 `claude`, `codex`, `commandcode`, `devin`, `agy`만 측정합니다. 다른 풀은 측정 소스가 없다는 이유와 함께 exit 5(`ExitConditionInvalid`)로 거부합니다.
 - `[quota].gate`, `[quota].launch`, `[quota].native_pools`, `PANEWIRE_QUOTA_BIN`은 폐기되었습니다. 설정 파일에 키가 있으면 migration 경고를 출력합니다. `gate`와 `launch`는 지정할 경우 `"native"`만 허용하며, `native_pools`는 무시됩니다. 환경 변수 `PANEWIRE_QUOTA_BIN`도 무시됩니다.
@@ -11,7 +11,7 @@
 
 ## Status JSON v2
 
-`status --json`은 `schema`가 `panewire.quota.status.v2`인 객체를 출력하며 `generated_at`과 `hosts`를 포함합니다. 각 host에는 `host`와 `readings`가 있습니다. pacelever 관련 필드는 없습니다. reading에는 `pool`, `account`, `source`, `age_seconds`, `stale`, `buckets`가 있습니다. 이 host가 presence를 게시하는 credit pool의 reading에는 `class`, `credit`, `presence`도 있습니다 ([Credit pool presence](#credit-pool-presence)). 그 account에 [공지된 reset](config.md#announced-quota-reset) 기록이 있는 reading에는 `announced_reset`(`at`, `source`, `operator_message`, `set_by`, `set_at`, `state` `stands`|`ended`, `why`)도 있습니다.
+`status --json`은 `schema`가 `panewire.quota.status.v2`인 객체를 출력하며 `generated_at`과 `hosts`를 포함합니다. 각 host에는 `host`와 `readings`가 있습니다. pacelever 관련 필드는 없습니다. reading에는 `pool`, `account`, `source`, `age_seconds`, `stale`, `buckets`가 있습니다. commandcode reading이 잔여 provider credits를 담고 있으면 `balance`(숫자)가 추가되고, 그 잔액만으로 계정이 거부될 때(1 credit 미만, decision 403) `refused`(`credit_exhausted balance=<n>`, gate·selection이 출력하는 것과 같은 문구)도 추가됩니다. balance를 모르는 reading에는 두 필드가 모두 없습니다. 이 host가 presence를 게시하는 credit pool의 reading에는 `class`, `credit`, `presence`도 있습니다 ([Credit pool presence](#credit-pool-presence)). 그 account에 [공지된 reset](config.md#announced-quota-reset) 기록이 있는 reading에는 `announced_reset`(`at`, `source`, `operator_message`, `set_by`, `set_at`, `state` `stands`|`ended`, `why`)도 있습니다.
 
 ## Native measurement: claude
 
@@ -253,7 +253,9 @@ OAuth 계정만 resolve하므로 API-key 계정인 Command Code에는 "no OAuth 
 - **Credentials** are never read: no key, token or auth file is read, copied or sent; omp
   uses its own login, and its stderr (which can name an account) is discarded.
 - **Plan and status.** `panewire quota status`는 이 호스트가 아는 계정마다 pool/window 행을
-  보여 주며 FRESHNESS 열에 omp report의 나이(`fresh 2m`)가 붙습니다. `panewire plan`은 계정마다
+  보여 주며 FRESHNESS 열에 omp report의 나이(`fresh 2m`)가 붙습니다. reading이 잔여 credits를
+  담고 있으면 `balance` window 행에 그 수를 보여 주고, 잔액이 1 credit 미만이면 같은 행의
+  RESETS IN에 거부 사유(`credit_exhausted balance=<n>`)를 붙입니다. `panewire plan`은 계정마다
   `account commandcode:<fp> host=<h> 5h=<x>% 7d=<y>% age=<n>` 줄을 출력하며 거부된 계정은 거부 사유(`window_exhausted cutoff=90`, `credit_exhausted balance=<n>`, `credit_exhausted account=<key>` 또는 `account_busy_near_weekly_limit account=… job=…`)를 덧붙이고, candidate outcome에도 이유가 기록됩니다. `panewire quota refresh commandcode`는 계정마다 JSON 한 줄을
   출력합니다.
 

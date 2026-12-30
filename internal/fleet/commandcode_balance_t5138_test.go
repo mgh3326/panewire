@@ -23,6 +23,7 @@ func TestCommandcodeBalanceGate_t5138(t *testing.T) {
 	}{
 		{"no balance unchanged", nil, false, ""},
 		{"half a credit", ptrF(0.5), true, "credit_exhausted balance=0.5"},
+		{"just below one credit", ptrF(0.99), true, "credit_exhausted balance=0.99"},
 		{"exactly one credit", ptrF(1), false, ""},
 		{"many credits", ptrF(17.5330931265), false, ""},
 	} {

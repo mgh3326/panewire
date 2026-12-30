@@ -216,6 +216,23 @@ func admissionNormalize(s string) string { return strings.ToLower(strings.TrimSp
 // windows (docs/quota.md §Command Code seats).
 const commandcodePool = "commandcode"
 
+// creditBalanceFloor is the remaining provider credits under which a
+// commandcode account's next request fails at the provider (decision 403).
+// CreditBalanceRefusal is the one place the gate, selection and
+// `panewire quota status` read the rule.
+const creditBalanceFloor = 1
+
+// CreditBalanceRefusal is pool's refusal on its reading's reported balance
+// alone, in the gate's form ("credit_exhausted balance=<n>"), or "" when the
+// balance does not refuse: another pool, no balance, or the floor or more. A
+// missing balance is unknown and refuses nothing.
+func CreditBalanceRefusal(pool string, balance *float64) string {
+	if pool != commandcodePool || balance == nil || *balance >= creditBalanceFloor {
+		return ""
+	}
+	return fmt.Sprintf("credit_exhausted balance=%g", *balance)
+}
+
 // admissionCredit marks a credit rung: a pi- profile, or any rung whose
 // catalog pool is commandcode. The pool decides, not the profile name, so
 // cmd-dsflash41 and omp-dsflash41 are credit rungs for the same reason.
@@ -702,11 +719,11 @@ func (in admissionInputs) judgeWith(req admissionRequest, allowUnrated bool) adm
 		d.Reason = freeAvailable + ": SWE-2 free bucket; account credits do not constrain this rung"
 		return d
 	}
-	if row.Pool == commandcodePool && observed && reading.Balance != nil && *reading.Balance < 1 {
-		// The account's reported remaining credits are below one: the next
-		// request fails at the provider (decision 403). A missing balance is
-		// unknown and gates nothing.
-		return d.refuse(gateBlocked, fmt.Sprintf("credit_exhausted balance=%g", *reading.Balance))
+	// The account's reported remaining credits below one refuse it: the next
+	// request fails at the provider (decision 403, CreditBalanceRefusal). A
+	// missing balance is unknown and gates nothing.
+	if why := CreditBalanceRefusal(row.Pool, reading.Balance); observed && why != "" {
+		return d.refuse(gateBlocked, why)
 	}
 	cutoff := in.Policy.cutoff(row.Pool, now)
 	buckets := matchingBuckets(reading.Buckets, row.Group)

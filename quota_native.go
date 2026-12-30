@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"regexp"
@@ -376,6 +377,12 @@ func (s *nativeQuotaSource) storedReading(ctx context.Context, store shared.Clie
 		}
 		bucket.Scope.Kind, bucket.Scope.Name = b.Scope, b.Model
 		reading.Buckets = append(reading.Buckets, bucket)
+	}
+	// A balance outside the field's contract is unknown, not a measurement:
+	// the gate reads it the same way (admissionAuto, decision 403).
+	if o.Balance != nil && !math.IsNaN(*o.Balance) && !math.IsInf(*o.Balance, 0) && *o.Balance >= 0 {
+		balance := *o.Balance
+		reading.Balance = &balance
 	}
 	return reading, nil
 }
