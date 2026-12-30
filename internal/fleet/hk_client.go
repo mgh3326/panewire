@@ -568,3 +568,46 @@ func HKTaskListPageAnswer(ctx context.Context, afterID int64, limit int) ([]byte
 func HKTaskAnswer(ctx context.Context, task string) ([]byte, error) {
 	return hkTaskBody(ctx, task)
 }
+
+// PutTaskAttachment saves one nonempty hand-over file by its content digest.
+func PutTaskAttachment(ctx context.Context, task int64, name, mime string, body []byte, digest string) error {
+	stored, err := hkPutAttachment(ctx, name, mime, "task:"+strconv.FormatInt(task, 10), body)
+	if err != nil {
+		return err
+	}
+	if stored.SHA256 != digest {
+		return errors.New("unexpected attachment digest")
+	}
+	return nil
+}
+
+// VerifyAttachment checks the downloaded bytes, independently of hk's metadata.
+func VerifyAttachment(ctx context.Context, digest string, size int64) error {
+	_, body, err := hkGetAttachment(ctx, digest)
+	if err != nil {
+		return err
+	}
+	defer body.Close()
+	data, err := io.ReadAll(io.LimitReader(body, size+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) != size || reportDigest(data) != digest {
+		return errors.New("attachment read-back mismatch")
+	}
+	return nil
+}
+
+// StoreTaskEvidence checks the digest hk returned for the stored document.
+func StoreTaskEvidence(ctx context.Context, key, job string, task int64, body string) error {
+	stored, err := hkPutDocumentStored(ctx, client.Document{
+		Key: key, Job: job, TaskID: &task, Kind: "evidence", Body: body, OriginClass: "job",
+	})
+	if err != nil {
+		return err
+	}
+	if stored.Key != key || stored.SHA256 != reportDigest([]byte(body)) {
+		return errors.New("unexpected evidence digest")
+	}
+	return nil
+}

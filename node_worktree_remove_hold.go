@@ -101,6 +101,9 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 			if refusal := nodeWorktreeRemovalIgnored(ctx, git, tree.Path, args.Regenerable); refusal.Outcome != "" {
 				return refusal
 			}
+			if refusal := nodeCheckSaved(tree.Path, current.local, first.saved); refusal.Outcome != "" {
+				return refusal
+			}
 			if len(current.expended) > 0 || !nodeEvidenceIndexComparable(ctx, git, tree.Path) {
 				return nodeWorktreeDirtyResult(args, current.expended)
 			}
@@ -188,6 +191,9 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 		}
 	}
 	held, refusal := nodeWorktreeCheckHeld(finishCtx, statusGit, holdDir, checking, heldPath, admin.Name(), args)
+	if refusal.Outcome == "" && args.Snapshot != nil {
+		refusal = nodeCheckSaved(heldPath, held.local, first.saved)
+	}
 	if refusal.Outcome == "" {
 		// Approve while the registration is still intact, so a failed write
 		// can be undone. The sweep deletes only the final name, which does not

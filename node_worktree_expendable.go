@@ -113,6 +113,8 @@ func nodeDisposableFile(dir, name string, disposable []string) bool {
 
 // nodeWorktreeCleanliness is what one look at a checkout found.
 type nodeWorktreeCleanliness struct {
+	local      []string // untracked and intent-to-add paths for a snapshot
+	saved      []nodeSavedFile
 	clean      bool
 	disposable []string // disposable root files that are present
 	// The path lists are sorted.

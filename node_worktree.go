@@ -145,13 +145,17 @@ type nodeWorktreePrepareResult struct {
 }
 
 type nodeWorktreeRemoveResult struct {
-	Outcome     string        `json:"outcome"`
-	Worktree    *nodeWorktree `json:"worktree"`
-	Files       []string      `json:"files,omitempty"`
-	Disposable  []string      `json:"disposable,omitempty"`
-	RetryAfterS int           `json:"retry_after_s,omitempty"`
-	Snapshot    string        `json:"snapshot,omitempty"`
-	reason      string
+	Outcome       string        `json:"outcome"`
+	Worktree      *nodeWorktree `json:"worktree"`
+	Files         []string      `json:"files,omitempty"`
+	Disposable    []string      `json:"disposable,omitempty"`
+	RetryAfterS   int           `json:"retry_after_s,omitempty"`
+	Snapshot      string        `json:"snapshot,omitempty"`
+	reason        string
+	Reason        string          `json:"reason,omitempty"`
+	Saved         []nodeSavedPath `json:"saved,omitempty"`
+	SavedTotal    int             `json:"saved_total,omitempty"`
+	SavedDocument string          `json:"saved_document,omitempty"`
 	// Changed and changed_total answer only a request with expendable; an empty
 	// changed list is still sent.
 	FilesTotal   *int     `json:"files_total,omitempty"`
@@ -2096,9 +2100,21 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 	if inUse {
 		return nodeWorktreeRemoveResult{Outcome: nodeRemovePaneInUse}, ""
 	}
+	var key string
+	if len(first.local) > 0 {
+		saveCtx, cancel := context.WithTimeout(ctx, client.snapshotSaveBudget())
+		first.saved, key, refusal = nodeSaveLocalFiles(saveCtx, worktree.Path, *args.Snapshot, first.local)
+		cancel()
+		if refusal.Outcome != "" {
+			return refusal, ""
+		}
+	}
 	result := client.nodeWorktreeRemoveGuarded(ctx, git, workRoot, worktree, entry.Branch, args, first)
 	if args.Snapshot != nil && result.Outcome == nodeRemoveRemoved {
 		result.Snapshot = args.Snapshot.Commit
+		if len(first.saved) > 0 {
+			result.reportSaved(first.saved, key)
+		}
 	}
 	return result, ""
 }

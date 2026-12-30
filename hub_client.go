@@ -310,7 +310,8 @@ type HubClient struct {
 
 	nodeWorktreeProcessScan nodeWorktreeProcessScanner // fixture seam; nil scans this host.
 
-	nodeWorktreeHoldRename func(int, string, int, string) error // fixture seam; nil uses renameat.
+	nodeSnapshotSaveTimeout time.Duration                        // fixture seam; zero uses 20s.
+	nodeWorktreeHoldRename  func(int, string, int, string) error // fixture seam; nil uses renameat.
 
 	// ladderClockBound is a fixture seam for the final ladder-close gate's
 	// clock-lag allowance; nil is ladderActBeforeClockBound. It reports false
