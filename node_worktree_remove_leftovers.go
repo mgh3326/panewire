@@ -449,10 +449,10 @@ func nodeLeftoversIgnored(ctx context.Context, top string, paths []string) (map[
 // git status and ls-files silently leave out: special files, directories that
 // cannot be read, repositories inside a tracked directory, and files in a
 // submodule directory that holds no repository.
-func nodeLeftoversScan(ctx context.Context, root *os.File, top string) (special, unreadable, nested []string, err error) {
+func nodeLeftoversScan(ctx context.Context, root *os.File, top string) (files, special, unreadable, nested []string, err error) {
 	out, err := handoverSnapshotGit(ctx, top, nil, "", "ls-files", "--stage", "-z")
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	gitlinks := map[string]bool{}
 	for _, item := range handoverNULs(out) {
@@ -465,7 +465,7 @@ func nodeLeftoversScan(ctx context.Context, root *os.File, top string) (special,
 		var dirs, others []string
 		for _, rel := range level {
 			if err := ctx.Err(); err != nil {
-				return nil, nil, nil, err
+				return nil, nil, nil, nil, err
 			}
 			entries, ok := nodeLeftoversReadDir(root, rel)
 			if !ok {
@@ -488,12 +488,14 @@ func nodeLeftoversScan(ctx context.Context, root *os.File, top string) (special,
 					dirs = append(dirs, name+"/")
 				case entry.Type()&^fs.ModeSymlink != 0:
 					others = append(others, name)
+				default:
+					files = append(files, name)
 				}
 			}
 		}
 		ignored, err := nodeLeftoversIgnored(ctx, top, slices.Concat(dirs, others))
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		for _, name := range others {
 			if !ignored[name] {
@@ -507,7 +509,62 @@ func nodeLeftoversScan(ctx context.Context, root *os.File, top string) (special,
 			}
 		}
 	}
-	return special, unreadable, nested, nil
+	return files, special, unreadable, nested, nil
+}
+
+// nodeLeftoversUnrecorded lists the files that git does not ignore and that are
+// not in tree. git drops some names from an index with exit status 0 (git~1, a
+// .gitmodules symlink, look-alikes of .git) and never lists others (sub/.GIT),
+// so two matching trees alone do not show that a file was saved.
+func nodeLeftoversUnrecorded(ctx context.Context, root *os.File, top, tree string, files []string) ([]string, error) {
+	out, err := nodeLeftoversGit(ctx, top, nil, nil, "ls-tree", "-r", "-z", "--name-only", "--full-tree", tree)
+	if err != nil {
+		return nil, err
+	}
+	recorded := map[string]bool{}
+	for _, name := range handoverNULs(out) {
+		recorded[name] = true
+	}
+	var missing []string
+	for _, name := range files {
+		if recorded[name] {
+			delete(recorded, name)
+		} else {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) == 0 {
+		return nil, nil
+	}
+	ignored, err := nodeLeftoversIgnored(ctx, top, missing)
+	if err != nil {
+		return nil, err
+	}
+	// A file system that folds case or Unicode form lists a file under other
+	// bytes than git records. Each recorded name accounts for one such file.
+	type identity struct{ dev, ino uint64 }
+	identify := func(name string) (identity, bool) {
+		var stat unix.Stat_t
+		err := unix.Fstatat(int(root.Fd()), name, &stat, unix.AT_SYMLINK_NOFOLLOW)
+		return identity{uint64(stat.Dev), uint64(stat.Ino)}, err == nil
+	}
+	folded := map[identity]int{}
+	for name := range recorded {
+		if id, ok := identify(name); ok {
+			folded[id]++
+		}
+	}
+	return slices.DeleteFunc(missing, func(name string) bool {
+		if ignored[name] {
+			return true
+		}
+		id, ok := identify(name)
+		if !ok || folded[id] == 0 {
+			return false
+		}
+		folded[id]--
+		return true
+	}), nil
 }
 
 // nodeLeftoversReadDir lists one directory of the checkout. A directory without
@@ -678,7 +735,7 @@ func nodeLeftoversTree(ctx context.Context, root *os.File, top, scratch, head st
 		return "", nil, err
 	}
 
-	special, unreadable, nested, err := nodeLeftoversScan(ctx, root, top)
+	files, special, unreadable, nested, err := nodeLeftoversScan(ctx, root, top)
 	if err != nil {
 		return "", nil, err
 	}
@@ -724,6 +781,13 @@ func nodeLeftoversTree(ctx context.Context, root *os.File, top, scratch, head st
 	}
 	tree, err = nodeLeftoversAddNewEntries(ctx, top, scratch, root, baseTree, entries)
 	if err != nil {
+		return "", nil, err
+	}
+	missing, err := nodeLeftoversUnrecorded(ctx, root, top, tree, files)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := nodeLeftoversRefuse("save_failed", missing); err != nil {
 		return "", nil, err
 	}
 	changed, err = nodeLeftoversDiffTreePaths(ctx, top, head, tree)

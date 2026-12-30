@@ -1873,7 +1873,10 @@ Order on the node:
    tree is written with `git diff --binary --full-index --no-renames
    --no-ext-diff --no-textconv`, with color and prefix settings fixed. No file
    type is refused. A patch over 48 MiB is `too_large`; otherwise it is
-   uploaded as one `text/plain` attachment on `task:<task>`.
+   uploaded as one `text/plain` attachment on `task:<task>`. Every file on
+   disk that git does not ignore must be in that tree: git drops some names with
+   no error (`git~1`, a `.gitmodules` symlink, look-alikes of `.git`) and never
+   lists others, so such a file keeps the folder (`save_failed`).
 5. Proof: the attachment is read back from hk, its size and SHA-256 are checked,
    and the read-back bytes are applied to a fresh temporary index at `HEAD`. The
    resulting tree must equal the worktree's tree (`patch_mismatch`). Then the

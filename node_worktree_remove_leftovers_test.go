@@ -606,6 +606,27 @@ func TestWorktreeRemoveLeftoversRefusals(t *testing.T) {
 			},
 		},
 		{
+			name: "new file name git drops", reason: "save_failed", wantFiles: []any{"git~1"},
+			setup: func(t *testing.T, f *leftoversFixture) {
+				// update-index says "Ignoring path" and exits 0.
+				writeWorktreeFile(t, f.dir, "git~1", "only copy\n")
+			},
+		},
+		{
+			name: "new gitmodules symlink git drops", reason: "save_failed", wantFiles: []any{".gitmodules"},
+			setup: func(t *testing.T, f *leftoversFixture) {
+				if err := os.Symlink("code.cs", filepath.Join(f.dir, ".gitmodules")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "file git never lists", reason: "save_failed", wantFiles: []any{"Assets/.GIT"},
+			setup: func(t *testing.T, f *leftoversFixture) {
+				writeWorktreeFile(t, f.dir, "Assets/.GIT", "only copy\n")
+			},
+		},
+		{
 			name: "too large", reason: "too_large", wantFiles: []any{"big.bin"},
 			setup: func(t *testing.T, f *leftoversFixture) {
 				// Random bytes do not compress: the patch passes 48 MiB.
@@ -858,7 +879,8 @@ func TestWorktreeRemoveLeftoversOwnDescriptors(t *testing.T) {
 func TestWorktreeRemoveLeftoversSkipsIgnored(t *testing.T) {
 	f := newLeftoversFixture(t)
 	h := fakeLeftoversHK(t, f, "")
-	writeWorktreeFile(t, f.dir, ".gitignore", "Library/\n*.sock\n")
+	writeWorktreeFile(t, f.dir, ".gitignore", "Library/\n*.sock\n*.log\n")
+	writeWorktreeFile(t, f.dir, "Assets/build.log", "noise\n")
 	writeWorktreeFile(t, f.dir, "Library/pkg/file.txt", "cache\n")
 	nodeGit(t, filepath.Join(f.dir, "Library/pkg"), "init", "-q")
 	for _, name := range []string{"Library/pipe", "Assets/agent.sock"} {
@@ -866,7 +888,7 @@ func TestWorktreeRemoveLeftoversSkipsIgnored(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	args := f.removeArgs(f.dir, f.head, []string{"Library/", "*.sock"})
+	args := f.removeArgs(f.dir, f.head, []string{"Library/", "*.sock", "*.log"})
 	args["leftovers"] = f.proof
 	result, code := nodeRun(t, f.client, nodeCommandWorktreeRemove, args)
 	if code != "" {
@@ -875,6 +897,31 @@ func TestWorktreeRemoveLeftoversSkipsIgnored(t *testing.T) {
 	f.requireRemoved(t, result)
 	if doc, _ := h.removedDocument(t, result); !reflect.DeepEqual(doc.Changed, []string{".gitignore"}) {
 		t.Fatalf("changed=%v", doc.Changed)
+	}
+}
+
+// A file system may list a name in another case or Unicode form than git
+// records. Such a file is saved, not taken for one git left out.
+func TestWorktreeRemoveLeftoversFoldedNames(t *testing.T) {
+	f := newLeftoversFixture(t)
+	h := fakeLeftoversHK(t, f, "")
+	composed, decomposed := "\uac00.txt", "\u1100\u1161.txt"
+	writeWorktreeFile(t, f.dir, composed, "tracked\n")
+	nodeGit(t, f.dir, "add", "-A")
+	nodeGit(t, f.dir, "commit", "-qm", "name")
+	f.head = strings.TrimSpace(nodeGit(t, f.dir, "rev-parse", "HEAD"))
+	nodeGit(t, f.dir, "push", "-q", "origin", "job/engine")
+	for from, to := range map[string]string{composed: decomposed, "code.cs": "Code.cs"} {
+		if err := os.Rename(filepath.Join(f.dir, from), filepath.Join(f.dir, to)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeWorktreeFile(t, f.dir, "\u1102\u1161.txt", "new\n")
+
+	result := f.check(t, nodeRemoveRemoved)
+	doc, patch := h.removedDocument(t, result)
+	if _, restored := f.restore(t, doc.Commit, patch); restored != doc.Tree {
+		t.Fatalf("restored tree=%q, want %q", restored, doc.Tree)
 	}
 }
 
