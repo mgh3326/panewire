@@ -2,12 +2,15 @@ package panewire
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/quotastop"
 )
 
 func TestQuotaStopTaskLookupByIDIgnoresFullTaskList(t *testing.T) {
@@ -217,5 +220,72 @@ func TestQuotaStopTaskListIgnoresUnrelatedInvalidPriority(t *testing.T) {
 	rig.run()
 	if decision, reason := rig.decision(t); decision != "wait" || reason != "reset_within_expected" {
 		t.Fatalf("decision=%s reason=%s, want wait reset_within_expected", decision, reason)
+	}
+}
+
+// A review of a pull request with no worker job has an hk task that names no
+// job, and its claim inherited none (hk 11984). The manager judges it by the
+// reviewer's rule; every other unbound task is still task_unavailable. Each row
+// goes through the pane observation, so the role, the task id and the inherited
+// job come from the job's own events.
+func TestQuotaStopTaskLookupReviewerOfATaskWithoutAJob(t *testing.T) {
+	const (
+		unbound     = `{"tasks":[{"priority":3,"expected":"4h","refs":{}}]}`
+		unavailable = "handover task_unavailable"
+		passed      = "passed"
+		later       = "testdata/quota-stop/devin-reset-2h.txt"
+	)
+	passedScreen := filepath.Join(t.TempDir(), "devin-reset-passed.txt")
+	if err := os.WriteFile(passedScreen, []byte("Reached free model rate limit · reset in 0 seconds (at 00:00 UTC)\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		role, screen, task, inherited string
+		taskErr                       error
+		want                          string
+	}{
+		"reset passed":                 {role: "reviewer", screen: passed, task: unbound, want: "wait reset_passed"},
+		"reset beyond reviewer_wait":   {role: "reviewer", screen: later, task: unbound, want: "handover reset_beyond_reviewer_wait"},
+		"urgent beyond urgent_wait":    {role: "reviewer", screen: later, task: `{"tasks":[{"priority":1,"expected":"4h","refs":{}}]}`, want: "handover urgent"},
+		"past the task's expected":     {role: "reviewer", screen: "testdata/quota-stop/devin-reset-2min.txt", task: `{"tasks":[{"priority":3,"expected":"30m","refs":{}}]}`, want: "handover reset_past_review_deadline"},
+		"empty job_id":                 {role: "reviewer", screen: passed, task: `{"tasks":[{"priority":3,"refs":{"job_id":""}}]}`, want: "wait reset_passed"},
+		"implementer":                  {role: "implementer", screen: passed, task: unbound, want: unavailable},
+		"task names another job":       {role: "reviewer", screen: passed, task: `{"tasks":[{"priority":3,"refs":{"job_id":"job-other"}}]}`, want: unavailable},
+		"inherited, task without job":  {role: "reviewer", screen: passed, task: unbound, inherited: "builder-job", want: unavailable},
+		"inherited, task of other job": {role: "reviewer", screen: passed, task: `{"tasks":[{"priority":3,"refs":{"job_id":"job-other"}}]}`, inherited: "builder-job", want: unavailable},
+		"task read fails":              {role: "reviewer", screen: passed, task: unbound, taskErr: errors.New("hk down"), want: unavailable},
+		"task not readable":            {role: "reviewer", screen: passed, task: `{"tasks":["not a task"]}`, want: unavailable},
+		"invalid priority":             {role: "reviewer", screen: passed, task: `{"tasks":[{"priority":"urgent","refs":{}}]}`, want: unavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			screen := tc.screen
+			if screen == passed {
+				screen = passedScreen
+			}
+			rig := newRoleStopRigScreen(t, tc.role, time.Hour, tc.task, screen, "")
+			rig.q.hk = quotaStopHKFixture(quotaPolicyAnswer(quotaMaxWaitDoc("urgent_wait: 2m")), tc.task, nil)
+			if tc.taskErr != nil {
+				rig.q.hk.task = func(context.Context, string) ([]byte, error) { return nil, tc.taskErr }
+			}
+			// Only the decision is under test: no watcher is started or answers.
+			rig.q.wait = quotaWaitLink{
+				request: func(context.Context, string, string, string, quotastop.Stop, time.Time) (bool, error) {
+					return true, nil
+				},
+				adopted: func(string, string, time.Time) (time.Time, error) { return time.Time{}, errors.New("no ack") },
+				live:    func(string) bool { return false },
+				keep:    func(context.Context, string, string) error { return nil },
+			}
+			if tc.inherited != "" {
+				claim := `{"kind":"job.claimed","type":"job.claimed","created_at":"` + rig.now.Add(-time.Hour).Format(time.RFC3339) + `","agent_label":"worker-synthetic","owner_lane":"owner","role":"implementer","task_id":"42","task_inherited_from":"` + tc.inherited + `","epoch":1}`
+				if err := os.WriteFile(filepath.Join(rig.manager.inboxRoot, "jobs", "job-active", "events", "00001-job.claimed.json"), []byte(claim), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			(&waitRig{roleStopRig: rig}).decide()
+			if d, reason := rig.decision(t); d+" "+reason != tc.want {
+				t.Fatalf("decision=%s reason=%s, want %s", d, reason, tc.want)
+			}
+		})
 	}
 }
