@@ -26,13 +26,18 @@ type snapshotHK struct {
 	types       map[string]string
 }
 
-func fakeSnapshotHK(t *testing.T, fault string) *snapshotHK {
+func fakeSnapshotHK(t *testing.T, f *snapshotRemovalFixture, fault string) *snapshotHK {
 	t.Helper()
 	h := &snapshotHK{attachments: map[string]string{}, documents: map[string]string{}, types: map[string]string{}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.Lock()
 		defer h.Unlock()
 		h.requests++
+		if r.Header.Get("Authorization") != "Bearer node-fixture" {
+			t.Error("wrong node authorization")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			t.Error(err)
@@ -87,7 +92,15 @@ func fakeSnapshotHK(t *testing.T, fault string) *snapshotHK {
 		}
 	}))
 	t.Cleanup(server.Close)
-	t.Setenv("HANDOFFKEEP_URL", server.URL)
+	// A node override must govern the entire save, even with a working default.
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("save reached the default hk endpoint")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(other.Close)
+	configured := writeHandoffkeepEnv(t, "HANDOFFKEEP_URL="+server.URL, "HANDOFFKEEP_TOKEN_SVC_PANEWIRE=node-fixture")
+	writeWorktreeFile(t, f.root, "spawn.json", fmt.Sprintf(`{"enabled":true,"work_root":%q,"workspace":"sample","herdr_session":"test","handoffkeep_env":%q}`, f.workRoot, configured))
+	t.Setenv("HANDOFFKEEP_URL", other.URL)
 	t.Setenv("HANDOFFKEEP_TOKEN_SVC_PANEWIRE", "fixture")
 	t.Setenv("HANDOFFKEEP_CF_ACCESS_CLIENT_ID", "")
 	t.Setenv("HANDOFFKEEP_CF_ACCESS_CLIENT_SECRET", "")
@@ -95,8 +108,8 @@ func fakeSnapshotHK(t *testing.T, fault string) *snapshotHK {
 }
 
 func TestWorktreeRemoveSnapshotSave(t *testing.T) {
-	h := fakeSnapshotHK(t, "")
 	f := newSnapshotRemoval(t)
+	h := fakeSnapshotHK(t, f, "")
 	paths := []string{"empty", "image.png", "intent", "sub/노트"}
 	bodies := []string{"", "\x89PNG\r\n\x1a\n\x00", "intent bytes", "local text\n"}
 	for i, name := range paths {
@@ -142,8 +155,8 @@ func TestWorktreeRemoveSnapshotSave(t *testing.T) {
 func TestWorktreeRemoveSnapshotSaveFailure(t *testing.T) {
 	for _, fault := range []string{"refused", "readback", "document", "timeout", "secret_like_content"} {
 		t.Run(fault, func(t *testing.T) {
-			fakeSnapshotHK(t, fault)
 			f := newSnapshotRemoval(t)
+			fakeSnapshotHK(t, f, fault)
 			writeWorktreeFile(t, f.dir, "note", "local")
 			if fault == "timeout" {
 				f.client.nodeSnapshotSaveTimeout = 50 * time.Millisecond
@@ -162,8 +175,8 @@ func TestWorktreeRemoveSnapshotSaveFailure(t *testing.T) {
 func TestWorktreeRemoveSnapshotChangedAfterSave(t *testing.T) {
 	for _, tc := range []string{"edit", "add", "delete", "chmod", "in-place"} {
 		t.Run(tc, func(t *testing.T) {
-			fakeSnapshotHK(t, "")
 			f := newSnapshotRemoval(t)
+			fakeSnapshotHK(t, f, "")
 			writeWorktreeFile(t, f.dir, "note", "local")
 			name := "note"
 			if tc == "add" {
@@ -197,8 +210,8 @@ func TestWorktreeRemoveSnapshotChangedAfterSave(t *testing.T) {
 }
 
 func TestWorktreeRemoveSnapshotSaveRetry(t *testing.T) {
-	h := fakeSnapshotHK(t, "")
 	f := newSnapshotRemoval(t)
+	h := fakeSnapshotHK(t, f, "")
 	writeWorktreeFile(t, f.dir, "a", "first")
 	writeWorktreeFile(t, f.dir, "b", "second")
 	f.client.nodeWorktreeHoldRename = func(int, string, int, string) error { return unix.EIO }
@@ -226,8 +239,8 @@ func TestWorktreeRemoveSnapshotEligibility(t *testing.T) {
 			if tc.reason == "unreadable" && os.Geteuid() == 0 {
 				t.Skip("root bypasses file read permission")
 			}
-			h := fakeSnapshotHK(t, "")
 			f := newSnapshotRemoval(t)
+			h := fakeSnapshotHK(t, f, "")
 			writeWorktreeFile(t, f.dir, "a", "eligible")
 			path := filepath.Join(f.dir, tc.name)
 			var err error
@@ -273,8 +286,8 @@ func TestWorktreeRemoveSnapshotEligibility(t *testing.T) {
 func TestWorktreeRemoveSnapshotSaveGuards(t *testing.T) {
 	for _, outcome := range []string{nodeRemoveIgnoredFiles, nodeRemovePaneInUse, nodeRemoveSnapshotMismatch} {
 		t.Run(outcome, func(t *testing.T) {
-			h := fakeSnapshotHK(t, "")
 			f := newSnapshotRemoval(t)
+			h := fakeSnapshotHK(t, f, "")
 			writeWorktreeFile(t, f.dir, "note", "local")
 			switch outcome {
 			case nodeRemoveIgnoredFiles:

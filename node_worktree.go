@@ -2103,7 +2103,7 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 	var key string
 	if len(first.local) > 0 {
 		saveCtx, cancel := context.WithTimeout(ctx, client.snapshotSaveBudget())
-		first.saved, key, refusal = nodeSaveLocalFiles(saveCtx, worktree.Path, *args.Snapshot, first.local)
+		first.saved, key, refusal = client.nodeSaveLocalFiles(saveCtx, worktree.Path, *args.Snapshot, first.local)
 		cancel()
 		if refusal.Outcome != "" {
 			return refusal, ""

@@ -50,6 +50,10 @@ func newHKClientWithin(timeout time.Duration) (client.Client, error) {
 	if err != nil {
 		return client.Client{}, err
 	}
+	return hkClientFor(creds, timeout)
+}
+
+func hkClientFor(creds hkcred.Credentials, timeout time.Duration) (client.Client, error) {
 	u, err := url.Parse(creds.URL)
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return client.Client{}, hkEndpointRefused{"invalid hk endpoint"}
@@ -569,9 +573,23 @@ func HKTaskAnswer(ctx context.Context, task string) ([]byte, error) {
 	return hkTaskBody(ctx, task)
 }
 
+// TaskEvidence pins every write and read-back of a save to the node's hk.
+type TaskEvidence struct {
+	hk client.Client
+}
+
+// NewTaskEvidence uses the endpoint and credential resolved by the node.
+func NewTaskEvidence(baseURL, token, cfID, cfSecret string) (*TaskEvidence, error) {
+	c, err := hkClientFor(hkcred.Credentials{URL: baseURL, Token: token, CFID: cfID, CFSecret: cfSecret}, hkUploadTimeout)
+	if err != nil {
+		return nil, err
+	}
+	return &TaskEvidence{hk: c}, nil
+}
+
 // PutTaskAttachment saves one nonempty hand-over file by its content digest.
-func PutTaskAttachment(ctx context.Context, task int64, name, mime string, body []byte, digest string) error {
-	stored, err := hkPutAttachment(ctx, name, mime, "task:"+strconv.FormatInt(task, 10), body)
+func (e *TaskEvidence) PutTaskAttachment(ctx context.Context, task int64, name, mime string, body []byte, digest string) error {
+	stored, _, err := e.hk.PutAttachment(ctx, name, mime, "task:"+strconv.FormatInt(task, 10), body)
 	if err != nil {
 		return err
 	}
@@ -582,8 +600,8 @@ func PutTaskAttachment(ctx context.Context, task int64, name, mime string, body 
 }
 
 // VerifyAttachment checks the downloaded bytes, independently of hk's metadata.
-func VerifyAttachment(ctx context.Context, digest string, size int64) error {
-	_, body, err := hkGetAttachment(ctx, digest)
+func (e *TaskEvidence) VerifyAttachment(ctx context.Context, digest string, size int64) error {
+	_, body, err := e.hk.GetAttachment(ctx, digest)
 	if err != nil {
 		return err
 	}
@@ -599,8 +617,8 @@ func VerifyAttachment(ctx context.Context, digest string, size int64) error {
 }
 
 // StoreTaskEvidence checks the digest hk returned for the stored document.
-func StoreTaskEvidence(ctx context.Context, key, job string, task int64, body string) error {
-	stored, err := hkPutDocumentStored(ctx, client.Document{
+func (e *TaskEvidence) StoreTaskEvidence(ctx context.Context, key, job string, task int64, body string) error {
+	stored, _, err := e.hk.PutDocument(ctx, client.Document{
 		Key: key, Job: job, TaskID: &task, Kind: "evidence", Body: body, OriginClass: "job",
 	})
 	if err != nil {

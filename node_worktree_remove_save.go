@@ -166,7 +166,7 @@ func nodeReadLocalFile(root *os.Root, name string, remaining int64) (nodeSavedFi
 	return file, ""
 }
 
-func nodeSaveLocalFiles(ctx context.Context, dir string, snapshot nodeRemoveSnapshot, paths []string) ([]nodeSavedFile, string, nodeWorktreeRemoveResult) {
+func (c *HubClient) nodeSaveLocalFiles(ctx context.Context, dir string, snapshot nodeRemoveSnapshot, paths []string) ([]nodeSavedFile, string, nodeWorktreeRemoveResult) {
 	if len(paths) > nodeSnapshotMaxFiles {
 		return nil, "", nodeUnsaved("too_many", paths...)
 	}
@@ -195,9 +195,17 @@ func nodeSaveLocalFiles(ctx context.Context, dir string, snapshot nodeRemoveSnap
 		}
 		return nil, "", nodeUnsaved(reason, names...)
 	}
+	env, err := c.nodeHandoffkeepEnv()
+	if err != nil {
+		return failed(err, paths...)
+	}
+	evidence, err := fleet.NewTaskEvidence(env.URL, env.Token, env.CFID, env.CFSecret)
+	if err != nil {
+		return failed(err, paths...)
+	}
 	for i, file := range doc.Files {
 		if file.Size != 0 {
-			if err := fleet.PutTaskAttachment(ctx, snapshot.Task, filepath.Base(file.Path), file.mime, file.body, file.SHA256); err != nil {
+			if err := evidence.PutTaskAttachment(ctx, snapshot.Task, filepath.Base(file.Path), file.mime, file.body, file.SHA256); err != nil {
 				return failed(err, file.Path)
 			}
 			doc.Files[i].body = nil
@@ -205,7 +213,7 @@ func nodeSaveLocalFiles(ctx context.Context, dir string, snapshot nodeRemoveSnap
 	}
 	for _, file := range doc.Files {
 		if file.Size != 0 {
-			if err := fleet.VerifyAttachment(ctx, file.Attachment, file.Size); err != nil {
+			if err := evidence.VerifyAttachment(ctx, file.Attachment, file.Size); err != nil {
 				return failed(err, file.Path)
 			}
 		}
@@ -215,7 +223,7 @@ func nodeSaveLocalFiles(ctx context.Context, dir string, snapshot nodeRemoveSnap
 		return failed(err, paths...)
 	}
 	key := "handover-untracked/" + snapshot.Job + "/sha256/" + digest(string(body))
-	if err := fleet.StoreTaskEvidence(ctx, key, snapshot.Job, snapshot.Task, string(body)); err != nil || ctx.Err() != nil {
+	if err := evidence.StoreTaskEvidence(ctx, key, snapshot.Job, snapshot.Task, string(body)); err != nil || ctx.Err() != nil {
 		return failed(err, paths...)
 	}
 	return doc.Files, key, nodeWorktreeRemoveResult{}

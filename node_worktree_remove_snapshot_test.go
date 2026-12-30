@@ -298,7 +298,7 @@ func TestWorktreeRemoveSnapshotLocalOnly(t *testing.T) {
 	for _, name := range []string{"note", "sub/note", "intent"} {
 		t.Run(name, func(t *testing.T) {
 			f := newSnapshotRemoval(t)
-			fakeSnapshotHK(t, "refused")
+			fakeSnapshotHK(t, f, "refused")
 			writeWorktreeFile(t, f.dir, name, "local")
 			if name == "intent" {
 				nodeGit(t, f.dir, "add", "-N", name)
