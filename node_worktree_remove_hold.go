@@ -91,17 +91,30 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 	// Git removes a checkout in place only when it is clean, and the node does
 	// not force it, so there an expendable change still answers dirty.
 	inPlace := func() nodeWorktreeRemoveResult {
-		if len(first.expended) > 0 {
+		if args.Snapshot != nil {
+			// An EXDEV move may have raced a new file. Check at the actual
+			// deletion boundary, including files Git would silently discard.
+			current, refusal := nodeWorktreeRemovalLook(ctx, git, tree.Path, args, false)
+			if refusal.Outcome != "" {
+				return refusal
+			}
+			if refusal := nodeWorktreeRemovalIgnored(ctx, git, tree.Path, args.Regenerable); refusal.Outcome != "" {
+				return refusal
+			}
+			if len(current.expended) > 0 || !nodeEvidenceIndexComparable(ctx, git, tree.Path) {
+				return nodeWorktreeDirtyResult(args, current.expended)
+			}
+		} else if len(first.expended) > 0 {
 			return nodeWorktreeDirtyResult(args, first.expended)
 		}
 		result := nodeWorktreeRemoveInPlace(ctx, git, tree, branch, args.Detached, first.disposable)
 		nodeReportChanged(&result, first.changed)
 		return result
 	}
-	// With untouched_s the process scan is repeated right before the move or the
-	// in-place removal, so that the time between them is short.
+	// Repeat any requested process scan immediately before the move or
+	// in-place removal.
 	processRefusal := func() string {
-		if args.UntouchedS == nil {
+		if args.UntouchedS == nil && args.Snapshot == nil {
 			return ""
 		}
 		return client.nodeWorktreeProcessRefusal(ctx, tree.Path)
@@ -406,15 +419,14 @@ func nodeWorktreeCheckHeld(ctx context.Context, git relayCommandRunner, dir *os.
 	status := func(ctx context.Context, argv ...string) ([]byte, error) {
 		return git(ctx, append([]string{"--git-dir=" + admin, "--work-tree=" + path}, argv...)...)
 	}
-	held, err := nodeWorktreeCheckClean(ctx, status, path, args)
-	if err != nil {
-		slog.Error("worktree.remove: read held status failed", "path", path)
-		return none, nodeWorktreeRemoveResult{Outcome: nodeRemoveStatusCheckFailed}
+	if args.Snapshot != nil {
+		ctx = context.WithValue(ctx, heldSnapshotAdminKey(path), admin)
 	}
-	if !held.clean {
-		return none, nodeWorktreeDirtyResult(args, held.unexpected)
+	held, refusal := nodeWorktreeRemovalLook(ctx, status, path, args, true)
+	if refusal.Outcome != "" {
+		return none, refusal
 	}
-	refusal := nodeWorktreeRemovalIgnored(ctx, status, path, args.Regenerable)
+	refusal = nodeWorktreeRemovalIgnored(ctx, status, path, args.Regenerable)
 	if refusal.Outcome == nodeRemoveStatusCheckFailed {
 		slog.Error("worktree.remove: read held ignored files failed", "path", path)
 	}
