@@ -54,7 +54,7 @@ type nodeSavedDocument struct {
 	Files   []nodeSavedFile `json:"files"`
 }
 
-func nodeUnsaved(reason string, paths ...string) nodeWorktreeRemoveResult {
+func nodeBoundUnsavedPaths(paths []string) []string {
 	// JSON replaces invalid bytes with U+FFFD. Quote these paths and escape
 	// literal leading quotes too, so a printable lookalike stays distinct.
 	for i, name := range paths {
@@ -63,11 +63,22 @@ func nodeUnsaved(reason string, paths ...string) nodeWorktreeRemoveResult {
 		}
 	}
 	slices.Sort(paths)
-	paths = slices.Compact(paths)
+	return slices.Compact(paths)
+}
+
+func nodeUnsaved(reason string, paths ...string) nodeWorktreeRemoveResult {
+	paths = nodeBoundUnsavedPaths(paths)
 	total := len(paths)
 	result := nodeWorktreeRemoveResult{Outcome: nodeRemoveUntrackedUnsaved, Reason: reason, FilesTotal: &total}
 	result.Files = nodeBoundRemovePaths(result, paths)
 	return result
+}
+
+func nodeHKSaveErrorReason(err error) string {
+	if err != nil && client.ErrorCode(err) == "secret_like_content" {
+		return "secret_like_content"
+	}
+	return "save_failed"
 }
 
 func nodeCredentialName(base string) bool {
@@ -151,6 +162,15 @@ func nodeSnapshotCheckoutMatches(checkout *os.File, dir string) bool {
 	return err == nil && live.IsDir() && os.SameFile(pinned, live)
 }
 
+// nodePinnedScanContext exempts the node's own descriptor on checkout from a
+// process scan; a nil checkout exempts nothing.
+func nodePinnedScanContext(ctx context.Context, checkout *os.File) context.Context {
+	if checkout == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, nodeWorktreePinKey{}, strconv.Itoa(int(checkout.Fd())))
+}
+
 // Descend from the pinned checkout descriptor without following links in
 // any component. A FIFO substituted between the two stats cannot block us.
 func nodeReadLocalFile(root *os.File, name string, remaining int64) (nodeSavedFile, string) {
@@ -231,11 +251,7 @@ func (c *HubClient) nodeSaveLocalFiles(ctx context.Context, root *os.File, snaps
 		doc.Files = append(doc.Files, file)
 	}
 	failed := func(err error, names ...string) ([]nodeSavedFile, string, nodeWorktreeRemoveResult) {
-		reason := "save_failed"
-		if err != nil && client.ErrorCode(err) == "secret_like_content" {
-			reason = "secret_like_content"
-		}
-		return nil, "", nodeUnsaved(reason, names...)
+		return nil, "", nodeUnsaved(nodeHKSaveErrorReason(err), names...)
 	}
 	if !nodeSnapshotCheckoutMatches(root, root.Name()) {
 		return nil, "", nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}
@@ -343,7 +359,7 @@ func validNodeSnapshotSave(result nodeWorktreeRemoveResult) bool {
 		if result.FilesTotal == nil || *result.FilesTotal < len(result.Files) {
 			return false
 		}
-	} else if result.Reason != "" {
+	} else if result.Reason != "" && result.Outcome != nodeRemoveLeftoversUnsaved {
 		return false
 	}
 	if result.Saved == nil {

@@ -601,19 +601,25 @@ func (e *TaskEvidence) PutTaskAttachment(ctx context.Context, task int64, name, 
 
 // VerifyAttachment checks the downloaded bytes, independently of hk's metadata.
 func (e *TaskEvidence) VerifyAttachment(ctx context.Context, digest string, size int64) error {
+	_, err := e.FetchAttachment(ctx, digest, size)
+	return err
+}
+
+// FetchAttachment downloads an attachment and verifies its exact size and digest.
+func (e *TaskEvidence) FetchAttachment(ctx context.Context, digest string, size int64) ([]byte, error) {
 	_, body, err := e.hk.GetAttachment(ctx, digest)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer body.Close()
 	data, err := io.ReadAll(io.LimitReader(body, size+1))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if int64(len(data)) != size || reportDigest(data) != digest {
-		return errors.New("attachment read-back mismatch")
+		return nil, errors.New("attachment read-back mismatch")
 	}
-	return nil
+	return data, nil
 }
 
 // StoreTaskEvidence checks the digest hk returned for the stored document.

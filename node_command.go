@@ -494,7 +494,7 @@ func nodeWorktreePrepareFields(raw json.RawMessage) bool {
 }
 
 // nodeWorktreeRemoveFields accepts the required fields plus any subset of the
-// optional detached, disposable, expendable, snapshot and untouched_s arguments.
+// optional detached, disposable, expendable, snapshot, leftovers and untouched_s arguments.
 func nodeWorktreeRemoveFields(raw json.RawMessage) bool {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil || fields == nil {
@@ -508,12 +508,15 @@ func nodeWorktreeRemoveFields(raw json.RawMessage) bool {
 		delete(fields, name)
 	}
 	for key, value := range fields {
-		if (key != "detached" && key != "disposable" && key != "expendable" && key != "untouched_s" && key != "snapshot") || isJSONNull(value) {
+		if (key != "detached" && key != "disposable" && key != "expendable" && key != "untouched_s" && key != "snapshot" && key != "leftovers") || isJSONNull(value) {
 			return false
 		}
 	}
-	if snapshot, ok := fields["snapshot"]; ok {
-		return nodeCommandHasFields(snapshot, []string{"commit", "ref", "job", "task"})
+	if snapshot, ok := fields["snapshot"]; ok && !nodeCommandHasFields(snapshot, []string{"commit", "ref", "job", "task"}) {
+		return false
+	}
+	if leftovers, ok := fields["leftovers"]; ok && !nodeCommandHasFields(leftovers, []string{"task", "pull"}) {
+		return false
 	}
 	return true
 }
@@ -683,7 +686,10 @@ func parseNodeCommandArgs(op string, raw json.RawMessage) (any, bool) {
 			}
 		}
 		if valid && args.Snapshot != nil {
-			valid = !args.Detached && args.Disposable == nil && args.Expendable == nil && args.Snapshot.valid()
+			valid = !args.Detached && args.Disposable == nil && args.Expendable == nil && args.Leftovers == nil && args.Snapshot.valid()
+		}
+		if valid && args.Leftovers != nil {
+			valid = !args.Detached && args.Disposable == nil && args.Expendable == nil && args.Snapshot == nil && args.Leftovers.valid()
 		}
 		if valid && args.UntouchedS != nil {
 			valid = args.Detached && *args.UntouchedS >= nodeWorktreeUntouchedMinS && *args.UntouchedS <= nodeWorktreeUntouchedMaxS
@@ -816,7 +822,7 @@ func canonicalNodeCommandResult(op string, raw json.RawMessage) (json.RawMessage
 		target = result
 	case nodeCommandWorktreeRemove:
 		var result nodeWorktreeRemoveResult
-		if !decodeNodeCommandStrict(raw, &result) || !validNodeWorktreeRemovePaths(result) || !validNodeSnapshotSave(result) ||
+		if !decodeNodeCommandStrict(raw, &result) || !validNodeWorktreeRemovePaths(result) || !validNodeSnapshotSave(result) || !validNodeLeftoversSave(result) ||
 			result.Snapshot != "" && (result.Outcome != nodeRemoveRemoved || result.Changed != nil || !nodeShaPattern.MatchString(result.Snapshot)) {
 			break
 		}
@@ -826,6 +832,8 @@ func canonicalNodeCommandResult(op string, raw json.RawMessage) (json.RawMessage
 		case nodeRemoveSnapshotMismatch, nodeRemoveUntrackedUnsaved:
 			valid = result.Worktree == nil && result.RetryAfterS == 0 && result.Disposable == nil &&
 				(result.FilesTotal != nil && *result.FilesTotal > 0 || result.Outcome == nodeRemoveSnapshotMismatch && result.Files == nil && result.FilesTotal == nil)
+		case nodeRemoveLeftoversUnsaved:
+			valid = result.Worktree == nil && result.RetryAfterS == 0 && result.Disposable == nil && result.FilesTotal != nil
 		case nodeOutcomeDirty:
 			// files is there only beside files_total.
 			valid = result.Worktree == nil && result.RetryAfterS == 0 && result.Disposable == nil && (result.Files == nil || result.FilesTotal != nil)
@@ -1141,11 +1149,22 @@ func nodeCommandRunBudget(op string) time.Duration {
 	return nodeCommandRunTimeout
 }
 
+func nodeCommandRunBudgetFor(op string, raw json.RawMessage) time.Duration {
+	if op == nodeCommandWorktreeRemove {
+		if decoded, ok := decodeNodeCommandArgs(op, raw); ok {
+			if args, ok := decoded.(nodeWorktreeRemoveArgs); ok && args.Leftovers != nil {
+				return nodeLeftoversRunTimeout + time.Second
+			}
+		}
+	}
+	return nodeCommandRunBudget(op)
+}
+
 func (client *HubClient) handleNodeCommand(ctx context.Context, peer *hubClientConnection, message hubOutboundMessage) {
 	// A command such as job.done uploads a result; a stop waits for it.
 	endWork, _ := client.beginWork(false)
 	defer endWork()
-	runContext, cancel := context.WithTimeout(ctx, nodeCommandRunBudget(message.CommandOp))
+	runContext, cancel := context.WithTimeout(ctx, nodeCommandRunBudgetFor(message.CommandOp, message.CommandArgs))
 	defer cancel()
 	reply := nodeCommandReply{Type: "node.command.result", RequestID: message.RequestID, Op: message.CommandOp}
 	result, code := client.runNodeCommand(runContext, message.CommandOp, message.CommandArgs)

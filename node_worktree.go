@@ -119,9 +119,10 @@ type nodeWorktreeRemoveArgs struct {
 	Regenerable []string `json:"regenerable"`
 	Disposable  []string `json:"disposable,omitempty"`
 	// A nil Expendable was not sent; an empty one was.
-	Expendable []string            `json:"expendable,omitempty"`
-	UntouchedS *int64              `json:"untouched_s,omitempty"`
-	Snapshot   *nodeRemoveSnapshot `json:"snapshot,omitempty"`
+	Expendable []string             `json:"expendable,omitempty"`
+	UntouchedS *int64               `json:"untouched_s,omitempty"`
+	Snapshot   *nodeRemoveSnapshot  `json:"snapshot,omitempty"`
+	Leftovers  *nodeRemoveLeftovers `json:"leftovers,omitempty"`
 }
 
 type nodeQuotaRefreshArgs struct {
@@ -145,19 +146,22 @@ type nodeWorktreePrepareResult struct {
 }
 
 type nodeWorktreeRemoveResult struct {
-	Outcome       string        `json:"outcome"`
-	Worktree      *nodeWorktree `json:"worktree"`
-	Files         []string      `json:"files,omitempty"`
-	Disposable    []string      `json:"disposable,omitempty"`
-	RetryAfterS   int           `json:"retry_after_s,omitempty"`
-	Snapshot      string        `json:"snapshot,omitempty"`
-	reason        string
-	Reason        string          `json:"reason,omitempty"`
-	Saved         []nodeSavedPath `json:"saved,omitempty"`
-	SavedTotal    int             `json:"saved_total,omitempty"`
-	SavedDocument string          `json:"saved_document,omitempty"`
-	// Changed and changed_total answer only a request with expendable; an empty
-	// changed list is still sent.
+	Outcome           string        `json:"outcome"`
+	Worktree          *nodeWorktree `json:"worktree"`
+	Files             []string      `json:"files,omitempty"`
+	Disposable        []string      `json:"disposable,omitempty"`
+	RetryAfterS       int           `json:"retry_after_s,omitempty"`
+	Snapshot          string        `json:"snapshot,omitempty"`
+	reason            string
+	Reason            string              `json:"reason,omitempty"`
+	Saved             []nodeSavedPath     `json:"saved,omitempty"`
+	SavedTotal        int                 `json:"saved_total,omitempty"`
+	SavedDocument     string              `json:"saved_document,omitempty"`
+	LeftoversDocument string              `json:"leftovers_document,omitempty"`
+	Patch             *nodeLeftoversPatch `json:"patch,omitempty"`
+	Job               string              `json:"job,omitempty"`
+	// Changed and changed_total answer only a request with expendable or
+	// leftovers; an empty changed list is still sent.
 	FilesTotal   *int     `json:"files_total,omitempty"`
 	Changed      []string `json:"changed,omitzero"`
 	ChangedTotal *int     `json:"changed_total,omitempty"`
@@ -1972,6 +1976,30 @@ func nodeDiscardPreparedWorktree(git relayCommandRunner, clone, dir string) {
 }
 
 func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktreeRemoveArgs) (answer any, code string) {
+	startedAt := client.nowUTC()
+	var leftoversJob string
+	var leftoversCtx context.Context
+	if leftovers := args.Leftovers; leftovers != nil {
+		var cancel context.CancelFunc
+		leftoversCtx, cancel = context.WithTimeout(ctx, client.leftoversRunBudget())
+		defer cancel()
+		ctx = leftoversCtx
+		defer func() {
+			result, _ := answer.(nodeWorktreeRemoveResult)
+			// Past the bound, a refusal that left the folder in place is the
+			// bound's doing. A folder that could not be restored says so.
+			if code == "" && result.Outcome != nodeRemoveRemoved && leftoversCtx.Err() != nil {
+				if _, err := os.Stat(args.Cwd); err == nil {
+					if result.Outcome != nodeRemoveLeftoversUnsaved {
+						result = nodeLeftoversUnsaved("save_failed", leftoversJob)
+					}
+					result.Reason = "save_failed"
+					answer = result
+				}
+			}
+			leftovers.log(result, code, leftoversJob)
+		}()
+	}
 	if snapshot := args.Snapshot; snapshot != nil {
 		defer func() {
 			result, _ := answer.(nodeWorktreeRemoveResult)
@@ -1979,7 +2007,7 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 		}()
 	}
 	git := client.nodeGitRunner()
-	if args.UntouchedS != nil {
+	if args.UntouchedS != nil || args.Leftovers != nil {
 		git = nodeGitWithoutOptionalLocks(git)
 	}
 	if ok, err := nodeGitVersionOK(ctx, git); err != nil {
@@ -2063,6 +2091,9 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 			return nodeWorktreeRemoveResult{Outcome: outcome}, ""
 		}
 	}
+	if args.Leftovers != nil {
+		leftoversJob = nodeLeftoversJob(client.jobsInboxRoot, worktree.Path, startedAt)
+	}
 	if args.Snapshot != nil {
 		if outcome := client.nodeWorktreeProcessRefusal(ctx, worktree.Path); outcome != "" {
 			return nodeWorktreeRemoveResult{Outcome: outcome}, ""
@@ -2072,7 +2103,7 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 		}
 	}
 	var checkout *os.File
-	if args.Snapshot != nil {
+	if args.Snapshot != nil || args.Leftovers != nil {
 		checkout, err = pinNodeSnapshotCheckout(workRoot, worktree.Path)
 		if err != nil {
 			return nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}, ""
@@ -2082,10 +2113,16 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 			return nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}, ""
 		}
 	}
-	first, refusal := nodeWorktreeRemovalLook(ctx, git, worktree.Path, args, false)
-	first.checkout = checkout
-	if refusal.Outcome != "" {
-		return refusal, ""
+	var first nodeWorktreeCleanliness
+	var refusal nodeWorktreeRemoveResult
+	if args.Leftovers == nil {
+		first, refusal = nodeWorktreeRemovalLook(ctx, git, worktree.Path, args, false)
+		first.checkout = checkout
+		if refusal.Outcome != "" {
+			return refusal, ""
+		}
+	} else {
+		first.checkout = checkout
 	}
 	if !args.Detached && args.Snapshot == nil {
 		// origin/* refs are a cache: refresh them before they prove "merged" or
@@ -2113,7 +2150,18 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 		return nodeWorktreeRemoveResult{Outcome: nodeRemovePaneInUse}, ""
 	}
 	var key string
-	if len(first.local) > 0 {
+	if args.Leftovers != nil {
+		if outcome := client.nodeWorktreeProcessRefusal(nodePinnedScanContext(ctx, checkout), worktree.Path); outcome != "" {
+			return nodeWorktreeRemoveResult{Outcome: outcome}, ""
+		}
+		if !nodeSnapshotCheckoutMatches(checkout, worktree.Path) {
+			return nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}, ""
+		}
+		first.leftovers, refusal = client.nodeSaveLeftovers(ctx, checkout, worktree.Path, entry.Branch, worktree.Head, leftoversJob, *args.Leftovers)
+		if refusal.Outcome != "" {
+			return refusal, ""
+		}
+	} else if len(first.local) > 0 {
 		if !nodeSnapshotCheckoutMatches(checkout, worktree.Path) {
 			return nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}, ""
 		}
@@ -2152,6 +2200,12 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 		if len(first.saved) > 0 {
 			result.reportSaved(first.saved, key)
 		}
+	}
+	if args.Leftovers != nil && result.Outcome == nodeRemoveRemoved {
+		result.LeftoversDocument = first.leftovers.document
+		result.Patch = first.leftovers.patch
+		result.Job = leftoversJob
+		nodeReportChanged(&result, first.leftovers.changed)
 	}
 	return result, ""
 }

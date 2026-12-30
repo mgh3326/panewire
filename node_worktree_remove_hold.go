@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -108,6 +107,18 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 			if len(current.expended) > 0 || !nodeEvidenceIndexComparable(ctx, git, tree.Path) {
 				return nodeWorktreeDirtyResult(args, current.expended)
 			}
+		} else if args.Leftovers != nil {
+			if refusal := nodeWorktreeLeftoversLook(ctx, tree.Path, args, first); refusal.Outcome != "" {
+				return refusal
+			}
+			if refusal := nodeWorktreeRemovalIgnored(ctx, git, tree.Path, args.Regenerable); refusal.Outcome != "" {
+				return refusal
+			}
+			// Git removes in place only a clean checkout, and the node does
+			// not force it: saved edits stay where they are.
+			if len(first.leftovers.changed) > 0 || ctx.Err() != nil {
+				return nodeLeftoversUnsaved("save_failed", first.leftovers.job, first.leftovers.changed...)
+			}
 		} else if len(first.expended) > 0 {
 			return nodeWorktreeDirtyResult(args, first.expended)
 		}
@@ -118,14 +129,19 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 	// Repeat any requested process scan immediately before the move or
 	// in-place removal.
 	processRefusal := func() string {
-		if args.UntouchedS == nil && args.Snapshot == nil {
+		if args.UntouchedS == nil && args.Snapshot == nil && args.Leftovers == nil {
 			return ""
 		}
-		scanCtx := ctx
-		if first.checkout != nil {
-			scanCtx = context.WithValue(ctx, nodeWorktreePinKey{}, strconv.Itoa(int(first.checkout.Fd())))
+		if args.Leftovers != nil {
+			// Saving takes long enough for a new pane to open.
+			switch inUse, err := client.nodePaneInUse(ctx, tree.Path); {
+			case err != nil:
+				return nodeRemovePaneScanFailed
+			case inUse:
+				return nodeRemovePaneInUse
+			}
 		}
-		return client.nodeWorktreeProcessRefusal(scanCtx, tree.Path)
+		return client.nodeWorktreeProcessRefusal(nodePinnedScanContext(ctx, first.checkout), tree.Path)
 	}
 	if submodules {
 		if outcome := processRefusal(); outcome != "" {
@@ -174,6 +190,9 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 		return nodeWorktreeRemoveResult{Outcome: outcome}
 	}
 	if ctx.Err() != nil {
+		if args.Leftovers != nil {
+			return nodeLeftoversUnsaved("save_failed", first.leftovers.job, first.leftovers.changed...)
+		}
 		slog.Error("worktree.remove: cancelled before rename", "path", tree.Path)
 		return failed
 	}
@@ -191,13 +210,22 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 	statusGit := git
 	if client.nodeGit == nil {
 		statusGit = nodeWorktreeStrictStatus
-		if args.UntouchedS != nil {
+		if args.UntouchedS != nil || args.Leftovers != nil {
 			statusGit = nodeGitWithoutOptionalLocks(statusGit)
 		}
 	}
-	held, refusal := nodeWorktreeCheckHeld(finishCtx, statusGit, holdDir, checking, heldPath, admin.Name(), args)
+	// With leftovers the command's own bound holds until the last check: past it
+	// the folder goes back. Dropping the registration is never cut short.
+	checkCtx := finishCtx
+	if args.Leftovers != nil {
+		checkCtx = ctx
+	}
+	held, refusal := nodeWorktreeCheckHeld(checkCtx, statusGit, holdDir, checking, heldPath, admin.Name(), args, first)
 	if refusal.Outcome == "" && args.Snapshot != nil {
 		refusal = nodeCheckSaved(heldPath, held.local, first)
+	}
+	if refusal.Outcome == "" && args.Leftovers != nil && ctx.Err() != nil {
+		refusal = nodeLeftoversUnsaved("save_failed", first.leftovers.job, first.leftovers.changed...)
 	}
 	if refusal.Outcome == "" {
 		// Approve while the registration is still intact, so a failed write
@@ -421,7 +449,7 @@ func nodeWorktreeStrictStatus(ctx context.Context, args ...string) ([]byte, erro
 	return output, err
 }
 
-func nodeWorktreeCheckHeld(ctx context.Context, git relayCommandRunner, dir *os.File, name, path, admin string, args nodeWorktreeRemoveArgs) (nodeWorktreeCleanliness, nodeWorktreeRemoveResult) {
+func nodeWorktreeCheckHeld(ctx context.Context, git relayCommandRunner, dir *os.File, name, path, admin string, args nodeWorktreeRemoveArgs, first nodeWorktreeCleanliness) (nodeWorktreeCleanliness, nodeWorktreeRemoveResult) {
 	var none nodeWorktreeCleanliness
 	if err := nodeWorktreeCheckReadable(ctx, dir, name); err != nil {
 		slog.Error("worktree.remove: held checkout traversal failed", "path", path)
@@ -430,10 +458,16 @@ func nodeWorktreeCheckHeld(ctx context.Context, git relayCommandRunner, dir *os.
 	status := func(ctx context.Context, argv ...string) ([]byte, error) {
 		return git(ctx, append([]string{"--git-dir=" + admin, "--work-tree=" + path}, argv...)...)
 	}
-	if args.Snapshot != nil {
+	if args.Snapshot != nil || args.Leftovers != nil {
 		ctx = context.WithValue(ctx, heldSnapshotAdminKey(path), admin)
 	}
-	held, refusal := nodeWorktreeRemovalLook(ctx, status, path, args, true)
+	var held nodeWorktreeCleanliness
+	var refusal nodeWorktreeRemoveResult
+	if args.Leftovers != nil {
+		refusal = nodeWorktreeLeftoversLook(ctx, path, args, first)
+	} else {
+		held, refusal = nodeWorktreeRemovalLook(ctx, status, path, args, true)
+	}
 	if refusal.Outcome != "" {
 		return none, refusal
 	}

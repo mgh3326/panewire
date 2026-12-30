@@ -73,9 +73,9 @@ so a caller never mistakes an unreachable node for one with no panes.
 `args` may be omitted for `agents.list`. Unknown ops, unknown or missing
 argument fields, and invalid values are rejected with 400 before anything
 reaches the node. The hub normally waits up to 30 seconds. It waits up to 60
-seconds for `worktree.remove` to cover the checks, detached completion, and
-reply. Callers of `worktree.remove` need an HTTP deadline longer than the hub's
-wait.
+seconds for `worktree.remove` (95 seconds with `leftovers`) to cover the
+checks, detached completion, and reply. Callers of `worktree.remove` need an
+HTTP deadline longer than the hub's wait.
 
 | Status | Body | Meaning |
 | --- | --- | --- |
@@ -1625,7 +1625,7 @@ cancelled never takes the lock. A node with no configured work root answers
 
 ### `worktree.remove`
 
-`args: {cwd, expect_head, base, regenerable, detached?, disposable?, expendable?, untouched_s?, snapshot?}` — `cwd` inside the linked
+`args: {cwd, expect_head, base, regenerable, detached?, disposable?, expendable?, untouched_s?, snapshot?, leftovers?}` — `cwd` inside the linked
 worktree, `expect_head` the 40-hex commit it must still be on, `base` the
 merged-into branch (a `regenerable` pattern must contain a literal
 character: wildcard-only patterns such as `*` are invalid_args), and `regenerable` an allowlist of ignored paths that
@@ -1836,6 +1836,107 @@ A refused tree build answers `snapshot-mismatch` with the reason in the node
 log and no file list. The INFO log records the refusal reason or the saved
 count and document key.
 
+#### leftovers
+
+In branch mode the caller can supply `leftovers: {task, pull}` to save a merged
+checkout's uncommitted edits and new files on hk, prove they restore the same
+tree, and only then remove the checkout. Both fields are required positive
+integers and the object accepts no other: `task` is where the attachment and
+document are saved, `pull` is the merged PR, for the record. It may not be sent
+with `detached: true`, `snapshot`, `expendable` or `disposable` (also as empty
+lists): each combination answers `invalid_args` on hub and node. An older node
+answers `invalid_args`.
+
+Order on the node:
+
+1. All guards of a branch-mode removal stay: work root, registration, lock,
+   `HEAD = expect_head`, `git fetch --prune origin` and the merged or pushed
+   check, ignored files against `regenerable`, and live panes. A commit not on
+   GitHub keeps the folder. Panes are read again just before the move, because
+   a save takes long enough for one to open.
+2. The node scans for processes as for `snapshot`, before the save and again
+   just before the move. Only its own open descriptor on this checkout is
+   exempt.
+3. Before anything is sent to hk, the folder is kept for: an unmerged path
+   (`unmerged`); a changed submodule, a nested repository (also one inside a
+   tracked directory) or files in a submodule directory that holds no
+   repository (`submodule`); a changed path with a `filter` attribute, whose
+   real content may be only local (`filtered`); a path whose staged content
+   differs from both `HEAD` and the worktree (`staged_differs`); a changed or
+   new path on the credential-name list of `snapshot` (`credential_name`); a
+   new path that is neither a regular file nor a symlink (`not_regular`); or an
+   unreadable file or directory (`unreadable`).
+4. Through temporary indexes only, never the real index or worktree, the node
+   builds the tree of the worktree with its new files. Tracked paths come from
+   the tree builder of the hand-over snapshot; new files are added byte for
+   byte, without filter or line-ending conversion. One patch from `HEAD` to that
+   tree is written with `git diff --binary --full-index --no-renames
+   --no-ext-diff --no-textconv`, with color and prefix settings fixed. No file
+   type is refused. A patch over 48 MiB is `too_large`; otherwise it is
+   uploaded as one `text/plain` attachment on `task:<task>`. Every file on
+   disk that git does not ignore must be in that tree: git drops some names with
+   no error (`git~1`, a `.gitmodules` symlink, look-alikes of `.git`) and never
+   lists others, so such a file keeps the folder (`save_failed`).
+
+   A path that git would write as a binary hunk only because of an attribute
+   (`-diff`, `binary`) or a setting, with no NUL byte in either version, is
+   written with `--text` into the same patch, so hk's secret guard reads it.
+   Compressed files and files with a NUL byte are saved without a look inside,
+   as hk does for pictures and PDFs. A credential file name keeps the folder
+   whatever the file holds.
+5. Proof: the attachment is read back from hk, its size and SHA-256 are checked,
+   and the read-back bytes are applied to a fresh temporary index at `HEAD`. The
+   resulting tree must equal the worktree's tree (`patch_mismatch`). Then the
+   document is stored and hk's digest for it checked.
+6. The node moves the checkout into holding and builds the tree again. Any
+   difference from the saved tree, and anything step 3 would now refuse,
+   restores the checkout with `changed_after_save`. Where the checkout can only
+   be removed in place (submodules, or a move across file systems) the same
+   comparison is the last look, and git removes only a clean checkout: one with
+   saved edits is kept, `save_failed`.
+
+Time: save, read-back and document share 40 seconds. The command is bounded at
+90 seconds on the node. At the bound it stops before the move, or puts the held
+checkout back, and answers `leftovers-unsaved` `save_failed`. A removal that
+has already passed the last check is not cut short. The hub waits 95 seconds for
+a `worktree.remove` with `leftovers`; other removals keep their wait.
+
+Answers:
+
+- `removed` always carries `leftovers_document`
+  (`worktree-leftovers/<task>/sha256/<digest>`), `changed` (the paths the patch
+  changes, new files included, sorted and bounded as in other lists),
+  `changed_total`, and `patch` (`{sha256, attachment, size}`). A clean folder
+  gets a document with an empty `changed`, `changed_total: 0` and no `patch`.
+- `leftovers-unsaved` keeps the folder and carries `reason`, `files` (bounded,
+  sorted, with invalid UTF-8 and leading quotes escaped as in
+  `untracked-unsaved`) and `files_total`; `files` is empty when no path can be
+  named. Reasons are `unmerged`, `submodule`, `filtered`, `staged_differs`,
+  `credential_name`, `not_regular`, `unreadable`, `too_large`,
+  `secret_like_content`, `save_failed`, `patch_mismatch` and
+  `changed_after_save`.
+- Both answers and the document carry `job` when known: the newest job in the
+  node's own ledger whose `job.spawned` `cwd` is this checkout and that started
+  before the request. It is left out when there is none or the ledger cannot be
+  read, and it never decides anything.
+- Every other outcome is as in default branch mode (`dirty` is not used with
+  `leftovers`). The INFO log records `task`, `pull`, `outcome`, `job`, the
+  reason or the document and patch digests, and counts: never file content or
+  paths.
+
+The document is JSON with `v` (1), `task`, `pull`, `commit` (`HEAD`), `branch`,
+`tree`, `patch` (left out for a clean folder), `changed` (every path, not
+bounded) and `job`. To restore it in a fresh clone:
+
+1. `handoffkeep doc get <leftovers_document>` and read the JSON in its body.
+2. `git checkout <commit>`.
+3. If there is a `patch`: `handoffkeep attach get <patch.attachment> -o
+   leftovers.patch`, check its size and SHA-256 against `patch.size` and
+   `patch.sha256`, then `git apply --binary --index --whitespace=nowarn
+   leftovers.patch`.
+4. `git write-tree` must print `tree`. `--index` in step 3 records the patch's
+   own bytes, so line-ending settings cannot change the result.
+
 #### `untouched_s`
 
 Whole seconds, 86400 to 31536000, only with `detached: true` (else
@@ -1879,6 +1980,7 @@ running a git op on the clone, then delete the lock file.
 | `snapshot-unavailable` | Origin or the snapshot's relationship to HEAD could not be verified. |
 | `snapshot-mismatch` | Tracked content differs, or the snapshot builder refused the checkout. |
 | `untracked-unsaved` | Local-only files could not be saved or changed after saving. See `reason`, `files` and `files_total` under snapshot. |
+| `leftovers-unsaved` | Uncommitted edits or new files could not be saved, proven, or kept unchanged until removal. See `reason`, `files` and `files_total` under leftovers. |
 | `ignored-files` | Ignored files not in `regenerable`; `files` names them. |
 | `unmerged-or-unpushed` | The branch is neither merged into `origin/<base>` nor fully pushed. |
 | `pane-in-use` | A pane (agent or shell) still sits inside the worktree. |
@@ -1889,7 +1991,7 @@ running a git op on the clone, then delete the lock file.
 | `process-scan-incomplete` | `untouched_s` or `snapshot`: the process scan could not rule out use. |
 | `busy` / `cancelled` / `git-failed` / `git_too_old` | As in `worktree.prepare`. |
 
-The refusal outcomes of a request without `expendable`, `snapshot` or `untouched_s`
+The refusal outcomes of a request without `expendable`, `snapshot`, `leftovers` or `untouched_s`
 mirror mergewake's reap receipt reasons verbatim.
 
 ### `worktree.prune`
