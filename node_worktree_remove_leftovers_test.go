@@ -3,9 +3,11 @@ package panewire
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -129,8 +131,88 @@ func (f *leftoversFixture) indexBytes(t *testing.T) []byte {
 	return data
 }
 
+// folderState is every entry below the checkout with its mode and content, and
+// the bytes of the real index.
+func (f *leftoversFixture) folderState(t *testing.T) map[string]string {
+	t.Helper()
+	state := map[string]string{"real index": string(f.indexBytes(t))}
+	err := filepath.WalkDir(f.dir, func(path string, entry fs.DirEntry, err error) error {
+		if entry == nil {
+			return err
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		content := ""
+		switch {
+		case info.Mode().IsRegular():
+			body, readErr := os.ReadFile(path)
+			content = string(body)
+			if readErr != nil {
+				content = "unreadable"
+			}
+		case info.Mode()&fs.ModeSymlink != 0:
+			content, _ = os.Readlink(path)
+		}
+		state[path] = info.Mode().String() + " " + content
+		if entry.IsDir() && err != nil {
+			return fs.SkipDir
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+// restore follows the restore steps of docs/node-commands.md in a fresh clone
+// and returns that clone and the tree it then holds.
+func (f *leftoversFixture) restore(t *testing.T, commit string, patch []byte) (string, string) {
+	t.Helper()
+	fresh := filepath.Join(t.TempDir(), "fresh")
+	nodeGit(t, t.TempDir(), "clone", "-q", f.origin, fresh)
+	nodeGit(t, fresh, "checkout", "-q", commit)
+	if len(patch) > 0 {
+		file := filepath.Join(t.TempDir(), "leftovers.patch")
+		if err := os.WriteFile(file, patch, 0600); err != nil {
+			t.Fatal(err)
+		}
+		nodeGit(t, fresh, "apply", "--binary", "--index", "--whitespace=nowarn", file)
+	}
+	return fresh, strings.TrimSpace(nodeGit(t, fresh, "write-tree"))
+}
+
+// removedDocument is the stored document of a removed answer and its patch.
+func (h *leftoversHK) removedDocument(t *testing.T, result map[string]any) (nodeLeftoversDocument, []byte) {
+	t.Helper()
+	h.Lock()
+	defer h.Unlock()
+	key, _ := result["leftovers_document"].(string)
+	var doc nodeLeftoversDocument
+	if err := json.Unmarshal([]byte(h.documents[key]), &doc); err != nil {
+		t.Fatalf("document %q: %v", key, err)
+	}
+	if doc.Patch == nil {
+		return doc, nil
+	}
+	return doc, h.attachments[doc.Patch.Attachment]
+}
+
+func captureLeftoversLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	original := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(original) })
+	return &buf
+}
+
 type leftoversHK struct {
 	sync.Mutex
+	// onUpload, when set, runs while the node waits for the upload.
+	onUpload    func()
 	requests    int
 	attachments map[string][]byte
 	documents   map[string]string
@@ -176,6 +258,9 @@ func fakeLeftoversHK(t *testing.T, f *leftoversFixture, fault string) *leftovers
 				w.WriteHeader(http.StatusBadRequest)
 				fmt.Fprintf(w, `{"error":%q}`, fault)
 				return
+			}
+			if h.onUpload != nil {
+				h.onUpload()
 			}
 			sum := releaseArtifactBodyDigest(body)
 			h.attachments[sum] = append([]byte(nil), body...)
@@ -282,11 +367,7 @@ func TestWorktreeRemoveLeftoversSaveAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var logBuf bytes.Buffer
-	origLogger := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
-	t.Cleanup(func() { slog.SetDefault(origLogger) })
-
+	logBuf := captureLeftoversLog(t)
 	result := f.check(t, nodeRemoveRemoved)
 
 	if strings.Contains(logBuf.String(), "secret-marker-text") || strings.Contains(logBuf.String(), "archive.zip") {
@@ -320,19 +401,12 @@ func TestWorktreeRemoveLeftoversSaveAndRestore(t *testing.T) {
 		t.Fatal("stored patch digest or size mismatch")
 	}
 
-	// Verify documented restore steps in a fresh clone.
-	fresh := filepath.Join(t.TempDir(), "fresh")
-	nodeGit(t, t.TempDir(), "clone", "-q", f.origin, fresh)
-	nodeGit(t, fresh, "checkout", "-q", doc.Commit)
-	patchPath := filepath.Join(t.TempDir(), "leftovers.patch")
-	if err := os.WriteFile(patchPath, patchBytes, 0600); err != nil {
-		t.Fatal(err)
+	fresh, restored := f.restore(t, doc.Commit, patchBytes)
+	if restored != doc.Tree {
+		t.Fatalf("restored tree=%q, want %q", restored, doc.Tree)
 	}
-	nodeGit(t, fresh, "apply", "--binary", patchPath)
-	nodeGit(t, fresh, "add", "-A")
-	restoredTree := strings.TrimSpace(nodeGit(t, fresh, "write-tree"))
-	if restoredTree != doc.Tree {
-		t.Fatalf("restored tree=%q, want %q", restoredTree, doc.Tree)
+	if body, err := os.ReadFile(filepath.Join(fresh, "archive.zip")); err != nil || !bytes.Equal(body, zipBytes) {
+		t.Fatalf("restored zip=%q err=%v", body, err)
 	}
 
 	wantChanged := []string{"Assets/del.meta", "Assets/mod.meta", "Assets/renamed.meta", "a.meta", "archive.zip", "blob.bin", "code.cs", "empty.txt", "run-link", "run.sh"}
@@ -491,29 +565,66 @@ func TestWorktreeRemoveLeftoversRefusals(t *testing.T) {
 				t.Cleanup(func() { _ = os.Chmod(filepath.Join(f.dir, "code.cs"), 0600) })
 			},
 		},
+		{
+			name: "unreadable directory", reason: "unreadable", wantFiles: []any{"closed"},
+			setup: func(t *testing.T, f *leftoversFixture) {
+				// git status warns and leaves such a directory out.
+				writeWorktreeFile(t, f.dir, "closed/kept.txt", "kept\n")
+				closed := filepath.Join(f.dir, "closed")
+				if err := os.Chmod(closed, 0); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(closed, 0700) })
+			},
+		},
+		{
+			name: "repository inside a tracked directory", reason: "submodule", wantFiles: []any{"Assets"},
+			setup: func(t *testing.T, f *leftoversFixture) {
+				// git status shows nothing of it.
+				nodeGit(t, filepath.Join(f.dir, "Assets"), "init", "-q")
+			},
+		},
+		{
+			name: "files in an empty submodule directory", reason: "submodule", wantFiles: []any{"vendor"},
+			setup: func(t *testing.T, f *leftoversFixture) {
+				// A gitlink with no repository: git lists nothing inside it.
+				nodeGit(t, f.dir, "update-index", "--add", "--cacheinfo", "160000,"+f.head+",vendor")
+				writeWorktreeFile(t, f.dir, ".gitmodules", "[submodule \"vendor\"]\n\tpath = vendor\n\turl = ./vendor\n")
+				nodeGit(t, f.dir, "add", ".gitmodules")
+				nodeGit(t, f.dir, "commit", "-qm", "gitlink")
+				f.head = strings.TrimSpace(nodeGit(t, f.dir, "rev-parse", "HEAD"))
+				nodeGit(t, f.dir, "push", "-q", "origin", "job/engine")
+				writeWorktreeFile(t, f.dir, "vendor/stray.txt", "stray\n")
+			},
+		},
+		{
+			name: "too large", reason: "too_large", wantFiles: []any{"big.bin"},
+			setup: func(t *testing.T, f *leftoversFixture) {
+				// Random bytes do not compress: the patch passes 48 MiB.
+				body := make([]byte, 40<<20)
+				if _, err := rand.Read(body); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(f.dir, "big.bin"), body, 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newLeftoversFixture(t)
 			h := fakeLeftoversHK(t, f, "")
 			tc.setup(t, f)
-
-			var logBuf bytes.Buffer
-			origLogger := slog.Default()
-			slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
-			t.Cleanup(func() { slog.SetDefault(origLogger) })
-
-			statusBefore := nodeGit(t, f.dir, "--no-optional-locks", "status", "--porcelain=v2", "-z", "--untracked-files=all")
-			indexBefore := f.indexBytes(t)
+			logBuf := captureLeftoversLog(t)
+			before := f.folderState(t)
 
 			got := f.check(t, nodeRemoveLeftoversUnsaved, tc.wantFiles...)
 			if got["reason"] != tc.reason {
 				t.Fatalf("reason=%v, want %s (full=%v)", got["reason"], tc.reason, got)
 			}
 
-			statusAfter := nodeGit(t, f.dir, "--no-optional-locks", "status", "--porcelain=v2", "-z", "--untracked-files=all")
-			indexAfter := f.indexBytes(t)
-			if statusAfter != statusBefore || !bytes.Equal(indexAfter, indexBefore) {
-				t.Fatalf("refusal modified status or index")
+			if after := f.folderState(t); !reflect.DeepEqual(after, before) {
+				t.Fatal("refusal modified the folder or its index")
 			}
 
 			h.Lock()
@@ -565,24 +676,17 @@ func TestWorktreeRemoveLeftoversSaveFailures(t *testing.T) {
 			fakeLeftoversHK(t, f, tc.fault)
 			writeWorktreeFile(t, f.dir, "code.cs", "edited\n")
 			if tc.fault == "timeout" || tc.fault == "doc_timeout" {
-				f.client.nodeLeftoversSaveTimeout = 50 * time.Millisecond
+				f.client.nodeLeftoversSaveTimeout = 500 * time.Millisecond
 			}
+			before := f.folderState(t)
 			got := f.check(t, nodeRemoveLeftoversUnsaved, "code.cs")
 			if got["reason"] != tc.want {
 				t.Fatalf("got %v, want reason %s", got, tc.want)
 			}
+			if after := f.folderState(t); !reflect.DeepEqual(after, before) {
+				t.Fatal("failed save modified the folder or its index")
+			}
 		})
-	}
-}
-
-func TestWorktreeRemoveLeftoversTooLarge(t *testing.T) {
-	var w nodeLeftoversBoundedWriter
-	w.limit = 16
-	if _, err := w.Write([]byte("1234567890123456")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.Write([]byte("x")); err != errLeftoversTooLarge || !w.overflow {
-		t.Fatalf("err=%v overflow=%v, want errLeftoversTooLarge", err, w.overflow)
 	}
 }
 
@@ -605,47 +709,213 @@ func TestWorktreeRemoveLeftoversPatchMismatch(t *testing.T) {
 	f := newLeftoversFixture(t)
 	fakeLeftoversHK(t, f, "")
 	writeWorktreeFile(t, f.dir, "code.cs", "edited\n")
+	before := f.folderState(t)
 	got := f.check(t, nodeRemoveLeftoversUnsaved, "code.cs")
 	if got["reason"] != "patch_mismatch" {
 		t.Fatalf("got %v, want patch_mismatch", got)
 	}
+	if after := f.folderState(t); !reflect.DeepEqual(after, before) {
+		t.Fatal("mismatch modified the folder or its index")
+	}
 }
 
 func TestWorktreeRemoveLeftoversChangedAfterSave(t *testing.T) {
-	for _, tc := range []string{"edit", "add", "delete", "chmod", "in-place"} {
-		t.Run(tc, func(t *testing.T) {
+	edit := func(name, body string) func(t *testing.T, f *leftoversFixture) {
+		return func(t *testing.T, f *leftoversFixture) { writeWorktreeFile(t, f.dir, name, body) }
+	}
+	for _, tc := range []struct {
+		name, file string
+		inPlace    bool
+		late       func(t *testing.T, f *leftoversFixture)
+	}{
+		{name: "edit", file: "note.txt", late: edit("note.txt", "after\n")},
+		{name: "add", file: "late.txt", late: edit("late.txt", "after\n")},
+		{name: "in-place", file: "note.txt", inPlace: true, late: edit("note.txt", "after\n")},
+		{name: "delete", file: "note.txt", late: func(t *testing.T, f *leftoversFixture) {
+			if err := os.Remove(filepath.Join(f.dir, "note.txt")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "chmod", file: "note.txt", late: func(t *testing.T, f *leftoversFixture) {
+			if err := os.Chmod(filepath.Join(f.dir, "note.txt"), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "staged version", file: "code.cs", late: func(t *testing.T, f *leftoversFixture) {
+			// The worktree ends as saved; only the index holds other bytes.
+			body, err := os.ReadFile(filepath.Join(f.dir, "code.cs"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeWorktreeFile(t, f.dir, "code.cs", "staged only\n")
+			nodeGit(t, f.dir, "add", "code.cs")
+			writeWorktreeFile(t, f.dir, "code.cs", string(body))
+		}},
+		{name: "commit", file: "", late: func(t *testing.T, f *leftoversFixture) {
+			nodeGit(t, f.dir, "commit", "-qam", "late")
+		}},
+		{name: "fifo", file: "pipe", late: func(t *testing.T, f *leftoversFixture) {
+			if err := unix.Mkfifo(filepath.Join(f.dir, "pipe"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			f := newLeftoversFixture(t)
 			fakeLeftoversHK(t, f, "")
 			writeWorktreeFile(t, f.dir, "note.txt", "before\n")
-			name := "note.txt"
-			if tc == "add" {
-				name = "late.txt"
+			writeWorktreeFile(t, f.dir, "code.cs", "edited\n")
+			var want []any
+			if tc.file != "" {
+				want = []any{tc.file}
 			}
+			var afterEdit map[string]string
 			f.client.nodeWorktreeHoldRename = func(from int, src string, to int, dst string) error {
 				if src == filepath.Base(f.dir) {
-					switch tc {
-					case "edit", "add", "in-place":
-						writeWorktreeFile(t, f.dir, name, "after\n")
-					case "delete":
-						if err := os.Remove(filepath.Join(f.dir, name)); err != nil {
-							t.Fatal(err)
-						}
-					case "chmod":
-						if err := os.Chmod(filepath.Join(f.dir, name), 0755); err != nil {
-							t.Fatal(err)
-						}
-					}
-					if tc == "in-place" {
+					tc.late(t, f)
+					afterEdit = f.folderState(t)
+					if tc.inPlace {
 						return unix.EXDEV
 					}
 				}
 				return unix.Renameat(from, src, to, dst)
 			}
-			got := f.check(t, nodeRemoveLeftoversUnsaved, name)
+			got := f.check(t, nodeRemoveLeftoversUnsaved, want...)
 			if got["reason"] != "changed_after_save" {
 				t.Fatalf("got %v, want changed_after_save", got)
 			}
+			if after := f.folderState(t); !reflect.DeepEqual(after, afterEdit) {
+				t.Fatal("the restored folder is not the edited one")
+			}
 		})
+	}
+}
+
+// A bound that passes after the move puts the folder back.
+func TestWorktreeRemoveLeftoversRunTimeoutInHolding(t *testing.T) {
+	f := newLeftoversFixture(t)
+	fakeLeftoversHK(t, f, "")
+	writeWorktreeFile(t, f.dir, "code.cs", "edited\n")
+	f.client.nodeLeftoversRunTimeout = 8 * time.Second
+	start := time.Now()
+	moved := false
+	f.client.nodeWorktreeHoldRename = func(from int, src string, to int, dst string) error {
+		err := unix.Renameat(from, src, to, dst)
+		if src == filepath.Base(f.dir) {
+			moved = true
+			// Simulated latency: outlast the command's bound while held.
+			time.Sleep(time.Until(start.Add(f.client.nodeLeftoversRunTimeout + 200*time.Millisecond)))
+		}
+		return err
+	}
+	got := f.check(t, nodeRemoveLeftoversUnsaved)
+	if got["reason"] != "save_failed" || !moved {
+		t.Fatalf("moved=%t got %v, want save_failed after the move", moved, got)
+	}
+	if body, err := os.ReadFile(filepath.Join(f.dir, "code.cs")); err != nil || string(body) != "edited\n" {
+		t.Fatalf("restored body=%q err=%v", body, err)
+	}
+}
+
+// The save takes long enough for a pane to open; it is read again before the move.
+func TestWorktreeRemoveLeftoversPaneOpenedDuringSave(t *testing.T) {
+	f := newLeftoversFixture(t)
+	h := fakeLeftoversHK(t, f, "")
+	writeWorktreeFile(t, f.dir, "code.cs", "edited\n")
+	h.onUpload = func() {
+		f.herdr.panes = `{"result":{"panes":[{"pane_id":"w1:p9","cwd":"` + f.dir + `","agent_status":"idle"}]}}`
+	}
+	f.check(t, nodeRemovePaneInUse)
+}
+
+// The node holds the checkout open itself. Only that descriptor is exempt, in
+// the scan before the save and in the one before the move.
+func TestWorktreeRemoveLeftoversOwnDescriptors(t *testing.T) {
+	f := newLeftoversFixture(t)
+	fakeLeftoversHK(t, f, "")
+	writeWorktreeFile(t, f.dir, "code.cs", "edited\n")
+	scan := nodeWorktreeChildScanner(os.Getpid())
+	scans := 0
+	f.client.nodeWorktreeProcessScan = func(ctx context.Context, tree string) (bool, bool) {
+		scans++
+		return scan(ctx, tree)
+	}
+	f.check(t, nodeRemoveRemoved)
+	if scans != 2 {
+		t.Fatalf("got %d process scans, want 2", scans)
+	}
+}
+
+// What git ignores is judged by regenerable alone: the walk does not enter it.
+func TestWorktreeRemoveLeftoversSkipsIgnored(t *testing.T) {
+	f := newLeftoversFixture(t)
+	h := fakeLeftoversHK(t, f, "")
+	writeWorktreeFile(t, f.dir, ".gitignore", "Library/\n*.sock\n")
+	writeWorktreeFile(t, f.dir, "Library/pkg/file.txt", "cache\n")
+	nodeGit(t, filepath.Join(f.dir, "Library/pkg"), "init", "-q")
+	for _, name := range []string{"Library/pipe", "Assets/agent.sock"} {
+		if err := unix.Mkfifo(filepath.Join(f.dir, name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := f.removeArgs(f.dir, f.head, []string{"Library/", "*.sock"})
+	args["leftovers"] = f.proof
+	result, code := nodeRun(t, f.client, nodeCommandWorktreeRemove, args)
+	if code != "" {
+		t.Fatalf("code=%q", code)
+	}
+	f.requireRemoved(t, result)
+	if doc, _ := h.removedDocument(t, result); !reflect.DeepEqual(doc.Changed, []string{".gitignore"}) {
+		t.Fatalf("changed=%v", doc.Changed)
+	}
+}
+
+// Changes of shape, index flags and the caller's git configuration still give a
+// patch that the documented steps restore.
+func TestWorktreeRemoveLeftoversRestoreShapes(t *testing.T) {
+	f := newLeftoversFixture(t)
+	h := fakeLeftoversHK(t, f, "")
+	for _, pair := range [][2]string{
+		{"core.autocrlf", "true"}, {"color.ui", "always"}, {"diff.noprefix", "true"},
+		{"diff.context", "0"}, {"diff.srcPrefix", "left/"}, {"diff.renames", "copies"},
+	} {
+		nodeGit(t, f.dir, "config", pair[0], pair[1])
+	}
+	remove := func(name string) {
+		if err := os.RemoveAll(filepath.Join(f.dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A directory becomes a file, a file a directory, a directory a symlink.
+	remove("Assets")
+	writeWorktreeFile(t, f.dir, "Assets", "now a file\n")
+	remove("a.meta")
+	writeWorktreeFile(t, f.dir, "a.meta/inner", "inner\n")
+	remove("Game/ProjectSettings")
+	if err := os.Symlink("../a.meta", filepath.Join(f.dir, "Game/ProjectSettings")); err != nil {
+		t.Fatal(err)
+	}
+	// An edit an index flag hides from git status.
+	nodeGit(t, f.dir, "update-index", "--assume-unchanged", "code.cs")
+	writeWorktreeFile(t, f.dir, "code.cs", "hidden edit\n")
+	// Line endings, an odd name and a new directory of new files.
+	writeWorktreeFile(t, f.dir, "crlf.txt", "one\r\ntwo\r\n")
+	writeWorktreeFile(t, f.dir, ":odd [name] *", "odd\n")
+	writeWorktreeFile(t, f.dir, "deep/er/new.txt", "deep\n")
+
+	result := f.check(t, nodeRemoveRemoved)
+	doc, patch := h.removedDocument(t, result)
+	want := []string{":odd [name] *", "Assets", "Assets/del.meta", "Assets/mod.meta", "Game/ProjectSettings",
+		"Game/ProjectSettings/ProjectSettings.asset", "a.meta", "a.meta/inner", "code.cs", "crlf.txt", "deep/er/new.txt"}
+	if !reflect.DeepEqual(doc.Changed, want) {
+		t.Fatalf("changed=%q, want %q", doc.Changed, want)
+	}
+	fresh, restored := f.restore(t, doc.Commit, patch)
+	if restored != doc.Tree {
+		t.Fatalf("restored tree=%q, want %q", restored, doc.Tree)
+	}
+	if body, err := os.ReadFile(filepath.Join(fresh, "crlf.txt")); err != nil || string(body) != "one\r\ntwo\r\n" {
+		t.Fatalf("crlf=%q err=%v", body, err)
 	}
 }
 
@@ -782,7 +1052,8 @@ func TestWorktreeRemoveLeftoversResultValidation(t *testing.T) {
 		{`{"outcome":"removed",` + tree + `,"leftovers_document":` + key + `,"changed":[],"changed_total":0,"job":"../bad"}`, false},
 		{`{"outcome":"leftovers-unsaved","worktree":null,"reason":"save_failed","files_total":0}`, true},
 		{`{"outcome":"leftovers-unsaved","worktree":null,"reason":"credential_name","files":[".env"],"files_total":1,"job":"job-1"}`, true},
-		{`{"outcome":"leftovers-unsaved","worktree":null,"reason":"credential_name","files_total":0}`, false},
+		{`{"outcome":"leftovers-unsaved","worktree":null,"reason":"submodule","files_total":0}`, true},
+		{`{"outcome":"leftovers-unsaved","worktree":null,"reason":"credential_name","files":["b","a"],"files_total":2}`, false},
 		{`{"outcome":"leftovers-unsaved","worktree":null,"reason":"bogus","files_total":0}`, false},
 		{`{"outcome":"leftovers-unsaved","worktree":null,"reason":"save_failed","files_total":0,"leftovers_document":` + key + `}`, false},
 		{`{"outcome":"removed",` + tree + `,"patch":` + patch + `}`, false},

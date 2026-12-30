@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -272,10 +273,21 @@ var (
 // Scope the original admin directory to this checkout, never to a submodule.
 type heldSnapshotAdminKey string
 
-// handoverSnapshotGit runs one git command in top. Literal pathspecs keep a
-// file name from being read as a pattern; the fsmonitor hook never runs; a
-// credential prompt cannot wait on a terminal.
+// handoverSnapshotGit runs one git command in top.
 func handoverSnapshotGit(ctx context.Context, top string, env []string, stdin string, args ...string) (string, error) {
+	cmd := handoverSnapshotGitCommand(ctx, top, env, args...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	out, err := cmd.Output()
+	return string(out), err
+}
+
+// handoverSnapshotGitCommand is that command before it runs. Literal pathspecs
+// keep a file name from being read as a pattern; the fsmonitor hook never runs;
+// a read never rewrites the user's index; a credential prompt cannot wait on a
+// terminal.
+func handoverSnapshotGitCommand(ctx context.Context, top string, env []string, args ...string) *exec.Cmd {
 	options := []string{"--no-optional-locks", "-C", top, "--literal-pathspecs", "-c", "core.fsmonitor=false"}
 	if admin, ok := ctx.Value(heldSnapshotAdminKey(top)).(string); ok {
 		options = append(options, "--git-dir="+admin, "--work-tree="+top)
@@ -283,11 +295,7 @@ func handoverSnapshotGit(ctx context.Context, top string, env []string, stdin st
 	cmd := nodeGitCommand(ctx, append(options, args...)...)
 	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0")
 	cmd.Env = append(cmd.Env, env...)
-	if stdin != "" {
-		cmd.Stdin = strings.NewReader(stdin)
-	}
-	out, err := cmd.Output()
-	return string(out), err
+	return cmd
 }
 
 func handoverNULs(out string) []string {
@@ -331,50 +339,88 @@ func handoverIndex(ctx context.Context, top string) (map[string]handoverIndexEnt
 // paths need no refusal: the temporary index carries no flags, so their edits
 // are read like any other. A skip-worktree path is handled by the tree build.
 func handoverSnapshotCheck(ctx context.Context, top string) error {
-	raw, err := handoverSnapshotGit(ctx, top, nil, "", "diff", "--cached", "--raw", "-z", "--no-renames")
+	gitlinks, err := handoverStagedGitlinks(ctx, top)
 	if err != nil {
 		return err
 	}
+	if len(gitlinks) > 0 {
+		return handoverRefusal{handoverRefusedGitlink}
+	}
+	changed, err := handoverChangedSubmodules(ctx, top)
+	if err != nil {
+		return err
+	}
+	if len(changed) > 0 {
+		return handoverRefusal{handoverRefusedSubmodule}
+	}
+	return nil
+}
+
+// handoverStagedGitlinks names the staged changes to or from a submodule entry.
+func handoverStagedGitlinks(ctx context.Context, top string) ([]string, error) {
+	raw, err := handoverSnapshotGit(ctx, top, nil, "", "diff", "--cached", "--raw", "-z", "--no-renames")
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
 	items := handoverNULs(raw)
 	for i := 0; i+1 < len(items); i += 2 {
 		fields := strings.Fields(items[i])
 		if len(fields) >= 2 && (strings.TrimPrefix(fields[0], ":") == "160000" || fields[1] == "160000") {
-			return handoverRefusal{handoverRefusedGitlink}
+			paths = append(paths, items[i+1])
 		}
 	}
+	return paths, nil
+}
+
+// handoverChangedSubmodules names the submodules that are moved, unmerged or
+// dirty, a nested one by its directory. A moved one answers before any of them
+// is entered.
+func handoverChangedSubmodules(ctx context.Context, top string) ([]string, error) {
 	status, err := handoverSnapshotGit(ctx, top, nil, "", "submodule", "status", "--recursive")
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var paths []string
 	for _, line := range strings.Split(status, "\n") {
 		if strings.HasPrefix(line, "+") || strings.HasPrefix(line, "U") {
-			return handoverRefusal{handoverRefusedSubmodule}
+			_, name, _ := strings.Cut(line[1:], " ")
+			if i := strings.LastIndex(name, " ("); i > 0 && strings.HasSuffix(name, ")") {
+				name = name[:i]
+			}
+			paths = append(paths, name)
 		}
+	}
+	if len(paths) > 0 {
+		return paths, nil
 	}
 	dirs, err := handoverSnapshotGit(ctx, top, nil, "", "submodule", "foreach", "--quiet", "--recursive", `printf '%s\0' "$PWD"`)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, dir := range handoverNULs(dirs) {
 		state, err := handoverSnapshotGit(ctx, dir, nil, "", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if state != "" {
-			return handoverRefusal{handoverRefusedSubmodule}
-		}
+		dirty := state != ""
 		// A flagged entry hides its edits from status.
 		flags, err := handoverSnapshotGit(ctx, dir, nil, "", "ls-files", "-v", "-z")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for _, item := range handoverNULs(flags) {
-			if item[0] >= 'a' && item[0] <= 'z' || item[0] == 'S' {
-				return handoverRefusal{handoverRefusedSubmodule}
+			dirty = dirty || item[0] >= 'a' && item[0] <= 'z' || item[0] == 'S'
+		}
+		if dirty {
+			name := dir
+			if rel, err := filepath.Rel(fleet.ResolvedPath(top), fleet.ResolvedPath(dir)); err == nil && filepath.IsLocal(rel) {
+				name = filepath.ToSlash(rel)
 			}
+			paths = append(paths, name)
 		}
 	}
-	return nil
+	return paths, nil
 }
 
 // handoverFingerprint is what the snapshot reads from the user's repository:

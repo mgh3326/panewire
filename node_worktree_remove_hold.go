@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -109,33 +108,21 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 				return nodeWorktreeDirtyResult(args, current.expended)
 			}
 		} else if args.Leftovers != nil {
-			if ctx.Err() != nil {
-				return nodeLeftoversUnsavedWithJob("save_failed", first.leftoversJob, first.changed...)
-			}
-			current, refusal := nodeWorktreeLeftoversLook(ctx, tree.Path, args, first)
-			if refusal.Outcome != "" {
+			if refusal := nodeWorktreeLeftoversLook(ctx, tree.Path, args, first); refusal.Outcome != "" {
 				return refusal
 			}
 			if refusal := nodeWorktreeRemovalIgnored(ctx, git, tree.Path, args.Regenerable); refusal.Outcome != "" {
 				return refusal
 			}
-			if refusal := nodeCheckLeftoversSaved(ctx, tree.Path, current, first); refusal.Outcome != "" {
-				return refusal
-			}
-			if len(first.changed) > 0 {
-				return nodeLeftoversUnsavedWithJob("save_failed", first.leftoversJob, first.changed...)
+			// Git removes in place only a clean checkout, and the node does
+			// not force it: saved edits stay where they are.
+			if len(first.leftovers.changed) > 0 || ctx.Err() != nil {
+				return nodeLeftoversUnsaved("save_failed", first.leftovers.job, first.leftovers.changed...)
 			}
 		} else if len(first.expended) > 0 {
 			return nodeWorktreeDirtyResult(args, first.expended)
 		}
-		inPlaceCtx := context.WithoutCancel(ctx)
-		if args.Leftovers != nil {
-			inPlaceCtx = ctx
-		}
-		result := nodeWorktreeRemoveInPlace(inPlaceCtx, git, tree, branch, args.Detached, first.disposable)
-		if args.Leftovers != nil && result.Outcome != nodeRemoveRemoved && ctx.Err() != nil {
-			return nodeLeftoversUnsavedWithJob("save_failed", first.leftoversJob, first.changed...)
-		}
+		result := nodeWorktreeRemoveInPlace(ctx, git, tree, branch, args.Detached, first.disposable)
 		nodeReportChanged(&result, first.changed)
 		return result
 	}
@@ -145,11 +132,16 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 		if args.UntouchedS == nil && args.Snapshot == nil && args.Leftovers == nil {
 			return ""
 		}
-		scanCtx := ctx
-		if first.checkout != nil {
-			scanCtx = context.WithValue(ctx, nodeWorktreePinKey{}, strconv.Itoa(int(first.checkout.Fd())))
+		if args.Leftovers != nil {
+			// Saving takes long enough for a new pane to open.
+			switch inUse, err := client.nodePaneInUse(ctx, tree.Path); {
+			case err != nil:
+				return nodeRemovePaneScanFailed
+			case inUse:
+				return nodeRemovePaneInUse
+			}
 		}
-		return client.nodeWorktreeProcessRefusal(scanCtx, tree.Path)
+		return client.nodeWorktreeProcessRefusal(nodePinnedScanContext(ctx, first.checkout), tree.Path)
 	}
 	if submodules {
 		if outcome := processRefusal(); outcome != "" {
@@ -199,7 +191,7 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 	}
 	if ctx.Err() != nil {
 		if args.Leftovers != nil {
-			return nodeLeftoversUnsavedWithJob("save_failed", first.leftoversJob, first.changed...)
+			return nodeLeftoversUnsaved("save_failed", first.leftovers.job, first.leftovers.changed...)
 		}
 		slog.Error("worktree.remove: cancelled before rename", "path", tree.Path)
 		return failed
@@ -212,11 +204,7 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 		return failed
 	}
 
-	finishParent := context.WithoutCancel(ctx)
-	if args.Leftovers != nil {
-		finishParent = ctx
-	}
-	finishCtx, cancel := context.WithTimeout(finishParent, nodeWorktreeRemoveBudget)
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), nodeWorktreeRemoveBudget)
 	defer cancel()
 	heldPath := filepath.Join(workRoot, nodeWorktreeHoldDir, checking)
 	statusGit := git
@@ -226,12 +214,18 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 			statusGit = nodeGitWithoutOptionalLocks(statusGit)
 		}
 	}
-	held, refusal := nodeWorktreeCheckHeld(finishCtx, statusGit, holdDir, checking, heldPath, admin.Name(), args, first)
+	// With leftovers the command's own bound holds until the last check: past it
+	// the folder goes back. Dropping the registration is never cut short.
+	checkCtx := finishCtx
+	if args.Leftovers != nil {
+		checkCtx = ctx
+	}
+	held, refusal := nodeWorktreeCheckHeld(checkCtx, statusGit, holdDir, checking, heldPath, admin.Name(), args, first)
 	if refusal.Outcome == "" && args.Snapshot != nil {
 		refusal = nodeCheckSaved(heldPath, held.local, first)
 	}
-	if refusal.Outcome == "" && args.Leftovers != nil {
-		refusal = nodeCheckLeftoversSaved(finishCtx, heldPath, held, first)
+	if refusal.Outcome == "" && args.Leftovers != nil && ctx.Err() != nil {
+		refusal = nodeLeftoversUnsaved("save_failed", first.leftovers.job, first.leftovers.changed...)
 	}
 	if refusal.Outcome == "" {
 		// Approve while the registration is still intact, so a failed write
@@ -470,7 +464,7 @@ func nodeWorktreeCheckHeld(ctx context.Context, git relayCommandRunner, dir *os.
 	var held nodeWorktreeCleanliness
 	var refusal nodeWorktreeRemoveResult
 	if args.Leftovers != nil {
-		held, refusal = nodeWorktreeLeftoversLook(ctx, path, args, first)
+		refusal = nodeWorktreeLeftoversLook(ctx, path, args, first)
 	} else {
 		held, refusal = nodeWorktreeRemovalLook(ctx, status, path, args, true)
 	}
@@ -597,11 +591,8 @@ func nodeWorktreeDropHeldRegistration(ctx context.Context, git relayCommandRunne
 }
 
 func nodeWorktreeRemoveInPlace(ctx context.Context, git relayCommandRunner, tree *nodeWorktree, branch string, detached bool, disposable []string) nodeWorktreeRemoveResult {
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), nodeWorktreeRemoveBudget)
-		defer cancel()
-	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), nodeWorktreeRemoveBudget)
+	defer cancel()
 	for _, name := range disposable {
 		if err := os.Remove(filepath.Join(tree.Path, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			slog.Error("worktree.remove: delete in-place disposable failed", "path", tree.Path)

@@ -1986,9 +1986,16 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 		ctx = leftoversCtx
 		defer func() {
 			result, _ := answer.(nodeWorktreeRemoveResult)
-			if result.Outcome != nodeRemoveRemoved && leftoversCtx.Err() != nil && code == "" {
-				result = nodeLeftoversUnsavedWithJob("save_failed", leftoversJob, result.Files...)
-				answer = result
+			// Past the bound, a refusal that left the folder in place is the
+			// bound's doing. A folder that could not be restored says so.
+			if code == "" && result.Outcome != nodeRemoveRemoved && leftoversCtx.Err() != nil {
+				if _, err := os.Stat(args.Cwd); err == nil {
+					if result.Outcome != nodeRemoveLeftoversUnsaved {
+						result = nodeLeftoversUnsaved("save_failed", leftoversJob)
+					}
+					result.Reason = "save_failed"
+					answer = result
+				}
 			}
 			leftovers.log(result, code, leftoversJob)
 		}()
@@ -2116,7 +2123,6 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 		}
 	} else {
 		first.checkout = checkout
-		first.leftoversJob = leftoversJob
 	}
 	if !args.Detached && args.Snapshot == nil {
 		// origin/* refs are a cache: refresh them before they prove "merged" or
@@ -2144,21 +2150,17 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 		return nodeWorktreeRemoveResult{Outcome: nodeRemovePaneInUse}, ""
 	}
 	var key string
-	var leftoversSaved nodeLeftoversSaved
 	if args.Leftovers != nil {
-		if outcome := client.nodeWorktreeProcessRefusal(ctx, worktree.Path); outcome != "" {
+		if outcome := client.nodeWorktreeProcessRefusal(nodePinnedScanContext(ctx, checkout), worktree.Path); outcome != "" {
 			return nodeWorktreeRemoveResult{Outcome: outcome}, ""
 		}
 		if !nodeSnapshotCheckoutMatches(checkout, worktree.Path) {
 			return nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}, ""
 		}
-		leftoversSaved, refusal = client.nodeSaveLeftovers(ctx, checkout, worktree.Path, entry.Branch, worktree.Head, leftoversJob, *args.Leftovers)
+		first.leftovers, refusal = client.nodeSaveLeftovers(ctx, checkout, worktree.Path, entry.Branch, worktree.Head, leftoversJob, *args.Leftovers)
 		if refusal.Outcome != "" {
 			return refusal, ""
 		}
-		first.leftoversTree = leftoversSaved.tree
-		first.changed = leftoversSaved.changed
-		first.clean = true
 	} else if len(first.local) > 0 {
 		if !nodeSnapshotCheckoutMatches(checkout, worktree.Path) {
 			return nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}, ""
@@ -2200,10 +2202,10 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 		}
 	}
 	if args.Leftovers != nil && result.Outcome == nodeRemoveRemoved {
-		result.LeftoversDocument = leftoversSaved.document
-		result.Patch = leftoversSaved.patch
+		result.LeftoversDocument = first.leftovers.document
+		result.Patch = first.leftovers.patch
 		result.Job = leftoversJob
-		nodeReportChanged(&result, leftoversSaved.changed)
+		nodeReportChanged(&result, first.leftovers.changed)
 	}
 	return result, ""
 }

@@ -113,13 +113,12 @@ func nodeDisposableFile(dir, name string, disposable []string) bool {
 
 // nodeWorktreeCleanliness is what one look at a checkout found.
 type nodeWorktreeCleanliness struct {
-	checkout      *os.File // snapshot/leftovers directory pinned before the first look
-	local         []string // untracked and intent-to-add paths for a snapshot
-	saved         []nodeSavedFile
-	leftoversTree string
-	leftoversJob  string
-	clean         bool
-	disposable    []string // disposable root files that are present
+	checkout   *os.File // snapshot or leftovers directory, pinned
+	local      []string // untracked and intent-to-add paths for a snapshot
+	saved      []nodeSavedFile
+	leftovers  nodeLeftoversSaved
+	clean      bool
+	disposable []string // disposable root files that are present
 	// The path lists are sorted.
 	changed    []string // every changed path; never nil then
 	expended   []string // changes that require removal in holding

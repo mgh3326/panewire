@@ -7,14 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/mgh3326/panewire/internal/cmdoutput"
 	"github.com/mgh3326/panewire/internal/fleet"
 	"golang.org/x/sys/unix"
 )
@@ -31,14 +34,14 @@ const (
 )
 
 func (c *HubClient) leftoversRunBudget() time.Duration {
-	if c != nil && c.nodeLeftoversRunTimeout > 0 {
+	if c.nodeLeftoversRunTimeout > 0 {
 		return c.nodeLeftoversRunTimeout
 	}
 	return nodeLeftoversRunTimeout
 }
 
 func (c *HubClient) leftoversSaveBudget() time.Duration {
-	if c != nil && c.nodeLeftoversSaveTimeout > 0 {
+	if c.nodeLeftoversSaveTimeout > 0 {
 		return c.nodeLeftoversSaveTimeout
 	}
 	return nodeLeftoversSaveTimeout
@@ -71,11 +74,13 @@ type nodeLeftoversDocument struct {
 	Job     string              `json:"job,omitempty"`
 }
 
+// nodeLeftoversSaved is what hk holds for one checkout.
 type nodeLeftoversSaved struct {
 	document string
 	patch    *nodeLeftoversPatch
 	tree     string
 	changed  []string // sorted, never nil
+	job      string
 }
 
 type leftoversRefusal struct {
@@ -84,6 +89,14 @@ type leftoversRefusal struct {
 }
 
 func (r leftoversRefusal) Error() string { return "leftovers refused: " + r.reason }
+
+// nodeLeftoversRefuse is the refusal for paths, or nil when there are none.
+func nodeLeftoversRefuse(reason string, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	return leftoversRefusal{reason: reason, paths: paths}
+}
 
 var errLeftoversTooLarge = errors.New("leftovers patch exceeds limit")
 
@@ -118,24 +131,12 @@ func (l nodeRemoveLeftovers) log(result nodeWorktreeRemoveResult, code, job stri
 	slog.Info("worktree.remove leftovers", attrs...)
 }
 
-func nodeLeftoversUnsaved(reason string, paths ...string) nodeWorktreeRemoveResult {
-	return nodeLeftoversUnsavedWithJob(reason, "", paths...)
-}
-
-func nodeLeftoversUnsavedWithJob(reason, job string, paths ...string) nodeWorktreeRemoveResult {
-	var bounded []string
-	if len(paths) > 0 {
-		bounded = nodeBoundUnsavedPaths(slices.Clone(paths))
-	}
-	total := len(bounded)
-	result := nodeWorktreeRemoveResult{
-		Outcome:    nodeRemoveLeftoversUnsaved,
-		Reason:     reason,
-		FilesTotal: &total,
-		Job:        job,
-	}
-	if len(bounded) > 0 {
-		result.Files = nodeBoundRemovePaths(result, bounded)
+func nodeLeftoversUnsaved(reason, job string, paths ...string) nodeWorktreeRemoveResult {
+	paths = nodeBoundUnsavedPaths(slices.Clone(paths))
+	total := len(paths)
+	result := nodeWorktreeRemoveResult{Outcome: nodeRemoveLeftoversUnsaved, Reason: reason, FilesTotal: &total, Job: job}
+	if total > 0 {
+		result.Files = nodeBoundRemovePaths(result, paths)
 	}
 	return result
 }
@@ -150,14 +151,6 @@ func validNodeLeftoversReason(reason string) bool {
 	return false
 }
 
-func validNodeLeftoversReasonNeedsFiles(reason string) bool {
-	switch reason {
-	case "unmerged", "submodule", "filtered", "staged_differs", "credential_name", "not_regular", "unreadable":
-		return true
-	}
-	return false
-}
-
 func validNodeLeftoversSave(result nodeWorktreeRemoveResult) bool {
 	if result.Job != "" && !validNodeJobName(result.Job) {
 		return false
@@ -166,17 +159,11 @@ func validNodeLeftoversSave(result nodeWorktreeRemoveResult) bool {
 		if !validNodeLeftoversReason(result.Reason) ||
 			result.LeftoversDocument != "" || result.Patch != nil ||
 			result.Snapshot != "" || result.Saved != nil || result.SavedDocument != "" || result.SavedTotal != 0 ||
-			result.FilesTotal == nil || *result.FilesTotal < len(result.Files) || *result.FilesTotal < 0 {
-			return false
-		}
-		if validNodeLeftoversReasonNeedsFiles(result.Reason) && len(result.Files) == 0 {
-			return false
-		}
-		if !slices.IsSorted(result.Files) {
+			result.FilesTotal == nil || *result.FilesTotal < len(result.Files) {
 			return false
 		}
 		for i, path := range result.Files {
-			if path == "" || i > 0 && path == result.Files[i-1] {
+			if path == "" || i > 0 && path <= result.Files[i-1] {
 				return false
 			}
 		}
@@ -303,123 +290,48 @@ func readBoundedFile(path string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-// nodeLeftoversBoundedWriter caps stdout at limit bytes so an oversized patch
-// terminates git diff before consuming memory.
-type nodeLeftoversBoundedWriter struct {
-	buf      bytes.Buffer
-	limit    int64
-	overflow bool
-}
-
-func (w *nodeLeftoversBoundedWriter) Write(p []byte) (int, error) {
-	if int64(w.buf.Len())+int64(len(p)) > w.limit {
-		w.overflow = true
-		return 0, errLeftoversTooLarge
-	}
-	return w.buf.Write(p)
-}
-
-func nodeLeftoversGitOptions(ctx context.Context, top string) []string {
-	options := []string{"--no-optional-locks", "-C", top, "--literal-pathspecs", "-c", "core.fsmonitor=false"}
-	if admin, ok := ctx.Value(heldSnapshotAdminKey(top)).(string); ok {
-		options = append(options, "--git-dir="+admin, "--work-tree="+top)
-	}
-	return options
-}
-
-func nodeLeftoversGitStdin(ctx context.Context, top string, env []string, stdin io.Reader, args ...string) (string, error) {
-	cmd := nodeGitCommand(ctx, append(nodeLeftoversGitOptions(ctx, top), args...)...)
-	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0")
-	cmd.Env = append(cmd.Env, env...)
-	if stdin != nil {
-		cmd.Stdin = stdin
-	}
-	out, err := cmd.Output()
+// nodeLeftoversGit runs one git command in top as handoverSnapshotGit does,
+// with stdin from a reader and all of the output.
+func nodeLeftoversGit(ctx context.Context, top string, env []string, stdin io.Reader, args ...string) (string, error) {
+	cmd := handoverSnapshotGitCommand(ctx, top, env, args...)
+	cmd.Stdin = stdin
+	out, _, err := cmdoutput.Run(cmd)
 	return string(out), err
 }
 
-func nodeLeftoversDiffPatch(ctx context.Context, top, head, tree string) ([]byte, error) {
-	diffCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	args := append(nodeLeftoversGitOptions(diffCtx, top),
-		"-c", "diff.noprefix=false",
-		"-c", "diff.mnemonicPrefix=false",
-		"-c", "diff.ignoreSubmodules=none",
-		"--no-replace-objects",
+// nodeLeftoversDiff is the one patch from head to tree. The flags after the
+// contract's keep the caller's git configuration from changing its shape.
+func nodeLeftoversDiff(ctx context.Context, top, scratch, head, tree string) ([]byte, error) {
+	file := filepath.Join(scratch, "leftovers.patch")
+	if _, err := nodeLeftoversGit(ctx, top, nil, nil, "--no-replace-objects",
 		"diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
-		head, tree,
-	)
-	cmd := nodeGitCommand(diffCtx, args...)
-	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0")
-	writer := &nodeLeftoversBoundedWriter{limit: nodeLeftoversMaxPatchBytes}
-	cmd.Stdout = writer
-	err := cmd.Run()
-	if writer.overflow {
-		return nil, errLeftoversTooLarge
+		"--no-color", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none",
+		"--output="+file, head, tree); err != nil {
+		return nil, err
 	}
+	info, err := os.Stat(file)
 	if err != nil {
 		return nil, err
 	}
-	return writer.buf.Bytes(), nil
+	if info.Size() > nodeLeftoversMaxPatchBytes {
+		return nil, errLeftoversTooLarge
+	}
+	return os.ReadFile(file)
 }
 
 // nodeLeftoversApplyPatch applies patch bytes to a fresh temporary index at
 // head and returns the resulting tree object id. Never touches the real index.
 func nodeLeftoversApplyPatch(ctx context.Context, top, scratch, head string, patch []byte) (string, error) {
-	indexPath, cleanup, err := nodeLeftoversTempIndex(scratch)
-	if err != nil {
+	env := []string{"GIT_INDEX_FILE=" + filepath.Join(scratch, "proof-index")}
+	if _, err := nodeLeftoversGit(ctx, top, env, nil, "--no-replace-objects", "read-tree", head); err != nil {
 		return "", err
 	}
-	defer cleanup()
-	env := []string{"GIT_INDEX_FILE=" + indexPath}
-	if _, err := nodeLeftoversGitStdin(ctx, top, env, nil, "read-tree", head); err != nil {
+	if _, err := nodeLeftoversGit(ctx, top, env, bytes.NewReader(patch),
+		"-c", "core.autocrlf=false", "apply", "--cached", "--binary", "--whitespace=nowarn", "-"); err != nil {
 		return "", err
 	}
-	if _, err := nodeLeftoversGitStdin(ctx, top, env, bytes.NewReader(patch),
-		"-c", "core.autocrlf=false",
-		"apply", "--cached", "--binary", "--whitespace=nowarn", "-"); err != nil {
-		return "", err
-	}
-	tree, err := nodeLeftoversGitStdin(ctx, top, env, nil, "write-tree")
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(tree), nil
-}
-
-func nodeLeftoversTempIndex(scratch string) (string, func(), error) {
-	f, err := os.CreateTemp(scratch, ".leftovers-index-*")
-	if err != nil {
-		return "", nil, err
-	}
-	name := f.Name()
-	if err := f.Close(); err != nil {
-		os.Remove(name)
-		return "", nil, err
-	}
-	// git creates the index itself; an empty file is not a valid index.
-	if err := os.Remove(name); err != nil {
-		return "", nil, err
-	}
-	return name, func() { _ = os.Remove(name) }, nil
-}
-
-func nodeLeftoversReadSymlink(parent *os.File, base string) ([]byte, error) {
-	size := 256
-	for {
-		buf := make([]byte, size)
-		n, err := unix.Readlinkat(int(parent.Fd()), base, buf)
-		if err != nil {
-			return nil, err
-		}
-		if n < len(buf) {
-			return buf[:n], nil
-		}
-		if size >= 1<<20 {
-			return nil, errors.New("symlink target too long")
-		}
-		size *= 2
-	}
+	tree, err := nodeLeftoversGit(ctx, top, env, nil, "write-tree")
+	return strings.TrimSpace(tree), err
 }
 
 type nodeLeftoversEntry struct {
@@ -429,12 +341,33 @@ type nodeLeftoversEntry struct {
 	target  []byte
 }
 
-// nodeLeftoversCheckNewPath validates a new (untracked or intent-to-add) path
-// descending from the pinned checkout descriptor without following symlinks in
-// any parent directory. Returns ok=false only for a missing intent-to-add path.
-func nodeLeftoversCheckNewPath(root *os.File, name string, isITA bool) (entry nodeLeftoversEntry, ok bool, reason string) {
+func nodeLeftoversReadSymlink(parent *os.File, base string) ([]byte, error) {
+	for size := 256; size <= 1<<20; size *= 2 {
+		buf := make([]byte, size)
+		n, err := unix.Readlinkat(int(parent.Fd()), base, buf)
+		if err != nil {
+			return nil, err
+		}
+		if n < len(buf) {
+			return buf[:n], nil
+		}
+	}
+	return nil, errors.New("symlink target too long")
+}
+
+// nodeLeftoversStat looks at one changed path, descending from the pinned
+// checkout without following symlinks in any parent directory. A path that is
+// gone, or whose parent is no longer a directory, has present false and no
+// reason.
+func nodeLeftoversStat(root *os.File, name string) (entry nodeLeftoversEntry, present bool, reason string) {
 	if strings.HasSuffix(name, "/") || !filepath.IsLocal(name) || filepath.Clean(name) != name {
 		return entry, false, "not_regular"
+	}
+	gone := func(err error) string {
+		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
+			return ""
+		}
+		return "unreadable"
 	}
 	parent, err := openNodeWorktreeDirectoryAt(root, ".")
 	if err != nil {
@@ -442,19 +375,13 @@ func nodeLeftoversCheckNewPath(root *os.File, name string, isITA bool) (entry no
 	}
 	parent, err = nodeDescendCheckout(parent, filepath.Dir(name))
 	if err != nil {
-		if isITA && errors.Is(err, os.ErrNotExist) {
-			return entry, false, ""
-		}
-		return entry, false, "unreadable"
+		return entry, false, gone(err)
 	}
 	defer parent.Close()
 	base := filepath.Base(name)
 	var stat unix.Stat_t
 	if err := unix.Fstatat(int(parent.Fd()), base, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		if isITA && errors.Is(err, unix.ENOENT) {
-			return entry, false, ""
-		}
-		return entry, false, "unreadable"
+		return entry, false, gone(err)
 	}
 	switch stat.Mode & unix.S_IFMT {
 	case unix.S_IFLNK:
@@ -464,245 +391,176 @@ func nodeLeftoversCheckNewPath(root *os.File, name string, isITA bool) (entry no
 		}
 		return nodeLeftoversEntry{path: name, mode: "120000", symlink: true, target: target}, true, ""
 	case unix.S_IFREG:
-		fd, err := unix.Openat(int(parent.Fd()), base, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+		f, err := nodeLeftoversOpen(parent, base)
 		if err != nil {
 			return entry, false, "unreadable"
 		}
-		f := os.NewFile(uintptr(fd), name)
+		defer f.Close()
 		info, err := f.Stat()
-		f.Close()
-		if err != nil || !info.Mode().IsRegular() {
-			return entry, false, "not_regular"
-		}
-		if info.Mode().Perm()&0444 == 0 {
+		if err != nil || info.Mode().Perm()&0444 == 0 {
 			return entry, false, "unreadable"
+		}
+		if !info.Mode().IsRegular() {
+			return entry, false, "not_regular"
 		}
 		mode := "100644"
 		if info.Mode().Perm()&0100 != 0 {
 			mode = "100755"
 		}
 		return nodeLeftoversEntry{path: name, mode: mode}, true, ""
-	default:
-		return entry, false, "not_regular"
 	}
+	return entry, false, "not_regular"
 }
 
-// nodeLeftoversCheckReadableTracked verifies that an existing changed tracked
-// file or symlink can be read without following symlinks in parent components.
-// A deleted tracked path returns "".
-func nodeLeftoversCheckReadableTracked(root *os.File, name string) string {
-	if !filepath.IsLocal(name) || filepath.Clean(name) != name {
-		return ""
-	}
-	parent, err := openNodeWorktreeDirectoryAt(root, ".")
-	if err != nil {
-		return "unreadable"
-	}
-	parent, err = nodeDescendCheckout(parent, filepath.Dir(name))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return ""
-		}
-		return "unreadable"
-	}
-	defer parent.Close()
-	base := filepath.Base(name)
-	var stat unix.Stat_t
-	if err := unix.Fstatat(int(parent.Fd()), base, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return ""
-		}
-		return "unreadable"
-	}
-	switch stat.Mode & unix.S_IFMT {
-	case unix.S_IFLNK:
-		if _, err := nodeLeftoversReadSymlink(parent, base); err != nil {
-			return "unreadable"
-		}
-	case unix.S_IFREG:
-		fd, err := unix.Openat(int(parent.Fd()), base, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-		if err != nil {
-			return "unreadable"
-		}
-		f := os.NewFile(uintptr(fd), name)
-		info, err := f.Stat()
-		f.Close()
-		if err != nil || info.Mode().Perm()&0444 == 0 {
-			return "unreadable"
-		}
-	}
-	return ""
-}
-
-func nodeLeftoversCheckFilter(ctx context.Context, top string, paths []string) ([]string, error) {
-	if len(paths) == 0 {
-		return nil, nil
-	}
-	var stdin strings.Builder
-	for _, p := range paths {
-		stdin.WriteString(p)
-		stdin.WriteByte(0)
-	}
-	out, err := handoverSnapshotGit(ctx, top, nil, stdin.String(), "check-attr", "-z", "--stdin", "filter")
+func nodeLeftoversOpen(parent *os.File, base string) (*os.File, error) {
+	fd, err := unix.Openat(int(parent.Fd()), base, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
-	parts := strings.Split(out, "\x00")
-	var filtered []string
-	for i := 0; i+2 < len(parts); i += 3 {
-		path, attr, value := parts[i], parts[i+1], parts[i+2]
-		if path != "" && attr == "filter" && value != "unspecified" && value != "unset" {
-			filtered = append(filtered, path)
-		}
-	}
-	return filtered, nil
+	return os.NewFile(uintptr(fd), base), nil
 }
 
-func nodeLeftoversCheckUnmerged(ctx context.Context, top string) ([]string, error) {
+// nodeLeftoversIgnored is the subset of paths that git's ignore rules exclude.
+func nodeLeftoversIgnored(ctx context.Context, top string, paths []string) (map[string]bool, error) {
+	ignored := map[string]bool{}
+	if len(paths) == 0 {
+		return ignored, nil
+	}
+	// check-ignore refuses literal pathspecs; "./" keeps a leading colon from
+	// being read as pathspec magic.
+	options := []string{"--no-optional-locks", "-C", top, "-c", "core.fsmonitor=false"}
+	if admin, ok := ctx.Value(heldSnapshotAdminKey(top)).(string); ok {
+		options = append(options, "--git-dir="+admin, "--work-tree="+top)
+	}
+	cmd := nodeGitCommand(ctx, append(options, "check-ignore", "-z", "--stdin")...)
+	cmd.Stdin = strings.NewReader("./" + strings.Join(paths, "\x00./") + "\x00")
+	out, _, err := cmdoutput.Run(cmd)
+	var exit *exec.ExitError
+	if err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 1) { // 1: none is ignored
+		return nil, err
+	}
+	for _, name := range handoverNULs(string(out)) {
+		ignored[strings.TrimPrefix(name, "./")] = true
+	}
+	return ignored, nil
+}
+
+// nodeLeftoversScan walks the pinned checkout, past what git ignores, for what
+// git status and ls-files silently leave out: special files, directories that
+// cannot be read, repositories inside a tracked directory, and files in a
+// submodule directory that holds no repository.
+func nodeLeftoversScan(ctx context.Context, root *os.File, top string) (special, unreadable, nested []string, err error) {
 	out, err := handoverSnapshotGit(ctx, top, nil, "", "ls-files", "--stage", "-z")
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
-	var unmerged []string
+	gitlinks := map[string]bool{}
 	for _, item := range handoverNULs(out) {
-		meta, path, found := strings.Cut(item, "\t")
-		fields := strings.Fields(meta)
-		if found && len(fields) == 3 && fields[2] != "0" {
-			unmerged = append(unmerged, path)
+		if meta, name, ok := strings.Cut(item, "\t"); ok && strings.HasPrefix(meta, "160000 ") {
+			gitlinks[name] = true
 		}
 	}
-	return unmerged, nil
-}
-
-func nodeLeftoversCheckSubmodules(ctx context.Context, top string, changes []nodeWorktreeChange) ([]string, error) {
-	var paths []string
-	for _, change := range changes {
-		if change.alwaysDirty {
-			if change.untracked && strings.HasSuffix(change.path, "/") {
-				paths = append(paths, strings.TrimSuffix(change.path, "/"))
+	// One level of the tree at a time, so each level costs one check-ignore.
+	for level := []string{"."}; len(level) > 0; {
+		var dirs, others []string
+		for _, rel := range level {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, nil, err
+			}
+			entries, ok := nodeLeftoversReadDir(root, rel)
+			if !ok {
+				unreadable = append(unreadable, rel)
+				continue
+			}
+			repository := rel != "." && slices.ContainsFunc(entries, func(e fs.DirEntry) bool { return e.Name() == ".git" })
+			if repository || gitlinks[rel] {
+				// A submodule's own repository is judged as a submodule.
+				if repository != gitlinks[rel] && len(entries) > 0 {
+					nested = append(nested, rel)
+				}
+				continue
+			}
+			for _, entry := range entries {
+				name := filepath.Join(rel, entry.Name())
+				switch {
+				case entry.Name() == ".git":
+				case entry.IsDir():
+					dirs = append(dirs, name+"/")
+				case entry.Type()&^fs.ModeSymlink != 0:
+					others = append(others, name)
+				}
 			}
 		}
-	}
-	// Check porcelain=v2 status for changed tracked submodules (field 2 starts with 'S').
-	raw, err := handoverSnapshotGit(ctx, top, nil, "", "status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none")
-	if err != nil {
-		return nil, err
-	}
-	records := strings.Split(raw, "\x00")
-	for i := 0; i < len(records); i++ {
-		record := records[i]
-		if record == "" {
-			continue
-		}
-		if name, found := strings.CutPrefix(record, "? "); found {
-			if strings.HasSuffix(name, "/") {
-				paths = append(paths, strings.TrimSuffix(name, "/"))
-			}
-			continue
-		}
-		count := map[byte]int{'1': 9, '2': 10, 'u': 11}[record[0]]
-		if count == 0 {
-			continue
-		}
-		fields := strings.SplitN(record, " ", count)
-		if len(fields) != count {
-			continue
-		}
-		if record[0] != 'u' && strings.HasPrefix(fields[2], "S") {
-			paths = append(paths, fields[count-1])
-		}
-		if record[0] == '2' {
-			if i++; i < len(records) && records[i] != "" && strings.HasPrefix(fields[2], "S") {
-				paths = append(paths, records[i])
-			}
-		}
-	}
-	// Staged gitlinks (mode 160000).
-	cachedRaw, err := handoverSnapshotGit(ctx, top, nil, "", "diff", "--cached", "--raw", "-z", "--no-renames")
-	if err != nil {
-		return nil, err
-	}
-	items := handoverNULs(cachedRaw)
-	for i := 0; i+1 < len(items); i += 2 {
-		fields := strings.Fields(items[i])
-		if len(fields) >= 2 && (strings.TrimPrefix(fields[0], ":") == "160000" || fields[1] == "160000") {
-			paths = append(paths, items[i+1])
-		}
-	}
-	// Submodule status and nested dirtiness.
-	status, err := handoverSnapshotGit(ctx, top, nil, "", "submodule", "status", "--recursive")
-	if err != nil {
-		return nil, err
-	}
-	for _, line := range strings.Split(status, "\n") {
-		if strings.HasPrefix(line, "+") || strings.HasPrefix(line, "U") {
-			fields := strings.Fields(line[1:])
-			if len(fields) >= 2 {
-				paths = append(paths, fields[1])
-			}
-		}
-	}
-	dirs, err := handoverSnapshotGit(ctx, top, nil, "", "submodule", "foreach", "--quiet", "--recursive", `printf '%s\0' "$PWD"`)
-	if err != nil {
-		return nil, err
-	}
-	topResolved := fleet.ResolvedPath(top)
-	for _, dir := range handoverNULs(dirs) {
-		state, err := handoverSnapshotGit(ctx, dir, nil, "", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
+		ignored, err := nodeLeftoversIgnored(ctx, top, slices.Concat(dirs, others))
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
-		flags, err := handoverSnapshotGit(ctx, dir, nil, "", "ls-files", "-v", "-z")
-		if err != nil {
-			return nil, err
-		}
-		dirty := state != ""
-		for _, item := range handoverNULs(flags) {
-			if len(item) > 0 && (item[0] >= 'a' && item[0] <= 'z' || item[0] == 'S') {
-				dirty = true
-				break
+		for _, name := range others {
+			if !ignored[name] {
+				special = append(special, name)
 			}
 		}
-		if dirty {
-			rel, err := filepath.Rel(topResolved, fleet.ResolvedPath(dir))
-			if err == nil && filepath.IsLocal(rel) && rel != "." {
-				paths = append(paths, filepath.ToSlash(rel))
-			} else {
-				paths = append(paths, dir)
+		level = level[:0]
+		for _, name := range dirs {
+			if !ignored[name] {
+				level = append(level, strings.TrimSuffix(name, "/"))
 			}
 		}
 	}
-	if len(paths) > 0 {
-		slices.Sort(paths)
-		return slices.Compact(paths), nil
-	}
-	return nil, nil
+	return special, unreadable, nested, nil
 }
 
-func nodeLeftoversStagedDiffers(ctx context.Context, top, head, worktreeTree string) ([]string, error) {
-	headOut, err := handoverSnapshotGit(ctx, top, nil, "", "diff", "--cached", "--name-only", "-z", "--no-renames", "--ita-invisible-in-index", head)
+// nodeLeftoversReadDir lists one directory of the checkout. A directory without
+// read and search permission is unreadable even to a process that may override.
+func nodeLeftoversReadDir(root *os.File, rel string) ([]fs.DirEntry, bool) {
+	dir, err := openNodeWorktreeDirectoryAt(root, ".")
 	if err != nil {
-		return nil, err
+		return nil, false
 	}
-	workOut, err := handoverSnapshotGit(ctx, top, nil, "", "diff", "--cached", "--name-only", "-z", "--no-renames", "--ita-invisible-in-index", worktreeTree)
+	dir, err = nodeDescendCheckout(dir, rel)
 	if err != nil {
-		return nil, err
+		return nil, false
 	}
-	inHead := map[string]bool{}
-	for _, p := range handoverNULs(headOut) {
-		inHead[p] = true
+	defer dir.Close()
+	info, err := dir.Stat()
+	if err != nil || info.Mode().Perm()&0444 == 0 || info.Mode().Perm()&0111 == 0 {
+		return nil, false
 	}
-	var both []string
-	for _, p := range handoverNULs(workOut) {
-		if inHead[p] {
-			both = append(both, p)
+	entries, err := dir.ReadDir(-1)
+	return entries, err == nil
+}
+
+// nodeLeftoversCheckNames refuses changed paths by name and attribute, before
+// anything reads their content.
+func nodeLeftoversCheckNames(ctx context.Context, top string, paths []string) error {
+	var credentials []string
+	for _, name := range paths {
+		if nodeCredentialName(filepath.Base(name)) {
+			credentials = append(credentials, name)
 		}
 	}
-	return both, nil
+	if len(credentials) > 0 {
+		return leftoversRefusal{reason: "credential_name", paths: credentials}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	out, err := handoverSnapshotGit(ctx, top, nil, strings.Join(paths, "\x00")+"\x00", "check-attr", "-z", "--stdin", "filter")
+	if err != nil {
+		return err
+	}
+	var filtered []string
+	parts := strings.Split(out, "\x00")
+	for i := 0; i+2 < len(parts); i += 3 {
+		if value := parts[i+2]; value != "unspecified" && value != "unset" {
+			filtered = append(filtered, parts[i])
+		}
+	}
+	return nodeLeftoversRefuse("filtered", filtered)
 }
 
-func nodeLeftoversDiffTreePaths(ctx context.Context, top, treeA, treeB string) ([]string, error) {
-	out, err := handoverSnapshotGit(ctx, top, nil, "", "diff-tree", "--name-only", "-r", "-z", treeA, treeB)
+func nodeLeftoversDiffTreePaths(ctx context.Context, top, from, to string) ([]string, error) {
+	out, err := handoverSnapshotGit(ctx, top, nil, "", "--no-replace-objects", "diff-tree", "--name-only", "-r", "-z", from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -713,545 +571,321 @@ func nodeLeftoversAddNewEntries(ctx context.Context, top, scratch string, root *
 	if len(entries) == 0 {
 		return baseTree, nil
 	}
-	indexPath, cleanup, err := nodeLeftoversTempIndex(scratch)
-	if err != nil {
+	env := []string{"GIT_INDEX_FILE=" + filepath.Join(scratch, "new-index")}
+	if _, err := nodeLeftoversGit(ctx, top, env, nil, "read-tree", baseTree); err != nil {
 		return "", err
 	}
-	defer cleanup()
-	env := []string{"GIT_INDEX_FILE=" + indexPath}
-	if _, err := nodeLeftoversGitStdin(ctx, top, env, nil, "read-tree", baseTree); err != nil {
-		return "", err
+	// The bytes are hashed as they are: no filter and no line-ending conversion.
+	hash := func(content io.Reader) (string, error) {
+		out, err := nodeLeftoversGit(ctx, top, nil, content, "hash-object", "-w", "--stdin")
+		oid := strings.TrimSpace(out)
+		if err == nil && !nodeShaPattern.MatchString(oid) {
+			err = errors.New("invalid blob object id")
+		}
+		return oid, err
 	}
 	var indexInfo strings.Builder
 	for _, entry := range entries {
 		var oid string
+		var err error
 		if entry.symlink {
-			out, err := nodeLeftoversGitStdin(ctx, top, nil, bytes.NewReader(entry.target), "hash-object", "-w", "--stdin")
-			if err != nil {
-				return "", err
-			}
-			oid = strings.TrimSpace(out)
+			oid, err = hash(bytes.NewReader(entry.target))
 		} else {
-			parent, err := openNodeWorktreeDirectoryAt(root, ".")
-			if err != nil {
-				return "", leftoversRefusal{reason: "unreadable", paths: []string{entry.path}}
+			refused := leftoversRefusal{reason: "unreadable", paths: []string{entry.path}}
+			parent, openErr := openNodeWorktreeDirectoryAt(root, ".")
+			if openErr != nil {
+				return "", refused
 			}
-			parent, err = nodeDescendCheckout(parent, filepath.Dir(entry.path))
-			if err != nil {
-				return "", leftoversRefusal{reason: "unreadable", paths: []string{entry.path}}
+			parent, openErr = nodeDescendCheckout(parent, filepath.Dir(entry.path))
+			if openErr != nil {
+				return "", refused
 			}
-			fd, err := unix.Openat(int(parent.Fd()), filepath.Base(entry.path), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+			f, openErr := nodeLeftoversOpen(parent, filepath.Base(entry.path))
 			parent.Close()
-			if err != nil {
-				return "", leftoversRefusal{reason: "unreadable", paths: []string{entry.path}}
+			if openErr != nil {
+				return "", refused
 			}
-			f := os.NewFile(uintptr(fd), entry.path)
-			out, err := nodeLeftoversGitStdin(ctx, top, nil, f, "hash-object", "-w", "--stdin")
+			oid, err = hash(f)
 			f.Close()
-			if err != nil {
-				return "", err
-			}
-			oid = strings.TrimSpace(out)
 		}
-		if !nodeShaPattern.MatchString(oid) {
-			return "", fmt.Errorf("invalid blob object id")
+		if err != nil {
+			return "", err
 		}
 		fmt.Fprintf(&indexInfo, "%s %s\t%s\x00", entry.mode, oid, entry.path)
 	}
-	if _, err := nodeLeftoversGitStdin(ctx, top, env, strings.NewReader(indexInfo.String()), "update-index", "-z", "--index-info"); err != nil {
+	if _, err := nodeLeftoversGit(ctx, top, env, strings.NewReader(indexInfo.String()), "update-index", "-z", "--index-info"); err != nil {
 		return "", err
 	}
-	tree, err := nodeLeftoversGitStdin(ctx, top, env, nil, "write-tree")
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(tree), nil
+	tree, err := nodeLeftoversGit(ctx, top, env, nil, "write-tree")
+	return strings.TrimSpace(tree), err
 }
 
-// nodeLeftoversBuildTree validates rule 4 before building the worktree tree
-// (with new files included) using temporary indexes only. When hashObjects is
-// true, new files are hashed and written to the object store for patch/tree
-// comparison; otherwise rule 4 refusals stop before any upload.
-func nodeLeftoversBuildTree(ctx context.Context, root *os.File, top, scratch, head string, checkRule4 bool) (tree string, changed []string, err error) {
+// nodeLeftoversTree refuses what one patch cannot hold, or must not send, and
+// builds the tree of the worktree, new files included, through temporary
+// indexes only. changed is every path that differs between head and that tree.
+// Nothing here talks to hk.
+func nodeLeftoversTree(ctx context.Context, root *os.File, top, scratch, head string) (tree string, changed []string, err error) {
 	head = strings.ToLower(head)
-	// 1. unmerged paths (with exact filenames).
-	unmerged, err := nodeLeftoversCheckUnmerged(ctx, top)
+	out, err := handoverSnapshotGit(ctx, top, nil, "", "ls-files", "--unmerged", "-z")
 	if err != nil {
 		return "", nil, err
 	}
-	if len(unmerged) > 0 {
-		return "", nil, leftoversRefusal{reason: "unmerged", paths: unmerged}
+	var unmerged []string
+	for _, item := range handoverNULs(out) {
+		_, name, _ := strings.Cut(item, "\t")
+		unmerged = append(unmerged, name)
 	}
-	// 2. status records (for submodules, nested repos, and changed paths).
-	statusGit := func(ctx context.Context, args ...string) ([]byte, error) {
-		out, err := handoverSnapshotGit(ctx, top, nil, "", args[2:]...)
+	if err := nodeLeftoversRefuse("unmerged", unmerged); err != nil {
+		return "", nil, err
+	}
+
+	changes, err := nodeWorktreeChanges(ctx, func(ctx context.Context, args ...string) ([]byte, error) {
+		out, err := nodeLeftoversGit(ctx, top, nil, nil, args[2:]...) // args begin "-C", top
 		return []byte(out), err
-	}
-	changes, err := nodeWorktreeChanges(ctx, statusGit, top)
+	}, top)
 	if err != nil {
 		return "", nil, err
 	}
-	submodules, err := nodeLeftoversCheckSubmodules(ctx, top, changes)
+	// Unmerged paths are gone, so what no glob covers is a submodule or an
+	// untracked repository.
+	var submodules, paths []string
+	for _, change := range changes {
+		paths = append(paths, change.path)
+		if change.alwaysDirty {
+			submodules = append(submodules, strings.TrimSuffix(change.path, "/"))
+		}
+	}
+	gitlinks, err := handoverStagedGitlinks(ctx, top)
 	if err != nil {
 		return "", nil, err
 	}
-	if len(submodules) > 0 {
-		return "", nil, leftoversRefusal{reason: "submodule", paths: submodules}
-	}
-	othersOut, err := handoverSnapshotGit(ctx, top, nil, "", "ls-files", "-z", "--others", "--exclude-standard")
+	dirty, err := handoverChangedSubmodules(ctx, top)
 	if err != nil {
 		return "", nil, err
 	}
-	otherSet := map[string]bool{}
-	for _, p := range handoverNULs(othersOut) {
-		otherSet[p] = true
+	if err := nodeLeftoversRefuse("submodule", slices.Concat(submodules, gitlinks, dirty)); err != nil {
+		return "", nil, err
 	}
+
 	local, err := handoverSnapshotLocalOnly(ctx, top)
 	if err != nil {
 		return "", nil, err
 	}
-	localSet := map[string]bool{}
-	for _, p := range local {
-		localSet[p] = true
-	}
-	// Collect initial changed + new paths.
-	allPaths := make([]string, 0, len(changes)+len(local))
-	for _, c := range changes {
-		allPaths = append(allPaths, c.path)
-	}
-	allPaths = append(allPaths, local...)
-	slices.Sort(allPaths)
-	allPaths = slices.Compact(allPaths)
-
-	// 3. credential_name (before reading any content or calling hk).
-	if checkRule4 {
-		var creds []string
-		for _, p := range allPaths {
-			if nodeCredentialName(filepath.Base(p)) {
-				creds = append(creds, p)
-			}
-		}
-		if len(creds) > 0 {
-			return "", nil, leftoversRefusal{reason: "credential_name", paths: creds}
-		}
+	paths = append(paths, local...)
+	slices.Sort(paths)
+	paths = slices.Compact(paths)
+	if err := nodeLeftoversCheckNames(ctx, top, paths); err != nil {
+		return "", nil, err
 	}
 
-	// 4. filter attribute on known changed/new paths BEFORE building the tree
-	// so no clean filter is invoked.
-	if checkRule4 {
-		filtered, err := nodeLeftoversCheckFilter(ctx, top, allPaths)
-		if err != nil {
-			return "", nil, err
-		}
-		if len(filtered) > 0 {
-			return "", nil, leftoversRefusal{reason: "filtered", paths: filtered}
-		}
-	}
-
-	// 5. Validate new paths (not_regular / unreadable) and tracked paths (unreadable).
-	var newEntries []nodeLeftoversEntry
-	var notRegular []string
-	var unreadable []string
-	// git ls-files and git status silently skip FIFOs, sockets, and devices.
-	specials, err := nodeLeftoversFindNonRegular(ctx, root, top)
+	special, unreadable, nested, err := nodeLeftoversScan(ctx, root, top)
 	if err != nil {
 		return "", nil, err
 	}
-	notRegular = append(notRegular, specials...)
-	for _, name := range local {
-		entry, ok, reason := nodeLeftoversCheckNewPath(root, name, !otherSet[name])
-		switch reason {
-		case "not_regular":
-			notRegular = append(notRegular, name)
-		case "unreadable":
+	if err := nodeLeftoversRefuse("submodule", nested); err != nil {
+		return "", nil, err
+	}
+	var entries []nodeLeftoversEntry
+	slices.Sort(local)
+	for _, name := range paths {
+		_, isNew := slices.BinarySearch(local, name)
+		entry, present, reason := nodeLeftoversStat(root, name)
+		switch {
+		case reason == "unreadable":
 			unreadable = append(unreadable, name)
-		case "":
-			if ok {
-				newEntries = append(newEntries, entry)
-			}
+		case !isNew: // the builder reads a tracked path, whatever it became
+		case reason != "":
+			special = append(special, name)
+		case present:
+			entries = append(entries, entry)
 		}
 	}
-	for _, p := range allPaths {
-		if localSet[p] {
-			continue
-		}
-		if nodeLeftoversCheckReadableTracked(root, p) == "unreadable" {
-			unreadable = append(unreadable, p)
-		}
+	if err := nodeLeftoversRefuse("not_regular", special); err != nil {
+		return "", nil, err
 	}
-	if len(notRegular) > 0 {
-		return "", nil, leftoversRefusal{reason: "not_regular", paths: notRegular}
-	}
-	if len(unreadable) > 0 {
-		return "", nil, leftoversRefusal{reason: "unreadable", paths: unreadable}
+	if err := nodeLeftoversRefuse("unreadable", unreadable); err != nil {
+		return "", nil, err
 	}
 
-	// 6. Build tracked tree via the hand-over snapshot builder (temporary index only).
 	baseTree, err := handoverSnapshotTree(ctx, top, scratch, head)
 	if err != nil {
 		var refusal handoverRefusal
 		if errors.As(err, &refusal) {
 			switch refusal.reason {
 			case handoverRefusedUnmerged:
-				return "", nil, leftoversRefusal{reason: "unmerged", paths: unmerged}
+				return "", nil, leftoversRefusal{reason: "unmerged"}
 			case handoverRefusedSubmodule, handoverRefusedGitlink:
-				return "", nil, leftoversRefusal{reason: "submodule", paths: submodules}
+				return "", nil, leftoversRefusal{reason: "submodule"}
 			case handoverRefusedChanged:
 				return "", nil, leftoversRefusal{reason: "changed_after_save"}
 			}
 		}
 		return "", nil, err
 	}
-
-	// 7. Add new files (regular and symlink) on top of baseTree in a fresh temp index.
-	tree, err = nodeLeftoversAddNewEntries(ctx, top, scratch, root, baseTree, newEntries)
+	tree, err = nodeLeftoversAddNewEntries(ctx, top, scratch, root, baseTree, entries)
+	if err != nil {
+		return "", nil, err
+	}
+	changed, err = nodeLeftoversDiffTreePaths(ctx, top, head, tree)
 	if err != nil {
 		return "", nil, err
 	}
 
-	// 8. Merge any hidden tracked differences (e.g. assume-unchanged) into changed.
-	diffPaths, err := nodeLeftoversDiffTreePaths(ctx, top, head, tree)
+	// An index flag hides an edit from status; the tree still shows it.
+	var hidden []string
+	for _, name := range changed {
+		if _, seen := slices.BinarySearch(paths, name); !seen {
+			hidden = append(hidden, name)
+		}
+	}
+	if err := nodeLeftoversCheckNames(ctx, top, hidden); err != nil {
+		return "", nil, err
+	}
+
+	// Staged content that is neither HEAD's nor the worktree's is in no patch.
+	differs := func(from string) ([]string, error) {
+		out, err := handoverSnapshotGit(ctx, top, nil, "", "diff", "--cached", "--name-only", "-z", "--no-renames", "--ita-invisible-in-index", from)
+		return handoverNULs(out), err
+	}
+	fromHead, err := differs(head)
 	if err != nil {
 		return "", nil, err
 	}
-	seen := map[string]bool{}
-	for _, p := range allPaths {
-		seen[p] = true
-	}
-	var extra []string
-	for _, p := range diffPaths {
-		if !seen[p] {
-			extra = append(extra, p)
-		}
-	}
-	if len(extra) > 0 {
-		if checkRule4 {
-			var creds []string
-			for _, p := range extra {
-				if nodeCredentialName(filepath.Base(p)) {
-					creds = append(creds, p)
-				}
-			}
-			if len(creds) > 0 {
-				return "", nil, leftoversRefusal{reason: "credential_name", paths: creds}
-			}
-			filtered, err := nodeLeftoversCheckFilter(ctx, top, extra)
-			if err != nil {
-				return "", nil, err
-			}
-			if len(filtered) > 0 {
-				return "", nil, leftoversRefusal{reason: "filtered", paths: filtered}
-			}
-		}
-		var extraUnreadable []string
-		for _, p := range extra {
-			if nodeLeftoversCheckReadableTracked(root, p) == "unreadable" {
-				extraUnreadable = append(extraUnreadable, p)
-			}
-		}
-		if len(extraUnreadable) > 0 {
-			return "", nil, leftoversRefusal{reason: "unreadable", paths: extraUnreadable}
-		}
-		allPaths = append(allPaths, extra...)
-		slices.Sort(allPaths)
-		allPaths = slices.Compact(allPaths)
-	}
-
-	// 9. staged_differs: staged content differs from both HEAD and worktree.
-	if checkRule4 {
-		staged, err := nodeLeftoversStagedDiffers(ctx, top, head, tree)
-		if err != nil {
-			return "", nil, err
-		}
-		if len(staged) > 0 {
-			return "", nil, leftoversRefusal{reason: "staged_differs", paths: staged}
-		}
-	}
-
-	if allPaths == nil {
-		allPaths = []string{}
-	}
-	return tree, allPaths, nil
-}
-
-func nodeLeftoversHeadTree(ctx context.Context, top, head string) (string, error) {
-	out, err := handoverSnapshotGit(ctx, top, nil, "", "rev-parse", "--verify", head+"^{tree}")
+	fromTree, err := differs(tree)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return strings.TrimSpace(out), nil
+	slices.Sort(fromHead)
+	var staged []string
+	for _, name := range fromTree {
+		if _, ok := slices.BinarySearch(fromHead, name); ok {
+			staged = append(staged, name)
+		}
+	}
+	if err := nodeLeftoversRefuse("staged_differs", staged); err != nil {
+		return "", nil, err
+	}
+	return tree, changed, nil
 }
 
-// nodeLeftoversFindNonRegular walks the pinned checkout without following
-// symlinks and returns non-ignored paths that are neither regular files,
-// symlinks, nor directories (e.g. FIFOs, sockets, devices), which git status
-// and git ls-files omit.
-func nodeLeftoversFindNonRegular(ctx context.Context, root *os.File, top string) ([]string, error) {
-	ignoredSet := func(paths []string) (map[string]bool, error) {
-		ignored := map[string]bool{}
-		if len(paths) == 0 {
-			return ignored, nil
-		}
-		var stdin strings.Builder
-		for _, p := range paths {
-			stdin.WriteString(p)
-			stdin.WriteByte(0)
-		}
-		opts := []string{"--no-optional-locks", "-C", top, "-c", "core.fsmonitor=false"}
-		if admin, ok := ctx.Value(heldSnapshotAdminKey(top)).(string); ok {
-			opts = append(opts, "--git-dir="+admin, "--work-tree="+top)
-		}
-		cmd := nodeGitCommand(ctx, append(opts, "check-ignore", "-z", "--stdin")...)
-		cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0")
-		cmd.Stdin = strings.NewReader(stdin.String())
-		out, err := cmd.Output()
-		if err != nil {
-			// Exit code 1 means none of the paths are ignored.
-			var exitErr interface{ ExitCode() int }
-			if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-				return ignored, nil
-			}
-			return nil, err
-		}
-		for _, p := range handoverNULs(string(out)) {
-			ignored[p] = true
-		}
-		return ignored, nil
-	}
-	var specials []string
-	var walk func(parent *os.File, relDir string) error
-	walk = func(parent *os.File, relDir string) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		entries, err := parent.ReadDir(-1)
-		if err != nil {
-			return nil
-		}
-		var subdirs []string
-		var candidates []string
-		for _, entry := range entries {
-			name := entry.Name()
-			if name == ".git" {
-				continue
-			}
-			rel := name
-			if relDir != "" {
-				rel = relDir + "/" + name
-			}
-			var stat unix.Stat_t
-			if err := unix.Fstatat(int(parent.Fd()), name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-				continue
-			}
-			switch stat.Mode & unix.S_IFMT {
-			case unix.S_IFDIR:
-				subdirs = append(subdirs, name)
-			case unix.S_IFREG, unix.S_IFLNK:
-			default:
-				candidates = append(candidates, rel)
-			}
-		}
-		if len(candidates) > 0 {
-			ignored, err := ignoredSet(candidates)
-			if err != nil {
-				return err
-			}
-			for _, rel := range candidates {
-				if !ignored[rel] {
-					specials = append(specials, rel)
-				}
-			}
-		}
-		if len(subdirs) > 0 {
-			dirKeys := make([]string, len(subdirs))
-			for i, name := range subdirs {
-				if relDir == "" {
-					dirKeys[i] = name + "/"
-				} else {
-					dirKeys[i] = relDir + "/" + name + "/"
-				}
-			}
-			ignored, err := ignoredSet(dirKeys)
-			if err != nil {
-				return err
-			}
-			for i, name := range subdirs {
-				if ignored[dirKeys[i]] {
-					continue
-				}
-				child, err := openNodeWorktreeDirectoryAt(parent, name)
-				if err != nil {
-					continue
-				}
-				// Skip nested repositories/submodules (handled by submodule check).
-				var gitStat unix.Stat_t
-				isRepo := unix.Fstatat(int(child.Fd()), ".git", &gitStat, unix.AT_SYMLINK_NOFOLLOW) == nil
-				if !isRepo {
-					err = walk(child, strings.TrimSuffix(dirKeys[i], "/"))
-				}
-				child.Close()
-				if err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	topDir, err := openNodeWorktreeDirectoryAt(root, ".")
-	if err != nil {
-		return nil, err
-	}
-	defer topDir.Close()
-	if err := walk(topDir, ""); err != nil {
-		return nil, err
-	}
-	return specials, nil
-}
-
+// nodeSaveLeftovers puts the edits on hk and proves them. A zero refusal means
+// the returned record restores the checkout.
 func (c *HubClient) nodeSaveLeftovers(ctx context.Context, root *os.File, top, branch, head, job string, leftovers nodeRemoveLeftovers) (nodeLeftoversSaved, nodeWorktreeRemoveResult) {
 	head = strings.ToLower(head)
+	var none nodeLeftoversSaved
+	var changed []string
+	refuse := func(reason string, paths ...string) (nodeLeftoversSaved, nodeWorktreeRemoveResult) {
+		return none, nodeLeftoversUnsaved(reason, job, paths...)
+	}
 	scratch, err := os.MkdirTemp("", "panewire-leftovers-*")
 	if err != nil {
-		return nodeLeftoversSaved{}, nodeLeftoversUnsavedWithJob("save_failed", job)
+		return refuse("save_failed")
 	}
 	defer os.RemoveAll(scratch)
 
-	tree, changed, err := nodeLeftoversBuildTree(ctx, root, top, scratch, head, true)
+	tree, changed, err := nodeLeftoversTree(ctx, root, top, scratch, head)
 	if err != nil {
 		var refusal leftoversRefusal
 		if errors.As(err, &refusal) {
-			return nodeLeftoversSaved{}, nodeLeftoversUnsavedWithJob(refusal.reason, job, refusal.paths...)
+			return refuse(refusal.reason, refusal.paths...)
 		}
-		return nodeLeftoversSaved{}, nodeLeftoversUnsavedWithJob("save_failed", job)
+		return refuse("save_failed")
 	}
-
-	patch, err := nodeLeftoversDiffPatch(ctx, top, head, tree)
-	if err != nil {
+	var patch []byte
+	if len(changed) > 0 {
+		patch, err = nodeLeftoversDiff(ctx, top, scratch, head, tree)
 		if errors.Is(err, errLeftoversTooLarge) {
-			return nodeLeftoversSaved{}, nodeLeftoversUnsavedWithJob("too_large", job, changed...)
+			return refuse("too_large", changed...)
 		}
-		return nodeLeftoversSaved{}, nodeLeftoversUnsavedWithJob("save_failed", job, changed...)
+		if err != nil || len(patch) == 0 {
+			return refuse("save_failed", changed...)
+		}
 	}
 
 	if !nodeSnapshotCheckoutMatches(root, top) {
-		return nodeLeftoversSaved{}, nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}
+		return none, nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}
 	}
-
 	env, err := c.nodeHandoffkeepEnv()
 	if err != nil {
-		return nodeLeftoversSaved{}, nodeLeftoversUnsavedWithJob(nodeHKSaveErrorReason(err), job, changed...)
+		return refuse(nodeHKSaveErrorReason(err), changed...)
 	}
 	evidence, err := fleet.NewTaskEvidence(env.URL, env.Token, env.CFID, env.CFSecret)
 	if err != nil {
-		return nodeLeftoversSaved{}, nodeLeftoversUnsavedWithJob(nodeHKSaveErrorReason(err), job, changed...)
+		return refuse(nodeHKSaveErrorReason(err), changed...)
 	}
-
 	saveCtx, cancel := context.WithTimeout(ctx, c.leftoversSaveBudget())
 	defer cancel()
 
-	var patchMeta *nodeLeftoversPatch
+	// The names go to the document and the reply in one spelling.
+	saved := nodeLeftoversSaved{tree: tree, job: job, changed: append([]string{}, nodeBoundUnsavedPaths(slices.Clone(changed))...)}
 	if len(patch) > 0 {
-		patchSHA := releaseArtifactBodyDigest(patch)
-		patchSize := int64(len(patch))
-		if err := evidence.PutTaskAttachment(saveCtx, leftovers.Task, "leftovers.patch", "text/plain", patch, patchSHA); err != nil {
-			return nodeLeftoversSaved{}, nodeLeftoversUnsavedWithJob(nodeHKSaveErrorReason(err), job, changed...)
+		sum, size := releaseArtifactBodyDigest(patch), int64(len(patch))
+		if err := evidence.PutTaskAttachment(saveCtx, leftovers.Task, "leftovers.patch", "text/plain", patch, sum); err != nil {
+			return refuse(nodeHKSaveErrorReason(err), changed...)
 		}
-		readBack, err := evidence.FetchAttachment(saveCtx, patchSHA, patchSize)
+		// Prove the bytes hk returns, not the ones that were sent.
+		readBack, err := evidence.FetchAttachment(saveCtx, sum, size)
 		if err != nil {
-			return nodeLeftoversSaved{}, nodeLeftoversUnsavedWithJob("save_failed", job, changed...)
+			return refuse("save_failed", changed...)
 		}
-		appliedTree, err := nodeLeftoversApplyPatch(saveCtx, top, scratch, head, readBack)
-		if err != nil {
-			if saveCtx.Err() != nil {
-				return nodeLeftoversSaved{}, nodeLeftoversUnsavedWithJob("save_failed", job, changed...)
-			}
-			return nodeLeftoversSaved{}, nodeLeftoversUnsavedWithJob("patch_mismatch", job, changed...)
+		applied, err := nodeLeftoversApplyPatch(saveCtx, top, scratch, head, readBack)
+		if saveCtx.Err() != nil {
+			return refuse("save_failed", changed...)
 		}
-		if appliedTree != tree {
-			diffPaths, _ := nodeLeftoversDiffTreePaths(saveCtx, top, appliedTree, tree)
-			if len(diffPaths) == 0 {
-				diffPaths = changed
-			}
-			return nodeLeftoversSaved{}, nodeLeftoversUnsavedWithJob("patch_mismatch", job, diffPaths...)
+		if err != nil || applied != tree {
+			return refuse("patch_mismatch", changed...)
 		}
-		patchMeta = &nodeLeftoversPatch{SHA256: patchSHA, Attachment: patchSHA, Size: patchSize}
-	} else {
-		headTree, err := nodeLeftoversHeadTree(saveCtx, top, head)
-		if err != nil {
-			return nodeLeftoversSaved{}, nodeLeftoversUnsavedWithJob("save_failed", job, changed...)
-		}
-		if tree != headTree {
-			diffPaths, _ := nodeLeftoversDiffTreePaths(saveCtx, top, headTree, tree)
-			if len(diffPaths) == 0 {
-				diffPaths = changed
-			}
-			return nodeLeftoversSaved{}, nodeLeftoversUnsavedWithJob("patch_mismatch", job, diffPaths...)
-		}
-		changed = []string{}
+		saved.patch = &nodeLeftoversPatch{SHA256: sum, Attachment: sum, Size: size}
 	}
 
-	doc := nodeLeftoversDocument{
-		Version: 1,
-		Task:    leftovers.Task,
-		Pull:    leftovers.Pull,
-		Commit:  head,
-		Branch:  branch,
-		Tree:    tree,
-		Patch:   patchMeta,
-		Changed: changed,
-		Job:     job,
-	}
-	body, err := json.Marshal(doc)
+	body, err := json.Marshal(nodeLeftoversDocument{
+		Version: 1, Task: leftovers.Task, Pull: leftovers.Pull, Commit: head, Branch: branch,
+		Tree: tree, Patch: saved.patch, Changed: saved.changed, Job: job,
+	})
 	if err != nil {
-		return nodeLeftoversSaved{}, nodeLeftoversUnsavedWithJob("save_failed", job, changed...)
+		return refuse("save_failed", changed...)
 	}
-	key := fmt.Sprintf("worktree-leftovers/%d/sha256/%s", leftovers.Task, digest(string(body)))
-	if err := evidence.StoreTaskEvidence(saveCtx, key, job, leftovers.Task, string(body)); err != nil || saveCtx.Err() != nil {
-		return nodeLeftoversSaved{}, nodeLeftoversUnsavedWithJob(nodeHKSaveErrorReason(err), job, changed...)
+	saved.document = fmt.Sprintf("worktree-leftovers/%d/sha256/%s", leftovers.Task, digest(string(body)))
+	if err := evidence.StoreTaskEvidence(saveCtx, saved.document, job, leftovers.Task, string(body)); err != nil || saveCtx.Err() != nil {
+		return refuse(nodeHKSaveErrorReason(err), changed...)
 	}
-	return nodeLeftoversSaved{document: key, patch: patchMeta, tree: tree, changed: changed}, nodeWorktreeRemoveResult{}
+	return saved, nodeWorktreeRemoveResult{}
 }
 
-func nodeWorktreeLeftoversLook(ctx context.Context, dir string, args nodeWorktreeRemoveArgs, first nodeWorktreeCleanliness) (nodeWorktreeCleanliness, nodeWorktreeRemoveResult) {
-	var found nodeWorktreeCleanliness
+// nodeWorktreeLeftoversLook builds the checkout's tree again, in holding or at
+// the last look of an in-place removal, and refuses any difference from what
+// hk holds. Everything that would have refused the save is such a difference.
+func nodeWorktreeLeftoversLook(ctx context.Context, dir string, args nodeWorktreeRemoveArgs, first nodeWorktreeCleanliness) nodeWorktreeRemoveResult {
+	saved := first.leftovers
+	unsaved := func(reason string, paths []string) nodeWorktreeRemoveResult {
+		if ctx.Err() != nil {
+			reason = "save_failed"
+		}
+		return nodeLeftoversUnsaved(reason, saved.job, paths...)
+	}
 	if first.checkout == nil || !nodeSnapshotCheckoutMatches(first.checkout, dir) {
-		return found, nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}
+		return nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}
 	}
 	scratch, err := os.MkdirTemp("", "panewire-leftovers-held-*")
 	if err != nil {
-		return found, nodeLeftoversUnsavedWithJob("save_failed", first.leftoversJob)
+		return unsaved("save_failed", saved.changed)
 	}
 	defer os.RemoveAll(scratch)
-	tree, changed, err := nodeLeftoversBuildTree(ctx, first.checkout, dir, scratch, args.ExpectHead, false)
-	if err != nil {
-		if ctx.Err() != nil {
-			return found, nodeLeftoversUnsavedWithJob("save_failed", first.leftoversJob, first.changed...)
+	tree, changed, err := nodeLeftoversTree(ctx, first.checkout, dir, scratch, args.ExpectHead)
+	var refusal leftoversRefusal
+	switch {
+	case errors.As(err, &refusal):
+		return unsaved("changed_after_save", refusal.paths)
+	case err != nil:
+		return unsaved("save_failed", saved.changed)
+	case tree != saved.tree:
+		differing, err := nodeLeftoversDiffTreePaths(ctx, dir, saved.tree, tree)
+		if err != nil {
+			differing = changed
 		}
-		var refusal leftoversRefusal
-		if errors.As(err, &refusal) {
-			return found, nodeLeftoversUnsavedWithJob("changed_after_save", first.leftoversJob, refusal.paths...)
-		}
-		return found, nodeLeftoversUnsavedWithJob("changed_after_save", first.leftoversJob, first.changed...)
-	}
-	found.leftoversTree = tree
-	found.changed = changed
-	found.clean = true
-	return found, nodeWorktreeRemoveResult{}
-}
-
-func nodeCheckLeftoversSaved(ctx context.Context, dir string, current, first nodeWorktreeCleanliness) nodeWorktreeRemoveResult {
-	if ctx.Err() != nil {
-		return nodeLeftoversUnsavedWithJob("save_failed", first.leftoversJob, first.changed...)
-	}
-	if !nodeSnapshotCheckoutMatches(first.checkout, dir) {
-		return nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}
-	}
-	if current.leftoversTree != first.leftoversTree {
-		diffPaths, _ := nodeLeftoversDiffTreePaths(ctx, dir, first.leftoversTree, current.leftoversTree)
-		if len(diffPaths) == 0 {
-			diffPaths = current.changed
-		}
-		return nodeLeftoversUnsavedWithJob("changed_after_save", first.leftoversJob, diffPaths...)
+		return unsaved("changed_after_save", differing)
+	case ctx.Err() != nil:
+		return unsaved("save_failed", saved.changed)
 	}
 	return nodeWorktreeRemoveResult{}
 }

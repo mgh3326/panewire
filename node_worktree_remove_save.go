@@ -162,6 +162,15 @@ func nodeSnapshotCheckoutMatches(checkout *os.File, dir string) bool {
 	return err == nil && live.IsDir() && os.SameFile(pinned, live)
 }
 
+// nodePinnedScanContext exempts the node's own descriptor on checkout from a
+// process scan; a nil checkout exempts nothing.
+func nodePinnedScanContext(ctx context.Context, checkout *os.File) context.Context {
+	if checkout == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, nodeWorktreePinKey{}, strconv.Itoa(int(checkout.Fd())))
+}
+
 // Descend from the pinned checkout descriptor without following links in
 // any component. A FIFO substituted between the two stats cannot block us.
 func nodeReadLocalFile(root *os.File, name string, remaining int64) (nodeSavedFile, string) {
