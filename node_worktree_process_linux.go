@@ -162,9 +162,13 @@ func nodeReadProcWorktree(ctx context.Context, proc fs.FS, dir string, uid int, 
 	} else if err != nil {
 		failed = true
 	}
+	pin, _ := ctx.Value(nodeWorktreePinKey{}).(string)
 	for _, fd := range fds {
 		if ctx.Err() != nil {
 			return false, false
+		}
+		if pin != "" && fd.Name() == pin && dir == strconv.Itoa(os.Getpid()) {
+			continue
 		}
 		if readLink(path.Join(fdDir, fd.Name()), true) {
 			return true, true

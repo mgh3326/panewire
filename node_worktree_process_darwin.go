@@ -110,6 +110,7 @@ type nodeLsofProcessRead struct {
 // lsof terminates each field with a NUL and each process/file set with a
 // newline. The requested fields are PID, descriptor and optional name.
 func nodeParseWorktreeLsof(ctx context.Context, out string, ps, scanner int, tree string) (map[int]nodeLsofProcessRead, bool, bool) {
+	pin, _ := ctx.Value(nodeWorktreePinKey{}).(string)
 	reads := make(map[int]nodeLsofProcessRead)
 	pid := 0
 	inUse := false
@@ -141,6 +142,9 @@ func nodeParseWorktreeLsof(ctx context.Context, out string, ps, scanner int, tre
 				continue
 			}
 			fd := strings.TrimSpace(strings.TrimPrefix(field, "f"))
+			if pin != "" && fd == pin && pid == os.Getpid() {
+				continue
+			}
 			file := strings.TrimPrefix(name, "n")
 			absolute := strings.HasPrefix(file, "/")
 			read := reads[pid]

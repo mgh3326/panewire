@@ -103,6 +103,19 @@ func TestNodeWorktreeProcessProc(t *testing.T) {
 	}
 }
 
+func TestNodeWorktreeProcessProcCheckoutPin(t *testing.T) {
+	ctx := context.WithValue(t.Context(), nodeWorktreePinKey{}, "7")
+	source := nodeProcFixture{MapFS: fstest.MapFS{
+		"1/status": {Data: []byte("State:\tS (sleeping)\nUid:\t42\t42\t42\t42\nThreads:\t1\n")},
+		"1/cwd":    {Mode: fs.ModeSymlink, Data: []byte("/")},
+		"1/exe":    {Mode: fs.ModeSymlink, Data: []byte("/bin/cat")},
+		"1/fd/7":   {Mode: fs.ModeSymlink, Data: []byte("/tree")},
+	}}
+	if used, complete := nodeReadProcWorktree(ctx, source, "1", 42, "/tree"); !used || !complete {
+		t.Fatal("pin exempted another process with the same descriptor number")
+	}
+}
+
 func TestNodeWorktreeProcessLegacyKernelThread(t *testing.T) {
 	tree := t.TempDir()
 	proc := fstest.MapFS{

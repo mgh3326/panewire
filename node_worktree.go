@@ -2119,11 +2119,28 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 		}
 		// The index can hide tracked edits. Prove the tree before disclosing
 		// any local bytes and check it again in holding for later changes.
-		if _, refusal := nodeWorktreeRemovalLook(ctx, git, worktree.Path, args, true); refusal.Outcome != "" {
+		current, refusal := nodeWorktreeRemovalLook(ctx, git, worktree.Path, args, true)
+		if refusal.Outcome != "" {
 			return refusal, ""
 		}
+		if refusal := nodeWorktreeRemovalIgnored(ctx, git, worktree.Path, args.Regenerable); refusal.Outcome != "" {
+			return refusal, ""
+		}
+		// A pane scan can span a change to the checkout or Git's excludes.
+		// Never publish from an enumeration the fresh look no longer confirms.
+		if !slices.Equal(first.local, current.local) {
+			var changed []string
+			for _, name := range slices.Concat(first.local, current.local) {
+				_, before := slices.BinarySearch(first.local, name)
+				_, now := slices.BinarySearch(current.local, name)
+				if before != now {
+					changed = append(changed, name)
+				}
+			}
+			return nodeUnsaved("changed_after_save", changed...), ""
+		}
 		saveCtx, cancel := context.WithTimeout(ctx, client.snapshotSaveBudget())
-		first.saved, key, refusal = client.nodeSaveLocalFiles(saveCtx, checkout, *args.Snapshot, first.local)
+		first.saved, key, refusal = client.nodeSaveLocalFiles(saveCtx, checkout, *args.Snapshot, current.local)
 		cancel()
 		if refusal.Outcome != "" {
 			return refusal, ""

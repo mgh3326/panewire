@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -120,7 +121,11 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 		if args.UntouchedS == nil && args.Snapshot == nil {
 			return ""
 		}
-		return client.nodeWorktreeProcessRefusal(ctx, tree.Path)
+		scanCtx := ctx
+		if first.checkout != nil {
+			scanCtx = context.WithValue(ctx, nodeWorktreePinKey{}, strconv.Itoa(int(first.checkout.Fd())))
+		}
+		return client.nodeWorktreeProcessRefusal(scanCtx, tree.Path)
 	}
 	if submodules {
 		if outcome := processRefusal(); outcome != "" {

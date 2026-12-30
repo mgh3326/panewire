@@ -377,3 +377,45 @@ func TestWorktreeRemoveSnapshotInvalidPathReply(t *testing.T) {
 		t.Fatal("hub lost distinct paths in refusal")
 	}
 }
+
+func TestWorktreeRemoveSnapshotPaneScanChanges(t *testing.T) {
+	for _, tc := range []string{"new credential", "newly excluded", "new ignored"} {
+		t.Run(tc, func(t *testing.T) {
+			f := newSnapshotRemoval(t)
+			h := fakeSnapshotHK(t, f, "refused")
+			writeWorktreeFile(t, f.dir, "note", "local")
+			excludes := filepath.Join(f.root, "ignore")
+			writeWorktreeFile(t, f.root, "ignore", "*.ignored\n")
+			nodeGit(t, f.dir, "config", "core.excludesFile", excludes)
+			changed := false
+			f.client.nodeHerdr = func(ctx context.Context, argv ...string) ([]byte, error) {
+				if !changed && slices.Contains(argv, "pane") && slices.Contains(argv, "list") {
+					changed = true
+					switch tc {
+					case "new credential":
+						writeWorktreeFile(t, f.dir, ".env", "fixture")
+					case "newly excluded":
+						writeWorktreeFile(t, f.root, "ignore", "note\n")
+						writeWorktreeFile(t, f.dir, "note", "replacement")
+					case "new ignored":
+						writeWorktreeFile(t, f.dir, "late.ignored", "local")
+					}
+				}
+				return f.herdr.run(ctx, argv...)
+			}
+			if tc == "new credential" {
+				got := f.check(t, nodeRemoveUntrackedUnsaved, ".env")
+				if got["reason"] != "changed_after_save" {
+					t.Fatal(got)
+				}
+			} else {
+				f.check(t, nodeRemoveIgnoredFiles)
+			}
+			h.Lock()
+			defer h.Unlock()
+			if !changed || h.requests != 0 {
+				t.Fatalf("pane change=%t hk requests=%d", changed, h.requests)
+			}
+		})
+	}
+}

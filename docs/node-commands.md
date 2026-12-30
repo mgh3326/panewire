@@ -1778,7 +1778,9 @@ governs ignored files.
    and pane checks must pass before the node saves any non-ignored untracked
    files and intent-to-add entries. When there are files to save, it first
    rebuilds the tracked tree as in step 3 to catch edits hidden by the index.
-   It then saves the files and repeats the process scan just before the move.
+   It checks ignored files again and refuses a change in the local-only path
+   set before uploading. The process scan just before the move excludes only
+   the node's own open descriptor pinning this checkout.
 3. In holding, the node rebuilds the tracked tree with the hand-over's temporary
    index and compares paths with renames off, catching even assume-unchanged
    edits. An older staged version whose worktree contents match the snapshot
