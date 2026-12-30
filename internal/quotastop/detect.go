@@ -65,7 +65,11 @@ func Detect(screen, agent, herdrRule string, evidence DevinSessionEvidence, now 
 	if pool == "" {
 		return Stop{}, "", false
 	}
-	return Stop{Pool: pool}, BasisHerdr, true
+	stop = Stop{Pool: pool}
+	if pool == "agy" {
+		stop.Window = "7d"
+	}
+	return stop, BasisHerdr, true
 }
 
 // poolForAgent maps herdr's agent kind to the pool the classifier would name.
@@ -77,6 +81,8 @@ func poolForAgent(agent string) string {
 		return "claude"
 	case "devin":
 		return "devin-free"
+	case "agy":
+		return "agy"
 	}
 	return ""
 }
