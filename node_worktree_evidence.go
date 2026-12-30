@@ -61,6 +61,9 @@ type nodeWorktreeEvidence struct {
 	// Nil preserves an older node's missing field through the hub decoder.
 	ProcessInUse *bool  `json:"process_in_use,omitempty"`
 	Error        string `json:"error"`
+	// Job is the job of the node's ledger that last worked here, left out when
+	// unknown.
+	Job string `json:"job,omitempty"`
 }
 
 // nodeWorktreeEvidenceArgFields holds the evidence object to exactly one
@@ -74,7 +77,8 @@ func nodeWorktreeEvidenceArgFields(raw json.RawMessage) bool {
 func validNodeWorktreeInspectResult(result nodeWorktreeInspectResult) bool {
 	evidence := result.Evidence
 	return evidence == nil || result.Worktree != nil && result.Check != "mismatch" &&
-		evidence.Ignored != nil && nodeWorktreeEvidenceCodes[evidence.Error]
+		evidence.Ignored != nil && nodeWorktreeEvidenceCodes[evidence.Error] &&
+		(evidence.Job == "" || validNodeJobName(evidence.Job))
 }
 
 // errNodeGitIncomplete is a git that succeeded without reading everything.

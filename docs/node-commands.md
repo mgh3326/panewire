@@ -1302,6 +1302,7 @@ worktree.** The other fields then hold only what could be read.
 | `upstream` | the branch's configured upstream as a full `refs/remotes/...` name, else `""` (detached, none, or not a remote ref) |
 | `upstream_head` | the commit that upstream ref points to locally, else `""` |
 | `touched_at` | unix seconds: the newest of the mtimes of the worktree gitdir's `index` and `HEAD` and of the worktree root directory, and the time git wrote in the last entry of `logs/HEAD` (not that file's mtime: `git gc` rewrites it). An empty `logs/HEAD` gives no time and the other three decide. 0 when one of the four cannot be read; for `logs/HEAD` that is a missing file, one that is not a regular file, or a last entry that does not end with a newline, is not in git's form or does not fit in the file's last 64 KiB |
+| `job` | the newest job in the node's own ledger whose `job.spawned` `cwd` is this checkout; left out when there is none or the ledger cannot be read. It is not one of the git reads, so `error` says nothing about it. A hub from before this field refuses an evidence result that carries it, so update the hub before the nodes. |
 | `process_in_use` | boolean included in every evidence object from updated nodes. True when a process with the node's effective UID has its working directory, executable or an open file at or below the resolved worktree path. |
 | `error` | `""` or one fixed code naming the first read that failed |
 
@@ -1841,8 +1842,9 @@ count and document key.
 In branch mode the caller can supply `leftovers: {task, pull}` to save a merged
 checkout's uncommitted edits and new files on hk, prove they restore the same
 tree, and only then remove the checkout. Both fields are required positive
-integers and the object accepts no other: `task` is where the attachment and
-document are saved, `pull` is the merged PR, for the record. It may not be sent
+integers: `task` is where the attachment and document are saved, `pull` is the
+merged PR, for the record and for the restore. The object accepts one more
+field, [`keep_commits`](#keep_commits), and no other. It may not be sent
 with `detached: true`, `snapshot`, `expendable` or `disposable` (also as empty
 lists): each combination answers `invalid_args` on hub and node. An older node
 answers `invalid_args`.
@@ -1851,8 +1853,8 @@ Order on the node:
 
 1. All guards of a branch-mode removal stay: work root, registration, lock,
    `HEAD = expect_head`, `git fetch --prune origin` and the merged or pushed
-   check, ignored files against `regenerable`, and live panes. A commit not on
-   GitHub keeps the folder. Panes are read again just before the move, because
+   check, ignored files against `regenerable`, and live panes. Without
+   `keep_commits` a commit not on GitHub keeps the folder. Panes are read again just before the move, because
    a save takes long enough for one to open.
 2. The node scans for processes as for `snapshot`, before the save and again
    just before the move. Only its own open descriptor on this checkout is
@@ -1928,8 +1930,8 @@ Answers:
   `untracked-unsaved`) and `files_total`; `files` is empty when no path can be
   named. Reasons are `unmerged`, `submodule`, `filtered`, `staged_differs`,
   `credential_name`, `not_regular`, `unreadable`, `too_large`,
-  `secret_like_content`, `save_failed`, `patch_mismatch` and
-  `changed_after_save`.
+  `secret_like_content`, `save_failed`, `patch_mismatch`,
+  `changed_after_save` and, with `keep_commits`, `commits_unsaved`.
 - Both answers and the document carry `job` when known: the newest job in the
   node's own ledger whose `job.spawned` `cwd` is this checkout and that started
   before the request. It is left out when there is none or the ledger cannot be
@@ -1941,7 +1943,8 @@ Answers:
 
 The document is JSON with `v` (1), `task`, `pull`, `commit` (`HEAD`), `branch`,
 `tree`, `patch` (left out for a clean folder), `changed` (every path, not
-bounded) and `job`.
+bounded), `job`, and `kept_ref` and `kept_commits` when `keep_commits` gave the
+commits a name.
 
 To restore it, save this as a script, replace `<leftovers_document>` with the
 key from the answer, and run it with `sh` in a fresh clone. It needs
@@ -1957,7 +1960,9 @@ handoffkeep doc get "$document" | jq -r .body >"$download/document.json"
 field() { jq -r "$1" "$download/document.json"; }
 commit=$(field .commit)
 # A merged branch may be deleted; the pull request still holds the commit.
-git cat-file -e "$commit^{commit}" 2>/dev/null || git fetch origin "refs/pull/$(field .pull)/head"
+# Commits that were not on GitHub are under kept_ref instead.
+git cat-file -e "$commit^{commit}" 2>/dev/null ||
+  git fetch origin "$(field '.kept_ref // "refs/pull/\(.pull)/head"')"
 git cat-file -e "$commit^{commit}"
 git checkout --detach "$commit"
 if [ "$(field 'has("patch")')" = true ]; then
@@ -1972,6 +1977,58 @@ rm -rf "$download"
 
 `--index` records the patch's own bytes, so line-ending settings cannot change
 the result.
+
+##### `keep_commits`
+
+`leftovers: {task, pull, keep_commits: {job}}` lets a checkout go although its
+HEAD holds commits that are not on GitHub: they first get a name of their own
+there, `refs/panewire/kept/<job>/<HEAD commit>`. It is for the folder of a job
+whose work another job finished and merged; the caller judges that, the node
+does not. `job` is a job name that also makes a ref name (the rule of the
+`snapshot` ref), and the object accepts no other field; anything else is
+`invalid_args` on hub and node. An older node or hub refuses the field as
+`invalid_args`. Without the field nothing changes. The ref is no branch, and
+nothing in panewire reads or releases it.
+
+The merged-or-pushed check of step 1 is replaced: origin itself is asked, with
+`ls-remote`, and no local ref can answer for it. A commit is on GitHub when a
+branch, a tag or `refs/pull/<pull>/head` of origin reaches it, which is what the
+documented restore fetches. `refs/panewire/` does not count: a clone does not
+fetch it, and hand-over refs are swept. When every commit of HEAD is on GitHub,
+no ref is made and the answer and document are those of `leftovers` alone.
+Otherwise, after every check of steps 1 to 4 that keeps the folder without
+sending anything, in this order:
+
+1. Each commit not on GitHub is checked against each of its parents. A path it
+   adds or changes with a credential name is `credential_name`, and one that
+   becomes a Git LFS pointer is `filtered`: the push runs no hook, so it sends
+   no LFS object. A file added in one commit and deleted in a later one counts.
+   A commit that holds a NUL byte is `save_failed`: git shows its message only
+   up to there, and a push sends all of it.
+2. The node saves those commits as one `text/plain` attachment on
+   `task:<task>`: each commit's headers and message, and its diff against each
+   parent with full binary patches. It starts with the same constant text as
+   the patch, writes files that only an attribute or a setting makes binary as
+   text, and over 48 MiB is `too_large`. hk refuses secret-like content, which
+   is `secret_like_content`; then nothing is pushed.
+3. The node pushes `<HEAD>:refs/panewire/kept/<job>/<HEAD>` alone, with hooks,
+   tags, submodule recursion and force off, and goes on only when `ls-remote`
+   then names exactly HEAD. The same name with the same commit counts as done,
+   so a repeated request makes no second ref. A name that holds another commit
+   is never written over.
+4. The leftovers are saved, proven and compared as above, and the checkout goes.
+
+A remote that cannot be asked, a failed push, a read-back that names something
+else and a name that holds another commit are `commits_unsaved`. These and the
+refusals of steps 1 and 2 name paths of the commits or none. All of this counts
+against the 90 seconds, at whose end the answer is `save_failed`; the commits'
+upload has 40 seconds of its own.
+
+`removed` carries `kept_ref` and `kept_commits`, the number of commits that were
+not on GitHub. `leftovers-unsaved` carries both when this request made or found
+the ref; the ref stays, and the next request finds it. A refusal that came
+before origin was asked names none. The local branch is not merged, so
+`git branch -d` leaves it in the main clone.
 
 #### `untouched_s`
 
@@ -2016,7 +2073,7 @@ running a git op on the clone, then delete the lock file.
 | `snapshot-unavailable` | Origin or the snapshot's relationship to HEAD could not be verified. |
 | `snapshot-mismatch` | Tracked content differs, or the snapshot builder refused the checkout. |
 | `untracked-unsaved` | Local-only files could not be saved or changed after saving. See `reason`, `files` and `files_total` under snapshot. |
-| `leftovers-unsaved` | Uncommitted edits or new files could not be saved, proven, or kept unchanged until removal. See `reason`, `files` and `files_total` under leftovers. |
+| `leftovers-unsaved` | Uncommitted edits or new files could not be saved, proven, or kept unchanged until removal, or with `keep_commits` the commits could not be kept on GitHub. See `reason`, `files` and `files_total` under leftovers. |
 | `ignored-files` | Ignored files not in `regenerable`; `files` names them. |
 | `unmerged-or-unpushed` | The branch is neither merged into `origin/<base>` nor fully pushed. |
 | `pane-in-use` | A pane (agent or shell) still sits inside the worktree. |

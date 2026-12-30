@@ -160,6 +160,8 @@ type nodeWorktreeRemoveResult struct {
 	LeftoversDocument string              `json:"leftovers_document,omitempty"`
 	Patch             *nodeLeftoversPatch `json:"patch,omitempty"`
 	Job               string              `json:"job,omitempty"`
+	KeptRef           string              `json:"kept_ref,omitempty"`
+	KeptCommits       int                 `json:"kept_commits,omitempty"`
 	// Changed and changed_total answer only a request with expendable or
 	// leftovers; an empty changed list is still sent.
 	FilesTotal   *int     `json:"files_total,omitempty"`
@@ -1978,6 +1980,7 @@ func nodeDiscardPreparedWorktree(git relayCommandRunner, clone, dir string) {
 func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktreeRemoveArgs) (answer any, code string) {
 	startedAt := client.nowUTC()
 	var leftoversJob string
+	var leftoversKept nodeKeptCommits
 	var leftoversCtx context.Context
 	if leftovers := args.Leftovers; leftovers != nil {
 		var cancel context.CancelFunc
@@ -1997,7 +2000,15 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 					answer = result
 				}
 			}
-			leftovers.log(result, code, leftoversJob)
+			if ref, commits := leftoversKept.answer(); ref != "" && result.Outcome == nodeRemoveLeftoversUnsaved {
+				result.KeptRef, result.KeptCommits = ref, commits
+				// The two fields take room the file list may have filled.
+				files := result.Files
+				result.Files = nil
+				result.Files = nodeBoundRemovePaths(result, files)
+				answer = result
+			}
+			leftovers.log(result, code, leftoversJob, leftoversKept)
 		}()
 	}
 	if snapshot := args.Snapshot; snapshot != nil {
@@ -2124,14 +2135,20 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 	} else {
 		first.checkout = checkout
 	}
+	// With keep_commits, origin itself is asked what GitHub does not have, just
+	// before the save, and no local ref can answer for it.
+	keepCommits := args.Leftovers != nil && args.Leftovers.KeepCommits != nil
 	if !args.Detached && args.Snapshot == nil {
 		// origin/* refs are a cache: refresh them before they prove "merged" or
 		// "pushed", and fail closed when the remote cannot be read.
 		if _, err := git(ctx, "-C", main, "fetch", "--prune", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+			if keepCommits {
+				return nodeLeftoversUnsaved("commits_unsaved", leftoversJob), ""
+			}
 			// Inconclusive, not a proven "unmerged": nothing is removed either way.
 			return nodeWorktreeRemoveResult{Outcome: nodeOutcomeGitFailed}, ""
 		}
-		if !nodeBranchReleased(ctx, git, main, entry.Branch, args.Base) {
+		if !keepCommits && !nodeBranchReleased(ctx, git, main, entry.Branch, args.Base) {
 			return nodeWorktreeRemoveResult{Outcome: nodeRemoveUnmerged}, ""
 		}
 	}
@@ -2157,7 +2174,7 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 		if !nodeSnapshotCheckoutMatches(checkout, worktree.Path) {
 			return nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}, ""
 		}
-		first.leftovers, refusal = client.nodeSaveLeftovers(ctx, checkout, worktree.Path, entry.Branch, worktree.Head, leftoversJob, *args.Leftovers)
+		first.leftovers, refusal = client.nodeSaveLeftovers(ctx, checkout, worktree.Path, entry.Branch, worktree.Head, leftoversJob, *args.Leftovers, &leftoversKept)
 		if refusal.Outcome != "" {
 			return refusal, ""
 		}
@@ -2206,6 +2223,7 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 		result.LeftoversDocument = first.leftovers.document
 		result.Patch = first.leftovers.patch
 		result.Job = leftoversJob
+		result.KeptRef, result.KeptCommits = leftoversKept.answer()
 		nodeReportChanged(&result, first.leftovers.changed)
 	}
 	return result, ""

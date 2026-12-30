@@ -515,10 +515,21 @@ func nodeWorktreeRemoveFields(raw json.RawMessage) bool {
 	if snapshot, ok := fields["snapshot"]; ok && !nodeCommandHasFields(snapshot, []string{"commit", "ref", "job", "task"}) {
 		return false
 	}
-	if leftovers, ok := fields["leftovers"]; ok && !nodeCommandHasFields(leftovers, []string{"task", "pull"}) {
+	if leftovers, ok := fields["leftovers"]; ok && !nodeWorktreeRemoveLeftoversFields(leftovers) {
 		return false
 	}
 	return true
+}
+
+// nodeWorktreeRemoveLeftoversFields holds leftovers to task and pull, and
+// optionally keep_commits with exactly its job.
+func nodeWorktreeRemoveLeftoversFields(raw json.RawMessage) bool {
+	if nodeCommandHasFields(raw, []string{"task", "pull"}) {
+		return true
+	}
+	var fields map[string]json.RawMessage
+	return nodeCommandHasFields(raw, []string{"task", "pull", "keep_commits"}) &&
+		json.Unmarshal(raw, &fields) == nil && nodeCommandHasFields(fields["keep_commits"], []string{"job"})
 }
 
 func nodeWorktreeInspectFields(raw json.RawMessage) bool {
@@ -1315,6 +1326,7 @@ func (client *HubClient) runNodeCommand(ctx context.Context, op string, raw json
 		}
 		if args.Evidence != nil && result.Worktree != nil {
 			result.Evidence = nodeReadWorktreeEvidence(ctx, git, result.Worktree, args.Evidence.Base, client.nodeWorktreeProcessScan)
+			result.Evidence.Job = nodeLeftoversJob(client.jobsInboxRoot, result.Worktree.Path, client.nowUTC())
 			nodeBoundWorktreeEvidence(result)
 		}
 		return result, ""
