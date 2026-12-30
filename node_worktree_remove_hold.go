@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -101,6 +102,9 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 			if refusal := nodeWorktreeRemovalIgnored(ctx, git, tree.Path, args.Regenerable); refusal.Outcome != "" {
 				return refusal
 			}
+			if refusal := nodeCheckSaved(tree.Path, current.local, first); refusal.Outcome != "" {
+				return refusal
+			}
 			if len(current.expended) > 0 || !nodeEvidenceIndexComparable(ctx, git, tree.Path) {
 				return nodeWorktreeDirtyResult(args, current.expended)
 			}
@@ -117,7 +121,11 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 		if args.UntouchedS == nil && args.Snapshot == nil {
 			return ""
 		}
-		return client.nodeWorktreeProcessRefusal(ctx, tree.Path)
+		scanCtx := ctx
+		if first.checkout != nil {
+			scanCtx = context.WithValue(ctx, nodeWorktreePinKey{}, strconv.Itoa(int(first.checkout.Fd())))
+		}
+		return client.nodeWorktreeProcessRefusal(scanCtx, tree.Path)
 	}
 	if submodules {
 		if outcome := processRefusal(); outcome != "" {
@@ -188,6 +196,9 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 		}
 	}
 	held, refusal := nodeWorktreeCheckHeld(finishCtx, statusGit, holdDir, checking, heldPath, admin.Name(), args)
+	if refusal.Outcome == "" && args.Snapshot != nil {
+		refusal = nodeCheckSaved(heldPath, held.local, first)
+	}
 	if refusal.Outcome == "" {
 		// Approve while the registration is still intact, so a failed write
 		// can be undone. The sweep deletes only the final name, which does not

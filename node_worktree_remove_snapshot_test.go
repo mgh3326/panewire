@@ -298,11 +298,14 @@ func TestWorktreeRemoveSnapshotLocalOnly(t *testing.T) {
 	for _, name := range []string{"note", "sub/note", "intent"} {
 		t.Run(name, func(t *testing.T) {
 			f := newSnapshotRemoval(t)
+			fakeSnapshotHK(t, f, "refused")
 			writeWorktreeFile(t, f.dir, name, "local")
 			if name == "intent" {
 				nodeGit(t, f.dir, "add", "-N", name)
 			}
-			f.check(t, nodeRemoveUntrackedUnsaved, name)
+			if got := f.check(t, nodeRemoveUntrackedUnsaved, name); got["reason"] != "save_failed" {
+				t.Fatal(got)
+			}
 			if body, err := os.ReadFile(filepath.Join(f.dir, name)); err != nil || string(body) != "local" {
 				t.Fatalf("local file lost: %q %v", body, err)
 			}

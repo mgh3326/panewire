@@ -37,6 +37,10 @@ func (s nodeRemoveSnapshot) log(result nodeWorktreeRemoveResult, code string) {
 	}
 	attrs := []any{"job", s.Job, "task", s.Task, "commit", s.Commit, "outcome", outcome}
 	switch {
+	case result.Reason != "":
+		attrs = append(attrs, "reason", result.Reason)
+	case result.SavedTotal > 0:
+		attrs = append(attrs, "saved_total", result.SavedTotal, "saved_document", result.SavedDocument)
 	case result.reason != "":
 		attrs = append(attrs, "reason", result.reason)
 	case result.FilesTotal != nil:
@@ -166,9 +170,8 @@ func nodeWorktreeSnapshotLook(ctx context.Context, git relayCommandRunner, dir, 
 			found.expended = append(found.expended, change.path)
 		}
 	}
-	if len(unsaved) > 0 {
-		return found, nodeSnapshotFiles(nodeRemoveUntrackedUnsaved, unsaved)
-	}
+	slices.Sort(unsaved)
+	found.local = slices.Compact(unsaved)
 	slices.Sort(found.expended)
 	found.expended = slices.Compact(found.expended)
 	found.clean = true

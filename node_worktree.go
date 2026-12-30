@@ -145,13 +145,17 @@ type nodeWorktreePrepareResult struct {
 }
 
 type nodeWorktreeRemoveResult struct {
-	Outcome     string        `json:"outcome"`
-	Worktree    *nodeWorktree `json:"worktree"`
-	Files       []string      `json:"files,omitempty"`
-	Disposable  []string      `json:"disposable,omitempty"`
-	RetryAfterS int           `json:"retry_after_s,omitempty"`
-	Snapshot    string        `json:"snapshot,omitempty"`
-	reason      string
+	Outcome       string        `json:"outcome"`
+	Worktree      *nodeWorktree `json:"worktree"`
+	Files         []string      `json:"files,omitempty"`
+	Disposable    []string      `json:"disposable,omitempty"`
+	RetryAfterS   int           `json:"retry_after_s,omitempty"`
+	Snapshot      string        `json:"snapshot,omitempty"`
+	reason        string
+	Reason        string          `json:"reason,omitempty"`
+	Saved         []nodeSavedPath `json:"saved,omitempty"`
+	SavedTotal    int             `json:"saved_total,omitempty"`
+	SavedDocument string          `json:"saved_document,omitempty"`
 	// Changed and changed_total answer only a request with expendable; an empty
 	// changed list is still sent.
 	FilesTotal   *int     `json:"files_total,omitempty"`
@@ -2067,7 +2071,19 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 			return nodeWorktreeRemoveResult{Outcome: nodeRemoveSnapshotUnavailable}, ""
 		}
 	}
+	var checkout *os.File
+	if args.Snapshot != nil {
+		checkout, err = pinNodeSnapshotCheckout(workRoot, worktree.Path)
+		if err != nil {
+			return nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}, ""
+		}
+		defer checkout.Close()
+		if !nodeSnapshotCheckoutMatches(checkout, worktree.Path) {
+			return nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}, ""
+		}
+	}
 	first, refusal := nodeWorktreeRemovalLook(ctx, git, worktree.Path, args, false)
+	first.checkout = checkout
 	if refusal.Outcome != "" {
 		return refusal, ""
 	}
@@ -2096,9 +2112,46 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 	if inUse {
 		return nodeWorktreeRemoveResult{Outcome: nodeRemovePaneInUse}, ""
 	}
+	var key string
+	if len(first.local) > 0 {
+		if !nodeSnapshotCheckoutMatches(checkout, worktree.Path) {
+			return nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}, ""
+		}
+		// The index can hide tracked edits. Prove the tree before disclosing
+		// any local bytes and check it again in holding for later changes.
+		current, refusal := nodeWorktreeRemovalLook(ctx, git, worktree.Path, args, true)
+		if refusal.Outcome != "" {
+			return refusal, ""
+		}
+		if refusal := nodeWorktreeRemovalIgnored(ctx, git, worktree.Path, args.Regenerable); refusal.Outcome != "" {
+			return refusal, ""
+		}
+		// A pane scan can span a change to the checkout or Git's excludes.
+		// Never publish from an enumeration the fresh look no longer confirms.
+		if !slices.Equal(first.local, current.local) {
+			var changed []string
+			for _, name := range slices.Concat(first.local, current.local) {
+				_, before := slices.BinarySearch(first.local, name)
+				_, now := slices.BinarySearch(current.local, name)
+				if before != now {
+					changed = append(changed, name)
+				}
+			}
+			return nodeUnsaved("changed_after_save", changed...), ""
+		}
+		saveCtx, cancel := context.WithTimeout(ctx, client.snapshotSaveBudget())
+		first.saved, key, refusal = client.nodeSaveLocalFiles(saveCtx, checkout, *args.Snapshot, current.local)
+		cancel()
+		if refusal.Outcome != "" {
+			return refusal, ""
+		}
+	}
 	result := client.nodeWorktreeRemoveGuarded(ctx, git, workRoot, worktree, entry.Branch, args, first)
 	if args.Snapshot != nil && result.Outcome == nodeRemoveRemoved {
 		result.Snapshot = args.Snapshot.Commit
+		if len(first.saved) > 0 {
+			result.reportSaved(first.saved, key)
+		}
 	}
 	return result, ""
 }

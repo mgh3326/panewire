@@ -816,7 +816,7 @@ func canonicalNodeCommandResult(op string, raw json.RawMessage) (json.RawMessage
 		target = result
 	case nodeCommandWorktreeRemove:
 		var result nodeWorktreeRemoveResult
-		if !decodeNodeCommandStrict(raw, &result) || !validNodeWorktreeRemovePaths(result) ||
+		if !decodeNodeCommandStrict(raw, &result) || !validNodeWorktreeRemovePaths(result) || !validNodeSnapshotSave(result) ||
 			result.Snapshot != "" && (result.Outcome != nodeRemoveRemoved || result.Changed != nil || !nodeShaPattern.MatchString(result.Snapshot)) {
 			break
 		}

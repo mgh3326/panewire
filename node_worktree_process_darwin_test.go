@@ -3,7 +3,9 @@ package panewire
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -75,6 +77,27 @@ func TestNodeWorktreeProcessLsof(t *testing.T) {
 			})
 			if use != tc.use || code != tc.code {
 				t.Fatalf("got (%t, %q), want (%t, %q)", use, code, tc.use, tc.code)
+			}
+		})
+	}
+}
+
+func TestNodeWorktreeProcessLsofCheckoutPin(t *testing.T) {
+	ctx := context.WithValue(t.Context(), nodeWorktreePinKey{}, "7")
+	own := "p" + strconv.Itoa(os.Getpid()) + "\x00\nfcwd\x00n/elsewhere\x00\nf7\x00n/tree\x00\n"
+	for _, tc := range []struct {
+		name, extra string
+		want        bool
+	}{
+		{"pin alone", "", false},
+		{"another file", "f8\x00n/tree/note\x00\n", true},
+		{"other process", "p1\x00\nf7\x00n/tree\x00\n", true},
+		{"working directory", "fcwd\x00n/tree\x00\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, used, ok := nodeParseWorktreeLsof(ctx, own+tc.extra, 10, 11, "/tree")
+			if !ok || used != tc.want {
+				t.Fatalf("used=%v parsed=%v", used, ok)
 			}
 		})
 	}

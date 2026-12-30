@@ -1774,23 +1774,67 @@ governs ignored files.
    the checkout's HEAD. Any failed proof answers `snapshot-unavailable`. This
    proves HEAD was pushed and replaces the base fetch and branch release test.
 2. A first diff against the commit checks tracked paths before the move.
-   Any tracked difference answers `snapshot-mismatch`. All non-ignored
-   untracked files and intent-to-add entries answer `untracked-unsaved`. Unsaved files keep the checkout
-   for now. Tracked differences take precedence. The usual ignored-file and
-   pane checks follow, then the process scan runs again just before the move.
+   A tracked difference answers `snapshot-mismatch` first. The usual ignored-file
+   and pane checks must pass before the node saves any non-ignored untracked
+   files and intent-to-add entries. When there are files to save, it first
+   rebuilds the tracked tree as in step 3 to catch edits hidden by the index.
+   It checks ignored files again and refuses a change in the local-only path
+   set before uploading. The process scan just before the move excludes only
+   the node's own open descriptor pinning this checkout.
 3. In holding, the node rebuilds the tracked tree with the hand-over's temporary
    index and compares paths with renames off, catching even assume-unchanged
    edits. An older staged version whose worktree contents match the snapshot
    is acceptable because the snapshot captured only worktree contents.
-   The node checks local-only and ignored files again. These checks decide
-   removal and a refusal restores the checkout. In-place removal still answers
-   `dirty` for changed tracked files, with their paths in `files` and the
-   count in `files_total`.
+   The node checks ignored files again and compares the local-only paths,
+   bytes and permission bits with the save. A refusal restores the checkout.
+   In-place removal repeats the comparison at its last look and still answers
+   `dirty` for tracked changes, with their paths in `files` and the count in
+   `files_total`.
+
+The node checks the whole set before uploading. It takes at most 64 regular
+files and 16 MiB in total, opening them relative to the checkout without
+following symlinks. It accepts text (sniffed as text with no NUL in the first
+8 KiB), PNG, JPEG, GIF, WebP, PDF, WAV and MP3. Names ending in `.dump`, `.sql`,
+`.tar`, `.tgz`, `.zip` or `.gz` are refused. The case-insensitive credential
+base names are `.env`, `.env.*`, `*.env`, `.netrc`, `.npmrc`, `.pypirc`,
+`*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `id_rsa*`,
+`id_ed25519*`, `id_ecdsa*`, `credentials`, `credentials.*`, `auth.json`,
+`token`, `token.*`, `*.token`, `secrets`, `secrets.*`.
+
+Within 20 seconds the node uploads the exact bytes of each nonempty file to
+`task:<task>` under its base name, using `text/plain` for text and the sniffed
+type otherwise. It reads each attachment back and checks its SHA-256. It then
+writes a version 1 evidence document and checks the stored body digest.
+The key is `handover-untracked/<job>/sha256/<body-sha256>`. A retry with the same
+inputs reuses the attachments and key.
+
+On `removed`, `snapshot` is the commit string and the node omits `changed` and
+`changed_total`. Only a removal with saved files includes `saved_document` (the
+key), `saved_total` (the full count) and `saved`, sorted by path, with `path`,
+`sha256` and `attachment` for each entry. The same 200-entry and 28 KiB reply
+bounds as `changed` apply. Run `handoffkeep doc get <saved_document>` and read
+the JSON in its body. It gives `v`, `job`, `task`, `commit` and the complete
+sorted `files` list, including byte size (`size`) and numeric permissions
+(`mode`). For each relative path create its parent directories and run
+`handoffkeep attach get <attachment> -o <path>`. An empty attachment string
+means create an empty file. Check the SHA-256 and restore the permission bits.
+
+`untracked-unsaved` keeps the checkout. Its `reason` is one of the following.
+
+- `not_regular` (including links and nested repositories), `unreadable`,
+  `too_many`, `too_large`, `credential_name` or `type_not_accepted` fails
+  preflight and sends nothing.
+- `secret_like_content` means hk refused a secret. `save_failed` covers every
+  other hk error, a digest mismatch or an expired save budget.
+- `changed_after_save` names added, missing or altered local-only files.
 
 Both file refusals use the sorted `files` and `files_total` bounds of `dirty`.
+In `untracked-unsaved`, paths containing invalid UTF-8 or beginning with a
+double quote use Go string quoting so distinct byte names stay distinct.
+A replaced checkout directory answers `worktree-changed` before upload.
 A refused tree build answers `snapshot-mismatch` with the reason in the node
-log and no file list. On `removed`, `snapshot` is the commit string and the
-node omits `changed` and `changed_total`.
+log and no file list. The INFO log records the refusal reason or the saved
+count and document key.
 
 #### `untouched_s`
 
@@ -1834,7 +1878,7 @@ running a git op on the clone, then delete the lock file.
 | `dirty` | Uncommitted or untracked files. With `expendable`, `files` and `files_total` name the ones it does not cover. |
 | `snapshot-unavailable` | Origin or the snapshot's relationship to HEAD could not be verified. |
 | `snapshot-mismatch` | Tracked content differs, or the snapshot builder refused the checkout. |
-| `untracked-unsaved` | Local-only files would be lost. |
+| `untracked-unsaved` | Local-only files could not be saved or changed after saving. See `reason`, `files` and `files_total` under snapshot. |
 | `ignored-files` | Ignored files not in `regenerable`; `files` names them. |
 | `unmerged-or-unpushed` | The branch is neither merged into `origin/<base>` nor fully pushed. |
 | `pane-in-use` | A pane (agent or shell) still sits inside the worktree. |

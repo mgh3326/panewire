@@ -198,3 +198,36 @@ func checkNodeProcessEvidence(t *testing.T, evidence *nodeWorktreeEvidence, inUs
 		t.Fatalf("evidence=%+v, want process_in_use=%t error=%q", evidence, inUse, code)
 	}
 }
+
+func TestWorktreeRemoveSnapshotOwnDescriptors(t *testing.T) {
+	for _, tc := range []string{"clean", "saved", "another descriptor"} {
+		t.Run(tc, func(t *testing.T) {
+			f := newSnapshotRemoval(t)
+			if tc != "clean" {
+				fakeSnapshotHK(t, f, "")
+				writeWorktreeFile(t, f.dir, "note", "local")
+			}
+			scan := nodeWorktreeChildScanner(os.Getpid())
+			scans := 0
+			f.client.nodeWorktreeProcessScan = func(ctx context.Context, tree string) (bool, bool) {
+				scans++
+				if scans == 2 && tc == "another descriptor" {
+					other, err := os.Open(tree)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer other.Close()
+				}
+				return scan(ctx, tree)
+			}
+			want := nodeRemoveRemoved
+			if tc == "another descriptor" {
+				want = nodeRemoveProcessInUse
+			}
+			f.check(t, want)
+			if scans != 2 {
+				t.Fatalf("got %d process scans, want 2", scans)
+			}
+		})
+	}
+}

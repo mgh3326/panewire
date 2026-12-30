@@ -6,6 +6,11 @@ import (
 	"strings"
 )
 
+// nodeWorktreePinKey names the open checkout descriptor held for the
+// snapshot recheck. Only that descriptor of this process is exempt during
+// the final scan. Every other descriptor and the node's cwd still count.
+type nodeWorktreePinKey struct{}
+
 // nodeWorktreeProcessScanner returns whether a process was seen using the
 // worktree and whether the scan could otherwise rule out use.
 type nodeWorktreeProcessScanner func(context.Context, string) (inUse, complete bool)
