@@ -1045,15 +1045,19 @@ func (a *App) confirmBrief(ctx context.Context, kind, pane, brief, initial strin
 	settled := false
 	lateReturned := false
 	useWait := kind != "cmd"
-	// A session seen during submission can disappear from later lists.
-	// Its disappearance cannot re-establish a sessionless startup pane.
-	sessionSeen := false
+	// Work or a session seen by one poll, from agent wait or agent list, can be
+	// gone from the next. Its absence cannot re-establish a pane that never
+	// started.
+	startupEvidence := false
+	observe := func(row Agent) {
+		startupEvidence = startupEvidence || row.Status == "working" || row.SessionID() != ""
+	}
 	pollStatus := func() (string, error) {
 		row, err := a.paneAgent(ctx, pane)
-		sessionSeen = sessionSeen || row.SessionID() != ""
+		observe(row)
 		return row.Status, err
 	}
-	checkStartup := func(screen, status string) error {
+	checkStartup := func(screen string) error {
 		if kind != "codex" {
 			return nil
 		}
@@ -1062,7 +1066,7 @@ func (a *App) confirmBrief(ctx context.Context, kind, pane, brief, initial strin
 			return nil
 		}
 		confirmed.StartupScreen = screen
-		confirmed.KeepStartupPane = status == "working" || sessionSeen
+		confirmed.KeepStartupPane = startupEvidence
 		return fail(exitSubmitUnconfirmed, "BRIEF_SUBMISSION_UNCONFIRMED: %s session=%s pane=%s", prompt, a.herdrSession(), pane)
 	}
 	for n := 1; n <= polls && a.Now().Before(deadline); n++ {
@@ -1072,7 +1076,9 @@ func (a *App) confirmBrief(ctx context.Context, kind, pane, brief, initial strin
 			left := min(briefSubmitWaitSlice, deadline.Sub(a.Now()), nextReturn.Sub(a.Now()))
 			if left >= time.Millisecond {
 				r := a.call(ctx, "herdr", "agent", "wait", pane, "--until", "working", "--until", "blocked", "--timeout", fmt.Sprint(left.Milliseconds()))
-				wake = briefWaitOutcome(r)
+				var row Agent
+				wake, row = briefWaitOutcome(r)
+				observe(row)
 				if wake == "" {
 					useWait = false
 				} else if wake == "working" {
@@ -1109,7 +1115,7 @@ func (a *App) confirmBrief(ctx context.Context, kind, pane, brief, initial strin
 		if !residue {
 			// A real dialog contradicts a working transition, even if the
 			// launch status raced ahead of the TUI. Never publish or retry it.
-			if e = checkStartup(visible, status); e != nil {
+			if e = checkStartup(visible); e != nil {
 				return confirmed, e
 			}
 		}
@@ -1135,7 +1141,7 @@ func (a *App) confirmBrief(ctx context.Context, kind, pane, brief, initial strin
 				}
 				residue = briefInComposer(kind, visible, brief)
 				if !residue {
-					if e = checkStartup(visible, status); e != nil {
+					if e = checkStartup(visible); e != nil {
 						return confirmed, e
 					}
 					return confirmed, nil
@@ -1257,7 +1263,8 @@ func (a *App) refusePaneDialog(kind, pane, screen string) error {
 }
 
 // briefWaitOutcome accepts only the lifecycle responses understood by deliver.
-func briefWaitOutcome(r Result) string {
+// It also returns the row of an agent_info reply, whatever status it reports.
+func briefWaitOutcome(r Result) (string, Agent) {
 	var reply struct {
 		Result struct {
 			Type  string `json:"type"`
@@ -1268,18 +1275,20 @@ func briefWaitOutcome(r Result) string {
 		} `json:"error"`
 	}
 	if json.Unmarshal([]byte(firstNonempty(r.Out, r.Err)), &reply) != nil {
-		return ""
+		return "", Agent{}
 	}
 	if r.Code != 0 && reply.Error.Code == "timeout" {
-		return "timeout"
+		return "timeout", Agent{}
 	}
 	if r.Code == 0 && reply.Result.Type == "agent_info" && reply.Result.Agent != nil {
-		switch reply.Result.Agent.Status {
+		row := *reply.Result.Agent
+		switch row.Status {
 		case "working", "blocked":
-			return reply.Result.Agent.Status
+			return row.Status, row
 		}
+		return "", row
 	}
-	return ""
+	return "", Agent{}
 }
 
 // briefSubmitWindow is how long deliver waits for a turn to start and how often
