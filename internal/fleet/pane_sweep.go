@@ -1019,7 +1019,7 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 						settle(j, task, intent, s.paneUnlisted(ctx, a, j, task, intent, gone, "pane_unlisted"))
 						continue
 					}
-				case paneSweepSilentOwnAgent(a.herdrSession(), j, agents):
+				case paneSweepSilentOwnAgent(j, agents):
 					a.cancelPaneSweepEndIntent(ctx, j)
 					a.releaseSilentWorktree(j)
 				}

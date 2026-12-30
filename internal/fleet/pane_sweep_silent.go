@@ -143,17 +143,21 @@ func (s *TaskPaneSweeper) paneSweepSilentDue(ctx context.Context, j Job, now tim
 
 // paneSweepSilentOwnAgent reports that the row under the job's pane is still its
 // own agent, so a silent close herdr never answered did not land. It takes two
-// rows the ownership proof refuses: a continued conversation, as
-// continuedPaneRow recognises it, and with no recorded session the job's name
-// and tab in any status. It only withdraws that close; it allows none.
-func paneSweepSilentOwnAgent(route string, j Job, agents []Agent) bool {
+// rows the ownership proof refuses: with a recorded session, a row of the
+// recorded harness kind with the job's name, the same non-empty tab and a
+// non-empty conversation id, in any status; with no recorded session, the
+// job's name and tab in any status. It only withdraws that close; it allows
+// none.
+func paneSweepSilentOwnAgent(j Job, agents []Agent) bool {
 	ag, _ := paneAgentRow(agents, j.Pane)
 	switch paneOwnershipProof(j, agents) {
 	case "":
 		return true
 	case "session_mismatch":
-		_, continued := continuedPaneRow(route, j, ag)
-		return continued
+		harness, _ := j.Receipt["harness_session"].(map[string]any)
+		return ag.Kind != "" && ag.Kind == str(harness, "kind") &&
+			ag.Name == j.Label && j.Tab != "" && ag.Tab == j.Tab &&
+			strings.TrimSpace(agentSessionID(ag)) != ""
 	case "session_unrecorded":
 		return ag.Name == j.Label && (j.Tab == "" || ag.Tab == j.Tab)
 	}
