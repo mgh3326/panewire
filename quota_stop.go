@@ -30,7 +30,24 @@ type quotaPolicy struct {
 	// waited out (hk 5355, hk 5749). Defaults to fleet.QuotaReviewerWait when the
 	// policy has no line; reviewerWaitLimit clamps it to that ceiling and MaxWait.
 	ReviewerWait time.Duration
-	ResumeText   string
+	// UrgentWait is the longest an urgent task's reset may still be ahead for its
+	// stop to be judged like a non-urgent one (hk 11944); zero means the policy
+	// has no urgent_wait line. Never above quotaUrgentWaitMax.
+	UrgentWait time.Duration
+	ResumeText string
+}
+
+// quotaUrgentWaitMax caps the policy's urgent_wait line.
+const quotaUrgentWaitMax = 10 * time.Minute
+
+// urgentHandsOver reports whether a stop is handed over for being urgent: every
+// urgent task's is, except one whose reset is known and is passed or at most
+// urgent_wait ahead (hk 11944).
+func (p quotaPolicy) urgentHandsOver(priority int, reset, now time.Time) bool {
+	if !p.Urgent[priority] {
+		return false
+	}
+	return p.UrgentWait <= 0 || reset.IsZero() || reset.Sub(now) > p.UrgentWait
 }
 
 // resetBeyondMaxWait reports whether the reset is further away than the policy's
@@ -87,7 +104,7 @@ func parseQuotaPolicy(body string) (quotaPolicy, bool) {
 		}
 		key = strings.TrimSpace(key)
 		switch key {
-		case "default_expected", "urgent_priorities", "max_waits", "max_wait", "reviewer_wait", "resume_text":
+		case "default_expected", "urgent_priorities", "max_waits", "max_wait", "reviewer_wait", "urgent_wait", "resume_text":
 			if _, exists := values[key]; exists {
 				return quotaPolicy{}, false
 			}
@@ -146,6 +163,17 @@ func parseQuotaPolicy(body string) (quotaPolicy, bool) {
 		}
 		p.ReviewerWait = d
 	}
+	if raw, present := values["urgent_wait"]; present {
+		fields := strings.Fields(raw)
+		if len(fields) == 0 {
+			return quotaPolicy{}, false
+		}
+		d, ok := quotaDuration(fields[0])
+		if !ok {
+			return quotaPolicy{}, false
+		}
+		p.UrgentWait = min(d, quotaUrgentWaitMax)
+	}
 	text, err := strconv.Unquote(values["resume_text"])
 	if err != nil || strings.TrimSpace(text) == "" || strings.ContainsAny(text, "\r\n") {
 		return quotaPolicy{}, false
@@ -181,14 +209,14 @@ func (q *quotaStopManager) quotaWaits(role, pool string) bool {
 // generic decision does (hk 5349), so a short reset is waited out whether or
 // not the task estimated its length. A reset already past is a wait that is due
 // at once: the stop is over and the pane is resumed, never ended for it. An
-// unknown reset, an urgent task, a second stop after one resume, a dialog or a
-// reset past the budget hand over. A reset further away than the policy's
+// unknown reset, an urgent task (unless urgentHandsOver lets it through), a
+// second stop after one resume, a dialog or a reset past the budget hand over. A reset further away than the policy's
 // max_wait hands over before the budget comparison (hk 4503).
 func quotaDecisionJob(policy quotaPolicy, policyOK bool, priority int, expected time.Duration, started time.Time, waits int, stop quotaStop, now time.Time) (string, string) {
 	if !policyOK {
 		return "handover", "policy_unavailable"
 	}
-	if policy.Urgent[priority] {
+	if policy.urgentHandsOver(priority, stop.Reset, now) {
 		return "handover", "urgent"
 	}
 	if waits >= policy.MaxWaits {
@@ -229,14 +257,14 @@ func quotaDecisionJob(policy quotaPolicy, policyOK bool, priority int, expected 
 // expected time, or the policy's default when the task names none. A reset
 // already past is due at once. A wait is only a decision: the manager resumes
 // the pane only after the job's watcher has adopted it. Everything else is
-// handed over, as every reviewer stop is without a wait: an urgent priority, a
-// second stop after one resume, a dialog, an unknown reset, a reset beyond the
+// handed over, as every reviewer stop is without a wait: an urgent priority
+// (unless urgentHandsOver lets it through), a second stop after one resume, a dialog, an unknown reset, a reset beyond the
 // bound or past the deadline, or a start the job does not show.
 func quotaDecisionReviewer(policy quotaPolicy, policyOK bool, priority int, started time.Time, expected time.Duration, waits int, stop quotaStop, now time.Time) (string, string) {
 	if !policyOK {
 		return "handover", "policy_unavailable"
 	}
-	if policy.Urgent[priority] {
+	if policy.urgentHandsOver(priority, stop.Reset, now) {
 		return "handover", "urgent"
 	}
 	if waits >= policy.MaxWaits {
