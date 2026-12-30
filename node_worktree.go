@@ -2071,7 +2071,19 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 			return nodeWorktreeRemoveResult{Outcome: nodeRemoveSnapshotUnavailable}, ""
 		}
 	}
+	var checkout *os.File
+	if args.Snapshot != nil {
+		checkout, err = pinNodeSnapshotCheckout(workRoot, worktree.Path)
+		if err != nil {
+			return nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}, ""
+		}
+		defer checkout.Close()
+		if !nodeSnapshotCheckoutMatches(checkout, worktree.Path) {
+			return nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}, ""
+		}
+	}
 	first, refusal := nodeWorktreeRemovalLook(ctx, git, worktree.Path, args, false)
+	first.checkout = checkout
 	if refusal.Outcome != "" {
 		return refusal, ""
 	}
@@ -2102,8 +2114,16 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 	}
 	var key string
 	if len(first.local) > 0 {
+		if !nodeSnapshotCheckoutMatches(checkout, worktree.Path) {
+			return nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}, ""
+		}
+		// The index can hide tracked edits. Prove the tree before disclosing
+		// any local bytes and check it again in holding for later changes.
+		if _, refusal := nodeWorktreeRemovalLook(ctx, git, worktree.Path, args, true); refusal.Outcome != "" {
+			return refusal, ""
+		}
 		saveCtx, cancel := context.WithTimeout(ctx, client.snapshotSaveBudget())
-		first.saved, key, refusal = client.nodeSaveLocalFiles(saveCtx, worktree.Path, *args.Snapshot, first.local)
+		first.saved, key, refusal = client.nodeSaveLocalFiles(saveCtx, checkout, *args.Snapshot, first.local)
 		cancel()
 		if refusal.Outcome != "" {
 			return refusal, ""

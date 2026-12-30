@@ -1,6 +1,7 @@
 package panewire
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -306,5 +307,73 @@ func TestWorktreeRemoveSnapshotSaveGuards(t *testing.T) {
 				t.Fatal("uploaded before guards passed")
 			}
 		})
+	}
+}
+
+func TestWorktreeRemoveSnapshotHiddenBeforeSave(t *testing.T) {
+	f := newSnapshotRemoval(t)
+	h := fakeSnapshotHK(t, f, "refused")
+	nodeGit(t, f.dir, "update-index", "--assume-unchanged", "a.meta")
+	writeWorktreeFile(t, f.dir, "a.meta", "edited")
+	writeWorktreeFile(t, f.dir, "note", "local")
+	f.check(t, nodeRemoveSnapshotMismatch, "a.meta")
+	h.Lock()
+	defer h.Unlock()
+	if h.requests != 0 {
+		t.Fatal("tracked mismatch reached hk")
+	}
+}
+
+func TestWorktreeRemoveSnapshotRootSwap(t *testing.T) {
+	f := newSnapshotRemoval(t)
+	h := fakeSnapshotHK(t, f, "refused")
+	writeWorktreeFile(t, f.dir, "note", "local")
+	other := t.TempDir()
+	writeWorktreeFile(t, other, "note", "unrelated")
+	run := f.client.nodeGit
+	swapped := false
+	f.client.nodeGit = func(ctx context.Context, args ...string) ([]byte, error) {
+		body, err := run(ctx, args...)
+		if !swapped && slices.Contains(args, "--ignored") {
+			swapped = true
+			original := f.dir + ".original"
+			if err := os.Rename(f.dir, original); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Remove(f.dir); err != nil {
+					t.Error(err)
+				}
+				if err := os.Rename(original, f.dir); err != nil {
+					t.Error(err)
+				}
+			})
+			if err := os.Symlink(other, f.dir); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return body, err
+	}
+	f.check(t, nodeRemoveWorktreeChanged)
+	h.Lock()
+	defer h.Unlock()
+	if !swapped || h.requests != 0 {
+		t.Fatal("checkout substitution must stop before upload")
+	}
+}
+
+func TestWorktreeRemoveSnapshotInvalidPathReply(t *testing.T) {
+	paths := []string{"x\x80", "x\x81", `"x\x80"`}
+	for i := 0; i < 62; i++ {
+		paths = append(paths, fmt.Sprintf("file-%d", i))
+	}
+	raw, err := json.Marshal(nodeUnsaved("too_many", paths...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, valid := canonicalNodeCommandResult(nodeCommandWorktreeRemove, raw)
+	var result nodeWorktreeRemoveResult
+	if !valid || json.Unmarshal(body, &result) != nil || len(result.Files) != 65 || !slices.IsSorted(result.Files) || len(slices.Compact(result.Files)) != 65 {
+		t.Fatal("hub lost distinct paths in refusal")
 	}
 }

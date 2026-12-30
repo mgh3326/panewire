@@ -1776,8 +1776,9 @@ governs ignored files.
 2. A first diff against the commit checks tracked paths before the move.
    A tracked difference answers `snapshot-mismatch` first. The usual ignored-file
    and pane checks must pass before the node saves any non-ignored untracked
-   files and intent-to-add entries. It then repeats the process scan just
-   before the move.
+   files and intent-to-add entries. When there are files to save, it first
+   rebuilds the tracked tree as in step 3 to catch edits hidden by the index.
+   It then saves the files and repeats the process scan just before the move.
 3. In holding, the node rebuilds the tracked tree with the hand-over's temporary
    index and compares paths with renames off, catching even assume-unchanged
    edits. An older staged version whose worktree contents match the snapshot
@@ -1826,6 +1827,9 @@ means create an empty file. Check the SHA-256 and restore the permission bits.
 - `changed_after_save` names added, missing or altered local-only files.
 
 Both file refusals use the sorted `files` and `files_total` bounds of `dirty`.
+In `untracked-unsaved`, paths containing invalid UTF-8 or beginning with a
+double quote use Go string quoting so distinct byte names stay distinct.
+A replaced checkout directory answers `worktree-changed` before upload.
 A refused tree build answers `snapshot-mismatch` with the reason in the node
 log and no file list. The INFO log records the refusal reason or the saved
 count and document key.

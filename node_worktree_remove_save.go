@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -54,6 +55,13 @@ type nodeSavedDocument struct {
 }
 
 func nodeUnsaved(reason string, paths ...string) nodeWorktreeRemoveResult {
+	// JSON replaces invalid bytes with U+FFFD. Quote these paths and escape
+	// literal leading quotes too, so a printable lookalike stays distinct.
+	for i, name := range paths {
+		if !utf8.ValidString(name) || strings.HasPrefix(name, `"`) {
+			paths[i] = strconv.Quote(name)
+		}
+	}
 	slices.Sort(paths)
 	paths = slices.Compact(paths)
 	total := len(paths)
@@ -99,9 +107,53 @@ func nodeSnapshotMIME(base string, data []byte) string {
 	return ""
 }
 
+// Pin before Git enumerates local names. A later look must use this same
+// directory even when the move has changed its name.
+func pinNodeSnapshotCheckout(workRoot, dir string) (*os.File, error) {
+	rel, err := filepath.Rel(workRoot, dir)
+	if err != nil || !filepath.IsLocal(rel) {
+		rel, err = filepath.Rel(fleet.ResolvedPath(workRoot), dir)
+	}
+	if err != nil || !filepath.IsLocal(rel) || rel == "." {
+		return nil, os.ErrInvalid
+	}
+	root, err := os.OpenRoot(workRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	parent, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	return nodeDescendCheckout(parent, rel)
+}
+
+// nodeDescendCheckout consumes parent and returns the open directory at rel.
+func nodeDescendCheckout(parent *os.File, rel string) (*os.File, error) {
+	for part := range strings.SplitSeq(rel, "/") {
+		next, err := openNodeWorktreeDirectoryAt(parent, part)
+		parent.Close()
+		if err != nil {
+			return nil, err
+		}
+		parent = next
+	}
+	return parent, nil
+}
+
+func nodeSnapshotCheckoutMatches(checkout *os.File, dir string) bool {
+	pinned, err := checkout.Stat()
+	if err != nil {
+		return false
+	}
+	live, err := os.Lstat(dir)
+	return err == nil && live.IsDir() && os.SameFile(pinned, live)
+}
+
 // Descend from the pinned checkout descriptor without following links in
 // any component. A FIFO substituted between the two stats cannot block us.
-func nodeReadLocalFile(root *os.Root, name string, remaining int64) (nodeSavedFile, string) {
+func nodeReadLocalFile(root *os.File, name string, remaining int64) (nodeSavedFile, string) {
 	var file nodeSavedFile
 	if strings.HasSuffix(name, "/") || !filepath.IsLocal(name) || filepath.Clean(name) != name {
 		return file, "not_regular"
@@ -109,18 +161,13 @@ func nodeReadLocalFile(root *os.Root, name string, remaining int64) (nodeSavedFi
 	if !utf8.ValidString(name) {
 		return file, "type_not_accepted"
 	}
-	parent, err := root.Open(".")
+	parent, err := openNodeWorktreeDirectoryAt(root, ".")
 	if err != nil {
 		return file, "unreadable"
 	}
-	parts := strings.Split(name, "/")
-	for _, part := range parts[:len(parts)-1] {
-		next, err := openNodeWorktreeDirectoryAt(parent, part)
-		parent.Close()
-		if err != nil {
-			return file, "unreadable"
-		}
-		parent = next
+	parent, err = nodeDescendCheckout(parent, filepath.Dir(name))
+	if err != nil {
+		return file, "unreadable"
 	}
 	defer parent.Close()
 	base := filepath.Base(name)
@@ -166,15 +213,10 @@ func nodeReadLocalFile(root *os.Root, name string, remaining int64) (nodeSavedFi
 	return file, ""
 }
 
-func (c *HubClient) nodeSaveLocalFiles(ctx context.Context, dir string, snapshot nodeRemoveSnapshot, paths []string) ([]nodeSavedFile, string, nodeWorktreeRemoveResult) {
+func (c *HubClient) nodeSaveLocalFiles(ctx context.Context, root *os.File, snapshot nodeRemoveSnapshot, paths []string) ([]nodeSavedFile, string, nodeWorktreeRemoveResult) {
 	if len(paths) > nodeSnapshotMaxFiles {
 		return nil, "", nodeUnsaved("too_many", paths...)
 	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return nil, "", nodeUnsaved("unreadable", paths...)
-	}
-	defer root.Close()
 	doc := nodeSavedDocument{Version: 1, Job: snapshot.Job, Task: snapshot.Task, Commit: snapshot.Commit}
 	remaining := int64(nodeSnapshotMaxBytes)
 	for _, name := range paths {
@@ -194,6 +236,9 @@ func (c *HubClient) nodeSaveLocalFiles(ctx context.Context, dir string, snapshot
 			reason = "secret_like_content"
 		}
 		return nil, "", nodeUnsaved(reason, names...)
+	}
+	if !nodeSnapshotCheckoutMatches(root, root.Name()) {
+		return nil, "", nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}
 	}
 	env, err := c.nodeHandoffkeepEnv()
 	if err != nil {
@@ -230,20 +275,21 @@ func (c *HubClient) nodeSaveLocalFiles(ctx context.Context, dir string, snapshot
 }
 
 // Compare both sets, including a saved path which has disappeared entirely.
-func nodeCheckSaved(dir string, paths []string, saved []nodeSavedFile) nodeWorktreeRemoveResult {
+func nodeCheckSaved(dir string, paths []string, first nodeWorktreeCleanliness) nodeWorktreeRemoveResult {
+	saved := first.saved
 	if len(paths) == 0 && len(saved) == 0 {
 		return nodeWorktreeRemoveResult{}
 	}
-	root, err := os.OpenRoot(dir)
-	if err == nil {
-		defer root.Close()
+	root := first.checkout
+	if !nodeSnapshotCheckoutMatches(root, dir) {
+		return nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}
 	}
 	var changed []string
 	for _, name := range paths {
 		i, ok := slices.BinarySearchFunc(saved, name, func(file nodeSavedFile, name string) int {
 			return strings.Compare(file.Path, name)
 		})
-		if !ok || err != nil {
+		if !ok {
 			changed = append(changed, name)
 			continue
 		}
