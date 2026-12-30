@@ -154,7 +154,10 @@ The CLI reads the author's hk job record (`profile`, `effort`, `pool`,
 For pools with `effort_via: profile_suffix` (devin and agy), steps 1 and 2
 use the longest listed model that matches the profile exactly or with a
 known effort suffix. The suffix gives the current effort. For a bare model,
-the ladder uses its catalog effort, then the recorded effort, then `medium`.
+the ladder uses the recorded effort when it names a catalog rung of the model,
+retired or not; else the effort of its live bare row; else that of a retired
+bare row, then the recorded effort, then `medium`. A step never goes to a
+retired row.
 At either step it prefers an eligible `model-effort` row over a bare model
 row in the same pool. Both must list the requested effort. For example,
 `devin-swe21-medium` climbs to `devin-swe21` at high, then to

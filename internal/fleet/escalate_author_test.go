@@ -66,6 +66,39 @@ func TestLadderProfileSuffix(t *testing.T) {
 	}
 }
 
+// A bare model's rung is the recorded effort when the catalog knows it, else
+// the live bare row's: a retired row listed first decides neither.
+func TestLadderBareModelRung(t *testing.T) {
+	retired := "2026-01-01"
+	oldMedium := CatalogRow{Pool: "devin", Profile: "devin-swe21", Effort: "medium", Grade: "A", Gate: defaultGate, RetiredAt: &retired}
+	oldHigh := CatalogRow{Pool: "devin", Profile: "devin-swe21", Effort: "high", Grade: "A", Gate: defaultGate, RetiredAt: &retired}
+	high := CatalogRow{Pool: "devin", Profile: "devin-swe21", Effort: "high", Grade: "A", Gate: defaultGate}
+	suffixHigh := CatalogRow{Pool: "devin", Profile: "devin-swe21-high", Effort: "high", Grade: "A", Gate: defaultGate}
+	maxRung := CatalogRow{Pool: "devin", Profile: "devin-swe21-max", Effort: "max", Grade: "A", Gate: escalationGate}
+	nextModel := CatalogRow{Pool: "devin", Profile: "devin-ds41", Effort: "medium", Grade: "A", Gate: defaultGate}
+	retiredFirst := []CatalogRow{oldMedium, high, maxRung}
+	for _, tc := range []struct {
+		name, recorded, want, effort string
+		rows                         []CatalogRow
+	}{
+		{"recorded rung", "high", "devin-swe21-max", "max", retiredFirst},
+		{"no record takes the live row", "", "devin-swe21-max", "max", retiredFirst},
+		{"recorded no rung takes the live row", "low", "devin-swe21-max", "max", retiredFirst},
+		{"recorded retired rung", "medium", "devin-swe21", "high", []CatalogRow{high, oldMedium, maxRung}},
+		{"recorded suffixed rung", "max", "devin-ds41", "medium", []CatalogRow{high, maxRung, nextModel}},
+		{"only retired bare rows", "", "devin-swe21-max", "max", []CatalogRow{oldHigh, suffixHigh, maxRung}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, _ := selFixture(t, "A", tc.rows, nil, nil)
+			from := LadderPick{Pool: "devin", Profile: "devin-swe21", Effort: tc.recorded, Family: "devin"}
+			step, ok, err := a.NextLadderRung(t.Context(), from, "A", "T1")
+			if err != nil || !ok || step.Pick.Profile != tc.want || step.Pick.Effort != tc.effort {
+				t.Fatalf("want %s@%s, got %+v ok=%v err=%v", tc.want, tc.effort, step, ok, err)
+			}
+		})
+	}
+}
+
 func TestLadderProfileSuffixEligibility(t *testing.T) {
 	retired := "2026-01-01"
 	rows := []CatalogRow{
