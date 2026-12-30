@@ -1785,8 +1785,9 @@ reason or field that a newer node answers with.
    remove one in place with them there, so a checkout with any that can only be
    removed in place (submodules, or a holding directory on another device,
    which is compared before the save) answers `untracked-unsaved` `in_place`
-   with nothing sent. No file is deleted to make git agree. The process scan just before the move excludes only
-   the node's own open descriptor pinning this checkout.
+   with nothing sent. No file is deleted to make git agree. The process scan
+   just before the move excludes only the node's own open descriptor pinning
+   this checkout.
 3. In holding, the node rebuilds the tracked tree with the hand-over's temporary
    index and compares paths with renames off, catching even assume-unchanged
    edits. An older staged version whose worktree contents match the snapshot
