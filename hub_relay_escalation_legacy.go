@@ -65,9 +65,9 @@ func (h *HubServer) escalateLegacyUnconfirmedAttempt(parent context.Context, mac
 		h.logger.Info("relay unconfirmed escalation skipped; nobody can act on it", "event_id", record.ID, "lane", dropped.Lane, "design_lane", design, "reason", dropped.Reason, "why", why)
 		return
 	}
-	// An account choice is told once per pane, at once (hk 11019); every other
-	// drop is spaced by the window of its two lanes.
-	byPane := dropped.Reason == relayDroppedAccountPrompt
+	// A dialog refusal is told once per pane, at once (hk 11019, hk 11940);
+	// every other drop is spaced by the window of its two lanes.
+	byPane := refusedAtDialog(dropped.Reason)
 	var note legacyNoticeNote
 	if byPane {
 		if h.legacyNotices.paneTold(machine, dropped.Pane) {
@@ -92,7 +92,11 @@ func (h *HubServer) escalateLegacyUnconfirmedAttempt(parent context.Context, mac
 	text := unconfirmedEscalationText(record, dropped.Lane, machine, dropped.Pane, dropped.Reason, false)
 	if byPane {
 		// This hub replays a row once, so it promises less than one with a store.
-		text = unconfirmedEscalationLine(record, dropped.Lane, machine, dropped.Pane, dropped.Reason, accountPromptAction(fmt.Sprintf("This hub tries once: re-send it if the account is not chosen within %d hours or the message does not arrive.", int(relayReplayMaxAge.Hours()))))
+		undone := "the account is not chosen"
+		if dropped.Reason == relayDroppedAgyQuotaDialog {
+			undone = "the dialog is not closed"
+		}
+		text = unconfirmedEscalationLine(record, dropped.Lane, machine, dropped.Pane, dropped.Reason, dialogRefusalAction(dropped.Reason, fmt.Sprintf("This hub tries once: re-send it if %s within %d hours or the message does not arrive.", undone, int(relayReplayMaxAge.Hours()))))
 	}
 	result := h.relayLaneEventContext(ctx, unconfirmedNoticeEvent(design, eventID, dropped.Reason, text+note.text), nil)
 	switch {
@@ -137,7 +141,7 @@ const legacyNoticeFoldLimit = 64
 type legacyNoticeWindows struct {
 	mu      sync.Mutex
 	byLanes map[[2]string]*legacyNoticeWindow
-	panes   map[string]bool // panes told of an account choice (hk 11019)
+	panes   map[string]bool // panes told of a dialog refusal (hk 11019, hk 11940)
 }
 
 type legacyNoticeWindow struct {

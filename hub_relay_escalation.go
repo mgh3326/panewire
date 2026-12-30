@@ -45,12 +45,21 @@ const (
 	// it shows Claude's account choice or the notice of it (hk 11019). Nothing
 	// was typed; like a working expiry it gets one copy at a later idle wake.
 	relayDroppedAccountPrompt = "pane_account_prompt"
+	// relayDroppedAgyQuotaDialog is relayDroppedAccountPrompt for a row an agy
+	// pane was not sent because its plan-limit dialog is open (hk 11940).
+	relayDroppedAgyQuotaDialog = "pane_agy_quota_dialog"
 )
+
+// refusedAtDialog reports a row that was not typed because only a person can
+// clear what its pane shows. The hub treats the two such reasons alike.
+func refusedAtDialog(reason string) bool {
+	return reason == relayDroppedAccountPrompt || reason == relayDroppedAgyQuotaDialog
+}
 
 // awaitsIdleWake reports whether a row dropped for reason had nothing typed and
 // is delivered again at the pane's next idle wake.
 func awaitsIdleWake(reason string) bool {
-	return reason == relayDroppedWorkingExpired || reason == relayDroppedAccountPrompt
+	return reason == relayDroppedWorkingExpired || refusedAtDialog(reason)
 }
 
 func relayDroppedIsUnconfirmed(reason string) bool {
@@ -123,8 +132,8 @@ func escalatesWhenUnconfirmed(record handoffkeepRelayEvent) bool {
 // mayBeTyped says the text may already be in the pane.
 func unconfirmedEscalationText(record handoffkeepRelayEvent, lane, machine, pane, reason string, mayBeTyped bool) string {
 	action := "The worker may not have it; read the pane or re-send."
-	if reason == relayDroppedAccountPrompt {
-		action = accountPromptAction(fmt.Sprintf("It is not sent if that takes more than %d hours: re-send it then.", int(relayReplayMaxAge.Hours())))
+	if refusedAtDialog(reason) {
+		action = dialogRefusalAction(reason, fmt.Sprintf("It is not sent if that takes more than %d hours: re-send it then.", int(relayReplayMaxAge.Hours())))
 	} else if mayBeTyped || reason == relayDroppedCheckPane {
 		action = "Check the pane before resending; it may already contain the message."
 	} else if reason == relayDroppedPaneReadFailed {

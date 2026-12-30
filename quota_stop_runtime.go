@@ -1410,8 +1410,11 @@ func (q *quotaStopManager) finishPass(ctx context.Context, now time.Time) {
 			}
 		} else {
 			reason := "submission_unproven"
-			if sent.Evidence == relayAccountPromptEvidence {
+			switch sent.Evidence {
+			case relayAccountPromptEvidence:
 				reason = "account_prompt" // hk 11019: nothing was typed.
+			case relayAgyQuotaDialogEvidence:
+				reason = "agy_quota_dialog" // hk 11940: nothing was typed.
 			}
 			q.failResume(ctx, r.id, r.pane, reason, now)
 		}

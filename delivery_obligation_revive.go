@@ -4,13 +4,14 @@ package panewire
 // (awaitsIdleWake; hk 6820, hk 4289 T3, hk 11019). An idle wake only asks for
 // it, on the obligation; the next pass takes it. The request and the copy are
 // both durable, so a restart between them loses neither, and revived bounds the
-// row to one such copy in its life. A copy the account choice refused typed
-// nothing and is not counted.
+// row to one such copy in its life. A copy a dialog refused typed nothing and is
+// not counted.
 
 import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 )
@@ -61,22 +62,24 @@ func (s *laneInboxStore) requestObligationRevive(parent context.Context, lanes [
 		}
 		return `IN (` + strings.TrimSuffix(strings.Repeat("?,", len(values)), ",") + `)`
 	}
-	args = append(args, relayDroppedWorkingExpired, relayDroppedAccountPrompt)
-	rows := `(kind='lane.event' AND fault IN (?,?) AND lane ` + in(lanes) + `)`
-	args = append(args, relayDroppedAccountPrompt)
-	rows += ` OR (fault=? AND kind<>'lane.event' AND kind NOT ` + in(parentRoutedKinds) + ` AND lane ` + in(lanes) + `)`
+	untyped := []any{relayDroppedWorkingExpired, relayDroppedAccountPrompt, relayDroppedAgyQuotaDialog}
+	dialogs := untyped[1:]
+	args = append(args, untyped...)
+	rows := `(kind='lane.event' AND fault IN (?,?,?) AND lane ` + in(lanes) + `)`
+	args = append(args, dialogs...)
+	rows += ` OR (fault IN (?,?) AND kind<>'lane.event' AND kind NOT ` + in(parentRoutedKinds) + ` AND lane ` + in(lanes) + `)`
 	if len(childLanes) > 0 {
-		args = append(args, relayDroppedAccountPrompt)
-		rows += ` OR (fault=? AND kind ` + in(parentRoutedKinds) + ` AND lane ` + in(childLanes) + `)`
+		args = append(args, dialogs...)
+		rows += ` OR (fault IN (?,?) AND kind ` + in(parentRoutedKinds) + ` AND lane ` + in(childLanes) + `)`
 	}
-	// A revived copy refused at the account choice typed nothing, so its row
-	// gets the revive back (hk 11019). The refusal is read from the row, whose
+	// A revived copy refused at a dialog typed nothing, so its row gets the
+	// revive back (hk 11019, hk 11940). The refusal is read from the row, whose
 	// fault was recorded after the copy was taken (hk 11028): a failed write
 	// here is made again at the next wake, which no report or drop has to repeat.
 	if _, err := s.db.ExecContext(ctx, s.q(`UPDATE delivery_obligations
 		SET revived=0,revive_requested=0,labelled=CASE WHEN labelled>0 THEN labelled-1 ELSE 0 END
-		WHERE revived=1 AND fault=? AND revive_requested>0 AND last_fault_at>revive_requested AND `+obligationOpen+` AND (`+rows+`)`),
-		append([]any{relayDroppedAccountPrompt}, args...)...); err != nil {
+		WHERE revived=1 AND fault IN (?,?) AND revive_requested>0 AND last_fault_at>revive_requested AND `+obligationOpen+` AND (`+rows+`)`),
+		append(slices.Clone(dialogs), args...)...); err != nil {
 		return false, err
 	}
 	eligible := obligationOpen + ` AND revived=0 AND (` + rows + `)`
@@ -96,7 +99,8 @@ func (s *laneInboxStore) requestObligationRevive(parent context.Context, lanes [
 	}
 	// next_at=0 puts the row at the head of the next pass.
 	result, err := s.db.ExecContext(ctx, s.q(`UPDATE delivery_obligations SET revive_requested=?,next_at=0,updated_at=?
-		WHERE id=? AND fault IN (?,?) AND revived=0 AND revive_requested=0 AND `+obligationOpen), now.UnixMilli(), now.UnixMilli(), id, relayDroppedWorkingExpired, relayDroppedAccountPrompt)
+		WHERE id=? AND fault IN (?,?,?) AND revived=0 AND revive_requested=0 AND `+obligationOpen),
+		append([]any{now.UnixMilli(), now.UnixMilli(), id}, untyped...)...)
 	if err != nil {
 		return false, err
 	}

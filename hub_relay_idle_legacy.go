@@ -37,9 +37,9 @@ type legacyIdleRow struct {
 
 // rememberLegacyIdleRowLocked records a row the node dropped untyped
 // (awaitsIdleWake) once its unconfirmed mark is durable: a lane.event, or a
-// job.* report the account choice refused (hk 11019).
+// job.* report a dialog refused (hk 11019, hk 11940).
 func (h *HubServer) rememberLegacyIdleRowLocked(pending relayPending, ack relayAckPayload) {
-	if h.inbox != nil || !awaitsIdleWake(ack.Reason) || pending.kind != "lane.event" && ack.Reason != relayDroppedAccountPrompt || pending.event.OwnerLane == "" {
+	if h.inbox != nil || !awaitsIdleWake(ack.Reason) || pending.kind != "lane.event" && !refusedAtDialog(ack.Reason) || pending.event.OwnerLane == "" {
 		return
 	}
 	id := pending.eventID
@@ -56,8 +56,11 @@ func (h *HubServer) rememberLegacyIdleRowLocked(pending relayPending, ack relayA
 		return
 	}
 	source := relayReplaySourceIdle
-	if ack.Reason == relayDroppedAccountPrompt {
+	switch ack.Reason {
+	case relayDroppedAccountPrompt:
 		source = relayReplaySourceAccountChoice
+	case relayDroppedAgyQuotaDialog:
+		source = relayReplaySourceAgyQuotaDialog
 	}
 	h.relayControl.legacyIdle[id] = legacyIdleRow{lane: pending.event.OwnerLane, kind: pending.kind, source: source, droppedAt: h.now().UTC()}
 }
