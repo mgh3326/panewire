@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -249,6 +250,12 @@ func fakeLeftoversHK(t *testing.T, f *leftoversFixture, fault string) *leftovers
 		case r.URL.Path == "/v1/attachments" && r.Method == "PUT":
 			if r.Header.Get("X-HK-Ref") != fmt.Sprintf("task:%d", f.proof.Task) {
 				t.Errorf("wrong task ref %q", r.Header.Get("X-HK-Ref"))
+			}
+			// hk's guard reads the bytes of a text attachment.
+			if fault == "guard" && regexp.MustCompile(`[A-Z_]*TOKEN=[^\s]{12,}`).Match(body) {
+				w.WriteHeader(http.StatusBadRequest)
+				io.WriteString(w, `{"error":"secret_like_content"}`)
+				return
 			}
 			switch fault {
 			case "timeout":
@@ -922,6 +929,87 @@ func TestWorktreeRemoveLeftoversFoldedNames(t *testing.T) {
 	doc, patch := h.removedDocument(t, result)
 	if _, restored := f.restore(t, doc.Commit, patch); restored != doc.Tree {
 		t.Fatalf("restored tree=%q, want %q", restored, doc.Tree)
+	}
+}
+
+// markedBinary commits and pushes a .gitattributes that makes some NUL-free
+// files binary to git, and the given files.
+func (f *leftoversFixture) markedBinary(t *testing.T, files map[string]string) {
+	t.Helper()
+	writeWorktreeFile(t, f.dir, ".gitattributes", "*.dat binary\n*.blob -diff\nswap binary\ninner binary\n")
+	for name, body := range files {
+		writeWorktreeFile(t, f.dir, name, body)
+	}
+	nodeGit(t, f.dir, "add", "-A")
+	nodeGit(t, f.dir, "commit", "-qm", "marked")
+	f.head = strings.TrimSpace(nodeGit(t, f.dir, "rev-parse", "HEAD"))
+	nodeGit(t, f.dir, "push", "-q", "origin", "job/engine")
+}
+
+// Only an attribute makes these files binary, so they are written as text and
+// hk's guard reads them.
+func TestWorktreeRemoveLeftoversMarkedBinarySecret(t *testing.T) {
+	line := "EXAMPLE_TOKEN=" + strings.Repeat("x", 16) + "\n"
+	for _, tc := range []struct{ name, file string }{
+		{"changed file marked binary", "kept.dat"},
+		{"new file marked -diff", "new.blob"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLeftoversFixture(t)
+			fakeLeftoversHK(t, f, "guard")
+			f.markedBinary(t, map[string]string{"kept.dat": "kept\n"})
+			writeWorktreeFile(t, f.dir, tc.file, "kept\n"+line)
+			before := f.folderState(t)
+			got := f.check(t, nodeRemoveLeftoversUnsaved, tc.file)
+			if got["reason"] != "secret_like_content" {
+				t.Fatalf("got %v, want secret_like_content", got)
+			}
+			if after := f.folderState(t); !reflect.DeepEqual(after, before) {
+				t.Fatal("refusal modified the folder or its index")
+			}
+		})
+	}
+}
+
+func TestWorktreeRemoveLeftoversMarkedBinaryRestore(t *testing.T) {
+	f := newLeftoversFixture(t)
+	h := fakeLeftoversHK(t, f, "guard")
+	f.markedBinary(t, map[string]string{
+		"kept.dat": "one\n", "was-nul.dat": "a\x00b", "swap/inner": "in\n", "turns": "file\n",
+	})
+	want := map[string]string{
+		// CRLF, no final newline and bytes that are not UTF-8.
+		"kept.dat": "one\r\ntwo \xff\xfe\r\nlast",
+		"new.blob": "new\n",
+		// A NUL in either version keeps the binary hunk.
+		"raw.dat":     "a\x00b\n",
+		"was-nul.dat": "now text\n",
+		// A directory becomes a marked file and a file a directory holding one.
+		"swap":        "now a file\n",
+		"turns/inner": "inside\n",
+	}
+	for _, name := range []string{"swap", "turns"} {
+		if err := os.RemoveAll(filepath.Join(f.dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, body := range want {
+		writeWorktreeFile(t, f.dir, name, body)
+	}
+
+	result := f.check(t, nodeRemoveRemoved)
+	doc, patch := h.removedDocument(t, result)
+	if n := bytes.Count(patch, []byte("\nGIT binary patch\n")); n != 2 {
+		t.Fatalf("%d binary hunks, want the two of the NUL files", n)
+	}
+	fresh, restored := f.restore(t, doc.Commit, patch)
+	if restored != doc.Tree {
+		t.Fatalf("restored tree=%q, want %q", restored, doc.Tree)
+	}
+	for name, body := range want {
+		if got, err := os.ReadFile(filepath.Join(fresh, name)); err != nil || string(got) != body {
+			t.Fatalf("%s restored as %q err=%v, want %q", name, got, err, body)
+		}
 	}
 }
 

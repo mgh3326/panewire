@@ -300,23 +300,96 @@ func nodeLeftoversGit(ctx context.Context, top string, env []string, stdin io.Re
 }
 
 // nodeLeftoversDiff is the one patch from head to tree. The flags after the
-// contract's keep the caller's git configuration from changing its shape.
+// contract's keep the caller's git configuration from changing its shape. The
+// paths of nodeLeftoversTextPaths are written with --text after all others.
 func nodeLeftoversDiff(ctx context.Context, top, scratch, head, tree string) ([]byte, error) {
-	file := filepath.Join(scratch, "leftovers.patch")
-	if _, err := nodeLeftoversGit(ctx, top, nil, nil, "--no-replace-objects",
-		"diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
-		"--no-color", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none",
-		"--output="+file, head, tree); err != nil {
-		return nil, err
-	}
-	info, err := os.Stat(file)
+	text, err := nodeLeftoversTextPaths(ctx, top, head, tree)
 	if err != nil {
 		return nil, err
 	}
-	if info.Size() > nodeLeftoversMaxPatchBytes {
-		return nil, errLeftoversTooLarge
+	// The two pathspec lists are exact complements, so no path is in both.
+	var others, forced []string
+	for _, name := range text {
+		others = append(others, ":(top,exclude,literal)"+name)
+		forced = append(forced, ":(top,literal)"+name)
 	}
-	return os.ReadFile(file)
+	var patch []byte
+	part := func(paths []string, flags ...string) error {
+		file := filepath.Join(scratch, "leftovers.patch")
+		args := []string{"--no-literal-pathspecs", "--no-replace-objects",
+			"diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
+			"--no-color", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none",
+			"--output=" + file}
+		args = append(args, flags...)
+		args = append(args, head, tree, "--")
+		if _, err := nodeLeftoversGit(ctx, top, nil, nil, append(args, paths...)...); err != nil {
+			return err
+		}
+		info, err := os.Stat(file)
+		if err != nil {
+			return err
+		}
+		if int64(len(patch))+info.Size() > nodeLeftoversMaxPatchBytes {
+			return errLeftoversTooLarge
+		}
+		body, err := os.ReadFile(file)
+		patch = append(patch, body...)
+		return err
+	}
+	if err := part(others); err != nil {
+		return nil, err
+	}
+	if len(forced) > 0 {
+		if err := part(forced, "--text"); err != nil {
+			return nil, err
+		}
+	}
+	return patch, nil
+}
+
+// nodeLeftoversTextPaths lists the paths that git would write as binary hunks
+// although neither version holds a NUL byte: only an attribute or a setting
+// makes them binary. hk's secret guard reads text and cannot read a binary
+// hunk, so these are written as text.
+func nodeLeftoversTextPaths(ctx context.Context, top, head, tree string) ([]string, error) {
+	out, err := nodeLeftoversGit(ctx, top, nil, nil, "--no-replace-objects",
+		"diff", "--raw", "--numstat", "-z", "--full-index", "--no-renames",
+		"--no-ext-diff", "--no-textconv", "--ignore-submodules=none", head, tree)
+	if err != nil {
+		return nil, err
+	}
+	// Raw records (":modes ids status", path) come first, then numstat records
+	// ("added\tdeleted\tpath", with "-" for both counts of a binary hunk).
+	blobs := map[string][]string{}
+	var paths []string
+	items := handoverNULs(out)
+	for i := 0; i < len(items); i++ {
+		if fields := strings.Fields(items[i]); strings.HasPrefix(items[i], ":") && len(fields) == 5 && i+1 < len(items) {
+			i++
+			blobs[items[i]] = fields[2:4]
+			continue
+		}
+		name, binary := strings.CutPrefix(items[i], "-\t-\t")
+		if !binary {
+			continue
+		}
+		hasNUL := false
+		for _, oid := range blobs[name] {
+			if hasNUL || strings.Trim(oid, "0") == "" { // that side has no file
+				continue
+			}
+			content, err := nodeLeftoversGit(ctx, top, nil, nil, "--no-replace-objects", "cat-file", "blob", oid)
+			if err != nil {
+				return nil, err
+			}
+			hasNUL = strings.IndexByte(content, 0) >= 0
+		}
+		if !hasNUL {
+			paths = append(paths, name)
+		}
+	}
+	slices.Sort(paths)
+	return slices.Compact(paths), nil
 }
 
 // nodeLeftoversApplyPatch applies patch bytes to a fresh temporary index at

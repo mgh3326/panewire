@@ -1877,6 +1877,13 @@ Order on the node:
    disk that git does not ignore must be in that tree: git drops some names with
    no error (`git~1`, a `.gitmodules` symlink, look-alikes of `.git`) and never
    lists others, so such a file keeps the folder (`save_failed`).
+
+   A path that git would write as a binary hunk only because of an attribute
+   (`-diff`, `binary`) or a setting, with no NUL byte in either version, is
+   written with `--text` into the same patch, so hk's secret guard reads it.
+   Compressed files and files with a NUL byte are saved without a look inside,
+   as hk does for pictures and PDFs. A credential file name keeps the folder
+   whatever the file holds.
 5. Proof: the attachment is read back from hk, its size and SHA-256 are checked,
    and the read-back bytes are applied to a fresh temporary index at `HEAD`. The
    resulting tree must equal the worktree's tree (`patch_mismatch`). Then the
