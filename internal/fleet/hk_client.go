@@ -622,11 +622,24 @@ func (e *TaskEvidence) FetchAttachment(ctx context.Context, digest string, size 
 	return data, nil
 }
 
+// hkDocumentRequestMaxBytes is the most hk reads of one PUT /v1/documents
+// request: its store.DocumentMaxBytes and the JSON envelope allowance.
+const hkDocumentRequestMaxBytes = 512<<10 + 4<<10
+
+func taskEvidenceDocument(key, job string, task int64, body string) client.Document {
+	return client.Document{Key: key, Job: job, TaskID: &task, Kind: "evidence", Body: body, OriginClass: "job"}
+}
+
+// TaskEvidenceFits reports whether hk reads the whole request that
+// StoreTaskEvidence sends for this document, encoded as the client encodes it.
+func TaskEvidenceFits(key, job string, task int64, body string) bool {
+	request, err := json.Marshal(taskEvidenceDocument(key, job, task, body))
+	return err == nil && len(request) <= hkDocumentRequestMaxBytes
+}
+
 // StoreTaskEvidence checks the digest hk returned for the stored document.
 func (e *TaskEvidence) StoreTaskEvidence(ctx context.Context, key, job string, task int64, body string) error {
-	stored, _, err := e.hk.PutDocument(ctx, client.Document{
-		Key: key, Job: job, TaskID: &task, Kind: "evidence", Body: body, OriginClass: "job",
-	})
+	stored, _, err := e.hk.PutDocument(ctx, taskEvidenceDocument(key, job, task, body))
 	if err != nil {
 		return err
 	}

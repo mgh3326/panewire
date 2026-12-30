@@ -66,6 +66,13 @@ func nodeWorktreeRemovalIgnored(ctx context.Context, git relayCommandRunner, dir
 	return nodeWorktreeRemoveResult{}
 }
 
+func (client *HubClient) removeBudget() time.Duration {
+	if client.nodeWorktreeRemoveTimeout > 0 {
+		return client.nodeWorktreeRemoveTimeout
+	}
+	return nodeWorktreeRemoveBudget
+}
+
 func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git relayCommandRunner, workRoot string, tree *nodeWorktree, branch string, args nodeWorktreeRemoveArgs, first nodeWorktreeCleanliness) nodeWorktreeRemoveResult {
 	failed := nodeWorktreeRemoveResult{Outcome: nodeOutcomeGitFailed}
 	workRoot = fleet.ResolvedPath(workRoot)
@@ -87,6 +94,23 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 	if err != nil {
 		slog.Error("worktree.remove: check submodules failed", "path", tree.Path)
 		return failed
+	}
+	// Repeat any requested process scan immediately before the move or
+	// in-place removal.
+	processRefusal := func() string {
+		if args.UntouchedS == nil && args.Snapshot == nil && args.Leftovers == nil {
+			return ""
+		}
+		if args.Leftovers != nil {
+			// Saving takes long enough for a new pane to open.
+			switch inUse, err := client.nodePaneInUse(ctx, tree.Path); {
+			case err != nil:
+				return nodeRemovePaneScanFailed
+			case inUse:
+				return nodeRemovePaneInUse
+			}
+		}
+		return client.nodeWorktreeProcessRefusal(nodePinnedScanContext(ctx, first.checkout), tree.Path)
 	}
 	// Git removes a checkout in place only when it is clean, and the node does
 	// not force it, so there an expendable change still answers dirty.
@@ -116,8 +140,15 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 			}
 			// Git removes in place only a clean checkout, and the node does
 			// not force it: saved edits stay where they are.
-			if len(first.leftovers.changed) > 0 || ctx.Err() != nil {
+			if len(first.leftovers.changed) > 0 {
 				return nodeLeftoversUnsaved("save_failed", first.leftovers.job, first.leftovers.changed...)
+			}
+			// The rebuild took long enough for a pane or a process to enter.
+			if outcome := processRefusal(); outcome != "" {
+				return nodeWorktreeRemoveResult{Outcome: outcome}
+			}
+			if ctx.Err() != nil {
+				return nodeLeftoversUnsaved("save_failed", first.leftovers.job)
 			}
 		} else if len(first.expended) > 0 {
 			return nodeWorktreeDirtyResult(args, first.expended)
@@ -125,23 +156,6 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 		result := nodeWorktreeRemoveInPlace(ctx, git, tree, branch, args.Detached, first.disposable)
 		nodeReportChanged(&result, first.changed)
 		return result
-	}
-	// Repeat any requested process scan immediately before the move or
-	// in-place removal.
-	processRefusal := func() string {
-		if args.UntouchedS == nil && args.Snapshot == nil && args.Leftovers == nil {
-			return ""
-		}
-		if args.Leftovers != nil {
-			// Saving takes long enough for a new pane to open.
-			switch inUse, err := client.nodePaneInUse(ctx, tree.Path); {
-			case err != nil:
-				return nodeRemovePaneScanFailed
-			case inUse:
-				return nodeRemovePaneInUse
-			}
-		}
-		return client.nodeWorktreeProcessRefusal(nodePinnedScanContext(ctx, first.checkout), tree.Path)
 	}
 	if submodules {
 		if outcome := processRefusal(); outcome != "" {
@@ -204,7 +218,8 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 		return failed
 	}
 
-	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), nodeWorktreeRemoveBudget)
+	budget := client.removeBudget()
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 	defer cancel()
 	heldPath := filepath.Join(workRoot, nodeWorktreeHoldDir, checking)
 	statusGit := git
@@ -215,7 +230,8 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 		}
 	}
 	// With leftovers the command's own bound holds until the last check: past it
-	// the folder goes back. Dropping the registration is never cut short.
+	// the folder goes back. The drop then has a budget of its own, so a long
+	// check takes none of it.
 	checkCtx := finishCtx
 	if args.Leftovers != nil {
 		checkCtx = ctx
@@ -239,7 +255,13 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 			// to a private, vacant path so a replacement at the original name
 			// is never a target of Git's deletion.
 			private := filepath.Join(workRoot, nodeWorktreeHoldDir, ".registration"+suffix)
-			result := nodeWorktreeDropHeldRegistration(finishCtx, git, tree, branch, args.Detached, held.disposable, admin, gitdir, private)
+			dropCtx := finishCtx
+			if args.Leftovers != nil {
+				var cancelDrop context.CancelFunc
+				dropCtx, cancelDrop = context.WithTimeout(context.WithoutCancel(ctx), budget)
+				defer cancelDrop()
+			}
+			result := nodeWorktreeDropHeldRegistration(dropCtx, git, tree, branch, args.Detached, held.disposable, admin, gitdir, private)
 			if result.Outcome == nodeRemoveRemoved {
 				nodeWorktreePendingMu.Lock()
 				err := rename(holdFD, checking, holdFD, name)

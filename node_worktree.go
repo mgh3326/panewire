@@ -2161,6 +2161,7 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 		if refusal.Outcome != "" {
 			return refusal, ""
 		}
+		defer first.leftovers.objects.remove()
 	} else if len(first.local) > 0 {
 		if !nodeSnapshotCheckoutMatches(checkout, worktree.Path) {
 			return nodeWorktreeRemoveResult{Outcome: nodeRemoveWorktreeChanged}, ""

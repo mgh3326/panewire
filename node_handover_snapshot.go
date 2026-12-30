@@ -294,6 +294,9 @@ func handoverSnapshotGitCommand(ctx context.Context, top string, env []string, a
 	}
 	cmd := nodeGitCommand(ctx, append(options, args...)...)
 	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0")
+	if private, ok := ctx.Value(nodeLeftoversObjectsKey(top)).([]string); ok {
+		cmd.Env = append(cmd.Env, private...)
+	}
 	cmd.Env = append(cmd.Env, env...)
 	return cmd
 }
