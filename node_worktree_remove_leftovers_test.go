@@ -598,6 +598,14 @@ func TestWorktreeRemoveLeftoversRefusals(t *testing.T) {
 			},
 		},
 		{
+			name: "edit hidden by skip-worktree", reason: "save_failed",
+			setup: func(t *testing.T, f *leftoversFixture) {
+				// Neither git status nor add -u sees the edit.
+				nodeGit(t, f.dir, "update-index", "--skip-worktree", "code.cs")
+				writeWorktreeFile(t, f.dir, "code.cs", "hidden edit\n")
+			},
+		},
+		{
 			name: "too large", reason: "too_large", wantFiles: []any{"big.bin"},
 			setup: func(t *testing.T, f *leftoversFixture) {
 				// Random bytes do not compress: the patch passes 48 MiB.
