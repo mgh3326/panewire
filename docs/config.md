@@ -793,7 +793,8 @@ whose newest decision, blocked, ready or findings event to its owner is newer th
 the last prompt, order or `info` delivered to its pane (an `info` can be the
 answer) is waiting on its own lane, not stalled, and nothing is sent. A Claude pane with a running-shells footer is kept
 with reason `background_shells` for up to 6h, after which the stall is raised with
-the shell count. A later return to work starts a new interval.
+the shell count. A background agent segment such as `← 2 agents` may appear between
+the shell count and `↓ to manage`. A later return to work starts a new interval.
 An account look (hk 10622) comes sooner for a Claude pane whose screen shows the
 account choice, or the notice above the composer, after a host's Claude login
 changed. Those panes stop there and herdr reports them idle, so the examination

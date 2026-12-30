@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -855,6 +856,9 @@ func (m *stallSafetyManager) completedTaskReadFailed(jobID string) bool {
 	return m.completedTasks[jobID].failed
 }
 
+// The trailing space precedes the next footer separator.
+var claudeAgentSegment = regexp.MustCompile(`^← 0*[1-9][0-9]* agents? $`)
+
 // claudeRunningShells recognizes complete Claude Code running-shell markers
 // only in the bottom footer rows, where its turn and footer status are rendered.
 // Claude Code prints the singular "1 shell" as well as "<n> shells".
@@ -870,9 +874,16 @@ func claudeRunningShells(screen string) (int, bool) {
 			if count, ok := claudeShellCount(segment, " still running"); ok {
 				return count, true
 			}
-			if i+1 < len(segments) && strings.HasPrefix(segments[i+1], "↓ to manage") {
-				if count, ok := claudeShellCount(segment, " "); ok {
+			count, ok := claudeShellCount(segment, " ")
+			if !ok {
+				continue
+			}
+			for _, next := range segments[i+1:] {
+				if strings.HasPrefix(next, "↓ to manage") {
 					return count, true
+				}
+				if !claudeAgentSegment.MatchString(next) {
+					break
 				}
 			}
 		}
