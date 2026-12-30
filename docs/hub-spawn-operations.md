@@ -1157,7 +1157,13 @@ For agy, a verified rc=76 (`BRIEF_SUBMISSION_UNCONFIRMED`) whose newest saved
 capture matches the harness login screen is sent as rc=88 with an
 `AUTH_UNAVAILABLE` refusal; the hub classifies it as
 `auth_unavailable`. Other rc=76 results and results with unverified cleanup
-keep their original refusal. A pinned `--host` remains the destination; if its
+keep their original refusal. When `confirmBrief` stops on a screen matching the
+login table (`internal/loginscreen`), no brief is submitted, so cleanup may
+close the pane even without a recorded session id once two reads one settle
+apart confirm the same label, kind, cwd, pane id, a non-working status, no
+session id (or the recorded one) and a screen still matching the table for that
+kind. The failure capture is saved before the close, so the spawn stays
+retryable and reaches the hub as rc=88 `auth_unavailable`. A pinned `--host` remains the destination; if its
 profile was automatic, an eligible post-claim harness refusal may still try a
 different harness there. For an eligible refusal, the hub commits the unbind
 and the refused host, profile and reason together, then wakes placement. The

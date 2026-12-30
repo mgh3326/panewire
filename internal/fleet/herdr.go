@@ -1009,6 +1009,7 @@ func (a *App) submitInitialBrief(ctx context.Context, kind, pane, brief string, 
 type briefConfirm struct {
 	KeepStartupPane bool   // working or session evidence rules out identity-only cleanup
 	StartupScreen   string // a late Codex dialog, still subject to the close proof
+	LoginScreen     bool   // confirmBrief stopped on a screen matching loginscreen.Matches
 	LateComposer    bool   // the brief was still in the composer after the landing proof
 	LateReturn      bool   // the one late Return was sent to a working pane
 }
@@ -1093,6 +1094,7 @@ func (a *App) confirmBrief(ctx context.Context, kind, pane, brief, initial strin
 		// The node saves this capture on the way out (captureFailure), and the
 		// hub reads it as a login need (hub_spawn_node.go loginScreenSpawnRefusal).
 		if loginscreen.Matches(kind, visible) {
+			confirmed.LoginScreen = true
 			return confirmed, fail(exitSubmitUnconfirmed, "BRIEF_SUBMISSION_UNCONFIRMED: session=%s pane=%s; harness shows its login screen", a.herdrSession(), pane)
 		}
 		// hk 11019: the account choice takes no brief either, and Return would
