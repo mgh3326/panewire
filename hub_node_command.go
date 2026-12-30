@@ -77,6 +77,13 @@ func hubNodeCommandWaitFor(op string) time.Duration {
 	}
 }
 
+func hubNodeCommandWaitForArgs(op string, args any) time.Duration {
+	if remove, ok := args.(nodeWorktreeRemoveArgs); ok && remove.Leftovers != nil {
+		return nodeLeftoversHubWait
+	}
+	return hubNodeCommandWaitFor(op)
+}
+
 func newHubNodeCommandID() string {
 	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {
@@ -434,7 +441,7 @@ func (h *HubServer) handleNodeCommand(writer http.ResponseWriter, request *http.
 		writeJSON(writer, http.StatusServiceUnavailable, map[string]string{"error": "node_unavailable", "state": state})
 		return
 	}
-	timer := time.NewTimer(hubNodeWait(h.nodeCommandWait, hubNodeCommandWaitFor(body.Op)))
+	timer := time.NewTimer(hubNodeWait(h.nodeCommandWait, hubNodeCommandWaitForArgs(body.Op, decoded)))
 	defer timer.Stop()
 	result := h.awaitNodeCommand(request, requestID, pending, timer.C)
 	logReap(nodeCommandOutcome(result))

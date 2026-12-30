@@ -113,11 +113,13 @@ func nodeDisposableFile(dir, name string, disposable []string) bool {
 
 // nodeWorktreeCleanliness is what one look at a checkout found.
 type nodeWorktreeCleanliness struct {
-	checkout   *os.File // snapshot directory pinned before the first look
-	local      []string // untracked and intent-to-add paths for a snapshot
-	saved      []nodeSavedFile
-	clean      bool
-	disposable []string // disposable root files that are present
+	checkout      *os.File // snapshot/leftovers directory pinned before the first look
+	local         []string // untracked and intent-to-add paths for a snapshot
+	saved         []nodeSavedFile
+	leftoversTree string
+	leftoversJob  string
+	clean         bool
+	disposable    []string // disposable root files that are present
 	// The path lists are sorted.
 	changed    []string // every changed path; never nil then
 	expended   []string // changes that require removal in holding
@@ -193,7 +195,7 @@ func validNodeWorktreeRemovePaths(result nodeWorktreeRemoveResult) bool {
 	if result.Changed != nil && (result.Outcome != nodeRemoveRemoved || !within(result.Changed, result.ChangedTotal)) {
 		return false
 	}
-	return result.FilesTotal == nil || (result.Outcome == nodeOutcomeDirty || result.Outcome == nodeRemoveSnapshotMismatch || result.Outcome == nodeRemoveUntrackedUnsaved) && within(result.Files, result.FilesTotal)
+	return result.FilesTotal == nil || (result.Outcome == nodeOutcomeDirty || result.Outcome == nodeRemoveSnapshotMismatch || result.Outcome == nodeRemoveUntrackedUnsaved || result.Outcome == nodeRemoveLeftoversUnsaved) && within(result.Files, result.FilesTotal)
 }
 
 // nodeBoundRemovePaths cuts paths to the list bound, and further until they fit

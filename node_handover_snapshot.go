@@ -276,7 +276,7 @@ type heldSnapshotAdminKey string
 // file name from being read as a pattern; the fsmonitor hook never runs; a
 // credential prompt cannot wait on a terminal.
 func handoverSnapshotGit(ctx context.Context, top string, env []string, stdin string, args ...string) (string, error) {
-	options := []string{"-C", top, "--literal-pathspecs", "-c", "core.fsmonitor=false"}
+	options := []string{"--no-optional-locks", "-C", top, "--literal-pathspecs", "-c", "core.fsmonitor=false"}
 	if admin, ok := ctx.Value(heldSnapshotAdminKey(top)).(string); ok {
 		options = append(options, "--git-dir="+admin, "--work-tree="+top)
 	}
