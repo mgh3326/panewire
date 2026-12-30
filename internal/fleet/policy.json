@@ -1277,6 +1277,78 @@
         "consult"
       ]
     },
+    "agy-hydrogen-low": {
+      "canon": "agy-hydrogen-low",
+      "kind": "agy",
+      "family": "google",
+      "capability": "standard",
+      "roles": [
+        "implementer"
+      ]
+    },
+    "agy-hydrogen-medium": {
+      "canon": "agy-hydrogen-medium",
+      "kind": "agy",
+      "family": "google",
+      "capability": "standard",
+      "roles": [
+        "implementer"
+      ]
+    },
+    "agy-hydrogen-high": {
+      "canon": "agy-hydrogen-high",
+      "kind": "agy",
+      "family": "google",
+      "capability": "standard",
+      "roles": [
+        "implementer"
+      ]
+    },
+    "agy-hydrogen-xhigh": {
+      "canon": "agy-hydrogen-xhigh",
+      "kind": "agy",
+      "family": "google",
+      "capability": "standard",
+      "roles": [
+        "implementer"
+      ]
+    },
+    "agy-helium-low": {
+      "canon": "agy-helium-low",
+      "kind": "agy",
+      "family": "google",
+      "capability": "standard",
+      "roles": [
+        "implementer"
+      ]
+    },
+    "agy-helium-medium": {
+      "canon": "agy-helium-medium",
+      "kind": "agy",
+      "family": "google",
+      "capability": "standard",
+      "roles": [
+        "implementer"
+      ]
+    },
+    "agy-helium-high": {
+      "canon": "agy-helium-high",
+      "kind": "agy",
+      "family": "google",
+      "capability": "standard",
+      "roles": [
+        "implementer"
+      ]
+    },
+    "agy-helium-xhigh": {
+      "canon": "agy-helium-xhigh",
+      "kind": "agy",
+      "family": "google",
+      "capability": "standard",
+      "roles": [
+        "implementer"
+      ]
+    },
     "agy-sonnet46": {
       "canon": "agy-sonnet46",
       "kind": "agy",
