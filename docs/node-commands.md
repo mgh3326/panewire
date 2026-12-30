@@ -73,9 +73,9 @@ so a caller never mistakes an unreachable node for one with no panes.
 `args` may be omitted for `agents.list`. Unknown ops, unknown or missing
 argument fields, and invalid values are rejected with 400 before anything
 reaches the node. The hub normally waits up to 30 seconds. It waits up to 60
-seconds for `worktree.remove` (95 seconds with `leftovers`) to cover the
+seconds for `worktree.remove` (125 seconds with `leftovers`) to cover the
 checks, detached completion, and reply. Callers of `worktree.remove` need an
-HTTP deadline longer than the hub's wait.
+HTTP deadline longer than the hub's wait: 140 seconds with `leftovers`.
 
 | Status | Body | Meaning |
 | --- | --- | --- |
@@ -1865,16 +1865,26 @@ Order on the node:
    differs from both `HEAD` and the worktree (`staged_differs`); a changed or
    new path on the credential-name list of `snapshot` (`credential_name`); a
    new path that is neither a regular file nor a symlink (`not_regular`); or an
-   unreadable file or directory (`unreadable`).
-4. Through temporary indexes only, never the real index or worktree, the node
-   builds the tree of the worktree with its new files. Tracked paths come from
+   unreadable file or directory (`unreadable`). Also before anything is
+   hashed, new and changed regular files of more than 512 MiB together are
+   `too_large`; a file marked assume-unchanged counts whether or not it was
+   edited.
+4. Through temporary indexes only, never the real index or worktree, and with a
+   private object directory that has the repository's objects as its alternate,
+   so that nothing is written into the repository, the node builds the tree of
+   the worktree with its new files. Tracked paths come from
    the tree builder of the hand-over snapshot; new files are added byte for
    byte, without filter or line-ending conversion. One patch from `HEAD` to that
    tree is written with `git diff --binary --full-index --no-renames
    --no-ext-diff --no-textconv`, with color and prefix settings fixed. No file
-   type is refused. A patch over 48 MiB is `too_large`; otherwise it is
-   uploaded as one `text/plain` attachment on `task:<task>`. Every file on
-   disk that git does not ignore must be in that tree: git drops some names with
+   type is refused. The patch starts with more than 8 KiB of constant text,
+   which `git apply` skips: hk takes an attachment for text by its first bytes,
+   where a file's control bytes or NUL could otherwise land. A patch over
+   48 MiB, this text included, is `too_large`, and so is a document whose
+   whole `PUT` request is over hk's 512 KiB + 4 KiB (the list of changed paths
+   is never shortened); both are refused before anything is uploaded. Otherwise
+   the patch is uploaded as one `text/plain` attachment on `task:<task>`. Every
+   file on disk that git does not ignore must be in that tree: git drops some names with
    no error (`git~1`, a `.gitmodules` symlink, look-alikes of `.git`) and never
    lists others, so such a file keeps the folder (`save_failed`).
 
@@ -1884,22 +1894,27 @@ Order on the node:
    Compressed files and files with a NUL byte are saved without a look inside,
    as hk does for pictures and PDFs. A credential file name keeps the folder
    whatever the file holds.
-5. Proof: the attachment is read back from hk, its size and SHA-256 are checked,
-   and the read-back bytes are applied to a fresh temporary index at `HEAD`. The
-   resulting tree must equal the worktree's tree (`patch_mismatch`). Then the
-   document is stored and hk's digest for it checked.
+5. Proof: the attachment is read back from hk and its size and SHA-256 are
+   checked. The read-back bytes are applied in a second temporary repository
+   with no alternates, which holds only `HEAD`, its trees and the blobs `HEAD`
+   has at the changed paths, so every binary file has to be rebuilt from the
+   patch. The resulting tree must equal the worktree's tree (`patch_mismatch`).
+   Then the document is stored and hk's digest for it checked.
 6. The node moves the checkout into holding and builds the tree again. Any
    difference from the saved tree, and anything step 3 would now refuse,
    restores the checkout with `changed_after_save`. Where the checkout can only
    be removed in place (submodules, or a move across file systems) the same
    comparison is the last look, and git removes only a clean checkout: one with
-   saved edits is kept, `save_failed`.
+   saved edits is kept, `save_failed`. After that look the panes and processes
+   are scanned once more, directly before the removal.
 
 Time: save, read-back and document share 40 seconds. The command is bounded at
 90 seconds on the node. At the bound it stops before the move, or puts the held
 checkout back, and answers `leftovers-unsaved` `save_failed`. A removal that
-has already passed the last check is not cut short. The hub waits 95 seconds for
-a `worktree.remove` with `leftovers`; other removals keep their wait.
+has already passed the last check gets 30 seconds of its own to drop the
+registration, whatever the check took. The hub waits 125 seconds (90 + 30 + 5)
+for a `worktree.remove` with `leftovers`, and its caller should wait 140; other
+removals keep their waits.
 
 Answers:
 
@@ -1926,16 +1941,37 @@ Answers:
 
 The document is JSON with `v` (1), `task`, `pull`, `commit` (`HEAD`), `branch`,
 `tree`, `patch` (left out for a clean folder), `changed` (every path, not
-bounded) and `job`. To restore it in a fresh clone:
+bounded) and `job`.
 
-1. `handoffkeep doc get <leftovers_document>` and read the JSON in its body.
-2. `git checkout <commit>`.
-3. If there is a `patch`: `handoffkeep attach get <patch.attachment> -o
-   leftovers.patch`, check its size and SHA-256 against `patch.size` and
-   `patch.sha256`, then `git apply --binary --index --whitespace=nowarn
-   leftovers.patch`.
-4. `git write-tree` must print `tree`. `--index` in step 3 records the patch's
-   own bytes, so line-ending settings cannot change the result.
+To restore it, save this as a script, replace `<leftovers_document>` with the
+key from the answer, and run it with `sh` in a fresh clone. It needs
+`handoffkeep`, `jq` and `shasum`, and it downloads outside the clone, so a saved
+file of any name restores. It ends with a non-zero status at the first step that
+fails.
+
+```sh
+set -eu
+document='<leftovers_document>'
+download=$(mktemp -d)
+handoffkeep doc get "$document" | jq -r .body >"$download/document.json"
+field() { jq -r "$1" "$download/document.json"; }
+commit=$(field .commit)
+# A merged branch may be deleted; the pull request still holds the commit.
+git cat-file -e "$commit^{commit}" 2>/dev/null || git fetch origin "refs/pull/$(field .pull)/head"
+git cat-file -e "$commit^{commit}"
+git checkout --detach "$commit"
+if [ "$(field 'has("patch")')" = true ]; then
+  handoffkeep attach get "$(field .patch.attachment)" -o "$download/patch"
+  [ "$(($(wc -c <"$download/patch")))" -eq "$(field .patch.size)" ]
+  [ "$(shasum -a 256 "$download/patch" | cut -d' ' -f1)" = "$(field .patch.sha256)" ]
+  git apply --binary --index --whitespace=nowarn "$download/patch"
+fi
+[ "$(git write-tree)" = "$(field .tree)" ]
+rm -rf "$download"
+```
+
+`--index` records the patch's own bytes, so line-ending settings cannot change
+the result.
 
 #### `untouched_s`
 

@@ -77,8 +77,8 @@ func TestWorktreeRemoveLeftoversValidation(t *testing.T) {
 	if !ok {
 		t.Fatalf("shared validator refused %s", raw)
 	}
-	if wait := hubNodeCommandWaitForArgs(nodeCommandWorktreeRemove, decoded); wait != 95*time.Second {
-		t.Fatalf("hub wait for leftovers=%s, want 95s", wait)
+	if wait := hubNodeCommandWaitForArgs(nodeCommandWorktreeRemove, decoded); wait != 125*time.Second {
+		t.Fatalf("hub wait for leftovers=%s, want 125s", wait)
 	}
 	plainRaw, _ := json.Marshal(removeRequest(nil))
 	plainDecoded, _ := decodeNodeCommandArgs(nodeCommandWorktreeRemove, plainRaw)
@@ -269,6 +269,15 @@ func fakeLeftoversHK(t *testing.T, f *leftoversFixture, fault string) *leftovers
 			if h.onUpload != nil {
 				h.onUpload()
 			}
+			// hk's own text check: what Go sniffs as text by the first bytes,
+			// and no NUL in the first 8 KiB.
+			sniff, _, _ := strings.Cut(http.DetectContentType(body), ";")
+			if strings.HasPrefix(r.Header.Get("Content-Type"), "text/") &&
+				(sniff != "text/plain" && sniff != "text/html" || bytes.IndexByte(body[:min(len(body), 8<<10)], 0) >= 0) {
+				w.WriteHeader(http.StatusBadRequest)
+				io.WriteString(w, `{"error":"mime_not_allowed"}`)
+				return
+			}
 			sum := releaseArtifactBodyDigest(body)
 			h.attachments[sum] = append([]byte(nil), body...)
 			h.types[sum] = r.Header.Get("Content-Type")
@@ -287,6 +296,12 @@ func fakeLeftoversHK(t *testing.T, f *leftoversFixture, fault string) *leftovers
 			w.Header().Set("Content-Type", "application/octet-stream")
 			_, _ = w.Write(data)
 		case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/v1/documents/"):
+			// hk's bound on the whole request.
+			if len(body) > 512<<10+4<<10 {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				io.WriteString(w, `{"error":"too_large"}`)
+				return
+			}
 			var doc struct {
 				Key, Kind, Body, Job string
 				Task                 int64 `json:"task_id"`

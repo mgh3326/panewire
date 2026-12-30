@@ -28,10 +28,20 @@ import (
 const (
 	nodeRemoveLeftoversUnsaved = "leftovers-unsaved"
 	nodeLeftoversMaxPatchBytes = 48 << 20
-	nodeLeftoversHubWait       = 95 * time.Second
-	nodeLeftoversRunTimeout    = 90 * time.Second
-	nodeLeftoversSaveTimeout   = 40 * time.Second
+	// nodeLeftoversMaxFileBytes bounds the new and changed files together,
+	// before any of them is hashed.
+	nodeLeftoversMaxFileBytes = 512 << 20
+	nodeLeftoversRunTimeout   = 90 * time.Second
+	nodeLeftoversSaveTimeout  = 40 * time.Second
+	// A removal that passes its last check at the run bound still has the drop
+	// ahead of it, and the reply then has to reach the hub.
+	nodeLeftoversHubWait = nodeLeftoversRunTimeout + nodeWorktreeRemoveBudget + 5*time.Second
 )
+
+// nodeLeftoversPreamble starts every patch. hk takes an attachment for text by
+// its first bytes, where a hunk could otherwise put a file's control bytes or a
+// NUL; git apply skips what precedes the first diff.
+var nodeLeftoversPreamble = strings.Repeat("# panewire leftovers patch. git apply skips the text before the first diff.\n", 128)
 
 func (c *HubClient) leftoversRunBudget() time.Duration {
 	if c.nodeLeftoversRunTimeout > 0 {
@@ -74,8 +84,48 @@ type nodeLeftoversDocument struct {
 	Job     string              `json:"job,omitempty"`
 }
 
+// nodeLeftoversObjects is the private object directory in which the tree of one
+// removal is built, with the repository's objects as its alternate, so nothing
+// is written into the repository.
+type nodeLeftoversObjects struct {
+	dir string
+	env []string
+}
+
+// nodeLeftoversObjectsKey scopes the private store to one checkout's git
+// commands, never to a submodule's, as heldSnapshotAdminKey does.
+type nodeLeftoversObjectsKey string
+
+func newNodeLeftoversObjects(ctx context.Context, top string) (*nodeLeftoversObjects, error) {
+	out, err := handoverSnapshotGit(ctx, top, nil, "", "rev-parse", "--path-format=absolute", "--git-path", "objects")
+	if err != nil {
+		return nil, err
+	}
+	dir, err := os.MkdirTemp("", "panewire-leftovers-objects-*")
+	if err != nil {
+		return nil, err
+	}
+	// Quoted, so that a ":" in the path does not split it.
+	repository := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(strings.TrimSuffix(out, "\n"))
+	return &nodeLeftoversObjects{dir: dir, env: []string{
+		"GIT_OBJECT_DIRECTORY=" + dir,
+		`GIT_ALTERNATE_OBJECT_DIRECTORIES="` + repository + `"`,
+	}}, nil
+}
+
+func (o *nodeLeftoversObjects) scope(ctx context.Context, top string) context.Context {
+	return context.WithValue(ctx, nodeLeftoversObjectsKey(top), o.env)
+}
+
+func (o *nodeLeftoversObjects) remove() {
+	if o != nil {
+		os.RemoveAll(o.dir)
+	}
+}
+
 // nodeLeftoversSaved is what hk holds for one checkout.
 type nodeLeftoversSaved struct {
+	objects  *nodeLeftoversObjects // where tree is, until the removal ends
 	document string
 	patch    *nodeLeftoversPatch
 	tree     string
@@ -313,7 +363,7 @@ func nodeLeftoversDiff(ctx context.Context, top, scratch, head, tree string) ([]
 		others = append(others, ":(top,exclude,literal)"+name)
 		forced = append(forced, ":(top,literal)"+name)
 	}
-	var patch []byte
+	patch := []byte(nodeLeftoversPreamble)
 	part := func(paths []string, flags ...string) error {
 		file := filepath.Join(scratch, "leftovers.patch")
 		args := []string{"--no-literal-pathspecs", "--no-replace-objects",
@@ -378,11 +428,9 @@ func nodeLeftoversTextPaths(ctx context.Context, top, head, tree string) ([]stri
 			if hasNUL || strings.Trim(oid, "0") == "" { // that side has no file
 				continue
 			}
-			content, err := nodeLeftoversGit(ctx, top, nil, nil, "--no-replace-objects", "cat-file", "blob", oid)
-			if err != nil {
+			if hasNUL, err = nodeLeftoversBlobHasNUL(ctx, top, oid); err != nil {
 				return nil, err
 			}
-			hasNUL = strings.IndexByte(content, 0) >= 0
 		}
 		if !hasNUL {
 			paths = append(paths, name)
@@ -392,18 +440,112 @@ func nodeLeftoversTextPaths(ctx context.Context, top, head, tree string) ([]stri
 	return slices.Compact(paths), nil
 }
 
-// nodeLeftoversApplyPatch applies patch bytes to a fresh temporary index at
-// head and returns the resulting tree object id. Never touches the real index.
-func nodeLeftoversApplyPatch(ctx context.Context, top, scratch, head string, patch []byte) (string, error) {
-	env := []string{"GIT_INDEX_FILE=" + filepath.Join(scratch, "proof-index")}
-	if _, err := nodeLeftoversGit(ctx, top, env, nil, "--no-replace-objects", "read-tree", head); err != nil {
+// nodeLeftoversBlobHasNUL streams the blob through a fixed buffer and stops at
+// its first NUL; a blob of any size costs the node that buffer.
+func nodeLeftoversBlobHasNUL(ctx context.Context, top, oid string) (bool, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := handoverSnapshotGitCommand(ctx, top, nil, "--no-replace-objects", "cat-file", "blob", oid)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return false, err
+	}
+	if err := cmd.Start(); err != nil {
+		return false, err
+	}
+	// A helper of git that keeps the pipe open cannot keep the read going.
+	defer context.AfterFunc(ctx, func() { out.Close() })()
+	buf := make([]byte, 32<<10)
+	for {
+		n, readErr := out.Read(buf)
+		if bytes.IndexByte(buf[:n], 0) >= 0 {
+			cancel() // the rest is not wanted
+			_ = cmd.Wait()
+			return true, nil
+		}
+		if readErr == io.EOF {
+			return false, cmd.Wait()
+		}
+		if readErr != nil {
+			cancel()
+			_ = cmd.Wait()
+			return false, readErr
+		}
+	}
+}
+
+// nodeLeftoversProof applies patch in a repository of its own, with no
+// alternates, that holds only the commit head, its trees and the blobs head has
+// at the changed paths, and returns the resulting tree. git takes a binary
+// postimage from the object store when it is there, so only without it does the
+// patch have to rebuild the file, as in a fresh clone.
+func nodeLeftoversProof(ctx context.Context, top, scratch, head string, changed []string, patch []byte) (string, error) {
+	repository := func(stdin io.Reader, args ...string) (string, error) {
+		return nodeLeftoversGit(ctx, top, nil, stdin, append([]string{"--no-replace-objects"}, args...)...)
+	}
+	listing, err := repository(nil, "ls-tree", "-r", "-t", "-z", "--full-tree", head)
+	if err != nil {
 		return "", err
 	}
-	if _, err := nodeLeftoversGit(ctx, top, env, bytes.NewReader(patch),
+	root, err := repository(nil, "rev-parse", "--verify", head+"^{tree}")
+	if err != nil {
+		return "", err
+	}
+	wanted := map[string]bool{}
+	for _, name := range changed {
+		wanted[name] = true
+	}
+	objects := []string{head, strings.TrimSpace(root)}
+	for _, item := range handoverNULs(listing) {
+		meta, name, _ := strings.Cut(item, "\t")
+		if fields := strings.Fields(meta); len(fields) == 3 && (fields[1] == "tree" || fields[1] == "blob" && wanted[name]) {
+			objects = append(objects, fields[2])
+		}
+	}
+
+	pack, err := os.Create(filepath.Join(scratch, "proof.pack"))
+	if err != nil {
+		return "", err
+	}
+	defer pack.Close()
+	// The pack goes to a file, never through this process's memory.
+	cmd := handoverSnapshotGitCommand(ctx, top, nil, "--no-replace-objects", "pack-objects", "--stdout", "-q")
+	cmd.Stdin = strings.NewReader(strings.Join(objects, "\n") + "\n")
+	cmd.Stdout = pack
+	if err := cmd.Run(); err != nil {
+		return "", err
+	}
+	if _, err := pack.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+
+	proof := filepath.Join(scratch, "proof.git")
+	git := func(stdin io.Reader, args ...string) (string, error) {
+		cmd := nodeGitCommand(ctx, args...)
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1",
+			"GIT_INDEX_FILE="+filepath.Join(scratch, "proof-index"))
+		cmd.Stdin = stdin
+		out, _, err := cmdoutput.Run(cmd)
+		return string(out), err
+	}
+	if _, err := git(nil, "init", "-q", "--bare", "--template=", "--object-format=sha1", proof); err != nil {
+		return "", err
+	}
+	in := func(stdin io.Reader, args ...string) (string, error) {
+		return git(stdin, append([]string{"-C", proof, "--git-dir=" + proof}, args...)...)
+	}
+	if _, err := in(pack, "index-pack", "--stdin"); err != nil {
+		return "", err
+	}
+	if _, err := in(nil, "read-tree", head); err != nil {
+		return "", err
+	}
+	if _, err := in(bytes.NewReader(patch),
 		"-c", "core.autocrlf=false", "apply", "--cached", "--binary", "--whitespace=nowarn", "-"); err != nil {
 		return "", err
 	}
-	tree, err := nodeLeftoversGit(ctx, top, env, nil, "write-tree")
+	// The untouched files have no blob here.
+	tree, err := in(nil, "write-tree", "--missing-ok")
 	return strings.TrimSpace(tree), err
 }
 
@@ -412,6 +554,7 @@ type nodeLeftoversEntry struct {
 	mode    string
 	symlink bool
 	target  []byte
+	size    int64 // of a regular file
 }
 
 func nodeLeftoversReadSymlink(parent *os.File, base string) ([]byte, error) {
@@ -480,7 +623,7 @@ func nodeLeftoversStat(root *os.File, name string) (entry nodeLeftoversEntry, pr
 		if info.Mode().Perm()&0100 != 0 {
 			mode = "100755"
 		}
-		return nodeLeftoversEntry{path: name, mode: mode}, true, ""
+		return nodeLeftoversEntry{path: name, mode: mode, size: info.Size()}, true, ""
 	}
 	return entry, false, "not_regular"
 }
@@ -750,6 +893,51 @@ func nodeLeftoversAddNewEntries(ctx context.Context, top, scratch string, root *
 	return strings.TrimSpace(tree), err
 }
 
+// nodeLeftoversAssumed lists the paths marked assume-unchanged (ls-files -v
+// tags them in lower case). status never shows an edit of one.
+func nodeLeftoversAssumed(ctx context.Context, top string) ([]string, error) {
+	out, err := handoverSnapshotGit(ctx, top, nil, "", "ls-files", "-v", "-z")
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, item := range handoverNULs(out) {
+		if len(item) > 2 && item[0] >= 'a' && item[0] <= 'z' && item[1] == ' ' {
+			paths = append(paths, item[2:])
+		}
+	}
+	return paths, nil
+}
+
+// nodeLeftoversCheckSize refuses, before anything is hashed, new and changed
+// regular files that are too large together. An assume-unchanged file counts
+// whether or not it was edited: only hashing it would tell.
+func nodeLeftoversCheckSize(ctx context.Context, root *os.File, top string, paths []string) error {
+	assumed, err := nodeLeftoversAssumed(ctx, top)
+	if err != nil {
+		return err
+	}
+	names := slices.Concat(paths, assumed)
+	slices.Sort(names)
+	var files []string
+	var total int64
+	over := false
+	for _, name := range slices.Compact(names) {
+		entry, present, reason := nodeLeftoversStat(root, name)
+		if !present || reason != "" || entry.symlink {
+			continue
+		}
+		files = append(files, name)
+		if over = over || entry.size > nodeLeftoversMaxFileBytes-total; !over {
+			total += entry.size
+		}
+	}
+	if !over {
+		return nil
+	}
+	return leftoversRefusal{reason: "too_large", paths: files}
+}
+
 // nodeLeftoversTree refuses what one patch cannot hold, or must not send, and
 // builds the tree of the worktree, new files included, through temporary
 // indexes only. changed is every path that differs between head and that tree.
@@ -836,6 +1024,9 @@ func nodeLeftoversTree(ctx context.Context, root *os.File, top, scratch, head st
 	if err := nodeLeftoversRefuse("unreadable", unreadable); err != nil {
 		return "", nil, err
 	}
+	if err := nodeLeftoversCheckSize(ctx, root, top, paths); err != nil {
+		return "", nil, err
+	}
 
 	baseTree, err := handoverSnapshotTree(ctx, top, scratch, head)
 	if err != nil {
@@ -906,7 +1097,8 @@ func nodeLeftoversTree(ctx context.Context, root *os.File, top, scratch, head st
 }
 
 // nodeSaveLeftovers puts the edits on hk and proves them. A zero refusal means
-// the returned record restores the checkout.
+// the returned record restores the checkout; the caller then removes
+// saved.objects.
 func (c *HubClient) nodeSaveLeftovers(ctx context.Context, root *os.File, top, branch, head, job string, leftovers nodeRemoveLeftovers) (nodeLeftoversSaved, nodeWorktreeRemoveResult) {
 	head = strings.ToLower(head)
 	var none nodeLeftoversSaved
@@ -919,8 +1111,19 @@ func (c *HubClient) nodeSaveLeftovers(ctx context.Context, root *os.File, top, b
 		return refuse("save_failed")
 	}
 	defer os.RemoveAll(scratch)
+	objects, err := newNodeLeftoversObjects(ctx, top)
+	if err != nil {
+		return refuse("save_failed")
+	}
+	held := false
+	defer func() {
+		if !held {
+			objects.remove()
+		}
+	}()
+	buildCtx := objects.scope(ctx, top)
 
-	tree, changed, err := nodeLeftoversTree(ctx, root, top, scratch, head)
+	tree, changed, err := nodeLeftoversTree(buildCtx, root, top, scratch, head)
 	if err != nil {
 		var refusal leftoversRefusal
 		if errors.As(err, &refusal) {
@@ -930,11 +1133,11 @@ func (c *HubClient) nodeSaveLeftovers(ctx context.Context, root *os.File, top, b
 	}
 	var patch []byte
 	if len(changed) > 0 {
-		patch, err = nodeLeftoversDiff(ctx, top, scratch, head, tree)
+		patch, err = nodeLeftoversDiff(buildCtx, top, scratch, head, tree)
 		if errors.Is(err, errLeftoversTooLarge) {
 			return refuse("too_large", changed...)
 		}
-		if err != nil || len(patch) == 0 {
+		if err != nil || len(patch) <= len(nodeLeftoversPreamble) {
 			return refuse("save_failed", changed...)
 		}
 	}
@@ -954,27 +1157,11 @@ func (c *HubClient) nodeSaveLeftovers(ctx context.Context, root *os.File, top, b
 	defer cancel()
 
 	// The names go to the document and the reply in one spelling.
-	saved := nodeLeftoversSaved{tree: tree, job: job, changed: append([]string{}, nodeBoundUnsavedPaths(slices.Clone(changed))...)}
+	saved := nodeLeftoversSaved{objects: objects, tree: tree, job: job, changed: append([]string{}, nodeBoundUnsavedPaths(slices.Clone(changed))...)}
 	if len(patch) > 0 {
-		sum, size := releaseArtifactBodyDigest(patch), int64(len(patch))
-		if err := evidence.PutTaskAttachment(saveCtx, leftovers.Task, "leftovers.patch", "text/plain", patch, sum); err != nil {
-			return refuse(nodeHKSaveErrorReason(err), changed...)
-		}
-		// Prove the bytes hk returns, not the ones that were sent.
-		readBack, err := evidence.FetchAttachment(saveCtx, sum, size)
-		if err != nil {
-			return refuse("save_failed", changed...)
-		}
-		applied, err := nodeLeftoversApplyPatch(saveCtx, top, scratch, head, readBack)
-		if saveCtx.Err() != nil {
-			return refuse("save_failed", changed...)
-		}
-		if err != nil || applied != tree {
-			return refuse("patch_mismatch", changed...)
-		}
-		saved.patch = &nodeLeftoversPatch{SHA256: sum, Attachment: sum, Size: size}
+		sum := releaseArtifactBodyDigest(patch)
+		saved.patch = &nodeLeftoversPatch{SHA256: sum, Attachment: sum, Size: int64(len(patch))}
 	}
-
 	body, err := json.Marshal(nodeLeftoversDocument{
 		Version: 1, Task: leftovers.Task, Pull: leftovers.Pull, Commit: head, Branch: branch,
 		Tree: tree, Patch: saved.patch, Changed: saved.changed, Job: job,
@@ -983,9 +1170,34 @@ func (c *HubClient) nodeSaveLeftovers(ctx context.Context, root *os.File, top, b
 		return refuse("save_failed", changed...)
 	}
 	saved.document = fmt.Sprintf("worktree-leftovers/%d/sha256/%s", leftovers.Task, digest(string(body)))
+	// hk bounds the whole request. Measured before the patch is sent: every
+	// retry of a document that is too long would fail the same way.
+	if !fleet.TaskEvidenceFits(saved.document, job, leftovers.Task, string(body)) {
+		return refuse("too_large", changed...)
+	}
+
+	if saved.patch != nil {
+		sum := saved.patch.SHA256
+		if err := evidence.PutTaskAttachment(saveCtx, leftovers.Task, "leftovers.patch", "text/plain", patch, sum); err != nil {
+			return refuse(nodeHKSaveErrorReason(err), changed...)
+		}
+		// Prove the bytes hk returns, not the ones that were sent.
+		readBack, err := evidence.FetchAttachment(saveCtx, sum, saved.patch.Size)
+		if err != nil {
+			return refuse("save_failed", changed...)
+		}
+		applied, err := nodeLeftoversProof(saveCtx, top, scratch, head, changed, readBack)
+		if saveCtx.Err() != nil {
+			return refuse("save_failed", changed...)
+		}
+		if err != nil || applied != tree {
+			return refuse("patch_mismatch", changed...)
+		}
+	}
 	if err := evidence.StoreTaskEvidence(saveCtx, saved.document, job, leftovers.Task, string(body)); err != nil || saveCtx.Err() != nil {
 		return refuse(nodeHKSaveErrorReason(err), changed...)
 	}
+	held = true
 	return saved, nodeWorktreeRemoveResult{}
 }
 
@@ -1008,6 +1220,7 @@ func nodeWorktreeLeftoversLook(ctx context.Context, dir string, args nodeWorktre
 		return unsaved("save_failed", saved.changed)
 	}
 	defer os.RemoveAll(scratch)
+	ctx = saved.objects.scope(ctx, dir)
 	tree, changed, err := nodeLeftoversTree(ctx, first.checkout, dir, scratch, args.ExpectHead)
 	var refusal leftoversRefusal
 	switch {

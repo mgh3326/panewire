@@ -315,6 +315,8 @@ type HubClient struct {
 	nodeLeftoversRunTimeout  time.Duration                        // fixture seam; zero uses 90s.
 	nodeLeftoversSaveTimeout time.Duration                        // fixture seam; zero uses 40s.
 	nodeWorktreeHoldRename   func(int, string, int, string) error // fixture seam; nil uses renameat.
+	// fixture seam; zero uses 30s for the held check and drop.
+	nodeWorktreeRemoveTimeout time.Duration
 
 	// ladderClockBound is a fixture seam for the final ladder-close gate's
 	// clock-lag allowance; nil is ladderActBeforeClockBound. It reports false
