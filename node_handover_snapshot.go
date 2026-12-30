@@ -402,7 +402,7 @@ func handoverChangedSubmodules(ctx context.Context, top string) ([]string, error
 		return nil, err
 	}
 	for _, dir := range handoverNULs(dirs) {
-		state, err := handoverSnapshotGit(ctx, dir, nil, "", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
+		state, err := handoverSnapshotGit(ctx, dir, nil, "", "status", "--no-show-stash", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
 		if err != nil {
 			return nil, err
 		}
@@ -642,11 +642,12 @@ func handoverSnapshotLocalOnly(ctx context.Context, top string) ([]string, error
 		return nil, err
 	}
 	diff := []string{"diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=A", strings.TrimSpace(empty)}
-	added, err := handoverSnapshotGit(ctx, top, nil, "", append(diff, "--ita-invisible-in-index")...)
+	// "--" ends the revisions: a file may be named like the empty tree's id.
+	added, err := handoverSnapshotGit(ctx, top, nil, "", append(diff, "--ita-invisible-in-index", "--")...)
 	if err != nil {
 		return nil, err
 	}
-	withIntent, err := handoverSnapshotGit(ctx, top, nil, "", append(diff, "--ita-visible-in-index")...)
+	withIntent, err := handoverSnapshotGit(ctx, top, nil, "", append(diff, "--ita-visible-in-index", "--")...)
 	if err != nil {
 		return nil, err
 	}

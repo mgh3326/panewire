@@ -642,7 +642,7 @@ func nodeWorktreeClean(ctx context.Context, git relayCommandRunner, path string)
 // directory keep the worktree dirty. Returns whether the worktree is clean,
 // and the list of present disposable root files eligible for deletion.
 func nodeWorktreeRemovalCleanliness(ctx context.Context, git relayCommandRunner, dir string, disposable []string) (bool, []string, error) {
-	out, err := git(ctx, "-C", dir, "status", "--porcelain", "--untracked-files=normal", "-z")
+	out, err := git(ctx, "-C", dir, "status", "--no-show-stash", "--porcelain", "--untracked-files=normal", "-z")
 	if err != nil {
 		return false, nil, err
 	}
@@ -720,7 +720,7 @@ func nodeEnsureHarnessStateExcludes(ctx context.Context, git relayCommandRunner,
 // is never truncated.
 func nodeWorktreeIgnored(ctx context.Context, git relayCommandRunner, path string) ([]string, error) {
 	// -z prints raw paths (no core.quotePath C-quoting), NUL-terminated.
-	out, err := git(ctx, "-C", path, "status", "--porcelain", "--untracked-files=normal", "--ignored", "-z")
+	out, err := git(ctx, "-C", path, "status", "--no-show-stash", "--porcelain", "--untracked-files=normal", "--ignored", "-z")
 	if err != nil {
 		return nil, err
 	}
@@ -2205,7 +2205,15 @@ func (client *HubClient) nodeWorktreeRemove(ctx context.Context, args nodeWorktr
 			}
 			return nodeUnsaved("changed_after_save", changed...), ""
 		}
-		saveCtx, cancel := context.WithTimeout(ctx, client.snapshotSaveBudget())
+		// Git removes a checkout in place only without local files, and the
+		// node deletes none to make it agree: say so before any is sent.
+		switch inPlace, err := client.nodeWorktreeNeedsInPlace(ctx, git, workRoot, worktree.Path, checkout); {
+		case err != nil:
+			return nodeWorktreeRemoveResult{Outcome: nodeOutcomeGitFailed}, ""
+		case inPlace:
+			return nodeUnsaved("in_place", current.local...), ""
+		}
+		saveCtx, cancel := client.nodeDeadline(ctx, client.snapshotSaveBudget())
 		first.saved, key, refusal = client.nodeSaveLocalFiles(saveCtx, checkout, *args.Snapshot, current.local)
 		cancel()
 		if refusal.Outcome != "" {

@@ -128,6 +128,10 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 			if refusal := nodeCheckSaved(tree.Path, current.local, first); refusal.Outcome != "" {
 				return refusal
 			}
+			// Saved files stay where they are, so git would refuse.
+			if len(first.saved) > 0 {
+				return nodeUnsaved("in_place", current.local...)
+			}
 			if len(current.expended) > 0 || !nodeEvidenceIndexComparable(ctx, git, tree.Path) {
 				return nodeWorktreeDirtyResult(args, current.expended)
 			}
@@ -299,6 +303,45 @@ func (client *HubClient) nodeWorktreeRemoveGuarded(ctx context.Context, git rela
 	// If even the .keep rename failed, .checking is also protected.
 	slog.Error("worktree.remove: restore held worktree failed", "path", heldPath)
 	return failed
+}
+
+// nodeWorktreeNeedsInPlace reports whether the checkout can only be removed in
+// place: it has submodules, or the holding directory is on another device,
+// where a rename cannot take it.
+func (client *HubClient) nodeWorktreeNeedsInPlace(ctx context.Context, git relayCommandRunner, workRoot, path string, checkout *os.File) (bool, error) {
+	submodules, err := nodeWorktreeHasSubmodules(ctx, git, path)
+	if err != nil || submodules {
+		return submodules, err
+	}
+	root, err := os.OpenRoot(fleet.ResolvedPath(workRoot))
+	if err != nil {
+		return false, err
+	}
+	defer root.Close()
+	holds, holdDir, err := openNodeWorktreeHolds(root, true)
+	if err != nil {
+		slog.Error("worktree.remove: open owned holding directory failed", "path", workRoot)
+		return false, err
+	}
+	defer holdDir.Close()
+	defer holds.Close()
+	sameDevice := client.nodeWorktreeSameDevice
+	if sameDevice == nil {
+		sameDevice = nodeSameDevice
+	}
+	same, err := sameDevice(checkout, holdDir)
+	return !same, err
+}
+
+func nodeSameDevice(a, b *os.File) (bool, error) {
+	var first, second unix.Stat_t
+	if err := unix.Fstat(int(a.Fd()), &first); err != nil {
+		return false, err
+	}
+	if err := unix.Fstat(int(b.Fd()), &second); err != nil {
+		return false, err
+	}
+	return first.Dev == second.Dev, nil
 }
 
 func openNodeWorktreeHolds(root *os.Root, create bool) (*os.Root, *os.File, error) {
