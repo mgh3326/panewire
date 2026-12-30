@@ -60,10 +60,12 @@ func (c *HubClient) leftoversSaveBudget() time.Duration {
 type nodeRemoveLeftovers struct {
 	Task int64 `json:"task"`
 	Pull int64 `json:"pull"`
+	// A nil KeepCommits keeps a checkout with commits GitHub does not have.
+	KeepCommits *nodeRemoveKeepCommits `json:"keep_commits,omitempty"`
 }
 
 func (l nodeRemoveLeftovers) valid() bool {
-	return l.Task > 0 && l.Pull > 0
+	return l.Task > 0 && l.Pull > 0 && (l.KeepCommits == nil || l.KeepCommits.valid())
 }
 
 type nodeLeftoversPatch struct {
@@ -82,6 +84,9 @@ type nodeLeftoversDocument struct {
 	Patch   *nodeLeftoversPatch `json:"patch,omitempty"`
 	Changed []string            `json:"changed"`
 	Job     string              `json:"job,omitempty"`
+	// The name that holds commit on GitHub, when it was not there before.
+	KeptRef     string `json:"kept_ref,omitempty"`
+	KeptCommits int    `json:"kept_commits,omitempty"`
 }
 
 // nodeLeftoversObjects is the private object directory in which the tree of one
@@ -152,7 +157,7 @@ var errLeftoversTooLarge = errors.New("leftovers patch exceeds limit")
 
 // log writes a bounded INFO line with no file contents and no file paths (so
 // no path with a credential name can ever reach the log).
-func (l nodeRemoveLeftovers) log(result nodeWorktreeRemoveResult, code, job string) {
+func (l nodeRemoveLeftovers) log(result nodeWorktreeRemoveResult, code, job string, kept nodeKeptCommits) {
 	outcome := result.Outcome
 	if code != "" {
 		outcome = code
@@ -160,6 +165,10 @@ func (l nodeRemoveLeftovers) log(result nodeWorktreeRemoveResult, code, job stri
 	attrs := []any{"task", l.Task, "pull", l.Pull, "outcome", outcome}
 	if job != "" {
 		attrs = append(attrs, "job", job)
+	}
+	// Also beside an outcome whose reply does not name it.
+	if ref, commits := kept.answer(); ref != "" {
+		attrs = append(attrs, "kept_ref", ref, "kept_commits", commits)
 	}
 	switch {
 	case result.Reason != "":
@@ -195,7 +204,7 @@ func validNodeLeftoversReason(reason string) bool {
 	switch reason {
 	case "unmerged", "submodule", "filtered", "staged_differs", "credential_name",
 		"not_regular", "unreadable", "too_large", "secret_like_content",
-		"save_failed", "patch_mismatch", "changed_after_save":
+		"save_failed", "patch_mismatch", "changed_after_save", "commits_unsaved":
 		return true
 	}
 	return false
@@ -203,6 +212,11 @@ func validNodeLeftoversReason(reason string) bool {
 
 func validNodeLeftoversSave(result nodeWorktreeRemoveResult) bool {
 	if result.Job != "" && !validNodeJobName(result.Job) {
+		return false
+	}
+	if (result.KeptRef == "") != (result.KeptCommits == 0) || result.KeptCommits < 0 ||
+		result.KeptRef != "" && (!validNodeKeptRef(result.KeptRef) ||
+			result.Outcome != nodeRemoveLeftoversUnsaved && result.LeftoversDocument == "") {
 		return false
 	}
 	if result.Outcome == nodeRemoveLeftoversUnsaved {
@@ -408,10 +422,17 @@ func nodeLeftoversTextPaths(ctx context.Context, top, head, tree string) ([]stri
 	if err != nil {
 		return nil, err
 	}
+	return nodeLeftoversBinaryWithoutNUL(ctx, top, out)
+}
+
+// nodeLeftoversBinaryWithoutNUL reads `diff --raw --numstat -z` output for the
+// paths of binary hunks with no NUL byte on either side.
+func nodeLeftoversBinaryWithoutNUL(ctx context.Context, top, out string) ([]string, error) {
 	// Raw records (":modes ids status", path) come first, then numstat records
 	// ("added\tdeleted\tpath", with "-" for both counts of a binary hunk).
 	blobs := map[string][]string{}
 	var paths []string
+	var err error
 	items := handoverNULs(out)
 	for i := 0; i < len(items); i++ {
 		if fields := strings.Fields(items[i]); strings.HasPrefix(items[i], ":") && len(fields) == 5 && i+1 < len(items) {
@@ -1099,7 +1120,9 @@ func nodeLeftoversTree(ctx context.Context, root *os.File, top, scratch, head st
 // nodeSaveLeftovers puts the edits on hk and proves them. A zero refusal means
 // the returned record restores the checkout; the caller then removes
 // saved.objects.
-func (c *HubClient) nodeSaveLeftovers(ctx context.Context, root *os.File, top, branch, head, job string, leftovers nodeRemoveLeftovers) (nodeLeftoversSaved, nodeWorktreeRemoveResult) {
+// With keep_commits it first puts head's commits on GitHub, after every check
+// that sends nothing; kept holds what is then known of them.
+func (c *HubClient) nodeSaveLeftovers(ctx context.Context, root *os.File, top, branch, head, job string, leftovers nodeRemoveLeftovers, kept *nodeKeptCommits) (nodeLeftoversSaved, nodeWorktreeRemoveResult) {
 	head = strings.ToLower(head)
 	var none nodeLeftoversSaved
 	var changed []string
@@ -1153,8 +1176,20 @@ func (c *HubClient) nodeSaveLeftovers(ctx context.Context, root *os.File, top, b
 	if err != nil {
 		return refuse(nodeHKSaveErrorReason(err), changed...)
 	}
-	saveCtx, cancel := context.WithTimeout(ctx, c.leftoversSaveBudget())
-	defer cancel()
+	var text map[string][]string
+	if keep := leftovers.KeepCommits; keep != nil {
+		*kept, err = nodeKeptLook(ctx, top, head, leftovers.Pull, nodeKeptRef(keep.Job, head))
+		if err != nil {
+			return refuse("commits_unsaved")
+		}
+		if text, err = nodeKeptCheck(ctx, top, kept.commits); err != nil {
+			var refusal leftoversRefusal
+			if errors.As(err, &refusal) {
+				return refuse(refusal.reason, refusal.paths...)
+			}
+			return refuse("save_failed")
+		}
+	}
 
 	// The names go to the document and the reply in one spelling.
 	saved := nodeLeftoversSaved{objects: objects, tree: tree, job: job, changed: append([]string{}, nodeBoundUnsavedPaths(slices.Clone(changed))...)}
@@ -1162,10 +1197,16 @@ func (c *HubClient) nodeSaveLeftovers(ctx context.Context, root *os.File, top, b
 		sum := releaseArtifactBodyDigest(patch)
 		saved.patch = &nodeLeftoversPatch{SHA256: sum, Attachment: sum, Size: int64(len(patch))}
 	}
-	body, err := json.Marshal(nodeLeftoversDocument{
+	document := nodeLeftoversDocument{
 		Version: 1, Task: leftovers.Task, Pull: leftovers.Pull, Commit: head, Branch: branch,
 		Tree: tree, Patch: saved.patch, Changed: saved.changed, Job: job,
-	})
+	}
+	// The name the ref will have: the document is measured before anything is
+	// sent, and is stored only once the ref exists.
+	if len(kept.commits) > 0 {
+		document.KeptRef, document.KeptCommits = kept.ref, len(kept.commits)
+	}
+	body, err := json.Marshal(document)
 	if err != nil {
 		return refuse("save_failed", changed...)
 	}
@@ -1176,6 +1217,13 @@ func (c *HubClient) nodeSaveLeftovers(ctx context.Context, root *os.File, top, b
 		return refuse("too_large", changed...)
 	}
 
+	if len(kept.commits) > 0 {
+		if reason := c.nodeSaveCommits(ctx, evidence, top, head, leftovers.Task, kept, text); reason != "" {
+			return refuse(reason) // the commits, not the edited paths, are at fault
+		}
+	}
+	saveCtx, cancel := context.WithTimeout(ctx, c.leftoversSaveBudget())
+	defer cancel()
 	if saved.patch != nil {
 		sum := saved.patch.SHA256
 		if err := evidence.PutTaskAttachment(saveCtx, leftovers.Task, "leftovers.patch", "text/plain", patch, sum); err != nil {
