@@ -442,7 +442,9 @@ func (q *quotaStopManager) loadPolicy(ctx context.Context, now time.Time) (quota
 }
 
 // task finds the hk task bound to the job, or to the job a replacement implementer
-// inherited its task from.
+// inherited its task from. A review of a pull request with no worker job has a
+// task that names no job and nothing to inherit: there the reviewer's own record
+// naming the task id binds it (hk 11984).
 func (q *quotaStopManager) task(ctx context.Context, job HubActiveJob, inherited, taskID string) (int, time.Duration, bool) {
 	if taskID != "" {
 		b, err := q.hk.task(ctx, taskID)
@@ -457,7 +459,8 @@ func (q *quotaStopManager) task(ctx context.Context, job HubActiveJob, inherited
 				Job string `json:"job_id"`
 			} `json:"refs"`
 		}
-		if json.Unmarshal(b, &t) != nil || t.Refs.Job != job.JobID && (inherited == "" || t.Refs.Job != inherited) {
+		if json.Unmarshal(b, &t) != nil || t.Refs.Job != job.JobID && (inherited == "" || t.Refs.Job != inherited) &&
+			(job.Role != "reviewer" || inherited != "" || t.Refs.Job != "") {
 			q.logger.Warn("quota-stop task lookup failed", "job", job.JobID, "task", taskID, "error", "unreadable_or_unbound_task")
 			return 0, 0, false
 		}
