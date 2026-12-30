@@ -1,0 +1,16 @@
+╭─── Checking the change ───────────────────────────────────────────────────────────────────────────────────────────╮
+│ … earlier output                                                                                                   │
+╰─── execute · ⏱ 82ms/5m ──────────────────────────────────────────────────────────────────────────────────────────╯
+
+ ⏱ 24m15s · 499K tok · $0.20 this turn
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ✘ Retry failed after 1 attempts: 400 You have insufficient credits to make this request. Please purchase more
+   credits to continue using the service. (type=invalid_request_error param=BAD_REQUEST)
+   raw-http-request=/home/user/.omp/logs/request.json
+ Dismissed when you send your next message.
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+                                                                                       📨 BRIEF: Read the example brief
+ π > ◒ DeepSeek V4.1 Flash > 🌳 …example/project-checkout > ⑂ detached > $0.20 ▶─⇲┄┄┄┄┄┄38%───┃──────1M─
+╰─

@@ -433,11 +433,17 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 	afterPrompt, afterEdge, boxed, statusArea := false, false, false, false
 	// dialog marks the rows after Claude's limit dialog (hk 10462).
 	dialog := false
+	// banner marks a status read from omp's pinned error banner (hk 11975).
+	banner := false
 	rows := strings.Split(strings.ReplaceAll(screen, "\r", ""), "\n")
 	for i := 0; i < len(rows); i++ {
 		raw := rows[i]
 		line := strings.TrimSpace(raw)
 		indent := len(raw) - len(strings.TrimLeft(raw, " \t"))
+		message, used, pinned := ompBannerError(rows[i:])
+		if pinned = pinned && isStatus(message); pinned {
+			line, i = message, i+used-1
+		}
 		prevEdge := afterEdge
 		afterEdge = ruleLine(line) && afterPrompt
 		afterPrompt = promptChrome(line)
@@ -496,6 +502,9 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 			// dialog is drawn where the composer would be, so the row is Claude's
 			// answer to that turn (hk 10462).
 			later = true
+		case banner && ompBelowBanner(rows, i):
+			// Not kept in the block: the title is free text, which must not
+			// name a pool or a reset.
 		case promptChrome(line) || !open && footerLine(line) &&
 			(!devinModelFooterHintRow(line) || prevEdge) && (!devinModelFooterGaugeRow(line) || prevEdge):
 			tail = append(tail, line)
@@ -503,6 +512,8 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 			tail = append(tail, "────")
 		case userTurn(line):
 			open, gap = true, false
+			// omp dismisses its banner on the next message.
+			later = later || banner
 		default:
 			dailyRow := devinDailyPaidRow(line)
 			line = strings.TrimLeft(line, statusPrefixes)
@@ -524,7 +535,7 @@ func statusBlockOf(screen string, isStatus func(string) bool) (string, string, b
 				tail = append(tail, line)
 			} else if isStatus(line) && (!devinDailyPaidRow(line) || dailyRow) {
 				status, tail, found, later, open = line, nil, true, false, false
-				dialog = menu
+				dialog, banner = menu, pinned
 				i += chrome
 				statusArea = false
 				boxed = prevEdge
