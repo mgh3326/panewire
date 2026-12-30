@@ -141,6 +141,25 @@ func (s *TaskPaneSweeper) paneSweepSilentDue(ctx context.Context, j Job, now tim
 	return paneSweepSilence{activity: activity.UTC(), lastKind: kind}, true
 }
 
+// paneSweepSilentOwnAgent reports that the row under the job's pane is still its
+// own agent, so a silent close herdr never answered did not land. It takes two
+// rows the ownership proof refuses: a continued conversation, as
+// continuedPaneRow recognises it, and with no recorded session the job's name
+// and tab in any status. It only withdraws that close; it allows none.
+func paneSweepSilentOwnAgent(route string, j Job, agents []Agent) bool {
+	ag, _ := paneAgentRow(agents, j.Pane)
+	switch paneOwnershipProof(j, agents) {
+	case "":
+		return true
+	case "session_mismatch":
+		_, continued := continuedPaneRow(route, j, ag)
+		return continued
+	case "session_unrecorded":
+		return ag.Name == j.Label && (j.Tab == "" || ag.Tab == j.Tab)
+	}
+	return false
+}
+
 // paneSweepSilentPaneLeft reports that the job's pane is idle or done and the
 // ordinary close's ownership proof holds. An open question does not hold it.
 func (s *TaskPaneSweeper) paneSweepSilentPaneLeft(a *App, j Job, agents []Agent, now time.Time, continued bool) bool {
