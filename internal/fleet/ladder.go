@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -153,12 +154,7 @@ func (a *App) NextLadderRung(ctx context.Context, from LadderPick, grade, t stri
 // model is an exact match even if its last word is itself an effort.
 func (fam LadderFamily) ladderPosition(rows []CatalogRow, from LadderPick) (string, string) {
 	if slices.Contains(fam.Models, from.Profile) {
-		for _, row := range rows {
-			if row.Pool == from.Pool && row.Profile == from.Profile && row.Effort != "" {
-				return from.Profile, row.Effort
-			}
-		}
-		return from.Profile, from.Effort
+		return from.Profile, bareModelEffort(rows, from)
 	}
 	var model, effort string
 	for _, candidate := range fam.Models {
@@ -168,6 +164,31 @@ func (fam LadderFamily) ladderPosition(rows []CatalogRow, from LadderPick) (stri
 		}
 	}
 	return model, effort
+}
+
+// bareModelEffort is the effort a model without one in its name ran at: the
+// recorded effort when it names a catalog rung of the model, retired or not,
+// else the first live bare row's, else the first retired bare row's, else the
+// recorded effort.
+func bareModelEffort(rows []CatalogRow, from LadderPick) string {
+	var live, retired string
+	for _, row := range rows {
+		if row.Pool != from.Pool || row.Effort == "" {
+			continue
+		}
+		bare := row.Profile == from.Profile
+		if row.Effort == from.Effort && (bare || row.Profile == from.Profile+"-"+from.Effort) {
+			return from.Effort
+		}
+		switch {
+		case !bare:
+		case row.RetiredAt == nil:
+			live = cmp.Or(live, row.Effort)
+		default:
+			retired = cmp.Or(retired, row.Effort)
+		}
+	}
+	return cmp.Or(live, retired, from.Effort)
 }
 
 // ladderNextEffort is step 1: the same model one effort step up, up to the
