@@ -31,6 +31,10 @@ func handoverPolicy() quotaPolicy {
 func handoverFixture(t *testing.T, job string, priority int, expected time.Duration, heldProfile ...string) *quotaReplaceFixture {
 	t.Helper()
 	f := newQuotaReplaceFixtureLogged(t, "implementer", job, nil, io.Discard, heldProfile...)
+	return configureHandoverFixture(f, job, priority, expected)
+}
+
+func configureHandoverFixture(f *quotaReplaceFixture, job string, priority int, expected time.Duration) *quotaReplaceFixture {
 	f.hub.mu.Lock()
 	f.hub.nodes["machine-a"].capabilities[hubCapabilityCloseOps] = true
 	f.hub.nodes["machine-a"].capabilities[hubCapabilityHandoverCheck] = true
@@ -292,7 +296,7 @@ func TestPoolHandoverUrgentImplementerIsHandedOverByTheHub(t *testing.T) {
 	}
 }
 
-func TestPoolHandoverRefusesIneligibleWorktreeBeforeCreatingARow(t *testing.T) {
+func TestPoolHandoverRefusesIneligibleWorktreeBeforeCreatingAClose(t *testing.T) {
 	for _, reason := range []string{handoverDirty, handoverUnpushed} {
 		t.Run(reason, func(t *testing.T) {
 			const job = "ineligible-job"
@@ -301,7 +305,7 @@ func TestPoolHandoverRefusesIneligibleWorktreeBeforeCreatingARow(t *testing.T) {
 			if result.action != poolJobNotified || result.why != reason {
 				t.Fatalf("sweep=%+v", result)
 			}
-			if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), job); len(rows) != 0 {
+			if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), job); len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal {
 				t.Fatalf("rows=%+v", rows)
 			}
 			lines := ownerLines(t, f.hub, "pool-exhausted:")
@@ -489,6 +493,10 @@ func TestPoolHandoverFailedSuccessorEndsTheRowWithTheFallbackNotice(t *testing.T
 		t.Fatal(err)
 	}
 	finishSettled(t, f)
+	items, err := f.hub.inbox.store.list(f.holder.Owner, false)
+	if err != nil || len(items) != 1 || items[0].Event.NotifyType != "blocked" {
+		t.Fatalf("items=%+v err=%v", items, err)
+	}
 	lines := ownerLines(t, f.hub, "pool-handover:")
 	if len(lines) != 1 || !strings.Contains(lines[0], "hand-over of "+job+" failed") || !strings.Contains(lines[0], "panewire spawn") || !strings.Contains(lines[0], "no_pool") {
 		t.Fatalf("owner lines=%q", lines)
@@ -574,7 +582,7 @@ func TestPoolHandoverStopsAtTheReplacementLimit(t *testing.T) {
 	if result.action != poolJobNotified || result.why != "replacement_limit" {
 		t.Fatalf("sweep=%+v", result)
 	}
-	if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), job); len(rows) != 0 {
+	if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), job); len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal {
 		t.Fatalf("rows=%+v", rows)
 	}
 	lines := ownerLines(t, f.hub, "pool-exhausted:")
@@ -620,7 +628,7 @@ func TestPoolHandoverFallsBackBeforeTheClose(t *testing.T) {
 			} else if result := sweepHandover(t, f, window5h(), patch); result.action != poolJobNotified || result.why != tc.why {
 				t.Fatalf("sweep=%+v, want the owner notice for %s", result, tc.why)
 			}
-			if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), tc.job); len(rows) != 0 {
+			if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), tc.job); len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal {
 				t.Fatalf("rows=%+v", rows)
 			}
 		})
@@ -1188,7 +1196,7 @@ func TestPoolHandoverDropsAPinnedProfileAndBoundsTheLabel(t *testing.T) {
 
 // Round 4 (PR #687 head 22178c8d).
 
-// A continuation that exceeds the brief cap is refused before a row exists.
+// A continuation that exceeds the brief cap is refused before a close exists.
 func TestPoolHandoverValidatesTheFinalSuccessorBeforeTheClose(t *testing.T) {
 	const job = "big-brief"
 	f := handoverFixture(t, job, 1, 0)
@@ -1196,7 +1204,7 @@ func TestPoolHandoverValidatesTheFinalSuccessorBeforeTheClose(t *testing.T) {
 	if result := sweepHandover(t, f, window5h(), handoverReadReply(job)); result.action != poolJobNotified || result.why != "invalid_successor" {
 		t.Fatalf("sweep=%+v", result)
 	}
-	if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), job); len(rows) != 0 {
+	if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), job); len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal {
 		t.Fatalf("rows=%+v", rows)
 	}
 }

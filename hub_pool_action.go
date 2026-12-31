@@ -549,14 +549,13 @@ func handoverFailureAdvice(reason string) string {
 }
 
 func (h *HubServer) noticeWithdrawnHandover(ctx context.Context, action poolAction) error {
-	handover := action.Data.Handover
 	eventID := handoverNoticeID(action)
 	owned, err := h.inbox.store.poolNoticeOwned(ctx, action.Data.Owner, eventID)
 	if err != nil || owned {
 		return err
 	}
-	text := fmt.Sprintf("[panewire] hand-over of %s failed (%s): %s %s", action.Job, handover.Reason, action.Data.Text, handoverFailureAdvice(handover.Reason))
-	result := h.relayLaneEventContext(ctx, hubJobEventPayload{EventID: eventID, JobID: laneEventTransportID(action.Data.Owner, eventID), OwnerLane: action.Data.Owner, NotifyType: "info", Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1, Notice: ownerNoticeFor(action.Job, "hand_over_failed", true)}, nil)
+	text := failedHandoverText(action)
+	result := h.relayLaneEventContext(ctx, hubJobEventPayload{EventID: eventID, JobID: laneEventTransportID(action.Data.Owner, eventID), OwnerLane: action.Data.Owner, NotifyType: "blocked", Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1}, nil)
 	if result.ID == 0 || result.PersistFailed {
 		return errors.New("owner notice unavailable")
 	}

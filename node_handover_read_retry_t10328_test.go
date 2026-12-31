@@ -23,13 +23,13 @@ import (
 // worktree. calls holds every git and herdr call of it in order, and a test
 // replaces the call at a position of that list.
 type handoverReadRig struct {
-	client       *HubClient
-	fake         *nodeFakeHerdr
-	work, origin string
-	args         map[string]any
-	calls        []string
-	replace      map[int]func(context.Context) ([]byte, error)
-	logs         *bytes.Buffer
+	client               *HubClient
+	fake                 *nodeFakeHerdr
+	work, origin, commit string
+	args                 map[string]any
+	calls                []string
+	replace              map[int]func(context.Context) ([]byte, error)
+	logs                 *bytes.Buffer
 }
 
 // newHandoverReadRig builds the close of a clean, pushed worktree, or with
@@ -39,7 +39,7 @@ func newHandoverReadRig(t *testing.T, snapshot bool) *handoverReadRig {
 	work, origin, commit := handoverRepo(t)
 	inbox := t.TempDir()
 	fake := &nodeFakeHerdr{agents: []string{nodeAgentList(nodeAgentJSON("w1:p1", "job-a", "idle", work))}, read: nodeReapScreen("❯ ")}
-	rig := &handoverReadRig{client: closeOpNode(t, inbox, fake), fake: fake, work: work, origin: origin,
+	rig := &handoverReadRig{client: closeOpNode(t, inbox, fake), fake: fake, work: work, origin: origin, commit: commit,
 		replace: map[int]func(context.Context) ([]byte, error){}}
 	if snapshot {
 		dirtySnapshotWorktree(t, work)
@@ -422,8 +422,8 @@ func TestHandoverCheckRetriesAFailedRead_t10328(t *testing.T) {
 	}{
 		{"ls-remote once", "ls-remote", "prepare", handoverCheckOK, 1},
 		{"status once", "status", "local", handoverCheckOK, 1},
-		{"ls-remote twice", "ls-remote", "prepare", handoverGitFailed, 2},
-		{"status twice", "status", "local", handoverGitFailed, 2},
+		{"ls-remote twice", "ls-remote", "prepare", "git_unread", 2},
+		{"status twice", "status", "local", "git_unread", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rig := newHandoverReadRig(t, false)
@@ -563,4 +563,30 @@ func TestHandoverDoesNotRetryOnceTheContextEndedDuringTheLook_t10328(t *testing.
 			rig.wantWarnings(t, handoverHalfLocal, "status", false, 1)
 		})
 	}
+}
+
+func TestHandoverCheckRemoteTimeout(t *testing.T) {
+	old := handoverRemoteTimeout
+	handoverRemoteTimeout = 15 * time.Millisecond
+	t.Cleanup(func() { handoverRemoteTimeout = old })
+	rig := newHandoverReadRig(t, false)
+	git := rig.client.nodeGit
+	reads := 0
+	rig.client.nodeGit = func(ctx context.Context, args ...string) ([]byte, error) {
+		if nodeGitSubcommand(args) == "ls-remote" {
+			reads++
+			if reads == 1 {
+				return hangRead(ctx)
+			}
+			return []byte(rig.commit + "\trefs/heads/wk/task\n"), nil
+		}
+		return git(ctx, args...)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	result := rig.client.handoverCheck(ctx, nodeHandoverCheckArgs{Job: closeOpJob, Cwd: rig.work, Origin: rig.origin, Branch: "wk/task"})
+	if result.Outcome != handoverCheckOK || reads != 2 {
+		t.Fatalf("check=%+v reads=%d", result, reads)
+	}
+	rig.wantWarnings(t, handoverHalfPrepare, "ls-remote", true, 1)
 }

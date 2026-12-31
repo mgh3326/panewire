@@ -66,6 +66,11 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 		missing = append(missing, "stop_seq_unfenced")
 	}
 	exhaustion := poolExhaustion{Cause: poolCauseQuotaStop, StopSeq: stopSeq, StopEvent: event.EventID}
+	exhaustion.AnnouncedAt, _ = quotaStopReasonAt(event.Reason)
+	if quotaStopReasonResetObserved(event.Reason) {
+		_, reset := quotaStopReasonFields(event.Reason)
+		exhaustion.Reset, _ = time.Parse(time.RFC3339, reset)
+	}
 	app, err := h.newSpawnApp(io.Discard, io.Discard)
 	if err != nil {
 		return quotaStopRetry
@@ -172,13 +177,11 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 		// hk still records READY. The stop can have an owner decision, but
 		// cannot authorize a close or successor (docs/quota-stop.md).
 		exhaustion.StopEvent = quotaCapabilityStopEventID(event)
-		stopPool, resetAt := quotaStopReasonFields(event.Reason)
+		stopPool, _ := quotaStopReasonFields(event.Reason)
 		if spawnargs.ValuePattern.MatchString(stopPool) {
 			exhaustion.Pool = stopPool
 		}
-		if quotaStopReasonResetObserved(event.Reason) {
-			exhaustion.Reset, _ = time.Parse(time.RFC3339, resetAt)
-		}
+
 		result = h.refuseAnnouncedHandover(ctx, exhaustion, holder, role, quotaHandoverRevivedAuthorRefusal)
 	} else if in.bound != holder.Job {
 		// Another job holds the task now; replacing this one would start a second
@@ -259,12 +262,7 @@ func (h *HubServer) savedStopOutcome(ctx context.Context, event hubJobEventPaylo
 		case poolActionKindHandover:
 			return quotaStopSettled, true
 		case poolActionKindRefusal:
-			task := hubSpawnTask{Job: event.JobID, Owner: row.Data.Owner}
-			exhaustion := poolExhaustion{Pool: handover.Pool, Cause: handover.Cause, StopSeq: handover.StopSeq, StopEvent: handover.StopEvent}
-			if handover.Reason == quotaHandoverRevivedAuthorRefusal {
-				exhaustion.Reset = handover.exhaustion().Reset
-			}
-			if result := h.notifyPoolExhaustedAs(ctx, exhaustion, task, "implementer", handover.Reason, poolStopNoticeID(event.JobID, stopEvent)); result.acted() {
+			if result := h.sendHandoverRefusal(ctx, row); result.acted() {
 				return quotaStopSettled, true
 			}
 			return quotaStopRetry, true

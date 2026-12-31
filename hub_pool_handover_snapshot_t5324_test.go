@@ -46,7 +46,10 @@ func sweepHandoverSnapshot(t *testing.T, f *quotaReplaceFixture, exhaustion pool
 	t.Helper()
 	f.holder.Outcome.AccountKey = exhaustion.Account
 	done := make(chan poolJobResult, 1)
-	go func() { done <- f.hub.sweepPoolJob(t.Context(), exhaustion, f.holder) }()
+	if !f.hub.poolSweep.claim(f.job) {
+		t.Fatal("previous sweep still holds the job")
+	}
+	go func() { done <- f.hub.sweepClaimedPoolJob(t.Context(), exhaustion, f.holder) }()
 	command := nodeCommandRead(t, f.node)
 	if string(command["op"]) != `"job.result"` {
 		t.Fatalf("first node command %s, want job.result", command["op"])
@@ -151,7 +154,7 @@ func TestPoolHandoverSnapshotsADirtyWorktreeBeforeClose(t *testing.T) {
 	}
 }
 
-// A snapshot that fails or is refused means no close, no row, and an owner
+// A snapshot that fails or is refused means no close, a refusal row, and an owner
 // notice naming the reason.
 func TestPoolHandoverSnapshotFailureSendsANoticeAndNoClose(t *testing.T) {
 	for _, tc := range []struct {
@@ -163,7 +166,6 @@ func TestPoolHandoverSnapshotFailureSendsANoticeAndNoClose(t *testing.T) {
 		{"unproven on origin", map[string]any{"outcome": handoverSnapshotUnproven}, "snapshot_origin_mismatch"},
 		{"refused state", map[string]any{"outcome": handoverSnapshotRefused, "reason": handoverRefusedUnmerged}, "snapshot_refused_unmerged_index"},
 		{"epoch behind the node's", map[string]any{"outcome": handoverEpochMismatch}, "snapshot_epoch_mismatch"},
-		{"node error", map[string]any{"error": "snapshot_failed"}, "snapshot_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := handoverSnapshotFixture(t, "snapfail-job", 1, 0)
@@ -171,7 +173,7 @@ func TestPoolHandoverSnapshotFailureSendsANoticeAndNoClose(t *testing.T) {
 			if result.action != poolJobNotified || result.why != tc.wantWhy {
 				t.Fatalf("sweep=%+v want why=%s", result, tc.wantWhy)
 			}
-			if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), f.job); len(rows) != 0 {
+			if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), f.job); len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal {
 				t.Fatalf("rows=%+v", rows)
 			}
 			lines := ownerLines(t, f.hub, "pool-exhausted:")
@@ -190,7 +192,7 @@ func TestPoolHandoverWithoutSnapshotCapabilityKeepsCleanOnly(t *testing.T) {
 	if result.action != poolJobNotified || result.why != handoverDirty {
 		t.Fatalf("sweep=%+v", result)
 	}
-	if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), f.job); len(rows) != 0 {
+	if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), f.job); len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal {
 		t.Fatalf("rows=%+v", rows)
 	}
 	lines := ownerLines(t, f.hub, "pool-exhausted:")
@@ -252,5 +254,26 @@ func TestSuccessorCheckoutFetchGrammar(t *testing.T) {
 	bad := strings.Replace(raw, `"fetch":"`+handoverSnapshotRef("job-a", handoverSnapCommit), `"fetch":"refs/heads/main`, 1)
 	if _, ok := decodeNodeCommandArgs(nodeCommandWorktreePrepare, json.RawMessage(bad)); ok {
 		t.Fatal("node accepts an arbitrary fetch ref in successor mode")
+	}
+}
+
+func TestPoolHandoverSweepRetriesUnreadEvidence(t *testing.T) {
+	for _, why := range []string{"snapshot_failed", "worktree_git_unread"} {
+		t.Run(why, func(t *testing.T) {
+			f := handoverSnapshotFixture(t, "retry-job", 1, 0)
+			e := window5h()
+			var result poolJobResult
+			if why == "snapshot_failed" {
+				result = sweepHandoverSnapshot(t, f, e, map[string]any{"outcome": handoverUnpushed}, map[string]any{"error": why})
+			} else {
+				result = sweepHandoverSnapshot(t, f, e, map[string]any{"outcome": handoverGitUnread}, nil)
+			}
+			if rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), f.job); err != nil || len(rows) != 0 || result.acted() || result.why != why || len(ownerLines(t, f.hub, "")) != 0 {
+				t.Fatalf("premature decision: %+v", result)
+			}
+			if got := sweepHandoverSnapshot(t, f, e, handoverReadReply(f.job), nil); got.action != poolJobQueued {
+				t.Fatalf("retry=%+v", got)
+			}
+		})
 	}
 }

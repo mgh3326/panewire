@@ -45,6 +45,8 @@ type poolExhaustion struct {
 	// AttemptUnavailable marks a refusal whose attempt could not be read from
 	// either close status or the node's job ledger.
 	AttemptUnavailable bool
+	AnnouncedAt        time.Time
+	Progress           handoverProgress
 }
 
 // poolCauseRetired: every catalog row of the pool is retired (hk 4625).
@@ -193,9 +195,10 @@ func (h *HubServer) exhaustionSuperseded(e poolExhaustion, now time.Time) bool {
 // fixed producer identity gives notifications durable deduplication.
 // events remembers the pool events seen, so a repeat is logged quietly.
 type poolSweepState struct {
-	mu     sync.Mutex
-	events map[string]time.Time
-	jobs   map[string]struct{}
+	mu      sync.Mutex
+	events  map[string]time.Time
+	jobs    map[string]struct{}
+	retries map[handoverRetryKey]handoverProgress
 }
 
 // seen records the pool event and reports whether it is new. An event whose
@@ -347,19 +350,11 @@ func (h *HubServer) sweepExhaustedPool(ctx context.Context, exhaustion poolExhau
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i] = h.sweepPoolJob(ctx, exhaustion, task)
+			results[i] = h.sweepClaimedPoolJob(ctx, exhaustion, task)
 			if results[i].acted() {
 				h.logger.Info("pool exhausted job", "job", task.Job, "role", results[i].role, "pool", exhaustion.Pool, "account", exhaustion.Account, "cause", exhaustion.Cause,
 					"action", results[i].action, "reason", results[i].why)
-				// A legacy node receives the existing hand-over notice. Revisit
-				// its job when close operations are later enabled.
-				// A waited stop is released too: its wait row answers a repeat,
-				// and a later stop with another reset must reach the job (hk 4633).
-				if poolClaimReleased(results[i]) {
-					h.poolSweep.release(task.Job)
-				}
-			} else {
-				h.poolSweep.release(task.Job)
+
 			}
 		}()
 	}
@@ -381,6 +376,16 @@ func (h *HubServer) sweepExhaustedPool(ctx context.Context, exhaustion poolExhau
 	}
 	level("pool exhausted sweep", "pool", exhaustion.Pool, "account", exhaustion.Account, "cause", exhaustion.Cause, "reset", exhaustion.Reset.Format(time.RFC3339),
 		"jobs", len(onPool), "notified", notified, "skipped", skippedSummary(skipped))
+}
+
+// sweepClaimedPoolJob runs after claim. An unanswered probe must leave
+// the job free for the next pass, as must a wait for a particular reset.
+func (h *HubServer) sweepClaimedPoolJob(ctx context.Context, e poolExhaustion, task hubSpawnTask) poolJobResult {
+	result := h.sweepPoolJob(ctx, e, task)
+	if !result.acted() || poolClaimReleased(result) {
+		h.poolSweep.release(task.Job)
+	}
+	return result
 }
 
 // poolClaimReleased reports a notified result whose job claim the sweep
@@ -406,7 +411,7 @@ func skippedSummary(skipped map[string]int) string {
 // respawn it with the new task/job binding. A free-limit reset inside the pane's
 // wait horizon never reaches this text (waitable_reset, above).
 func poolExhaustionText(exhaustion poolExhaustion, job string) string {
-	respawn := fmt.Sprintf("Close it with `panewire job close %s --lane <lane> --outcome superseded --reason \"pool exhausted\"`, rebind its hk task to a new job id, then run `panewire spawn -c <checkout> -p <brief> -w <workspace> -l <label> --t T1 --task <task-id> --job <new-job-id> -m auto --role implementer --owner <lane>`.", job)
+	respawn := poolRespawnText(job)
 	switch exhaustion.Cause {
 	case poolCauseRetired:
 		return fmt.Sprintf("Pool %s has no live catalog row left for job %s; %s", exhaustion.Pool, job, respawn)
@@ -523,4 +528,8 @@ func (h *HubServer) poolExhaustionJobs(ctx context.Context, exhaustion poolExhau
 		onPool = append(onPool, task)
 	}
 	return onPool, nil
+}
+
+func poolRespawnText(job string) string {
+	return fmt.Sprintf("Close it with `panewire job close %s --lane <lane> --outcome superseded --reason \"pool exhausted\"`, rebind its hk task to a new job id, then run `panewire spawn -c <checkout> -p <brief> -w <workspace> -l <label> --t T1 --task <task-id> --job <new-job-id> -m auto --role implementer --owner <lane>`.", job)
 }
