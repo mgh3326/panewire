@@ -324,6 +324,16 @@ func loadHubJobEvents(eventsDir string) (hubJobEventsLoad, bool) {
 	return load, true
 }
 
+// quotaStopRetry matches another announcement for the stopped pane. A final
+// loss has already closed the attempt (internal/fleet/watch_quota_stop.go).
+func (ev *hubIndexedEvent) quotaStopRetry(paneID string) bool {
+	if ev.kind != "job.lost" || ev.event.reason() != "quota_stop" || ev.event.Payload.Final {
+		return false
+	}
+	pane := ev.event.paneID()
+	return pane == "" || pane == paneID
+}
+
 // reduceHubJobEvents folds a job's events, in file order, into its claim,
 // spawned pane and newest event.
 func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction {
@@ -389,24 +399,26 @@ func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction 
 			}
 			r.active, r.claimTime, r.paneID, r.profile = r.ended.active, claimed, r.ended.paneID, r.ended.profile
 			r.ended = hubEndedRun{}
-		case "job.joined":
-			// An author can keep working after joining a PR. A join after
-			// a loss still rules out taking that quota stop back.
-			if !validHubActiveJob(r.active) && r.ended.kind == "job.lost" {
-				r.ended.superseded = true
-			}
 		default:
-			if hubJobEndKind(ev.kind) || ev.kind == "job.handed_off" {
-				if validHubActiveJob(r.active) {
-					r.ended = hubEndedRun{
-						active: r.active, claimTime: r.claimTime, paneID: r.paneID, profile: r.profile,
-						kind: ev.kind, reason: ev.event.reason(), completedAt: ev.eventTime,
-						revivedCompletion: r.revivedCompletion,
-					}
-				} else {
-					// A later end (including lease release) fences a quota resume.
-					// Completed-pane revival still needs the run across cleanup.
+			end := hubJobEndKind(ev.kind)
+			if !end && ev.kind != "job.joined" && ev.kind != "job.handed_off" {
+				continue
+			}
+			if !validHubActiveJob(r.active) {
+				// Watcher startup can fail after the announcement was written.
+				// Its retry keeps the first loss and cannot undo a later end.
+				if !ev.quotaStopRetry(r.ended.paneID) {
 					r.ended.superseded = true
+				}
+				continue
+			}
+			// A join or hand-off leaves a live run in the active scan.
+			if end {
+				r.ended = hubEndedRun{
+					active: r.active, claimTime: r.claimTime, paneID: r.paneID, profile: r.profile,
+					kind: ev.kind, reason: ev.event.reason(), completedAt: ev.eventTime,
+					revivedCompletion: r.revivedCompletion,
+					superseded:        ev.event.Payload.Final,
 				}
 				r.revivedCompletion = time.Time{}
 				r.active, r.claimTime, r.paneID = HubActiveJob{}, time.Time{}, ""

@@ -462,14 +462,54 @@ func TestHubJobIndexQuotaStopResume(t *testing.T) {
 	spawn := hubIndexedEvent{kind: "job.spawned", event: hubInboxEvent{PaneID: "w:p1", Profile: "synthetic"}}
 	lost := hubIndexedEvent{kind: "job.lost", event: hubInboxEvent{Reason: "quota_stop"}}
 	resume := hubIndexedEvent{kind: "job.reprompted", eventTime: claimed.Add(time.Hour), event: hubInboxEvent{Reason: "quota_stop_resumed", PaneID: "w:p1"}}
-	t.Run("join keeps the running attempt", func(t *testing.T) {
-		events := []hubIndexedEvent{claim, spawn, {kind: "job.joined"}, resume}
-		r := reduceHubJobEvents("job-active", events)
-		job, ok := r.activeJob()
-		if !ok || job.Epoch != 7 || job.Pane != "w:p1" || !r.claimTime.Equal(claimed) || r.ended.kind != "" {
-			t.Fatalf("join or stray quota resume changed the live run: %+v", r)
-		}
-	})
+	for _, kind := range []string{"job.joined", "job.handed_off"} {
+		t.Run("live "+kind, func(t *testing.T) {
+			events := []hubIndexedEvent{claim, spawn, {kind: kind}}
+			for _, ledger := range [][]hubIndexedEvent{events, append(events, resume)} {
+				r := reduceHubJobEvents("job-active", ledger)
+				job, ok := r.activeJob()
+				if !ok || job.Epoch != 7 || job.Pane != "w:p1" || !r.claimTime.Equal(claimed) || r.ended.kind != "" {
+					t.Fatalf("%s or stray quota resume changed the live run: %+v", kind, r)
+				}
+			}
+		})
+	}
+	announcement := lost
+	announcement.event.PaneID = spawn.event.PaneID
+	otherPane := announcement
+	otherPane.event.PaneID = "w:p2"
+	final := announcement
+	final.event.Payload.Final = true
+	otherLoss := lost
+	otherLoss.event.Reason = "timeout"
+	for _, tc := range []struct {
+		name      string
+		afterLoss []hubIndexedEvent
+		live      bool
+	}{
+		{"retry same pane", []hubIndexedEvent{announcement}, true},
+		{"retry implicit pane", []hubIndexedEvent{lost}, true},
+		{"retry other pane", []hubIndexedEvent{otherPane, announcement}, false},
+		{"final loss", []hubIndexedEvent{final, announcement}, false},
+		{"retry after other loss", []hubIndexedEvent{otherLoss, announcement}, false},
+		{"retry after release", []hubIndexedEvent{{kind: "quota_pool.release"}, announcement}, false},
+		{"retry after hand-off", []hubIndexedEvent{{kind: "job.handed_off"}, announcement}, false},
+		{"retry after join", []hubIndexedEvent{{kind: "job.joined"}, announcement}, false},
+		{"retry after revocation", []hubIndexedEvent{{kind: "job.revoked"}, announcement}, false},
+		{"retry after completion", []hubIndexedEvent{{kind: "job.completed"}, announcement}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := append([]hubIndexedEvent{claim, spawn, announcement}, tc.afterLoss...)
+			r := reduceHubJobEvents("job-active", append(events, resume))
+			job, ok := r.activeJob()
+			if ok != tc.live {
+				t.Fatalf("want live=%t, got %+v", tc.live, r)
+			}
+			if ok && (!r.claimTime.Equal(claimed) || job.Epoch != 7 || job.Pane != spawn.event.PaneID) {
+				t.Fatalf("retry changed the original attempt: %+v", r)
+			}
+		})
+	}
 	t.Run("completed pane survives release cleanup", func(t *testing.T) {
 		completed := hubIndexedEvent{kind: "job.completed", eventTime: claimed.Add(time.Minute)}
 		revive := resume
@@ -500,7 +540,6 @@ func TestHubJobIndexQuotaStopResume(t *testing.T) {
 		{"unknown loss", "job.lost", "", "w:p1", false},
 		{"revoked", "job.revoked", "quota_stop", "w:p1", false},
 		{"completed", "job.completed", "quota_stop", "w:p1", false},
-		{"handed off", "job.handed_off", "quota_stop", "w:p1", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			end, prompt := lost, resume
