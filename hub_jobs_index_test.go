@@ -522,3 +522,26 @@ func TestHubJobIndexQuotaStopResume(t *testing.T) {
 		})
 	}
 }
+
+func TestHubJobIndexJoinedAuthorCompletion(t *testing.T) {
+	root := t.TempDir()
+	const job = "job-author"
+	const pane = "w:p1"
+	at := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	writeR20T6Job(t, root, job, pane, at)
+	writeJobEvent(t, root, job, 3, "job.joined", map[string]any{"pr": "42"}, at.Add(time.Second))
+	completedAt := at.Add(2 * time.Second)
+	writeJobEvent(t, root, job, 4, "job.completed", map[string]any{"pane_id": pane}, completedAt)
+	ix := hubIndexFor(root)
+	completed, err := ix.completedJobsByPane(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := completed[pane]; got.JobID != job || got.LastEventAt != completedAt.Format(time.RFC3339Nano) {
+		t.Errorf("completed author = %+v, want %s at %v", got, job, completedAt)
+	}
+	writeJobEvent(t, root, job, 5, "job.reprompted", map[string]any{"pane_id": pane, "reason": "completed_pane_busy"}, at.Add(3*time.Second))
+	if got, ok, err := ix.revivedCompletionForJob(t.Context(), job); err != nil || !ok || !got.Equal(completedAt) {
+		t.Fatalf("revived author completion = %v, ok=%t err=%v, want %v", got, ok, err, completedAt)
+	}
+}

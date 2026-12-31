@@ -397,6 +397,11 @@ func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction 
 						kind: ev.kind, reason: ev.event.reason(), completedAt: ev.eventTime,
 						revivedCompletion: r.revivedCompletion,
 					}
+				} else if r.ended.kind == "job.joined" && !r.ended.superseded && ev.kind == "job.completed" {
+					// A PR author joins its change before completing the same run.
+					r.ended.kind = ev.kind
+					r.ended.reason = ev.event.reason()
+					r.ended.completedAt = ev.eventTime
 				} else {
 					// A later end (including lease release) fences a quota resume.
 					// Completed-pane revival still needs the run across cleanup.
