@@ -879,6 +879,23 @@ func (h *HubServer) prepareHandover(ctx context.Context, exhaustion *poolExhaust
 	if label := hubSpawnArg(request.Args, "-l"); label != "" && !fleet.ValidAgentName(label) {
 		return nil, "invalid_label", false
 	}
+	// Only a valid successor can justify publishing the predecessor's files.
+	notes := h.handoverJobNotes(ctx, host, task.Job, taskID)
+	budget := min(4<<10, hubSpawnMaxBriefBytes-len(request.Brief))
+	paragraph := handoverJobParagraph(host, task.Job, notes, budget)
+	if paragraph == "" {
+		// The hand-over must still proceed when the original instructions
+		// and the checkout note already consume the entire brief.
+		h.logger.Warn("no room for hand-over notes in successor brief", "job", task.Job, "available_bytes", budget)
+	} else {
+		withNotes := request
+		withNotes.Brief += paragraph
+		if _, err := fleet.ValidateSubmission(withNotes); err == nil {
+			request = withNotes
+		} else {
+			h.logger.Warn("hand-over notes did not validate in successor brief", "job", task.Job)
+		}
+	}
 	return &poolHandover{Successor: request, Job: newJob, Pool: exhaustion.Pool, Cause: exhaustion.Cause, Reset: exhaustionResetUnix(*exhaustion), Account: exhaustion.Account,
 		Task: taskID, Cwd: probe.row.Cwd, Branch: read.Branch, Snapshot: snapshot, StopSeq: exhaustion.StopSeq, StopEvent: exhaustion.StopEvent, Attempt: exhaustion.StopAttempt}, "", false
 }
@@ -1031,6 +1048,81 @@ func handoverSuccessorRequest(old fleet.Submission, oldJob, newJob, exclude, hos
 	next.Repository = fleet.Repository{Name: old.Repository.Name, Origin: checkout.Origin, Worktree: dir, Checkout: checkout}
 	next.Brief = strings.TrimRight(old.Brief, "\n") + handoverNote(oldJob, exhaustion, read, snapshot, host, hubSpawnArg(next.Args, "--report-relative"))
 	return next, nil
+}
+
+func (h *HubServer) handoverJobNotes(ctx context.Context, host, job, taskID string) *nodeJobNotesResult {
+	task, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || task <= 0 || !h.nodeHasCapability(host, hubCapabilityJobNotes) {
+		return nil
+	}
+	var result nodeJobNotesResult
+	args := nodeJobNotesArgs{Job: job, Task: task}
+	wait := hubNodeWait(h.nodeCommandWait, hubNodeCommandWait)
+	if !h.nodeCall(ctx, host, nodeCommandJobNotesSave, args, wait, &result) ||
+		result.Key != "" && !strings.HasPrefix(result.Key, "handover-notes/"+job+"/sha256/") {
+		h.logger.Warn("hand-over notes unavailable", "job", job)
+		return &nodeJobNotesResult{Outcome: "unavailable"}
+	}
+	if result.Outcome == "save_failed" {
+		h.logger.Warn("hand-over notes could not be saved", "job", job, "reason", result.Reason)
+	}
+	return &result
+}
+
+// Both checkout forms end with the same job-folder paragraph (docs/quota-stop.md).
+func handoverJobParagraph(host, job string, notes *nodeJobNotesResult, budget int) string {
+	// Every form is a complete paragraph, including the final newline.
+	firstWithin := func(forms ...string) string {
+		for _, form := range forms {
+			if len(form)+1 <= budget {
+				return form + "\n"
+			}
+		}
+		return ""
+	}
+	folder := fmt.Sprintf("%s:jobs/%s/", host, job)
+	full := fmt.Sprintf("\nThe old job folder is %s and ordinary cleanup removes it.", folder)
+	if notes == nil {
+		return firstWithin(full, "\n"+folder)
+	}
+	var status string
+	switch notes.Outcome {
+	case "saved":
+		status = fmt.Sprintf("Please read it first: `handoffkeep doc get %s`.", notes.Key)
+		full += fmt.Sprintf(" Saved %d files in one document.", notes.Saved)
+	case "none":
+		status = "No eligible notes were found."
+	case "not-a-job":
+		status = "The folder was missing."
+	default:
+		status = "The notes could not be saved."
+	}
+	full += " " + status
+	compact := "\n" + folder + " " + status
+	var advice, shortCounts string
+	if notes.Outcome != "not-a-job" {
+		advice = " A successor on another host cannot read the files left behind. Recreate what you need."
+		if notes.Outcome != "unavailable" {
+			shortCounts = " Left"
+			if notes.Partial {
+				full += " The count is partial."
+				shortCounts = " Left (partial)"
+			}
+			counts := fmt.Sprintf("%d files (%d bytes).", notes.Left, notes.LeftBytes)
+			full += " Left behind: " + counts
+			shortCounts += ": " + counts
+		}
+	}
+	// Reserve the continuation advice before listing whole paths, largest first.
+	var paths strings.Builder
+	for _, file := range notes.Largest {
+		entry := fmt.Sprintf(" %s (%d bytes).", file.Path, file.Size)
+		if len(full)+paths.Len()+len(entry)+len(advice)+1 > budget {
+			break
+		}
+		paths.WriteString(entry)
+	}
+	return firstWithin(full+paths.String()+advice, full, compact+shortCounts, compact, "\n"+status)
 }
 
 // handoverNote is the successor's continuation note (docs/quota-stop.md). For

@@ -1147,6 +1147,38 @@ node without a jobs root or work root answers `jobs_root_unset` or
 `panewire node sweep-checkouts --host <machine> --hub-url <url>
 --hub-token-env <file> [--hub-cf-env <file>] [--dry-run]`.
 
+### `job.notes_save`
+
+A hub-only command for [quota hand-overs](quota-stop.md#an-exhausted-pool).
+Nodes advertise `job_notes_v1`. The arguments are `job` (the old job name)
+and `task` (a positive integer task ID). The node has 12 seconds, including
+a five-second inventory of at most 20,000 entries under `jobs/<job>/`.
+It does not follow symlinks or change the folder. It skips `events/`, the
+`close-ops/` journal, top-level `spawn-failure-*.txt` captures, dot names, `brief-delivered.md`, `panewire-watch.log`,
+`pane-screen.txt`, `abandoned-worktree.patch` and `submission.json`. Credential names count
+toward the totals but are never opened or listed.
+
+Only regular files with a single link qualify. Before reading, the node
+checks that the open file still has the device and inode it inventoried
+and that it still has one link. UTF-8 text without NUL bytes qualifies
+through depth three, counting a top-level file as depth one. Allowed suffixes
+are `.md`, `.txt`, `.tsv`,
+`.csv`, `.json`, `.sh` and `.py`. The node tries `report.draft.md`, other
+`report*.md`, other Markdown, then the rest, shallower first then by path.
+It takes up to 40 files of at most 64 KiB each and 256 KiB of content in all,
+skipping a file if the content or the encoded evidence request would exceed
+its limit. Each section begins with
+`--- file: <relative path> (<bytes> bytes) ---` on its own line, then the
+file and a newline. The node stores one task evidence document under
+`handover-notes/<job>/sha256/<body digest>` when it has files to save.
+
+The reply carries `outcome` (`saved` with `key`, `none`, `not-a-job`, or
+`save_failed` with `reason` of `secret_like_content` or `save_failed`),
+`saved`, `left`, `left_bytes` and `partial`. A partial inventory reports
+only what the node reached. On failure all selected files count as left.
+Optional `largest` lists up to ten printable relative paths (`path`, `size`
+in bytes), largest first, with at most 2 KiB of paths in total.
+
 ### `worktree.handover_check`
 
 The read-only eligibility check for an implementer pool hand-over (hk 4633;

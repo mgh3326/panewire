@@ -44,7 +44,7 @@ func handoverSnapshotReply(job string) map[string]any {
 // sweepHandoverSnapshot runs the sweep for f's job: the pane and worktree
 // checks, then the snapshot for a dirty or unpushed answer. The snapshot must
 // come after the check and before anything that could close.
-func sweepHandoverSnapshot(t *testing.T, f *quotaReplaceFixture, exhaustion poolExhaustion, check, snapshot map[string]any) poolJobResult {
+func sweepHandoverSnapshot(t *testing.T, f *quotaReplaceFixture, exhaustion poolExhaustion, check, snapshot map[string]any, notes ...map[string]any) poolJobResult {
 	t.Helper()
 	f.holder.Outcome.AccountKey = exhaustion.Account
 	done := make(chan poolJobResult, 1)
@@ -58,7 +58,7 @@ func sweepHandoverSnapshot(t *testing.T, f *quotaReplaceFixture, exhaustion pool
 	}
 	nodeCommandReplyTo(t, f.node, command, map[string]any{"result": map[string]any{"found": false, "quota_resumes": 0}})
 	checked := false
-	for check != nil || snapshot != nil {
+	for check != nil || snapshot != nil || len(notes) > 0 {
 		select {
 		case result := <-done:
 			return result
@@ -89,6 +89,15 @@ func sweepHandoverSnapshot(t *testing.T, f *quotaReplaceFixture, exhaustion pool
 				nodeCommandReplyTo(t, f.node, command, map[string]any{"result": snapshot})
 			}
 			snapshot = nil
+		case `"job.notes_save"`:
+			var args nodeJobNotesArgs
+			if !checked || snapshot != nil || len(notes) != 1 || json.Unmarshal(command["args"], &args) != nil || args.Job != f.job || args.Task != 42 {
+				t.Fatalf("unexpected notes command: %s", command["args"])
+			}
+			if notes[0] != nil {
+				nodeCommandReplyTo(t, f.node, command, notes[0])
+			}
+			notes = nil
 		default:
 			// Nothing may close before the snapshot is stored and verified.
 			t.Fatalf("unexpected node command during the sweep: %s", command["op"])
