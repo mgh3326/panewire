@@ -522,11 +522,6 @@ func (h *HubServer) refuseAnnouncedHandover(ctx context.Context, exhaustion pool
 	if err := h.inbox.store.insertPoolAction(ctx, row, h.now().UTC()); err != nil {
 		return poolJobSkip(role, "store_unavailable")
 	}
-	// The row is durable. A concurrent sweep's clean probe must not
-	// authorize a close while the owner handles this decision.
-	if !eventScopedQuotaRefusal(why) {
-		h.poolSweep.invalidateClaim(task.Job)
-	}
 	return h.sendHandoverRefusal(ctx, row)
 }
 

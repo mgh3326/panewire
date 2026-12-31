@@ -200,7 +200,7 @@ func (h *HubServer) exhaustionSuperseded(e poolExhaustion, now time.Time) bool {
 type poolSweepState struct {
 	mu      sync.Mutex
 	events  map[string]time.Time
-	jobs    map[string]bool                       // true if an announcement refused while the claim was held
+	jobs    map[string]struct{}
 	retries map[handoverRetryKey]handoverProgress // transient announcement probes only
 }
 
@@ -246,27 +246,10 @@ func (s *poolSweepState) claim(job string) bool {
 		return false
 	}
 	if s.jobs == nil {
-		s.jobs = make(map[string]bool)
+		s.jobs = map[string]struct{}{}
 	}
-	s.jobs[job] = false
+	s.jobs[job] = struct{}{}
 	return true
-}
-
-// A committed announcement refusal invalidates a sweep already in flight.
-// The caller holds the job lock at both write and admission. Releasing the claim
-// drops the flag so a later pass makes the normal window decision.
-func (s *poolSweepState) invalidateClaim(job string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, held := s.jobs[job]; held {
-		s.jobs[job] = true
-	}
-}
-
-func (s *poolSweepState) invalidated(job string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.jobs[job]
 }
 
 // release frees a job a pass did not act on, so the next pass tries it again.

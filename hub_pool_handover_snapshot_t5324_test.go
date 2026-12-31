@@ -384,23 +384,3 @@ func TestHandoverQuotaProbeDisconnectReleasesClaim(t *testing.T) {
 		t.Fatalf("reconnected sweep=%+v", retry)
 	}
 }
-
-func TestHandoverAnnouncementRefusesDuringQuotaProbe(t *testing.T) {
-	f := announcedFixture(t, "overlap-refusal")
-	pending, done := pendingQuotaCheck(t, f)
-	event := stopEvent(f.job, "overlap-decision")
-	settled, filed := deliver(t, f, event, func() { answerHandoverCheck(t, f, map[string]any{"outcome": handoverDirty}) })
-	if settled != 1 || filed != 0 {
-		t.Fatalf("announcement=%d/%d", settled, filed)
-	}
-	nodeCommandReplyTo(t, f.node, pending, map[string]any{"result": handoverReadReply(f.job)})
-	got := awaitQuotaPreparation(t, done)
-	rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), f.job)
-	if got.acted() || err != nil || len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal || len(ownerLines(t, f.hub, "")) != 1 {
-		t.Fatalf("stale sweep=%+v rows=%v err=%v", got, rows, err)
-	}
-	if !f.hub.poolSweep.claim(f.job) {
-		t.Fatal("discarded preparation retained claim")
-	}
-	f.hub.poolSweep.release(f.job)
-}
