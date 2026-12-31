@@ -32,6 +32,7 @@ const (
 // terminal-record check and owner notice.
 type poolAction struct {
 	ID, Job, Node, Phase string
+	FinalMS              int64 // persisted completion time for pre-upgrade stop matching
 	Epoch                uint64
 	Data                 poolActionData
 }
@@ -363,7 +364,7 @@ func (s *laneInboxStore) poolWaitResets(parent context.Context, job string) ([]i
 func (s *laneInboxStore) poolActionsOf(parent context.Context, job string) ([]poolAction, error) {
 	ctx, cancel := s.op(parent)
 	defer cancel()
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT id,job,node,epoch,phase,data FROM pool_actions WHERE job=? ORDER BY id`), job)
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT id,job,node,epoch,phase,data,final_ms FROM pool_actions WHERE job=? ORDER BY id`), job)
 	if err != nil {
 		return nil, err
 	}
@@ -372,7 +373,7 @@ func (s *laneInboxStore) poolActionsOf(parent context.Context, job string) ([]po
 	for rows.Next() {
 		var action poolAction
 		var data string
-		if err := rows.Scan(&action.ID, &action.Job, &action.Node, &action.Epoch, &action.Phase, &data); err != nil {
+		if err := rows.Scan(&action.ID, &action.Job, &action.Node, &action.Epoch, &action.Phase, &data, &action.FinalMS); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(data), &action.Data); err != nil {

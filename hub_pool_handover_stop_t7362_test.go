@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -27,7 +28,7 @@ func seedFailedHandover(t *testing.T, f *quotaReplaceFixture, job string, exhaus
 	row := poolAction{ID: id, Job: job, Node: "machine-a", Epoch: 1, Phase: poolActionRefused, Data: poolActionData{
 		Owner: "parent", Kind: poolActionKindHandover,
 		Handover: &poolHandover{Pool: exhaustion.Pool, Cause: exhaustion.Cause, Account: exhaustion.Account, Reset: exhaustionResetUnix(exhaustion),
-			StopSeq: stopSeq, Outcome: handoverFailed, Reason: handoverDirty},
+			StopSeq: stopSeq, Attempt: exhaustion.StopAttempt, StopEvent: exhaustion.StopEvent, Outcome: handoverFailed, Reason: handoverDirty},
 	}}
 	if err := f.hub.inbox.store.insertPoolAction(t.Context(), row, time.Now().UTC()); err != nil {
 		t.Fatal(err)
@@ -263,7 +264,8 @@ func TestHandoverSweepAndAnnouncementWindow(t *testing.T) {
 	e := window5h()
 	e.Pool = "devin"
 	e.StopAttempt = "attempt-1"
-	row := poolHandover{Pool: e.Pool + "-free", Reset: e.Reset.Add(5 * time.Minute).Unix(), Attempt: e.StopAttempt}
+	e.AnnouncedAt = time.Now().UTC()
+	row := poolHandover{ObservedAt: e.AnnouncedAt, Pool: e.Pool + "-free", Reset: e.Reset.Add(5 * time.Minute).Unix(), Attempt: e.StopAttempt}
 	for _, tc := range []struct {
 		name   string
 		change func(*poolHandover)
@@ -282,5 +284,274 @@ func TestHandoverSweepAndAnnouncementWindow(t *testing.T) {
 		if got := sameHandoverWindow(&r, e); got != tc.want {
 			t.Errorf("%s: match=%t", tc.name, got)
 		}
+	}
+}
+
+// An unanswered job.result is evidence of neither the original attempt
+// nor a new one. Exercise both final row kinds across a restart.
+func TestHandoverKnownAttemptSurvivesLedgerOutage(t *testing.T) {
+	for _, kind := range []string{poolActionKindHandover, poolActionKindRefusal} {
+		t.Run(kind, func(t *testing.T) {
+			const job = "ledger-outage"
+			f := handoverFixture(t, job, 1, 0)
+			e := window5h()
+			e.StopAttempt = "00002-job.spawned.json"
+			if kind == poolActionKindHandover {
+				seedFailedHandover(t, f, job, e, nil)
+			} else {
+				known := map[string]any{"found": true, "findings_error": "missing", "attempt": e.StopAttempt, "quota_resumes": 0}
+				if result := sweepHandoverWithResumes(t, f, e, map[string]any{"outcome": handoverDirty}, known); result.action != poolJobNotified {
+					t.Fatalf("first=%+v", result)
+				}
+			}
+			before := len(ownerLines(t, f.hub, ""))
+			restartPoolActionHub(t, f)
+			for _, answer := range []map[string]any{
+				{"error": "result_failed"},
+				{"found": true, "findings_error": "missing", "attempt": e.StopAttempt, "quota_resumes": 0},
+			} {
+				result := sweepHandoverWithResumes(t, f, e, nil, answer)
+				if result.why != handedOverStopWhy {
+					t.Fatalf("answer=%v result=%+v", answer, result)
+				}
+			}
+			if rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), job); err != nil || len(rows) != 1 || len(ownerLines(t, f.hub, "")) != before {
+				t.Fatalf("duplicate outcome: rows=%+v err=%v", rows, err)
+			}
+		})
+	}
+}
+
+func TestHandoverUnknownAttemptDoesNotBlockNewPrompt(t *testing.T) {
+	const job = "new-prompt"
+	f := handoverFixture(t, job, 1, 0)
+	e := window5h()
+	result := sweepHandoverWithResumes(t, f, e, map[string]any{"outcome": handoverDirty}, map[string]any{"error": "result_failed"})
+	if result.action != poolJobNotified {
+		t.Fatalf("first=%+v", result)
+	}
+	rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), job)
+	if err != nil || len(rows) != 1 || !rows[0].Data.Handover.AttemptUnavailable {
+		t.Fatalf("unmarked unknown attempt: %+v err=%v", rows, err)
+	}
+	if got := sweepHandoverWithResumes(t, f, e, handoverReadReply(job), map[string]any{"found": true, "findings_error": "missing", "attempt": "00009-job.prompted.json", "quota_resumes": 0}); got.action != poolJobQueued {
+		t.Fatalf("new attempt=%+v", got)
+	}
+}
+
+func TestHandoverGiveUpPrecedesWaitAndReplaysNotice(t *testing.T) {
+	const job = "wait-boundary"
+	f := announcedFixture(t, job)
+	e := window5h()
+	now := f.hub.now().UTC().Truncate(time.Second)
+	e.Reset = now.Add(59 * time.Minute)
+	event := stopEvent(job, "old-stop")
+	event.Reason = fmt.Sprintf("quota_stop pool=%s reset_at=%s reset_observed=1 at=%d seq=7", e.Pool, e.Reset.Format(time.RFC3339), now.Add(-8*time.Minute).Unix())
+	store := f.hub.inbox.store
+	settled, filed := deliver(t, f, event, func() { answerHandoverCheck(t, f, map[string]any{"outcome": handoverGitUnread}) })
+	if settled != 1 || filed != 0 {
+		t.Fatalf("announcement settled=%d filed=%d", settled, filed)
+	}
+	for range 2 {
+		if result := sweepHandover(t, f, e, nil); result.why != handedOverStopWhy {
+			t.Fatalf("sweep=%+v", result)
+		}
+	}
+	items, err := store.list(f.holder.Owner, false)
+	if err != nil || len(items) != 1 || items[0].Event.NotifyType != "blocked" || !strings.Contains(items[0].Event.Text, "gave_up_worktree_git_unread") {
+		t.Fatalf("owner decisions=%+v err=%v", items, err)
+	}
+	rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), job)
+	if err != nil || len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal || len(ownerLines(t, f.hub, "")) != 1 {
+		t.Fatalf("decision changed: rows=%v err=%v", rows, err)
+	}
+}
+
+func TestHandoverUnknownResetHasALimitedLifetime(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	screen := poolExhaustion{Pool: "claude", Cause: poolCauseQuotaStop, StopEvent: "screen", AnnouncedAt: now}
+	window := window5h()
+	for _, tc := range []struct {
+		name          string
+		stored, query poolExhaustion
+		when          time.Time
+		want          bool
+	}{
+		{"same observation", screen, window, now, true},
+		{"tomorrow", screen, window, now.Add(24 * time.Hour), false},
+		{"retirement", screen, poolExhaustion{Pool: window.Pool, Cause: poolCauseRetired}, now, false},
+		{"other credit stop", poolExhaustion{Pool: window.Pool, Cause: poolCauseCreditExhausted}, screen, now, false},
+		{"later announcement", window, screen, now.Add(24 * time.Hour), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const job = "resetless"
+			f := handoverFixture(t, job, 1, 0)
+			e := tc.stored
+			e.Reset = time.Time{}
+			e.Progress = handoverProgress{First: now}
+			if got := f.hub.refuseAnnouncedHandover(t.Context(), e, f.holder, "implementer", handoverDirty); !got.acted() {
+				t.Fatalf("seed=%+v", got)
+			}
+			query := tc.query
+			query.AnnouncedAt = tc.when
+			hit, err := f.hub.stopHandedOverFailed(t.Context(), job, query)
+			if err != nil || hit != tc.want {
+				t.Fatalf("hit=%v err=%v want %v", hit, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestHandoverPreUpgradeCloseMatchesObservedReset(t *testing.T) {
+	const job = "old-close"
+	f := handoverFixture(t, job, 1, 0)
+	seq := int64(7)
+	e := poolExhaustion{Pool: "claude", Cause: poolCauseQuotaStop, StopSeq: &seq, StopAttempt: "00002-job.spawned.json", StopEvent: "reannounced", Reset: window5h().Reset}
+	stored := e
+	stored.Reset = time.Time{}
+	stored.StopEvent = "original"
+	seedFailedHandover(t, f, job, stored, &seq)
+	got, err := f.hub.stopHandedOverFailed(t.Context(), job, e)
+	if err != nil || !got {
+		t.Fatalf("reannouncement hit=%v err=%v", got, err)
+	}
+	next := seq + 1
+	e.StopSeq = &next
+	if hit, err := f.hub.stopHandedOverFailed(t.Context(), job, e); err != nil || hit {
+		t.Fatalf("new sequence hit=%v err=%v", hit, err)
+	}
+	e.StopSeq = &seq
+	e.StopAttempt = "00003-job.reprompted.json"
+	if hit, err := f.hub.stopHandedOverFailed(t.Context(), job, e); err != nil || hit {
+		t.Fatalf("new attempt hit=%v err=%v", hit, err)
+	}
+}
+
+func TestHandoverWaitReplayFinishesStoredRefusal(t *testing.T) {
+	const job = "wait-replay"
+	f := handoverFixture(t, job, 3, 0)
+	e := window5h()
+	e.Reset = f.hub.now().Add(20 * time.Minute).UTC().Truncate(time.Second)
+	// The announcement committed its refusal and the hub crashed before
+	// posting it. An older wait also needs its receipt for this reset.
+	for _, kind := range []string{poolActionKindWait, poolActionKindRefusal} {
+		ho := &poolHandover{Pool: e.Pool, Cause: e.Cause, Reset: e.Reset.Unix()}
+		if kind == poolActionKindRefusal {
+			ho.Cause = poolCauseQuotaStop
+			ho.StopEvent = "screen-report"
+			ho.Reason = "gave_up_worktree_git_unread"
+			ho.Outcome = handoverFailed
+			ho.Progress = handoverProgress{First: f.hub.now(), Attempts: 2, Elapsed: 8 * time.Minute}
+		}
+		row := poolAction{ID: kind, Job: job, Node: f.holder.Outcome.Host, Epoch: 1, Phase: poolActionDone, Data: poolActionData{Owner: f.holder.Owner, Kind: kind, Handover: ho}}
+		if err := f.hub.inbox.store.insertPoolAction(t.Context(), row, f.hub.now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restartPoolActionHub(t, f)
+	for pass := 0; pass < 2; pass++ {
+		if result := sweepReplay(t, f, e); result.why != handedOverStopWhy {
+			t.Fatalf("sweep %d: %+v", pass, result)
+		}
+	}
+	if lines := ownerLines(t, f.hub, ""); len(lines) != 1 || !strings.Contains(lines[0], "gave_up_worktree_git_unread") {
+		t.Fatalf("notices=%q", lines)
+	}
+}
+
+func TestHandoverSweepRefusalReplaysWithoutAnotherSweep(t *testing.T) {
+	const job = "refusal-restart"
+	f := handoverFixture(t, job, 1, 0)
+	store := f.hub.inbox.store
+	if _, err := store.db.ExecContext(t.Context(), `CREATE TRIGGER reject_refusal_notice BEFORE INSERT ON lane_inbox
+ BEGIN SELECT RAISE(ABORT,'fixture inbox outage'); END`); err != nil {
+		t.Fatal(err)
+	}
+	// Interrupts also have a durable relay fallback.
+	f.relay.mu.Lock()
+	f.relay.status = http.StatusServiceUnavailable
+	f.relay.mu.Unlock()
+	result := sweepHandover(t, f, window5h(), map[string]any{"outcome": handoverDirty})
+	f.relay.mu.Lock()
+	f.relay.status = http.StatusOK
+	f.relay.mu.Unlock()
+	rows, err := store.poolActionsOf(t.Context(), job)
+	if result.acted() || err != nil || len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal || rows[0].Phase != poolActionSettled || len(ownerLines(t, f.hub, "")) != 0 {
+		t.Fatalf("during outage: %+v rows=%+v err=%v", result, rows, err)
+	}
+	if _, err := store.db.ExecContext(t.Context(), `DROP TRIGGER reject_refusal_notice`); err != nil {
+		t.Fatal(err)
+	}
+	restartPoolActionHub(t, f)
+	// The job is gone. No new quota publish or job sweep can replay this notice.
+	f.jobs.mu.Lock()
+	delete(f.jobs.records, job)
+	f.jobs.mu.Unlock()
+	for range 2 {
+		f.hub.reconcilePoolActions(t.Context())
+	}
+	items, err := f.hub.inbox.store.list(f.holder.Owner, false)
+	if err != nil || len(items) != 1 || items[0].Event.NotifyType != "blocked" || !strings.Contains(items[0].Event.Text, handoverDirty) {
+		t.Fatalf("recovered notices=%+v err=%v", items, err)
+	}
+	rows, err = f.hub.inbox.store.poolActionsOf(t.Context(), job)
+	if err != nil || len(rows) != 1 || rows[0].Phase != poolActionDone || len(handoverRowsOf(t, f, job)) != 0 {
+		t.Fatalf("after replay: rows=%v err=%v", rows, err)
+	}
+}
+
+func TestHandoverRetryKeepsCheckoutUntilRecovery(t *testing.T) {
+	const job = "retry-checkout"
+	f := handoverFixture(t, job, 1, 0)
+	e := poolExhaustion{Pool: "claude", Cause: poolCauseRetired}
+	s := &f.hub.poolSweep
+	s.seen(e.key(), e.Reset, f.hub.now())
+	if got := sweepHandover(t, f, e, map[string]any{"outcome": handoverGitUnread}); got.acted() {
+		t.Fatalf("first pass=%+v", got)
+	}
+	key := handoverRetryKey{Job: job, Stop: e.key()}
+	next := s.handoverAttempt(key, f.hub.now())
+	if next.Cwd != "/work/project.checkout" {
+		t.Errorf("retry lost checkout: %+v", next)
+	}
+	s.forget(e.key())
+	fresh := s.handoverAttempt(key, f.hub.now())
+	if fresh.Attempts != 1 || fresh.Cwd != "" {
+		t.Errorf("progress after recovery=%+v", fresh)
+	}
+}
+
+func TestHandoverReannouncedResetDrift(t *testing.T) {
+	seq := int64(7)
+	e := poolExhaustion{Pool: "claude", Cause: poolCauseQuotaStop, StopSeq: &seq, StopAttempt: "attempt", StopEvent: "again", Reset: window5h().Reset}
+	for _, kind := range []string{poolActionKindHandover, poolActionKindRefusal} {
+		ho := &poolHandover{Pool: e.Pool, Cause: e.Cause, StopSeq: &seq, Attempt: e.StopAttempt, StopEvent: "original", Reset: e.Reset.Add(3 * time.Minute).Unix()}
+		row := poolAction{Data: poolActionData{Kind: kind, Handover: ho}}
+		if !sameHandoverSource(row, e) {
+			t.Errorf("%s missed same pane and attempt", kind)
+		}
+		ho.Reset = e.Reset.Add(time.Hour).Unix()
+		if sameHandoverSource(row, e) {
+			t.Errorf("%s matched another window", kind)
+		}
+	}
+}
+
+func TestHandoverResetlessRefusalExpiresAfterRecovery(t *testing.T) {
+	const job = "retired-again"
+	f := handoverFixture(t, job, 1, 0)
+	e := poolExhaustion{Pool: "claude", Cause: poolCauseRetired}
+	start := f.hub.now()
+	f.hub.poolSweep.seen(e.key(), e.Reset, start)
+	if got := sweepHandover(t, f, e, map[string]any{"outcome": handoverDirty}); got.action != poolJobNotified {
+		t.Fatalf("first refusal=%+v", got)
+	}
+	if hit, err := f.hub.stopHandedOverFailed(t.Context(), job, e); err != nil || !hit {
+		t.Fatalf("same retirement=%v err=%v", hit, err)
+	}
+	f.hub.poolSweep.forget(e.key())
+	f.hub.poolSweep.seen(e.key(), e.Reset, start.Add(time.Hour))
+	if hit, err := f.hub.stopHandedOverFailed(t.Context(), job, e); err != nil || hit {
+		t.Fatalf("new retirement=%v err=%v", hit, err)
 	}
 }

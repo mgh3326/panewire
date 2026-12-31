@@ -223,6 +223,17 @@ func (h *HubServer) notifyStuckPoolAction(ctx context.Context, action poolAction
 }
 
 func (h *HubServer) reconcilePoolActionStep(ctx context.Context, action poolAction) error {
+	// A sweep refusal owes only a lane receipt, even if the original
+	// pool has recovered or the holder is no longer live.
+	if action.Data.Kind == poolActionKindRefusal {
+		if action.Phase != poolActionSettled || action.Data.Handover == nil {
+			return errors.New("invalid hand-over refusal")
+		}
+		if result := h.sendHandoverRefusal(ctx, action); !result.acted() {
+			return errors.New("refusal notice unavailable")
+		}
+		return nil
+	}
 	if action.Phase == poolActionSettled {
 		return h.finishPoolAction(ctx, action)
 	}

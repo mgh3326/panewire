@@ -86,8 +86,9 @@ type poolHandover struct {
 	// Reset is the stop's reset (unix seconds) and Account its account: the
 	// wait row's identity, and for a hand-over the exhaustion the reconciler
 	// checks again before the close.
-	Reset   int64  `json:",omitempty"`
-	Account string `json:",omitempty"`
+	Reset      int64     `json:",omitempty"`
+	ObservedAt time.Time `json:",omitzero"`
+	Account    string    `json:",omitempty"`
 	// Task is the effective task the old job holds: the close is withdrawn
 	// once hk binds it to another job.
 	Task string `json:",omitempty"`
@@ -216,9 +217,7 @@ func (h *HubServer) sweepImplementer(ctx context.Context, exhaustion poolExhaust
 	waits := 0
 	for _, reset := range resets {
 		if reset == exhaustion.Reset.Unix() {
-			// This stop is the one already waited out; its notice is replayed
-			// until the inbox owns it.
-			return h.notifyPoolWait(ctx, exhaustion, task, poolWaitReason)
+			return h.waitPoolStop(ctx, exhaustion, task, poolWaitReason)
 		}
 		waits++
 	}
@@ -247,6 +246,7 @@ func (h *HubServer) sweepImplementer(ctx context.Context, exhaustion poolExhaust
 	// do not show it (review 4610713976).
 	resumes, attempt := h.nodeResumes(ctx, spawnHolderHost(task), task.Job)
 	exhaustion.StopAttempt = attempt
+	exhaustion.AttemptUnavailable = attempt == ""
 	waits += resumes
 	decision, why := quotaDecisionJob(in.policy, in.policyOK, in.priority, in.expected, started, waits, quotaStop{Reset: exhaustion.Reset}, h.now())
 	if decision == "wait" {
@@ -300,6 +300,9 @@ func (h *HubServer) queueImplementerHandover(ctx context.Context, exhaustion poo
 		return notice("replacement_limit")
 	}
 	handover, refusal, transient := h.prepareHandover(ctx, &exhaustion, task, prior, record, newJob, taskID)
+	if exhaustion.Progress.Cwd != "" {
+		h.poolSweep.rememberCheckout(key, exhaustion.Progress)
+	}
 	if refusal != "" {
 		h.logger.Info("pool hand-over not prepared", "job", task.Job, "reason", refusal, "transient", transient)
 		if refusal == "already_replaced" {
@@ -318,6 +321,7 @@ func (h *HubServer) queueImplementerHandover(ctx context.Context, exhaustion poo
 		}
 		return notice(refusal)
 	}
+	handover.ObservedAt = exhaustion.AnnouncedAt
 	handover.Progress = exhaustion.Progress
 	handover.Progress.Elapsed = h.now().Sub(handover.Progress.First).Round(time.Second)
 	if err := h.createPoolActionLocked(ctx, exhaustion, task, app, handover); err != nil {
@@ -358,6 +362,16 @@ func (s *poolSweepState) handoverAttempt(key handoverRetryKey, now time.Time) ha
 	return p
 }
 
+// A later pane inventory can fail before it returns the known checkout.
+func (s *poolSweepState) rememberCheckout(key handoverRetryKey, progress handoverProgress) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if current, ok := s.retries[key]; ok && current.First.Equal(progress.First) {
+		current.Cwd = progress.Cwd
+		s.retries[key] = current
+	}
+}
+
 func (s *poolSweepState) forgetHandover(key handoverRetryKey) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -379,7 +393,35 @@ func sameHandoverWindow(ho *poolHandover, e poolExhaustion) bool {
 	if ho.Pool == "" || family(ho.Pool) != family(e.Pool) {
 		return false
 	}
-	return ho.Reset == 0 || e.Reset.IsZero() || e.Reset.Sub(time.Unix(ho.Reset, 0)).Abs() <= 5*time.Minute
+	// A catalog retirement is not a quota stop. A provider credit
+	// rejection is compatible only with the same scoped account.
+	if ho.Cause == poolCauseRetired || e.Cause == poolCauseRetired {
+		return false
+	}
+	if ho.Cause == poolCauseCreditExhausted || e.Cause == poolCauseCreditExhausted {
+		if ho.Account == "" || ho.Account != e.Account {
+			return false
+		}
+	}
+	if ho.Reset != 0 && !e.Reset.IsZero() {
+		return e.Reset.Sub(time.Unix(ho.Reset, 0)).Abs() <= 5*time.Minute
+	}
+	// Missing reset evidence is useful for this stop only. Both reports
+	// must fit in the watcher's grace and precede any reset we do know.
+	earlier, later := ho.ObservedAt, e.AnnouncedAt
+	if earlier.IsZero() || later.IsZero() {
+		return false
+	}
+	if earlier.After(later) {
+		earlier, later = later, earlier
+	}
+	if later.Sub(earlier) > fleet.QuotaStopHandOffGrace {
+		return false
+	}
+	if ho.Reset != 0 {
+		return later.Before(time.Unix(ho.Reset, 0))
+	}
+	return e.Reset.IsZero() || later.Before(e.Reset)
 }
 
 // stopHandedOverFailed reports whether the stop already has a final failed
@@ -402,16 +444,49 @@ func (h *HubServer) stopHandedOverFailed(ctx context.Context, job string, exhaus
 		}
 		storedAnnouncement := handover.Cause == poolCauseQuotaStop || handover.StopEvent != ""
 		announced := exhaustion.Cause == poolCauseQuotaStop || exhaustion.StopEvent != ""
+		// An unreadable ledger cannot authorize a fresh close against a
+		// matching attempt-specific decision. Revisit it on the next pass.
+		unknownAttempt := !announced && exhaustion.AttemptUnavailable && handover.Attempt != ""
+		candidate := exhaustion
+		if unknownAttempt {
+			candidate.StopAttempt = handover.Attempt
+		}
 		if storedAnnouncement != announced {
-			if !sameHandoverWindow(handover, exhaustion) {
+			stored := *handover
+			// Old rows have the first probe or, before retry tracking,
+			// the original final write time. Neither clock moves on replay.
+			if stored.ObservedAt.IsZero() {
+				stored.ObservedAt = stored.Progress.First
+			}
+			if stored.ObservedAt.IsZero() && row.FinalMS != 0 {
+				stored.ObservedAt = time.UnixMilli(row.FinalMS)
+			}
+			if candidate.AnnouncedAt.IsZero() {
+				candidate.AnnouncedAt = h.now()
+			}
+			if !sameHandoverWindow(&stored, candidate) {
 				continue
 			}
-		} else if !sameHandoverSource(row, exhaustion) {
+		} else if !sameHandoverSource(row, candidate) {
 			continue
+		}
+		// A reset-less refusal is for one continuous hold. On restart
+		// allow a recent receipt to cover the first observation again.
+		if !announced && !storedAnnouncement && row.Data.Kind == poolActionKindRefusal && exhaustion.Reset.IsZero() {
+			first := h.poolSweep.episode(exhaustion.key())
+			if first.IsZero() {
+				first = h.now()
+			}
+			if row.FinalMS != 0 && first.Sub(time.UnixMilli(row.FinalMS)) > fleet.QuotaStopHandOffGrace {
+				continue
+			}
+		}
+		if unknownAttempt {
+			return true, nil
 		}
 		// The final refusal may have committed just before a crash. Replay
 		// only the original notice, with its stored id, before settling.
-		if row.Data.Kind == poolActionKindRefusal && handover.Progress.Attempts > 0 {
+		if row.Data.Kind == poolActionKindRefusal && (row.Phase == poolActionSettled || handover.Progress.Attempts > 0) {
 			if result := h.sendHandoverRefusal(ctx, row); !result.acted() {
 				return false, errors.New("owner notice unavailable")
 			}
@@ -431,6 +506,13 @@ func sameHandoverSource(row poolAction, exhaustion poolExhaustion) bool {
 	}
 	if handover.StopSeq != nil && exhaustion.StopSeq != nil && *handover.StopSeq != *exhaustion.StopSeq {
 		return false
+	}
+	// Two observers can round the same screen reset differently. Only
+	// the same known attempt and pane sequence can bridge that drift or
+	// the missing reset on a pre-upgrade close.
+	if handover.Cause == poolCauseQuotaStop && handover.StopSeq != nil && exhaustion.StopSeq != nil &&
+		handover.Attempt != "" && handover.Attempt == exhaustion.StopAttempt && handover.Account == exhaustion.Account {
+		return handover.Reset == 0 || reset == 0 || exhaustion.Reset.Sub(time.Unix(handover.Reset, 0)).Abs() <= 5*time.Minute
 	}
 	if row.Data.Kind == poolActionKindRefusal {
 		// Refusal rows written before hk 7367 did not carry account, reset
@@ -534,9 +616,16 @@ func (h *HubServer) refuseAnnouncedHandover(ctx context.Context, exhaustion pool
 	refusal := &poolHandover{
 		Pool: exhaustion.Pool, Cause: exhaustion.Cause, Account: exhaustion.Account, Reset: exhaustionResetUnix(exhaustion),
 		StopSeq: exhaustion.StopSeq, StopEvent: exhaustion.StopEvent, Attempt: exhaustion.StopAttempt, AttemptUnavailable: exhaustion.AttemptUnavailable,
-		Progress: exhaustion.Progress, Outcome: handoverFailed, Reason: why,
+		Progress: exhaustion.Progress, ObservedAt: exhaustion.AnnouncedAt, Outcome: handoverFailed, Reason: why,
 	}
-	row := poolAction{ID: id, Job: task.Job, Node: spawnHolderHost(task), Epoch: epoch, Phase: poolActionDone, Data: poolActionData{
+	// A sweep has no producer outbox to resend a lost receipt. Settled
+	// keeps the owner notice in the action loop without fencing the job or
+	// authorizing a close. Announcements retain their event-based replay.
+	phase := poolActionDone
+	if exhaustion.Cause != poolCauseQuotaStop && exhaustion.StopEvent == "" {
+		phase = poolActionSettled
+	}
+	row := poolAction{ID: id, Job: task.Job, Node: spawnHolderHost(task), Epoch: epoch, Phase: phase, Data: poolActionData{
 		Owner: task.Owner, Kind: poolActionKindRefusal, Handover: refusal,
 	}}
 	if err := h.inbox.store.insertPoolAction(ctx, row, h.now().UTC()); err != nil {
@@ -548,6 +637,18 @@ func (h *HubServer) refuseAnnouncedHandover(ctx context.Context, exhaustion pool
 // Replay from the row so the notice has the same host, branch, attempts
 // and event id after a failed inbox write or a restart.
 func (h *HubServer) sendHandoverRefusal(ctx context.Context, row poolAction) poolJobResult {
+	const role = "implementer"
+	result := h.publishHandoverRefusal(ctx, row)
+	if result.acted() && row.Phase == poolActionSettled {
+		row.Phase = poolActionDone
+		if err := h.saveFinalPoolAction(ctx, row, handoverFailed); err != nil {
+			return poolJobSkip(role, "store_unavailable")
+		}
+	}
+	return result
+}
+
+func (h *HubServer) publishHandoverRefusal(ctx context.Context, row poolAction) poolJobResult {
 	ho := row.Data.Handover
 	task := hubSpawnTask{Job: row.Job, Owner: row.Data.Owner}
 	task.Outcome.Host = row.Node
@@ -555,6 +656,9 @@ func (h *HubServer) sendHandoverRefusal(ctx context.Context, row poolAction) poo
 	key := ho.StopEvent
 	if ho.StopEvent == "" && ho.Cause != poolCauseQuotaStop {
 		key = e.key() + "|" + ho.Attempt
+		if e.Reset.IsZero() {
+			key += "|" + row.ID
+		}
 	}
 	eventID := poolStopNoticeID(row.Job, key)
 	if handoverRefusalType(ho.Reason) == "blocked" {
@@ -762,6 +866,26 @@ func (h *HubServer) notifyPoolExhaustedAs(ctx context.Context, exhaustion poolEx
 // waitPoolStop records the wait as a final row and tells the owner once.
 func (h *HubServer) waitPoolStop(ctx context.Context, exhaustion poolExhaustion, task hubSpawnTask, why string) poolJobResult {
 	const role = "implementer"
+	// A later reading can enter the wait horizon after the manager has
+	// already handed this stop over. The durable decision outranks both
+	// a new wait and a replay of an earlier wait.
+	unlock, ok := h.tryLockWithoutPoolAction(ctx, task.Job)
+	if !ok {
+		return poolJobSkip(role, "action_exists")
+	}
+	defer unlock()
+	if failed, err := h.stopHandedOverFailed(ctx, task.Job, exhaustion); err != nil {
+		return poolJobSkip(role, "store_unavailable")
+	} else if failed {
+		return poolJobSkip(role, handedOverStopWhy)
+	}
+	resets, err := h.inbox.store.poolWaitResets(ctx, task.Job)
+	if err != nil {
+		return poolJobSkip(role, "store_unavailable")
+	}
+	if slices.Contains(resets, exhaustion.Reset.Unix()) {
+		return h.notifyPoolWait(ctx, exhaustion, task, poolWaitReason)
+	}
 	id, err := fleet.NewRequestID()
 	if err != nil {
 		return poolJobSkip(role, "request_id")
