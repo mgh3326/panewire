@@ -1114,20 +1114,32 @@ func handoverJobParagraph(host, job string, notes *nodeJobNotesResult, budget in
 	if b.Len()+1 <= budget {
 		return b.String() + "\n"
 	}
-	// A tight brief may still have room for the command and counts.
-	if notes.Key != "" {
-		command := fmt.Sprintf("Read it first: `handoffkeep doc get %s`.", notes.Key)
-		count := "Left"
+	// Keep the warning even if there is only room for the folder and status.
+	var status string
+	switch notes.Outcome {
+	case "saved":
+		status = fmt.Sprintf("Read it first: `handoffkeep doc get %s`.", notes.Key)
+	case "save_failed", "unavailable":
+		status = "The notes could not be saved."
+	default:
+		return ""
+	}
+	short := fmt.Sprintf("\n%s %s", folder, status)
+	if notes.Outcome != "unavailable" {
+		count := "left"
 		if notes.Partial {
-			count = "Partial count left"
+			count = "partial count left"
 		}
-		compact := fmt.Sprintf("\n%s %s %s: %d files (%d bytes).\n", folder, command, count, notes.Left, notes.LeftBytes)
+		compact := fmt.Sprintf("%s %s: %d files (%d bytes).\n", short, count, notes.Left, notes.LeftBytes)
 		if len(compact) <= budget {
 			return compact
 		}
-		if len(command)+2 <= budget {
-			return "\n" + command + "\n"
-		}
+	}
+	if len(short)+1 <= budget {
+		return short + "\n"
+	}
+	if len(status)+2 <= budget {
+		return "\n" + status + "\n"
 	}
 	return ""
 }

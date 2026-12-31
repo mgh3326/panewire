@@ -40,7 +40,7 @@ func TestNodeJobNotesSave(t *testing.T) {
 	if r := runJobNotes(t, c); r.Outcome != "not-a-job" {
 		t.Fatal(r)
 	}
-	for _, name := range []string{"events/entry.json", fleet.CloseOpDir + "/request.json", ".private.md", "notes/.hidden/a.md", "brief-delivered.md", "panewire-watch.log", "pane-screen.txt", "abandoned-worktree.patch", "submission.json"} {
+	for _, name := range []string{"events/entry.json", fleet.CloseOpDir + "/request.json", ".private.md", "notes/.hidden/a.md", "brief-delivered.md", "panewire-watch.log", "pane-screen.txt", "abandoned-worktree.patch", "submission.json", "spawn-failure-123.txt"} {
 		writeWorktreeFile(t, dir, name, "skip")
 	}
 	if r := runJobNotes(t, c); r.Outcome != "none" || r.Left != 0 || hk.requests != 0 {
@@ -155,5 +155,61 @@ func TestNodeCommandJobNotesRequiredSizes(t *testing.T) {
 		if _, ok := canonicalNodeCommandResult(nodeCommandJobNotesSave, []byte(raw)); ok != tc.want {
 			t.Errorf("size fields %q valid=%v", tc.field, ok)
 		}
+	}
+}
+
+func TestJobNotesHardLinks(t *testing.T) {
+	c, dir, hk := jobNotesFixture(t, "")
+	const marker = "synthetic fixture marker"
+	writeWorktreeFile(t, dir, "credentials.json", marker)
+	writeWorktreeFile(t, dir, "report.draft.md", "progress")
+	if err := os.Link(filepath.Join(dir, "credentials.json"), filepath.Join(dir, "notes.txt")); err != nil {
+		t.Fatal(err)
+	}
+	r := runJobNotes(t, c)
+	hk.Lock()
+	defer hk.Unlock()
+	for _, doc := range hk.documents {
+		if strings.Contains(doc, marker) {
+			t.Error("linked contents reached the evidence endpoint")
+		}
+	}
+	if r.Saved != 1 || r.Left != 2 || r.LeftBytes != 2*int64(len(marker)) || len(r.Largest) != 1 || r.Largest[0].Path != "notes.txt" {
+		t.Errorf("inventory=%+v", r)
+	}
+	root, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	var walk jobNotesWalk
+	walk.scan(t.Context(), root, "")
+	if len(walk.candidates) != 1 || walk.candidates[0].Path != "report.draft.md" {
+		t.Error("linked file selected as candidate")
+	}
+	// A second link can also appear after the inventory.
+	if err := os.Link(filepath.Join(dir, "report.draft.md"), filepath.Join(dir, "alias.bin")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readJobNote(root, jobNoteFile{"report.draft.md", 8}); ok {
+		t.Error("opened file with a new hard link was read")
+	}
+}
+
+func TestJobNotesEvidenceWireLimit(t *testing.T) {
+	c, dir, hk := jobNotesFixture(t, "")
+	for _, name := range []string{"a.txt", "b.txt"} {
+		writeWorktreeFile(t, dir, name, strings.Repeat("&", 64<<10))
+	}
+	writeWorktreeFile(t, dir, "c.txt", "small")
+	r := runJobNotes(t, c)
+	hk.Lock()
+	defer hk.Unlock()
+	doc := hk.documents[r.Key]
+	if !fleet.TaskEvidenceFits(r.Key, "sample", 1, doc) {
+		t.Error("oversize request reached hk")
+	}
+	if r.Saved != 2 || r.Left != 1 || r.LeftBytes != 64<<10 || !strings.Contains(doc, "a.txt") || strings.Contains(doc, "b.txt") || !strings.Contains(doc, "c.txt") {
+		t.Errorf("selection=%+v", r)
 	}
 }

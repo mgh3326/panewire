@@ -103,9 +103,14 @@ func validNodeJobNotesResult(r nodeJobNotesResult) bool {
 	if len(r.Largest) > min(10, r.Left) || r.Saved < 0 || r.Saved > jobNotesMaxSaved || r.Saved+r.Left > jobNotesMaxEntries {
 		return false
 	}
+	seen := make(map[string]bool, len(r.Largest))
 	listed := 0
 	remaining := r.LeftBytes
 	for i, file := range r.Largest {
+		if seen[file.Path] {
+			return false
+		}
+		seen[file.Path] = true
 		listed += len(file.Path)
 		if !validJobNotePath(file.Path) || listed > jobNotesListBytes || file.Size < 0 || file.Size > remaining {
 			return false
@@ -161,6 +166,9 @@ func jobNoteEligible(path string) bool {
 
 func skipJobNote(path string) bool {
 	first, _, _ := strings.Cut(path, "/")
+	if capture, _ := filepath.Match("spawn-failure-*.txt", first); capture {
+		return true
+	}
 	switch first {
 	case "events", fleet.CloseOpDir, "brief-delivered.md", "panewire-watch.log", fleet.PaneScreenFile, fleet.AbandonedWorktreeFile, "submission.json":
 		return true
@@ -224,7 +232,7 @@ func (w *jobNotesWalk) scan(ctx context.Context, dir *os.File, prefix string) {
 				continue
 			}
 			file := jobNoteFile{path, stat.Size}
-			if kind == unix.S_IFREG && file.Size <= jobNoteMaxBytes && jobNoteEligible(path) {
+			if kind == unix.S_IFREG && stat.Nlink == 1 && file.Size <= jobNoteMaxBytes && jobNoteEligible(path) {
 				w.candidates = append(w.candidates, file)
 			} else {
 				w.left = append(w.left, file)
@@ -248,15 +256,17 @@ func readJobNote(root *os.File, file jobNoteFile) ([]byte, bool) {
 		return nil, false
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() != file.Size || info.Mode().Perm()&0444 == 0 {
+	// A name that passed the inventory can now alias an excluded file.
+	var stat unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &stat) != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG ||
+		stat.Nlink != 1 || stat.Size != file.Size || stat.Mode&0444 == 0 {
 		return nil, false
 	}
 	data, err := io.ReadAll(io.LimitReader(f, file.Size+1))
 	return data, err == nil && int64(len(data)) == file.Size && utf8.Valid(data) && !bytes.Contains(data, []byte{0})
 }
 
-func (w *jobNotesWalk) document(ctx context.Context, root *os.File) (string, []jobNoteFile) {
+func (w *jobNotesWalk) document(ctx context.Context, root *os.File, args nodeJobNotesArgs) (string, string, []jobNoteFile) {
 	slices.SortFunc(w.candidates, func(a, b jobNoteFile) int {
 		if d := jobNotePriority(a.Path) - jobNotePriority(b.Path); d != 0 {
 			return d
@@ -266,7 +276,8 @@ func (w *jobNotesWalk) document(ctx context.Context, root *os.File) (string, []j
 		}
 		return strings.Compare(a.Path, b.Path)
 	})
-	var body strings.Builder
+	var body bytes.Buffer
+	var key string
 	var chosen []jobNoteFile
 	var size int64
 	for _, file := range w.candidates {
@@ -277,9 +288,18 @@ func (w *jobNotesWalk) document(ctx context.Context, root *os.File) (string, []j
 		}
 		if len(chosen) < jobNotesMaxSaved && size+file.Size <= jobNotesMaxBytes {
 			if data, ok := readJobNote(root, file); ok {
+				before := body.Len()
 				fmt.Fprintf(&body, "--- file: %s (%d bytes) ---\n", file.Path, file.Size)
 				body.Write(data)
 				body.WriteByte('\n')
+				// The encoded request includes headers, metadata and JSON escapes.
+				candidate := "handover-notes/" + args.Job + "/sha256/" + digest(body.String())
+				if !fleet.TaskEvidenceFits(candidate, args.Job, args.Task, body.String()) {
+					body.Truncate(before)
+					w.left = append(w.left, file)
+					continue
+				}
+				key = candidate
 				chosen = append(chosen, file)
 				size += file.Size
 				continue
@@ -287,7 +307,7 @@ func (w *jobNotesWalk) document(ctx context.Context, root *os.File) (string, []j
 		}
 		w.left = append(w.left, file)
 	}
-	return body.String(), chosen
+	return body.String(), key, chosen
 }
 
 func (r *nodeJobNotesResult) countLeft(files []jobNoteFile) {
@@ -341,10 +361,9 @@ func (client *HubClient) nodeJobNotesSave(ctx context.Context, args nodeJobNotes
 	var walk jobNotesWalk
 	walk.scan(walkCtx, dir, "")
 	cancel()
-	body, chosen := walk.document(ctx, dir)
+	body, key, chosen := walk.document(ctx, dir, args)
 	result := nodeJobNotesResult{Outcome: "none", Partial: walk.partial}
 	if len(chosen) > 0 {
-		key := "handover-notes/" + args.Job + "/sha256/" + digest(body)
 		if err := client.storeJobNotes(ctx, args, key, body); err != nil || ctx.Err() != nil {
 			result.Outcome, result.Reason = "save_failed", nodeHKSaveErrorReason(err)
 			walk.left = append(walk.left, chosen...)

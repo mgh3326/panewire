@@ -29,6 +29,7 @@ func TestPoolHandoverJobNotes(t *testing.T) {
 		{"null size", map[string]any{"result": json.RawMessage(`{"outcome":"none","saved":0,"left":2,"left_bytes":100,"partial":false,"largest":[{"path":"data.bin","size":null}]}`)}, "could not be saved"},
 		{"alias", map[string]any{"result": json.RawMessage(`{"outcome":"none","saved":0,"left":0,"left_bytes":0,"partial":true,"Partial":false}`)}, "could not be saved"},
 		{"duplicate", map[string]any{"result": json.RawMessage(`{"outcome":"none","saved":0,"left":0,"left_bytes":0,"partial":true,"partial":false}`)}, "could not be saved"},
+		{"repeated path", map[string]any{"result": nodeJobNotesResult{Outcome: "none", Left: 2, LeftBytes: 100, Largest: []jobNoteFile{{"data.bin", 50}, {"data.bin", 50}}}}, "could not be saved"},
 		{"wrong job", map[string]any{"result": nodeJobNotesResult{Outcome: "saved", Saved: 1, Key: strings.Replace(key, job, "another", 1)}}, "could not be saved"},
 		{"refused", map[string]any{"result": nodeJobNotesResult{Outcome: "save_failed", Reason: "save_failed", Left: 2, LeftBytes: 123, Partial: true}}, "could not be saved"},
 		{"empty", map[string]any{"result": nodeJobNotesResult{Outcome: "none"}}, "No eligible notes"},
@@ -166,6 +167,33 @@ func TestPoolHandoverJobNotesBriefBudget(t *testing.T) {
 			}
 			if strings.Contains(request.Brief, strings.Repeat("a", 100)) {
 				t.Fatal("partial inventory entry")
+			}
+		})
+	}
+}
+
+func TestHandoverJobNotesCompactFailure(t *testing.T) {
+	for _, tc := range []struct {
+		outcome string
+		budget  int
+		counts  bool
+	}{
+		{"unavailable", 100, false}, {"save_failed", 100, true}, {"save_failed", 180, true},
+	} {
+		t.Run(fmt.Sprintf("%s-%d", tc.outcome, tc.budget), func(t *testing.T) {
+			notes := nodeJobNotesResult{Outcome: tc.outcome}
+			if tc.counts {
+				notes.Reason = "save_failed"
+				notes.Partial = true
+				notes.Left = 2
+				notes.LeftBytes = 123
+			}
+			paragraph := handoverJobParagraph("source", "sample", &notes, tc.budget)
+			if len(paragraph) > tc.budget || !strings.Contains(paragraph, "source:jobs/sample/") || !strings.Contains(paragraph, "could not be saved") {
+				t.Fatalf("missing failure or folder in %q", paragraph)
+			}
+			if tc.counts && (!strings.Contains(paragraph, "partial") || !strings.Contains(paragraph, "2 files") || !strings.Contains(paragraph, "123 bytes")) {
+				t.Errorf("missing partial totals in %q", paragraph)
 			}
 		})
 	}

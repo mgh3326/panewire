@@ -1154,16 +1154,19 @@ Nodes advertise `job_notes_v1`. The arguments are `job` (the old job name)
 and `task` (a positive integer task ID). The node has 12 seconds, including
 a five-second inventory of at most 20,000 entries under `jobs/<job>/`.
 It does not follow symlinks or change the folder. It skips `events/`, the
-`close-ops/` journal, dot names, `brief-delivered.md`, `panewire-watch.log`,
+`close-ops/` journal, top-level `spawn-failure-*.txt` captures, dot names, `brief-delivered.md`, `panewire-watch.log`,
 `pane-screen.txt`, `abandoned-worktree.patch` and `submission.json`. Credential names count
 toward the totals but are never opened or listed.
 
-Regular UTF-8 files without NUL bytes qualify through depth three, counting
+Only regular files with a single link qualify. The node rechecks the link
+count on the open file before reading. UTF-8 text without NUL bytes qualifies
+through depth three, counting
 a top-level file as depth one. Allowed suffixes are `.md`, `.txt`, `.tsv`,
 `.csv`, `.json`, `.sh` and `.py`. The node tries `report.draft.md`, other
 `report*.md`, other Markdown, then the rest, shallower first then by path.
 It takes up to 40 files of at most 64 KiB each and 256 KiB of content in all,
-skipping a file that does not fit. Each section begins with
+skipping a file if the content or the encoded evidence request would exceed
+its limit. Each section begins with
 `--- file: <relative path> (<bytes> bytes) ---` on its own line, then the
 file and a newline. The node stores one task evidence document under
 `handover-notes/<job>/sha256/<body digest>` when it has files to save.
