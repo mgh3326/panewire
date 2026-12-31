@@ -185,13 +185,13 @@ func TestJobNotesHardLinks(t *testing.T) {
 	var walk jobNotesWalk
 	walk.scan(t.Context(), root, "")
 	if len(walk.candidates) != 1 || walk.candidates[0].Path != "report.draft.md" {
-		t.Error("linked file selected as candidate")
+		t.Fatal("linked file selected as candidate")
 	}
 	// A second link can also appear after the inventory.
 	if err := os.Link(filepath.Join(dir, "report.draft.md"), filepath.Join(dir, "alias.bin")); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := readJobNote(root, jobNoteFile{"report.draft.md", 8}); ok {
+	if _, ok := readJobNote(root, walk.candidates[0]); ok {
 		t.Error("opened file with a new hard link was read")
 	}
 }
@@ -211,5 +211,34 @@ func TestJobNotesEvidenceWireLimit(t *testing.T) {
 	}
 	if r.Saved != 2 || r.Left != 1 || r.LeftBytes != 64<<10 || !strings.Contains(doc, "a.txt") || strings.Contains(doc, "b.txt") || !strings.Contains(doc, "c.txt") {
 		t.Errorf("selection=%+v", r)
+	}
+}
+
+func TestJobNotesRejectSameSizeReplacement(t *testing.T) {
+	dir := t.TempDir()
+	const marker = "fixture replacement"
+	writeWorktreeFile(t, dir, "notes.txt", strings.Repeat("x", len(marker)))
+	writeWorktreeFile(t, dir, "credentials.json", marker)
+	root, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	var walk jobNotesWalk
+	walk.scan(t.Context(), root, "")
+	if len(walk.candidates) != 1 || walk.candidates[0].Path != "notes.txt" {
+		t.Fatal("expected one text candidate")
+	}
+	if err := os.Rename(filepath.Join(dir, "credentials.json"), filepath.Join(dir, "notes.txt")); err != nil {
+		t.Fatal(err)
+	}
+	body, key, chosen := walk.document(t.Context(), root, nodeJobNotesArgs{Job: "sample", Task: 1})
+	if body != "" || key != "" || len(chosen) != 0 {
+		t.Error("same-size replacement entered evidence")
+	}
+	var inventory nodeJobNotesResult
+	inventory.countLeft(walk.left)
+	if inventory.Left != 2 || inventory.LeftBytes != 2*int64(len(marker)) || len(inventory.Largest) != 1 || inventory.Largest[0].Path != "notes.txt" {
+		t.Errorf("inventory=%+v", inventory)
 	}
 }

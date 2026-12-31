@@ -3,8 +3,10 @@ package panewire
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mgh3326/panewire/internal/fleet"
@@ -172,29 +174,91 @@ func TestPoolHandoverJobNotesBriefBudget(t *testing.T) {
 	}
 }
 
-func TestHandoverJobNotesCompactFailure(t *testing.T) {
+func TestHandoverJobNotesParagraphBudgets(t *testing.T) {
+	const folder = "source:jobs/sample/"
+	key := "handover-notes/sample/sha256/" + digest("body")
 	for _, tc := range []struct {
-		outcome string
-		budget  int
-		counts  bool
+		name, status string
+		counts       bool
 	}{
-		{"unavailable", 100, false}, {"save_failed", 100, true}, {"save_failed", 180, true},
+		{"old node", "", false},
+		{"saved", "doc get " + key, true},
+		{"none", "No eligible notes", true},
+		{"save_failed", "could not be saved", true},
+		{"unavailable", "could not be saved", false},
+		{"not-a-job", "folder was missing", false},
 	} {
-		t.Run(fmt.Sprintf("%s-%d", tc.outcome, tc.budget), func(t *testing.T) {
-			notes := nodeJobNotesResult{Outcome: tc.outcome}
-			if tc.counts {
+		t.Run(tc.name, func(t *testing.T) {
+			var notes *nodeJobNotesResult
+			if tc.name != "old node" {
+				notes = &nodeJobNotesResult{Outcome: tc.name}
+			}
+			facts := []string{folder}
+			if tc.status != "" {
+				facts = append(facts, tc.status)
+			}
+			if tc.name == "saved" {
+				notes.Key = key
+				notes.Saved = 1
+			}
+			if tc.name == "save_failed" {
 				notes.Reason = "save_failed"
+			}
+			if tc.counts {
 				notes.Partial = true
 				notes.Left = 2
 				notes.LeftBytes = 123
+				notes.Largest = []jobNoteFile{{"file.bin", 120}, {"second.dat", 3}}
+				facts = append(facts, "partial", "2 files", "123 bytes")
 			}
-			paragraph := handoverJobParagraph("source", "sample", &notes, tc.budget)
-			if len(paragraph) > tc.budget || !strings.Contains(paragraph, "source:jobs/sample/") || !strings.Contains(paragraph, "could not be saved") {
-				t.Fatalf("missing failure or folder in %q", paragraph)
+			requiredAt := 100
+			if tc.name == "not-a-job" || notes == nil {
+				requiredAt = 60
 			}
-			if tc.counts && (!strings.Contains(paragraph, "partial") || !strings.Contains(paragraph, "2 files") || !strings.Contains(paragraph, "123 bytes")) {
-				t.Errorf("missing partial totals in %q", paragraph)
+			if tc.name == "saved" {
+				requiredAt = 200
+			}
+			seen := make(map[string]bool)
+			for budget := 0; budget <= 4<<10; budget++ {
+				para := handoverJobParagraph("source", "sample", notes, budget)
+				if len(para) > budget {
+					t.Fatalf("%d bytes with %d available", len(para), budget)
+				}
+				for _, fact := range facts {
+					if strings.Contains(para, fact) {
+						seen[fact] = true
+					} else if seen[fact] || budget >= requiredAt {
+						t.Fatalf("lost %q at %d bytes: %q", fact, budget, para)
+					}
+				}
 			}
 		})
 	}
+}
+
+// Hold the writer slot so the command uses its real deadline, with no socket
+// or wall-clock wait. The hub must also allow time for delivery of the result.
+func TestPoolHandoverJobNotesReplyBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		agent := &hubAgent{}
+		agent.writeMu.Lock()
+		defer agent.writeMu.Unlock()
+		hub := &HubServer{
+			logger: slog.New(slog.DiscardHandler),
+			nodes: map[string]*hubNodeRecord{
+				"source": {agent: agent, capabilities: map[string]bool{hubCapabilityJobNotes: true}},
+			},
+		}
+		start := time.Now()
+		hub.handoverJobNotes(t.Context(), "source", "sample", "1")
+		if waited := time.Since(start); waited <= nodeCommandRunBudget(nodeCommandJobNotesSave) {
+			t.Fatalf("hub wait %v leaves no delivery time", waited)
+		}
+		hub.nodeCommandWait = time.Second
+		start = time.Now()
+		hub.handoverJobNotes(t.Context(), "source", "sample", "1")
+		if waited := time.Since(start); waited != time.Second {
+			t.Fatalf("override waited %v", waited)
+		}
+	})
 }

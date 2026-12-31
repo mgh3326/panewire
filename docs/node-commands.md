@@ -1158,10 +1158,11 @@ It does not follow symlinks or change the folder. It skips `events/`, the
 `pane-screen.txt`, `abandoned-worktree.patch` and `submission.json`. Credential names count
 toward the totals but are never opened or listed.
 
-Only regular files with a single link qualify. The node rechecks the link
-count on the open file before reading. UTF-8 text without NUL bytes qualifies
-through depth three, counting
-a top-level file as depth one. Allowed suffixes are `.md`, `.txt`, `.tsv`,
+Only regular files with a single link qualify. Before reading, the node
+checks that the open file still has the device and inode it inventoried
+and that it still has one link. UTF-8 text without NUL bytes qualifies
+through depth three, counting a top-level file as depth one. Allowed suffixes
+are `.md`, `.txt`, `.tsv`,
 `.csv`, `.json`, `.sh` and `.py`. The node tries `report.draft.md`, other
 `report*.md`, other Markdown, then the rest, shallower first then by path.
 It takes up to 40 files of at most 64 KiB each and 256 KiB of content in all,

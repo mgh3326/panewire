@@ -1057,7 +1057,7 @@ func (h *HubServer) handoverJobNotes(ctx context.Context, host, job, taskID stri
 	}
 	var result nodeJobNotesResult
 	args := nodeJobNotesArgs{Job: job, Task: task}
-	wait := hubNodeWait(h.nodeCommandWait, nodeJobNotesTimeout)
+	wait := hubNodeWait(h.nodeCommandWait, hubNodeCommandWait)
 	if !h.nodeCall(ctx, host, nodeCommandJobNotesSave, args, wait, &result) ||
 		result.Key != "" && !strings.HasPrefix(result.Key, "handover-notes/"+job+"/sha256/") {
 		h.logger.Warn("hand-over notes unavailable", "job", job)
@@ -1071,77 +1071,58 @@ func (h *HubServer) handoverJobNotes(ctx context.Context, host, job, taskID stri
 
 // Both checkout forms end with the same job-folder paragraph (docs/quota-stop.md).
 func handoverJobParagraph(host, job string, notes *nodeJobNotesResult, budget int) string {
-	folder := fmt.Sprintf("%s:jobs/%s/", host, job)
-	var b strings.Builder
-	fmt.Fprintf(&b, "\nThe old job folder is %s and ordinary cleanup removes it.", folder)
-	if notes == nil {
-		if b.Len()+1 > budget {
-			return ""
-		}
-		return b.String() + "\n"
-	}
-	var advice string
-	switch notes.Outcome {
-	case "saved":
-		fmt.Fprintf(&b, " Saved %d files in one document. Please read it first with `handoffkeep doc get %s`.", notes.Saved, notes.Key)
-	case "none":
-		b.WriteString(" No eligible notes were found.")
-	case "not-a-job":
-		b.WriteString(" The folder was missing.")
-	default:
-		b.WriteString(" The notes could not be saved.")
-	}
-	if notes.Outcome != "not-a-job" {
-		advice = " A successor on another host cannot read the files left behind. Recreate what you need."
-		if notes.Outcome != "unavailable" {
-			if notes.Partial {
-				b.WriteString(" The count is partial.")
+	// Every form is a complete paragraph, including the final newline.
+	firstWithin := func(forms ...string) string {
+		for _, form := range forms {
+			if len(form)+1 <= budget {
+				return form + "\n"
 			}
-			fmt.Fprintf(&b, " Left behind: %d files (%d bytes).", notes.Left, notes.LeftBytes)
 		}
+		return ""
 	}
-	// Reserve the continuation advice before listing whole paths, largest first.
-	for _, file := range notes.Largest {
-		entry := fmt.Sprintf(" %s (%d bytes).", file.Path, file.Size)
-		if b.Len()+len(entry)+len(advice)+1 > budget {
-			break
-		}
-		b.WriteString(entry)
+	folder := fmt.Sprintf("%s:jobs/%s/", host, job)
+	full := fmt.Sprintf("\nThe old job folder is %s and ordinary cleanup removes it.", folder)
+	if notes == nil {
+		return firstWithin(full, "\n"+folder)
 	}
-	if b.Len()+len(advice)+1 <= budget {
-		return b.String() + advice + "\n"
-	}
-	if b.Len()+1 <= budget {
-		return b.String() + "\n"
-	}
-	// Keep the warning even if there is only room for the folder and status.
 	var status string
 	switch notes.Outcome {
 	case "saved":
-		status = fmt.Sprintf("Read it first: `handoffkeep doc get %s`.", notes.Key)
-	case "save_failed", "unavailable":
-		status = "The notes could not be saved."
+		status = fmt.Sprintf("Please read it first: `handoffkeep doc get %s`.", notes.Key)
+		full += fmt.Sprintf(" Saved %d files in one document.", notes.Saved)
+	case "none":
+		status = "No eligible notes were found."
+	case "not-a-job":
+		status = "The folder was missing."
 	default:
-		return ""
+		status = "The notes could not be saved."
 	}
-	short := fmt.Sprintf("\n%s %s", folder, status)
-	if notes.Outcome != "unavailable" {
-		count := "left"
-		if notes.Partial {
-			count = "partial count left"
+	full += " " + status
+	compact := "\n" + folder + " " + status
+	var advice, shortCounts string
+	if notes.Outcome != "not-a-job" {
+		advice = " A successor on another host cannot read the files left behind. Recreate what you need."
+		if notes.Outcome != "unavailable" {
+			shortCounts = " Left"
+			if notes.Partial {
+				full += " The count is partial."
+				shortCounts = " Left (partial)"
+			}
+			counts := fmt.Sprintf("%d files (%d bytes).", notes.Left, notes.LeftBytes)
+			full += " Left behind: " + counts
+			shortCounts += ": " + counts
 		}
-		compact := fmt.Sprintf("%s %s: %d files (%d bytes).\n", short, count, notes.Left, notes.LeftBytes)
-		if len(compact) <= budget {
-			return compact
+	}
+	// Reserve the continuation advice before listing whole paths, largest first.
+	var paths strings.Builder
+	for _, file := range notes.Largest {
+		entry := fmt.Sprintf(" %s (%d bytes).", file.Path, file.Size)
+		if len(full)+paths.Len()+len(entry)+len(advice)+1 > budget {
+			break
 		}
+		paths.WriteString(entry)
 	}
-	if len(short)+1 <= budget {
-		return short + "\n"
-	}
-	if len(status)+2 <= budget {
-		return "\n" + status + "\n"
-	}
-	return ""
+	return firstWithin(full+paths.String()+advice, full, compact+shortCounts, compact, "\n"+status)
 }
 
 // handoverNote is the successor's continuation note (docs/quota-stop.md). For

@@ -296,8 +296,10 @@ decides with the §Implementer rule (the job's start, the task's priority and
      a notes retry or an extra owner notice.
      The successor must pass submission, owner and label checks before the
      hub asks for notes. The hub fits the paragraph within the remaining
-     brief space and 4 KiB, dropping whole paths first. If even the retrieval
-     command cannot fit, the hub warns and keeps the validated successor.
+     brief space and 4 KiB, dropping whole paths first. Every outcome has
+     a short form for tight briefs. It keeps the status or retrieval command,
+     the folder and the available counts as space permits. If even the
+     shortest form cannot fit, the hub warns and keeps the validated successor.
   2. **Recheck.** Before the close, the hub holds a row during a spawn drain,
      confirms the stop and task binding, and requires the same idle pane and
      working directory. Inside `pane.close_op`, after checking the job's

@@ -176,12 +176,20 @@ func skipJobNote(path string) bool {
 	return strings.HasPrefix(filepath.Base(path), ".")
 }
 
+// Device and inode bind the second open to the inventory without exposing
+// filesystem identity on the wire.
+type jobNoteCandidate struct {
+	jobNoteFile
+	dev, ino uint64
+}
+
 // Inventory first so directory order cannot displace the draft. Only the
 // chosen candidates need a second open, relative to the same pinned root.
 type jobNotesWalk struct {
-	entries          int
-	partial          bool
-	candidates, left []jobNoteFile
+	entries    int
+	partial    bool
+	candidates []jobNoteCandidate
+	left       []jobNoteFile
 }
 
 func (w *jobNotesWalk) scan(ctx context.Context, dir *os.File, prefix string) {
@@ -233,7 +241,7 @@ func (w *jobNotesWalk) scan(ctx context.Context, dir *os.File, prefix string) {
 			}
 			file := jobNoteFile{path, stat.Size}
 			if kind == unix.S_IFREG && stat.Nlink == 1 && file.Size <= jobNoteMaxBytes && jobNoteEligible(path) {
-				w.candidates = append(w.candidates, file)
+				w.candidates = append(w.candidates, jobNoteCandidate{file, uint64(stat.Dev), uint64(stat.Ino)})
 			} else {
 				w.left = append(w.left, file)
 			}
@@ -241,7 +249,7 @@ func (w *jobNotesWalk) scan(ctx context.Context, dir *os.File, prefix string) {
 	}
 }
 
-func readJobNote(root *os.File, file jobNoteFile) ([]byte, bool) {
+func readJobNote(root *os.File, file jobNoteCandidate) ([]byte, bool) {
 	parent, err := openNodeWorktreeDirectoryAt(root, ".")
 	if err != nil {
 		return nil, false
@@ -259,7 +267,8 @@ func readJobNote(root *os.File, file jobNoteFile) ([]byte, bool) {
 	// A name that passed the inventory can now alias an excluded file.
 	var stat unix.Stat_t
 	if unix.Fstat(int(f.Fd()), &stat) != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG ||
-		stat.Nlink != 1 || stat.Size != file.Size || stat.Mode&0444 == 0 {
+		stat.Nlink != 1 || stat.Size != file.Size || stat.Mode&0444 == 0 ||
+		uint64(stat.Dev) != file.dev || uint64(stat.Ino) != file.ino {
 		return nil, false
 	}
 	data, err := io.ReadAll(io.LimitReader(f, file.Size+1))
@@ -267,7 +276,7 @@ func readJobNote(root *os.File, file jobNoteFile) ([]byte, bool) {
 }
 
 func (w *jobNotesWalk) document(ctx context.Context, root *os.File, args nodeJobNotesArgs) (string, string, []jobNoteFile) {
-	slices.SortFunc(w.candidates, func(a, b jobNoteFile) int {
+	slices.SortFunc(w.candidates, func(a, b jobNoteCandidate) int {
 		if d := jobNotePriority(a.Path) - jobNotePriority(b.Path); d != 0 {
 			return d
 		}
@@ -283,7 +292,7 @@ func (w *jobNotesWalk) document(ctx context.Context, root *os.File, args nodeJob
 	for _, file := range w.candidates {
 		if ctx.Err() != nil {
 			w.partial = true
-			w.left = append(w.left, file)
+			w.left = append(w.left, file.jobNoteFile)
 			continue
 		}
 		if len(chosen) < jobNotesMaxSaved && size+file.Size <= jobNotesMaxBytes {
@@ -296,16 +305,16 @@ func (w *jobNotesWalk) document(ctx context.Context, root *os.File, args nodeJob
 				candidate := "handover-notes/" + args.Job + "/sha256/" + digest(body.String())
 				if !fleet.TaskEvidenceFits(candidate, args.Job, args.Task, body.String()) {
 					body.Truncate(before)
-					w.left = append(w.left, file)
+					w.left = append(w.left, file.jobNoteFile)
 					continue
 				}
 				key = candidate
-				chosen = append(chosen, file)
+				chosen = append(chosen, file.jobNoteFile)
 				size += file.Size
 				continue
 			}
 		}
-		w.left = append(w.left, file)
+		w.left = append(w.left, file.jobNoteFile)
 	}
 	return body.String(), key, chosen
 }
