@@ -476,7 +476,7 @@ func TestPrepareHandoverTellsAFailedSuccessorLookupFromAnExistingSuccessor_t5780
 	record, _, _ := (&fleet.App{JobStore: f.jobs}).ExistingJob(t.Context(), job)
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, refusal, _ := f.hub.prepareHandover(canceled, poolExhaustion{Pool: "claude", Cause: poolCauseQuotaStop}, f.holder, prior, record, job+"-q1", "42"); refusal != handoverSuccessorUnavailable {
+	if _, refusal, _ := f.hub.prepareHandover(canceled, &poolExhaustion{Pool: "claude", Cause: poolCauseQuotaStop}, f.holder, prior, record, job+"-q1", "42"); refusal != handoverSuccessorUnavailable {
 		t.Fatalf("a failed lookup refused as %q, want %q", refusal, handoverSuccessorUnavailable)
 	}
 	other, otherJob := parkRequest(401)
@@ -484,7 +484,7 @@ func TestPrepareHandoverTellsAFailedSuccessorLookupFromAnExistingSuccessor_t5780
 		t.Fatal(err)
 	}
 	_ = otherJob
-	if _, refusal, _ := f.hub.prepareHandover(t.Context(), poolExhaustion{Pool: "claude", Cause: poolCauseQuotaStop}, f.holder, prior, record, job+"-q1", "42"); refusal != "successor_name_collision" {
+	if _, refusal, _ := f.hub.prepareHandover(t.Context(), &poolExhaustion{Pool: "claude", Cause: poolCauseQuotaStop}, f.holder, prior, record, job+"-q1", "42"); refusal != "successor_name_collision" {
 		t.Fatalf("an unrelated job on the next name refused as %q, want successor_name_collision", refusal)
 	}
 }
@@ -927,7 +927,7 @@ func TestAlreadyReplacedNeedsClaimWrittenLineage_t5780(t *testing.T) {
 		}
 		record, _, _ := (&fleet.App{JobStore: f.jobs}).ExistingJob(t.Context(), job)
 		claim(f, row)
-		_, refusal, _ := f.hub.prepareHandover(t.Context(), poolExhaustion{Pool: "claude", Cause: poolCauseQuotaStop}, f.holder, prior, record, row.Data.Handover.Job, "42")
+		_, refusal, _ := f.hub.prepareHandover(t.Context(), &poolExhaustion{Pool: "claude", Cause: poolCauseQuotaStop}, f.holder, prior, record, row.Data.Handover.Job, "42")
 		return refusal
 	}
 	t.Run("a plain spawn that carries the next name", func(t *testing.T) {

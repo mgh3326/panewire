@@ -1,7 +1,11 @@
 package panewire
 
 import (
+	"fmt"
+	"io"
+	"log/slog"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -83,5 +87,169 @@ func TestPoolHandoverPaneChangeRefusalNamesItsRule_t7362(t *testing.T) {
 	lines := ownerLines(t, f.hub, "pool-handover:")
 	if len(lines) != 1 || !strings.Contains(lines[0], "("+handoverPaneChanged+")") || !strings.Contains(lines[0], "will not retry") {
 		t.Fatalf("notice=%q, want the pane_changed reason and that the hub will not retry", lines)
+	}
+}
+
+func TestHandoverAnnouncementOwnsGiveUp(t *testing.T) {
+	const job = "retry-window"
+	start := time.Now().UTC().Truncate(time.Second)
+	var minutes atomic.Int64
+	now := func() time.Time { return start.Add(time.Duration(minutes.Load()) * time.Minute) }
+	f := configureHandoverFixture(newQuotaReplaceFixtureConfigured(t, "implementer", job, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), now), job, 1, 0)
+	f.hub.mu.Lock()
+	f.hub.nodes[f.hub.jobs[job].Node].capabilities[hubCapabilityCloseOpStopSeq] = true
+	f.hub.mu.Unlock()
+	e := window5h()
+	event := stopEvent(job, "stop-retry")
+	event.Reason = fmt.Sprintf("quota_stop pool=%s reset_at=%s reset_observed=1 at=%d seq=7", e.Pool, e.Reset.Format(time.RFC3339), start.Unix())
+	unread := map[string]any{"outcome": handoverGitUnread}
+	sweep := func() {
+		t.Helper()
+		if got := sweepHandover(t, f, e, unread); got.acted() {
+			t.Fatalf("quota sweep=%+v", got)
+		}
+	}
+	sweep()
+	for _, minute := range []int64{0, 4, 8} {
+		minutes.Store(minute)
+		settled, filed := deliver(t, f, event, func() { answerHandoverCheck(t, f, unread) })
+		if (settled == 1) != (minute == 8) || filed != 0 {
+			t.Fatalf("minute %d delivery=%d/%d", minute, settled, filed)
+		}
+		sweep()
+		if minute != 8 {
+			if rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), job); err != nil || len(rows) != 0 || len(ownerLines(t, f.hub, "")) != 0 {
+				t.Fatalf("early outcome rows=%v err=%v", rows, err)
+			}
+		}
+	}
+	restartPoolActionHub(t, f)
+	if settled, filed := deliver(t, f, event, nil); settled != 1 || filed != 0 {
+		t.Fatalf("replay=%d/%d", settled, filed)
+	}
+	rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), job)
+	if err != nil || len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal || rows[0].Data.Handover.Reason != "gave_up_worktree_git_unread" {
+		t.Fatalf("rows=%+v err=%v", rows, err)
+	}
+	items, err := f.hub.inbox.store.list(f.holder.Owner, false)
+	if err != nil || len(items) != 1 || items[0].Event.NotifyType != "blocked" || !strings.Contains(items[0].Event.Text, "3 attempts over 8m0s") {
+		t.Fatalf("events=%+v err=%v", items, err)
+	}
+}
+
+// The node's timestamp still sets the deadline when the hub lost its
+// in-memory count. The first probe on this hub cannot claim earlier attempts.
+func TestHandoverAnnouncementPreservesDeadlineWithoutProbeHistory(t *testing.T) {
+	f := announcedFixture(t, "late-first-probe")
+	event := stopEvent(f.job, "late-stop")
+	event.Reason = fmt.Sprintf("quota_stop pool=claude at=%d seq=7", f.hub.now().Add(-8*time.Minute).Unix())
+	settled, filed := deliver(t, f, event, func() { answerHandoverCheck(t, f, map[string]any{"outcome": handoverGitUnread}) })
+	lines := ownerLines(t, f.hub, "pool-exhausted:")
+	if settled != 1 || filed != 0 || len(lines) != 1 || !strings.Contains(lines[0], "gave_up_worktree_git_unread") || strings.Contains(lines[0], "attempt") {
+		t.Fatalf("delivery=%d/%d notices=%q", settled, filed, lines)
+	}
+}
+
+func TestHandoverLegacyGitFailedIsFinal(t *testing.T) {
+	f := announcedFixture(t, "legacy-git")
+	event := stopEvent(f.job, "legacy-event")
+	settled, filed := deliver(t, f, event, func() { answerHandoverCheck(t, f, map[string]any{"outcome": handoverGitFailed}) })
+	if settled != 1 || filed != 0 {
+		t.Fatalf("delivery=%d/%d", settled, filed)
+	}
+	deliver(t, f, event, nil)
+	items, err := f.hub.inbox.store.list(f.holder.Owner, false)
+	if err != nil || len(items) != 1 || items[0].Event.NotifyType != "blocked" || !strings.Contains(items[0].Event.Text, "worktree_git_failed") {
+		t.Fatalf("events=%+v err=%v", items, err)
+	}
+}
+
+func TestHandoverAnnouncementRetriesThenPlaces(t *testing.T) {
+	f := announcedFixture(t, "retry-clean")
+	event := stopEvent(f.job, "retry-event")
+	settled, filed := deliver(t, f, event, func() { answerHandoverCheck(t, f, map[string]any{"outcome": handoverGitUnread}) })
+	rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), f.job)
+	if settled != 0 || filed != 0 || err != nil || len(rows) != 0 || len(ownerLines(t, f.hub, "")) != 0 {
+		t.Fatalf("settled=%d filed=%d rows=%+v err=%v", settled, filed, rows, err)
+	}
+	settled, filed = deliver(t, f, event, func() { answerHandoverCheck(t, f, handoverReadReply(f.job)) })
+	if settled != 1 || filed != 0 {
+		t.Fatalf("retry=%d/%d", settled, filed)
+	}
+	closed := closeHandover(t, f, readOnlyPoolAction(t, f.hub))
+	finishSettled(t, f)
+	placeSuccessor(t, f, closed.Data.Handover.Job)
+	finishSettled(t, f)
+	items, err := f.hub.inbox.store.list(f.holder.Owner, false)
+	if err != nil || len(items) != 1 || items[0].Event.NotifyType != "info" || !strings.Contains(items[0].Event.Text, closed.Data.Handover.Job) {
+		t.Fatalf("events=%+v err=%v", items, err)
+	}
+}
+
+func TestHandoverRefusalNoticeTypes(t *testing.T) {
+	for want, reasons := range map[string][]string{
+		"info":     {"task_rebound", ""},
+		"decision": {quotaHandoverRevivedAuthorRefusal, quotaHandoverCapabilityRefusal + "missing"},
+		"blocked": {"replacement_limit",
+			"successor_name_collision",
+			handoverSuccessorUnavailable,
+			"not_replaceable",
+			"pinned",
+			"end_reason_too_long",
+			"no_branch",
+			"pane_unavailable",
+			"worktree_unavailable",
+			"worktree_git_unread",
+			"worktree_git_failed",
+			"worktree_mismatch",
+			"worktree_" + handoverBranchMismatch,
+			"worktree_" + nodeCaptureNotAJob,
+			"branch_in_use",
+			"invalid_successor",
+			"invalid_label",
+			handoverDirty,
+			handoverUnpushed,
+			"snapshot_failed",
+			"snapshot_stop_seq_unsupported",
+			"snapshot_origin_mismatch",
+			"snapshot_push_failed",
+			"snapshot_epoch_mismatch",
+			"snapshot_pane_changed",
+			"snapshot_branch_mismatch",
+			"snapshot_git_failed",
+			"snapshot_" + nodeCaptureNotAJob,
+			"snapshot_refused_submodule_changes",
+			"snapshot_refused_staged_gitlink",
+			"snapshot_refused_skip_worktree_file",
+			"snapshot_refused_unmerged_index",
+			"snapshot_refused_changed_during_snapshot",
+			"attempt_unavailable",
+			"close_status_unavailable",
+			"gave_up_worktree_git_unread",
+			"gave_up_snapshot_failed"},
+	} {
+		for _, why := range reasons {
+			if got := handoverRefusalType(why); got != want {
+				t.Errorf("%q: %s, want %s", why, got, want)
+			}
+		}
+	}
+}
+
+func TestHandoverBlockedNoticeOrderAndBudget(t *testing.T) {
+	job := strings.Repeat("x", 32)
+	e := window5h()
+	p := handoverProgress{Attempts: 3, Elapsed: 8 * time.Minute, Cwd: "/work/project", Branch: "wk/task"}
+	text := handoverBlockedText(job, e, "gave_up_worktree_git_unread", "node-a", p, "")
+	if len(text) > laneEventTextLimit || !validLaneEventText(text) {
+		t.Fatalf("notice length %d: %q", len(text), text)
+	}
+	tail := text
+	for _, want := range []string{job, e.Pool, e.Reset.Format(time.RFC3339), "tried", "stopped", "3 attempts", "8m0s", "Git could not read", "(gave_up_worktree_git_unread)", "node-a", p.Cwd, p.Branch, "jobs/" + job + "/", "panewire job close", "rebind", "panewire spawn"} {
+		_, rest, ok := strings.Cut(tail, want)
+		if !ok {
+			t.Fatalf("missing %q in order: %q", want, text)
+		}
+		tail = rest
 	}
 }

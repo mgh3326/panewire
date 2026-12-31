@@ -1,7 +1,9 @@
 package panewire
 
 import (
+	"context"
 	"encoding/json"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -46,7 +48,10 @@ func sweepHandoverSnapshot(t *testing.T, f *quotaReplaceFixture, exhaustion pool
 	t.Helper()
 	f.holder.Outcome.AccountKey = exhaustion.Account
 	done := make(chan poolJobResult, 1)
-	go func() { done <- f.hub.sweepPoolJob(t.Context(), exhaustion, f.holder) }()
+	if !f.hub.poolSweep.claim(f.job) {
+		t.Fatal("previous sweep still holds the job")
+	}
+	go func() { done <- f.hub.sweepClaimedPoolJob(t.Context(), exhaustion, f.holder) }()
 	command := nodeCommandRead(t, f.node)
 	if string(command["op"]) != `"job.result"` {
 		t.Fatalf("first node command %s, want job.result", command["op"])
@@ -252,5 +257,130 @@ func TestSuccessorCheckoutFetchGrammar(t *testing.T) {
 	bad := strings.Replace(raw, `"fetch":"`+handoverSnapshotRef("job-a", handoverSnapCommit), `"fetch":"refs/heads/main`, 1)
 	if _, ok := decodeNodeCommandArgs(nodeCommandWorktreePrepare, json.RawMessage(bad)); ok {
 		t.Fatal("node accepts an arbitrary fetch ref in successor mode")
+	}
+}
+
+// A quota sweep owns the preparation claim only while the check runs.
+// A successful successor on the next pass proves that the claim was released.
+func TestHandoverCapableQuotaSweepSkipsRefusal(t *testing.T) {
+	for _, why := range []string{"snapshot_failed", "worktree_git_unread", "worktree_git_failed", "task_rebound"} {
+		t.Run(why, func(t *testing.T) {
+			f := handoverSnapshotFixture(t, "silent-window", 1, 0)
+			f.hub.mu.Lock()
+			f.hub.nodes[f.hub.jobs[f.job].Node].capabilities[hubCapabilityCloseOpStopSeq] = true
+			f.hub.mu.Unlock()
+			e := window5h()
+			if why == "worktree_git_failed" {
+				e.Cause = poolCauseFreeLimit
+			}
+			var result poolJobResult
+			switch why {
+			case "snapshot_failed":
+				result = sweepHandoverSnapshot(t, f, e, map[string]any{"outcome": handoverUnpushed}, map[string]any{"error": why})
+			case "task_rebound":
+				original := f.hub.handoverInputs
+				f.hub.handoverInputs = func(context.Context, string) handoverInputs { return handoverInputs{bound: "reassigned"} }
+				f.holder.Outcome.AccountKey = e.Account
+				if !f.hub.poolSweep.claim(f.job) {
+					t.Fatal("initial claim unavailable")
+				}
+				result = f.hub.sweepClaimedPoolJob(t.Context(), e, f.holder)
+				f.hub.handoverInputs = original
+			default:
+				result = sweepHandoverSnapshot(t, f, e, map[string]any{"outcome": strings.TrimPrefix(why, "worktree_")}, nil)
+			}
+			rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), f.job)
+			if err != nil || len(rows) != 0 || result.acted() || result.why != why || len(ownerLines(t, f.hub, "")) != 0 || len(f.hub.poolSweep.retries) != 0 {
+				t.Fatalf("first sweep=%+v rows=%v err=%v", result, rows, err)
+			}
+			if next := sweepHandoverSnapshot(t, f, e, handoverReadReply(f.job), nil); next.action != poolJobQueued {
+				t.Fatalf("retry=%+v", next)
+			}
+		})
+	}
+}
+
+func TestHandoverNonQuotaSweepRefusalUsesOwnerNotice(t *testing.T) {
+	for _, cause := range []string{poolCauseRetired, poolCauseCreditExhausted} {
+		t.Run(cause, func(t *testing.T) {
+			f := handoverFixture(t, "catalog-or-credit", 1, 0)
+			f.hub.mu.Lock()
+			f.hub.nodes[f.hub.jobs[f.job].Node].capabilities[hubCapabilityCloseOpStopSeq] = true
+			f.hub.mu.Unlock()
+			e := poolExhaustion{Pool: window5h().Pool, Cause: cause}
+			if got := sweepHandover(t, f, e, map[string]any{"outcome": handoverGitFailed}); got.action != poolJobNotified {
+				t.Fatalf("sweep=%+v", got)
+			}
+			rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), f.job)
+			if err != nil || len(rows) != 0 {
+				t.Fatalf("rows=%v err=%v", rows, err)
+			}
+			items, err := f.hub.inbox.store.list(f.holder.Owner, false)
+			if err != nil || len(items) != 1 || items[0].Event.NotifyType != "blocked" || items[0].Event.EventID != poolStopNoticeID(f.job, "") {
+				t.Fatalf("notices=%v err=%v", items, err)
+			}
+		})
+	}
+}
+
+// Stop after the unlocked preparation has reached the node. The caller
+// controls which event completes before the check can answer.
+func pendingQuotaCheck(t *testing.T, f *quotaReplaceFixture) (map[string]json.RawMessage, <-chan poolJobResult) {
+	t.Helper()
+	e := window5h()
+	f.holder.Outcome.AccountKey = e.Account
+	if !f.hub.poolSweep.claim(f.job) {
+		t.Fatal("job already claimed")
+	}
+	done := make(chan poolJobResult, 1)
+	go func() { done <- f.hub.sweepClaimedPoolJob(t.Context(), e, f.holder) }()
+	cmd := nodeCommandRead(t, f.node)
+	if string(cmd["op"]) != `"job.result"` {
+		t.Fatalf("unexpected op %s", cmd["op"])
+	}
+	nodeCommandReplyTo(t, f.node, cmd, map[string]any{"result": map[string]any{"found": false, "quota_resumes": 0}})
+	cmd = nodeCommandRead(t, f.node)
+	if string(cmd["op"]) != `"agents.list"` {
+		t.Fatalf("unexpected op %s", cmd["op"])
+	}
+	roleReplyPanes(t, f.node, cmd, []nodeAgentRow{{PaneID: roleHeldPane, Name: f.job, AgentStatus: "idle", Cwd: "/work/project.checkout"}}, true)
+	cmd = nodeCommandRead(t, f.node)
+	if string(cmd["op"]) != `"worktree.handover_check"` {
+		t.Fatalf("unexpected op %s", cmd["op"])
+	}
+	return cmd, done
+}
+
+func awaitQuotaPreparation(t *testing.T, done <-chan poolJobResult) poolJobResult {
+	t.Helper()
+	select {
+	case result := <-done:
+		return result
+	case <-time.After(3 * time.Second):
+		t.Fatal("quota sweep still probing")
+	}
+	return poolJobResult{}
+}
+
+func TestHandoverQuotaProbeDisconnectReleasesClaim(t *testing.T) {
+	f := announcedFixture(t, "probe-disconnect")
+	_, done := pendingQuotaCheck(t, f)
+	if err := f.node.CloseNow(); err != nil {
+		t.Fatal(err)
+	}
+	got := awaitQuotaPreparation(t, done)
+	rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), f.job)
+	if got.acted() || err != nil || len(rows) != 0 || len(ownerLines(t, f.hub, "")) != 0 {
+		t.Fatalf("disconnect result=%+v rows=%v err=%v", got, rows, err)
+	}
+	server := httptest.NewServer(f.hub.Handler())
+	t.Cleanup(server.Close)
+	f.node = t14Node(t, f.hub, server, true)
+	f.hub.mu.Lock()
+	caps := f.hub.nodes[f.hub.jobs[f.job].Node].capabilities
+	caps[hubCapabilityCloseOps], caps[hubCapabilityHandoverCheck], caps[hubCapabilityCloseOpStopSeq] = true, true, true
+	f.hub.mu.Unlock()
+	if retry := sweepHandoverSnapshot(t, f, window5h(), handoverReadReply(f.job), nil); retry.action != poolJobQueued {
+		t.Fatalf("reconnected sweep=%+v", retry)
 	}
 }

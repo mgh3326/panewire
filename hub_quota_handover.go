@@ -66,6 +66,11 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 		missing = append(missing, "stop_seq_unfenced")
 	}
 	exhaustion := poolExhaustion{Cause: poolCauseQuotaStop, StopSeq: stopSeq, StopEvent: event.EventID}
+	exhaustion.AnnouncedAt, _ = quotaStopReasonAt(event.Reason)
+	if quotaStopReasonResetObserved(event.Reason) {
+		_, reset := quotaStopReasonFields(event.Reason)
+		exhaustion.Progress.Reset, _ = time.Parse(time.RFC3339, reset)
+	}
 	app, err := h.newSpawnApp(io.Discard, io.Discard)
 	if err != nil {
 		return quotaStopRetry
@@ -259,12 +264,7 @@ func (h *HubServer) savedStopOutcome(ctx context.Context, event hubJobEventPaylo
 		case poolActionKindHandover:
 			return quotaStopSettled, true
 		case poolActionKindRefusal:
-			task := hubSpawnTask{Job: event.JobID, Owner: row.Data.Owner}
-			exhaustion := poolExhaustion{Pool: handover.Pool, Cause: handover.Cause, StopSeq: handover.StopSeq, StopEvent: handover.StopEvent}
-			if handover.Reason == quotaHandoverRevivedAuthorRefusal {
-				exhaustion.Reset = handover.exhaustion().Reset
-			}
-			if result := h.notifyPoolExhaustedAs(ctx, exhaustion, task, "implementer", handover.Reason, poolStopNoticeID(event.JobID, stopEvent)); result.acted() {
+			if result := h.sendHandoverRefusal(ctx, row); result.acted() {
 				return quotaStopSettled, true
 			}
 			return quotaStopRetry, true

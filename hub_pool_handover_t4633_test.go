@@ -31,6 +31,10 @@ func handoverPolicy() quotaPolicy {
 func handoverFixture(t *testing.T, job string, priority int, expected time.Duration, heldProfile ...string) *quotaReplaceFixture {
 	t.Helper()
 	f := newQuotaReplaceFixtureLogged(t, "implementer", job, nil, io.Discard, heldProfile...)
+	return configureHandoverFixture(f, job, priority, expected)
+}
+
+func configureHandoverFixture(f *quotaReplaceFixture, job string, priority int, expected time.Duration) *quotaReplaceFixture {
 	f.hub.mu.Lock()
 	f.hub.nodes["machine-a"].capabilities[hubCapabilityCloseOps] = true
 	f.hub.nodes["machine-a"].capabilities[hubCapabilityHandoverCheck] = true
@@ -489,6 +493,10 @@ func TestPoolHandoverFailedSuccessorEndsTheRowWithTheFallbackNotice(t *testing.T
 		t.Fatal(err)
 	}
 	finishSettled(t, f)
+	items, err := f.hub.inbox.store.list(f.holder.Owner, false)
+	if err != nil || len(items) != 1 || items[0].Event.NotifyType != "blocked" {
+		t.Fatalf("items=%+v err=%v", items, err)
+	}
 	lines := ownerLines(t, f.hub, "pool-handover:")
 	if len(lines) != 1 || !strings.Contains(lines[0], "hand-over of "+job+" failed") || !strings.Contains(lines[0], "panewire spawn") || !strings.Contains(lines[0], "no_pool") {
 		t.Fatalf("owner lines=%q", lines)
@@ -1188,7 +1196,7 @@ func TestPoolHandoverDropsAPinnedProfileAndBoundsTheLabel(t *testing.T) {
 
 // Round 4 (PR #687 head 22178c8d).
 
-// A continuation that exceeds the brief cap is refused before a row exists.
+// A continuation that exceeds the brief cap is refused before a close exists.
 func TestPoolHandoverValidatesTheFinalSuccessorBeforeTheClose(t *testing.T) {
 	const job = "big-brief"
 	f := handoverFixture(t, job, 1, 0)

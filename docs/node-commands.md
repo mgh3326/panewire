@@ -1157,7 +1157,7 @@ tracked or non-ignored untracked changes and for any assume-unchanged or
 skip-worktree index entries. It verifies the root against the job's spawn
 receipt and requires HEAD to equal the branch tip on origin. The outcome is
 `ok`, `dirty_worktree`, `unpushed_commits`,
-`branch_mismatch`, `git_failed` or `not-a-job`; an `ok` result names the
+`branch_mismatch`, `git_failed`, `git_unread` or `not-a-job`; an `ok` result names the
 worktree root, branch and pushed commit. No worktree content is uploaded.
 The hub sends the saved branch, origin and commit with `pane.close_op`. The
 node reads the remote tip before the final pane and open-question checks,
@@ -1172,11 +1172,14 @@ still names the commit, and the final local check requires HEAD to still be
 the parent and `git diff` against the commit to read clean — anything the
 snapshot does not hold refuses the close the same way.
 
-`git_failed` covers two things here, in `worktree.handover_check` and in the
-`pane.close_op` guard: a git read that answered with something the check
-refuses (another origin or worktree root; for a snapshot hand-over, a ref line
-that does not name the commit), and a git read that failed (hk 10328). A read
-failed when its command returned an error or its context ended. Two errors are
+In `worktree.handover_check`, `git_failed` means the check refused an answer
+(such as another origin or worktree root). Two failed reads of the same
+half give `git_unread`. A later successful read or a definite mismatch
+decides the check even if the first read failed. The hub retries
+`worktree_git_unread` under the [quota stop rules](quota-stop.md).
+The shared `pane.close_op` guard keeps its journalled `git_failed` reason
+for both a mismatch and a read failure.
+A read fails when its command returned an error or its context ended. Two errors are
 answers instead: `symbolic-ref` failing within its context is
 `branch_mismatch` (a detached HEAD), and `git diff` exiting 1 is
 `dirty_worktree`. An answer is final on the first read. A failed read runs its
@@ -1191,10 +1194,12 @@ that cannot be read leaves `git_failed`, and so does one that finds the pane
 gone: a `gone` close would settle a hand-over whose worktree no read has proved.
 The `local` half does not run again when the command's context ended during
 that look.
-A half that passes on its second try has passed. When the second try fails too,
-or the command's context has ended, the outcome is `git_failed`, and
-`pane.close_op` leaves the pane open with `refused` / `git_failed`, which is
-final. Each failed read logs one WARN, `hand-over git read failed`, with
+The branch check and the snapshot-bound close recheck each give a single
+`git ls-remote` up to eight seconds within the command’s 20-second budget. The first remote timeout therefore leaves time for
+another prepare pass. Local reads keep their existing deadlines. A half
+that passes on its second try has passed. If the command expires before
+the retry, the check keeps `git_failed`. A failed guard leaves the pane
+open with `refused` / `git_failed`, which is final. Each failed read logs one WARN, `hand-over git read failed`, with
 `job`, `half` (`prepare` or `local`), `git` (the subcommand name only; no
 argument, URL or output), `elapsed_ms`, `timeout` (a deadline ended the read)
 and `try` (1 or 2).

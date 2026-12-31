@@ -20,6 +20,7 @@ const (
 	handoverUnpushed           = "unpushed_commits"
 	handoverBranchMismatch     = "branch_mismatch"
 	handoverGitFailed          = "git_failed"
+	handoverGitUnread          = "git_unread"
 	// handoverQuestionOpen: the pane's job holds an open question, so an idle
 	// pane is waiting for an answer and was left open (hk 7362). The pane-state
 	// reason is handoverPaneChanged (node_handover_snapshot.go).
@@ -48,7 +49,7 @@ func validNodeHandoverCheckResult(result nodeHandoverCheckResult) bool {
 	switch result.Outcome {
 	case handoverCheckOK:
 		return validNodeCommandPath(result.Top) && validNodeRefName(result.Branch) && nodeShaPattern.MatchString(result.Pushed)
-	case handoverDirty, handoverUnpushed, handoverBranchMismatch, handoverGitFailed, nodeCaptureNotAJob:
+	case handoverDirty, handoverUnpushed, handoverBranchMismatch, handoverGitFailed, handoverGitUnread, nodeCaptureNotAJob:
 		return reflect.DeepEqual(result, nodeHandoverCheckResult{Outcome: result.Outcome})
 	}
 	return false
@@ -110,26 +111,29 @@ const (
 // half once more (hk 10328; docs/node-commands.md). run stores the half's
 // answer, so the last run's is the one that counts. beforeRetry, when set, runs
 // ahead of the second run and can refuse it. Each failed read logs one WARN.
-func handoverTries(ctx context.Context, job, half string, beforeRetry func() bool, run func() *handoverReadFailure) {
+// The result is true only if both runs ended in a read failure.
+func handoverTries(ctx context.Context, job, half string, beforeRetry func() bool, run func() *handoverReadFailure) bool {
 	warn := func(failed *handoverReadFailure, try int) {
 		slog.Warn("hand-over git read failed", "job", job, "half", half, "git", failed.subcommand,
 			"elapsed_ms", failed.elapsed.Milliseconds(), "timeout", errors.Is(failed.ctxErr, context.DeadlineExceeded), "try", try)
 	}
 	failed := run()
 	if failed == nil {
-		return
+		return false
 	}
 	warn(failed, 1)
 	if ctx.Err() != nil || beforeRetry != nil && !beforeRetry() {
-		return
+		return false
 	}
 	// beforeRetry reads for itself, so ctx may have ended during it.
 	if ctx.Err() != nil {
-		return
+		return false
 	}
 	if failed = run(); failed != nil {
 		warn(failed, 2)
+		return true
 	}
+	return false
 }
 
 // handoverSameRepo reports whether the worktree's origin remote and the
@@ -206,6 +210,16 @@ func (client *HubClient) handoverIdentity(ctx context.Context, args nodeHandover
 	return prepared, "", nil
 }
 
+var handoverRemoteTimeout = 8 * time.Second
+
+// The branch check and the snapshot close guard both retry the prepare
+// half. Bound a single remote read so a hung first probe leaves time for it.
+func (client *HubClient) handoverRemoteRead(ctx context.Context, dir, ref string) (string, *handoverReadFailure) {
+	remote, cancel := context.WithTimeout(ctx, handoverRemoteTimeout)
+	defer cancel()
+	return handoverRead(remote, client.nodeGitRunner(), "-C", dir, "ls-remote", "origin", ref)
+}
+
 // handoverPrepare does the identity checks and the network read before the
 // final pane look.
 func (client *HubClient) handoverPrepare(ctx context.Context, args nodeHandoverCheckArgs, target *nodeCloseTarget) (nodeHandoverPrepared, string, *handoverReadFailure) {
@@ -213,7 +227,7 @@ func (client *HubClient) handoverPrepare(ctx context.Context, args nodeHandoverC
 	if reason != "" {
 		return nodeHandoverPrepared{}, reason, failed
 	}
-	out, failed := handoverRead(ctx, client.nodeGitRunner(), "-C", prepared.top, "ls-remote", "origin", "refs/heads/"+args.Branch)
+	out, failed := client.handoverRemoteRead(ctx, prepared.top, "refs/heads/"+args.Branch)
 	if failed != nil {
 		return nodeHandoverPrepared{}, handoverGitFailed, failed
 	}
@@ -325,17 +339,21 @@ func (client *HubClient) handoverCheckTarget(ctx context.Context, args nodeHando
 func (client *HubClient) handoverCheckBoth(ctx context.Context, args nodeHandoverCheckArgs, target *nodeCloseTarget) nodeHandoverCheckResult {
 	var prepared nodeHandoverPrepared
 	var reason string
-	handoverTries(ctx, args.Job, handoverHalfPrepare, nil, func() (failed *handoverReadFailure) {
+	if handoverTries(ctx, args.Job, handoverHalfPrepare, nil, func() (failed *handoverReadFailure) {
 		prepared, reason, failed = client.handoverPrepare(ctx, args, target)
 		return failed
-	})
+	}) {
+		return nodeHandoverCheckResult{Outcome: handoverGitUnread}
+	}
 	if reason != "" {
 		return nodeHandoverCheckResult{Outcome: reason}
 	}
 	var check nodeHandoverCheckResult
-	handoverTries(ctx, args.Job, handoverHalfLocal, nil, func() (failed *handoverReadFailure) {
+	if handoverTries(ctx, args.Job, handoverHalfLocal, nil, func() (failed *handoverReadFailure) {
 		check, failed = client.handoverCheckLocal(ctx, prepared)
 		return failed
-	})
+	}) {
+		return nodeHandoverCheckResult{Outcome: handoverGitUnread}
+	}
 	return check
 }

@@ -35,6 +35,8 @@ import (
 // before the row is created and inside the guarded close.
 
 const (
+	// Leave the watcher two minutes of its ten-minute grace to settle a refusal.
+	handoverRetryBudget    = 8 * time.Minute
 	poolActionKindHandover = "handover"
 	// poolActionKindWait is a final row recording that a stop was waited
 	// out, so a later stop with another reset counts as the second one.
@@ -57,8 +59,8 @@ const (
 	// job's directory gone (hk 5296): nothing was closed.
 	handoverJobMissing = "job_missing"
 
-	// handoverSuccessorUnavailable is the prepare refusal when the successor
-	// lookup failed (hk 5780): a retryable read, never an outcome.
+	// A failed successor lookup leaves the sweep free to retry and counts
+	// against the eight-minute budget of a node announcement.
 	handoverSuccessorUnavailable = "successor_unavailable"
 )
 
@@ -103,7 +105,8 @@ type poolHandover struct {
 	// attempt from pre-upgrade rows whose omitted attempt is a legacy wildcard.
 	AttemptUnavailable bool `json:",omitempty"`
 	// Cwd and Branch bind the close to the worktree the successor continues.
-	Cwd, Branch string `json:",omitempty"`
+	Cwd, Branch string           `json:",omitempty"`
+	Progress    handoverProgress `json:",omitzero"`
 	// Snapshot is the verified snapshot of a dirty or unpushed worktree (hk
 	// 5324), stored before the close: the close binds the worktree to its
 	// parent and tree, and the successor's checkout starts from its commit.
@@ -124,7 +127,7 @@ func (ho *poolHandover) exhaustion() poolExhaustion {
 	if ho.Reset != 0 {
 		reset = time.Unix(ho.Reset, 0).UTC()
 	}
-	return poolExhaustion{Pool: ho.Pool, Account: ho.Account, Cause: ho.Cause, Reset: reset}
+	return poolExhaustion{Pool: ho.Pool, Account: ho.Account, Cause: ho.Cause, Reset: reset, Progress: ho.Progress}
 }
 
 // handoverInputs is what the §Implementer rule reads from hk: the quota
@@ -230,7 +233,7 @@ func (h *HubServer) sweepImplementer(ctx context.Context, exhaustion poolExhaust
 	if in.bound != task.Job {
 		// Another job holds the task now; replacing this one would start a
 		// second implementer beside it. An unreadable binding is not proof.
-		return h.notifyPoolExhausted(ctx, exhaustion, task, role, "task_rebound")
+		return h.refuseAnnouncedHandover(ctx, exhaustion, task, role, "task_rebound")
 	}
 	started := task.Created
 	h.mu.Lock()
@@ -257,7 +260,7 @@ func (h *HubServer) sweepImplementer(ctx context.Context, exhaustion poolExhaust
 
 // queueImplementerHandover is the decided half of a hand-over: it builds the
 // successor through the guarded worktree check and stores the hand-over row, or
-// gives the owner today's notice with the reason it could not. The sweep calls
+// leaves a refusal to the source that owns it. The sweep calls
 // it after its §Implementer decision, and so does an announced screen stop
 // (hub_quota_handover.go, hk 5780), whose decision the node's manager made.
 func (h *HubServer) queueImplementerHandover(ctx context.Context, exhaustion poolExhaustion, task hubSpawnTask, prior fleet.Spawn, app *fleet.App, record map[string]any, taskID string, locked bool) poolJobResult {
@@ -269,19 +272,43 @@ func (h *HubServer) queueImplementerHandover(ctx context.Context, exhaustion poo
 		// same stop gets no second row and no second notice (hk 7362).
 		return poolJobSkip(role, handedOverStopWhy)
 	}
-	notice := func(why string) poolJobResult { return h.refuseAnnouncedHandover(ctx, exhaustion, task, role, why) }
-	newJob, n, ok := quotaReplacementJob(task.Job)
+	announced := exhaustion.StopEvent != ""
+	key := handoverRetryKey{Job: task.Job, Stop: exhaustion.StopEvent}
+	if announced {
+		reset := exhaustion.Progress.Reset
+		exhaustion.Progress = h.poolSweep.handoverAttempt(key, h.now())
+		exhaustion.Progress.Reset = reset
+	}
+	notice := func(why string) poolJobResult {
+		if announced {
+			exhaustion.Progress.Elapsed = h.now().Sub(exhaustion.Progress.First).Round(time.Second)
+		}
+		result := h.refuseAnnouncedHandover(ctx, exhaustion, task, role, why)
+		if announced && (result.acted() || result.why == handedOverStopWhy) {
+			h.poolSweep.forgetHandover(key)
+		}
+		return result
+	}
+	newJob, _, ok := quotaReplacementJob(task.Job)
 	if !ok {
-		h.logger.Info("pool hand-over past the replacement limit", "job", task.Job, "replacements", n-1)
 		return notice("replacement_limit")
 	}
-	handover, refusal, transient := h.prepareHandover(ctx, exhaustion, task, prior, record, newJob, taskID)
+	handover, refusal, transient := h.prepareHandover(ctx, &exhaustion, task, prior, record, newJob, taskID)
 	if refusal != "" {
-		h.logger.Info("pool hand-over not prepared", "job", task.Job, "reason", refusal, "transient", transient)
-		if refusal == "already_replaced" || refusal == handoverSuccessorUnavailable || transient && exhaustion.StopEvent != "" {
-			// Unavailable evidence is not a refusal: an announced stop stays
-			// retryable (the sweep keeps its notice) and no final row is written.
+		if refusal == "already_replaced" || (!announced && refusal == handoverSuccessorUnavailable) {
+			h.logger.Info("pool hand-over not prepared", "job", task.Job, "reason", refusal)
+			if announced {
+				h.poolSweep.forgetHandover(key)
+			}
 			return poolJobSkip(role, refusal)
+		}
+		if announced && transient {
+			h.poolSweep.rememberCheckout(key, exhaustion.Progress)
+			// Legacy reports without at= cannot establish the deadline.
+			if exhaustion.AnnouncedAt.IsZero() || h.now().Sub(exhaustion.AnnouncedAt) < handoverRetryBudget {
+				return poolJobSkip(role, refusal)
+			}
+			refusal = "gave_up_" + refusal
 		}
 		return notice(refusal)
 	}
@@ -289,8 +316,15 @@ func (h *HubServer) queueImplementerHandover(ctx context.Context, exhaustion poo
 	if locked {
 		create = h.createPoolActionLocked
 	}
+	if announced {
+		handover.Progress = exhaustion.Progress
+		handover.Progress.Elapsed = h.now().Sub(handover.Progress.First).Round(time.Second)
+	}
 	if err := create(ctx, exhaustion, task, app, handover); err != nil {
 		return poolJobSkip(role, "handover_not_queued")
+	}
+	if announced {
+		h.poolSweep.forgetHandover(key)
 	}
 	return poolJobResult{action: poolJobQueued, role: role}
 }
@@ -299,6 +333,50 @@ func (h *HubServer) queueImplementerHandover(ctx context.Context, exhaustion poo
 // (hk 7362): nothing is queued, no owner notice is sent, and an announced stop
 // is settled, so the node stops sending it.
 const handedOverStopWhy = "stop_handed_over_failed"
+
+type handoverRetryKey struct{ Job, Stop string }
+
+// Only announced stops with outstanding retries use this map. The terminal row keeps the
+// figures and checkout needed to replay the same notice after a restart.
+type handoverProgress struct {
+	First time.Time
+	// Reset is for the notice only. The pane sequence identifies the announced stop.
+	Reset       time.Time `json:",omitzero"`
+	Attempts    int
+	Elapsed     time.Duration
+	Cwd, Branch string
+}
+
+func (s *poolSweepState) handoverAttempt(key handoverRetryKey, now time.Time) handoverProgress {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.retries == nil {
+		s.retries = make(map[handoverRetryKey]handoverProgress)
+	}
+	p := s.retries[key]
+	if p.Attempts == 0 {
+		p.First = now
+	}
+	p.Attempts++
+	s.retries[key] = p
+	return p
+}
+
+// A later pane inventory can fail before it returns the known checkout.
+func (s *poolSweepState) rememberCheckout(key handoverRetryKey, progress handoverProgress) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if current, ok := s.retries[key]; ok && progress.Cwd != "" && current.First.Equal(progress.First) {
+		current.Cwd = progress.Cwd
+		s.retries[key] = current
+	}
+}
+
+func (s *poolSweepState) forgetHandover(key handoverRetryKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.retries, key)
+}
 
 // stopHandedOverFailed reports whether the stop already has a final failed
 // hand-over decision, including a refusal row (hk 7367). The stop identity is
@@ -384,7 +462,7 @@ func (h *HubServer) otherHostCanTakeSuccessor(machine string) bool {
 
 // notifyPoolExhausted is today's owner notice, now the exception.
 func (h *HubServer) notifyPoolExhausted(ctx context.Context, exhaustion poolExhaustion, task hubSpawnTask, role, why string) poolJobResult {
-	return h.notifyPoolExhaustedAs(ctx, exhaustion, task, role, why, "pool-exhausted:"+task.Job)
+	return h.notifyPoolExhaustedAs(ctx, exhaustion, task, role, why, poolStopNoticeID(task.Job, ""))
 }
 
 // poolStopNoticeID is the owner decision's event id: per job for the sweep, and
@@ -402,39 +480,68 @@ func eventScopedQuotaRefusal(why string) bool {
 	return why == quotaHandoverRevivedAuthorRefusal || strings.HasPrefix(why, quotaHandoverCapabilityRefusal)
 }
 
-// refuseAnnouncedHandover is the refusal of a hand-over: the owner's one
-// decision. For an announced stop (exhaustion.StopEvent) the refusal is first
-// stored as a final row keyed by that event, so a resend finds it even when the
-// owner-notice policy files no lane-inbox row, and the notice is repeated
-// idempotently until it is owned.
+// Only an announcement owns a durable refusal. When the node can
+// announce a fenced quota stop, its sweep leaves preparation failures
+// to the node and releases the job for a later pass.
 func (h *HubServer) refuseAnnouncedHandover(ctx context.Context, exhaustion poolExhaustion, task hubSpawnTask, role, why string) poolJobResult {
-	if exhaustion.StopEvent != "" {
-		if !eventScopedQuotaRefusal(why) {
-			if failed, err := h.stopHandedOverFailed(ctx, task.Job, exhaustion); err != nil {
-				return poolJobSkip(role, "store_unavailable")
-			} else if failed {
-				return poolJobSkip(role, handedOverStopWhy)
-			}
+	if exhaustion.StopEvent == "" {
+		if exhaustion.nodeOwnsRefusal {
+			h.logger.Info("pool hand-over not prepared", "job", task.Job, "reason", why)
+			return poolJobSkip(role, why)
 		}
-		id, err := fleet.NewRequestID()
-		if err != nil {
-			return poolJobSkip(role, "request_id")
-		}
-		h.mu.Lock()
-		epoch := uint64(1)
-		if job := h.jobs[task.Job]; job != nil && job.Epoch > 0 {
-			epoch = job.Epoch
-		}
-		h.mu.Unlock()
-		row := poolAction{ID: id, Job: task.Job, Node: spawnHolderHost(task), Epoch: epoch, Phase: poolActionDone, Data: poolActionData{
-			Owner: task.Owner, Kind: poolActionKindRefusal,
-			Handover: &poolHandover{Pool: exhaustion.Pool, Cause: exhaustion.Cause, Account: exhaustion.Account, Reset: exhaustionResetUnix(exhaustion), StopSeq: exhaustion.StopSeq, StopEvent: exhaustion.StopEvent, Attempt: exhaustion.StopAttempt, AttemptUnavailable: exhaustion.AttemptUnavailable, Outcome: handoverFailed, Reason: why},
-		}}
-		if err := h.inbox.store.insertPoolAction(ctx, row, h.now().UTC()); err != nil {
+		return h.notifyPoolExhausted(ctx, exhaustion, task, role, why)
+	}
+	if !eventScopedQuotaRefusal(why) {
+		if failed, err := h.stopHandedOverFailed(ctx, task.Job, exhaustion); err != nil {
 			return poolJobSkip(role, "store_unavailable")
+		} else if failed {
+			return poolJobSkip(role, handedOverStopWhy)
 		}
 	}
-	return h.notifyPoolExhaustedAs(ctx, exhaustion, task, role, why, poolStopNoticeID(task.Job, exhaustion.StopEvent))
+	id, err := fleet.NewRequestID()
+	if err != nil {
+		return poolJobSkip(role, "request_id")
+	}
+	h.mu.Lock()
+	epoch := uint64(1)
+	if job := h.jobs[task.Job]; job != nil && job.Epoch > 0 {
+		epoch = job.Epoch
+	}
+	h.mu.Unlock()
+	if checkout := task.Request.Repository.Checkout; checkout != nil {
+		exhaustion.Progress.Branch = checkout.Branch
+	}
+	refusal := &poolHandover{
+		Pool: exhaustion.Pool, Cause: exhaustion.Cause, Account: exhaustion.Account, Reset: exhaustionResetUnix(exhaustion),
+		StopSeq: exhaustion.StopSeq, StopEvent: exhaustion.StopEvent, Attempt: exhaustion.StopAttempt, AttemptUnavailable: exhaustion.AttemptUnavailable,
+		Progress: exhaustion.Progress, Outcome: handoverFailed, Reason: why,
+	}
+	row := poolAction{ID: id, Job: task.Job, Node: spawnHolderHost(task), Epoch: epoch, Phase: poolActionDone, Data: poolActionData{
+		Owner: task.Owner, Kind: poolActionKindRefusal, Handover: refusal,
+	}}
+	if err := h.inbox.store.insertPoolAction(ctx, row, h.now().UTC()); err != nil {
+		return poolJobSkip(role, "store_unavailable")
+	}
+	return h.sendHandoverRefusal(ctx, row)
+}
+
+// Replay from the row so the notice has the same host, branch, attempts
+// and event id after a failed inbox write or a restart.
+func (h *HubServer) sendHandoverRefusal(ctx context.Context, row poolAction) poolJobResult {
+	ho := row.Data.Handover
+	task := hubSpawnTask{Job: row.Job, Owner: row.Data.Owner}
+	task.Outcome.Host = row.Node
+	e := ho.exhaustion()
+	e.StopEvent = ho.StopEvent
+	eventID := poolStopNoticeID(row.Job, ho.StopEvent)
+	if handoverRefusalType(ho.Reason) == "blocked" {
+		if owned, err := h.inbox.store.poolNoticeOwned(ctx, poolNoticeOwner(task), eventID); err != nil {
+			return poolJobSkip("implementer", "store_unavailable")
+		} else if owned {
+			return poolJobResult{action: poolJobNotified, role: "implementer", why: ho.Reason}
+		}
+	}
+	return h.notifyPoolExhaustedAs(ctx, e, task, "implementer", ho.Reason, eventID)
 }
 
 // poolNoticeOwner is the lane a job's pool notices go to.
@@ -445,15 +552,155 @@ func poolNoticeOwner(task hubSpawnTask) string {
 	return task.Owner
 }
 
+func handoverRefusalType(why string) string {
+	switch {
+	case eventScopedQuotaRefusal(why):
+		return "decision"
+	case why == "task_rebound" || why == "":
+		return "info"
+	default:
+		return "blocked"
+	}
+}
+
+func handoverExplanation(reason string) string {
+	switch strings.TrimPrefix(reason, "gave_up_") {
+	case "worktree_git_unread":
+		return "Git could not read the checkout or remote branch"
+	case "worktree_git_failed", "worktree_mismatch", handoverGitFailed:
+		return "The checkout could not be verified as this job’s worktree"
+	case "worktree_unavailable":
+		return "The node did not answer the worktree check"
+	case "snapshot_failed":
+		return "The node could not confirm a saved copy of the work"
+	case "pane_unavailable":
+		return "The hub could not find the job’s pane"
+	case "replacement_limit":
+		return "The job has reached its replacement limit"
+	case "pinned":
+		return "The job is pinned to this host"
+	case "no_branch":
+		return "The job has no branch to continue"
+	case "branch_in_use":
+		return "No other host could check out the branch"
+	case "not_replaceable":
+		return "The job has no task or parent to carry forward"
+	case "successor_name_collision":
+		return "Another job already uses the successor’s name"
+	case handoverSuccessorUnavailable:
+		return "The hub could not check the successor’s name"
+	case handoverPaneChanged:
+		return "The pane changed before the close"
+	case handoverQuestionOpen:
+		return "The job needs an answer to an open question"
+	case handoverJobMissing:
+		return "The original job directory is gone"
+	case "stop_seq_unsupported":
+		return "The node cannot confirm that the pane is still stopped"
+	case "close_refused":
+		return "The node refused to close the pane"
+	case "end_reason_too_long":
+		return "The close reason would be too long"
+	case "invalid_successor", "invalid_label":
+		return "The successor’s launch request was invalid"
+	case handoverDirty:
+		return "The worktree has uncommitted changes"
+	case handoverUnpushed:
+		return "The branch has unpushed commits"
+	case "worktree_" + handoverBranchMismatch, handoverBranchMismatch:
+		return "The checkout is on another branch"
+	case "worktree_" + nodeCaptureNotAJob:
+		return "The node could not find the job directory"
+	case "close_status_unavailable", "attempt_unavailable":
+		return "The hub could not verify the current job attempt"
+	case "snapshot_stop_seq_unsupported":
+		return "The node cannot verify the stopped pane before saving work"
+	case "snapshot_push_failed":
+		return "The node could not push the snapshot"
+	case "snapshot_" + handoverEpochMismatch:
+		return "The node and hub disagree about which job owns the pane"
+	case "snapshot_" + handoverPaneChanged:
+		return "The pane resumed before the snapshot was taken"
+	case "snapshot_" + handoverBranchMismatch:
+		return "The branch changed before the snapshot"
+	case "snapshot_" + handoverGitFailed:
+		return "Git could not verify the snapshot"
+	case "snapshot_" + nodeCaptureNotAJob:
+		return "The node could not find the job to save its work"
+	case "snapshot_origin_mismatch":
+		return "The remote did not confirm the snapshot"
+	}
+	if strings.HasPrefix(reason, "successor ") {
+		return "The successor could not start"
+	}
+	if strings.HasPrefix(reason, "old job ") {
+		return "The old job ended or changed owners before the successor could start"
+	}
+	if strings.HasPrefix(reason, "snapshot_") {
+		return "The node could not safely save the worktree because of " + strings.ReplaceAll(strings.TrimPrefix(reason, "snapshot_"), "_", " ")
+	}
+	return "The hub could not complete the hand-over"
+}
+
+func handoverBlockedText(job string, e poolExhaustion, reason, host string, p handoverProgress, advice string) string {
+	reset := "unknown"
+	if e.Pool == "" {
+		e.Pool = "unknown"
+	}
+	if host == "" {
+		host = "unknown host"
+	}
+	if !p.Reset.IsZero() {
+		e.Reset = p.Reset
+	}
+	if !e.Reset.IsZero() {
+		reset = e.Reset.UTC().Format(time.RFC3339)
+	}
+	tries := ""
+	if p.Attempts > 1 {
+		tries = fmt.Sprintf(" after %d attempts over %s", p.Attempts, p.Elapsed)
+	}
+	explanation := handoverExplanation(reason)
+	if advice != "" {
+		explanation = "The hand-over of " + job + " failed. " + explanation
+	}
+	text := fmt.Sprintf("Job %s, pool %s, reset %s. The hub tried to hand over the job and stopped%s. %s (%s). Work on %s", job, e.Pool, reset, tries, explanation, reason, host)
+	if p.Cwd != "" {
+		text += ", worktree " + utf8PrefixWithin(p.Cwd, 512)
+	}
+	if p.Branch != "" {
+		text += ", branch " + utf8PrefixWithin(p.Branch, 256)
+	}
+	text += ", jobs/" + job + "/ under the node’s inbox root. "
+	if advice != "" {
+		text += advice + " "
+	}
+	return text + poolRespawnText(job)
+}
+
+func failedHandoverText(action poolAction) string {
+	ho := action.Data.Handover
+	p := ho.Progress
+	p.Cwd, p.Branch = ho.Cwd, ho.Branch
+	advice := "Check the successor before respawning."
+	if action.Data.Withdrawn {
+		advice = handoverFailureAdvice(ho.Reason)
+		if ho.Reason == "stop_seq_unsupported" {
+			advice = action.Data.Text + ". " + advice
+		}
+	}
+	return handoverBlockedText(action.Job, ho.exhaustion(), ho.Reason, action.Node, p, advice)
+}
+
 // notifyPoolExhaustedAs is notifyPoolExhausted with the notice's event id: one
 // per job for the sweep, one per announced stop for a screen stop (hk 5780).
 func (h *HubServer) notifyPoolExhaustedAs(ctx context.Context, exhaustion poolExhaustion, task hubSpawnTask, role, why, eventID string) poolJobResult {
 	event := hubJobEventPayload{EventID: eventID, Host: "hub", Epoch: 1}
 	var text string
-	if eventScopedQuotaRefusal(why) {
+	event.NotifyType = handoverRefusalType(why)
+	if event.NotifyType == "decision" {
 		event.OwnerLane = task.Owner
 		event.quotaRefusalJob = task.Job
-		event.NotifyType = "decision"
 		if why == quotaHandoverRevivedAuthorRefusal {
 			text = "Job " + task.Job + " had reported READY and was working on findings when it stopped on the quota limit for pool " + exhaustion.Pool + "."
 			if !exhaustion.Reset.IsZero() {
@@ -472,11 +719,17 @@ func (h *HubServer) notifyPoolExhaustedAs(ctx context.Context, exhaustion poolEx
 		}
 	} else {
 		event.OwnerLane = poolNoticeOwner(task)
-		event.NotifyType = "info"
-		event.Notice = ownerNoticeFor(task.Job, "pool_exhausted", false)
-		text = poolExhaustionText(exhaustion, task.Job)
-		if why != "" {
-			text += " (reason: " + why + ")"
+		if role == "implementer" && event.NotifyType == "blocked" && exhaustion.StopEvent != "" {
+			text = handoverBlockedText(task.Job, exhaustion, why, spawnHolderHost(task), exhaustion.Progress, "")
+		} else {
+			if role != "implementer" {
+				event.NotifyType = "info"
+			}
+			event.Notice = ownerNoticeFor(task.Job, "pool_exhausted", false)
+			text = poolExhaustionText(exhaustion, task.Job)
+			if why != "" {
+				text += " (reason: " + why + ")"
+			}
 		}
 	}
 	event.JobID = laneEventTransportID(event.OwnerLane, eventID)
@@ -546,9 +799,8 @@ func (h *HubServer) notifyPoolWait(ctx context.Context, exhaustion poolExhaustio
 // its node and builds the successor submission without modifying the worktree.
 // prepareHandover's third result reports a refusal that is only unavailable
 // evidence (a pane list cut short, a node that did not answer, a lookup that
-// failed): an announced stop keeps it retryable and never stores it as a final
-// refusal (hk 5780 review).
-func (h *HubServer) prepareHandover(ctx context.Context, exhaustion poolExhaustion, task hubSpawnTask, prior fleet.Spawn, record map[string]any, newJob, taskID string) (*poolHandover, string, bool) {
+// failed): the announcement retries it within its eight-minute budget.
+func (h *HubServer) prepareHandover(ctx context.Context, exhaustion *poolExhaustion, task hubSpawnTask, prior fleet.Spawn, record map[string]any, newJob, taskID string) (*poolHandover, string, bool) {
 	switch successor, err := h.inbox.store.latestSpawnForJob(ctx, newJob); {
 	case err == nil:
 		if successor.ReplacedFrom == task.Job && successor.ReplacedReason == "claim" && successor.Owner == task.Owner && hubSpawnArg(successor.Request.Args, "--parent-job") == task.Job {
@@ -573,7 +825,7 @@ func (h *HubServer) prepareHandover(ctx context.Context, exhaustion poolExhausti
 		// successor is placed automatically, off the spent pool.
 		return nil, "pinned", false
 	}
-	if !validNodeEndReason(handoverEndReason(record, exhaustion, newJob)) {
+	if !validNodeEndReason(handoverEndReason(record, *exhaustion, newJob)) {
 		return nil, "end_reason_too_long", false
 	}
 	checkout := old.Repository.Checkout
@@ -587,6 +839,7 @@ func (h *HubServer) prepareHandover(ctx context.Context, exhaustion poolExhausti
 		// is gone; only a complete inventory without it is.
 		return nil, "pane_unavailable", probe.state == heldPaneUnknown
 	}
+	exhaustion.Progress.Cwd = probe.row.Cwd
 	var read nodeHandoverCheckResult
 	if !h.nodeCall(ctx, host, nodeCommandHandoverCheck, nodeHandoverCheckArgs{Job: task.Job, Cwd: probe.row.Cwd, Origin: checkout.Origin, Branch: checkout.Branch}, hubNodeCommandWait, &read) {
 		return nil, "worktree_unavailable", true
@@ -600,7 +853,10 @@ func (h *HubServer) prepareHandover(ctx context.Context, exhaustion poolExhausti
 		}
 	}
 	if read.Outcome != handoverCheckOK {
-		return nil, "worktree_" + read.Outcome, false
+		return nil, "worktree_" + read.Outcome, read.Outcome == handoverGitUnread
+	}
+	if read.Top != "" {
+		exhaustion.Progress.Cwd = read.Top
 	}
 	if base := filepath.Base(read.Top); base != checkout.Dir && base != old.Repository.Worktree {
 		// The pane sits in another checkout than the job's own.
@@ -613,7 +869,7 @@ func (h *HubServer) prepareHandover(ctx context.Context, exhaustion poolExhausti
 		// it on, refuse before any close (review 4611190394).
 		return nil, "branch_in_use", false
 	}
-	request, err := handoverSuccessorRequest(old, task.Job, newJob, handoverExclude(exhaustion), host, exhaustion, read, snapshot)
+	request, err := handoverSuccessorRequest(old, task.Job, newJob, handoverExclude(*exhaustion), host, *exhaustion, read, snapshot)
 	if err != nil {
 		return nil, "invalid_successor", false
 	}
@@ -623,7 +879,7 @@ func (h *HubServer) prepareHandover(ctx context.Context, exhaustion poolExhausti
 	if label := hubSpawnArg(request.Args, "-l"); label != "" && !fleet.ValidAgentName(label) {
 		return nil, "invalid_label", false
 	}
-	return &poolHandover{Successor: request, Job: newJob, Pool: exhaustion.Pool, Cause: exhaustion.Cause, Reset: exhaustionResetUnix(exhaustion), Account: exhaustion.Account,
+	return &poolHandover{Successor: request, Job: newJob, Pool: exhaustion.Pool, Cause: exhaustion.Cause, Reset: exhaustionResetUnix(*exhaustion), Account: exhaustion.Account,
 		Task: taskID, Cwd: probe.row.Cwd, Branch: read.Branch, Snapshot: snapshot, StopSeq: exhaustion.StopSeq, StopEvent: exhaustion.StopEvent, Attempt: exhaustion.StopAttempt}, "", false
 }
 
@@ -887,10 +1143,12 @@ func (h *HubServer) finishHandover(ctx context.Context, action poolAction, state
 	// line or none (hk 5491), so the hand-over notice is not sent for it.
 	if handover.Outcome != handoverWithdrawn {
 		text := fmt.Sprintf("[panewire] handed %s over to %s on %s (%s %s)", action.Job, handover.Job, handover.Reason, handover.Pool, handover.Cause)
+		kind := "info"
 		notice := ownerNoticeFor(action.Job, "hand_over", false)
 		if handover.Outcome == handoverFailed {
-			text = fmt.Sprintf("[panewire] hand-over of %s failed (%s): %s", action.Job, strings.TrimSpace(handover.Reason), action.Data.Text)
-			notice = ownerNoticeFor(action.Job, "hand_over_failed", true)
+			kind = "blocked"
+			notice = nil
+			text = failedHandoverText(action)
 		}
 		eventID := handoverNoticeID(action)
 		owned, err := h.inbox.store.poolNoticeOwned(ctx, action.Data.Owner, eventID)
@@ -898,7 +1156,7 @@ func (h *HubServer) finishHandover(ctx context.Context, action poolAction, state
 			return err
 		}
 		if !owned {
-			result := h.relayLaneEventContext(ctx, hubJobEventPayload{EventID: eventID, JobID: laneEventTransportID(action.Data.Owner, eventID), OwnerLane: action.Data.Owner, NotifyType: "info", Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1, Notice: notice}, nil)
+			result := h.relayLaneEventContext(ctx, hubJobEventPayload{EventID: eventID, JobID: laneEventTransportID(action.Data.Owner, eventID), OwnerLane: action.Data.Owner, NotifyType: kind, Text: utf8PrefixWithin(text, laneEventTextLimit), Host: "hub", Epoch: 1, Notice: notice}, nil)
 			if result.ID == 0 || result.PersistFailed {
 				return errors.New("owner notice unavailable")
 			}

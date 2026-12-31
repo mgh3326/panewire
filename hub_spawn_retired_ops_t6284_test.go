@@ -369,7 +369,7 @@ func TestRetiredOpPoolActionAdmissionOverARetiredSuccessor_t6284(t *testing.T) {
 	// name then ran and was retired before the row is admitted.
 	next := f.job + "-q1"
 	exhaustion := window5h()
-	handover, refusal, _ := f.hub.prepareHandover(t.Context(), exhaustion, f.holder, prior, record, next, "42")
+	handover, refusal, _ := f.hub.prepareHandover(t.Context(), &exhaustion, f.holder, prior, record, next, "42")
 	if refusal != "" {
 		t.Fatalf("prepare refused: %s", refusal)
 	}
