@@ -485,9 +485,7 @@ func eventScopedQuotaRefusal(why string) bool {
 // to the node and releases the job for a later pass.
 func (h *HubServer) refuseAnnouncedHandover(ctx context.Context, exhaustion poolExhaustion, task hubSpawnTask, role, why string) poolJobResult {
 	if exhaustion.StopEvent == "" {
-		host := spawnHolderHost(task)
-		if exhaustion.fromQuota() && h.nodeHasCapability(host, hubCapabilityCloseOps) &&
-			h.nodeHasCapability(host, hubCapabilityHandoverCheck) && h.nodeHasCapability(host, hubCapabilityCloseOpStopSeq) {
+		if exhaustion.nodeOwnsRefusal {
 			h.logger.Info("pool hand-over not prepared", "job", task.Job, "reason", why)
 			return poolJobSkip(role, why)
 		}
@@ -523,6 +521,11 @@ func (h *HubServer) refuseAnnouncedHandover(ctx context.Context, exhaustion pool
 	}}
 	if err := h.inbox.store.insertPoolAction(ctx, row, h.now().UTC()); err != nil {
 		return poolJobSkip(role, "store_unavailable")
+	}
+	// The row is durable. A concurrent sweep's clean probe must not
+	// authorize a close while the owner handles this decision.
+	if !eventScopedQuotaRefusal(why) {
+		h.poolSweep.invalidateClaim(task.Job)
 	}
 	return h.sendHandoverRefusal(ctx, row)
 }

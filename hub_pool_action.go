@@ -23,6 +23,18 @@ func (h *HubServer) createPoolAction(ctx context.Context, exhaustion poolExhaust
 		return err
 	}
 	defer unlock()
+	// A sweep probes outside the job lock. Check durable failures again
+	// while admitting its close. A pane announcement has a distinct cause,
+	// so also reject a probe overtaken by a refusal under this same lock.
+	if handover != nil {
+		failed, err := h.stopHandedOverFailed(ctx, task.Job, exhaustion)
+		if err != nil {
+			return err
+		}
+		if failed || exhaustion.nodeOwnsRefusal && h.poolSweep.invalidated(task.Job) {
+			return errors.New(handedOverStopWhy)
+		}
+	}
 	return h.createPoolActionLocked(ctx, exhaustion, task, app, handover)
 }
 

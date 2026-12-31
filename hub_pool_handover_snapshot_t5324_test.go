@@ -3,6 +3,7 @@ package panewire
 import (
 	"context"
 	"encoding/json"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -320,4 +321,86 @@ func TestHandoverNonQuotaSweepRefusalUsesOwnerNotice(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Stop after the unlocked preparation has reached the node. The caller
+// controls which event completes before the check can answer.
+func pendingQuotaCheck(t *testing.T, f *quotaReplaceFixture) (map[string]json.RawMessage, <-chan poolJobResult) {
+	t.Helper()
+	e := window5h()
+	f.holder.Outcome.AccountKey = e.Account
+	if !f.hub.poolSweep.claim(f.job) {
+		t.Fatal("job already claimed")
+	}
+	done := make(chan poolJobResult, 1)
+	go func() { done <- f.hub.sweepClaimedPoolJob(t.Context(), e, f.holder) }()
+	cmd := nodeCommandRead(t, f.node)
+	if string(cmd["op"]) != `"job.result"` {
+		t.Fatalf("unexpected op %s", cmd["op"])
+	}
+	nodeCommandReplyTo(t, f.node, cmd, map[string]any{"result": map[string]any{"found": false, "quota_resumes": 0}})
+	cmd = nodeCommandRead(t, f.node)
+	if string(cmd["op"]) != `"agents.list"` {
+		t.Fatalf("unexpected op %s", cmd["op"])
+	}
+	roleReplyPanes(t, f.node, cmd, []nodeAgentRow{{PaneID: roleHeldPane, Name: f.job, AgentStatus: "idle", Cwd: "/work/project.checkout"}}, true)
+	cmd = nodeCommandRead(t, f.node)
+	if string(cmd["op"]) != `"worktree.handover_check"` {
+		t.Fatalf("unexpected op %s", cmd["op"])
+	}
+	return cmd, done
+}
+
+func awaitQuotaPreparation(t *testing.T, done <-chan poolJobResult) poolJobResult {
+	t.Helper()
+	select {
+	case result := <-done:
+		return result
+	case <-time.After(3 * time.Second):
+		t.Fatal("quota sweep still probing")
+	}
+	return poolJobResult{}
+}
+
+func TestHandoverQuotaProbeDisconnectReleasesClaim(t *testing.T) {
+	f := announcedFixture(t, "probe-disconnect")
+	_, done := pendingQuotaCheck(t, f)
+	if err := f.node.CloseNow(); err != nil {
+		t.Fatal(err)
+	}
+	got := awaitQuotaPreparation(t, done)
+	rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), f.job)
+	if got.acted() || err != nil || len(rows) != 0 || len(ownerLines(t, f.hub, "")) != 0 {
+		t.Fatalf("disconnect result=%+v rows=%v err=%v", got, rows, err)
+	}
+	server := httptest.NewServer(f.hub.Handler())
+	t.Cleanup(server.Close)
+	f.node = t14Node(t, f.hub, server, true)
+	f.hub.mu.Lock()
+	caps := f.hub.nodes[f.hub.jobs[f.job].Node].capabilities
+	caps[hubCapabilityCloseOps], caps[hubCapabilityHandoverCheck], caps[hubCapabilityCloseOpStopSeq] = true, true, true
+	f.hub.mu.Unlock()
+	if retry := sweepHandoverSnapshot(t, f, window5h(), handoverReadReply(f.job), nil); retry.action != poolJobQueued {
+		t.Fatalf("reconnected sweep=%+v", retry)
+	}
+}
+
+func TestHandoverAnnouncementRefusesDuringQuotaProbe(t *testing.T) {
+	f := announcedFixture(t, "overlap-refusal")
+	pending, done := pendingQuotaCheck(t, f)
+	event := stopEvent(f.job, "overlap-decision")
+	settled, filed := deliver(t, f, event, func() { answerHandoverCheck(t, f, map[string]any{"outcome": handoverDirty}) })
+	if settled != 1 || filed != 0 {
+		t.Fatalf("announcement=%d/%d", settled, filed)
+	}
+	nodeCommandReplyTo(t, f.node, pending, map[string]any{"result": handoverReadReply(f.job)})
+	got := awaitQuotaPreparation(t, done)
+	rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), f.job)
+	if got.acted() || err != nil || len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal || len(ownerLines(t, f.hub, "")) != 1 {
+		t.Fatalf("stale sweep=%+v rows=%v err=%v", got, rows, err)
+	}
+	if !f.hub.poolSweep.claim(f.job) {
+		t.Fatal("discarded preparation retained claim")
+	}
+	f.hub.poolSweep.release(f.job)
 }

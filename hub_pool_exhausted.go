@@ -45,8 +45,11 @@ type poolExhaustion struct {
 	// AttemptUnavailable marks a refusal whose attempt could not be read from
 	// either close status or the node's job ledger.
 	AttemptUnavailable bool
-	AnnouncedAt        time.Time
-	Progress           handoverProgress
+	// nodeOwnsRefusal pins the refusal policy to the quota sweep's
+	// admission. A failed node call can disconnect its own responder.
+	nodeOwnsRefusal bool
+	AnnouncedAt     time.Time
+	Progress        handoverProgress
 }
 
 // poolCauseRetired: every catalog row of the pool is retired (hk 4625).
@@ -197,7 +200,7 @@ func (h *HubServer) exhaustionSuperseded(e poolExhaustion, now time.Time) bool {
 type poolSweepState struct {
 	mu      sync.Mutex
 	events  map[string]time.Time
-	jobs    map[string]struct{}
+	jobs    map[string]bool                       // true if an announcement refused while the claim was held
 	retries map[handoverRetryKey]handoverProgress // transient announcement probes only
 }
 
@@ -243,10 +246,27 @@ func (s *poolSweepState) claim(job string) bool {
 		return false
 	}
 	if s.jobs == nil {
-		s.jobs = map[string]struct{}{}
+		s.jobs = make(map[string]bool)
 	}
-	s.jobs[job] = struct{}{}
+	s.jobs[job] = false
 	return true
+}
+
+// A committed announcement refusal invalidates a sweep already in flight.
+// The caller holds the job lock at both write and admission. Releasing the claim
+// drops the flag so a later pass makes the normal window decision.
+func (s *poolSweepState) invalidateClaim(job string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, held := s.jobs[job]; held {
+		s.jobs[job] = true
+	}
+}
+
+func (s *poolSweepState) invalidated(job string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.jobs[job]
 }
 
 // release frees a job a pass did not act on, so the next pass tries it again.
@@ -434,6 +454,10 @@ func (h *HubServer) sweepPoolJob(ctx context.Context, exhaustion poolExhaustion,
 	h.mu.Lock()
 	registered := h.jobs[task.Job]
 	completed := registered != nil && registered.Completed
+	node := h.nodes[spawnHolderHost(task)]
+	capableImplementer := role == "implementer" && node != nil && node.agent != nil &&
+		node.capabilities[hubCapabilityCloseOps] && node.capabilities[hubCapabilityHandoverCheck]
+	exhaustion.nodeOwnsRefusal = capableImplementer && exhaustion.fromQuota() && node.capabilities[hubCapabilityCloseOpStopSeq]
 	h.mu.Unlock()
 	if completed {
 		return poolJobSkip(role, "completed")
@@ -441,9 +465,8 @@ func (h *HubServer) sweepPoolJob(ctx context.Context, exhaustion poolExhaustion,
 	if h.poolEventGone(exhaustion, h.now()) {
 		return poolJobSkip(role, "superseded")
 	}
-	// A capable implementer is decided by the policy itself (its max_wait),
-	// not by the legacy one-hour shortcut below (hk 4633).
-	capableImplementer := role == "implementer" && h.nodeHasCapability(spawnHolderHost(task), hubCapabilityCloseOps) && h.nodeHasCapability(spawnHolderHost(task), hubCapabilityHandoverCheck)
+	// Only an implementer without guarded hand-over uses the legacy
+	// one-hour shortcut instead of the task's wait policy.
 	if !capableImplementer && exhaustion.Cause == poolCauseFreeLimit && !exhaustion.Reset.After(h.now().Add(poolFreeLimitWaitableWithin)) {
 		// The pane waits out a reset inside max_wait and retries on it (hk 569):
 		// no hand-over instruction leaves the hub (hk 4765).
@@ -468,8 +491,7 @@ func (h *HubServer) sweepPoolJob(ctx context.Context, exhaustion poolExhaustion,
 		if h.poolEventGone(exhaustion, h.now()) {
 			return poolJobSkip(role, "superseded")
 		}
-		if role == "implementer" && h.nodeHasCapability(spawnHolderHost(task), hubCapabilityCloseOps) && h.nodeHasCapability(spawnHolderHost(task), hubCapabilityHandoverCheck) {
-			// The hub hands the implementer over itself (hk 4633).
+		if capableImplementer {
 			return h.sweepImplementer(ctx, exhaustion, task, prior, app, record)
 		}
 		if role == "reviewer" || role == "consult" {
