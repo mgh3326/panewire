@@ -113,13 +113,15 @@ type hubJobReduction struct {
 // hubEndedRun is the live run an end event cleared, kept so a revive can
 // restore it.
 type hubEndedRun struct {
-	active      HubActiveJob
-	claimTime   time.Time
-	paneID      string
-	profile     string
-	kind        string
-	reason      string
-	completedAt time.Time
+	active            HubActiveJob
+	claimTime         time.Time
+	paneID            string
+	profile           string
+	kind              string
+	reason            string
+	completedAt       time.Time
+	revivedCompletion time.Time
+	superseded        bool
 }
 
 // hubIndexedJob is the retained view of one job's events directory. Once
@@ -366,12 +368,14 @@ func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction 
 			switch ev.event.reason() {
 			case fleet.QuotaStopResumeReason:
 				// The watcher took back its announcement on the same run.
-				if r.ended.kind != "job.lost" || r.ended.reason != "quota_stop" {
+				if r.ended.superseded || r.ended.kind != "job.lost" || r.ended.reason != "quota_stop" {
 					continue
 				}
 				if pane := ev.event.paneID(); pane != "" && pane != r.ended.paneID {
 					continue
 				}
+				// Preserve a prior completed-pane revival on this same run.
+				r.revivedCompletion = r.ended.revivedCompletion
 			case fleet.CompletedPaneReviveReason:
 				if r.ended.kind == "job.completed" {
 					r.revivedCompletion = r.ended.completedAt
@@ -387,13 +391,18 @@ func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction 
 			r.ended = hubEndedRun{}
 		default:
 			if hubJobEndKind(ev.kind) || ev.kind == "job.handed_off" || ev.kind == "job.joined" {
-				r.revivedCompletion = time.Time{}
 				if validHubActiveJob(r.active) {
 					r.ended = hubEndedRun{
 						active: r.active, claimTime: r.claimTime, paneID: r.paneID, profile: r.profile,
 						kind: ev.kind, reason: ev.event.reason(), completedAt: ev.eventTime,
+						revivedCompletion: r.revivedCompletion,
 					}
+				} else {
+					// A later end (including lease release) fences a quota resume.
+					// Completed-pane revival still needs the run across cleanup.
+					r.ended.superseded = true
 				}
+				r.revivedCompletion = time.Time{}
 				r.active, r.claimTime, r.paneID = HubActiveJob{}, time.Time{}, ""
 				r.profile = ""
 			}

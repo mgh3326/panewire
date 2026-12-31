@@ -300,16 +300,34 @@ func TestStallActiveCompletedJobHandledOrderSkip(t *testing.T) {
 }
 
 func TestStallPushedOrderSkipAfterCompletedPaneRevive(t *testing.T) {
+	testPushedOrderAfterRevive(t, false)
+}
+
+func TestStallPushedOrderAfterQuotaStopResume(t *testing.T) {
+	testPushedOrderAfterRevive(t, true)
+}
+
+func testPushedOrderAfterRevive(t *testing.T, quotaResume bool) {
+	t.Helper()
 	f := newPushedOrderFixtureWithReady(t, false)
 	dir := pushedOrderRepo(t, true)
 	f.agent.CWD = dir
 	pushedOrderCommit(t, dir, f.rig.now.Add(20*time.Minute), true)
+	events := filepath.Join(f.rig.q.root, "jobs", "job-active", "events")
+	// Leave room after the fixture's completion for three ordered events.
+	if err := os.Rename(filepath.Join(events, "99999-job.completed.json"), filepath.Join(events, "99996-job.completed.json")); err != nil {
+		t.Fatal(err)
+	}
 	repromptedAt := f.rig.now.Add(12 * time.Minute)
-	event := fmt.Sprintf(`{"kind":"job.reprompted","type":"job.reprompted","job_id":"job-active","epoch":1,"seq":99999,"created_at":%q,"payload":{"reason":%q,"pane_id":%q}}`,
+	event := fmt.Sprintf(`{"kind":"job.reprompted","type":"job.reprompted","job_id":"job-active","epoch":1,"seq":99997,"created_at":%q,"payload":{"reason":%q,"pane_id":%q}}`,
 		repromptedAt.UTC().Format(time.RFC3339Nano), fleet.CompletedPaneReviveReason, f.agent.PaneID)
-	path := filepath.Join(f.rig.q.root, "jobs", "job-active", "events", "99999-job.reprompted.json")
+	path := filepath.Join(events, "99997-job.reprompted.json")
 	if err := os.WriteFile(path, []byte(event), 0600); err != nil {
 		t.Fatal(err)
+	}
+	if quotaResume {
+		writeRigEvent(t, events, "99998-job.lost.json", `{"kind":"job.lost","payload":{"reason":"quota_stop"}}`)
+		writeRigEvent(t, events, "99999-job.reprompted.json", `{"kind":"job.reprompted","payload":{"reason":"quota_stop_resumed"}}`)
 	}
 	job, active, err := f.m.lookup(context.Background(), f.agent.PaneID)
 	if err != nil || !active || job.JobID != "job-active" {

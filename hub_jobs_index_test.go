@@ -462,6 +462,24 @@ func TestHubJobIndexQuotaStopResume(t *testing.T) {
 	spawn := hubIndexedEvent{kind: "job.spawned", event: hubInboxEvent{PaneID: "w:p1", Profile: "synthetic"}}
 	lost := hubIndexedEvent{kind: "job.lost", event: hubInboxEvent{Reason: "quota_stop"}}
 	resume := hubIndexedEvent{kind: "job.reprompted", eventTime: claimed.Add(time.Hour), event: hubInboxEvent{Reason: "quota_stop_resumed", PaneID: "w:p1"}}
+	t.Run("completed pane survives release cleanup", func(t *testing.T) {
+		completed := hubIndexedEvent{kind: "job.completed", eventTime: claimed.Add(time.Minute)}
+		revive := resume
+		revive.event.Reason = "completed_pane_busy"
+		events := []hubIndexedEvent{claim, spawn, completed, {kind: "quota_pool.release"}, revive, lost, resume}
+		r := reduceHubJobEvents("job-active", events)
+		if !validHubActiveJob(r.active) || !r.revivedCompletion.Equal(completed.eventTime) {
+			t.Fatalf("want the revived run and its original completion, got %+v", r)
+		}
+	})
+	for _, kind := range []string{"quota_pool.release", "quota_pool.release.force", "job.revoked", "job.handed_off", "job.joined", "job.reaped", "job.completed", "job.lost"} {
+		t.Run("intervening "+kind, func(t *testing.T) {
+			events := []hubIndexedEvent{claim, spawn, lost, {kind: kind}, resume}
+			if job, ok := reduceHubJobEvents("job-active", events).activeJob(); ok {
+				t.Fatalf("quota resume after %s restored %+v", kind, job)
+			}
+		})
+	}
 	for _, tc := range []struct {
 		name              string
 		end, reason, pane string
