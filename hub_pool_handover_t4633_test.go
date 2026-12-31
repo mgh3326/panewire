@@ -301,6 +301,10 @@ func TestPoolHandoverRefusesIneligibleWorktreeBeforeCreatingARow(t *testing.T) {
 		t.Run(reason, func(t *testing.T) {
 			const job = "ineligible-job"
 			f := handoverFixture(t, job, 1, 0)
+			// The sweep helper expects no more commands after the refusal.
+			f.hub.mu.Lock()
+			f.hub.nodes[spawnHolderHost(f.holder)].capabilities[hubCapabilityJobNotes] = true
+			f.hub.mu.Unlock()
 			result := sweepHandover(t, f, window5h(), map[string]any{"outcome": reason})
 			if result.action != poolJobNotified || result.why != reason {
 				t.Fatalf("sweep=%+v", result)

@@ -869,6 +869,7 @@ func (h *HubServer) prepareHandover(ctx context.Context, exhaustion *poolExhaust
 		// it on, refuse before any close (review 4611190394).
 		return nil, "branch_in_use", false
 	}
+	notes := h.handoverJobNotes(ctx, host, task.Job, taskID)
 	request, err := handoverSuccessorRequest(old, task.Job, newJob, handoverExclude(*exhaustion), host, *exhaustion, read, snapshot)
 	if err != nil {
 		return nil, "invalid_successor", false
@@ -878,6 +879,12 @@ func (h *HubServer) prepareHandover(ctx context.Context, exhaustion *poolExhaust
 	}
 	if label := hubSpawnArg(request.Args, "-l"); label != "" && !fleet.ValidAgentName(label) {
 		return nil, "invalid_label", false
+	}
+	// An otherwise valid successor can already be at the brief limit.
+	withNotes := request
+	withNotes.Brief += handoverJobParagraph(host, task.Job, notes)
+	if _, err := fleet.ValidateSubmission(withNotes); err == nil {
+		request = withNotes
 	}
 	return &poolHandover{Successor: request, Job: newJob, Pool: exhaustion.Pool, Cause: exhaustion.Cause, Reset: exhaustionResetUnix(*exhaustion), Account: exhaustion.Account,
 		Task: taskID, Cwd: probe.row.Cwd, Branch: read.Branch, Snapshot: snapshot, StopSeq: exhaustion.StopSeq, StopEvent: exhaustion.StopEvent, Attempt: exhaustion.StopAttempt}, "", false
@@ -1031,6 +1038,56 @@ func handoverSuccessorRequest(old fleet.Submission, oldJob, newJob, exclude, hos
 	next.Repository = fleet.Repository{Name: old.Repository.Name, Origin: checkout.Origin, Worktree: dir, Checkout: checkout}
 	next.Brief = strings.TrimRight(old.Brief, "\n") + handoverNote(oldJob, exhaustion, read, snapshot, host, hubSpawnArg(next.Args, "--report-relative"))
 	return next, nil
+}
+
+func (h *HubServer) handoverJobNotes(ctx context.Context, host, job, taskID string) *nodeJobNotesResult {
+	task, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || task <= 0 || !h.nodeHasCapability(host, hubCapabilityJobNotes) {
+		return nil
+	}
+	var result nodeJobNotesResult
+	args := nodeJobNotesArgs{Job: job, Task: task}
+	wait := hubNodeWait(h.nodeCommandWait, nodeJobNotesTimeout)
+	if !h.nodeCall(ctx, host, nodeCommandJobNotesSave, args, wait, &result) ||
+		result.Key != "" && !strings.HasPrefix(result.Key, "handover-notes/"+job+"/sha256/") {
+		h.logger.Warn("hand-over notes unavailable", "job", job)
+		return &nodeJobNotesResult{Outcome: "unavailable"}
+	}
+	if result.Outcome == "save_failed" {
+		h.logger.Warn("hand-over notes could not be saved", "job", job, "reason", result.Reason)
+	}
+	return &result
+}
+
+// Both checkout forms end with the same job-folder paragraph (docs/quota-stop.md).
+func handoverJobParagraph(host, job string, notes *nodeJobNotesResult) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "\nThe old job folder is %s:jobs/%s/ and ordinary cleanup removes it.", host, job)
+	if notes == nil {
+		return b.String() + "\n"
+	}
+	switch notes.Outcome {
+	case "saved":
+		fmt.Fprintf(&b, " Saved %d files in one document. Please read it first with `handoffkeep doc get %s`.", notes.Saved, notes.Key)
+	case "none":
+		b.WriteString(" No eligible notes were found.")
+	case "not-a-job":
+		return b.String() + " The folder was missing.\n"
+	default:
+		b.WriteString(" The notes could not be saved.")
+		if notes.Outcome == "unavailable" {
+			return b.String() + " On another host you cannot read that folder. Recreate what you need.\n"
+		}
+	}
+	if notes.Partial {
+		b.WriteString(" The count is partial.")
+	}
+	fmt.Fprintf(&b, " Left behind: %d files (%d bytes).", notes.Left, notes.LeftBytes)
+	for _, file := range notes.Largest {
+		fmt.Fprintf(&b, " %s (%d bytes).", file.Path, file.Size)
+	}
+	b.WriteString(" A successor on another host cannot read the files left behind. Recreate what you need.\n")
+	return b.String()
 }
 
 // handoverNote is the successor's continuation note (docs/quota-stop.md). For

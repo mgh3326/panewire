@@ -1,0 +1,345 @@
+package panewire
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/mgh3326/panewire/internal/fleet"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	nodeCommandJobNotesSave = "job.notes_save"
+	hubCapabilityJobNotes   = "job_notes_v1"
+	nodeJobNotesTimeout     = 12 * time.Second
+	jobNotesMaxSaved        = 40
+	jobNotesMaxBytes        = 256 << 10
+	jobNoteMaxBytes         = 64 << 10
+	jobNotesListBytes       = 2 << 10
+)
+
+var (
+	jobNotesWalkTimeout = 5 * time.Second
+	jobNotesMaxEntries  = 20_000
+)
+
+type nodeJobNotesArgs struct {
+	Job  string `json:"job"`
+	Task int64  `json:"task"`
+}
+
+type jobNoteFile struct {
+	Path string `json:"path"`
+	Size int64  `json:"size"`
+}
+
+type nodeJobNotesResult struct {
+	Outcome   string        `json:"outcome"`
+	Reason    string        `json:"reason,omitempty"`
+	Key       string        `json:"key,omitempty"`
+	Saved     int           `json:"saved"`
+	Left      int           `json:"left"`
+	LeftBytes int64         `json:"left_bytes"`
+	Partial   bool          `json:"partial"`
+	Largest   []jobNoteFile `json:"largest,omitempty"`
+}
+
+func validJobNotePath(path string) bool {
+	if skipJobNote(path) || !validHandoverUntrackedPath(path) || !filepath.IsLocal(path) || filepath.Clean(path) != path {
+		return false
+	}
+	for name := range strings.SplitSeq(path, "/") {
+		if strings.HasPrefix(name, ".") || nodeCredentialName(name) {
+			return false
+		}
+	}
+	return true
+}
+
+// Counts are required even on failure. A missing count must not turn into
+// an assertion that nothing was left behind.
+func decodeJobNotesResult(raw json.RawMessage, result *nodeJobNotesResult) bool {
+	if !decodeNodeCommandStrict(raw, result) || !validNodeJobNotesResult(*result) {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return false
+	}
+	for _, field := range []string{"saved", "left", "left_bytes", "partial"} {
+		if value, ok := fields[field]; !ok || isJSONNull(value) {
+			return false
+		}
+	}
+	return true
+}
+
+func validNodeJobNotesResult(r nodeJobNotesResult) bool {
+	if r.Left < 0 || r.Left > jobNotesMaxEntries || r.LeftBytes < 0 || r.Left == 0 && r.LeftBytes != 0 {
+		return false
+	}
+	if len(r.Largest) > min(10, r.Left) || r.Saved < 0 || r.Saved > jobNotesMaxSaved || r.Saved+r.Left > jobNotesMaxEntries {
+		return false
+	}
+	listed := 0
+	remaining := r.LeftBytes
+	for i, file := range r.Largest {
+		listed += len(file.Path)
+		if !validJobNotePath(file.Path) || listed > jobNotesListBytes || file.Size < 0 || file.Size > remaining {
+			return false
+		}
+		if i > 0 && file.Size > r.Largest[i-1].Size {
+			return false
+		}
+		remaining -= file.Size
+	}
+	if len(r.Largest) == r.Left && remaining != 0 {
+		return false
+	}
+	switch r.Outcome {
+	case "saved":
+		parts := strings.Split(r.Key, "/")
+		return r.Saved > 0 && r.Reason == "" && nodeHKDocumentKey(r.Key) &&
+			len(parts) == 4 && parts[0] == "handover-notes" && validNodeJobName(parts[1]) &&
+			parts[2] == "sha256" && releaseDigestPattern.MatchString(parts[3])
+	case "save_failed":
+		return r.Key == "" && r.Saved == 0 && (r.Reason == "save_failed" || r.Reason == "secret_like_content")
+	case "none":
+		return r.Key == "" && r.Saved == 0 && r.Reason == ""
+	case "not-a-job":
+		return r.Key == "" && r.Saved == 0 && r.Reason == "" && r.Left == 0 && !r.Partial
+	}
+	return false
+}
+
+func jobNotePriority(path string) int {
+	base := filepath.Base(path)
+	switch {
+	case base == "report.draft.md":
+		return 0
+	case strings.HasPrefix(base, "report") && strings.HasSuffix(base, ".md"):
+		return 1
+	case strings.HasSuffix(base, ".md"):
+		return 2
+	default:
+		return 3
+	}
+}
+
+func jobNoteEligible(path string) bool {
+	if strings.Count(path, "/") > 2 || !validJobNotePath(path) {
+		return false
+	}
+	switch filepath.Ext(path) {
+	case ".md", ".txt", ".tsv", ".csv", ".json", ".sh", ".py":
+		return true
+	}
+	return false
+}
+
+func skipJobNote(path string) bool {
+	first, _, _ := strings.Cut(path, "/")
+	switch first {
+	case "events", "brief-delivered.md", "panewire-watch.log", fleet.PaneScreenFile, fleet.AbandonedWorktreeFile, "submission.json":
+		return true
+	}
+	return strings.HasPrefix(filepath.Base(path), ".")
+}
+
+// Inventory first so directory order cannot displace the draft. Only the
+// chosen candidates need a second open, relative to the same pinned root.
+type jobNotesWalk struct {
+	entries          int
+	partial          bool
+	candidates, left []jobNoteFile
+}
+
+func (w *jobNotesWalk) scan(ctx context.Context, dir *os.File, prefix string) {
+	for {
+		if ctx.Err() != nil {
+			w.partial = true
+			return
+		}
+		entries, err := dir.ReadDir(128)
+		if err == io.EOF {
+			return
+		}
+		if err != nil {
+			w.partial = true
+			return
+		}
+		for _, entry := range entries {
+			if ctx.Err() != nil || w.entries >= jobNotesMaxEntries {
+				w.partial = true
+				return
+			}
+			w.entries++
+			base := entry.Name()
+			path := prefix + base
+			if skipJobNote(path) {
+				continue
+			}
+			var stat unix.Stat_t
+			if unix.Fstatat(int(dir.Fd()), base, &stat, unix.AT_SYMLINK_NOFOLLOW) != nil {
+				w.partial = true
+				continue
+			}
+			kind := stat.Mode & unix.S_IFMT
+			if kind == unix.S_IFDIR {
+				if nodeCredentialName(base) {
+					// The name counts, but the subtree cannot be inventoried.
+					w.partial = true
+					w.left = append(w.left, jobNoteFile{path, stat.Size})
+					continue
+				}
+				child, err := openNodeWorktreeDirectoryAt(dir, base)
+				if err != nil {
+					w.partial = true
+					continue
+				}
+				w.scan(ctx, child, path+"/")
+				child.Close()
+				continue
+			}
+			file := jobNoteFile{path, stat.Size}
+			if kind == unix.S_IFREG && file.Size <= jobNoteMaxBytes && jobNoteEligible(path) {
+				w.candidates = append(w.candidates, file)
+			} else {
+				w.left = append(w.left, file)
+			}
+		}
+	}
+}
+
+func readJobNote(root *os.File, file jobNoteFile) ([]byte, bool) {
+	parent, err := openNodeWorktreeDirectoryAt(root, ".")
+	if err != nil {
+		return nil, false
+	}
+	parent, err = nodeDescendCheckout(parent, filepath.Dir(file.Path))
+	if err != nil {
+		return nil, false
+	}
+	defer parent.Close()
+	f, err := nodeLeftoversOpen(parent, filepath.Base(file.Path))
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() != file.Size || info.Mode().Perm()&0444 == 0 {
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, file.Size+1))
+	return data, err == nil && int64(len(data)) == file.Size && utf8.Valid(data) && !bytes.Contains(data, []byte{0})
+}
+
+func (w *jobNotesWalk) document(ctx context.Context, root *os.File) (string, []jobNoteFile) {
+	slices.SortFunc(w.candidates, func(a, b jobNoteFile) int {
+		if d := jobNotePriority(a.Path) - jobNotePriority(b.Path); d != 0 {
+			return d
+		}
+		if d := strings.Count(a.Path, "/") - strings.Count(b.Path, "/"); d != 0 {
+			return d
+		}
+		return strings.Compare(a.Path, b.Path)
+	})
+	var body strings.Builder
+	var chosen []jobNoteFile
+	var size int64
+	for _, file := range w.candidates {
+		if ctx.Err() != nil {
+			w.partial = true
+			w.left = append(w.left, file)
+			continue
+		}
+		if len(chosen) < jobNotesMaxSaved && size+file.Size <= jobNotesMaxBytes {
+			if data, ok := readJobNote(root, file); ok {
+				fmt.Fprintf(&body, "--- file: %s (%d bytes) ---\n", file.Path, file.Size)
+				body.Write(data)
+				body.WriteByte('\n')
+				chosen = append(chosen, file)
+				size += file.Size
+				continue
+			}
+		}
+		w.left = append(w.left, file)
+	}
+	return body.String(), chosen
+}
+
+func (r *nodeJobNotesResult) countLeft(files []jobNoteFile) {
+	slices.SortFunc(files, func(a, b jobNoteFile) int {
+		if a.Size != b.Size {
+			return cmp.Compare(b.Size, a.Size)
+		}
+		return strings.Compare(a.Path, b.Path)
+	})
+	listed := 0
+	for _, file := range files {
+		r.Left++
+		r.LeftBytes += file.Size
+		if len(r.Largest) < 10 && listed+len(file.Path) <= jobNotesListBytes && validJobNotePath(file.Path) {
+			r.Largest = append(r.Largest, file)
+			listed += len(file.Path)
+		}
+	}
+}
+
+func (client *HubClient) storeJobNotes(ctx context.Context, args nodeJobNotesArgs, key, body string) error {
+	if !nodeHKDocumentKey(key) {
+		return os.ErrInvalid
+	}
+	env, err := client.nodeHandoffkeepEnv()
+	if err != nil {
+		return err
+	}
+	evidence, err := fleet.NewTaskEvidence(env.URL, env.Token, env.CFID, env.CFSecret)
+	if err != nil {
+		return err
+	}
+	return evidence.StoreTaskEvidence(ctx, key, args.Job, args.Task, body)
+}
+
+func (client *HubClient) nodeJobNotesSave(ctx context.Context, args nodeJobNotesArgs) nodeJobNotesResult {
+	root, _, found, err := client.openNodeJobDir(args.Job)
+	if err != nil {
+		return nodeJobNotesResult{Outcome: "save_failed", Reason: nodeHKSaveErrorReason(err), Partial: true}
+	}
+	if !found {
+		return nodeJobNotesResult{Outcome: "not-a-job"}
+	}
+	defer root.Close()
+	dir, err := root.Open(".")
+	if err != nil {
+		return nodeJobNotesResult{Outcome: "save_failed", Reason: nodeHKSaveErrorReason(err), Partial: true}
+	}
+	defer dir.Close()
+	walkCtx, cancel := context.WithTimeout(ctx, jobNotesWalkTimeout)
+	var walk jobNotesWalk
+	walk.scan(walkCtx, dir, "")
+	cancel()
+	body, chosen := walk.document(ctx, dir)
+	result := nodeJobNotesResult{Outcome: "none", Partial: walk.partial}
+	if len(chosen) > 0 {
+		key := "handover-notes/" + args.Job + "/sha256/" + digest(body)
+		if err := client.storeJobNotes(ctx, args, key, body); err != nil || ctx.Err() != nil {
+			result.Outcome, result.Reason = "save_failed", nodeHKSaveErrorReason(err)
+			walk.left = append(walk.left, chosen...)
+		} else {
+			result.Outcome, result.Key, result.Saved = "saved", key, len(chosen)
+		}
+	}
+	result.countLeft(walk.left)
+	return result
+}

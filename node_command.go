@@ -86,7 +86,7 @@ func knownNodeCommandOp(op string) bool {
 		nodeCommandWorktreeInspect, nodeCommandWorktreeList, nodeCommandWorktreePrepare, nodeCommandWorktreeRemove, nodeCommandWorktreePrune,
 		nodeCommandQuotaRefresh, nodeCommandJobDone, nodeCommandJobResult, nodeCommandJobMarkLost, nodeCommandPRStatus, nodeCommandJobClose, nodeCommandJobReap,
 		nodeCommandCheckoutPull, nodeCommandPaneSweep, nodeCommandPaneCloseOp, nodeCommandPaneCloseStatus, nodeCommandPaneCloseRelease,
-		nodeCommandCheckoutSweep, nodeCommandHandoverCheck, nodeCommandHandoverSnapshot, nodeCommandLadderClose, nodeCommandLadderFence, nodeCommandArtifactInstall, nodeCommandReleaseOrder:
+		nodeCommandCheckoutSweep, nodeCommandJobNotesSave, nodeCommandHandoverCheck, nodeCommandHandoverSnapshot, nodeCommandLadderClose, nodeCommandLadderFence, nodeCommandArtifactInstall, nodeCommandReleaseOrder:
 		return true
 	}
 	return false
@@ -280,6 +280,7 @@ var nodeCommandArgFields = map[string][]string{
 	nodeCommandPaneCloseOp:      {"request_id", "job", "epoch", "attempt", "pane_id", "name", "agent_status", "cwd", "allow_unnamed", "end_reason"},
 	nodeCommandPaneCloseStatus:  {"request_id", "job"},
 	nodeCommandPaneCloseRelease: {"request_id", "job"},
+	nodeCommandJobNotesSave:     {"job", "task"},
 	nodeCommandHandoverCheck:    {"job", "cwd", "origin", "branch"},
 	nodeCommandHandoverSnapshot: {"job", "epoch", "cwd", "origin", "branch"},
 	nodeCommandLadderClose:      {"request_id", "job", "node", "epoch", "attempt", "pane_id", "name", "agent_status", "cwd", "allow_unnamed"},
@@ -720,6 +721,9 @@ func parseNodeCommandArgs(op string, raw json.RawMessage) (any, bool) {
 	case nodeCommandCheckoutSweep:
 		var args nodeCheckoutSweepArgs
 		return args, decodeNodeCommandStrict(raw, &args)
+	case nodeCommandJobNotesSave:
+		var args nodeJobNotesArgs
+		return args, decodeNodeCommandStrict(raw, &args) && validNodeJobName(args.Job) && args.Task > 0
 	case nodeCommandHandoverCheck:
 		var args nodeHandoverCheckArgs
 		return args, decodeNodeCommandStrict(raw, &args) && validNodeHandoverCheckArgs(args)
@@ -888,6 +892,10 @@ func canonicalNodeCommandResult(op string, raw json.RawMessage) (json.RawMessage
 	case nodeCommandCheckoutSweep:
 		var result nodeCheckoutSweepResult
 		valid = decodeNodeCommandStrict(raw, &result) && validNodeCheckoutSweepResult(result)
+		target = result
+	case nodeCommandJobNotesSave:
+		var result nodeJobNotesResult
+		valid = decodeJobNotesResult(raw, &result)
 		target = result
 	case nodeCommandHandoverCheck:
 		var result nodeHandoverCheckResult
@@ -1151,6 +1159,9 @@ func nodeCommandRunBudget(op string) time.Duration {
 	if op == nodeCommandCheckoutSweep {
 		return nodeCheckoutSweepRunTimeout
 	}
+	if op == nodeCommandJobNotesSave {
+		return nodeJobNotesTimeout
+	}
 	if op == nodeCommandHandoverSnapshot {
 		return nodeHandoverSnapshotRunTimeout + time.Second
 	}
@@ -1337,6 +1348,8 @@ func (client *HubClient) runNodeCommand(ctx context.Context, op string, raw json
 		return result, ""
 	case nodeWorktreeListArgs:
 		return nodeWorktreeList(ctx, client.nodeGitRunner(), args)
+	case nodeJobNotesArgs:
+		return client.nodeJobNotesSave(ctx, args), ""
 	case nodeHandoverCheckArgs:
 		return client.nodeHandoverCheck(ctx, args)
 	case nodeHandoverSnapshotArgs:

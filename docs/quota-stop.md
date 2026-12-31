@@ -282,6 +282,18 @@ decides with the §Implementer rule (the job's start, the task's priority and
      still on the same branch so a plain `git push` continues it.
      A pinned profile is dropped, a pinned host is refused, the label is
      bounded, and the end reason and final submission are validated.
+
+     Both forms of the continuation note name the old job folder
+     `<host>:jobs/<old job>/`, which ordinary cleanup removes. When the
+     old node offers [`job.notes_save`](node-commands.md#jobnotes_save)
+     and the task is known, the hub asks it once per preparation, after
+     the worktree and placement checks. Read the saved notes first with
+     `handoffkeep doc get <key>`. The paragraph gives the count and bytes
+     left behind, flags partial counts and lists the largest files. A
+     successor on another host must recreate any of those files it needs.
+     A missing or invalid reply, a key for another job or a save error
+     adds a warning and a failure sentence. The hand-over proceeds without
+     a notes retry or an extra owner notice.
   2. **Recheck.** Before the close, the hub holds a row during a spawn drain,
      confirms the stop and task binding, and requires the same idle pane and
      working directory. Inside `pane.close_op`, after checking the job's

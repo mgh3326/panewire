@@ -1,0 +1,142 @@
+package panewire
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func jobNotesFixture(t *testing.T, fault string) (*HubClient, string, *snapshotHK) {
+	t.Helper()
+	root := t.TempDir()
+	f := &nodeWorktreeFixture{root: root, workRoot: t.TempDir(), config: filepath.Join(root, "spawn.json")}
+	hk := fakeSnapshotHK(t, &snapshotRemovalFixture{expendableFixture: &expendableFixture{nodeWorktreeFixture: f}}, fault)
+	client := f.client()
+	client.jobsInboxRoot = root
+	return client, filepath.Join(root, "jobs", "sample"), hk
+}
+
+func runJobNotes(t *testing.T, c *HubClient) nodeJobNotesResult {
+	t.Helper()
+	r, code := nodeRun(t, c, nodeCommandJobNotesSave, nodeJobNotesArgs{"sample", 1})
+	if code != "" {
+		t.Fatal(code)
+	}
+	var result nodeJobNotesResult
+	if err := json.Unmarshal(mustJSON(r), &result); err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func TestNodeJobNotesSave(t *testing.T) {
+	c, dir, hk := jobNotesFixture(t, "")
+	if r := runJobNotes(t, c); r.Outcome != "not-a-job" {
+		t.Fatal(r)
+	}
+	for _, name := range []string{"events/entry.json", ".private.md", "notes/.hidden/a.md", "brief-delivered.md", "panewire-watch.log", "pane-screen.txt", "abandoned-worktree.patch", "submission.json"} {
+		writeWorktreeFile(t, dir, name, "skip")
+	}
+	if r := runJobNotes(t, c); r.Outcome != "none" || r.Left != 0 || hk.requests != 0 {
+		t.Fatal(r)
+	}
+	for name, body := range map[string]string{
+		"report.draft.md": "draft", "data/a.tsv": "a\tb", "b.md": "two",
+		"credentials.json": "private", "image.png": "png", "large.txt": strings.Repeat("x", 65<<10),
+		"a/b/c/d.md": "deep", "bad.txt": "\xff", "nul.py": "\x00",
+	} {
+		writeWorktreeFile(t, dir, name, body)
+	}
+	outside := t.TempDir()
+	writeWorktreeFile(t, outside, "other.md", "outside")
+	target := filepath.Join(outside, "other.md")
+	if err := os.Symlink(target, filepath.Join(dir, "link.md")); err != nil {
+		t.Fatal(err)
+	}
+	const want = "--- file: report.draft.md (5 bytes) ---\ndraft\n--- file: b.md (3 bytes) ---\ntwo\n--- file: data/a.tsv (3 bytes) ---\na\tb\n"
+	key := "handover-notes/sample/sha256/" + digest(want)
+	for range 2 {
+		r := runJobNotes(t, c)
+		if r.Outcome != "saved" || r.Saved != 3 || r.Key != key || r.Partial || r.Left != 7 || r.LeftBytes != int64(7+3+(65<<10)+4+2+len(target)) || len(r.Largest) != 6 || r.Largest[0].Path != "large.txt" || strings.Contains(string(mustJSON(r)), "credentials") {
+			t.Fatalf("result=%+v", r)
+		}
+	}
+	hk.Lock()
+	defer hk.Unlock()
+	if len(hk.documents) != 1 || hk.documents[key] != want || len(hk.attachments) > 0 {
+		t.Fatalf("wrong evidence: %v", hk.documents)
+	}
+}
+
+func TestJobNotesLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		count, size, saved int
+	}{
+		{"count", 41, 1, 40}, {"bytes", 5, 64 << 10, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, dir, hk := jobNotesFixture(t, "")
+			for i := range tc.count {
+				writeWorktreeFile(t, dir, fmt.Sprintf("%02d.txt", i), strings.Repeat("x", tc.size))
+			}
+			r := runJobNotes(t, c)
+			if r.Saved != tc.saved || r.Left != 1 || r.LeftBytes != int64(tc.size) {
+				t.Fatal(r)
+			}
+			hk.Lock()
+			defer hk.Unlock()
+			if strings.Contains(hk.documents[r.Key], fmt.Sprintf("%02d.txt", tc.saved)) {
+				t.Fatal("saved past the limit")
+			}
+		})
+	}
+	t.Run("entries", func(t *testing.T) {
+		old := jobNotesMaxEntries
+		jobNotesMaxEntries = 2
+		t.Cleanup(func() { jobNotesMaxEntries = old })
+		c, dir, _ := jobNotesFixture(t, "")
+		for _, name := range []string{"a.bin", "b.bin", "c.bin"} {
+			writeWorktreeFile(t, dir, name, "x")
+		}
+		if r := runJobNotes(t, c); !r.Partial || r.Left != 2 {
+			t.Fatal(r)
+		}
+	})
+}
+
+func TestJobNotesFailedUploadCountsAllFiles(t *testing.T) {
+	c, dir, _ := jobNotesFixture(t, "document")
+	writeWorktreeFile(t, dir, "draft.md", "note")
+	writeWorktreeFile(t, dir, "data.png", "data!")
+	r := runJobNotes(t, c)
+	if r.Outcome != "save_failed" || r.Reason != "save_failed" || r.Saved != 0 || r.Key != "" || r.Left != 2 || r.LeftBytes != 9 || len(r.Largest) != 2 {
+		t.Fatal(r)
+	}
+}
+
+func TestNodeCommandJobNotesValidation(t *testing.T) {
+	if nodeCommandRunBudget(nodeCommandJobNotesSave) != 12*time.Second {
+		t.Fatal("wrong budget")
+	}
+	for _, args := range []string{`{"job":"../other","task":1}`, `{"job":"sample","task":0}`, `{"job":"sample","task":"1"}`, `{"job":"sample","task":1,"path":"a"}`} {
+		if _, ok := parseNodeCommandArgs(nodeCommandJobNotesSave, []byte(args)); ok {
+			t.Fatalf("accepted %s", args)
+		}
+	}
+	for _, raw := range []string{`{"outcome":"none"}`, `{"outcome":"none","saved":0,"left":0,"left_bytes":0,"partial":null}`} {
+		if _, ok := canonicalNodeCommandResult(nodeCommandJobNotesSave, []byte(raw)); ok {
+			t.Fatalf("accepted %s", raw)
+		}
+	}
+	for _, path := range []string{"credentials.json", "outside/../name", "/outside", "bad\nname", "events/entry.json"} {
+		r := nodeJobNotesResult{Outcome: "none", Left: 1, Largest: []jobNoteFile{{Path: path}}}
+		if validNodeJobNotesResult(r) {
+			t.Fatalf("accepted %q", path)
+		}
+	}
+}
