@@ -455,3 +455,52 @@ func TestOldJobsByPaneNewestBindingDecides(t *testing.T) {
 		t.Fatalf("%s: got %+v, want no candidate: the binding is inside the active window", recent, job)
 	}
 }
+
+func TestHubJobIndexQuotaStopResume(t *testing.T) {
+	claimed := time.Unix(100, 0).UTC()
+	claim := hubIndexedEvent{name: "00001-job.claimed.json", kind: "job.claimed", eventTime: claimed, event: hubInboxEvent{AgentLabel: "worker-synthetic", Epoch: 7, OwnerLane: "owner"}}
+	spawn := hubIndexedEvent{kind: "job.spawned", event: hubInboxEvent{PaneID: "w:p1", Profile: "synthetic"}}
+	lost := hubIndexedEvent{kind: "job.lost", event: hubInboxEvent{Reason: "quota_stop"}}
+	resume := hubIndexedEvent{kind: "job.reprompted", eventTime: claimed.Add(time.Hour), event: hubInboxEvent{Reason: "quota_stop_resumed", PaneID: "w:p1"}}
+	for _, tc := range []struct {
+		name              string
+		end, reason, pane string
+		live              bool
+	}{
+		{"same pane", "job.lost", "quota_stop", "w:p1", true},
+		{"implicit pane", "job.lost", "quota_stop", "", true},
+		{"other pane", "job.lost", "quota_stop", "w:p2", false},
+		{"other loss", "job.lost", "timeout", "w:p1", false},
+		{"unknown loss", "job.lost", "", "w:p1", false},
+		{"revoked", "job.revoked", "quota_stop", "w:p1", false},
+		{"completed", "job.completed", "quota_stop", "w:p1", false},
+		{"handed off", "job.handed_off", "quota_stop", "w:p1", false},
+		{"joined", "job.joined", "quota_stop", "w:p1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			end, prompt := lost, resume
+			end.kind, end.event.Reason, prompt.event.PaneID = tc.end, tc.reason, tc.pane
+			events := []hubIndexedEvent{claim, spawn, end, prompt}
+			r := reduceHubJobEvents("job-active", events)
+			if !tc.live {
+				if _, ok := r.activeJob(); ok || r.ended.kind != tc.end {
+					t.Fatalf("want run still ended by %s, got %+v", tc.end, r)
+				}
+				return
+			}
+			check := func(r hubJobReduction) {
+				t.Helper()
+				job, ok := r.activeJob()
+				if !ok || job.Epoch != 7 || job.Pane != "w:p1" || job.Profile != "synthetic" || !r.claimTime.Equal(claimed) || !r.revivedCompletion.IsZero() || r.ended.kind != "" {
+					t.Fatalf("want original run restored, got %+v", r)
+				}
+			}
+			check(r)
+			events = append(events, lost)
+			if stopped := reduceHubJobEvents("job-active", events); validHubActiveJob(stopped.active) || stopped.ended.reason != "quota_stop" {
+				t.Fatalf("second stop = %+v", stopped)
+			}
+			check(reduceHubJobEvents("job-active", append(events, prompt)))
+		})
+	}
+}

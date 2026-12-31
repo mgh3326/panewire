@@ -226,3 +226,62 @@ func TestQuotaStopManagerAnnouncesWeeklyDevinWindow(t *testing.T) {
 		t.Fatalf("announcements = %+v, want one devin weekly stop", rig.announce)
 	}
 }
+
+func TestQuotaStopAfterResume(t *testing.T) {
+	rig := newRoleStopRig(t, "implementer", time.Minute, roleStopTask)
+	events := filepath.Join(rig.manager.inboxRoot, "jobs", "job-active", "events")
+	const resume = "00004-job.reprompted.json"
+	writeRigEvent(t, events, "00003-job.lost.json", `{"kind":"job.lost","payload":{"reason":"quota_stop","pane_id":"workspace:pane-1"}}`)
+	writeRigEvent(t, events, resume, `{"kind":"job.reprompted","payload":{"reason":"quota_stop_resumed","pane_id":"workspace:pane-1"}}`)
+	rig.q.read = func(context.Context, string) (string, error) {
+		return "Reached free model rate limit · reset in 5 hours", nil
+	}
+	announce := rig.q.announce
+	rig.q.announce = func(ctx context.Context, job, pane, attempt string, stop quotastop.Stop) error {
+		if attempt != resume {
+			t.Errorf("announcement attempt = %q, want %q", attempt, resume)
+		}
+		return announce(ctx, job, pane, attempt, stop)
+	}
+	for i, status := range []string{"working", "idle"} {
+		state := quotaPassObservation("workspace:pane-1", status, int64(i+3))
+		if err := rig.manager.ObserveSnapshot(t.Context(), []HerdrAgentState{state}, rig.now.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rig.manager.Tick(t.Context(), rig.now.Add(3*time.Second))
+	rig.route(0, "owner")
+	rig.manager.Tick(t.Context(), rig.now.Add(4*time.Second))
+	rig.manager.Tick(t.Context(), rig.now.Add(5*time.Second))
+	var rows int
+	const decisions = `SELECT count(*) FROM quota_stop_decisions
+		WHERE event_id=? AND decision='handover' AND reason='reset_too_late' AND attempt=?`
+	if err := rig.store.db.QueryRow(decisions, rig.requests[0].EventID, resume).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("handover rows = %d, err = %v, logs = %s", rows, err, rig.logs.String())
+	}
+	if len(rig.announce) != 1 || rig.announce[0].PaneSeq != 4 || rig.announce[0].Pool != "devin-free" || rig.announced[0] != "job-active workspace:pane-1" {
+		t.Fatalf("announcements = %v %+v", rig.announced, rig.announce)
+	}
+}
+
+func TestQuotaStopSkippedOncePerWake(t *testing.T) {
+	rig, q := newQuotaPassRig(t)
+	var logs strings.Builder
+	q.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	quotaPassJob(t, q, quotaPassPane1, "job-ended")
+	events := filepath.Join(q.root, "jobs", "job-ended", "events")
+	writeRigEvent(t, events, "00003-job.lost.json", `{"kind":"job.lost","reason":"other"}`)
+	for _, pane := range []string{quotaPassPane1, quotaPassPane2} {
+		quotaPassAssign(t, rig, quotaPassCandidate(t, rig, pane, 2, rig.now, true))
+	}
+	at := rig.now.Add(3 * time.Second)
+	rig.manager.Tick(t.Context(), at)
+	rig.manager.Tick(t.Context(), at.Add(quotaNoJobRetry))
+	got := logs.String()
+	if strings.Count(got, "quota-stop observation skipped") != 1 || strings.Contains(got, quotaPassPane2) {
+		t.Fatalf("skip log over two passes = %q", got)
+	}
+	if !strings.Contains(got, "level=INFO") || !strings.Contains(got, "pane="+quotaPassPane1) || !strings.Contains(got, "job=job-ended") || !strings.Contains(got, "reason=no_active_job") {
+		t.Fatalf("skip log over two passes = %q", got)
+	}
+}

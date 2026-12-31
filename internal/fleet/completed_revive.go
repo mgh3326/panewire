@@ -28,6 +28,9 @@ import (
 // root hub index reads it to make the revived job live again (hub_jobs_index.go).
 const CompletedPaneReviveReason = "completed_pane_busy"
 
+// QuotaStopResumeReason marks a job.reprompted that retracts a quota stop.
+const QuotaStopResumeReason = "quota_stop_resumed"
+
 // errReviveStale is the refusal of a revive whose job moved on between the
 // look at the pane and the write under the events lock.
 var errReviveStale = errors.New("completed job moved on before its revive was written")

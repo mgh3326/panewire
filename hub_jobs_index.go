@@ -118,6 +118,7 @@ type hubEndedRun struct {
 	paneID      string
 	profile     string
 	kind        string
+	reason      string
 	completedAt time.Time
 }
 
@@ -358,27 +359,40 @@ func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction 
 			r.paneID = ev.event.paneID()
 			r.profile = ev.event.profile()
 		case "job.reprompted":
-			// A revive of a completed job whose pane is busy again (hk 5799) is
-			// the same run continuing: restore the run its end cleared.
-			if ev.event.reason() == fleet.CompletedPaneReviveReason && !validHubActiveJob(r.active) && validHubActiveJob(r.ended.active) {
+			if validHubActiveJob(r.active) || !validHubActiveJob(r.ended.active) {
+				continue
+			}
+			claimed := r.ended.claimTime
+			switch ev.event.reason() {
+			case fleet.QuotaStopResumeReason:
+				// The watcher took back its announcement on the same run.
+				if r.ended.kind != "job.lost" || r.ended.reason != "quota_stop" {
+					continue
+				}
+				if pane := ev.event.paneID(); pane != "" && pane != r.ended.paneID {
+					continue
+				}
+			case fleet.CompletedPaneReviveReason:
 				if r.ended.kind == "job.completed" {
 					r.revivedCompletion = r.ended.completedAt
 				}
-				// The active window judges the revive, not the original claim: a
-				// pane kept on an open PR can outlive the window (hk 5799 review).
-				// The claim metadata is kept as it was.
-				claimed := ev.eventTime
-				if claimed.IsZero() {
-					claimed = r.ended.claimTime
+				// A busy completed pane can outlive the active window (hk 5799).
+				if !ev.eventTime.IsZero() {
+					claimed = ev.eventTime
 				}
-				r.active, r.claimTime, r.paneID, r.profile = r.ended.active, claimed, r.ended.paneID, r.ended.profile
-				r.ended = hubEndedRun{}
+			default:
+				continue
 			}
+			r.active, r.claimTime, r.paneID, r.profile = r.ended.active, claimed, r.ended.paneID, r.ended.profile
+			r.ended = hubEndedRun{}
 		default:
-			if hubJobEndKind(ev.kind) {
+			if hubJobEndKind(ev.kind) || ev.kind == "job.handed_off" || ev.kind == "job.joined" {
 				r.revivedCompletion = time.Time{}
 				if validHubActiveJob(r.active) {
-					r.ended = hubEndedRun{active: r.active, claimTime: r.claimTime, paneID: r.paneID, profile: r.profile, kind: ev.kind, completedAt: ev.eventTime}
+					r.ended = hubEndedRun{
+						active: r.active, claimTime: r.claimTime, paneID: r.paneID, profile: r.profile,
+						kind: ev.kind, reason: ev.event.reason(), completedAt: ev.eventTime,
+					}
 				}
 				r.active, r.claimTime, r.paneID = HubActiveJob{}, time.Time{}, ""
 				r.profile = ""

@@ -96,7 +96,7 @@ func readConsultReportState(j Job) consultReportState {
 	for _, ev := range ledgerOrder(j.Events) {
 		switch ev.Kind {
 		case "job.spawned", "job.reclaim", "job.reprompted":
-			if ev.Kind == "job.reprompted" && str(ev.Payload, "reason") == "quota_stop_resumed" {
+			if ev.Kind == "job.reprompted" && str(ev.Payload, "reason") == QuotaStopResumeReason {
 				continue
 			}
 			// An adopted spawn receipt is `done`'s late bookkeeping for the

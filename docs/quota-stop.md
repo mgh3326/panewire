@@ -73,7 +73,9 @@ A free-model limit on a Devin pane's first prompt lands the spawn (hk 11229): th
 | replacing | no other pool can take it (not placed; a successor still queued at the wait's end is withdrawn first so it cannot bind later, and one whose withdrawal does not commit is pointed to instead, never given up; the successor carries none of the stopped job's start conditions), the replacement limit is spent, or the claim is refused | given up | reviewer: old hk record `state=lost`, `end_reason="quota_stop pool=<p>"` (with `reset_at=<t>` only when the node observed the reset, hk 5777) written now; hub log `outcome=given_up`; exactly one info lane event `gave up <old> (...)` (event id `quota-giveup:<old>`) to the owner |
 | replacing | the pane is busy or unreadable when the hub looks, or the node refuses the fenced close because the pane left the observed state | announced | nothing: the stop is over or unproven; the watcher decides |
 | announced | the grace (`QuotaStopHandOffGrace`) ends, the pane unchanged: no hub, an old hub, or the hub could not look | ended by the watcher | the plain lost record as the given-up row, the lease released; no lane notice |
-| announced | the pane goes back to work within the grace | running | `job.reprompted` (the watcher's ordinary rule; a reviewer's changed pane is also refused by the hub's fenced close, so no successor is activated for it) |
+| announced | the pane goes back to work within the grace | running | `job.reprompted reason=quota_stop_resumed` (the watcher's ordinary rule; a reviewer's changed pane is also refused by the hub's fenced close, so no successor is activated for it) |
+
+When the watcher takes back an announced quota stop, the node restores the same run with its original claim time, pane and profile. The next settled wake can announce another stop for the resumed attempt with the new pane sequence.
 
 An implementer is not carried on by this close. Its announced stop is routed through the guarded worktree hand-over of "An exhausted pool" (hk 5780):
 
