@@ -1,6 +1,7 @@
 package panewire
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -24,6 +25,10 @@ func TestPoolHandoverJobNotes(t *testing.T) {
 		{"no answer", nil, "could not be saved"},
 		{"error", map[string]any{"error": "invalid_args"}, "could not be saved"},
 		{"invalid", map[string]any{"result": nodeJobNotesResult{Outcome: "none", Left: -1}}, "could not be saved"},
+		{"missing size", map[string]any{"result": json.RawMessage(`{"outcome":"none","saved":0,"left":2,"left_bytes":100,"partial":false,"largest":[{"path":"data.bin"}]}`)}, "could not be saved"},
+		{"null size", map[string]any{"result": json.RawMessage(`{"outcome":"none","saved":0,"left":2,"left_bytes":100,"partial":false,"largest":[{"path":"data.bin","size":null}]}`)}, "could not be saved"},
+		{"alias", map[string]any{"result": json.RawMessage(`{"outcome":"none","saved":0,"left":0,"left_bytes":0,"partial":true,"Partial":false}`)}, "could not be saved"},
+		{"duplicate", map[string]any{"result": json.RawMessage(`{"outcome":"none","saved":0,"left":0,"left_bytes":0,"partial":true,"partial":false}`)}, "could not be saved"},
 		{"wrong job", map[string]any{"result": nodeJobNotesResult{Outcome: "saved", Saved: 1, Key: strings.Replace(key, job, "another", 1)}}, "could not be saved"},
 		{"refused", map[string]any{"result": nodeJobNotesResult{Outcome: "save_failed", Reason: "save_failed", Left: 2, LeftBytes: 123, Partial: true}}, "could not be saved"},
 		{"empty", map[string]any{"result": nodeJobNotesResult{Outcome: "none"}}, "No eligible notes"},
@@ -96,8 +101,8 @@ func TestHandoverJobNotesMaximumParagraph(t *testing.T) {
 	if !validNodeJobNotesResult(notes) {
 		t.Fatal("largest reply rejected")
 	}
-	paragraph := handoverJobParagraph(strings.Repeat("h", 128), job, &notes)
-	if len(paragraph) > 4<<10 {
+	paragraph := handoverJobParagraph(strings.Repeat("h", 128), job, &notes, 4<<10)
+	if len(paragraph) > 4<<10 || !strings.Contains(paragraph, notes.Largest[9].Path) {
 		t.Fatalf("%d bytes", len(paragraph))
 	}
 	request := quotaHolderRequest("implementer", "sample")
@@ -108,5 +113,60 @@ func TestHandoverJobNotesMaximumParagraph(t *testing.T) {
 	notes.Largest[0].Path += "123456789"
 	if validNodeJobNotesResult(notes) {
 		t.Fatal("oversize list accepted")
+	}
+}
+
+func TestPoolHandoverJobNotesBriefBudget(t *testing.T) {
+	const job = "sample"
+	for _, space := range []int{1024, 220, 0} {
+		t.Run(fmt.Sprintf("space-%d", space), func(t *testing.T) {
+			f := handoverSnapshotFixture(t, job, 1, 3*time.Hour)
+			host := spawnHolderHost(f.holder)
+			f.hub.mu.Lock()
+			f.hub.nodes[host].capabilities[hubCapabilityJobNotes] = true
+			f.hub.mu.Unlock()
+			exhaustion := window5h()
+			check := handoverReadReply(job)
+			var read nodeHandoverCheckResult
+			if err := json.Unmarshal(mustJSON(check), &read); err != nil {
+				t.Fatal(err)
+			}
+			base, err := handoverSuccessorRequest(f.holder.Request, job, job+"-q1", handoverExclude(exhaustion), host, exhaustion, read, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.holder.Request.Brief += strings.Repeat("x", hubSpawnMaxBriefBytes-len(base.Brief)-space)
+			key := "handover-notes/" + job + "/sha256/" + digest("notes")
+			reply := nodeJobNotesResult{Outcome: "saved", Key: key, Saved: 1, Left: 2, LeftBytes: 123, Largest: []jobNoteFile{{strings.Repeat("a", 1024), 120}, {strings.Repeat("b", 1024), 3}}}
+			result := sweepHandoverSnapshot(t, f, exhaustion, check, nil, map[string]any{"result": reply})
+			if result.action != poolJobQueued || len(ownerLines(t, f.hub, "")) != 0 {
+				t.Fatalf("sweep=%+v", result)
+			}
+			request := readOnlyPoolAction(t, f.hub).Data.Handover.Successor
+			if _, err := fleet.ValidateSubmission(request); err != nil {
+				t.Fatal(err)
+			}
+			prefix := strings.TrimRight(f.holder.Request.Brief, "\n")
+			if !strings.HasPrefix(request.Brief, prefix) {
+				t.Fatal("original instructions changed")
+			}
+			if space == 0 {
+				if len(request.Brief) != hubSpawnMaxBriefBytes {
+					t.Fatal("lost original continuation")
+				}
+				return
+			}
+			if space == 1024 && !strings.Contains(request.Brief, "another host") {
+				t.Fatal("missing host advice")
+			}
+			for _, want := range []string{"doc get " + key, host + ":jobs/" + job + "/", "2 files (123 bytes)"} {
+				if !strings.Contains(request.Brief, want) {
+					t.Errorf("missing %q", want)
+				}
+			}
+			if strings.Contains(request.Brief, strings.Repeat("a", 100)) {
+				t.Fatal("partial inventory entry")
+			}
+		})
 	}
 }

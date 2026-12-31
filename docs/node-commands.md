@@ -1153,9 +1153,9 @@ A hub-only command for [quota hand-overs](quota-stop.md#an-exhausted-pool).
 Nodes advertise `job_notes_v1`. The arguments are `job` (the old job name)
 and `task` (a positive integer task ID). The node has 12 seconds, including
 a five-second inventory of at most 20,000 entries under `jobs/<job>/`.
-It does not follow symlinks or change the folder. It skips `events/`, dot
-names, `brief-delivered.md`, `panewire-watch.log`, `pane-screen.txt`,
-`abandoned-worktree.patch` and `submission.json`. Credential names count
+It does not follow symlinks or change the folder. It skips `events/`, the
+`close-ops/` journal, dot names, `brief-delivered.md`, `panewire-watch.log`,
+`pane-screen.txt`, `abandoned-worktree.patch` and `submission.json`. Credential names count
 toward the totals but are never opened or listed.
 
 Regular UTF-8 files without NUL bytes qualify through depth three, counting

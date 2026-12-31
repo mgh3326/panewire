@@ -66,22 +66,34 @@ func validJobNotePath(path string) bool {
 	return true
 }
 
-// Counts are required even on failure. A missing count must not turn into
-// an assertion that nothing was left behind.
+// Check the wire shape before decoding into structs. encoding/json accepts
+// case aliases and duplicate keys, and a missing or null size looks like zero.
 func decodeJobNotesResult(raw json.RawMessage, result *nodeJobNotesResult) bool {
-	if !decodeNodeCommandStrict(raw, result) || !validNodeJobNotesResult(*result) {
-		return false
-	}
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(raw, &fields) != nil {
+	if nodeCommandRepeatedField(raw) || json.Unmarshal(raw, &fields) != nil {
 		return false
 	}
-	for _, field := range []string{"saved", "left", "left_bytes", "partial"} {
-		if value, ok := fields[field]; !ok || isJSONNull(value) {
-			return false
+	required := []string{"outcome", "saved", "left", "left_bytes", "partial"}
+	for _, name := range []string{"key", "reason", "largest"} {
+		if _, ok := fields[name]; ok {
+			required = append(required, name)
 		}
 	}
-	return true
+	if !nodeCommandHasFields(raw, required) {
+		return false
+	}
+	if list, ok := fields["largest"]; ok {
+		var entries []json.RawMessage
+		if json.Unmarshal(list, &entries) != nil || len(entries) > 10 {
+			return false
+		}
+		for _, entry := range entries {
+			if nodeCommandRepeatedField(entry) || !nodeCommandHasFields(entry, []string{"path", "size"}) {
+				return false
+			}
+		}
+	}
+	return decodeNodeCommandStrict(raw, result) && validNodeJobNotesResult(*result)
 }
 
 func validNodeJobNotesResult(r nodeJobNotesResult) bool {
@@ -150,7 +162,7 @@ func jobNoteEligible(path string) bool {
 func skipJobNote(path string) bool {
 	first, _, _ := strings.Cut(path, "/")
 	switch first {
-	case "events", "brief-delivered.md", "panewire-watch.log", fleet.PaneScreenFile, fleet.AbandonedWorktreeFile, "submission.json":
+	case "events", fleet.CloseOpDir, "brief-delivered.md", "panewire-watch.log", fleet.PaneScreenFile, fleet.AbandonedWorktreeFile, "submission.json":
 		return true
 	}
 	return strings.HasPrefix(filepath.Base(path), ".")

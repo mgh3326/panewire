@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/fleet"
 )
 
 func jobNotesFixture(t *testing.T, fault string) (*HubClient, string, *snapshotHK) {
@@ -38,7 +40,7 @@ func TestNodeJobNotesSave(t *testing.T) {
 	if r := runJobNotes(t, c); r.Outcome != "not-a-job" {
 		t.Fatal(r)
 	}
-	for _, name := range []string{"events/entry.json", ".private.md", "notes/.hidden/a.md", "brief-delivered.md", "panewire-watch.log", "pane-screen.txt", "abandoned-worktree.patch", "submission.json"} {
+	for _, name := range []string{"events/entry.json", fleet.CloseOpDir + "/request.json", ".private.md", "notes/.hidden/a.md", "brief-delivered.md", "panewire-watch.log", "pane-screen.txt", "abandoned-worktree.patch", "submission.json"} {
 		writeWorktreeFile(t, dir, name, "skip")
 	}
 	if r := runJobNotes(t, c); r.Outcome != "none" || r.Left != 0 || hk.requests != 0 {
@@ -137,6 +139,21 @@ func TestNodeCommandJobNotesValidation(t *testing.T) {
 		r := nodeJobNotesResult{Outcome: "none", Left: 1, Largest: []jobNoteFile{{Path: path}}}
 		if validNodeJobNotesResult(r) {
 			t.Fatalf("accepted %q", path)
+		}
+	}
+}
+
+func TestNodeCommandJobNotesRequiredSizes(t *testing.T) {
+	const prefix = `{"outcome":"none","saved":0,"left":2,"left_bytes":100,"partial":false,"largest":[{"path":"data.bin"`
+	for _, tc := range []struct {
+		field string
+		want  bool
+	}{
+		{"", false}, {`,"size":null`, false}, {`,"size":0`, true}, {`,"size":0,"Size":0`, false}, {`,"size":1,"size":0`, false},
+	} {
+		raw := prefix + tc.field + `}]} `
+		if _, ok := canonicalNodeCommandResult(nodeCommandJobNotesSave, []byte(raw)); ok != tc.want {
+			t.Errorf("size fields %q valid=%v", tc.field, ok)
 		}
 	}
 }

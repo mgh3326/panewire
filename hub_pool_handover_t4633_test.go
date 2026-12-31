@@ -1204,6 +1204,10 @@ func TestPoolHandoverDropsAPinnedProfileAndBoundsTheLabel(t *testing.T) {
 func TestPoolHandoverValidatesTheFinalSuccessorBeforeTheClose(t *testing.T) {
 	const job = "big-brief"
 	f := handoverFixture(t, job, 1, 0)
+	// The sweep expects no further command after the checkout check.
+	f.hub.mu.Lock()
+	f.hub.nodes[spawnHolderHost(f.holder)].capabilities[hubCapabilityJobNotes] = true
+	f.hub.mu.Unlock()
 	f.holder.Request.Brief = strings.Repeat("x", 64<<10)
 	if result := sweepHandover(t, f, window5h(), handoverReadReply(job)); result.action != poolJobNotified || result.why != "invalid_successor" {
 		t.Fatalf("sweep=%+v", result)

@@ -336,8 +336,8 @@ func nodeLadderFenceFields(raw json.RawMessage) bool {
 }
 
 // nodeCommandRepeatedField reports whether raw's top-level object names a
-// field more than once. Only the extended fence shape consults it, so the
-// legacy decoders keep their existing behavior.
+// field more than once. The extended fence and job notes shapes opt in
+// without changing the legacy decoders.
 func nodeCommandRepeatedField(raw json.RawMessage) bool {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	if tok, err := decoder.Token(); err != nil || tok != json.Delim('{') {
