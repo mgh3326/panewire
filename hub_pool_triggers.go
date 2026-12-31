@@ -97,7 +97,7 @@ func (h *HubServer) checkCreditRejections(ctx context.Context, tasks []hubSpawnT
 			h.logger.Warn("account credit mark could not be stored", "pool", mark.Pool, "account", mark.Account, "error", err)
 			continue
 		}
-		h.startPoolSweep(mark.exhaustion())
+		h.startPoolSweep(poolExhaustion{Pool: mark.Pool, Account: mark.Account, Cause: poolCauseCreditExhausted})
 	}
 }
 

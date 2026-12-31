@@ -32,7 +32,6 @@ const (
 // terminal-record check and owner notice.
 type poolAction struct {
 	ID, Job, Node, Phase string
-	FinalMS              int64 // persisted completion time for pre-upgrade stop matching
 	Epoch                uint64
 	Data                 poolActionData
 }
@@ -155,20 +154,6 @@ func (s *laneInboxStore) poolRetryReady(parent context.Context, action poolActio
 	return phase == poolActionRefused, err
 }
 
-// Zero is backfilled on startup. Negative values survive that backfill
-// and stay outside the retention query (final_ms > 0).
-const poolNoticePendingMS = -1
-
-// Sweep refusals have no node outbox. A done row with a pending receipt
-// keeps the notice replayable and exempt from retention. A previous
-// binary skips done rows, so rollback cannot consume it as a close.
-// Settled is the earlier writer's representation of the same debt.
-func (a poolAction) owesSweepNotice() bool {
-	ho := a.Data.Handover
-	return a.Data.Kind == poolActionKindRefusal && ho != nil && ho.StopEvent == "" && ho.Cause != poolCauseQuotaStop &&
-		(a.Phase == poolActionSettled || a.Phase == poolActionDone && a.FinalMS == poolNoticePendingMS)
-}
-
 func (s *laneInboxStore) insertPoolAction(parent context.Context, action poolAction, now time.Time) error {
 	ctx, cancel := s.op(parent)
 	defer cancel()
@@ -176,11 +161,7 @@ func (s *laneInboxStore) insertPoolAction(parent context.Context, action poolAct
 	if err != nil {
 		return err
 	}
-	finalMS := poolFinalMS(action.Phase, now)
-	if action.owesSweepNotice() {
-		finalMS = poolNoticePendingMS
-	}
-	_, err = s.db.ExecContext(ctx, s.q(`INSERT INTO pool_actions(id,job,node,epoch,phase,data,final_ms) VALUES(?,?,?,?,?,?,?)`), action.ID, action.Job, action.Node, action.Epoch, action.Phase, string(data), finalMS)
+	_, err = s.db.ExecContext(ctx, s.q(`INSERT INTO pool_actions(id,job,node,epoch,phase,data,final_ms) VALUES(?,?,?,?,?,?,?)`), action.ID, action.Job, action.Node, action.Epoch, action.Phase, string(data), poolFinalMS(action.Phase, now))
 	return err
 }
 
@@ -192,7 +173,7 @@ func (s *laneInboxStore) savePoolAction(parent context.Context, action poolActio
 		return err
 	}
 	// final_ms is set once, by the write that makes the row final (hk 5297).
-	_, err = s.db.ExecContext(ctx, s.q(`UPDATE pool_actions SET phase=?,data=?,final_ms=CASE WHEN final_ms<=0 THEN ? ELSE final_ms END WHERE id=?`), action.Phase, string(data), poolFinalMS(action.Phase, now), action.ID)
+	_, err = s.db.ExecContext(ctx, s.q(`UPDATE pool_actions SET phase=?,data=?,final_ms=CASE WHEN final_ms=0 THEN ? ELSE final_ms END WHERE id=?`), action.Phase, string(data), poolFinalMS(action.Phase, now), action.ID)
 	return err
 }
 
@@ -287,7 +268,7 @@ func (s *laneInboxStore) poolNoticeOwned(parent context.Context, owner, eventID 
 func (s *laneInboxStore) activePoolActions(parent context.Context) ([]poolAction, error) {
 	ctx, cancel := s.op(parent)
 	defer cancel()
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT id,job,node,epoch,phase,data,final_ms FROM pool_actions WHERE phase IN (?,?,?) OR (phase=? AND final_ms=?) ORDER BY id`), poolActionPending, poolActionGuarded, poolActionSettled, poolActionDone, poolNoticePendingMS)
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT id,job,node,epoch,phase,data FROM pool_actions WHERE phase IN (?,?,?) ORDER BY id`), poolActionPending, poolActionGuarded, poolActionSettled)
 	if err != nil {
 		return nil, err
 	}
@@ -296,7 +277,7 @@ func (s *laneInboxStore) activePoolActions(parent context.Context) ([]poolAction
 	for rows.Next() {
 		var action poolAction
 		var data string
-		if err := rows.Scan(&action.ID, &action.Job, &action.Node, &action.Epoch, &action.Phase, &data, &action.FinalMS); err != nil {
+		if err := rows.Scan(&action.ID, &action.Job, &action.Node, &action.Epoch, &action.Phase, &data); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(data), &action.Data); err != nil {
@@ -382,7 +363,7 @@ func (s *laneInboxStore) poolWaitResets(parent context.Context, job string) ([]i
 func (s *laneInboxStore) poolActionsOf(parent context.Context, job string) ([]poolAction, error) {
 	ctx, cancel := s.op(parent)
 	defer cancel()
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT id,job,node,epoch,phase,data,final_ms FROM pool_actions WHERE job=? ORDER BY id`), job)
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT id,job,node,epoch,phase,data FROM pool_actions WHERE job=? ORDER BY id`), job)
 	if err != nil {
 		return nil, err
 	}
@@ -391,7 +372,7 @@ func (s *laneInboxStore) poolActionsOf(parent context.Context, job string) ([]po
 	for rows.Next() {
 		var action poolAction
 		var data string
-		if err := rows.Scan(&action.ID, &action.Job, &action.Node, &action.Epoch, &action.Phase, &data, &action.FinalMS); err != nil {
+		if err := rows.Scan(&action.ID, &action.Job, &action.Node, &action.Epoch, &action.Phase, &data); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(data), &action.Data); err != nil {

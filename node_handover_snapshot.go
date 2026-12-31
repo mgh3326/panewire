@@ -674,7 +674,7 @@ func (client *HubClient) handoverSnapshotGuardPrepare(ctx context.Context, job s
 		return nodeHandoverPrepared{}, reason, failed
 	}
 	ref := handoverSnapshotRef(job, guard.Commit)
-	out, failed := handoverRead(ctx, client.nodeGitRunner(), "-C", prepared.top, "ls-remote", "origin", ref)
+	out, failed := client.handoverRemoteRead(ctx, prepared.top, ref)
 	if failed != nil {
 		return nodeHandoverPrepared{}, handoverGitFailed, failed
 	}

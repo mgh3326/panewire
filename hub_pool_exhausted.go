@@ -195,11 +195,10 @@ func (h *HubServer) exhaustionSuperseded(e poolExhaustion, now time.Time) bool {
 // fixed producer identity gives notifications durable deduplication.
 // events remembers the pool events seen, so a repeat is logged quietly.
 type poolSweepState struct {
-	mu       sync.Mutex
-	events   map[string]time.Time
-	episodes map[string]time.Time // first observation of each held reset-less cause
-	jobs     map[string]struct{}
-	retries  map[handoverRetryKey]handoverProgress
+	mu      sync.Mutex
+	events  map[string]time.Time
+	jobs    map[string]struct{}
+	retries map[handoverRetryKey]handoverProgress // transient announcement probes only
 }
 
 // seen records the pool event and reports whether it is new. An event whose
@@ -210,19 +209,13 @@ func (s *poolSweepState) seen(key string, reset, now time.Time) bool {
 	defer s.mu.Unlock()
 	for known, until := range s.events {
 		if !until.IsZero() && !until.After(now) {
-			s.clearEvent(known)
+			delete(s.events, known)
 		}
 	}
 	if s.events == nil {
 		s.events = map[string]time.Time{}
 	}
 	_, known := s.events[key]
-	if !known && reset.IsZero() {
-		if s.episodes == nil {
-			s.episodes = make(map[string]time.Time)
-		}
-		s.episodes[key] = now
-	}
 	s.events[key] = reset
 	return !known
 }
@@ -239,25 +232,7 @@ func (s *poolSweepState) held(key string) bool {
 func (s *poolSweepState) forget(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.clearEvent(key)
-}
-
-// clearEvent runs under mu. A recovered pool can exhaust again with the
-// same key, so it must start a fresh retry budget.
-func (s *poolSweepState) clearEvent(key string) {
 	delete(s.events, key)
-	delete(s.episodes, key)
-	for k := range s.retries {
-		if k.Stop == key {
-			delete(s.retries, k)
-		}
-	}
-}
-
-func (s *poolSweepState) episode(key string) time.Time {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.episodes[key]
 }
 
 // claim reserves job for one pass; false means a pass already holds or finished it.
@@ -379,7 +354,6 @@ func (h *HubServer) sweepExhaustedPool(ctx context.Context, exhaustion poolExhau
 			if results[i].acted() {
 				h.logger.Info("pool exhausted job", "job", task.Job, "role", results[i].role, "pool", exhaustion.Pool, "account", exhaustion.Account, "cause", exhaustion.Cause,
 					"action", results[i].action, "reason", results[i].why)
-
 			}
 		}()
 	}

@@ -212,6 +212,14 @@ func (client *HubClient) handoverIdentity(ctx context.Context, args nodeHandover
 
 var handoverRemoteTimeout = 8 * time.Second
 
+// The branch check and the snapshot close guard both retry the prepare
+// half. Bound a single remote read so a hung first probe leaves time for it.
+func (client *HubClient) handoverRemoteRead(ctx context.Context, dir, ref string) (string, *handoverReadFailure) {
+	remote, cancel := context.WithTimeout(ctx, handoverRemoteTimeout)
+	defer cancel()
+	return handoverRead(remote, client.nodeGitRunner(), "-C", dir, "ls-remote", "origin", ref)
+}
+
 // handoverPrepare does the identity checks and the network read before the
 // final pane look.
 func (client *HubClient) handoverPrepare(ctx context.Context, args nodeHandoverCheckArgs, target *nodeCloseTarget) (nodeHandoverPrepared, string, *handoverReadFailure) {
@@ -219,9 +227,7 @@ func (client *HubClient) handoverPrepare(ctx context.Context, args nodeHandoverC
 	if reason != "" {
 		return nodeHandoverPrepared{}, reason, failed
 	}
-	remote, cancel := context.WithTimeout(ctx, handoverRemoteTimeout)
-	defer cancel()
-	out, failed := handoverRead(remote, client.nodeGitRunner(), "-C", prepared.top, "ls-remote", "origin", "refs/heads/"+args.Branch)
+	out, failed := client.handoverRemoteRead(ctx, prepared.top, "refs/heads/"+args.Branch)
 	if failed != nil {
 		return nodeHandoverPrepared{}, handoverGitFailed, failed
 	}

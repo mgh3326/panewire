@@ -228,12 +228,23 @@ func TestHandoverCloseRetriesOneFailedRead_t10328(t *testing.T) {
 		{"local status past the limit", false, 1, "status", hangRead, true, "local"},
 		{"local symbolic-ref past the limit", false, 1, "symbolic-ref", hangRead, true, "local"},
 		{"snapshot ls-remote", true, 0, "ls-remote", failRead, false, "prepare"},
+		{"snapshot ls-remote timeout", true, 0, "ls-remote", hangRead, true, "prepare"},
 		{"snapshot diff without an exit status", true, 1, "diff", failRead, false, "local"},
 		{"snapshot diff past the limit", true, 1, "diff", hangRead, true, "local"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clean := cleanCloseCalls(t, tc.snapshot)
 			rig := newHandoverReadRig(t, tc.snapshot)
+			if tc.git == "ls-remote" && tc.timeout {
+				// Shorten only the injected hang. The second probe reads the fixture repository.
+				previous := handoverRemoteTimeout
+				handoverRemoteTimeout = 15 * time.Millisecond
+				t.Cleanup(func() { handoverRemoteTimeout = previous })
+				tc.fault = func(ctx context.Context) ([]byte, error) {
+					handoverRemoteTimeout = previous
+					return hangRead(ctx)
+				}
+			}
 			start, at := position(t, clean, tc.half, "git "+tc.git, 1)
 			rig.replace[at] = tc.fault
 			result := rig.close(t)

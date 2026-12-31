@@ -1194,8 +1194,8 @@ that cannot be read leaves `git_failed`, and so does one that finds the pane
 gone: a `gone` close would settle a hand-over whose worktree no read has proved.
 The `local` half does not run again when the command's context ended during
 that look.
-Each `git ls-remote` gets up to eight seconds inside the command’s
-20-second budget for the check. The first remote timeout therefore leaves time for
+The branch check and the snapshot-bound close recheck each give a single
+`git ls-remote` up to eight seconds within the command’s 20-second budget. The first remote timeout therefore leaves time for
 another prepare pass. Local reads keep their existing deadlines. A half
 that passes on its second try has passed. If the command expires before
 the retry, the check keeps `git_failed`. A failed guard leaves the pane

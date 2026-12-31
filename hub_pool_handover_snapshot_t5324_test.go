@@ -1,6 +1,7 @@
 package panewire
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -154,7 +155,7 @@ func TestPoolHandoverSnapshotsADirtyWorktreeBeforeClose(t *testing.T) {
 	}
 }
 
-// A snapshot that fails or is refused means no close, a refusal row, and an owner
+// A snapshot that fails or is refused means no close, no row, and an owner
 // notice naming the reason.
 func TestPoolHandoverSnapshotFailureSendsANoticeAndNoClose(t *testing.T) {
 	for _, tc := range []struct {
@@ -166,6 +167,7 @@ func TestPoolHandoverSnapshotFailureSendsANoticeAndNoClose(t *testing.T) {
 		{"unproven on origin", map[string]any{"outcome": handoverSnapshotUnproven}, "snapshot_origin_mismatch"},
 		{"refused state", map[string]any{"outcome": handoverSnapshotRefused, "reason": handoverRefusedUnmerged}, "snapshot_refused_unmerged_index"},
 		{"epoch behind the node's", map[string]any{"outcome": handoverEpochMismatch}, "snapshot_epoch_mismatch"},
+		{"node error", map[string]any{"error": "snapshot_failed"}, "snapshot_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := handoverSnapshotFixture(t, "snapfail-job", 1, 0)
@@ -173,7 +175,7 @@ func TestPoolHandoverSnapshotFailureSendsANoticeAndNoClose(t *testing.T) {
 			if result.action != poolJobNotified || result.why != tc.wantWhy {
 				t.Fatalf("sweep=%+v want why=%s", result, tc.wantWhy)
 			}
-			if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), f.job); len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal {
+			if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), f.job); len(rows) != 0 {
 				t.Fatalf("rows=%+v", rows)
 			}
 			lines := ownerLines(t, f.hub, "pool-exhausted:")
@@ -192,7 +194,7 @@ func TestPoolHandoverWithoutSnapshotCapabilityKeepsCleanOnly(t *testing.T) {
 	if result.action != poolJobNotified || result.why != handoverDirty {
 		t.Fatalf("sweep=%+v", result)
 	}
-	if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), f.job); len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal {
+	if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), f.job); len(rows) != 0 {
 		t.Fatalf("rows=%+v", rows)
 	}
 	lines := ownerLines(t, f.hub, "pool-exhausted:")
@@ -257,22 +259,64 @@ func TestSuccessorCheckoutFetchGrammar(t *testing.T) {
 	}
 }
 
-func TestPoolHandoverSweepRetriesUnreadEvidence(t *testing.T) {
-	for _, why := range []string{"snapshot_failed", "worktree_git_unread"} {
+// A quota sweep owns the preparation claim only while the check runs.
+// A successful successor on the next pass proves that the claim was released.
+func TestHandoverCapableQuotaSweepSkipsRefusal(t *testing.T) {
+	for _, why := range []string{"snapshot_failed", "worktree_git_unread", "worktree_git_failed", "task_rebound"} {
 		t.Run(why, func(t *testing.T) {
-			f := handoverSnapshotFixture(t, "retry-job", 1, 0)
+			f := handoverSnapshotFixture(t, "silent-window", 1, 0)
+			f.hub.mu.Lock()
+			f.hub.nodes[f.hub.jobs[f.job].Node].capabilities[hubCapabilityCloseOpStopSeq] = true
+			f.hub.mu.Unlock()
 			e := window5h()
+			if why == "worktree_git_failed" {
+				e.Cause = poolCauseFreeLimit
+			}
 			var result poolJobResult
-			if why == "snapshot_failed" {
+			switch why {
+			case "snapshot_failed":
 				result = sweepHandoverSnapshot(t, f, e, map[string]any{"outcome": handoverUnpushed}, map[string]any{"error": why})
-			} else {
-				result = sweepHandoverSnapshot(t, f, e, map[string]any{"outcome": handoverGitUnread}, nil)
+			case "task_rebound":
+				original := f.hub.handoverInputs
+				f.hub.handoverInputs = func(context.Context, string) handoverInputs { return handoverInputs{bound: "reassigned"} }
+				f.holder.Outcome.AccountKey = e.Account
+				if !f.hub.poolSweep.claim(f.job) {
+					t.Fatal("initial claim unavailable")
+				}
+				result = f.hub.sweepClaimedPoolJob(t.Context(), e, f.holder)
+				f.hub.handoverInputs = original
+			default:
+				result = sweepHandoverSnapshot(t, f, e, map[string]any{"outcome": strings.TrimPrefix(why, "worktree_")}, nil)
 			}
-			if rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), f.job); err != nil || len(rows) != 0 || result.acted() || result.why != why || len(ownerLines(t, f.hub, "")) != 0 {
-				t.Fatalf("premature decision: %+v", result)
+			rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), f.job)
+			if err != nil || len(rows) != 0 || result.acted() || result.why != why || len(ownerLines(t, f.hub, "")) != 0 || len(f.hub.poolSweep.retries) != 0 {
+				t.Fatalf("first sweep=%+v rows=%v err=%v", result, rows, err)
 			}
-			if got := sweepHandoverSnapshot(t, f, e, handoverReadReply(f.job), nil); got.action != poolJobQueued {
-				t.Fatalf("retry=%+v", got)
+			if next := sweepHandoverSnapshot(t, f, e, handoverReadReply(f.job), nil); next.action != poolJobQueued {
+				t.Fatalf("retry=%+v", next)
+			}
+		})
+	}
+}
+
+func TestHandoverNonQuotaSweepRefusalUsesOwnerNotice(t *testing.T) {
+	for _, cause := range []string{poolCauseRetired, poolCauseCreditExhausted} {
+		t.Run(cause, func(t *testing.T) {
+			f := handoverFixture(t, "catalog-or-credit", 1, 0)
+			f.hub.mu.Lock()
+			f.hub.nodes[f.hub.jobs[f.job].Node].capabilities[hubCapabilityCloseOpStopSeq] = true
+			f.hub.mu.Unlock()
+			e := poolExhaustion{Pool: window5h().Pool, Cause: cause}
+			if got := sweepHandover(t, f, e, map[string]any{"outcome": handoverGitFailed}); got.action != poolJobNotified {
+				t.Fatalf("sweep=%+v", got)
+			}
+			rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), f.job)
+			if err != nil || len(rows) != 0 {
+				t.Fatalf("rows=%v err=%v", rows, err)
+			}
+			items, err := f.hub.inbox.store.list(f.holder.Owner, false)
+			if err != nil || len(items) != 1 || items[0].Event.NotifyType != "blocked" || items[0].Event.EventID != poolStopNoticeID(f.job, "") {
+				t.Fatalf("notices=%v err=%v", items, err)
 			}
 		})
 	}

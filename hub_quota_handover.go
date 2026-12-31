@@ -69,7 +69,7 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 	exhaustion.AnnouncedAt, _ = quotaStopReasonAt(event.Reason)
 	if quotaStopReasonResetObserved(event.Reason) {
 		_, reset := quotaStopReasonFields(event.Reason)
-		exhaustion.Reset, _ = time.Parse(time.RFC3339, reset)
+		exhaustion.Progress.Reset, _ = time.Parse(time.RFC3339, reset)
 	}
 	app, err := h.newSpawnApp(io.Discard, io.Discard)
 	if err != nil {
@@ -177,11 +177,13 @@ func (h *HubServer) handOverAnnouncedImplementer(ctx context.Context, machine st
 		// hk still records READY. The stop can have an owner decision, but
 		// cannot authorize a close or successor (docs/quota-stop.md).
 		exhaustion.StopEvent = quotaCapabilityStopEventID(event)
-		stopPool, _ := quotaStopReasonFields(event.Reason)
+		stopPool, resetAt := quotaStopReasonFields(event.Reason)
 		if spawnargs.ValuePattern.MatchString(stopPool) {
 			exhaustion.Pool = stopPool
 		}
-
+		if quotaStopReasonResetObserved(event.Reason) {
+			exhaustion.Reset, _ = time.Parse(time.RFC3339, resetAt)
+		}
 		result = h.refuseAnnouncedHandover(ctx, exhaustion, holder, role, quotaHandoverRevivedAuthorRefusal)
 	} else if in.bound != holder.Job {
 		// Another job holds the task now; replacing this one would start a second

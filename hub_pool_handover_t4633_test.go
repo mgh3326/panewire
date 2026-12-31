@@ -296,7 +296,7 @@ func TestPoolHandoverUrgentImplementerIsHandedOverByTheHub(t *testing.T) {
 	}
 }
 
-func TestPoolHandoverRefusesIneligibleWorktreeBeforeCreatingAClose(t *testing.T) {
+func TestPoolHandoverRefusesIneligibleWorktreeBeforeCreatingARow(t *testing.T) {
 	for _, reason := range []string{handoverDirty, handoverUnpushed} {
 		t.Run(reason, func(t *testing.T) {
 			const job = "ineligible-job"
@@ -305,7 +305,7 @@ func TestPoolHandoverRefusesIneligibleWorktreeBeforeCreatingAClose(t *testing.T)
 			if result.action != poolJobNotified || result.why != reason {
 				t.Fatalf("sweep=%+v", result)
 			}
-			if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), job); len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal {
+			if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), job); len(rows) != 0 {
 				t.Fatalf("rows=%+v", rows)
 			}
 			lines := ownerLines(t, f.hub, "pool-exhausted:")
@@ -582,7 +582,7 @@ func TestPoolHandoverStopsAtTheReplacementLimit(t *testing.T) {
 	if result.action != poolJobNotified || result.why != "replacement_limit" {
 		t.Fatalf("sweep=%+v", result)
 	}
-	if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), job); len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal {
+	if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), job); len(rows) != 0 {
 		t.Fatalf("rows=%+v", rows)
 	}
 	lines := ownerLines(t, f.hub, "pool-exhausted:")
@@ -628,7 +628,7 @@ func TestPoolHandoverFallsBackBeforeTheClose(t *testing.T) {
 			} else if result := sweepHandover(t, f, window5h(), patch); result.action != poolJobNotified || result.why != tc.why {
 				t.Fatalf("sweep=%+v, want the owner notice for %s", result, tc.why)
 			}
-			if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), tc.job); len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal {
+			if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), tc.job); len(rows) != 0 {
 				t.Fatalf("rows=%+v", rows)
 			}
 		})
@@ -1204,7 +1204,7 @@ func TestPoolHandoverValidatesTheFinalSuccessorBeforeTheClose(t *testing.T) {
 	if result := sweepHandover(t, f, window5h(), handoverReadReply(job)); result.action != poolJobNotified || result.why != "invalid_successor" {
 		t.Fatalf("sweep=%+v", result)
 	}
-	if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), job); len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal {
+	if rows, _ := f.hub.inbox.store.poolActionsOf(t.Context(), job); len(rows) != 0 {
 		t.Fatalf("rows=%+v", rows)
 	}
 }
