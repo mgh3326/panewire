@@ -67,6 +67,7 @@ type quotaStopManager struct {
 	policy     quotaPolicy
 	policyOK   bool
 	quotaNoJob map[string]time.Time
+	skipLogged map[string]bool
 
 	passMu      sync.Mutex
 	passWake    chan struct{}
@@ -292,12 +293,20 @@ func quotaTaskPriority(value any) (int, bool) {
 // inbox index (docs/job-event-index.md), so a lookup costs a stat per job
 // directory and re-reads only the directories that changed.
 func (q *quotaStopManager) jobForPane(ctx context.Context, pane string) (HubActiveJob, bool, error) {
+	job, ok, _, err := q.lookupQuotaPane(ctx, pane)
+	return job, ok, err
+}
+
+// lookupQuotaPane also identifies the latest non-completion end for diagnostics
+// when the scan finds no active job on the pane.
+func (q *quotaStopManager) lookupQuotaPane(ctx context.Context, pane string) (HubActiveJob, bool, string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return HubActiveJob{}, false, err
+			return HubActiveJob{}, false, "", err
 		}
 	}
 	var found HubActiveJob
+	var ended hubEndedRun
 	count := 0
 	now := time.Now()
 	activeCutoff, staleCutoff := now.Add(-hubJobActiveMaxAge()), now.Add(-hubJobStaleAge())
@@ -305,17 +314,25 @@ func (q *quotaStopManager) jobForPane(ctx context.Context, pane string) (HubActi
 		if scanned, ok := job.reduction.scanned(activeCutoff, staleCutoff); ok && scanned.job.Pane == pane {
 			found = scanned.job
 			count++
+			return true
+		}
+		run := job.reduction.ended
+		if run.paneID == pane && (ended.active.JobID == "" || run.completedAt.After(ended.completedAt)) {
+			ended = run
 		}
 		return true
 	})
 	if err != nil {
 		// An absent jobs directory is an empty node, not a broken one.
 		if errors.Is(err, os.ErrNotExist) {
-			return HubActiveJob{}, false, nil
+			return HubActiveJob{}, false, "", nil
 		}
-		return HubActiveJob{}, false, err
+		return HubActiveJob{}, false, "", err
 	}
-	return found, count == 1 && found.JobID != "" && !quotaExcluded(found.AgentLabel), nil
+	if count == 0 && ended.kind != "job.completed" {
+		return HubActiveJob{}, false, ended.active.JobID, nil
+	}
+	return found, count == 1 && found.JobID != "" && !quotaExcluded(found.AgentLabel), "", nil
 }
 
 // oldJobsByPane maps each pane whose only job started before the active
@@ -681,6 +698,11 @@ func (q *quotaStopManager) observePending(ctx context.Context, at time.Time, sca
 			delete(q.quotaNoJob, id)
 		}
 	}
+	for id := range q.skipLogged {
+		if _, ok := live[id]; !ok {
+			delete(q.skipLogged, id)
+		}
+	}
 	for id := range q.quotaNoJob {
 		if _, ok := live[id]; !ok {
 			delete(q.quotaNoJob, id)
@@ -708,7 +730,7 @@ func (q *quotaStopManager) observe(ctx context.Context, c idleWakeCandidate, now
 	}
 	scanCtx, scanCancel := context.WithTimeout(ctx, quotaStopScanBudget)
 	defer scanCancel()
-	job, ok, err := q.jobForPane(scanCtx, c.PaneID)
+	job, ok, endedJob, err := q.lookupQuotaPane(scanCtx, c.PaneID)
 	if err != nil {
 		if ctx.Err() == nil {
 			q.logger.Warn("quota-stop job scan failed", "pane", c.PaneID, "error", err)
@@ -716,6 +738,14 @@ func (q *quotaStopManager) observe(ctx context.Context, c idleWakeCandidate, now
 		return quotaObserveRetry, true
 	}
 	if !ok {
+		settled := !c.SettledAt.IsZero() && (c.Status == "idle" || c.Status == "done")
+		if settled && endedJob != "" && !q.skipLogged[c.EventID] {
+			if q.skipLogged == nil {
+				q.skipLogged = make(map[string]bool)
+			}
+			q.skipLogged[c.EventID] = true
+			q.logger.Info("quota-stop observation skipped", "pane", c.PaneID, "job", endedJob, "reason", "no_active_job")
+		}
 		return quotaObserveNoJob, false
 	}
 	var inherited, taskID, profile string
@@ -1409,7 +1439,7 @@ func (q *quotaStopManager) finishPass(ctx context.Context, now time.Time) {
 			q.update(ctx, r.id, "action_recorded", 1)
 			q.clearQuotaWait(ctx, r.pane, now)
 			if quotaActsOn(r.role, r.pool) {
-				q.infoToOwner(r.owner, "quota-stop-resumed:"+r.id, fmt.Sprintf("resumed %s (%s quota reset) in pane %s", r.job, r.pool, r.pane), ownerNoticeFor(r.job, "quota_stop_resumed", false), now)
+				q.infoToOwner(r.owner, "quota-stop-resumed:"+r.id, fmt.Sprintf("resumed %s (%s quota reset) in pane %s", r.job, r.pool, r.pane), ownerNoticeFor(r.job, fleet.QuotaStopResumeReason, false), now)
 			}
 		} else {
 			reason := "submission_unproven"

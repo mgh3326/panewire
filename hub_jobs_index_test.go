@@ -455,3 +455,148 @@ func TestOldJobsByPaneNewestBindingDecides(t *testing.T) {
 		t.Fatalf("%s: got %+v, want no candidate: the binding is inside the active window", recent, job)
 	}
 }
+
+func TestHubJobIndexQuotaStopResume(t *testing.T) {
+	claimed := time.Unix(100, 0).UTC()
+	claim := hubIndexedEvent{name: "00001-job.claimed.json", kind: "job.claimed", eventTime: claimed, event: hubInboxEvent{AgentLabel: "worker-synthetic", Epoch: 7, OwnerLane: "owner"}}
+	spawn := hubIndexedEvent{kind: "job.spawned", event: hubInboxEvent{PaneID: "w:p1", Profile: "synthetic"}}
+	lost := hubIndexedEvent{kind: "job.lost", event: hubInboxEvent{Reason: "quota_stop"}}
+	resume := hubIndexedEvent{kind: "job.reprompted", eventTime: claimed.Add(time.Hour), event: hubInboxEvent{Reason: "quota_stop_resumed", PaneID: "w:p1"}}
+	for _, kind := range []string{"job.joined", "job.handed_off"} {
+		t.Run("live "+kind, func(t *testing.T) {
+			events := []hubIndexedEvent{claim, spawn, {kind: kind}}
+			for _, ledger := range [][]hubIndexedEvent{events, append(events, resume)} {
+				r := reduceHubJobEvents("job-active", ledger)
+				job, ok := r.activeJob()
+				if !ok || job.Epoch != 7 || job.Pane != "w:p1" || !r.claimTime.Equal(claimed) || r.ended.kind != "" {
+					t.Fatalf("%s or stray quota resume changed the live run: %+v", kind, r)
+				}
+			}
+		})
+	}
+	announcement := lost
+	announcement.event.PaneID = spawn.event.PaneID
+	otherPane := announcement
+	otherPane.event.PaneID = "w:p2"
+	final := announcement
+	final.event.Payload.Final = true
+	otherLoss := lost
+	otherLoss.event.Reason = "timeout"
+	for _, tc := range []struct {
+		name      string
+		afterLoss []hubIndexedEvent
+		live      bool
+	}{
+		{"retry same pane", []hubIndexedEvent{announcement}, true},
+		{"retry implicit pane", []hubIndexedEvent{lost}, true},
+		{"retry other pane", []hubIndexedEvent{otherPane, announcement}, false},
+		{"final loss", []hubIndexedEvent{final, announcement}, false},
+		{"retry after other loss", []hubIndexedEvent{otherLoss, announcement}, false},
+		{"retry after release", []hubIndexedEvent{{kind: "quota_pool.release"}, announcement}, false},
+		{"retry after hand-off", []hubIndexedEvent{{kind: "job.handed_off"}, announcement}, false},
+		{"retry after join", []hubIndexedEvent{{kind: "job.joined"}, announcement}, false},
+		{"retry after revocation", []hubIndexedEvent{{kind: "job.revoked"}, announcement}, false},
+		{"retry after completion", []hubIndexedEvent{{kind: "job.completed"}, announcement}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := append([]hubIndexedEvent{claim, spawn, announcement}, tc.afterLoss...)
+			r := reduceHubJobEvents("job-active", append(events, resume))
+			job, ok := r.activeJob()
+			if ok != tc.live {
+				t.Fatalf("want live=%t, got %+v", tc.live, r)
+			}
+			if ok && (!r.claimTime.Equal(claimed) || job.Epoch != 7 || job.Pane != spawn.event.PaneID) {
+				t.Fatalf("retry changed the original attempt: %+v", r)
+			}
+		})
+	}
+	t.Run("completed pane survives release cleanup", func(t *testing.T) {
+		completed := hubIndexedEvent{kind: "job.completed", eventTime: claimed.Add(time.Minute)}
+		revive := resume
+		revive.event.Reason = "completed_pane_busy"
+		events := []hubIndexedEvent{claim, spawn, completed, {kind: "quota_pool.release"}, revive, lost, resume}
+		r := reduceHubJobEvents("job-active", events)
+		if !validHubActiveJob(r.active) || !r.revivedCompletion.Equal(completed.eventTime) {
+			t.Fatalf("want the revived run and its original completion, got %+v", r)
+		}
+	})
+	for _, kind := range []string{"quota_pool.release", "quota_pool.release.force", "job.revoked", "job.handed_off", "job.joined", "job.reaped", "job.completed", "job.lost"} {
+		t.Run("intervening "+kind, func(t *testing.T) {
+			events := []hubIndexedEvent{claim, spawn, lost, {kind: kind}, resume}
+			if job, ok := reduceHubJobEvents("job-active", events).activeJob(); ok {
+				t.Fatalf("quota resume after %s restored %+v", kind, job)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name              string
+		end, reason, pane string
+		live              bool
+	}{
+		{"same pane", "job.lost", "quota_stop", "w:p1", true},
+		{"implicit pane", "job.lost", "quota_stop", "", true},
+		{"other pane", "job.lost", "quota_stop", "w:p2", false},
+		{"other loss", "job.lost", "timeout", "w:p1", false},
+		{"unknown loss", "job.lost", "", "w:p1", false},
+		{"revoked", "job.revoked", "quota_stop", "w:p1", false},
+		{"completed", "job.completed", "quota_stop", "w:p1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			end, prompt := lost, resume
+			end.kind, end.event.Reason, prompt.event.PaneID = tc.end, tc.reason, tc.pane
+			events := []hubIndexedEvent{claim, spawn, end, prompt}
+			r := reduceHubJobEvents("job-active", events)
+			if !tc.live {
+				if _, ok := r.activeJob(); ok || r.ended.kind != tc.end {
+					t.Fatalf("want run still ended by %s, got %+v", tc.end, r)
+				}
+				return
+			}
+			check := func(r hubJobReduction) {
+				t.Helper()
+				job, ok := r.activeJob()
+				if !ok || job.Epoch != 7 || job.Pane != "w:p1" || job.Profile != "synthetic" || !r.claimTime.Equal(claimed) || !r.revivedCompletion.IsZero() || r.ended.kind != "" {
+					t.Fatalf("want original run restored, got %+v", r)
+				}
+			}
+			check(r)
+			events = append(events, lost)
+			if stopped := reduceHubJobEvents("job-active", events); validHubActiveJob(stopped.active) || stopped.ended.reason != "quota_stop" {
+				t.Fatalf("second stop = %+v", stopped)
+			}
+			check(reduceHubJobEvents("job-active", append(events, prompt)))
+		})
+	}
+}
+
+func TestHubJobIndexJoinedAuthorCompletion(t *testing.T) {
+	for _, joins := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d joins", joins), func(t *testing.T) {
+			root := t.TempDir()
+			const job = "job-author"
+			const pane = "w:p1"
+			at := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+			writeR20T6Job(t, root, job, pane, at)
+			for i := range joins {
+				writeJobEvent(t, root, job, 3+i, "job.joined", map[string]any{"pr": "42"}, at.Add(time.Duration(i+1)*time.Second))
+			}
+			ix := hubIndexFor(root)
+			if active := scanHubActiveJobs(root); len(active) != 1 || active[0].JobID != job || active[0].Pane != pane {
+				t.Errorf("active author after %d joins = %+v", joins, active)
+			}
+			completedAt := at.Add(3 * time.Second)
+			writeJobEvent(t, root, job, 5, "job.completed", map[string]any{"pane_id": pane}, completedAt)
+			completed, err := ix.completedJobsByPane(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := completed[pane]; got.JobID != job || got.LastEventAt != completedAt.Format(time.RFC3339Nano) {
+				t.Errorf("completed author = %+v, want %s at %v", got, job, completedAt)
+			}
+			writeJobEvent(t, root, job, 6, "job.reprompted", map[string]any{"pane_id": pane, "reason": "completed_pane_busy"}, at.Add(4*time.Second))
+			if got, ok, err := ix.revivedCompletionForJob(t.Context(), job); err != nil || !ok || !got.Equal(completedAt) {
+				t.Fatalf("revived author completion = %v, ok=%t err=%v, want %v", got, ok, err, completedAt)
+			}
+		})
+	}
+}

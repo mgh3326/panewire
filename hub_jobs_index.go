@@ -113,12 +113,15 @@ type hubJobReduction struct {
 // hubEndedRun is the live run an end event cleared, kept so a revive can
 // restore it.
 type hubEndedRun struct {
-	active      HubActiveJob
-	claimTime   time.Time
-	paneID      string
-	profile     string
-	kind        string
-	completedAt time.Time
+	active            HubActiveJob
+	claimTime         time.Time
+	paneID            string
+	profile           string
+	kind              string
+	reason            string
+	completedAt       time.Time
+	revivedCompletion time.Time
+	superseded        bool
 }
 
 // hubIndexedJob is the retained view of one job's events directory. Once
@@ -321,6 +324,16 @@ func loadHubJobEvents(eventsDir string) (hubJobEventsLoad, bool) {
 	return load, true
 }
 
+// quotaStopRetry matches another announcement for the stopped pane. A final
+// loss has already closed the attempt (internal/fleet/watch_quota_stop.go).
+func (ev *hubIndexedEvent) quotaStopRetry(paneID string) bool {
+	if ev.kind != "job.lost" || ev.event.reason() != "quota_stop" || ev.event.Payload.Final {
+		return false
+	}
+	pane := ev.event.paneID()
+	return pane == "" || pane == paneID
+}
+
 // reduceHubJobEvents folds a job's events, in file order, into its claim,
 // spawned pane and newest event.
 func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction {
@@ -358,28 +371,56 @@ func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction 
 			r.paneID = ev.event.paneID()
 			r.profile = ev.event.profile()
 		case "job.reprompted":
-			// A revive of a completed job whose pane is busy again (hk 5799) is
-			// the same run continuing: restore the run its end cleared.
-			if ev.event.reason() == fleet.CompletedPaneReviveReason && !validHubActiveJob(r.active) && validHubActiveJob(r.ended.active) {
+			if validHubActiveJob(r.active) || !validHubActiveJob(r.ended.active) {
+				continue
+			}
+			claimed := r.ended.claimTime
+			switch ev.event.reason() {
+			case fleet.QuotaStopResumeReason:
+				// The watcher took back its announcement on the same run.
+				if r.ended.superseded || r.ended.kind != "job.lost" || r.ended.reason != "quota_stop" {
+					continue
+				}
+				if pane := ev.event.paneID(); pane != "" && pane != r.ended.paneID {
+					continue
+				}
+				// Preserve a prior completed-pane revival on this same run.
+				r.revivedCompletion = r.ended.revivedCompletion
+			case fleet.CompletedPaneReviveReason:
 				if r.ended.kind == "job.completed" {
 					r.revivedCompletion = r.ended.completedAt
 				}
-				// The active window judges the revive, not the original claim: a
-				// pane kept on an open PR can outlive the window (hk 5799 review).
-				// The claim metadata is kept as it was.
-				claimed := ev.eventTime
-				if claimed.IsZero() {
-					claimed = r.ended.claimTime
+				// A busy completed pane can outlive the active window (hk 5799).
+				if !ev.eventTime.IsZero() {
+					claimed = ev.eventTime
 				}
-				r.active, r.claimTime, r.paneID, r.profile = r.ended.active, claimed, r.ended.paneID, r.ended.profile
-				r.ended = hubEndedRun{}
+			default:
+				continue
 			}
+			r.active, r.claimTime, r.paneID, r.profile = r.ended.active, claimed, r.ended.paneID, r.ended.profile
+			r.ended = hubEndedRun{}
 		default:
-			if hubJobEndKind(ev.kind) {
-				r.revivedCompletion = time.Time{}
-				if validHubActiveJob(r.active) {
-					r.ended = hubEndedRun{active: r.active, claimTime: r.claimTime, paneID: r.paneID, profile: r.profile, kind: ev.kind, completedAt: ev.eventTime}
+			end := hubJobEndKind(ev.kind)
+			if !end && ev.kind != "job.joined" && ev.kind != "job.handed_off" {
+				continue
+			}
+			if !validHubActiveJob(r.active) {
+				// Watcher startup can fail after the announcement was written.
+				// Its retry keeps the first loss and cannot undo a later end.
+				if !ev.quotaStopRetry(r.ended.paneID) {
+					r.ended.superseded = true
 				}
+				continue
+			}
+			// A join or hand-off leaves a live run in the active scan.
+			if end {
+				r.ended = hubEndedRun{
+					active: r.active, claimTime: r.claimTime, paneID: r.paneID, profile: r.profile,
+					kind: ev.kind, reason: ev.event.reason(), completedAt: ev.eventTime,
+					revivedCompletion: r.revivedCompletion,
+					superseded:        ev.event.Payload.Final,
+				}
+				r.revivedCompletion = time.Time{}
 				r.active, r.claimTime, r.paneID = HubActiveJob{}, time.Time{}, ""
 				r.profile = ""
 			}

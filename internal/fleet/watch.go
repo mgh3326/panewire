@@ -681,7 +681,7 @@ func (a *App) watch(ctx context.Context, args []string) error {
 // consult-4761-bb8ce409).
 func (a *App) recordQuotaResume(ctx context.Context, seen Job) error {
 	attempt := viewLedger(seen.Events).Attempt
-	err := a.eventIf(ctx, seen.ID, "job.reprompted", map[string]any{"reason": "quota_stop_resumed", "pane_id": seen.Pane}, func(v ledgerView) error {
+	err := a.eventIf(ctx, seen.ID, "job.reprompted", map[string]any{"reason": QuotaStopResumeReason, "pane_id": seen.Pane}, func(v ledgerView) error {
 		if v.Superseded(seen.Pane, attempt) {
 			return errQuotaStopSuperseded
 		}
@@ -777,7 +777,7 @@ func (a *App) stallLastDelivery(job string, countQuotaResume bool) (time.Time, b
 	for _, ev := range j.Events {
 		switch ev.Kind {
 		case "job.spawned", "job.reclaim", "job.reprompted", "job.decision_resumed":
-			if !countQuotaResume && ev.Kind == "job.reprompted" && str(ev.Payload, "reason") == "quota_stop_resumed" {
+			if !countQuotaResume && ev.Kind == "job.reprompted" && str(ev.Payload, "reason") == QuotaStopResumeReason {
 				continue
 			}
 			if !found || ev.when.After(last) {
