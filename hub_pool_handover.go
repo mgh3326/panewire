@@ -88,7 +88,11 @@ type poolHandover struct {
 	// checks again before the close.
 	Reset      int64     `json:",omitempty"`
 	ObservedAt time.Time `json:",omitzero"`
-	Account    string    `json:",omitempty"`
+	// After an announcement without a reset matches a sweep, retain the
+	// window on the original decision without changing its notice.
+	SweepKey     string `json:",omitempty"`
+	SweepAttempt string `json:",omitempty"`
+	Account      string `json:",omitempty"`
 	// Task is the effective task the old job holds: the close is withdrawn
 	// once hk binds it to another job.
 	Task string `json:",omitempty"`
@@ -394,17 +398,23 @@ func sameHandoverWindow(ho *poolHandover, e poolExhaustion) bool {
 		return false
 	}
 	// A catalog retirement is not a quota stop. A provider credit
-	// rejection is compatible only with the same scoped account.
+	// rejection must agree on scope. Only Command Code needs an account.
 	if ho.Cause == poolCauseRetired || e.Cause == poolCauseRetired {
 		return false
 	}
 	if ho.Cause == poolCauseCreditExhausted || e.Cause == poolCauseCreditExhausted {
-		if ho.Account == "" || ho.Account != e.Account {
+		poolWide := ho.Pool == "anthropic-api" || ho.Pool == "openai-api"
+		if ho.Account != e.Account || ho.Account == "" && !poolWide {
 			return false
 		}
 	}
 	if ho.Reset != 0 && !e.Reset.IsZero() {
 		return e.Reset.Sub(time.Unix(ho.Reset, 0)).Abs() <= 5*time.Minute
+	}
+	// Grace bounds the first match. Repeated observations of the
+	// identified sweep keep the decision until that reset.
+	if ho.SweepKey != "" && !e.Reset.IsZero() {
+		return ho.SweepKey == e.key() && e.AnnouncedAt.Before(e.Reset) && (ho.SweepAttempt == "" || ho.SweepAttempt == e.StopAttempt)
 	}
 	// Missing reset evidence is useful for this stop only. Both reports
 	// must fit in the watcher's grace and precede any reset we do know.
@@ -453,19 +463,28 @@ func (h *HubServer) stopHandedOverFailed(ctx context.Context, job string, exhaus
 		}
 		if storedAnnouncement != announced {
 			stored := *handover
-			// Old rows have the first probe or, before retry tracking,
-			// the original final write time. Neither clock moves on replay.
+			if candidate.AnnouncedAt.IsZero() {
+				candidate.AnnouncedAt = h.poolSweep.episode(candidate.key())
+				if candidate.AnnouncedAt.IsZero() {
+					candidate.AnnouncedAt = h.now()
+				}
+			}
 			if stored.ObservedAt.IsZero() {
 				stored.ObservedAt = stored.Progress.First
 			}
-			if stored.ObservedAt.IsZero() && row.FinalMS != 0 {
+			if stored.ObservedAt.IsZero() && row.FinalMS > 0 {
 				stored.ObservedAt = time.UnixMilli(row.FinalMS)
-			}
-			if candidate.AnnouncedAt.IsZero() {
-				candidate.AnnouncedAt = h.now()
 			}
 			if !sameHandoverWindow(&stored, candidate) {
 				continue
+			}
+			// Remember the first concrete reset without changing the original notice.
+			if !announced && stored.Reset == 0 && stored.SweepKey == "" && !candidate.Reset.IsZero() {
+				handover.SweepKey = candidate.key()
+				handover.SweepAttempt = candidate.StopAttempt
+				if err := h.inbox.store.savePoolAction(ctx, row, h.now().UTC()); err != nil {
+					return false, err
+				}
 			}
 		} else if !sameHandoverSource(row, candidate) {
 			continue
@@ -477,7 +496,7 @@ func (h *HubServer) stopHandedOverFailed(ctx context.Context, job string, exhaus
 			if first.IsZero() {
 				first = h.now()
 			}
-			if row.FinalMS != 0 && first.Sub(time.UnixMilli(row.FinalMS)) > fleet.QuotaStopHandOffGrace {
+			if row.FinalMS > 0 && first.Sub(time.UnixMilli(row.FinalMS)) > fleet.QuotaStopHandOffGrace {
 				continue
 			}
 		}
@@ -486,7 +505,7 @@ func (h *HubServer) stopHandedOverFailed(ctx context.Context, job string, exhaus
 		}
 		// The final refusal may have committed just before a crash. Replay
 		// only the original notice, with its stored id, before settling.
-		if row.Data.Kind == poolActionKindRefusal && (row.Phase == poolActionSettled || handover.Progress.Attempts > 0) {
+		if row.Data.Kind == poolActionKindRefusal && (row.owesSweepNotice() || handover.Progress.Attempts > 0) {
 			if result := h.sendHandoverRefusal(ctx, row); !result.acted() {
 				return false, errors.New("owner notice unavailable")
 			}
@@ -618,16 +637,14 @@ func (h *HubServer) refuseAnnouncedHandover(ctx context.Context, exhaustion pool
 		StopSeq: exhaustion.StopSeq, StopEvent: exhaustion.StopEvent, Attempt: exhaustion.StopAttempt, AttemptUnavailable: exhaustion.AttemptUnavailable,
 		Progress: exhaustion.Progress, ObservedAt: exhaustion.AnnouncedAt, Outcome: handoverFailed, Reason: why,
 	}
-	// A sweep has no producer outbox to resend a lost receipt. Settled
-	// keeps the owner notice in the action loop without fencing the job or
-	// authorizing a close. Announcements retain their event-based replay.
-	phase := poolActionDone
-	if exhaustion.Cause != poolCauseQuotaStop && exhaustion.StopEvent == "" {
-		phase = poolActionSettled
-	}
-	row := poolAction{ID: id, Job: task.Job, Node: spawnHolderHost(task), Epoch: epoch, Phase: phase, Data: poolActionData{
+	// A refusal is terminal for close processing even on an older hub.
+	// Sweep delivery remains outstanding until the inbox owns the notice.
+	row := poolAction{ID: id, Job: task.Job, Node: spawnHolderHost(task), Epoch: epoch, Phase: poolActionDone, Data: poolActionData{
 		Owner: task.Owner, Kind: poolActionKindRefusal, Handover: refusal,
 	}}
+	if exhaustion.Cause != poolCauseQuotaStop && exhaustion.StopEvent == "" {
+		row.FinalMS = poolNoticePendingMS
+	}
 	if err := h.inbox.store.insertPoolAction(ctx, row, h.now().UTC()); err != nil {
 		return poolJobSkip(role, "store_unavailable")
 	}
@@ -639,7 +656,7 @@ func (h *HubServer) refuseAnnouncedHandover(ctx context.Context, exhaustion pool
 func (h *HubServer) sendHandoverRefusal(ctx context.Context, row poolAction) poolJobResult {
 	const role = "implementer"
 	result := h.publishHandoverRefusal(ctx, row)
-	if result.acted() && row.Phase == poolActionSettled {
+	if result.acted() && row.owesSweepNotice() {
 		row.Phase = poolActionDone
 		if err := h.saveFinalPoolAction(ctx, row, handoverFailed); err != nil {
 			return poolJobSkip(role, "store_unavailable")

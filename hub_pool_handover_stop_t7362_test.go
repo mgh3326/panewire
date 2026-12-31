@@ -476,7 +476,7 @@ func TestHandoverSweepRefusalReplaysWithoutAnotherSweep(t *testing.T) {
 	f.relay.status = http.StatusOK
 	f.relay.mu.Unlock()
 	rows, err := store.poolActionsOf(t.Context(), job)
-	if result.acted() || err != nil || len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal || rows[0].Phase != poolActionSettled || len(ownerLines(t, f.hub, "")) != 0 {
+	if result.acted() || err != nil || len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal || rows[0].Phase != poolActionDone || rows[0].FinalMS >= 0 || len(ownerLines(t, f.hub, "")) != 0 {
 		t.Fatalf("during outage: %+v rows=%+v err=%v", result, rows, err)
 	}
 	if _, err := store.db.ExecContext(t.Context(), `DROP TRIGGER reject_refusal_notice`); err != nil {
@@ -495,7 +495,7 @@ func TestHandoverSweepRefusalReplaysWithoutAnotherSweep(t *testing.T) {
 		t.Fatalf("recovered notices=%+v err=%v", items, err)
 	}
 	rows, err = f.hub.inbox.store.poolActionsOf(t.Context(), job)
-	if err != nil || len(rows) != 1 || rows[0].Phase != poolActionDone || len(handoverRowsOf(t, f, job)) != 0 {
+	if err != nil || len(rows) != 1 || rows[0].Phase != poolActionDone || rows[0].FinalMS <= 0 || len(handoverRowsOf(t, f, job)) != 0 {
 		t.Fatalf("after replay: rows=%v err=%v", rows, err)
 	}
 }
@@ -553,5 +553,99 @@ func TestHandoverResetlessRefusalExpiresAfterRecovery(t *testing.T) {
 	f.hub.poolSweep.seen(e.key(), e.Reset, start.Add(time.Hour))
 	if hit, err := f.hub.stopHandedOverFailed(t.Context(), job, e); err != nil || hit {
 		t.Fatalf("new retirement=%v err=%v", hit, err)
+	}
+}
+
+func TestHandoverPoolWideCreditBothOrders(t *testing.T) {
+	now := time.Now().UTC()
+	for _, pool := range []string{"anthropic-api", "openai-api", "commandcode"} {
+		for _, screenFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s-announced-first-%t", pool, screenFirst), func(t *testing.T) {
+				const job = "credit-both"
+				f := handoverFixture(t, job, 1, 0)
+				screen := poolExhaustion{Pool: pool, Cause: poolCauseQuotaStop, StopEvent: "screen", AnnouncedAt: now}
+				sweep := poolExhaustion{Pool: pool, Cause: poolCauseCreditExhausted}
+				if pool == accountCreditMarkPool {
+					screen.Account = ccMarkAccountA
+					sweep.Account = ccMarkAccountA
+				}
+				first, second := screen, sweep
+				if !screenFirst {
+					first, second = second, first
+				}
+				if result := f.hub.refuseAnnouncedHandover(t.Context(), first, f.holder, "implementer", handoverDirty); !result.acted() {
+					t.Fatalf("first decision=%+v", result)
+				}
+				if result := f.hub.refuseAnnouncedHandover(t.Context(), second, f.holder, "implementer", handoverDirty); result.why != handedOverStopWhy {
+					t.Fatalf("second decision=%+v", result)
+				}
+				rows, err := f.hub.inbox.store.poolActionsOf(t.Context(), job)
+				if err != nil || len(rows) != 1 || len(ownerLines(t, f.hub, "")) != 1 {
+					t.Fatalf("rows=%v err=%v", rows, err)
+				}
+				if pool == accountCreditMarkPool {
+					second.Account = ccMarkAccountB
+					if hit, err := f.hub.stopHandedOverFailed(t.Context(), job, second); err != nil || hit {
+						t.Fatalf("other account matched=%v err=%v", hit, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestHandoverSweepMatchSurvivesGraceAndRestart(t *testing.T) {
+	const job = "repeat-window"
+	f := handoverFixture(t, job, 1, 0)
+	start := f.hub.now().Truncate(time.Second)
+	query := window5h()
+	query.StopAttempt = "attempt"
+	screen := poolExhaustion{Pool: query.Pool, Cause: poolCauseQuotaStop, StopEvent: "original", StopAttempt: query.StopAttempt, AnnouncedAt: start}
+	if got := f.hub.refuseAnnouncedHandover(t.Context(), screen, f.holder, "implementer", handoverDirty); !got.acted() {
+		t.Fatalf("seed=%+v", got)
+	}
+	check := func(minute int, want bool) {
+		t.Helper()
+		query.AnnouncedAt = start.Add(time.Duration(minute) * time.Minute)
+		hit, err := f.hub.stopHandedOverFailed(t.Context(), job, query)
+		if err != nil || hit != want {
+			t.Errorf("minute %d hit=%v err=%v want %v", minute, hit, err, want)
+		}
+	}
+	check(9, true)
+	check(11, true)
+	restartPoolActionHub(t, f)
+	check(12, true)
+	query.StopAttempt = "new-attempt"
+	check(13, false)
+	query.StopAttempt = screen.StopAttempt
+	query.Reset = query.Reset.Add(time.Hour)
+	check(14, false)
+}
+
+func TestHandoverCreditTriggerStartsFreshRetryAfterBalance(t *testing.T) {
+	f := newSweepFixture(t)
+	job := f.addNamedJob(t, "cmd-dsflash41", "reviewer", accountCreditMarkPool, ccMarkAccountA, "idle", "episode-job", 1)
+	f.setScreen(t, job, commandcodeCreditScreen(t))
+	f.hub.checkPoolTriggers(t.Context())
+	eventually(t, 5*time.Second, "initial credit sweep", func() bool { return f.sweeps() >= 1 })
+	marks, err := f.hub.snapshotAccountCreditMarks(f.hub.now())
+	at, ok := marks[ccMarkAccountA]
+	if err != nil || !ok {
+		t.Fatalf("mark=%v err=%v", marks, err)
+	}
+	stop := poolExhaustion{Pool: accountCreditMarkPool, Account: ccMarkAccountA, Cause: poolCauseCreditExhausted}
+	key := handoverRetryKey{Job: job, Stop: stop.key()}
+	f.hub.poolSweep.handoverAttempt(key, at.Add(-10*time.Minute))
+	balance := float64(2)
+	measured := at.Add(time.Millisecond)
+	f.hub.stateStore().publish(FleetStateMessage{Host: "test-machine", Kind: fleetStateKindQuota, Key: ccMarkAccountA, MeasuredAt: measured, ReceivedAt: measured, Quota: &FleetStateQuota{AccountKey: ccMarkAccountA, Pool: accountCreditMarkPool, Balance: &balance}}, 0)
+	if marks, err := f.hub.snapshotAccountCreditMarks(measured); err != nil || len(marks) != 0 {
+		t.Fatalf("lifted marks=%v err=%v", marks, err)
+	}
+	f.hub.checkPoolTriggers(t.Context())
+	eventually(t, 5*time.Second, "next credit sweep", func() bool { return f.sweeps() >= 2 })
+	if next := f.hub.poolSweep.handoverAttempt(key, f.hub.now()); next.Attempts != 1 {
+		t.Fatalf("new credit rejection inherited progress: %+v", next)
 	}
 }

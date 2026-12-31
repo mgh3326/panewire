@@ -20,6 +20,10 @@ import (
 //     whichever comes first.
 const accountCreditMarkPool = "commandcode"
 
+func (mark accountCreditMark) exhaustion() poolExhaustion {
+	return poolExhaustion{Pool: mark.Pool, Account: mark.Account, Cause: poolCauseCreditExhausted}
+}
+
 // accountCreditLoadRetryDefault spaces retries of a failed durable-mark read.
 // The read runs inline for every fleet-state snapshot, so an unreadable store
 // must not turn each snapshot into another 5 s wait (hk 5138 review).
@@ -133,6 +137,8 @@ func (h *HubServer) markAccountCreditExhausted(pool, account string, at time.Tim
 	}
 	h.accountCreditMarks[account] = mark
 	h.mu.Unlock()
+	// Also covers expiry between trigger passes without a snapshot.
+	h.poolSweep.forget(mark.exhaustion().key())
 	return nil
 }
 
@@ -167,6 +173,7 @@ func (h *HubServer) snapshotAccountCreditMarks(now time.Time) (map[string]time.T
 			continue
 		}
 		delete(h.accountCreditMarks, account)
+		h.poolSweep.forget(mark.exhaustion().key())
 		lifted = append(lifted, mark)
 	}
 	h.mu.Unlock()
