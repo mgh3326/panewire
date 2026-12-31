@@ -242,3 +242,52 @@ func TestJobNotesRejectSameSizeReplacement(t *testing.T) {
 		t.Errorf("inventory=%+v", inventory)
 	}
 }
+
+func TestJobNotesDeepInventoryBounds(t *testing.T) {
+	dir := t.TempDir()
+	writeWorktreeFile(t, dir, "short.bin", "ok")
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	// Relative creation keeps this fixture independent of the host path limit.
+	deep := root
+	for range 16 {
+		name := strings.Repeat("d", 180)
+		if err := deep.Mkdir(name, 0700); err != nil {
+			t.Fatal(err)
+		}
+		child, err := deep.OpenRoot(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer child.Close()
+		deep = child
+	}
+	const count = 150
+	for i := range count {
+		if err := deep.WriteFile(fmt.Sprintf("item-%03d.txt", i), []byte("abc"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d, err := root.Open(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	var walk jobNotesWalk
+	walk.scan(t.Context(), d, "")
+	var retained int
+	for _, file := range walk.left {
+		retained += len(file.Path)
+	}
+	if retained != len("short.bin") {
+		t.Errorf("retained %d path bytes, want only the short path", retained)
+	}
+	var result nodeJobNotesResult
+	result.countLeft(walk.left)
+	if walk.partial || len(walk.candidates) != 0 || result.Left != count+1 || result.LeftBytes != count*3+2 || len(result.Largest) != 1 || result.Largest[0].Path != "short.bin" {
+		t.Fatalf("partial=%v candidates=%d result=%+v", walk.partial, len(walk.candidates), result)
+	}
+}

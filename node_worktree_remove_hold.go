@@ -476,12 +476,18 @@ func approveNodeWorktreeHold(hold *os.Root, dir *os.File, checking, name string)
 }
 
 func openNodeWorktreeDirectoryAt(parent *os.File, name string) (*os.File, error) {
+	return openNodeDirectoryAt(parent, name, filepath.Join(parent.Name(), name))
+}
+
+// label is only the name for diagnostics. The lookup is always relative to
+// parent and refuses a symlink in the single component supplied by the caller.
+func openNodeDirectoryAt(parent *os.File, name, label string) (*os.File, error) {
 	fd, err := unix.Openat(int(parent.Fd()), name,
 		unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
-	return os.NewFile(uintptr(fd), filepath.Join(parent.Name(), name)), nil
+	return os.NewFile(uintptr(fd), label), nil
 }
 
 func nodeWorktreeHasSubmodules(ctx context.Context, git relayCommandRunner, dir string) (bool, error) {

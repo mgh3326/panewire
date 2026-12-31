@@ -198,7 +198,7 @@ func (w *jobNotesWalk) scan(ctx context.Context, dir *os.File, prefix string) {
 			w.partial = true
 			return
 		}
-		entries, err := dir.ReadDir(128)
+		names, err := dir.Readdirnames(128)
 		if err == io.EOF {
 			return
 		}
@@ -206,16 +206,21 @@ func (w *jobNotesWalk) scan(ctx context.Context, dir *os.File, prefix string) {
 			w.partial = true
 			return
 		}
-		for _, entry := range entries {
+		for _, base := range names {
 			if ctx.Err() != nil || w.entries >= jobNotesMaxEntries {
 				w.partial = true
 				return
 			}
 			w.entries++
-			base := entry.Name()
 			path := prefix + base
 			if skipJobNote(path) {
 				continue
+			}
+			// Once a path is too long to list it cannot be saved either.
+			// Descend with "/" (an invalid relative prefix) so descendants
+			// still count without retaining or extending the original path.
+			if !validHandoverUntrackedPath(path) {
+				path = ""
 			}
 			var stat unix.Stat_t
 			if unix.Fstatat(int(dir.Fd()), base, &stat, unix.AT_SYMLINK_NOFOLLOW) != nil {
@@ -230,7 +235,9 @@ func (w *jobNotesWalk) scan(ctx context.Context, dir *os.File, prefix string) {
 					w.left = append(w.left, jobNoteFile{path, stat.Size})
 					continue
 				}
-				child, err := openNodeWorktreeDirectoryAt(dir, base)
+				// Use only the component as the descriptor label. A joined
+				// diagnostic name would retain every ancestor on the stack.
+				child, err := openNodeDirectoryAt(dir, base, base)
 				if err != nil {
 					w.partial = true
 					continue
@@ -240,7 +247,7 @@ func (w *jobNotesWalk) scan(ctx context.Context, dir *os.File, prefix string) {
 				continue
 			}
 			file := jobNoteFile{path, stat.Size}
-			if kind == unix.S_IFREG && stat.Nlink == 1 && file.Size <= jobNoteMaxBytes && jobNoteEligible(path) {
+			if path != "" && kind == unix.S_IFREG && stat.Nlink == 1 && file.Size <= jobNoteMaxBytes && jobNoteEligible(path) {
 				w.candidates = append(w.candidates, jobNoteCandidate{file, uint64(stat.Dev), uint64(stat.Ino)})
 			} else {
 				w.left = append(w.left, file)
