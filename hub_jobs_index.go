@@ -389,19 +389,20 @@ func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction 
 			}
 			r.active, r.claimTime, r.paneID, r.profile = r.ended.active, claimed, r.ended.paneID, r.ended.profile
 			r.ended = hubEndedRun{}
+		case "job.joined":
+			// An author can keep working after joining a PR. A join after
+			// a loss still rules out taking that quota stop back.
+			if !validHubActiveJob(r.active) && r.ended.kind == "job.lost" {
+				r.ended.superseded = true
+			}
 		default:
-			if hubJobEndKind(ev.kind) || ev.kind == "job.handed_off" || ev.kind == "job.joined" {
+			if hubJobEndKind(ev.kind) || ev.kind == "job.handed_off" {
 				if validHubActiveJob(r.active) {
 					r.ended = hubEndedRun{
 						active: r.active, claimTime: r.claimTime, paneID: r.paneID, profile: r.profile,
 						kind: ev.kind, reason: ev.event.reason(), completedAt: ev.eventTime,
 						revivedCompletion: r.revivedCompletion,
 					}
-				} else if r.ended.kind == "job.joined" && !r.ended.superseded && ev.kind == "job.completed" {
-					// A PR author joins its change before completing the same run.
-					r.ended.kind = ev.kind
-					r.ended.reason = ev.event.reason()
-					r.ended.completedAt = ev.eventTime
 				} else {
 					// A later end (including lease release) fences a quota resume.
 					// Completed-pane revival still needs the run across cleanup.

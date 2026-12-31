@@ -462,6 +462,14 @@ func TestHubJobIndexQuotaStopResume(t *testing.T) {
 	spawn := hubIndexedEvent{kind: "job.spawned", event: hubInboxEvent{PaneID: "w:p1", Profile: "synthetic"}}
 	lost := hubIndexedEvent{kind: "job.lost", event: hubInboxEvent{Reason: "quota_stop"}}
 	resume := hubIndexedEvent{kind: "job.reprompted", eventTime: claimed.Add(time.Hour), event: hubInboxEvent{Reason: "quota_stop_resumed", PaneID: "w:p1"}}
+	t.Run("join keeps the running attempt", func(t *testing.T) {
+		events := []hubIndexedEvent{claim, spawn, {kind: "job.joined"}, resume}
+		r := reduceHubJobEvents("job-active", events)
+		job, ok := r.activeJob()
+		if !ok || job.Epoch != 7 || job.Pane != "w:p1" || !r.claimTime.Equal(claimed) || r.ended.kind != "" {
+			t.Fatalf("join or stray quota resume changed the live run: %+v", r)
+		}
+	})
 	t.Run("completed pane survives release cleanup", func(t *testing.T) {
 		completed := hubIndexedEvent{kind: "job.completed", eventTime: claimed.Add(time.Minute)}
 		revive := resume
@@ -493,7 +501,6 @@ func TestHubJobIndexQuotaStopResume(t *testing.T) {
 		{"revoked", "job.revoked", "quota_stop", "w:p1", false},
 		{"completed", "job.completed", "quota_stop", "w:p1", false},
 		{"handed off", "job.handed_off", "quota_stop", "w:p1", false},
-		{"joined", "job.joined", "quota_stop", "w:p1", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			end, prompt := lost, resume
@@ -524,24 +531,33 @@ func TestHubJobIndexQuotaStopResume(t *testing.T) {
 }
 
 func TestHubJobIndexJoinedAuthorCompletion(t *testing.T) {
-	root := t.TempDir()
-	const job = "job-author"
-	const pane = "w:p1"
-	at := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
-	writeR20T6Job(t, root, job, pane, at)
-	writeJobEvent(t, root, job, 3, "job.joined", map[string]any{"pr": "42"}, at.Add(time.Second))
-	completedAt := at.Add(2 * time.Second)
-	writeJobEvent(t, root, job, 4, "job.completed", map[string]any{"pane_id": pane}, completedAt)
-	ix := hubIndexFor(root)
-	completed, err := ix.completedJobsByPane(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := completed[pane]; got.JobID != job || got.LastEventAt != completedAt.Format(time.RFC3339Nano) {
-		t.Errorf("completed author = %+v, want %s at %v", got, job, completedAt)
-	}
-	writeJobEvent(t, root, job, 5, "job.reprompted", map[string]any{"pane_id": pane, "reason": "completed_pane_busy"}, at.Add(3*time.Second))
-	if got, ok, err := ix.revivedCompletionForJob(t.Context(), job); err != nil || !ok || !got.Equal(completedAt) {
-		t.Fatalf("revived author completion = %v, ok=%t err=%v, want %v", got, ok, err, completedAt)
+	for _, joins := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d joins", joins), func(t *testing.T) {
+			root := t.TempDir()
+			const job = "job-author"
+			const pane = "w:p1"
+			at := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+			writeR20T6Job(t, root, job, pane, at)
+			for i := range joins {
+				writeJobEvent(t, root, job, 3+i, "job.joined", map[string]any{"pr": "42"}, at.Add(time.Duration(i+1)*time.Second))
+			}
+			ix := hubIndexFor(root)
+			if active := scanHubActiveJobs(root); len(active) != 1 || active[0].JobID != job || active[0].Pane != pane {
+				t.Errorf("active author after %d joins = %+v", joins, active)
+			}
+			completedAt := at.Add(3 * time.Second)
+			writeJobEvent(t, root, job, 5, "job.completed", map[string]any{"pane_id": pane}, completedAt)
+			completed, err := ix.completedJobsByPane(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := completed[pane]; got.JobID != job || got.LastEventAt != completedAt.Format(time.RFC3339Nano) {
+				t.Errorf("completed author = %+v, want %s at %v", got, job, completedAt)
+			}
+			writeJobEvent(t, root, job, 6, "job.reprompted", map[string]any{"pane_id": pane, "reason": "completed_pane_busy"}, at.Add(4*time.Second))
+			if got, ok, err := ix.revivedCompletionForJob(t.Context(), job); err != nil || !ok || !got.Equal(completedAt) {
+				t.Fatalf("revived author completion = %v, ok=%t err=%v, want %v", got, ok, err, completedAt)
+			}
+		})
 	}
 }
