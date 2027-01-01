@@ -2321,6 +2321,14 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 			return
 		}
 	}
+	// Before the quota and the lane are let go: a lost close that cannot be
+	// judged stays unreaped, and the next pass judges it again.
+	if end.reason == "job_lost" && !end.leftoverShell && successor == "" && !lossSettledElsewhere && !IsJobReassigned(markErr) {
+		if err := s.announceLostClose(ctx, a, latest, task, end); err != nil {
+			a.warn("lost close of job %s not judged; not reaped: %v", latest.ID, err)
+			return
+		}
+	}
 	if err := a.releaseQuota(ctx, j); err != nil {
 		a.warn("quota retained: %v", err)
 	}
@@ -2333,8 +2341,6 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	// reap later and sends the same event id again.
 	if end.reason == paneSweepSilentReason && successor == "" {
 		s.announceSilentClose(ctx, a, latest, task, end)
-	} else if end.reason == "job_lost" && !end.leftoverShell && successor == "" && !lossSettledElsewhere && !IsJobReassigned(markErr) {
-		s.announceLostClose(ctx, a, latest, task, end)
 	}
 	reaped := map[string]any{"pane_id": j.Pane, "reason": end.reason}
 	if end.leftoverShell {
@@ -2376,34 +2382,22 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	s.sweepWorktree(ctx, a, latest, end)
 }
 
-// announceLostClose reads the shared job and task again after the close. A
-// hand-over can be recorded in hk even when the local ledger has no successor.
-func (s *TaskPaneSweeper) announceLostClose(ctx context.Context, a *App, j Job, task string, end paneSweepEnd) {
+// lostCloseStanding answers, after the close of a lost job's pane, whether its
+// owner is told to start a successor: a non-empty standing says yes and is what
+// the notice says about the task, "" says no, and an error says it could not be
+// found out. The task is read first: it alone may fail and the notice still go,
+// so every later fact outranks it. A hand-over can be recorded in hk even when
+// the local ledger has no successor. The ledger is read last, and its "no" wins
+// over a shared job that could not be read.
+func (s *TaskPaneSweeper) lostCloseStanding(ctx context.Context, a *App, j Job, task string) (string, error) {
 	if task == "" || !paneSweepTaskRole(j) || !paneSweepOwnLoss(j) {
-		return
-	}
-	rec, _, err := a.ExistingJob(ctx, j.ID)
-	if err != nil || endReasonNamesSuccessor(rec) || str(rec, "state") == "completed" {
-		return
-	}
-	owner, _, err := JobOwnerFromRecord(rec)
-	if err != nil {
-		return
-	}
-	if owner != (JobOwner{}) {
-		node := a.JobOwnerNode
-		if node == "" {
-			node, _ = a.nodeID()
-		}
-		if owner.Node != node || owner.Epoch != j.OwnerEpoch {
-			return
-		}
+		return "", nil
 	}
 	read := s.readTask(ctx, task)
 	standing := "task state could not be read"
 	if read.err == nil {
 		if _, ended := paneSweepTaskEnd(read.status); ended || read.status.Ended() {
-			return
+			return "", nil
 		}
 		switch read.status.JobID {
 		case j.ID:
@@ -2411,12 +2405,49 @@ func (s *TaskPaneSweeper) announceLostClose(ctx context.Context, a *App, j Job, 
 		case "":
 			standing = "task is still open with no job named"
 		default:
-			return
+			return "", nil
 		}
 	}
-	// A revocation can arrive without the job end lock during either read.
-	if a.hubReassigned(j) || !a.sameJobOwnerEpoch(j) {
-		return
+	// A record that does not exist is no error: the owner may be told.
+	rec, _, sharedErr := a.ExistingJob(ctx, j.ID)
+	var owner JobOwner
+	if sharedErr == nil {
+		if endReasonNamesSuccessor(rec) || str(rec, "state") == "completed" {
+			return "", nil
+		}
+		owner, _, sharedErr = JobOwnerFromRecord(rec)
+	}
+	if owner != (JobOwner{}) {
+		node := a.JobOwnerNode
+		if node == "" {
+			node, _ = a.nodeID()
+		}
+		if owner.Node != node || owner.Epoch != j.OwnerEpoch {
+			return "", nil
+		}
+	}
+	// A revocation, a successor or a completion can arrive without the job end
+	// lock during either read.
+	current, err := a.job(j.ID)
+	if err != nil {
+		return "", fmt.Errorf("ledger: %w", err)
+	}
+	if !paneSweepOwnLoss(current) || paneSweepReplacedBy(current) != "" || !a.sameJobOwnerEpoch(j) {
+		return "", nil
+	}
+	if sharedErr != nil {
+		return "", fmt.Errorf("shared job: %w", sharedErr)
+	}
+	return standing, nil
+}
+
+// announceLostClose sends the lost-close notice when lostCloseStanding says the
+// owner is told. Its error is that "could not be found out"; a failed send is
+// only a warning.
+func (s *TaskPaneSweeper) announceLostClose(ctx context.Context, a *App, j Job, task string, end paneSweepEnd) error {
+	standing, err := s.lostCloseStanding(ctx, a, j, task)
+	if err != nil || standing == "" {
+		return err
 	}
 	host, err := os.Hostname()
 	if err != nil || host == "" {
@@ -2431,13 +2462,13 @@ func (s *TaskPaneSweeper) announceLostClose(ctx context.Context, a *App, j Job, 
 	text := fmt.Sprintf("[panewire] closed the pane of lost job %s, task %s, on %s: %s; no successor was started; %s; start a successor from the pushed branch with --parent-job %s; last screen: %s; %s",
 		j.ID, task, host, cmp.Or(end.lossReason, "no reason recorded"), standing, j.ID,
 		cmp.Or(end.screenAt, "not recorded"), work)
-	text = clip(strings.Join(strings.Fields(text), " "), laneEventTextLimit-len("…"))
 	eventID := fmt.Sprintf("lost-close-%s-%d", j.ID, j.OwnerEpoch)
 	r := a.call(ctx, "panewire", "emit", "--kind", "lane.event", "--lane", cmp.Or(j.Owner, stalePaneFallbackLane), "--type", "blocked",
 		"--event-id", eventID, "--inbox-root", filepath.Dir(a.Jobs), "--text", text)
 	if err := check(r, "lost close notice"); err != nil && !strings.Contains(r.Err, "duplicate event_id") {
 		a.warn("lost close notice not sent for job %s: %v", j.ID, err)
 	}
+	return nil
 }
 
 var errPaneSweepLedgerUnreadable = errors.New("pane sweep ownership ledger unreadable")

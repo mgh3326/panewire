@@ -694,8 +694,15 @@ open and names this job or none, the owner lane gets one `blocked` event,
 instructions to start a successor from the pushed branch with
 `--parent-job <job>`. It names the kept worktree or, for a job-owned checkout,
 the last working directory and patch path if cleanup removes it. A failed
-task read is reported in the notice. A failed shared job lookup suppresses it.
-The sweep sends it before recording `job.reaped` and reuses the id on retry.
+task read is reported in the notice. No notice goes out for a task that ended or
+names another job, or when the ledger or shared job record, read after it, shows
+a successor, a completion or another owner. If the ledger or the shared job
+cannot be read, or the shared job's owner fields are invalid, and no other fact
+rules the notice out, the sweep warns and leaves the job unreaped: this step
+releases no quota lease and removes no lane or worktree, and the next pass
+judges it again. The [checkout sweep](#checkout-sweep) still judges a job-owned
+checkout by its own rules. The sweep sends the notice before recording
+`job.reaped` and reuses the id on retry.
 
 ## Timing
 
