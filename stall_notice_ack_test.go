@@ -21,11 +21,16 @@ const stallAckLanes = `{"lanes":{"stalltest-design":{"machine":"host-a","pane":"
 
 func stallAckHub(t *testing.T) (*HubServer, *hubAgent, *bytes.Buffer) {
 	t.Helper()
+	return stallAckHubLanes(t, stallAckLanes)
+}
+
+func stallAckHubLanes(t *testing.T, lanes string) (*HubServer, *hubAgent, *bytes.Buffer) {
+	t.Helper()
 	logs := &bytes.Buffer{}
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	h, err := NewHubServer(HubServerConfig{
 		Tokens:             map[string]string{"operator": "op", "host-a": "node"},
-		ReportRelayPath:    r20LanesFile(t, stallAckLanes),
+		ReportRelayPath:    r20LanesFile(t, lanes),
 		DeliveryPolicyPath: "default",
 		InboxStorePath:     filepath.Join(t.TempDir(), "inbox.sqlite3"),
 		Now:                func() time.Time { return now },
@@ -257,6 +262,44 @@ func TestStallNoticeNewestOrderAckedFiledInfo(t *testing.T) {
 				t.Fatalf("relay result=%+v, want an inbox item", res)
 			}
 			stallAckAssert(t, h, agent, logs, tc.eventID, tc.wantType, tc.wantWake, tc.wantInfoLog, tc.wantWarn)
+		})
+	}
+}
+
+// A job id may differ from the lane that holds its orders: a job-id-addressed
+// order is stored under the agent label, and a registered lane is keyed by its
+// own row name bound to the job (hk 11995).
+func TestStallNoticeResolvesJobLane(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	registered := func(lane string) string {
+		return `{"lanes":{"stalltest-design":{"machine":"host-a","pane":"w1:design"},"stalltest-job":{"machine":"host-a","pane":"w1:worker"},"` + lane + `":{"machine":"host-a","pane":"w1:worker","job":"stalltest-job"}}}`
+	}
+	for _, tc := range []struct {
+		name      string
+		lanes     string
+		orderLane string
+		jobRecord bool
+		label     string
+	}{
+		{name: "routed agent label differs from job id", lanes: stallAckLanes, orderLane: "stalltest-label", jobRecord: true, label: "stalltest-label"},
+		{name: "registered spawn label differs from job id", lanes: registered("stalltest-label"), orderLane: "stalltest-label"},
+		{name: "registered takeover lane differs from job id", lanes: registered("stalltest-takeover"), orderLane: "stalltest-takeover", jobRecord: true, label: "stalltest-label"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, agent, logs := stallAckHubLanes(t, tc.lanes)
+			if tc.jobRecord {
+				h.mu.Lock()
+				h.jobs[stallAckJob] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: stallAckJob, AgentLabel: tc.label, Epoch: 1, OwnerLane: stallAckDesign}, Node: "host-a"}
+				h.mu.Unlock()
+			}
+			order := stallAckRow(t, h, tc.orderLane, "lane.event", "order", "ev-lane-diff")
+			stallAckAck(t, h, order, tc.orderLane, now.Add(time.Second))
+			logs.Reset()
+			res := h.relayLaneEvent(stallAckNotice(stallAckEvent, "blocked", stallAckText(stallAckJob)), agent)
+			if res.ID == 0 || res.PersistFailed || res.Machine != "inbox" {
+				t.Fatalf("relay result=%+v, want an inbox item", res)
+			}
+			stallAckAssert(t, h, agent, logs, stallAckEvent, "info", false, true, false)
 		})
 	}
 }

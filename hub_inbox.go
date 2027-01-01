@@ -245,7 +245,7 @@ func (h *HubServer) receiveInbox(kind string, event *hubJobEventPayload, sender 
 	// without a push and ended its turn, so it stays readable and wakes nobody.
 	if kind == "lane.event" && event.NotifyType == "blocked" && strings.HasPrefix(event.EventID, stallNoticeEventIDPrefix) {
 		if job, ok := stallNoticeJob(event.EventID, event.Text); ok {
-			acked, err := h.inbox.store.newestOrderAcked(job)
+			acked, err := h.inbox.store.newestOrderAcked(h.stallNoticeLane(job))
 			if err != nil {
 				h.logger.Warn("stall notice acknowledgement read failed", "job", job, "error", h.inbox.store.loggable("stall notice acknowledgement", err))
 			} else if acked {
@@ -486,6 +486,22 @@ func (h *HubServer) jobTaskID(ctx context.Context, jobID string) (string, *fleet
 		return strings.TrimSpace(task), app, nil
 	}
 	return "", app, nil
+}
+
+// stallNoticeLane is the lane that holds a job's orders. A lane row bound to
+// the job (by --job, a spawn label or a takeover) is keyed by its lane name;
+// otherwise the hub routes a job-id-addressed event to the job's agent label;
+// with neither, the job id is the lane name.
+func (h *HubServer) stallNoticeLane(job string) string {
+	if lane, _, count := laneRowForJob(loadReportRelayRoutes(h.reportRelayPath), job); count == 1 {
+		return lane
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if record := h.jobs[job]; record != nil && record.AgentLabel != "" {
+		return record.AgentLabel
+	}
+	return job
 }
 
 // stallNoticeJob extracts <job> from a stall notice whose text starts with
