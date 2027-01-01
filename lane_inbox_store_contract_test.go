@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1107,6 +1108,104 @@ func TestLaneInboxStoreContractVeryLongEventKeys(t *testing.T) {
 		if err != nil || !other.Fresh || other.ID == first.ID {
 			t.Fatalf("a long key sharing a prefix = %+v, %v", other, err)
 		}
+	})
+}
+
+// newestOrderAcked answers the same on every backend for a lane's newest order,
+// skipping info and stall notices and reading only the 50 newest rows.
+func TestLaneInboxStoreContractNewestOrderAcked(t *testing.T) {
+	forEachLaneInboxBackend(t, func(t *testing.T, open func() *laneInboxStore) {
+		s := open()
+		now := time.UnixMilli(1_700_000_000_000).UTC()
+		put := func(lane, kind, notifyType, eventID string, at time.Time) laneInboxItem {
+			t.Helper()
+			e := hubJobEventPayload{JobID: laneEventTransportID(lane, eventID), Epoch: 1, OwnerLane: lane, EventID: eventID, NotifyType: notifyType}
+			item, err := s.put("k-"+lane+"/"+kind+"/"+notifyType+"/"+eventID, lane, kind, "inbox", e, at, 0, 0)
+			if err != nil {
+				t.Fatalf("put %s %s %s: %v", lane, kind, eventID, err)
+			}
+			return item
+		}
+		ackRow := func(item laneInboxItem, lane string, at time.Time) {
+			t.Helper()
+			if n, err := s.ack(item.ID, lane, false, at); err != nil || n != 1 {
+				t.Fatalf("ack %s row %d: n=%d err=%v", lane, item.ID, n, err)
+			}
+		}
+		want := func(lane string, expected bool, label string) {
+			t.Helper()
+			got, err := s.newestOrderAcked(lane)
+			if err != nil || got != expected {
+				t.Fatalf("%s: newestOrderAcked(%q) = %v, %v; want %v", label, lane, got, err, expected)
+			}
+		}
+
+		want("lane-empty", false, "empty lane")
+		for _, typ := range []string{"order", "findings", "blocked", "decision"} {
+			lane := "lane-acked-" + typ
+			item := put(lane, "lane.event", typ, "ev-"+typ, now)
+			ackRow(item, lane, now.Add(time.Second))
+			want(lane, true, "acknowledged "+typ)
+		}
+
+		lane := "lane-older-unacked"
+		put(lane, "lane.event", "order", "ev-older-unacked", now)
+		newer := put(lane, "lane.event", "order", "ev-newer-acked", now.Add(time.Second))
+		ackRow(newer, lane, now.Add(2*time.Second))
+		want(lane, true, "older order not acknowledged")
+
+		lane = "lane-newer-unacked"
+		older := put(lane, "lane.event", "order", "ev-older-acked", now)
+		ackRow(older, lane, now.Add(time.Second))
+		put(lane, "lane.event", "findings", "ev-newer-unacked", now.Add(time.Second))
+		want(lane, false, "newest order not acknowledged")
+
+		lane = "lane-newer-info"
+		order := put(lane, "lane.event", "order", "ev-order", now)
+		ackRow(order, lane, now.Add(time.Second))
+		put(lane, "lane.event", "info", "ev-newer-info", now.Add(time.Second))
+		want(lane, true, "newer info not acknowledged")
+
+		lane = "lane-only-info"
+		info := put(lane, "lane.event", "info", "ev-only-info", now)
+		ackRow(info, lane, now.Add(time.Second))
+		want(lane, false, "only an info is acknowledged")
+
+		lane = "lane-stall-skip"
+		order = put(lane, "lane.event", "order", "ev-order", now)
+		ackRow(order, lane, now.Add(time.Second))
+		put(lane, "lane.event", "blocked", "stall:key", now.Add(time.Second))
+		put(lane, "lane.event", "info", "stall-info:key", now.Add(time.Second))
+		want(lane, true, "stall notices skipped")
+
+		lane = "lane-non-lane-event"
+		order = put(lane, "lane.event", "order", "ev-order", now)
+		ackRow(order, lane, now.Add(time.Second))
+		put(lane, "job.completed", "blocked", "ev-other-kind", now.Add(time.Second))
+		want(lane, true, "non-lane.event row skipped")
+
+		lane = "lane-only-other-kind"
+		other := put(lane, "job.completed", "blocked", "ev-other-kind", now)
+		ackRow(other, lane, now.Add(time.Second))
+		want(lane, false, "only a non-lane.event row")
+
+		lane = "lane-ack-before-delivery"
+		order = put(lane, "lane.event", "order", "ev-ack-before-delivery", now)
+		ackRow(order, lane, now.Add(time.Second))
+		if err := s.recordDelivery("k-"+lane+"/lane.event/order/ev-ack-before-delivery", "host-a", "w1:p1", now.Add(2*time.Second)); err != nil {
+			t.Fatalf("recordDelivery: %v", err)
+		}
+		want(lane, true, "acknowledgement older than delivery")
+
+		lane = "lane-window"
+		order = put(lane, "lane.event", "order", "ev-window-order", now)
+		ackRow(order, lane, now.Add(time.Second))
+		for i := range 49 {
+			put(lane, "lane.event", "info", "ev-window-info-"+strconv.Itoa(i), now.Add(time.Second))
+		}
+		want(lane, true, "order at the 50th newest row")
+		put(lane, "lane.event", "info", "ev-window-info-49", now.Add(time.Second))
+		want(lane, false, "order beyond the 50 newest rows")
 	})
 }
 

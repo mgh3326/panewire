@@ -88,6 +88,32 @@ func loadReportRelayRoutes(path string) map[string]reportRelayRoute {
 	return routes
 }
 
+// loadReportRelayRouteSnapshot returns parsed routes and their raw JSON
+// bindings from one read. Parsed sinks clear machine and pane; the raw map
+// keeps the configured binding for the stall-notice route check.
+func loadReportRelayRouteSnapshot(path string) (map[string]reportRelayRoute, map[string]reportRelayRoute) {
+	if path == "" {
+		return nil, nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) > lanesFileMaxBytes {
+		return nil, nil
+	}
+	routes, err := parseReportRelayRoutes(b)
+	if err != nil {
+		return nil, nil
+	}
+	var raw reportRelayRoutes
+	if json.Unmarshal(b, &raw) != nil {
+		return routes, nil
+	}
+	configured := raw.Routes
+	if raw.Lanes != nil {
+		configured = raw.Lanes
+	}
+	return routes, configured
+}
+
 // loadReportRelayRoutesResult is the shared R19 lanes loader. Read failures
 // remain an empty result, while malformed or oversized file contents are
 // reported so the operator HTTP projection can distinguish them.

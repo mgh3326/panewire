@@ -854,6 +854,39 @@ func (s *laneInboxStore) firstUnread(parent context.Context, lane string) (*lane
 	return &item, nil
 }
 
+// newestOrderAcked reports whether lane's newest order is acknowledged. It
+// reads the lane's 50 newest rows by id (descending) and takes the first one
+// that is a lane.event whose notify type is not info and whose event id starts
+// with neither stall: nor stall-info:. That row is the newest order; its
+// acknowledgement answers true, even when the ack predates the row's delivery.
+// No such row in the 50 means no.
+func (s *laneInboxStore) newestOrderAcked(lane string) (bool, error) {
+	ctx, done := s.op(s.life)
+	defer done()
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+laneInboxColumns+` FROM lane_inbox WHERE lane=? ORDER BY id DESC LIMIT 50`), lane)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		item, err := scanLaneInbox(rows)
+		if err != nil {
+			return false, err
+		}
+		if item.Kind != "lane.event" || item.Event.NotifyType == "info" {
+			continue
+		}
+		if strings.HasPrefix(item.Event.EventID, stallNoticeEventIDPrefix) || strings.HasPrefix(item.Event.EventID, "stall-info:") {
+			continue
+		}
+		return item.AckedAt > 0, nil
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
 // list returns up to 500 items, newest first, each with SurfacedAt filled. It
 // reads the items once and the surfaced summaries of their lanes once, however
 // many items the page holds (hk 6080): a correlated subquery per item read
