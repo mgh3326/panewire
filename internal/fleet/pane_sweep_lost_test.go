@@ -174,3 +174,82 @@ func TestPaneSweepLostCloseRetry(t *testing.T) {
 		t.Fatalf("notices %v warnings %s", got, f.warnings())
 	}
 }
+
+func TestPaneSweepLostCloseSharedSuccessor(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		successor bool
+	}{
+		{"confirmed handover then timeout", true},
+		{"unverified shared job", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := lostCloseFixture(t)
+			// Leave only the mark and settlement reads before the notice.
+			f.sweeper.settledFailures = map[string]bool{"j": true}
+			rec := f.store.records["j"]
+			rec["state"] = "lost"
+			if tc.successor {
+				rec["end_reason"] = "quota_stop handed_over_to=next"
+			}
+			gets := 0
+			f.a.JobStore = revokingJobStore{JobStore: f.store, onGet: func() error {
+				gets++
+				if gets > 2 {
+					return context.DeadlineExceeded
+				}
+				return nil
+			}}
+			j := mustLoadJob(t, f.a, "j")
+			f.sweeper.reapSweptPaneHeld(t.Context(), f.a, j, j, j.Task, paneSweepJobEnd(j, ""), jobSession{}, false, f.now)
+			if gets < 2 || f.reaped("j") == nil || len(f.ownerNotices()) != 0 {
+				t.Fatalf("gets %d reap %v notices %v", gets, f.reaped("j"), f.ownerNotices())
+			}
+			if tc.successor && (gets != 2 || sweepFinalLosses(t, f, "j") != 0) {
+				t.Fatalf("handover should settle the loss without another lookup: gets %d", gets)
+			}
+		})
+	}
+}
+
+func TestPaneSweepLostCloseRecoveredScreen(t *testing.T) {
+	f := lostCloseFixture(t)
+	// Stop the reap at settlement, after the close and its durable intent.
+	f.onPaneRead(func() { f.store.getErr = context.DeadlineExceeded })
+	f.at(0)
+	f.at(61)
+	if len(f.closed()) != 1 || f.reaped("j") != nil || len(f.ownerNotices()) != 0 {
+		t.Fatalf("closed %v reap %v notices %v", f.closed(), f.reaped("j"), f.ownerNotices())
+	}
+	f.store.getErr = nil
+	f.restart()
+	f.endedSweep(123, time.Hour)
+	got := f.ownerNotices()
+	if len(got) != 1 || !strings.Contains(emitArg(got[0], "--text"), PaneScreenDocKey("j")) {
+		t.Fatalf("recovered notice %v warnings %s", got, f.warnings())
+	}
+}
+
+func TestPaneSweepLostCloseJobCheckout(t *testing.T) {
+	f := newPaneSweepFixture(t)
+	g := newSweepGitFake(t)
+	f.withGit(g)
+	cwd := g.worktree(t, "j-checkout")
+	pane := f.job("j", "implementer", "42", map[string]any{"cwd": cwd})
+	f.tasks["42"] = "open"
+	putEventAt(t, f.a, "j", "job.lost", sweepQuotaStopPayload(pane), f.now)
+	f.at(0)
+	f.at(61)
+	got := f.ownerNotices()
+	patch := filepath.Join(f.a.Jobs, "j", AbandonedWorktreeFile)
+	if _, err := os.Stat(patch); err != nil {
+		t.Fatalf("checkout cleanup did not save the advertised patch: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("notices %v, warnings %s", got, f.warnings())
+	}
+	body := emitArg(got[0], "--text")
+	if strings.Contains(body, "worktree (kept)") || !strings.Contains(body, "last working directory: "+cwd) || !strings.Contains(body, patch) {
+		t.Fatalf("checkout notice %q", body)
+	}
+}
