@@ -320,7 +320,10 @@ func browserDarwinArgv(raw []byte) ([]string, error) {
 	return args, nil
 }
 
-const playwrightMCP = "@playwright/mcp"
+const (
+	playwrightMCP = "@playwright/mcp"
+	devtoolsMCP   = "chrome-devtools-mcp"
+)
 
 func browserTool(args []string) bool {
 	for _, arg := range args {
@@ -333,7 +336,7 @@ func browserTool(args []string) bool {
 
 func browserToolName(arg string) string {
 	// Accept package names, versioned packages and paths to their scripts.
-	for _, tool := range []string{playwrightMCP, "chrome-devtools-mcp", "puppeteer"} {
+	for _, tool := range []string{playwrightMCP, devtoolsMCP, "puppeteer"} {
 		left, right, found := strings.Cut(arg, tool)
 		if found && (left == "" || strings.HasSuffix(left, "/") || strings.HasSuffix(left, "=")) && (right == "" || strings.HasPrefix(right, "/") || strings.HasPrefix(right, "@") || strings.HasPrefix(right, ".")) {
 			return tool
@@ -342,32 +345,99 @@ func browserToolName(arg string) string {
 	return ""
 }
 
-// Only the command position can establish that a separate value is a
-// Playwright profile. A package elsewhere may be another script's data.
-func playwrightProfileArgs(name string, args []string) ([]string, bool) {
-	command := args
-	if name == "npm" && len(command) > 0 && command[0] == "exec" {
-		command = command[1:]
-	} else if name != "node" {
-		return args, false
-	}
-	// A wrapper's separator precedes the command. A later separator
-	// belongs to the script and must stay in its option list.
-	if len(command) > 0 && command[0] == "--" {
-		command = command[1:]
-	}
-	if len(command) == 0 || strings.HasPrefix(command[0], "-") {
-		return args, false
-	}
-	target := command[0]
-	if name == "npm" {
-		if target == playwrightMCP || strings.HasPrefix(target, playwrightMCP+"@") {
-			return command[1:], true
+// Stop at the first entry point. Unknown option arity, eval and command
+// strings cannot establish where the tool's own arguments begin.
+func nodeScript(args []string) []string {
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		arg := args[0]
+		args = args[1:]
+		if arg == "--" {
+			return args
 		}
-	} else if target == playwrightMCP+"/cli.js" || strings.HasSuffix(target, "/"+playwrightMCP+"/cli.js") {
-		return command[1:], true
+		option, _, inline := strings.Cut(arg, "=")
+		switch option {
+		case "--no-warnings", "--trace-warnings", "--enable-source-maps", "--no-deprecation",
+			"--preserve-symlinks", "--preserve-symlinks-main", "--expose-gc",
+			"--inspect", "--inspect-brk", "--inspect-wait":
+			// An optional inspector address attaches with '='.
+		case "-r", "--require", "--import", "--loader", "--experimental-loader",
+			"-C", "--conditions", "--inspect-port", "--title", "--max-old-space-size":
+			if !inline && len(args) > 0 {
+				args = args[1:]
+			}
+		default:
+			return nil
+		}
 	}
-	return args, false
+	return args
+}
+
+// npm accepts options on either side of exec (alias x). A package
+// supplied by --package only changes PATH and does not identify the CLI.
+func npmExecTarget(args []string) []string {
+	seenExec := false
+	for len(args) > 0 {
+		option, _, inline := strings.Cut(args[0], "=")
+		switch option {
+		case "--":
+			if !seenExec || args[0] != "--" {
+				return nil
+			}
+			return args[1:]
+		case "-y", "--yes", "--no", "--no-yes", "--silent", "--offline", "--prefer-offline", "--workspaces":
+		case "-w", "--workspace", "--prefix", "--cache", "--registry", "--loglevel":
+			if !inline {
+				if len(args) < 2 {
+					return nil
+				}
+				args = args[1:]
+			}
+		default:
+			if seenExec {
+				return args
+			}
+			if args[0] != "exec" && args[0] != "x" {
+				return nil
+			}
+			seenExec = true
+		}
+		args = args[1:]
+	}
+	return nil
+}
+
+// A tool name anywhere earns a row. Only a known CLI in command position
+// may supply a profile, including when the value is attached with '='.
+func browserToolOptions(name string, args []string) ([]string, bool) {
+	if name == "node" {
+		args = nodeScript(args)
+		if len(args) == 0 {
+			return nil, false
+		}
+		script := "/" + args[0]
+		switch {
+		case strings.HasSuffix(script, "/"+playwrightMCP+"/cli.js"):
+			return args[1:], true
+		case strings.HasSuffix(script, "/"+devtoolsMCP+"/build/src/index.js"),
+			strings.HasSuffix(script, "/"+devtoolsMCP+"/build/src/bin/chrome-devtools-mcp.js"):
+			return args[1:], false
+		case strings.HasSuffix(script, "/npm/bin/npm-cli.js"):
+			args = args[1:]
+		default:
+			return nil, false
+		}
+	}
+	command := npmExecTarget(args)
+	if len(command) == 0 {
+		return nil, false
+	}
+	for _, pkg := range []string{playwrightMCP, devtoolsMCP} {
+		version, versioned := strings.CutPrefix(command[0], pkg+"@")
+		if command[0] == pkg || versioned && version != "" && !strings.ContainsAny(version, "/:@") {
+			return command[1:], pkg == playwrightMCP
+		}
+	}
+	return nil, false
 }
 
 func browserProfile(name string, args []string) string {
@@ -378,7 +448,11 @@ func browserProfile(name string, args []string) string {
 	if len(args) == 0 {
 		return ""
 	}
-	args, playwright := playwrightProfileArgs(name, args[1:])
+	args = args[1:]
+	separate := name == "firefox"
+	if name == "node" || name == "npm" {
+		args, separate = browserToolOptions(name, args)
+	}
 	for i, arg := range args {
 		if arg == "--" {
 			break
@@ -392,7 +466,7 @@ func browserProfile(name string, args []string) string {
 		// Chromium treats a bare switch as empty. The next token may
 		// be a private positional URL. Only consume separate values for
 		// a command that declares this form before the switch.
-		if name != "firefox" && !playwright {
+		if !separate {
 			return ""
 		}
 		if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
