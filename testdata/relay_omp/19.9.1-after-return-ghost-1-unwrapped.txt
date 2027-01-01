@@ -1,0 +1,13 @@
+
+                                            ████████████
+                                               ██  ██       ▄▀▀▄ █▀▄▀▄ █▀▀▄
+                                               ██  ██       ▀▄▄▀ █ █ █ █▄▄▀
+                                               ▒▒  ██                  █
+                                                   ██       v19.9.1
+
+                         Tip: Say `workflowz` in your message to drive the task with parallel
+                                     subagents in eval — watch it glow as you type
+
+
+ π > ◒ stub > 🗑 <PATH> ▶─────8%───────────────────────────────────╎─────┃───────128K─
+╰─ [r12359a2] open the pull request

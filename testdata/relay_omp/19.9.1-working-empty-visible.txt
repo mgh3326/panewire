@@ -1,0 +1,19 @@
+
+                                            ████████████
+                                               ██  ██       ▄▀▀▄ █▀▄▀▄ █▀▀▄
+                                               ██  ██       ▀▄▄▀ █ █ █ █▄▄▀
+                                               ▒▒  ██                  █
+                                                   ██       v19.9.1
+
+                        Tip: Did you know? Each kitty/tmux/cmux/zellij/wezterm split keeps its
+                                     own session — `omp -c` resumes the right one
+
+
+ [r12359h1] hold this turn open
+
+
+ ok.
+
+  ⎋ Working…
+ ⠸ 2s > ◒ stub > 🗑 <PATH> ▶────8%─────────────────────────────────╎─────┃───────128K─
+╰─

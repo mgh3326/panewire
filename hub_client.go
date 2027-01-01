@@ -25,6 +25,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/mgh3326/panewire/internal/ctxwait"
 	"github.com/mgh3326/panewire/internal/fleet"
 	"github.com/mgh3326/panewire/internal/jobowner"
 	"github.com/mgh3326/panewire/internal/quotastop"
@@ -1058,6 +1059,10 @@ func relayInjectForHarnessGuarded(ctx context.Context, pane, harness, text strin
 			return relayInjectResult{Outcome: relayInjectMaybeInPane, Harness: harness, Evidence: "presend:" + state}
 		}
 	}
+	if known && adapter.turnRunning != nil && len(members) > 1 && adapter.turnRunning(presend.visible) {
+		// hk 12359: nothing is typed; the caller sends the rows one by one.
+		return relayInjectResult{Outcome: relayInjectMaybeInPane, Harness: harness, Evidence: relayBatchRowByRowEvidence}
+	}
 	if known && adapter.paneTransport {
 		// cmd presses return right after the text, so a draft already in the
 		// composer would be submitted with the relay text appended to it. Type
@@ -1148,6 +1153,10 @@ func relayInjectForHarnessGuarded(ctx context.Context, pane, harness, text strin
 		}
 	}
 }
+
+// relayBatchRowByRowEvidence is the verdict on a batch that was not typed
+// because the pane would show only its first nonce.
+const relayBatchRowByRowEvidence = "presend:batch_row_by_row"
 
 type relaySessionKey struct{}
 
@@ -1308,12 +1317,11 @@ func relayComposer(harness, screen string) (string, bool) {
 		}
 		// The composer is the glyph row and its wrap continuations below it. The
 		// hint is a placeholder only when it is the whole of an empty composer:
-		// the glyph row holds exactly the glyph and the hint, and nothing is
+		// the glyph row holds exactly the glyph and a hint, and nothing is
 		// below it. A draft that starts with or contains the same text is
 		// composer text and is read whole (mergewake 734).
 		first, rest := lines[row], lines[row+1:]
-		if adapter.composerHint != "" && strings.TrimSpace(strings.Join(rest, "")) == "" &&
-			compactWhitespace(first) == compactWhitespace(adapter.composerGlyph+adapter.composerHint) {
+		if strings.TrimSpace(strings.Join(rest, "")) == "" && adapter.emptyComposerRow(first) {
 			return "", true
 		}
 		text := strings.Join(append([]string{first}, rest...), "\n")
@@ -1436,6 +1444,50 @@ func relayComposerStillDrawing(harness, screen, text, before string) bool {
 	}
 	prior, ok := relayComposer(harness, before)
 	return ok && content == prior
+}
+
+// relayLateDrawWindow bounds the re-reads of one send into a harness that draws
+// late (relayHarnessAdapter.drawsLate), before and after its return together.
+var relayLateDrawWindow = 2 * time.Second
+
+// relayAwaitDraw re-reads pane while drawing says reads can still be from
+// before the send or the return took effect, until deadline. The reads type and
+// press nothing; a failed read keeps the one before it.
+func relayAwaitDraw(ctx context.Context, pane, harness string, deadline time.Time, reads relayPaneReads, drawing func(relayPaneReads) bool) relayPaneReads {
+	for drawing(reads) && time.Now().Before(deadline) {
+		if ctxwait.Sleep(ctx, 100*time.Millisecond) != nil {
+			break
+		}
+		if next := relayReadPane(ctx, pane, harness).withPresend(reads); next.visibleOK {
+			reads = next
+		}
+	}
+	return reads
+}
+
+// relayProvenInReads reports whether reads prove every nonce of text, or show
+// it queued: nothing is left to wait for.
+func relayProvenInReads(harness string, reads relayPaneReads, text string, presendQueued bool) bool {
+	result, _, proven := relayClassifyReads(harness, reads, text, true, presendQueued)
+	return result == "queued" || (result == "marker_observed" && len(proven) == len(relayNoncesIn(text)))
+}
+
+// relaySendStillDrawing reports whether reads, taken right after a send, can
+// show it part way: not every nonce is proven, and the composer is unlocated,
+// already empty, a head of text, or text with more after it. The last is omp's
+// dim word completion ("finding" drawn "findings", hk 12359). A composer that
+// holds exactly text is not waited on, and one holding anything else, such as a
+// draft ahead of text, is judged at once.
+func relaySendStillDrawing(harness string, reads relayPaneReads, text string, presendQueued bool) bool {
+	if relayProvenInReads(harness, reads, text, presendQueued) {
+		return false
+	}
+	content, ok := relayComposer(harness, reads.visible)
+	if !ok {
+		return true
+	}
+	want := compactWhitespace(text)
+	return content != want && (strings.HasPrefix(want, content) || strings.HasPrefix(content, want))
 }
 
 // relayVerifyVisibleLines / relayVerifyUnwrappedLines are the two read
@@ -1867,6 +1919,18 @@ func relayVerifyOutcome(ctx context.Context, pane, harness, text, before, prefix
 		return relayInjectResult{Outcome: relayInjectMaybeInPane, Harness: harness, Evidence: prefix + evidence}
 	}
 	result, rule, proven := relayClassifyReads(harness, reads, text, true, presendQueued)
+	// hk 12359: a send just made may not be drawn yet. Wait for it before the
+	// composer earns or is refused a return.
+	seenInComposer := false
+	var drawDeadline time.Time
+	if result == "composer_residue" && !returnSpent && prefix == "" && relayDrawsLate(harness) {
+		seenInComposer = true
+		drawDeadline = time.Now().Add(relayLateDrawWindow)
+		reads = relayAwaitDraw(ctx, pane, harness, drawDeadline, reads, func(next relayPaneReads) bool {
+			return relaySendStillDrawing(harness, next, text, presendQueued)
+		})
+		result, rule, proven = relayClassifyReads(harness, reads, text, true, presendQueued)
+	}
 	if result == "composer_residue" && returnSpent {
 		return relayUnproven(harness, reads, prefix)
 	}
@@ -1890,6 +1954,14 @@ func relayVerifyOutcome(ctx context.Context, pane, harness, text, before, prefix
 		// excludes it too.
 		presendQueued = presendQueued || !reads.visibleOK || relayQueuedBanner(harness, reads.visible)
 		reads = relayReadPane(ctx, pane, harness).withPresend(reads)
+		if relayDrawsLate(harness) {
+			if drawDeadline.IsZero() {
+				drawDeadline = time.Now().Add(relayLateDrawWindow)
+			}
+			reads = relayAwaitDraw(ctx, pane, harness, drawDeadline, reads, func(next relayPaneReads) bool {
+				return !relayProvenInReads(harness, next, text, presendQueued)
+			})
+		}
 		prefix += "after_return:"
 		result, rule, proven = relayClassifyReads(harness, reads, text, true, presendQueued)
 	}
@@ -1907,7 +1979,13 @@ func relayVerifyOutcome(ctx context.Context, pane, harness, text, before, prefix
 	if accountPromptShown(harness, reads.visible) {
 		return maybe("account_prompt")
 	}
-	return relayUnproven(harness, reads, prefix)
+	unproven := relayUnproven(harness, reads, prefix)
+	if seenInComposer && unproven.Evidence == "unproven:composer_empty" {
+		// The text was in the composer and left it with no echo. It is not the
+		// empty composer of a send that never arrived, which is retried.
+		unproven.Evidence = "unproven:composer_cleared"
+	}
+	return unproven
 }
 
 // relayInjectVerifySubmission is relayInjectVerify with no pre-paste read,

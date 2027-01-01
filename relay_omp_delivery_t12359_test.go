@@ -1,0 +1,325 @@
+package panewire
+
+// hk 12359: deliveries into omp 19.9.1 panes judged uncertain although the
+// text arrived. Every screen is a 19.9.1 capture (testdata/relay_omp); a test
+// that needs a screen no capture shows edits one and says so.
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	// The text of the after-return-* frames.
+	omp1991Redraw = "[r12359a1] reply once you have checked the finding"
+	// The text of the after-return-ghost-* frames. omp completes its last
+	// word in dim ghost text, drawn "open the pull request".
+	omp1991Ghost = "[r12359a2] open the pull requ"
+	// The text of the typed-unsent-ghost frame, drawn "... the findings".
+	omp1991Unsent = "[r12359g1] reply once you have checked the finding"
+)
+
+// omp1991 is one captured 19.9.1 screen as its two reads.
+func omp1991(t *testing.T, name string) (visible, unwrapped string) {
+	t.Helper()
+	return ompFixture(t, "19.9.1-"+name+"-visible.txt"), ompFixture(t, "19.9.1-"+name+"-unwrapped.txt")
+}
+
+// omp1991Relay relays text into a fake omp pane whose reads walk the named
+// captures; the first is the read before the send and the last repeats.
+func omp1991Relay(t *testing.T, text string, names ...string) (relayInjectResult, []string) {
+	t.Helper()
+	var visible, unwrapped []string
+	for _, name := range names {
+		v, u := omp1991(t, name)
+		visible, unwrapped = append(visible, v), append(unwrapped, u)
+	}
+	_, calls := task683FakeHerdr(t, "omp", visible, unwrapped)
+	return defaultHubRelayInjectVerdict(context.Background(), "w1:p1", text, nil), calls()
+}
+
+func omp1991NoObserveWindow(t *testing.T) {
+	t.Helper()
+	previous := relayObserveWindow
+	relayObserveWindow = 0
+	t.Cleanup(func() { relayObserveWindow = previous })
+}
+
+// Evidence after_return:composer_divider: omp still draws the submitted text
+// when the read after the one return is taken.
+func TestOmpRedrawAfterReturnIsReread_12359(t *testing.T) {
+	result, calls := omp1991Relay(t, omp1991Redraw, "idle-empty", "after-return-1", "after-return-1", "after-return-3")
+	if result.Outcome != relayInjectDelivered || result.Evidence != "after_return:visible+recent-unwrapped:nonce_echo" {
+		t.Fatalf("result=%+v, want delivered on the echo after the redraw", result)
+	}
+	if task683Count(calls, "prompt") != 1 || task683Count(calls, "send-keys") != 1 {
+		t.Fatalf("herdr calls = %q, want one prompt and one return", calls)
+	}
+}
+
+// Evidence return_withheld:composer_foreign: the composer is read before omp
+// took herdr's Enter, and holds the text plus omp's word completion.
+func TestOmpGhostCompletionBeforeSubmitIsReread_12359(t *testing.T) {
+	result, calls := omp1991Relay(t, omp1991Ghost, "idle-empty", "after-return-ghost-1", "after-return-ghost-3")
+	if result.Outcome != relayInjectDelivered || result.Evidence != "visible+recent-unwrapped:nonce_echo" {
+		t.Fatalf("result=%+v, want delivered on the echo once omp drew the submit", result)
+	}
+	if task683Count(calls, "prompt") != 1 || task683Count(calls, "send-keys") != 0 {
+		t.Fatalf("herdr calls = %q, want one prompt and no return", calls)
+	}
+}
+
+// Typed text that was never sent stays in the composer with its completion:
+// the return is not pressed on it.
+func TestOmpUnsentTextWithCompletionStaysWithheld_12359(t *testing.T) {
+	result, calls := omp1991Relay(t, omp1991Unsent, "idle-empty", "typed-unsent-ghost")
+	if result.Outcome != relayInjectMaybeInPane || result.Evidence != "return_withheld:composer_foreign" {
+		t.Fatalf("result=%+v, want the return withheld", result)
+	}
+	if task683Count(calls, "prompt") != 1 || task683Count(calls, "send-keys") != 0 {
+		t.Fatalf("herdr calls = %q, want one prompt and no return", calls)
+	}
+}
+
+// Typed text that was never sent and has no completion gets the one return and,
+// still sitting there, stays uncertain.
+func TestOmpUnsentTextStaysUncertain_12359(t *testing.T) {
+	result, calls := omp1991Relay(t, "[r12359s1] composer probe", "idle-empty", "typed-unsent")
+	if result.Outcome != relayInjectMaybeInPane || result.Evidence != "after_return:composer_divider" {
+		t.Fatalf("result=%+v, want uncertain on the composer after the return", result)
+	}
+	if task683Count(calls, "prompt") != 1 || task683Count(calls, "send-keys") != 1 {
+		t.Fatalf("herdr calls = %q, want one prompt and one return", calls)
+	}
+}
+
+// A draft in the composer that is not the relay's text is never typed over.
+func TestOmpForeignDraftStaysUntouched_12359(t *testing.T) {
+	result, calls := omp1991Relay(t, "[r12359z9] another row", "typed-unsent")
+	if result.Outcome != relayInjectMaybeInPane || result.Evidence != "presend:composer_pending" {
+		t.Fatalf("result=%+v, want presend:composer_pending", result)
+	}
+	if task683Count(calls, "prompt") != 0 || task683Count(calls, "send-keys") != 0 {
+		t.Fatalf("herdr calls = %q, want nothing typed or pressed", calls)
+	}
+}
+
+// A draft typed ahead of the relay's text is not a drawing delay: the return
+// is withheld. The frame is edited to add the draft.
+func TestOmpDraftAheadOfTextIsNeverSubmitted_12359(t *testing.T) {
+	idle, idleUnwrapped := omp1991(t, "idle-empty")
+	ghost, ghostUnwrapped := omp1991(t, "after-return-ghost-1")
+	mixed := strings.Replace(ghost, ompComposerGlyph+" [", ompComposerGlyph+" keep this [", 1)
+	_, calls := task683FakeHerdr(t, "omp", []string{idle, mixed}, []string{idleUnwrapped, ghostUnwrapped})
+	result := defaultHubRelayInjectVerdict(context.Background(), "w1:p1", omp1991Ghost, nil)
+	if result.Outcome != relayInjectMaybeInPane || result.Evidence != "return_withheld:composer_foreign" {
+		t.Fatalf("result=%+v, want the return withheld", result)
+	}
+	if got := calls(); task683Count(got, "send-keys") != 0 || task683Count(got, "read") != 4 {
+		t.Fatalf("herdr calls = %q, want no return and no re-read", got)
+	}
+}
+
+// An echo without the nonce is no proof. The nonce is cut from the capture.
+func TestOmpEchoWithoutNonceStaysUncertain_12359(t *testing.T) {
+	omp1991NoObserveWindow(t)
+	idle, idleUnwrapped := omp1991(t, "idle-empty")
+	echo, echoUnwrapped := omp1991(t, "after-return-3")
+	_, calls := task683FakeHerdr(t, "omp",
+		[]string{idle, strings.ReplaceAll(echo, "[r12359a1] ", "")},
+		[]string{idleUnwrapped, strings.ReplaceAll(echoUnwrapped, "[r12359a1] ", "")})
+	result := defaultHubRelayInjectVerdict(context.Background(), "w1:p1", omp1991Redraw, nil)
+	if result.Outcome != relayInjectMaybeInPane || len(result.Proven) != 0 || result.Evidence != "unproven:composer_empty" {
+		t.Fatalf("result=%+v, want unproven", result)
+	}
+	if got := calls(); task683Count(got, "send-keys") != 0 {
+		t.Fatalf("herdr calls = %q, want no return", got)
+	}
+}
+
+// Text seen in the composer that leaves it with no echo may have gone
+// somewhere the screen does not show: it is not typed a second time.
+func TestOmpTextGoneWithoutEchoIsNotRetyped_12359(t *testing.T) {
+	omp1991NoObserveWindow(t)
+	result, calls := omp1991Relay(t, omp1991Ghost, "idle-empty", "after-return-ghost-1", "idle-empty")
+	if result.Outcome != relayInjectMaybeInPane || result.Evidence != "unproven:composer_cleared" {
+		t.Fatalf("result=%+v, want unproven:composer_cleared", result)
+	}
+	if relayRetriesOnce(result) {
+		t.Fatal("text seen in the composer must not be typed again")
+	}
+	if task683Count(calls, "send-keys") != 0 {
+		t.Fatalf("herdr calls = %q, want no return", calls)
+	}
+}
+
+func TestOmp1991SubmittedEchoesAreProof_12359(t *testing.T) {
+	for name, nonces := range map[string][]string{
+		"submitted":               {"[r12359a1]"},
+		"long-submitted":          {"[r12359l1]"},
+		"batch-submitted":         {"[r12359b1]", "[r12359b2]"},
+		"working-steering-second": {"[r12359b1]", "[r12359b2]"},
+		"after-return-long-3":     {"[r12359l1]"},
+		"after-return-ghost-3":    {"[r12359a2]"},
+		"working-steering-first":  {"[r12359b1]"},
+		"working-steering-batch":  {"[r12359b1]"},
+		"after-return-3":          {"[r12359a1]"},
+		"typed-unsent":            nil,
+		"typed-unsent-ghost":      nil,
+		"long-typed-unsent":       nil,
+		"wrapped-typed-unsent":    nil,
+		"after-return-1":          nil,
+		"after-return-long-1":     nil,
+	} {
+		visible, unwrapped := omp1991(t, name)
+		// The text names every nonce the capture typed, so a composer that
+		// still holds one reads as residue and a batch is judged per member.
+		text := strings.Join([]string{"[r12359a1]", "[r12359a2]", "[r12359b1]", "[r12359b2]", "[r12359g1]", "[r12359l1]", "[r12359n1]", "[r12359s1]"}, " ")
+		_, _, proven := relayClassifyReads("omp", ompReads(visible, unwrapped), text, true, false)
+		// A later capture keeps earlier echoes on screen; ask only for the
+		// nonces of this screen's own send.
+		for _, nonce := range nonces {
+			if !slices.Contains(proven, nonce) {
+				t.Errorf("%s: proven %v, want %s", name, proven, nonce)
+			}
+		}
+		if nonces == nil && len(proven) != 0 {
+			t.Errorf("%s: proven %v, want none: nothing was sent", name, proven)
+		}
+		if len(nonces) == 1 && len(proven) != 1 && strings.HasPrefix(name, "working-steering") {
+			t.Errorf("%s: proven %v, want only %v", name, proven, nonces)
+		}
+	}
+}
+
+// Every empty 19.9.1 composer reads empty, with each hint and with none.
+func TestOmp1991EmptyComposerHintsReadEmpty_12359(t *testing.T) {
+	for _, name := range []string{
+		"idle-empty",              // ⇧⇥ to change thinking effort
+		"idle-agents-hint-one",    // ←← to see 1 running agent
+		"idle-agents-hint-two",    // ←← to see 2 running agents
+		"working-agents-hint-one", // the same while the turn waits
+		"after-return-3",          // no hint
+		"working-empty",
+		"ask-open",
+	} {
+		visible, _ := omp1991(t, name)
+		if got := relayComposerState("omp", visible); got != "composer_empty" {
+			t.Errorf("%s: state = %q, want composer_empty", name, got)
+		}
+	}
+	agents, _ := omp1991(t, "idle-agents-hint-one")
+	draft := strings.Replace(agents, "running agent", "running agent, keep this", 1)
+	if got := relayComposerState("omp", draft); got != "composer_pending" {
+		t.Fatalf("a draft containing the hint reads %q, want composer_pending", got)
+	}
+}
+
+// t12359Batch relays two rows as one release into a fake omp pane. herdr says
+// idle throughout. before is the screen ahead of any send, batch the screen
+// after a batch is typed, and singles the screens after the first and second
+// row typed on its own. The captures' b1 and b2 nonces become the rows' own.
+func t12359Batch(t *testing.T, before, batch string, singles []string, edit func(string) string) (typed, kinds []string, reasons []string) {
+	t.Helper()
+	rig := t3276Start(t)
+	var rows []relayHeld
+	for index, id := range []string{"ev-12359-a", "ev-12359-b"} {
+		directive := rig.send(id, "report", "[worker] progress "+string(rune('a'+index)))
+		rows = append(rows, relayHeld{Pane: directive.Pane, Lane: directive.Lane, EventID: directive.EventID, JobID: directive.JobID, Text: directive.Text, HeldSince: time.Now(), RecvSeq: int64(index)})
+	}
+	nonces := strings.NewReplacer("[r12359b1]", relayNonce(rows[0]), "[r12359b2]", relayNonce(rows[1]))
+	dir := t.TempDir()
+	write := func(stage, name string) {
+		visible, unwrapped := omp1991(t, name)
+		for key, screen := range map[string]string{"visible": visible, "recent-unwrapped": unwrapped} {
+			screen = nonces.Replace(screen)
+			if edit != nil && stage != "before" {
+				screen = edit(screen)
+			}
+			if err := os.WriteFile(filepath.Join(dir, stage+"."+key), []byte(screen), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	write("before", before)
+	write("batch", batch)
+	for index, name := range singles {
+		write("single"+string(rune('1'+index)), name)
+	}
+	installFakeHerdr(t, dir, `#!/bin/sh
+d=`+shellQuote(dir)+`
+case "$1 $2" in
+"agent get") echo '{"result":{"agent":{"agent":"omp","agent_status":"idle","pane_id":"w1:pW"}}}' ;;
+"agent read")
+  src=visible; prev=
+  for a in "$@"; do [ "$prev" = "--source" ] && src=$a; prev=$a; done
+  cat "$d/$(cat "$d/stage" 2>/dev/null || echo before).$src" ;;
+"agent prompt")
+  printf '%s\n' "$4" >> "$d/typed"
+  case "$4" in
+    "[batch "*) echo batch > "$d/stage" ;;
+    *) n=$(( $(cat "$d/singles" 2>/dev/null || echo 0) + 1 )); echo $n > "$d/singles"; echo "single$n" > "$d/stage" ;;
+  esac ;;
+esac
+`)
+	rig.node.relayBusyManager().deliver(t.Context(), rows, false)
+	body, err := os.ReadFile(filepath.Join(dir, "typed"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	typed = strings.Split(strings.TrimSuffix(string(body), "\n"), "\n")
+	for {
+		select {
+		case event := <-rig.events:
+			kinds = append(kinds, event.Kind)
+			if event.Kind == "relay.unconfirmed" {
+				reasons = append(reasons, string(event.Payload))
+			}
+		default:
+			return typed, kinds, reasons
+		}
+	}
+}
+
+// Evidence nonce_missing: a batch sent into a running turn is drawn as one cut
+// line, so only its first nonce is on screen. It is sent row by row instead,
+// and each row's own line carries its nonce.
+func TestOmpBatchIntoRunningTurnProvesEveryRow_12359(t *testing.T) {
+	typed, kinds, reasons := t12359Batch(t, "working-empty", "working-steering-batch", []string{"working-steering-first", "working-steering-second"}, nil)
+	if got := t3276Count(kinds, "relay.delivered"); got != 2 || len(reasons) != 0 {
+		t.Fatalf("delivered=%d unconfirmed=%v, want both rows delivered", got, reasons)
+	}
+	if len(typed) != 2 || strings.HasPrefix(typed[0], "[batch") || strings.HasPrefix(typed[1], "[batch") {
+		t.Fatalf("typed = %q, want each row on its own", typed)
+	}
+}
+
+// A batch whose echo lacks one member's nonce stays uncertain for that member,
+// and an idle pane keeps the batch. The second nonce is cut from the capture.
+func TestOmpBatchEchoLackingANonceStaysUncertain_12359(t *testing.T) {
+	var second string
+	typed, kinds, reasons := t12359Batch(t, "idle-empty", "batch-submitted", nil, func(screen string) string {
+		lines := strings.Split(screen, "\n")
+		for i, line := range lines {
+			if start := strings.Index(line, " 2) [r"); start >= 0 {
+				end := start + strings.Index(line[start:], "]") + 1
+				second, lines[i] = line[start+len(" 2) "):end], line[:start]+" 2) "+line[end:]
+			}
+		}
+		return strings.Join(lines, "\n")
+	})
+	if second == "" {
+		t.Fatal("the capture edit found no second nonce")
+	}
+	if len(typed) != 1 || !strings.HasPrefix(typed[0], "[batch 2") {
+		t.Fatalf("typed = %q, want one batch", typed)
+	}
+	if t3276Count(kinds, "relay.delivered") != 1 || len(reasons) != 1 || !strings.Contains(reasons[0], "nonce_missing") {
+		t.Fatalf("kinds=%v unconfirmed=%v, want one delivered and one nonce_missing", kinds, reasons)
+	}
+}

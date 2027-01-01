@@ -1,0 +1,32 @@
+
+                                            ████████████
+                                               ██  ██       ▄▀▀▄ █▀▄▀▄ █▀▀▄
+                                               ██  ██       ▀▄▄▀ █ █ █ █▄▄▀
+                                               ▒▒  ██                  █
+                                                   ██       v19.9.1
+
+                         Tip: Press Alt+P (or /switch) to switch provider, and Ctrl+P to cycle
+                                            role models smol -> slow -> etc
+
+
+ [r12359t1] start a helper
+
+
+╭─── ⇶ Task 2 agents ─────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ probe                                                                                                               │
+├─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ ⟳ waiter SLOWTASK wait                                                                                              │
+│ ⟳ second SLOWTASK wait too                                                                                          │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ ok.
+
+ Stopped waiting · 2 background jobs still running (/jobs)
+
+ Subagents · 2 running                                                                                           Alt+A
+  ├─ ⟳ waiter SLOWTASK wait
+  └─ ⟳ second SLOWTASK wait too
+
+                                                                                                                     ok
+ π > ◒ stub > 🗑 <PATH> ▶────8%──────────────────────────────╎─────┃──────128K─◀ 👥 2
+╰─                                                                                           ←← to see 2 running agents

@@ -204,8 +204,21 @@ transcript. Presend refuses to type into any composer that is not empty
 (`presend:composer_pending`, `presend:composer_unlocated`). After a send, only
 an unproven verdict with an empty composer (`unproven:composer_empty`) is
 retried once; any other unproven omp verdict may already hold the message, and
-is not retyped. A directive is held while the omp pane is working, since no
-capture shows a message typed into a working omp pane.
+is not retyped. A directive is held while the omp pane is working: a message
+typed then waits in omp's queue, which draws it as one cut line.
+
+Three omp 19.9.1 behaviours have their own rules (hk 12359):
+
+- While background agents run, the placeholder is `←← to see N running
+  agent(s)`. It reads as an empty composer under the same rule.
+- For a moment after a send or a return, omp still draws the old screen,
+  sometimes with a dim word completion after the text. The relay re-reads for
+  at most 2 s, typing and pressing nothing, before it judges the composer. A
+  composer holding anything but the text, or the text with more after it, is
+  judged at once. Text that was seen in the composer and left it with no echo
+  is `unproven:composer_cleared`, which is not retyped.
+- A batch is not typed into a screen that shows a running turn, because its one
+  cut line would show only the first nonce. Its rows are typed one by one.
 
 cmd uses the same proof, and its transport is different: herdr answers
 `agent get` and `agent read` for a cmd pane but refuses `agent prompt` and

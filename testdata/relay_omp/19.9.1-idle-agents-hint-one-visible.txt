@@ -1,0 +1,30 @@
+
+                                            ████████████
+                                               ██  ██       ▄▀▀▄ █▀▄▀▄ █▀▀▄
+                                               ██  ██       ▀▄▄▀ █ █ █ █▄▄▀
+                                               ▒▒  ██                  █
+                                                   ██       v19.9.1
+
+                        Tip: `/shake` rips heavy tool results out of context to reclaim tokens
+                              without a full /compact — `/shake images` drops just images
+
+
+ [r12359t1] start a helper
+
+
+╭─── ⇶ Task 1 agent ──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ probe                                                                                                               │
+├─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ ⟳ waiter SLOWTASK wait                                                                                              │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ ok.
+
+ Stopped waiting · 1 background job still running (/jobs)
+
+ Subagents · 1 running                                                                                           Alt+A
+  └─ ⟳ waiter SLOWTASK wait
+
+                                                                                                                     ok
+ π > ◒ stub > 🗑 <PATH> ▶────8%──────────────────────────────╎─────┃──────128K─◀ 👥 1
+╰─                                                                                            ←← to see 1 running agent

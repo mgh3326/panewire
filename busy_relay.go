@@ -1409,6 +1409,15 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 		sends := manager.client.beginPaneSend(parent, group[0].Pane, nil)
 		result := manager.inject(ctx, group, text)
 		cancel()
+		if result.Evidence == relayBatchRowByRowEvidence {
+			// hk 12359: nothing was typed. A row typed on its own shows its own
+			// nonce at the head of its line.
+			manager.client.endPaneSends(parent, group[0].Pane, sends)
+			for _, item := range group {
+				manager.deliver(parent, []relayHeld{item}, expired)
+			}
+			continue
+		}
 		immediate := relayGroupImmediate(group)
 		previousUncertain, earlierMaySent := false, false
 		if immediate && staleScreen == "" && relayRetriesOnce(result) {

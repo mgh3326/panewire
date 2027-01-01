@@ -24,3 +24,28 @@ to `[r5413l1]` before testing.
 
 Read the composer as the last non-blank row. The relay's transcript is the rows
 above it, so a typed row never reads as an echo.
+
+## omp 19.9.1 (hk 12359)
+
+Captured from the same kind of private herdr server running omp 19.9.1. That
+version does not submit without a model (`Error: No model selected.`, and the
+text stays in the composer), so a stub OpenAI-compatible endpoint on localhost
+stood in for one. Next-message predictions were off, and herdr's omp
+integration was installed in the private HOME. Each name below is a pair,
+`19.9.1-<name>-visible.txt` and `19.9.1-<name>-unwrapped.txt`.
+
+| Name | What it shows |
+|---|---|
+| `idle-empty` | idle, empty composer with the `⇧⇥ to change thinking effort` hint |
+| `idle-agents-hint-one`, `idle-agents-hint-two` | idle, empty composer with the `←← to see N running agent(s)` hint |
+| `working-agents-hint-one` | the agents hint while the turn still runs |
+| `typed-unsent`, `long-typed-unsent`, `wrapped-typed-unsent` | text typed with no Enter |
+| `typed-unsent-ghost` | typed, unsent, with the dim word completion after the cursor (`finding` drawn `findings`) |
+| `after-return-1`, `after-return-long-1` | right after `agent prompt` returned: the text is still drawn in the composer |
+| `after-return-3`, `after-return-long-3` | a moment later: echoed above an empty composer |
+| `after-return-ghost-1`, `after-return-ghost-3` | the same two moments when the text had a word completion (`requ` drawn `request`) |
+| `submitted`, `long-submitted`, `batch-submitted` | submitted to an idle pane: one message, a long one, a batch of two |
+| `working-empty` | a turn running (spinner and elapsed time in the status row), composer empty |
+| `working-steering-batch` | a batch of two sent into the turn: one cut line, so only the first member's nonce is on screen |
+| `working-steering-first`, `working-steering-second` | the same two rows sent one by one: a line each, every nonce on screen |
+| `ask-open` | an ask dialog open; the composer row is a bare `╰─` |
