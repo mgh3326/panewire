@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -261,8 +262,10 @@ type paneSweepEnd struct {
 	endRecorded bool
 	// A silent close (pane_sweep_silent.go): the activity it was judged on,
 	// the kind of the newest event then, and where the screen was saved.
-	silentActivity       time.Time
-	silentKind, screenAt string
+	silentActivity time.Time
+	silentKind     string
+	// Evidence for the notice must survive the sweep's own final job.lost.
+	screenAt, lossReason string
 	// endAt is when the end took effect, as the pass dates it for an ordinary
 	// close; leftoverShell marks the close of a bare shell the job's agent left
 	// (pane_sweep_leftover_shell.go).
@@ -295,7 +298,13 @@ func (a *App) recordPaneSweepEndIntent(ctx context.Context, j Job, end paneSweep
 	}
 	if end.reason == paneSweepSilentReason {
 		payload["activity_at"] = end.silentActivity.Format(time.RFC3339Nano)
-		payload["last_kind"], payload["screen_at"] = end.silentKind, end.screenAt
+		payload["last_kind"] = end.silentKind
+	}
+	if end.reason == paneSweepSilentReason || end.reason == "job_lost" {
+		payload["screen_at"] = end.screenAt
+	}
+	if end.lossReason != "" {
+		payload["loss_reason"] = end.lossReason
 	}
 	if end.leftoverShell {
 		payload["leftover_shell"] = true
@@ -321,8 +330,8 @@ func paneSweepEndMatches(payload map[string]any, end paneSweepEnd) bool {
 		payloadBool(payload, "due") == end.due && payloadBool(payload, "pr_checked") == end.prChecked &&
 		payloadBool(payload, "task_rebound") == end.taskRebound && str(payload, "bound_to") == end.boundTo &&
 		payloadBool(payload, "leftover_shell") == end.leftoverShell &&
-		(end.reason != paneSweepSilentReason || str(payload, "activity_at") == end.silentActivity.Format(time.RFC3339Nano) &&
-			str(payload, "screen_at") == end.screenAt)
+		str(payload, "screen_at") == end.screenAt && str(payload, "loss_reason") == end.lossReason &&
+		(end.reason != paneSweepSilentReason || str(payload, "activity_at") == end.silentActivity.Format(time.RFC3339Nano))
 }
 
 func payloadBool(payload map[string]any, key string) bool {
@@ -363,6 +372,10 @@ func paneSweepEndIntent(j Job) (paneSweepEnd, bool) {
 			silent := paneSweepSilentEnd(end.taskState, paneSweepSilence{activity: activity, lastKind: str(ev.Payload, "last_kind")})
 			silent.screenAt = str(ev.Payload, "screen_at")
 			return silent, true
+		}
+		if reason == "job_lost" {
+			end.screenAt = str(ev.Payload, "screen_at")
+			end.lossReason = str(ev.Payload, "loss_reason")
 		}
 		return end, true
 	}
@@ -527,6 +540,7 @@ func paneSweepJobEnd(j Job, taskState string) paneSweepEnd {
 		end.reason = "job_completed"
 	case j.Ended == "job.lost":
 		end.reason = "job_lost"
+		end.lossReason = paneSweepLostReason(j)
 	case j.Ended == "job.handed_off":
 		end.reason = "job_handed_off"
 	default:
@@ -1888,7 +1902,7 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	if err != nil {
 		return paneSweepKept("screen_save_failed")
 	}
-	if end.reason == paneSweepSilentReason {
+	if end.reason == paneSweepSilentReason || end.reason == "job_lost" {
 		end.screenAt = strings.Join(screenAt, " and ")
 	}
 	// A shell is read again after the settle, so a command just typed into it
@@ -2232,8 +2246,12 @@ func (a *App) paneSweepMovedLoss(ctx context.Context, j Job, panes []Pane) strin
 // task-derived cleanup reason. A final loss already recorded for the grant
 // satisfies the sweep, including a retry before job.reaped.
 func paneSweepLossNeedsFinal(j Job) bool {
-	return j.Ended == "job.lost" && !j.Reassigned && paneSweepJobEnd(j, "").reason == "job_lost" &&
-		!paneSweepFinalLossRecorded(j, "")
+	return paneSweepOwnLoss(j) && !paneSweepFinalLossRecorded(j, "")
+}
+
+// paneSweepOwnLoss checks the latest end, which can change during screen capture.
+func paneSweepOwnLoss(j Job) bool {
+	return j.Ended == "job.lost" && !j.Reassigned && paneSweepJobEnd(j, "").reason == "job_lost"
 }
 
 // reapSweptPaneHeld is reapSweptPane run by a caller that already holds the
@@ -2288,8 +2306,11 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	if (paneSweepIdleRowOnly(end) || end.awaitHK) && markErr != nil && !errors.Is(markErr, errJobReassigned) && !IsJobOwnerMismatch(markErr) {
 		return
 	}
+	var lossSettledElsewhere bool
 	if needsFinal {
-		if err := a.settlePaneSweepFinalLoss(ctx, latest, markErr); err != nil {
+		var err error
+		lossSettledElsewhere, err = a.settlePaneSweepFinalLoss(ctx, latest, markErr)
+		if err != nil {
 			a.warn("pane sweep final loss not recorded: %v", err)
 			return
 		}
@@ -2312,6 +2333,8 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	// reap later and sends the same event id again.
 	if end.reason == paneSweepSilentReason && successor == "" {
 		s.announceSilentClose(ctx, a, latest, task, end)
+	} else if end.reason == "job_lost" && !end.leftoverShell && successor == "" && !lossSettledElsewhere && !IsJobReassigned(markErr) {
+		s.announceLostClose(ctx, a, latest, task, end)
 	}
 	reaped := map[string]any{"pane_id": j.Pane, "reason": end.reason}
 	if end.leftoverShell {
@@ -2353,6 +2376,70 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	s.sweepWorktree(ctx, a, latest, end)
 }
 
+// announceLostClose reads the shared job and task again after the close. A
+// hand-over can be recorded in hk even when the local ledger has no successor.
+func (s *TaskPaneSweeper) announceLostClose(ctx context.Context, a *App, j Job, task string, end paneSweepEnd) {
+	if task == "" || !paneSweepTaskRole(j) || !paneSweepOwnLoss(j) {
+		return
+	}
+	rec, _, err := a.ExistingJob(ctx, j.ID)
+	if err != nil || endReasonNamesSuccessor(rec) || str(rec, "state") == "completed" {
+		return
+	}
+	owner, _, err := JobOwnerFromRecord(rec)
+	if err != nil {
+		return
+	}
+	if owner != (JobOwner{}) {
+		node := a.JobOwnerNode
+		if node == "" {
+			node, _ = a.nodeID()
+		}
+		if owner.Node != node || owner.Epoch != j.OwnerEpoch {
+			return
+		}
+	}
+	read := s.readTask(ctx, task)
+	standing := "task state could not be read"
+	if read.err == nil {
+		if _, ended := paneSweepTaskEnd(read.status); ended || read.status.Ended() {
+			return
+		}
+		switch read.status.JobID {
+		case j.ID:
+			standing = "task is still open under job " + j.ID
+		case "":
+			standing = "task is still open with no job named"
+		default:
+			return
+		}
+	}
+	// A revocation can arrive without the job end lock during either read.
+	if a.hubReassigned(j) || !a.sameJobOwnerEpoch(j) {
+		return
+	}
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "unknown"
+	}
+	cwd := str(j.Receipt, "cwd")
+	work := "worktree (kept): " + cmp.Or(cwd, "none recorded")
+	if sweepJobCheckout(j, cwd) {
+		patch := filepath.Join(a.Jobs, j.ID, AbandonedWorktreeFile)
+		work = fmt.Sprintf("last working directory: %s; if removed, uncommitted changes are saved in %s", cwd, patch)
+	}
+	text := fmt.Sprintf("[panewire] closed the pane of lost job %s, task %s, on %s: %s; no successor was started; %s; start a successor from the pushed branch with --parent-job %s; last screen: %s; %s",
+		j.ID, task, host, cmp.Or(end.lossReason, "no reason recorded"), standing, j.ID,
+		cmp.Or(end.screenAt, "not recorded"), work)
+	text = clip(strings.Join(strings.Fields(text), " "), laneEventTextLimit-len("…"))
+	eventID := fmt.Sprintf("lost-close-%s-%d", j.ID, j.OwnerEpoch)
+	r := a.call(ctx, "panewire", "emit", "--kind", "lane.event", "--lane", cmp.Or(j.Owner, stalePaneFallbackLane), "--type", "blocked",
+		"--event-id", eventID, "--inbox-root", filepath.Dir(a.Jobs), "--text", text)
+	if err := check(r, "lost close notice"); err != nil && !strings.Contains(r.Err, "duplicate event_id") {
+		a.warn("lost close notice not sent for job %s: %v", j.ID, err)
+	}
+}
+
 var errPaneSweepLedgerUnreadable = errors.New("pane sweep ownership ledger unreadable")
 
 // endReasonNamesSuccessor reports that the job record says another job took
@@ -2368,43 +2455,44 @@ func endReasonNamesSuccessor(rec map[string]any) bool {
 }
 
 // settlePaneSweepFinalLoss confirms the shared job record before asking the
-// hub to settle it. The hub uses finality to release the task role.
-func (a *App) settlePaneSweepFinalLoss(ctx context.Context, j Job, markErr error) error {
+// hub to settle it. The hub uses finality to release the task role. A confirmed
+// successor or completion rules out a lost-close notice even if a later read fails.
+func (a *App) settlePaneSweepFinalLoss(ctx context.Context, j Job, markErr error) (settledElsewhere bool, err error) {
 	if errors.Is(markErr, errJobReassigned) {
-		return nil
+		return false, nil
 	}
 	if errors.Is(markErr, errPaneSweepLedgerUnreadable) {
-		return markErr
+		return false, markErr
 	}
 	store, err := a.jobStore()
 	if err != nil {
-		return err
+		return false, err
 	}
 	rec, err := store.Get(ctx, j.ID)
 	if errors.Is(err, errJobNotFound) {
-		return a.recordPaneSweepFinalLoss(ctx, j)
+		return false, a.recordPaneSweepFinalLoss(ctx, j)
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	state := str(rec, "state")
 	if jobRecordClaimable(state) {
 		if markErr != nil {
-			return markErr
+			return false, markErr
 		}
-		return errors.New("handoffkeep job loss is not confirmed")
+		return false, errors.New("handoffkeep job loss is not confirmed")
 	}
 	if endReasonNamesSuccessor(rec) {
-		return nil
+		return true, nil
 	}
 	if state == "completed" {
 		// Row 2b (design-lane decision): completed without done evidence keeps main's no-final behaviour because a final can contradict a completion.
-		return nil
+		return true, nil
 	}
 	if state != "lost" && state != "escalated" {
-		return nil
+		return false, nil
 	}
-	return a.recordPaneSweepFinalLoss(ctx, j)
+	return false, a.recordPaneSweepFinalLoss(ctx, j)
 }
 
 // recordPaneSweepFinalLoss publishes the loss through the node's ledger

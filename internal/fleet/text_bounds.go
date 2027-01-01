@@ -7,6 +7,9 @@ import "github.com/mgh3326/panewire/internal/textbound"
 // variant that only fleet callers share lives beside them, under the same
 // rule: a named limit, cut with a textbound helper, never an inline slice.
 
+// laneEventTextLimit is the typed-line byte limit in emit.go.
+const laneEventTextLimit = 2048
+
 // splitReasonTextLimit bounds the --split-reason text a spawn stores in its
 // task's hk document (spawn-split-reason/<task>, hk 9190). It counts runes, so
 // a cut never lands inside a character.

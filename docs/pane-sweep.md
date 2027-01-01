@@ -685,6 +685,16 @@ state could not be read). It is sent before `job.reaped` is written, so a node
 stopped in between sends the same id again. A failed send warns and is not
 repeated.
 
+When the sweep closes a lost implementer's pane (`job_lost`) with no successor
+in the ledger or shared job record, it reads the task again. If the task is
+open and names this job or none, the owner lane gets one `blocked` event,
+`lost-close-<job>-<owner epoch>`, with the loss reason, last screen and
+instructions to start a successor from the pushed branch with
+`--parent-job <job>`. It names the kept worktree or, for a job-owned checkout,
+the last working directory and patch path if cleanup removes it. A failed
+task read is reported in the notice. A failed shared job lookup suppresses it.
+The sweep sends it before recording `job.reaped` and reuses the id on retry.
+
 ## Timing
 
 The local pass runs every `--task-pane-sweep-interval` (default `5m`). A
