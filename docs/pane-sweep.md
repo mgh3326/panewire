@@ -6,6 +6,8 @@ pane owns the close: the sweep proves the pane is still that job's own, saves
 its last screen to handoffkeep, and closes it. A pane that proves nothing is
 kept and counted by reason.
 
+The optional [browser cleanup preview](browser-cleanup.md) lists browser owners, memory and cleanup verdicts on each node.
+
 ## Which rule closes a pane
 
 The node's pass applies these; every close has the proofs of its own section. A

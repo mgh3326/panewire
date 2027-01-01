@@ -201,6 +201,8 @@ The daemon's hot paths (heartbeat, relay outbox, quota-stop and pane-to-session 
 
 Harness conversation references in job events are described in the [job record contract](docs/jobs-resilience.md#harness-session-identity).
 
+The optional [browser cleanup preview](docs/browser-cleanup.md) lists browser owners, memory and cleanup verdicts on each node.
+
 ## Hub job inbox compatibility
 
 For node job heartbeats, the local inbox contract is the arbiter envelope as

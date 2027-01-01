@@ -1,0 +1,73 @@
+# Browser cleanup preview
+
+The node lists browser trees and estimates how much resident memory a cleanup
+would release. This pass only observes. It runs independently of the
+[task pane sweep](pane-sweep.md).
+
+## Setting
+
+Create `~/.config/panewire/browsers.json` for the node user to enable the list.
+
+```json
+{
+  "scope": "jobs",
+  "keep": [
+    {"profile": "/work/example/profiles", "lane": "sample-owner"}
+  ]
+}
+```
+
+Choose `jobs` for job evidence alone or `headless` to also judge old,
+unclaimed processes. Each keep entry needs an absolute profile folder and a
+nonblank lane. The node reads the file every minute. Removing it stops
+observations and writes. An invalid setting, including an unknown field,
+skips the pass and warns once per file change.
+
+## Observation and verdict
+
+Each minute the node takes one timed process snapshot for the current user.
+It counts each tree once under its outermost browser or browser tool.
+The local SQLite owner record ties a process to a pane and its shell by
+both pid and start time. It survives a parent exit and a restart. The
+grace begins at the first successful observation without that same pane
+and shell. An open pane resets the grace.
+
+Every five minutes the first applicable rule wins. A recently ended job
+still protects its folders until ten minutes have passed. When jobs share
+a folder, any live or uncertain job protects it.
+
+| # | Case | Verdict |
+|---|---|---|
+| 1 | the process list, the pane list, a pane's shell, the ledger or the store could not be read on this pass | no verdicts, no document on this pass |
+| 2 | the profile is inside a `keep` folder | keep `named_by_lane` |
+| 3 | the chain of parents reaches the shell of a listed pane | keep `live_pane` |
+| 4 | an owner record exists and that pane is listed with the same shell (pid and start time) | keep `owner_pane_open` |
+| 5 | an owner record exists and that pane is gone for less than 10 min | keep `grace` |
+| 6 | an owner record exists and that pane is gone for 10 min or more | would quit `owner_gone` |
+| 7 | no record; the working folder or the profile is inside the worktree or job folder of a job that is live, or cannot be judged | keep `live_job_folder` |
+| 8 | no record; the same for a job that has ended 10 min ago or more | would quit `job_ended` |
+| 9 | none of the above and scope is `jobs` | keep `not_from_a_job` |
+| 10 | scope `headless`, younger than 12 h | keep `young` |
+| 11 | scope `headless`, and a listed pane's shell started before the browser did | keep `may_be_live` |
+| 12 | scope `headless`, all else | would quit `no_owner` |
+
+With scope `jobs`, a browser on its default profile is always kept as `default_profile`, before lines 6 and 8. A `--user-data-dir` that is absent, or that names the browser's standard folder, is the default profile. "Inside" compares whole path parts after resolving links.
+Line 11 is strict on purpose: a browser nobody claims may belong to any worker that was already running when it started.
+
+## Document
+
+The node replaces `ops/browsers/<machine id>` with a JSON object containing
+`machine`, `at` (UTC), `scope`, `rows` and `would_quit_rss_bytes`, the sum
+for rows with verdict `would_quit`. All other rows have verdict `keep`.
+
+Each row gives `kind` (browser or tool), `name`, `pid`, `started_at`,
+`process_count`, `rss_bytes`, `profile`, `cwd`, `owner_pane` and `job` when
+known, `verdict` and `reason`. The count and resident bytes include the row's
+process and its descendants. Shared pages count more than once. A profile is
+`default` for the browser's standard profile, `none` for a tool without a
+profile, or a folder. Profile and working folders show the home folder as
+`~`. Other command arguments stay out of the document, store and logs.
+
+A changed row or verdict triggers a write. Memory changes alone wait for
+the next change or the daily refresh. A failed write warns and retries on
+the next complete pass.
