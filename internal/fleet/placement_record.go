@@ -171,6 +171,18 @@ type placementDecision struct {
 	// or pending hub answer): the outbox leaves the verdict to the attempt's
 	// terminal result instead of freezing this error.
 	undecided bool
+	// selection is the selection record of the seat a launch-proof fallback
+	// tried in place of the spawn's own; nil while the spawn's own holds.
+	selection map[string]any
+}
+
+// raised is the raise mark of the seat the record names, or "".
+func (d *placementDecision) raised(s Spawn, seat string) string {
+	sel := s.Sel
+	if d != nil && d.selection != nil {
+		sel = d.selection
+	}
+	return raisedReason(sel, seat)
 }
 
 // pendingPlacement is local-only. Old executors may return an OK receipt
@@ -349,8 +361,9 @@ func (a *App) finishPlacement(ctx context.Context, s Spawn, err error) {
 		r.Role = firstNonempty(r.Role, placementRole(s))
 		r.Profile = firstNonempty(r.Profile, s.Profile)
 	}
+	raised := d.raised(s, r.Profile)
 	if d.placed {
-		r.Outcome, r.Reason = "placed", stateReason
+		r.Outcome, r.Reason = "placed", PlacedReason(stateReason, raised)
 	}
 	if r.Repo == "" {
 		r.Repo = a.placementRepo(ctx, s.CWD)
@@ -366,7 +379,7 @@ func (a *App) finishPlacement(ctx context.Context, s Spawn, err error) {
 		// or pending hub answer) is no verdict: the node may still finish
 		// the spawn, so the terminal result names the outcome instead.
 		tr := placementTraceFromRecord(r)
-		tr.Record = &r
+		tr.Record, tr.Raised = &r, raised
 		if s.placement.undecided {
 			tr.Outcome, tr.Reason = "", ""
 			tr.Record = nil
@@ -415,6 +428,9 @@ type PlacementTrace struct {
 	// An undecided stop carries no Record — its verdict waits for the
 	// attempt's terminal result.
 	Record *PlacementRecord `json:"record,omitempty"`
+	// Raised is the raise mark of the seat being bound, for the placed reason
+	// of a record the hub builds from the trace.
+	Raised string `json:"raised,omitempty"`
 }
 
 // emitPlacementTrace reports the decision's current trace to the hub
@@ -476,6 +492,7 @@ func (a *App) buildPlacementTrace(s Spawn, chosen string) PlacementTrace {
 		tr.StateSource = a.fleetLog.hosts.Source
 		tr.StateReason = a.fleetLog.hosts.Reason
 	}
+	tr.Raised = raisedReason(s.Sel, s.Profile)
 	return tr
 }
 

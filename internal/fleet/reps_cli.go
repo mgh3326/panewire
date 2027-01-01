@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"strconv"
 	"strings"
 )
@@ -20,6 +21,7 @@ const repsUsage = `usage: panewire reps add|list|compare|pending ...
            [--input-tokens N] [--output-tokens N] [--dry-run] [--json]
   list     [--profile P] [--grade G] [--effort E] [--area A] [--limit N] [--json]
   compare  [--profile P] [--grade G] [--effort E] [--area A] [--limit N]
+           [--tier Tn] [--repo OWNER/NAME]
   pending  list | retry origin:N | drop origin:N`
 
 var repsValueFlags = map[string]bool{
@@ -199,7 +201,12 @@ func outcomeFlags(values map[string]string, r *Rep) error {
 }
 
 func (a *App) repsList(ctx context.Context, command string, args []string, out, errOut io.Writer) error {
-	values, bools, positional, err := parseFeatureFlags(args, repsValueFlags, repsBoolFlags)
+	valueFlags := repsValueFlags
+	if command == "compare" {
+		valueFlags = maps.Clone(repsValueFlags)
+		valueFlags["repo"] = true
+	}
+	values, bools, positional, err := parseFeatureFlags(args, valueFlags, repsBoolFlags)
 	if err != nil {
 		return fail(exitUsage, "%v", err)
 	}
@@ -231,24 +238,17 @@ func (a *App) repsList(ctx context.Context, command string, args []string, out, 
 		if values["effort"] != "" && values["effort"] != r.Effort {
 			continue
 		}
+		// --tier and --repo narrow compare alone; list keeps its filters.
+		if command == "compare" && values["tier"] != "" && values["tier"] != r.Tier {
+			continue
+		}
+		if values["repo"] != "" && !strings.EqualFold(values["repo"], repRepo(r)) {
+			continue
+		}
 		filtered = append(filtered, r)
 	}
 	if command == "compare" {
-		stats := map[string]map[string]any{}
-		for _, r := range filtered {
-			key := r.Profile + "@" + r.Effort
-			if stats[key] == nil {
-				stats[key] = map[string]any{"count": 0, "completed": 0, "rounds": 0, "blockers": 0}
-			}
-			s := stats[key]
-			s["count"] = s["count"].(int) + 1
-			s["rounds"] = s["rounds"].(int) + r.Rounds
-			s["blockers"] = s["blockers"].(int) + r.BlockersFound
-			if r.Completed != nil && *r.Completed == 1 {
-				s["completed"] = s["completed"].(int) + 1
-			}
-		}
-		return writeJSON(out, map[string]any{"profiles": stats, "source": source})
+		return writeJSON(out, map[string]any{"profiles": compareReps(filtered), "source": source})
 	}
 	limit, err := intFlag(values, "limit", len(filtered))
 	if err != nil || limit < 0 {

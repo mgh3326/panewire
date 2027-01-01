@@ -47,6 +47,9 @@ var defaultPoolOrder []byte
 // or "profile" for a rung-less row) that takes the pool's first place in its
 // band. Without an eligible named row, the pool keeps its ordinary order.
 // The ranked band orders pools by their seat's waste urgency.
+//
+// "unused_raise" puts one named row of a pool first, for named task grades,
+// while much of an account's window would be lost soon (unused_raise.go).
 type PoolPolicy struct {
 	Version     int                          `json:"version"`
 	SourceDoc   string                       `json:"source_doc"`
@@ -61,6 +64,9 @@ type PoolPolicy struct {
 	// window per job-hour (headroomFor, select_headroom.go); absent rates take
 	// their defaults.
 	Burn *BurnPolicy `json:"burn"`
+	// UnusedRaise is omitted when empty, so a policy without it compares equal
+	// to the built-in order.
+	UnusedRaise []UnusedRaise `json:"unused_raise,omitempty"`
 	// CreditFinalDays is deprecated and has no effect.
 	CreditFinalDays *float64 `json:"credit_final_days"`
 	// Source is the file the policy was read from, or "built-in pool order".
@@ -241,6 +247,9 @@ func (p *PoolPolicy) validate() error {
 			}
 		}
 	}
+	if err := p.validateUnusedRaise(); err != nil {
+		return err
+	}
 	if p.WasteRisk == nil {
 		p.WasteRisk = &WasteRiskPolicy{}
 	}
@@ -317,6 +326,10 @@ type selCand struct {
 	// policySeat marks the row the pool policy names as its seat
 	// for the task's grade (PoolPolicy.isSeat).
 	policySeat bool
+	// raise is the unused_raise entry naming this row for the request, and
+	// raisedOver what the ordering that moved it recorded; nil when it did not.
+	raise      *UnusedRaise
+	raisedOver *raisedFrom
 	// cap names the [quota].pool_max_concurrent key that dropped the
 	// candidate: its catalog pool, or the reserved devin-free key for a
 	// SWE-2 free rung.
@@ -539,6 +552,9 @@ type selReq struct {
 	// marks a task value that did not parse, which leaves the key off.
 	expected           time.Duration
 	expectedUnreadable bool
+	// automaticImplementer marks a request that chooses the seat of an
+	// implementer the way `-m auto` does; only such a request can be raised.
+	automaticImplementer bool
 }
 
 // effortRank orders rung efforts cheap-first; an empty effort is the catalog's
@@ -1094,6 +1110,7 @@ func (a *App) selectProfile(ctx context.Context, s Spawn) (*selPlan, error) {
 		req.workAmbiguous = ambiguous
 		req.work = a.resolveWork(name, req.route)
 	}
+	req.automaticImplementer = s.Role == "implementer" && req.route.role == s.Role && !s.isLadderStep()
 	req.urgency, req.urgencySource = resolveUrgency(s.Urgency, task)
 	req.expected, req.expectedUnreadable = taskExpected(task)
 	return a.selectFor(ctx, s, req)
@@ -1212,7 +1229,7 @@ func (a *App) selectFor(ctx context.Context, s Spawn, req selReq) (*selPlan, err
 	}
 	staticPassing, fallbackRungs := 0, 0
 	for _, row := range rows {
-		c := &selCand{row: row, tier: -1, ignoreGrade: req.route.top() || req.work.active(), policySeat: policy.isSeat(row, req.grade)}
+		c := &selCand{row: row, tier: -1, ignoreGrade: req.route.top() || req.work.active(), policySeat: policy.isSeat(row, req.grade), raise: policy.raiseFor(row, req)}
 		cooling := snapshot != nil && snapshot.cools(row, p.at)
 		reason, seatName, seat := a.staticDrop(row, req, floor, rungs, cooling)
 		probeReason := reason
@@ -1503,10 +1520,12 @@ func candGroup(c *selCand) int {
 }
 
 // sortSelCands orders candidates using their existing behindCredit values.
-// Live selection and the waste_first shadow share the policy seat post-pass.
+// Live selection and the waste_first shadow share the policy seat and unused
+// raise post-passes.
 func sortSelCands(pending []*selCand) {
 	slices.SortStableFunc(pending, selCandComparator(pending))
 	promotePolicySeats(pending)
+	raiseUnused(pending)
 }
 
 // seatBand matches selCandComparator's poolKey.
@@ -1799,7 +1818,8 @@ func isPolicyBandSeat(ordered []*selCand, i int) bool {
 		return false
 	}
 	band := c.seatBand()
-	return !slices.ContainsFunc(ordered[:i], func(other *selCand) bool { return other.seatBand() == band })
+	// A raised row moved ahead of the seat takes nothing from its seat mark.
+	return !slices.ContainsFunc(ordered[:i], func(other *selCand) bool { return other.raisedOver == nil && other.seatBand() == band })
 }
 
 // record renders the selection decision embedded in the job.placement event:
@@ -1983,6 +2003,9 @@ func (p *selPlan) record() map[string]any {
 			why += c.announced.note()
 		}
 		chosen["why"] = why
+		if c.raisedOver != nil {
+			chosen["raised_from"] = c.raisedOver.record()
+		}
 		rec["chosen"] = chosen
 	}
 	if p.req.work != nil {
