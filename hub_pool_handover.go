@@ -834,7 +834,7 @@ func (s *laneInboxStore) handoverQuestion(parent context.Context, task hubSpawnT
 			addressed := event.OwnerLane == task.Job || item.Lane == task.Job && event.OwnerLane == ""
 			return addressed && (event.NotifyType == "order" || event.NotifyType == "decision")
 		})
-	if reply.ID == 0 {
+	if err != nil || reply.ID == 0 {
 		return question, nil, err
 	}
 	return question, &reply.Event, nil

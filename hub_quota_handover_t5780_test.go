@@ -1,9 +1,11 @@
 package panewire
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
@@ -332,6 +334,25 @@ func TestHandoverQuestionIsSupersededOnTheNextStop(t *testing.T) {
 	current, ok := strings.CutPrefix(second.Brief, first.Successor.Brief)
 	if !ok || strings.Contains(current, "Which option?") || !strings.Contains(current, "Question hand-over from "+first.Job+" (replaces all earlier hand-over question paragraphs)") || !strings.Contains(current, handoverReminder) {
 		t.Fatal(second.Brief)
+	}
+}
+
+func TestHandoverQuestionUnreadableReply(t *testing.T) {
+	const job = "sample"
+	f := announcedFixture(t, job)
+	at := f.hub.now()
+	fileHandoverEvent(t, f, spawnHolderHost(f.holder), f.holder.Outcome.Pane, f.holder.Owner, "ask", "decision", "Which option?", at)
+	fileHandoverEvent(t, f, "other", "", job, "reply", "order", "Use the first option", at)
+	if _, err := f.hub.inbox.store.db.Exec("UPDATE lane_inbox SET payload='{' WHERE event_id='reply'"); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	f.hub.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	queueAnnouncedRow(t, f, "stop")
+	brief := readOnlyPoolAction(t, f.hub).Data.Handover.Successor.Brief
+	if !strings.Contains(brief, "Which option?") || !strings.Contains(brief, "A reply may exist") ||
+		strings.Contains(brief, "Earlier reply, quoted:") || strings.Count(logs.String(), "level=WARN") != 1 {
+		t.Fatalf("brief=%s logs=%s", brief, logs.String())
 	}
 }
 
