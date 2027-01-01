@@ -714,6 +714,49 @@ func TestBrowserProtectedMCP(t *testing.T) {
 	}
 }
 
+func TestBrowserMCPCommandPosition(t *testing.T) {
+	const script = "/opt/node_modules/@playwright/mcp/cli.js"
+	const private = "https://example.org/?token=MARKED_PRIVATE_VALUE"
+	pass := browserPass{home: t.TempDir(), now: time.Unix(7200, 0), config: browserConfig{
+		Scope: "jobs", Keep: []browserKeep{{Profile: "/work/protected", Lane: "example"}},
+	}}
+	owner := browserOwner{Pane: "p", Gone: pass.now.Add(-browserGrace)}
+	for _, tc := range []struct {
+		label string
+		args  []string
+		want  string
+	}{
+		{"runner", []string{"node", "/srv/runner.js", "--package", "@playwright/mcp"}, "none"},
+		{"node separator", []string{"node", "--", script}, "/work/protected"},
+		{"npm separator", []string{"npm", "exec", "--", "@playwright/mcp@latest"}, "/work/protected"},
+		{"script separator", []string{"node", "--", script, "--"}, "none"},
+		{"npm option", []string{"npm", "exec", "--package", "@playwright/mcp", "runner"}, "none"},
+		{"node preload", []string{"node", "--require", script, "/srv/runner.js"}, "none"},
+		{"inline preload", []string{"node", "--require=" + script, "/srv/runner.js"}, "none"},
+		{"other script", []string{"node", "/opt/node_modules/@playwright/mcp/runner.js"}, "none"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			value := tc.want
+			if value == "none" {
+				value = private
+			}
+			args := append(tc.args, "--user-data-dir", value)
+			if !browserTool(args) {
+				t.Fatal("missing tool row")
+			}
+			p := browserProc{kind: "tool", name: args[0], cwd: "/work/sample", profile: browserProfile(args[0], args)}
+			row := pass.judge(p, owner, "")
+			data, err := json.Marshal(browserListing{Rows: []browserRow{row}})
+			if err != nil || strings.Contains(string(data), "MARKED_PRIVATE_VALUE") {
+				t.Fatal("failed to produce a private listing")
+			}
+			if row.Profile != tc.want || tc.want != "none" && (row.Verdict != "keep" || row.Reason != "named_by_lane") {
+				t.Errorf("expected profile %q, got %s/%s", tc.want, row.Verdict, row.Reason)
+			}
+		})
+	}
+}
+
 func TestBrowserChromeSwitchValues(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -723,6 +766,7 @@ func TestBrowserChromeSwitchValues(t *testing.T) {
 		{"chrome", []string{"chrome", "--user-data-dir=/tmp/a folder"}, "/tmp/a folder"},
 		{"chrome", []string{"chrome", "--user-data-dir", "/tmp/positional"}, ""},
 		{"node", []string{"node", "/opt/node_modules/@playwright/mcp/cli.js", "--user-data-dir", "/tmp/a folder"}, "/tmp/a folder"},
+		{"node", []string{"node", "--", "/opt/node_modules/@playwright/mcp/cli.js", "--user-data-dir=/tmp/a folder"}, "/tmp/a folder"},
 		{"npm", []string{"npm", "exec", "@playwright/mcp@latest", "--user-data-dir", "/tmp/example"}, "/tmp/example"},
 		{"node", []string{"node", "chrome-devtools-mcp", "--user-data-dir", "https://example.org/?secret=sample"}, ""},
 		{"node", []string{"node", "--user-data-dir", "/tmp/positional", "@playwright/mcp"}, ""},

@@ -342,21 +342,32 @@ func browserToolName(arg string) string {
 	return ""
 }
 
-// A package named in an unrelated option does not give the option
-// parser permission to treat a following positional value as a path.
-func playwrightProfileArgs(name string, args []string) bool {
-	if name != "node" && name != "npm" {
-		return false
+// Only the command position can establish that a separate value is a
+// Playwright profile. A package elsewhere may be another script's data.
+func playwrightProfileArgs(name string, args []string) ([]string, bool) {
+	command := args
+	if name == "npm" && len(command) > 0 && command[0] == "exec" {
+		command = command[1:]
+	} else if name != "node" {
+		return args, false
 	}
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "-") {
-			continue
-		}
-		if tool := browserToolName(arg); tool != "" {
-			return tool == playwrightMCP
-		}
+	// A wrapper's separator precedes the command. A later separator
+	// belongs to the script and must stay in its option list.
+	if len(command) > 0 && command[0] == "--" {
+		command = command[1:]
 	}
-	return false
+	if len(command) == 0 || strings.HasPrefix(command[0], "-") {
+		return args, false
+	}
+	target := command[0]
+	if name == "npm" {
+		if target == playwrightMCP || strings.HasPrefix(target, playwrightMCP+"@") {
+			return command[1:], true
+		}
+	} else if target == playwrightMCP+"/cli.js" || strings.HasSuffix(target, "/"+playwrightMCP+"/cli.js") {
+		return command[1:], true
+	}
+	return args, false
 }
 
 func browserProfile(name string, args []string) string {
@@ -364,10 +375,11 @@ func browserProfile(name string, args []string) string {
 	if name == "firefox" {
 		flag = "-profile"
 	}
+	if len(args) == 0 {
+		return ""
+	}
+	args, playwright := playwrightProfileArgs(name, args[1:])
 	for i, arg := range args {
-		if i == 0 {
-			continue
-		}
 		if arg == "--" {
 			break
 		}
@@ -380,7 +392,7 @@ func browserProfile(name string, args []string) string {
 		// Chromium treats a bare switch as empty. The next token may
 		// be a private positional URL. Only consume separate values for
 		// a command that declares this form before the switch.
-		if name != "firefox" && !playwrightProfileArgs(name, args[1:i]) {
+		if name != "firefox" && !playwright {
 			return ""
 		}
 		if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
