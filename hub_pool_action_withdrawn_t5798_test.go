@@ -1,9 +1,12 @@
 package panewire
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mgh3326/panewire/internal/fleet"
 )
@@ -20,20 +23,40 @@ func statusOf(state string, released, settled bool) poolActionReply {
 
 func TestHandoverQuestionCarriedNegotiation(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		legacy, capable bool
+		name                   string
+		legacy, capable, tight bool
 	}{
-		{"old row", true, true},
-		{"old node", false, false},
-		{"new row and node", false, true},
+		{"old row", true, true, false},
+		{"old node", false, false, false},
+		{"new row and node", false, true, false},
+		{"one byte over", false, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const job = "sample"
 			f := announcedFixture(t, job)
-			queueAnnouncedRow(t, f, "event")
+			if tc.tight {
+				check := handoverReadReply(job)
+				stop := window5h()
+				seq := int64(7)
+				stop.StopSeq = &seq
+				configureHandoverFixture(f, job, 1, time.Hour)
+				sizeHandoverQuestionBrief(t, f, stop, check, (16<<10)-1)
+				var logs bytes.Buffer
+				f.hub.logger = slog.New(slog.NewTextHandler(&logs, nil))
+				if got := sweepHandover(t, f, stop, check); got.action != poolJobQueued {
+					t.Fatal(got)
+				}
+				if strings.Count(logs.String(), "level=WARN") != 1 {
+					t.Fatal(logs.String())
+				}
+			} else {
+				queueAnnouncedRow(t, f, "event")
+			}
 			action := readOnlyPoolAction(t, f.hub)
-			if !action.Data.Handover.QuestionHandled {
-				t.Fatal("new row lacks the completed lookup")
+			ho := action.Data.Handover
+			wantReminder := !tc.tight
+			if ho.QuestionHandled != wantReminder || strings.Contains(ho.Successor.Brief, handoverReminder) != wantReminder {
+				t.Fatalf("handled=%t, tight=%t", ho.QuestionHandled, tc.tight)
 			}
 			if tc.legacy {
 				action.Data.Handover.QuestionHandled = false
@@ -45,7 +68,7 @@ func TestHandoverQuestionCarriedNegotiation(t *testing.T) {
 			f.hub.mu.Lock()
 			f.hub.nodes[action.Node].capabilities[hubCapabilityCloseOpQuestionCarried] = tc.capable
 			f.hub.mu.Unlock()
-			want := !tc.legacy && tc.capable
+			want := !tc.legacy && tc.capable && !tc.tight
 			result := map[string]any{"outcome": fleet.CloseOpRefused, "replayed": false, "reason": handoverQuestionOpen}
 			if want {
 				result = map[string]any{"outcome": fleet.CloseOpClosed, "replayed": false}
@@ -61,6 +84,9 @@ func TestHandoverQuestionCarriedNegotiation(t *testing.T) {
 			var args map[string]json.RawMessage
 			if err := json.Unmarshal(commands[len(commands)-1]["args"], &args); err != nil {
 				t.Fatal(err)
+			}
+			if len(args["stop_seq"]) == 0 || len(args["handover"]) == 0 {
+				t.Fatal("missing stop guard")
 			}
 			if value, ok := args["question_carried"]; ok != want || ok && string(value) != "true" {
 				t.Fatalf("close=%s", commands[len(commands)-1]["args"])

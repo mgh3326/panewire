@@ -328,7 +328,7 @@ func TestHandoverQuestionIsSupersededOnTheNextStop(t *testing.T) {
 	}
 	task := hubSpawnTask{Job: first.Job, Created: f.hub.now()}
 	task.Outcome.Host, task.Outcome.Pane = "destination", "worker-pane"
-	if !f.hub.carryHandoverQuestion(t.Context(), task, "", &second, nil) {
+	if !f.hub.carryHandoverQuestion(t.Context(), task, "", &second) {
 		t.Fatal("second reminder missing")
 	}
 	current, ok := strings.CutPrefix(second.Brief, first.Successor.Brief)
@@ -338,21 +338,41 @@ func TestHandoverQuestionIsSupersededOnTheNextStop(t *testing.T) {
 }
 
 func TestHandoverQuestionUnreadableReply(t *testing.T) {
-	const job = "sample"
-	f := announcedFixture(t, job)
-	at := f.hub.now()
-	fileHandoverEvent(t, f, spawnHolderHost(f.holder), f.holder.Outcome.Pane, f.holder.Owner, "ask", "decision", "Which option?", at)
-	fileHandoverEvent(t, f, "other", "", job, "reply", "order", "Use the first option", at)
-	if _, err := f.hub.inbox.store.db.Exec("UPDATE lane_inbox SET payload='{' WHERE event_id='reply'"); err != nil {
-		t.Fatal(err)
-	}
-	var logs bytes.Buffer
-	f.hub.logger = slog.New(slog.NewTextHandler(&logs, nil))
-	queueAnnouncedRow(t, f, "stop")
-	brief := readOnlyPoolAction(t, f.hub).Data.Handover.Successor.Brief
-	if !strings.Contains(brief, "Which option?") || !strings.Contains(brief, "A reply may exist") ||
-		strings.Contains(brief, "Earlier reply, quoted:") || strings.Count(logs.String(), "level=WARN") != 1 {
-		t.Fatalf("brief=%s logs=%s", brief, logs.String())
+	for _, tc := range []struct {
+		name, kind string
+		prior      bool
+	}{
+		{"order", "order", false},
+		{"info", "info", false},
+		{"newer than a valid order", "order", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const job = "sample"
+			f := announcedFixture(t, job)
+			at := f.hub.now()
+			fileHandoverEvent(t, f, spawnHolderHost(f.holder), f.holder.Outcome.Pane, f.holder.Owner, "ask", "decision", "Which option?", at)
+			if tc.prior {
+				fileHandoverEvent(t, f, "other", "", job, "prior", "order", "Old answer", at)
+			}
+			fileHandoverEvent(t, f, "other", "", job, "reply", tc.kind, "Use the first option", at)
+			if _, err := f.hub.inbox.store.db.Exec("UPDATE lane_inbox SET payload='{' WHERE event_id='reply'"); err != nil {
+				t.Fatal(err)
+			}
+			if event, err := f.hub.inbox.store.latestHandoverEvent(t.Context(), "lane=?", []any{job}, func(laneInboxItem) bool { return true }); err == nil || event.ID != 0 {
+				t.Fatalf("unreadable event returned id=%d err=%v", event.ID, err)
+			}
+			var logs bytes.Buffer
+			f.hub.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			queueAnnouncedRow(t, f, "stop")
+			brief := readOnlyPoolAction(t, f.hub).Data.Handover.Successor.Brief
+			if !strings.Contains(brief, "Which option?") || !strings.Contains(brief, "A reply may exist in the old job's lane.") ||
+				strings.Contains(brief, "Earlier reply, quoted:") {
+				t.Fatal(brief)
+			}
+			if strings.Count(logs.String(), "level=WARN") != 1 || strings.Count(logs.String(), "could not finish reading hand-over question") != 1 {
+				t.Fatalf("brief=%s logs=%s", brief, logs.String())
+			}
+		})
 	}
 }
 

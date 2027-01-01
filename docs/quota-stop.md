@@ -291,11 +291,13 @@ decides with the §Implementer rule (the job's start, the task's priority and
      filing time and quotes the latest subsequent order or decision in the
      old job's lane, including a delivery routed to its worker label when
      the original destination was the job. Each quote is limited to 1 KiB of source text.
-     The hub reserves room for the shortest saved-notes command and the
-     reminder before it tries to add the quotes. If a reply scan is
-     incomplete, the quote says a reply may exist. If the quotes do not
-     fit or fail validation, the hub tries the reminder alone. If even
-     that fails, the node keeps its open-question guard.
+     An incomplete reply scan keeps the question and says a reply may
+     exist. The hub tries the full paragraph, then the bare reminder.
+     Each must validate and leave at least 16 KiB free before the folder
+     note. That space covers up to 4 KiB of folder notes, including the
+     saved-notes retrieval command, and the next checkout note with up to
+     8 KiB of untracked paths and its fixed instructions. If neither form
+     fits, the hub warns once and keeps the node's open-question guard.
 
      A limit stop can arrive before a pending question on the same node.
      Each successor reads the task comments before any step that needs a

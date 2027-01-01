@@ -203,7 +203,8 @@ For a guarded hand-over with `stop_seq`, a node advertising
 `question_carried`. A true value transfers responsibility for the open
 question to the successor. The hub sets `QuestionHandled` only when the
 successor brief includes the reminder to check the task comments for
-answers. A question can still be in transit when a lookup returns no rows.
+answers. Even the shortest reminder must leave 16 KiB free before the
+job folder note. A question can still be in transit after an empty lookup.
 Before each send it checks the connected node's
 capability and sets the flag on a copy of the arguments. The flag is outside
 the journal identity. A legacy action, an older hub, or an older node keeps

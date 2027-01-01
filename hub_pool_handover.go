@@ -834,7 +834,7 @@ func (s *laneInboxStore) handoverQuestion(parent context.Context, task hubSpawnT
 			addressed := event.OwnerLane == task.Job || item.Lane == task.Job && event.OwnerLane == ""
 			return addressed && (event.NotifyType == "order" || event.NotifyType == "decision")
 		})
-	if err != nil || reply.ID == 0 {
+	if reply.ID == 0 {
 		return question, nil, err
 	}
 	return question, &reply.Event, nil
@@ -858,9 +858,14 @@ func (s *laneInboxStore) latestHandoverEvent(ctx context.Context, where string, 
 		count := 0
 		for rows.Next() {
 			item, err := scanLaneInbox(rows)
-			if err != nil || matches(item) {
+			if err != nil {
+				// Decoding can fail after Scan has already assigned the row id.
 				rows.Close()
-				return item, err
+				return laneInboxItem{}, err
+			}
+			if matches(item) {
+				rows.Close()
+				return item, nil
 			}
 			last = item
 			count++
@@ -879,22 +884,26 @@ func (s *laneInboxStore) latestHandoverEvent(ctx context.Context, where string, 
 	return laneInboxItem{}, errors.New("hand-over inbox scan reached its row limit")
 }
 
+// Leave room for the job folder (4 KiB) and the next checkout note
+// (8 KiB of snapshot paths plus the fixed continuation instructions).
+const handoverQuestionReserve = 16 << 10
+
 const handoverReminder = "The old job may have asked a question not shown here. Read the task's comments before a step that needs a decision. Follow the answer or ask again if there is none."
+
+func handoverQuestionParagraph(job, quote string) string {
+	return fmt.Sprintf("\nQuestion hand-over from %s (replaces all earlier hand-over question paragraphs). %s%s\n", job, quote, handoverReminder)
+}
 
 // A stop can reach the hub before the node's pending pane events. Only a
 // successor that received the reminder can take over the node's guard.
-func (h *HubServer) carryHandoverQuestion(ctx context.Context, task hubSpawnTask, label string, request *fleet.Submission, notes *nodeJobNotesResult) bool {
+func (h *HubServer) carryHandoverQuestion(ctx context.Context, task hubSpawnTask, label string, request *fleet.Submission) bool {
 	item, reply, err := h.inbox.store.handoverQuestion(ctx, task, label)
 	if err != nil {
 		h.logger.Warn("could not finish reading hand-over question", "job", task.Job, "error", err)
 	}
-	// Reserve the shortest saved-notes retrieval command first.
-	room := hubSpawnMaxBriefBytes - len(request.Brief)
-	if notes != nil && notes.Outcome == "saved" {
-		room -= len(savedHandoverNotesCommand(notes.Key)) + 2
-	}
+	room := hubSpawnMaxBriefBytes - handoverQuestionReserve - len(request.Brief)
 	add := func(text string) bool {
-		paragraph := fmt.Sprintf("\nQuestion hand-over from %s (replaces all earlier hand-over question paragraphs). %s%s\n", task.Job, text, handoverReminder)
+		paragraph := handoverQuestionParagraph(task.Job, text)
 		if len(paragraph) > room {
 			return false
 		}
@@ -1010,8 +1019,8 @@ func (h *HubServer) prepareHandover(ctx context.Context, exhaustion *poolExhaust
 		return nil, "invalid_label", false
 	}
 	// Only a valid successor can justify publishing the predecessor's files.
+	handled := h.carryHandoverQuestion(ctx, task, label, &request)
 	notes := h.handoverJobNotes(ctx, host, task.Job, taskID)
-	handled := h.carryHandoverQuestion(ctx, task, label, &request, notes)
 	budget := min(4<<10, hubSpawnMaxBriefBytes-len(request.Brief))
 	paragraph := handoverJobParagraph(host, task.Job, notes, budget)
 	if paragraph == "" && handled {
@@ -1200,10 +1209,6 @@ func (h *HubServer) handoverJobNotes(ctx context.Context, host, job, taskID stri
 	return &result
 }
 
-func savedHandoverNotesCommand(key string) string {
-	return fmt.Sprintf("Please read it first: `handoffkeep doc get %s`.", key)
-}
-
 // Both checkout forms end with the same job-folder paragraph (docs/quota-stop.md).
 func handoverJobParagraph(host, job string, notes *nodeJobNotesResult, budget int) string {
 	// Every form is a complete paragraph, including the final newline.
@@ -1223,7 +1228,7 @@ func handoverJobParagraph(host, job string, notes *nodeJobNotesResult, budget in
 	var status string
 	switch notes.Outcome {
 	case "saved":
-		status = savedHandoverNotesCommand(notes.Key)
+		status = fmt.Sprintf("Please read it first: `handoffkeep doc get %s`.", notes.Key)
 		full += fmt.Sprintf(" Saved %d files in one document.", notes.Saved)
 	case "none":
 		status = "No eligible notes were found."
