@@ -19,8 +19,11 @@ import (
 )
 
 type browserID struct {
-	PID     int       `json:"pid"`
-	Started time.Time `json:"started_at"`
+	// Linux boot ID and stat start ticks survive wall clock steps. This
+	// local key is saved with owners and omitted from the listing.
+	LinuxStart string    `json:"linux_start,omitempty"`
+	PID        int       `json:"pid"`
+	Started    time.Time `json:"started_at"`
 }
 
 type browserProc struct {
@@ -33,12 +36,19 @@ type browserProc struct {
 
 var browserNames = []string{"Google Chrome for Testing", "Google Chrome", "Chromium", "chrome", "chromium", "chrome-headless-shell", "Microsoft Edge", "msedge", "Brave Browser", "firefox"}
 
+type browserIdentity struct {
+	started     time.Time
+	parent, uid int
+	ticks       uint64
+	skip        bool
+}
+
 type browserSource struct {
-	link        func(string) (string, error)
-	read        func(string) ([]byte, error)
-	cwd         func(context.Context, int64) (string, error)
-	darwinStart func(int) (time.Time, error)
-	darwinArgs  func(int) ([]byte, error)
+	link       func(string) (string, error)
+	read       func(string) ([]byte, error)
+	cwd        func(context.Context, int64) (string, error)
+	darwinInfo func(int) (browserIdentity, error)
+	darwinArgs func(int) ([]byte, error)
 }
 
 func observeBrowsers(ctx context.Context) (map[int]browserProc, error) {
@@ -56,54 +66,98 @@ func observeBrowsers(ctx context.Context) (map[int]browserProc, error) {
 
 // Linux stat field 22 is measured in USER_HZ (100 ticks per second).
 // Anchor it to the kernel boot time rather than the observer's lifetime.
-func browserBoot(read func(string) ([]byte, error)) (time.Time, error) {
+type browserBoot struct {
+	epoch time.Time
+	id    string
+}
+
+func readBrowserBoot(read func(string) ([]byte, error)) (browserBoot, error) {
+	raw, err := read("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return browserBoot{}, err
+	}
+	id := strings.TrimSpace(string(raw))
+	if id == "" {
+		return browserBoot{}, errors.New("missing boot id")
+	}
 	data, err := read("/proc/stat")
 	if err != nil {
-		return time.Time{}, err
+		return browserBoot{}, err
 	}
 	for line := range strings.SplitSeq(string(data), "\n") {
 		if value, ok := strings.CutPrefix(line, "btime "); ok {
 			seconds, err := strconv.ParseInt(value, 10, 64)
 			if err != nil {
-				return time.Time{}, err
+				return browserBoot{}, err
 			}
-			return time.Unix(seconds, 0).UTC(), nil
+			return browserBoot{epoch: time.Unix(seconds, 0).UTC(), id: id}, nil
 		}
 	}
-	return time.Time{}, errors.New("missing boot time")
+	return browserBoot{}, errors.New("missing boot time")
 }
 
-func linuxBrowserStart(dir string, boot time.Time, source browserSource) (time.Time, bool, error) {
+// /proc/stat supplies the display epoch. It can change after a clock
+// correction, so only the boot ID and unadjusted ticks identify a birth.
+func (source browserSource) linuxIdentity(pid int, boot browserBoot) (browserIdentity, error) {
+	dir := filepath.Join("/proc", strconv.Itoa(pid))
 	raw, err := source.read(filepath.Join(dir, "stat"))
 	if err != nil {
-		return time.Time{}, false, err
+		return browserIdentity{}, err
 	}
-	// comm can itself contain spaces and right parentheses.
-	tail := string(raw)
-	end := strings.LastIndexByte(tail, ')')
-	fields := strings.Fields(tail[end+1:])
-	if end < 0 || len(fields) < 20 {
-		return time.Time{}, false, errors.New("incomplete process stat")
+	// comm may contain whitespace and closing parentheses.
+	stat := string(raw)
+	end := strings.LastIndexByte(stat, ')')
+	fields := strings.Fields(stat[end+1:])
+	if end < 0 || len(fields) < 20 || !strings.HasPrefix(stat, strconv.Itoa(pid)+" (") {
+		return browserIdentity{}, errors.New("incomplete process stat")
 	}
-	ticks, err := strconv.ParseInt(fields[19], 10, 64)
-	if err != nil || ticks < 0 {
-		return time.Time{}, false, errors.New("invalid process birth")
+	parent, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return browserIdentity{}, err
+	}
+	ticks, err := strconv.ParseUint(fields[19], 10, 64)
+	if err != nil {
+		return browserIdentity{}, err
 	}
 	flags, err := strconv.ParseUint(fields[6], 10, 64)
 	if err != nil {
-		return time.Time{}, false, err
+		return browserIdentity{}, err
 	}
 	// Zombies and kernel threads have no executable link.
-	return boot.Add(time.Duration(ticks) * (time.Second / 100)), fields[0] == "Z" || flags&0x00200000 != 0, nil
+	if fields[0] == "Z" || flags&0x00200000 != 0 {
+		return browserIdentity{skip: true}, nil
+	}
+	status, err := source.read(filepath.Join(dir, "status"))
+	if err != nil {
+		return browserIdentity{}, err
+	}
+	for line := range strings.SplitSeq(string(status), "\n") {
+		if !strings.HasPrefix(line, "Uid:") {
+			continue
+		}
+		var real, effective int
+		if _, err := fmt.Sscanf(line, "Uid: %d %d", &real, &effective); err != nil {
+			return browserIdentity{}, err
+		}
+		return browserIdentity{parent: parent, uid: effective, ticks: ticks, started: boot.epoch.Add(time.Duration(ticks) * (time.Second / 100))}, nil
+	}
+	return browserIdentity{}, errors.New("missing effective uid")
+}
+
+func (source browserSource) identity(pid int, boot browserBoot) (browserIdentity, error) {
+	if source.darwinInfo != nil {
+		return source.darwinInfo(pid)
+	}
+	return source.linuxIdentity(pid, boot)
 }
 
 // Discard command lines at the input boundary. Only an allowlisted
 // executable, a tool match and the profile folder survive parsing.
 func parseBrowserPS(ctx context.Context, data string, uid int, platform string, scannerPID int, source browserSource) (map[int]browserProc, error) {
-	var boot time.Time
+	var boot browserBoot
 	var err error
 	if platform == "linux" {
-		boot, err = browserBoot(source.read)
+		boot, err = readBrowserBoot(source.read)
 		if err != nil {
 			return nil, err
 		}
@@ -129,17 +183,20 @@ func parseBrowserPS(ctx context.Context, data string, uid int, platform string, 
 		}
 		var name string
 		var args []string
-		var birth time.Time
+		before, err := source.identity(pid, boot)
+		if err != nil {
+			return nil, err
+		}
+		if before.skip {
+			continue
+		}
+		if before.parent != parent || before.uid != user || before.started.UTC().Truncate(time.Second) != started {
+			return nil, fmt.Errorf("process %d changed since ps: parent %d/%d UID %d/%d started %v/%v", pid, before.parent, parent, before.uid, user, before.started, started)
+		}
+		id := browserID{PID: pid, Started: before.started.UTC()}
 		if platform == "linux" {
+			id.LinuxStart = boot.id + "/" + strconv.FormatUint(before.ticks, 10)
 			dir := filepath.Join("/proc", strconv.Itoa(pid))
-			var skip bool
-			birth, skip, err = linuxBrowserStart(dir, boot, source)
-			if err != nil {
-				return nil, err
-			}
-			if skip {
-				continue
-			}
 			exe, err := source.link(filepath.Join(dir, "exe"))
 			if err != nil {
 				return nil, err
@@ -153,10 +210,6 @@ func parseBrowserPS(ctx context.Context, data string, uid int, platform string, 
 				args = strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
 			}
 		} else {
-			birth, err = source.darwinStart(pid)
-			if err != nil {
-				return nil, err
-			}
 			for range 9 {
 				_, line, _ = strings.Cut(strings.TrimSpace(line), " ")
 			}
@@ -172,10 +225,7 @@ func parseBrowserPS(ctx context.Context, data string, uid int, platform string, 
 				}
 			}
 		}
-		if birth.UTC().Truncate(time.Second) != started {
-			return nil, errors.New("process changed during observation")
-		}
-		p := browserProc{browserID: browserID{pid, birth.UTC()}, parent: parent, rss: rss * 1024, count: 1}
+		p := browserProc{browserID: id, parent: parent, rss: rss * 1024, count: 1}
 
 		switch {
 		case slices.Contains(browserNames, name):
@@ -198,6 +248,15 @@ func parseBrowserPS(ctx context.Context, data string, uid int, platform string, 
 				p.profile = p.cwd + "/" + p.profile
 			}
 		}
+		// The executable, argv and cwd were addressed by pid. Reject the
+		// whole snapshot if the kernel evidence changed around those reads.
+		after, err := source.identity(pid, boot)
+		if err != nil {
+			return nil, err
+		}
+		if after != before {
+			return nil, errors.New("process changed during observation")
+		}
 		procs[pid] = p
 	}
 	if len(procs) == 0 {
@@ -218,11 +277,18 @@ func browserDarwinArgv(raw []byte) ([]string, error) {
 		return nil, invalid
 	}
 	argc := int(binary.NativeEndian.Uint32(raw))
-	_, raw, ok := bytes.Cut(raw[4:], []byte{0})
+	execPath, raw, ok := bytes.Cut(raw[4:], []byte{0})
 	if !ok || argc < 1 || argc > len(raw) {
 		return nil, invalid
 	}
-	raw = bytes.TrimLeft(raw, "\x00")
+	// XNU exec_extract_strings pads the saved executable (including
+	// its terminator) to the process pointer width. Current macOS is
+	// 64-bit. Further NULs belong to argv, including an empty argv[0].
+	padding := (-(len(execPath) + 1)) & 7
+	if len(raw) <= padding || !bytes.Equal(raw[:padding], make([]byte, padding)) {
+		return nil, invalid
+	}
+	raw = raw[padding:]
 	var args []string
 	for range argc {
 		arg, rest, ok := bytes.Cut(raw, []byte{0})
@@ -254,6 +320,12 @@ func browserProfile(name string, args []string) string {
 		flag = "-profile"
 	}
 	for i, arg := range args {
+		if i == 0 {
+			continue
+		}
+		if arg == "--" {
+			break
+		}
 		if value, ok := strings.CutPrefix(arg, flag+"="); ok {
 			return value
 		}

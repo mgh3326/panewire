@@ -19,6 +19,7 @@ type browserKeep struct {
 }
 
 type browserOwner struct {
+	LinuxStart string
 	Pane, Job  string
 	Shell      browserID
 	Seen, Gone time.Time
@@ -52,7 +53,11 @@ func browserFolder(path, home string) string {
 	if path == "" {
 		return ""
 	}
-	if rel, err := filepath.Rel(home, path); err == nil {
+	if resolved := browserPath(path); resolved != "" {
+		path = resolved
+	}
+	home = browserPath(home)
+	if rel, err := filepath.Rel(home, path); home != "" && err == nil {
 		if rel == "." {
 			return "~"
 		}
@@ -147,7 +152,7 @@ func (pass browserPass) folderJob(p browserProc) (string, bool) {
 // See docs/browser-cleanup.md for the ordered rules. The caller has already
 // required a complete snapshot and committed the owner transaction (rule 1).
 func (pass browserPass) judge(p browserProc, o browserOwner, live string) browserRow {
-	row := browserRow{browserID: p.browserID, Kind: p.kind, Name: p.name, Count: p.count, Memory: p.rss, Profile: browserFolder(p.profile, pass.home), CWD: browserFolder(p.cwd, pass.home), Pane: o.Pane, Job: o.Job, Verdict: "keep"}
+	row := browserRow{browserID: browserID{PID: p.PID, Started: p.Started}, Kind: p.kind, Name: p.name, Count: p.count, Memory: p.rss, Profile: browserFolder(p.profile, pass.home), CWD: browserFolder(p.cwd, pass.home), Pane: o.Pane, Job: o.Job, Verdict: "keep"}
 	if pass.defaultProfile(p) {
 		row.Profile = "default"
 	} else if p.profile == "" {

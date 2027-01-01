@@ -9,6 +9,15 @@ import (
 	"github.com/mgh3326/panewire/internal/fleet"
 )
 
+// A Linux boot epoch is a wall-clock estimate. Use only the boot ID
+// and raw ticks there. Darwin supplies a kernel birth timeval directly.
+func (p browserProc) matchesBirth(linuxStart string, nanos int64) bool {
+	if p.LinuxStart != "" || linuxStart != "" {
+		return p.LinuxStart == linuxStart
+	}
+	return p.Started.UnixNano() == nanos
+}
+
 // Replace the local snapshot in one transaction. A failed observation cannot
 // prune an owner or advance the start of its absence.
 func (s *Store) browserOwners(ctx context.Context, pass browserPass, procs map[int]browserProc, live map[browserID]string) (map[browserID]browserOwner, error) {
@@ -44,8 +53,13 @@ func (s *Store) browserOwners(ctx context.Context, pass browserPass, procs map[i
 			return nil, errors.New("invalid browser owner")
 		}
 		p, ok := procs[pid]
-		if !ok || p.Started.UnixNano() != started {
+		if !ok || !p.matchesBirth(o.LinuxStart, started) {
 			continue
+		}
+		// Refresh the display timestamp after a clock step, only when
+		// the stable identity still names the recorded shell.
+		if shell, ok := procs[o.Shell.PID]; ok && shell.matchesBirth(o.Shell.LinuxStart, o.Shell.Started.UnixNano()) {
+			o.Shell = shell.browserID
 		}
 		if pass.shells[o.Shell] == o.Pane {
 			o.Gone = time.Time{}
@@ -69,7 +83,7 @@ func (s *Store) browserOwners(ctx context.Context, pass browserPass, procs map[i
 	}
 	for id, pane := range live {
 		if pane != "" {
-			owners[id] = browserOwner{Pane: pane, Shell: shells[pane], Job: latest[pane].ID, Seen: pass.now}
+			owners[id] = browserOwner{LinuxStart: id.LinuxStart, Pane: pane, Shell: shells[pane], Job: latest[pane].ID, Seen: pass.now}
 		}
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM browser_owners"); err != nil {

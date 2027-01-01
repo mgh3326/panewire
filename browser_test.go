@@ -29,7 +29,7 @@ func TestBrowserVerdict(t *testing.T) {
 		t.Fatal(err)
 	}
 	born := now.Add(-12 * time.Hour)
-	shell := browserID{1, born.Add(-time.Second)}
+	shell := browserID{PID: 1, Started: born.Add(-time.Second)}
 	open := browserOwner{Pane: "p", Shell: shell}
 	gone := open
 	gone.Gone = now.Add(-10 * time.Minute)
@@ -63,7 +63,7 @@ func TestBrowserVerdict(t *testing.T) {
 			if tc.listed {
 				pass.shells[shell] = "p"
 			}
-			p := browserProc{browserID: browserID{3, born}, name: "chrome", kind: "browser", profile: tc.profile, cwd: work + "shop"}
+			p := browserProc{browserID: browserID{PID: 3, Started: born}, name: "chrome", kind: "browser", profile: tc.profile, cwd: work + "shop"}
 			if tc.young {
 				p.Started = born.Add(time.Second)
 			}
@@ -127,6 +127,9 @@ func browserSnapshot(t *testing.T, platform string, offset int) map[int]browserP
 	if err != nil {
 		t.Fatal(err)
 	}
+	if offset == 4 {
+		data = []byte(strings.NewReplacer("00:00:00", "00:00:05", "00:01:00", "00:01:05", "00:02:00", "00:02:05", "00:02:01", "00:02:06").Replace(string(data)))
+	}
 	link := func(path string) (string, error) {
 		if strings.HasSuffix(path, "/cwd") {
 			return "/work/sample", nil
@@ -134,14 +137,29 @@ func browserSnapshot(t *testing.T, platform string, offset int) map[int]browserP
 		return map[string]string{"/proc/10/exe": "/bin/bash", "/proc/11/exe": "/bin/node", "/proc/12/exe": "/bin/chrome-headless-shell", "/proc/13/exe": "/bin/helper", "/proc/14/exe": "/bin/firefox"}[path], nil
 	}
 	read := func(path string) ([]byte, error) {
+		if path == "/proc/sys/kernel/random/boot_id" {
+			if offset == 5 {
+				return []byte("second-boot"), nil
+			}
+			return []byte("first-boot"), nil
+		}
 		if path == "/proc/stat" {
+			if offset == 4 {
+				return []byte("btime 1798761605\n"), nil
+			}
 			return []byte("btime 1798761600\n"), nil
+		}
+		if strings.HasSuffix(path, "/status") {
+			return []byte("Uid:\t501\t501\t501\t501\n"), nil
 		}
 		if strings.HasSuffix(path, "/stat") {
 			var pid int
 			fmt.Sscanf(path, "/proc/%d/stat", &pid)
-			ticks := map[int]int{10: 0, 11: 6000, 12: 12000, 13: 12100}[pid] + offset
-			return []byte(fmt.Sprintf("%d (a ) b) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %d", pid, ticks)), nil
+			ticks := map[int]int{10: 0, 11: 6000, 12: 12000, 13: 12100}[pid]
+			if offset < 4 {
+				ticks += offset
+			}
+			return []byte(fmt.Sprintf("%d (a ) b) S %d %s%d", pid, map[int]int{10: 1, 11: 10, 12: 11, 13: 12}[pid], strings.Repeat("0 ", 17), ticks)), nil
 		}
 		if offset == 3 && path == "/proc/12/cmdline" {
 			return []byte("chrome\x00--user-data-dir=alias/../data\x00"), nil
@@ -153,21 +171,23 @@ func browserSnapshot(t *testing.T, platform string, offset int) map[int]browserP
 	}
 	cwd := func(context.Context, int64) (string, error) { return "/work/sample", nil }
 	source := browserSource{link: link, read: read, cwd: cwd}
-	source.darwinStart = func(pid int) (time.Time, error) {
-		epoch := time.Date(2027, 1, 1, 0, 0, 0, offset*1000, time.UTC)
-		return epoch.Add(map[int]time.Duration{10: 0, 11: time.Minute, 12: 2 * time.Minute, 13: 2*time.Minute + time.Second}[pid]), nil
-	}
-	source.darwinArgs = func(pid int) ([]byte, error) {
-		if pid == 13 {
-			return browserArgv("firefox", "-profile", "/tmp/example"), nil
+	if platform != "linux" {
+		source.darwinInfo = func(pid int) (browserIdentity, error) {
+			epoch := time.Date(2027, 1, 1, 0, 0, 0, offset*1000, time.UTC)
+			return browserIdentity{uid: 501, parent: map[int]int{10: 1, 11: 10, 12: 11, 13: 12}[pid], started: epoch.Add(map[int]time.Duration{10: 0, 11: time.Minute, 12: 2 * time.Minute, 13: 2*time.Minute + time.Second}[pid])}, nil
 		}
-		switch offset {
-		case 1:
-			return browserArgv("chrome", "--other=prefix --user-data-dir=/tmp/MARKED_PRIVATE_VALUE"), nil
-		case 2:
-			return browserArgv("chrome", "--user-data-dir=/Users/sample/Library/Application Support/Google/Chrome"), nil
+		source.darwinArgs = func(pid int) ([]byte, error) {
+			if pid == 13 {
+				return browserArgv("firefox", "-profile", "/tmp/example"), nil
+			}
+			switch offset {
+			case 1:
+				return browserArgv("chrome", "--other=prefix --user-data-dir=/tmp/MARKED_PRIVATE_VALUE"), nil
+			case 2:
+				return browserArgv("chrome", "--user-data-dir=/Users/sample/Library/Application Support/Google/Chrome"), nil
+			}
+			return browserArgv("chrome", "--user-data-dir=/tmp/sample", "--other=MARKED_PRIVATE_VALUE"), nil
 		}
-		return browserArgv("chrome", "--user-data-dir=/tmp/sample", "--other=MARKED_PRIVATE_VALUE"), nil
 	}
 	procs, err := parseBrowserPS(t.Context(), string(data), 501, platform, 0, source)
 	if err != nil {
@@ -194,7 +214,10 @@ func TestBrowserPS(t *testing.T) {
 
 func browserArgv(args ...string) []byte {
 	raw := binary.NativeEndian.AppendUint32(nil, uint32(len(args)))
-	return append(raw, []byte("/Applications/Example\x00\x00"+strings.Join(args, "\x00")+"\x00--user-data-dir=/tmp/MARKED_PRIVATE_VALUE\x00")...)
+	path := "/Applications/Example"
+	raw = append(raw, path...)
+	raw = append(raw, make([]byte, 8-len(path)%8)...)
+	return append(raw, []byte(strings.Join(args, "\x00")+"\x00--user-data-dir=/tmp/MARKED_PRIVATE_VALUE\x00")...)
 }
 
 func TestBrowserDarwinArguments(t *testing.T) {
@@ -265,6 +288,9 @@ func TestBrowserProcessBirth(t *testing.T) {
 	for _, platform := range []string{"linux", "macos"} {
 		a, b := browserSnapshot(t, platform, 1), browserSnapshot(t, platform, 2)
 		for _, pid := range []int{10, 11} {
+			if (platform == "linux") != (a[pid].LinuxStart != "") {
+				t.Fatal("wrong platform identity")
+			}
 			if a[pid].browserID == b[pid].browserID || a[pid].Started.Unix() != b[pid].Started.Unix() {
 				t.Fatalf("%s pid %d: %v %v", platform, pid, a[pid].Started, b[pid].Started)
 			}
@@ -284,13 +310,115 @@ func TestBrowserMissingExecutable(t *testing.T) {
 		return "", os.ErrNotExist
 	}
 	read := func(path string) ([]byte, error) {
+		if path == "/proc/sys/kernel/random/boot_id" {
+			return []byte("first-boot"), nil
+		}
+		if strings.HasSuffix(path, "/status") {
+			return []byte("Uid: 501 501 501 501\n"), nil
+		}
 		if path == "/proc/stat" {
 			return []byte("btime 1798761600\n"), nil
 		}
-		return []byte("10 (bash) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"), nil
+		return []byte("10 (bash) S 1 " + strings.Repeat("0 ", 18)), nil
 	}
 	if _, err := parseBrowserPS(t.Context(), string(data), 501, "linux", 0, browserSource{link: link, read: read}); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("want executable read error, got %v", err)
+	}
+}
+
+func TestBrowserInconsistentRow(t *testing.T) {
+	for _, change := range []string{"parent", "effective uid", "after cwd"} {
+		t.Run(change, func(t *testing.T) {
+			changed := false
+			src := browserSource{
+				read: func(path string) ([]byte, error) {
+					switch path {
+					case "/proc/stat":
+						return []byte("btime 1798761600\n"), nil
+					case "/proc/sys/kernel/random/boot_id":
+						return []byte("first-boot"), nil
+					case "/proc/11/status":
+						uid := 501
+						if change == "effective uid" {
+							uid = 502
+						}
+						return []byte(fmt.Sprintf("Uid:\t501\t%d\t501\t501\n", uid)), nil
+					case "/proc/11/stat":
+						parent, ticks := 10, 6001
+						if change == "parent" {
+							parent = 1
+						}
+						if changed {
+							ticks++
+						}
+						return []byte(fmt.Sprintf("11 (chrome) S %d %s%d", parent, strings.Repeat("0 ", 17), ticks)), nil
+					case "/proc/11/cmdline":
+						return []byte("chrome\x00"), nil
+					}
+					t.Fatal("unexpected read", path)
+					return nil, os.ErrNotExist
+				},
+				link: func(path string) (string, error) {
+					if strings.HasSuffix(path, "/cwd") {
+						changed = change == "after cwd"
+						return "/work/sample", nil
+					}
+					return "/bin/chrome", nil
+				},
+			}
+			if _, err := parseBrowserPS(t.Context(), "501 11 10 Fri Jan  1 00:01:00 2027 20 chrome", 501, "linux", 0, src); err == nil {
+				t.Fatal("accepted mixed process row")
+			}
+		})
+	}
+}
+
+func TestBrowserBootShift(t *testing.T) {
+	db := NewMemoryStore(t)
+	defer db.Close()
+	first := browserFixture(t, "linux")
+	pass := browserPass{now: first[11].Started.Add(time.Hour), shells: map[browserID]string{first[10].browserID: "p"}}
+	_, live := browserTrees(first, pass.shells)
+	if _, err := db.browserOwners(t.Context(), pass, first, live); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []int{4, 5} {
+		procs := browserSnapshot(t, "linux", mode)
+		child := procs[11]
+		child.parent = 1
+		procs[11] = child
+		pass.shells = map[browserID]string{procs[10].browserID: "p"}
+		_, live := browserTrees(procs, pass.shells)
+		owners, err := db.browserOwners(t.Context(), pass, procs, live)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o := owners[child.browserID]
+		if mode == 4 && (o.Pane != "p" || !o.Gone.IsZero() || pass.shells[o.Shell] != "p") {
+			t.Errorf("clock step lost browser or shell %+v, %+v, %+v", child.browserID, o, pass.shells)
+		}
+		if mode == 5 && o.Pane != "" {
+			t.Error("new boot inherited owner")
+		}
+	}
+}
+
+func TestBrowserArgvPrivacy(t *testing.T) {
+	for _, args := range [][]string{{"chrome", "--", "--user-data-dir=/tmp/MARKED_PRIVATE_VALUE"}, {"--user-data-dir=/tmp/MARKED_PRIVATE_VALUE"}, {"", "about:blank"}} {
+		decoded, err := browserDarwinArgv(browserArgv(args...))
+		if err != nil {
+			if args[0] == "" {
+				continue
+			}
+			t.Fatal(err)
+		}
+		p := browserProc{kind: "browser", name: "chrome", profile: browserProfile("chrome", decoded)}
+		pass := browserPass{home: t.TempDir(), config: browserConfig{Scope: "jobs"}, now: time.Unix(7200, 0)}
+		row := pass.judge(p, browserOwner{Pane: "p", Gone: time.Unix(1, 0)}, "")
+		data, err := json.Marshal(browserListing{Rows: []browserRow{row}})
+		if err != nil || strings.Contains(string(data), "MARKED_PRIVATE_VALUE") || row.Reason != "default_profile" {
+			t.Errorf("argc=%d private value entered document or defeated protection", len(args))
+		}
 	}
 }
 
@@ -312,6 +440,10 @@ func TestBrowserLinkBeforeParent(t *testing.T) {
 
 	if row := pass.judge(p, browserOwner{}, ""); row.Reason != "live_job_folder" {
 		t.Fatalf("wrong target %+v", row)
+	}
+	pass.home = root
+	if row := pass.judge(p, browserOwner{}, ""); row.Profile != "~/live/data" {
+		t.Fatalf("wrong displayed folder %q", row.Profile)
 	}
 	pass.config.Keep = []browserKeep{{Profile: tree, Lane: "example"}}
 	if row := pass.judge(p, browserOwner{}, ""); row.Reason != "named_by_lane" {
@@ -476,7 +608,7 @@ func TestBrowserPass(t *testing.T) {
 			pass(time.Minute)
 			check("owner_pane_open")
 			shell := procs[10]
-			shell.Started = browserSnapshot(t, "linux", 1)[10].Started
+			shell.browserID = browserSnapshot(t, "linux", 1)[10].browserID
 			procs[10] = shell
 			pass(5 * time.Minute)
 			check("grace")
@@ -502,7 +634,7 @@ func TestBrowserPass(t *testing.T) {
 			}
 			delete(procs, 12)
 			delete(procs, 13)
-			p.Started = browserSnapshot(t, "linux", 1)[11].Started
+			p.browserID = browserSnapshot(t, "linux", 1)[11].browserID
 			procs[11] = p
 			source = "write"
 			pass(5 * time.Minute)
