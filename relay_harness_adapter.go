@@ -62,6 +62,10 @@ type relayHarnessAdapter struct {
 	// is not typed into such a screen, because that line shows only its first
 	// nonce: its rows are typed one by one instead (hk 12359).
 	turnRunning func(visible string) bool
+	// heldWhileBlocked marks a harness whose open dialog leaves a bare composer,
+	// which the presend check reads as empty. A released row stays held while
+	// herdr says its pane is blocked, until its wait runs out (hk 12359).
+	heldWhileBlocked bool
 	// queued reports the harness's "accepted into the submit-later queue"
 	// evidence on a visible read; nil means the harness shows none.
 	queued func(screen string) bool
@@ -123,7 +127,7 @@ var relayHarnessAdapters = map[string]relayHarnessAdapter{
 	"codex":  {queued: relayQueuedClaudeCodex, proof: relayProofTranscriptEcho, observe: true},
 	"devin":  {composerEdge: isDevinDividerLine, composerGlyph: "❭", queued: devinQueued, proof: relayProofTranscriptEcho, maxAttempts: relayDevinMaxInjectAttempts},
 	"grok":   {proof: relayProofEchoAndWorking, observe: true},
-	"omp":    {composerRow: relayOmpComposerRow, composerGlyph: ompComposerGlyph, composerHint: ompComposerHint, composerCounterHint: ompAgentsHintRE, drawsLate: true, turnRunning: relayOmpTurnRunning, proof: relayProofTranscriptEcho, observe: true, workingUnprovable: true},
+	"omp":    {composerRow: relayOmpComposerRow, composerGlyph: ompComposerGlyph, composerHint: ompComposerHint, composerCounterHint: ompAgentsHintRE, drawsLate: true, turnRunning: relayOmpTurnRunning, heldWhileBlocked: true, proof: relayProofTranscriptEcho, observe: true, workingUnprovable: true},
 	"cmd":    {composerEdge: isClaudeDividerLine, composerGlyph: "❯", proof: relayProofEchoAndWorking, observe: true, paneTransport: true, workingUnprovable: true},
 }
 
@@ -213,6 +217,13 @@ func (adapter relayHarnessAdapter) emptyComposerRow(row string) bool {
 func relayDrawsLate(harness string) bool {
 	adapter, ok := relayAdapterFor(harness)
 	return ok && adapter.drawsLate
+}
+
+// relayHarnessHeldWhileBlocked reports whether a released row of harness stays
+// held while its pane is blocked (hk 12359).
+func relayHarnessHeldWhileBlocked(harness string) bool {
+	adapter, ok := relayAdapterFor(harness)
+	return ok && adapter.heldWhileBlocked
 }
 
 // relayAdapterFor looks a harness name up case-insensitively. An empty or

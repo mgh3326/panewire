@@ -237,6 +237,15 @@ type t12359Opts struct {
 // nonces become the rows' own.
 func t12359Batch(t *testing.T, before, batch string, singles []string, opts t12359Opts) (typed, kinds []string, reasons []string) {
 	t.Helper()
+	rig, rows, dir := t12359Rig(t, before, batch, singles, opts)
+	rig.node.relayBusyManager().deliver(t.Context(), rows, false)
+	kinds, reasons = t12359Events(rig)
+	return t12359Lines(t, filepath.Join(dir, "typed")), kinds, reasons
+}
+
+// t12359Rig is t12359Batch's node, rows and fake pane, with nothing sent yet.
+func t12359Rig(t *testing.T, before, batch string, singles []string, opts t12359Opts) (*t3276Rig, []relayHeld, string) {
+	t.Helper()
 	rig := t3276Start(t)
 	lease := relayOccupant{Agent: "omp", Name: t3276Worker, Terminal: "t1"}.key()
 	var rows []relayHeld
@@ -297,14 +306,27 @@ case "$1 $2" in
     *) n=$(( $(cat "$d/singles" 2>/dev/null || echo 0) + 1 )); echo $n > "$d/singles"; echo "single$n" > "$d/stage"
       `+cmp.Or(opts.onSingle, ":")+` ;;
   esac ;;
+"agent send-keys") echo return >> "$d/keys" ;;
 esac
 `)
-	rig.node.relayBusyManager().deliver(t.Context(), rows, false)
-	body, err := os.ReadFile(filepath.Join(dir, "typed"))
+	return rig, rows, dir
+}
+
+// t12359Lines is the lines of a file the fake wrote, none if it wrote none.
+func t12359Lines(t *testing.T, path string) []string {
+	t.Helper()
+	body, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
-	typed = strings.Split(strings.TrimSuffix(string(body), "\n"), "\n")
+	if len(body) == 0 {
+		return nil
+	}
+	return strings.Split(strings.TrimSuffix(string(body), "\n"), "\n")
+}
+
+// t12359Events drains what the node has emitted.
+func t12359Events(rig *t3276Rig) (kinds, reasons []string) {
 	for {
 		select {
 		case event := <-rig.events:
@@ -313,7 +335,7 @@ esac
 				reasons = append(reasons, string(event.Payload))
 			}
 		default:
-			return typed, kinds, reasons
+			return kinds, reasons
 		}
 	}
 }
@@ -535,6 +557,75 @@ func TestOmpEchoOnOneReadSurvivesTheOtherFailing_12359(t *testing.T) {
 			}
 			if got := calls(); task683Count(got, "prompt") != 1 || task683Count(got, "send-keys") != 0 {
 				t.Fatalf("herdr calls = %q, want one prompt and no return", got)
+			}
+		})
+	}
+}
+
+// mergewake r5117791490: after the first split row the agent opens an ask
+// dialog, whose bare composer passes the empty check. The second row stays held
+// and is not typed into it; the next idle wake sends it alone. The screen after
+// the first row is the ask-open capture with that row's echo put above it.
+func TestOmpSplitRowStaysHeldWhileBlocked_12359(t *testing.T) {
+	for name, failReads := range map[string][]int{"first attempt": nil, "after a failed read": {1}} {
+		t.Run(name, func(t *testing.T) {
+			rig, rows, dir := t12359Rig(t, "working-empty", "working-steering-batch", []string{"working-steering-first", "working-steering-second"},
+				t12359Opts{failReads: failReads, onSingle: `[ -e "$d/answered" ] || echo blocked > "$d/status"`})
+			askVisible, askUnwrapped := omp1991(t, "ask-open")
+			for key, screen := range map[string]string{"visible": askVisible, "recent-unwrapped": askUnwrapped} {
+				screen = " " + relayNonce(rows[0]) + " progress a\n" + screen
+				if err := os.WriteFile(filepath.Join(dir, "single1."+key), []byte(screen), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			manager, store, pane := rig.node.relayBusyManager(), rig.node.relayStore(), rows[0].Pane
+			t.Cleanup(func() {
+				manager.mu.Lock()
+				defer manager.mu.Unlock()
+				for _, cancel := range manager.waits {
+					cancel()
+				}
+			})
+			for _, row := range rows {
+				row.MaxWait = time.Hour
+				if _, err := store.InsertRelayHeld(t.Context(), row); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			manager.release(t.Context(), pane, false)
+			kinds, reasons := t12359Events(rig)
+			typed := t12359Lines(t, filepath.Join(dir, "typed"))
+			if len(typed) != 1 || !strings.Contains(typed[0], "progress a") {
+				t.Fatalf("typed = %q, want only the first row", typed)
+			}
+			if keys := t12359Lines(t, filepath.Join(dir, "keys")); len(keys) != 0 {
+				t.Fatalf("returns pressed = %d, want none", len(keys))
+			}
+			if t3276Count(kinds, "relay.delivered") != 1 || len(reasons) != 0 || t3276Count(kinds, "relay.dropped") != 0 {
+				t.Fatalf("kinds=%v unconfirmed=%v, want only the first row acknowledged", kinds, reasons)
+			}
+			held, err := store.RelayHeldForPane(t.Context(), pane)
+			if err != nil || len(held) != 1 || held[0].EventID != rows[1].EventID {
+				t.Fatalf("held = %+v err = %v, want the second row", held, err)
+			}
+
+			for file, value := range map[string]string{"status": "idle", "stage": "before", "answered": ""} {
+				if err := os.WriteFile(filepath.Join(dir, file), []byte(value), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			manager.release(t.Context(), pane, false)
+			kinds, reasons = t12359Events(rig)
+			typed = t12359Lines(t, filepath.Join(dir, "typed"))
+			if len(typed) != 2 || !strings.Contains(typed[1], "progress b") {
+				t.Fatalf("typed = %q, want the second row added alone", typed)
+			}
+			if t3276Count(kinds, "relay.delivered") != 1 || len(reasons) != 0 {
+				t.Fatalf("kinds=%v unconfirmed=%v, want the second row delivered", kinds, reasons)
+			}
+			if held, err := store.RelayHeldForPane(t.Context(), pane); err != nil || len(held) != 0 {
+				t.Fatalf("held = %+v err = %v, want none", held, err)
 			}
 		})
 	}

@@ -1147,7 +1147,7 @@ func (manager *relayBusyManager) filterDeliverableHeld(parent context.Context, i
 	pane := survivors[0].Pane
 	var occupant relayOccupant
 	occupantKnown, unverifiable := false, false
-	paneWorkingUnprovable := false
+	paneWorkingUnprovable, paneBlocked := false, false
 	runner := manager.client.relayRunnerFor(survivors[0].JobID, pane)
 	if runner == nil {
 		unverifiable = true
@@ -1166,6 +1166,7 @@ func (manager *relayBusyManager) filterDeliverableHeld(parent context.Context, i
 				status, _ := parseRelayAgentStatus(output)
 				harness = parseRelayAgentHarness(output)
 				paneWorkingUnprovable = relayPaneWorkingUnprovable(status, harness)
+				paneBlocked = status == "blocked"
 			} else {
 				unverifiable = true
 			}
@@ -1197,6 +1198,11 @@ func (manager *relayBusyManager) filterDeliverableHeld(parent context.Context, i
 			// pane to turn idle; the lease gate above drops it once the pane is
 			// gone or reused.
 			manager.expireHeldLease(parent, item, relayDroppedJobEnded, harness)
+			continue
+		}
+		if paneBlocked && !expired && relayHarnessHeldWhileBlocked(harness) {
+			// hk 12359: typed now, the row would answer the open dialog. It is
+			// still in the store; the release re-arms its wait.
 			continue
 		}
 		if paneWorkingUnprovable {

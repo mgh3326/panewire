@@ -223,6 +223,10 @@ Three omp 19.9.1 behaviours have their own rules (hk 12359):
   cut line would show only the first nonce. Its rows are typed one by one, and
   each passes the release gate again before it is typed.
 
+A released omp row also stays held while its pane is blocked, because an open
+dialog leaves a composer that reads as empty. A wait that has run out releases
+it as before.
+
 cmd uses the same proof, and its transport is different: herdr answers
 `agent get` and `agent read` for a cmd pane but refuses `agent prompt` and
 `agent send-keys` with `agent_not_ready` ("not an active named agent"), so the
