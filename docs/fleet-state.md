@@ -38,7 +38,7 @@ Each `(host, kind, key)` triple names one latest value.
 | kind | key | publisher | body |
 |---|---|---|---|
 | `quota` | account key (`<pool>:<16-hex>`) | the node that runs the measurement | `quota`: `account_key`, `pool`, `source` (측정 소스), `buckets[]` (`window`, `used_pct`, `resets_at`, `scope`, `model`), `free_bucket` (`state`, `resets_at`) for a pool with a free tier (devin's SWE-2 bucket; a free-only reading may carry no bucket), `balance` (commandcode의 남은 provider credits, 없으면 unknown) |
-| `load` | empty | the hub, computed from the node's own heartbeats with `/etc/panewire/placement.json` | `load`: `load_ratio`, `score`, `accepting`, `usable`, `connected`, `slot_full`, `active_jobs`, `reason` |
+| `load` | empty | the hub, computed from the node's own heartbeats with `/etc/panewire/placement.json` | `load`: `load_ratio`, `score`, `accepting`, `usable`, `connected`, `slot_full`, `active_jobs`, `reason`, optional node readings `memory_free_pct`, `swap_used_mb`, `swap_in_per_s`, `pressure` |
 | `publisher` | empty | the hub, from the node's connection | `publisher`: `connected`, `last_seen` |
 | `readiness` | empty | the hub, from the node's heartbeat and its own launch counts | `readiness`: `readiness_unknown`, `readiness` (the node's report), `backoff_until` (harness kind to time). See [placement.md](placement.md#readiness) |
 
@@ -48,7 +48,9 @@ Each `(host, kind, key)` triple names one latest value.
 - **Load.** The node already publishes its raw load and memory in its
   heartbeat. The hub adds the placement policy (score, task
   slots, acceptance) through the same computation as `GET /v1/placement`, but
-  without the wake-on-spill side effect. `measured_at` is the time of that
+  without the wake-on-spill side effect. The load value includes each node
+  memory reading when the node sent it; absent readings are omitted, and a
+  pressure level of zero is present. `measured_at` is the time of that
   computation. `accepting` is placement's effective acceptance: connected,
   accepting after operator overrides, and no memory pressure. `usable` is
   placement's own verdict for the host.

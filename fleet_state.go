@@ -125,6 +125,11 @@ type FleetStateBucket struct {
 type FleetStateLoad struct {
 	LoadRatio float64 `json:"load_ratio"`
 	Score     float64 `json:"score"`
+	// Node memory readings are optional; nil readings stay absent on the wire.
+	MemoryFreePct *float64 `json:"memory_free_pct,omitempty"`
+	SwapUsedMB    *float64 `json:"swap_used_mb,omitempty"`
+	SwapInPerS    *float64 `json:"swap_in_per_s,omitempty"`
+	Pressure      *float64 `json:"pressure,omitempty"`
 	// Accepting is the node's effective acceptance as placement computes it
 	// (connected, operator/override acceptance, no memory pressure); Usable
 	// is placement's own verdict for this host (placementUsable).
@@ -604,6 +609,10 @@ func (h *HubServer) publishFleetLoad(ctx context.Context, now time.Time) {
 			Reason:          reason,
 			Source:          source,
 			Signals:         candidate.Signals,
+			MemoryFreePct:   candidate.MemoryFreePct,
+			SwapUsedMB:      candidate.SwapUsedMB,
+			SwapInPerS:      candidate.SwapInPerS,
+			Pressure:        candidate.Pressure,
 			Laptop:          candidate.power.Laptop,
 			PowerSource:     candidate.power.PowerSource,
 			PowerReportedAt: powerReportedAt(candidate.power.ReportedAt),

@@ -192,6 +192,9 @@ func TestFleetStateLoadMirrorsPlacement(t *testing.T) {
 	writeTestFile(t, policyPath, `{"local_machine":"node-a","spill_targets":["node-b"],"max_active_jobs":5,"load_ratio":0.5,"capacity_weight":{"node-a":2}}`)
 	hub, server := fsHub(t, policyPath)
 	fsConnectNode(t, hub, server, "node-a", fsNodeAToken)
+	hub.mu.Lock()
+	hub.nodes["node-a"].hostMemory = &HubHostMemory{FreePct: memoryFloat(42), SwapUsedMB: memoryFloat(7), SwapInPerS: memoryFloat(0), Pressure: memoryFloat(0), Source: "proc_meminfo"}
+	hub.mu.Unlock()
 	now := time.Now().UTC()
 	hub.publishFleetLoad(t.Context(), now)
 	hub.mu.Lock()
@@ -212,6 +215,39 @@ func TestFleetStateLoadMirrorsPlacement(t *testing.T) {
 		if message.Load.Score != candidate.Score || message.Load.Connected != candidate.Connected || message.Load.Reason != candidate.Reason {
 			t.Fatalf("%s load %+v differs from placement %+v", candidate.Machine, message.Load, candidate)
 		}
+	}
+	status, body := fsGet(t, server, "/v1/state", fsOperator())
+	if status != http.StatusOK {
+		t.Fatalf("GET /v1/state status=%d body=%s", status, body)
+	}
+	var snapshot fleetStateSnapshot
+	if err := json.Unmarshal(body, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	var nodeA, nodeB map[string]json.RawMessage
+	for _, message := range snapshot.States {
+		if message.Kind != fleetStateKindLoad || message.Load == nil {
+			continue
+		}
+		raw, _ := json.Marshal(message.Load)
+		var fields map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &fields)
+		if message.Host == "node-a" {
+			nodeA = fields
+		} else if message.Host == "node-b" {
+			nodeB = fields
+		}
+	}
+	for _, field := range []string{"memory_free_pct", "swap_used_mb", "swap_in_per_s", "pressure"} {
+		if len(nodeA[field]) == 0 || string(nodeA[field]) == "null" {
+			t.Fatalf("node-a snapshot omitted %s: %s", field, body)
+		}
+		if len(nodeB[field]) != 0 {
+			t.Fatalf("node-b snapshot emitted absent %s: %s", field, body)
+		}
+	}
+	if string(nodeA["pressure"]) != "0" {
+		t.Fatalf("zero pressure was not preserved: %s", body)
 	}
 	a, _ := fsLatest(hub, "node-a", fleetStateKindLoad, "")
 	b, _ := fsLatest(hub, "node-b", fleetStateKindLoad, "")
