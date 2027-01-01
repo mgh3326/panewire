@@ -338,35 +338,38 @@ func TestPaneSweepLostCloseRecoveredReason(t *testing.T) {
 	}
 }
 
+// lostCloseFaults make the notice's facts unreadable until mended.
+var lostCloseFaults = []struct {
+	name  string
+	apply func(*testing.T, *paneSweepFixture) (mend func())
+}{
+	{"shared job unreadable", func(_ *testing.T, f *paneSweepFixture) func() {
+		f.a.JobStore = revokingJobStore{JobStore: f.store, onGet: func() error { return context.DeadlineExceeded }}
+		return func() { f.a.JobStore = f.store }
+	}},
+	{"invalid owner fields", func(_ *testing.T, f *paneSweepFixture) func() {
+		rec := f.store.records["j"]
+		rec["owner_node"] = "node-a"
+		return func() { delete(rec, "owner_node") }
+	}},
+	{"unreadable ledger", func(t *testing.T, f *paneSweepFixture) func() {
+		path := filepath.Join(f.a.Jobs, "j", "events", "99999-job.note.json")
+		if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return func() {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}},
+}
+
 // A shared job or ledger the sweep cannot read leaves the close unjudged: no
 // notice, no job.reaped, the quota lease and the lane kept, and a later pass
 // that can read them tells the owner once.
 func TestPaneSweepLostCloseUnknown(t *testing.T) {
-	for _, fault := range []struct {
-		name  string
-		apply func(*testing.T, *paneSweepFixture) (mend func())
-	}{
-		{"shared job unreadable", func(_ *testing.T, f *paneSweepFixture) func() {
-			f.a.JobStore = revokingJobStore{JobStore: f.store, onGet: func() error { return context.DeadlineExceeded }}
-			return func() { f.a.JobStore = f.store }
-		}},
-		{"invalid owner fields", func(_ *testing.T, f *paneSweepFixture) func() {
-			rec := f.store.records["j"]
-			rec["owner_node"] = "node-a"
-			return func() { delete(rec, "owner_node") }
-		}},
-		{"unreadable ledger", func(t *testing.T, f *paneSweepFixture) func() {
-			path := filepath.Join(f.a.Jobs, "j", "events", "99999-job.note.json")
-			if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			return func() {
-				if err := os.Remove(path); err != nil {
-					t.Fatal(err)
-				}
-			}
-		}},
-	} {
+	for _, fault := range lostCloseFaults {
 		for _, recorded := range []bool{false, true} {
 			name := fault.name
 			if recorded {
@@ -548,5 +551,62 @@ func TestPaneSweepLostCloseLongCheckoutPath(t *testing.T) {
 	patch := filepath.Join(f.a.Jobs, "j", AbandonedWorktreeFile)
 	if len(cwd) < 1900 || !strings.Contains(body, "last working directory: "+cwd+";") || !strings.HasSuffix(body, patch) {
 		t.Fatalf("checkout path of %d bytes, notice of %d bytes: %q", len(cwd), len(body), body)
+	}
+}
+
+// herdr gives a closed pane's id out again. The owed reap of an unjudged close
+// does not wait for that id to be free, and closes nothing under it.
+func TestPaneSweepLostCloseUnknownReusedPane(t *testing.T) {
+	for _, occupant := range []string{"another agent", "a shell"} {
+		for _, fault := range lostCloseFaults {
+			t.Run(fault.name+", then "+occupant, func(t *testing.T) {
+				f := lostCloseFixture(t, func(f *paneSweepFixture) { seedLedgerQuota(t, f.a, "j", 7) })
+				var mend func()
+				read := f.sweeper.TaskState
+				f.sweeper.TaskState = func(ctx context.Context, task string) (TaskStatus, error) {
+					if mend == nil && f.shut["p-j"] {
+						mend = fault.apply(t, f)
+					}
+					return read(ctx, task)
+				}
+				f.at(0)
+				f.at(61)
+				if mend == nil || len(f.ownerNotices()) != 0 {
+					t.Fatalf("fault %v notices %v", mend != nil, f.ownerNotices())
+				}
+
+				f.shut["p-j"] = false
+				f.names["p-j"], f.sessions["p-j"] = "someone-else", `{"kind":"id","value":"other"}`
+				if occupant == "a shell" {
+					base := f.runner.Do
+					f.runner.Do = func(c Command) Result {
+						if c.Name == "herdr" && strings.Join(c.Args, " ") == "agent list" {
+							return Result{Out: `{"result":{"agents":[]}}`}
+						}
+						return base(c)
+					}
+				}
+				f.endedSweep(123, time.Hour)
+				if len(f.ownerNotices()) != 0 {
+					t.Fatalf("told while unreadable: %v", f.ownerNotices())
+				}
+				mend()
+				f.restart()
+				f.endedSweep(185, time.Hour)
+				f.endedSweep(247, time.Hour)
+
+				got := f.ownerNotices()
+				if len(got) != 1 || emitArg(got[0], "--event-id") != "lost-close-j-7" || !strings.Contains(emitArg(got[0], "--text"), "quota_stop") {
+					t.Fatalf("notices %v reap %v warnings %s", got, f.reaped("j"), f.warnings())
+				}
+				pools, err := f.a.ledger().QuotaPools(t.Context(), "j")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if f.reaped("j") == nil || len(pools) != 0 || !slices.Equal(f.closed(), []string{"p-j"}) {
+					t.Fatalf("reap %v pools %v closed %v", f.reaped("j"), pools, f.closed())
+				}
+			})
+		}
 	}
 }

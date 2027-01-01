@@ -700,8 +700,10 @@ a successor, a completion or another owner. If the ledger or the shared job
 cannot be read, or the shared job's owner fields are invalid, and no other fact
 rules the notice out, the sweep warns and leaves the job unreaped: this step
 releases no quota lease and removes no lane or worktree, and the next pass
-judges it again. The [checkout sweep](#checkout-sweep) still judges a job-owned
-checkout by its own rules. The sweep sends the notice before recording
+judges it again. The pane is on record as gone, so that pass does not wait for
+its id to be free: unless herdr lists the job's own agent there, it finishes the
+reap and closes nothing. The [checkout sweep](#checkout-sweep) still judges a
+job-owned checkout by its own rules. The sweep sends the notice before recording
 `job.reaped` and reuses the id on retry.
 
 ## Timing

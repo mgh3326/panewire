@@ -282,7 +282,7 @@ func (a *App) recordPaneSweepEndIntent(ctx context.Context, j Job, end paneSweep
 	attempt := viewLedger(j.Events).Attempt
 	for i := len(j.Events) - 1; i >= 0; i-- {
 		ev := j.Events[i]
-		if ev.Kind != paneSweepEndIntentKind || str(ev.Payload, "attempt") != attempt {
+		if ev.Kind != paneSweepEndIntentKind || str(ev.Payload, "attempt") != attempt || payloadBool(ev.Payload, "pane_gone") {
 			continue
 		}
 		if paneSweepEndMatches(ev.Payload, end) {
@@ -310,6 +310,26 @@ func (a *App) recordPaneSweepEndIntent(ctx context.Context, j Job, end paneSweep
 		payload["leftover_shell"] = true
 	}
 	return a.event(ctx, j.ID, paneSweepEndIntentKind, payload)
+}
+
+// recordPaneSweepPaneGone puts on record that this attempt's pane is closed or
+// verified gone, so a reap that has to wait does not depend on herdr leaving
+// the pane id free. The record carries no end: paneSweepEndIntent skips it.
+func (a *App) recordPaneSweepPaneGone(ctx context.Context, j Job) error {
+	if paneSweepPaneGone(j) {
+		return nil
+	}
+	return a.event(ctx, j.ID, paneSweepEndIntentKind, map[string]any{
+		"attempt": viewLedger(j.Events).Attempt, "pane_gone": true,
+	})
+}
+
+// paneSweepPaneGone reads that record, whoever owns the job by now.
+func paneSweepPaneGone(j Job) bool {
+	attempt := viewLedger(j.Events).Attempt
+	return slices.ContainsFunc(j.Events, func(ev Event) bool {
+		return ev.Kind == paneSweepEndIntentKind && str(ev.Payload, "attempt") == attempt && payloadBool(ev.Payload, "pane_gone")
+	})
 }
 
 // cancelPaneSweepEndIntent withdraws the attempt's end intent: the close it
@@ -987,6 +1007,18 @@ func (s *TaskPaneSweeper) pass(ctx context.Context, a *App, ownerAge time.Durati
 		// A live job that already ended as escalated or lost keeps its failure
 		// rep owed until it is final (outcome_failed.go).
 		s.observeFailure(ctx, a, j, task)
+		// A lost close left unjudged owes its reap, and its pane is gone: unless
+		// herdr lists the job's own agent there, whatever holds the id now is
+		// another's.
+		if paneSweepPaneGone(j) && paneOwnershipProof(j, agents) != "" {
+			end, ok := paneSweepEndIntent(j)
+			if !ok {
+				end = paneSweepJobEnd(j, "")
+			}
+			gone := SweptPane{Job: j.ID, Pane: j.Pane, Role: paneSweepRole(j), Reason: SweepPaneGone}
+			settle(j, task, end, s.finishGonePane(ctx, a, j, task, end, gone))
+			continue
+		}
 		// A task that ended decides the end state; a closed job whose task is
 		// still live, or unreadable, ends by its own record.
 		end, eligible := paneSweepTaskEnd(status)
@@ -2133,6 +2165,26 @@ func (s *TaskPaneSweeper) paneUnlisted(ctx context.Context, a *App, j Job, task 
 	return s.paneUnlistedHeld(ctx, a, current, task, swept, reason)
 }
 
+// finishGonePane finishes a reap whose pane is on record as gone
+// (recordPaneSweepPaneGone). It asks nothing of the pane id and closes nothing.
+func (s *TaskPaneSweeper) finishGonePane(ctx context.Context, a *App, j Job, task string, end paneSweepEnd, swept SweptPane) paneSweepClose {
+	if s.Exclusive != nil {
+		defer s.Exclusive()()
+	}
+	tryCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	current, unlock, refusal := a.lockUnchangedEnd(tryCtx, j)
+	if refusal != "" {
+		return paneSweepKept(refusal)
+	}
+	defer unlock()
+	if !s.closeStillEnded(ctx, j, current, task, end, true) {
+		return paneSweepKept("job_changed")
+	}
+	s.reapSweptPaneHeld(ctx, a, current, current, task, end, jobSession{}, false, a.Now())
+	return paneSweepClose{swept: swept}
+}
+
 func (s *TaskPaneSweeper) paneUnlistedHeld(ctx context.Context, a *App, j Job, task string, swept SweptPane, reason string) paneSweepClose {
 	if reason != "pane_unlisted" {
 		return paneSweepUnproven(reason)
@@ -2324,6 +2376,9 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	// Before the quota and the lane are let go: a lost close that cannot be
 	// judged stays unreaped, and the next pass judges it again.
 	if end.reason == "job_lost" && !end.leftoverShell && successor == "" && !lossSettledElsewhere && !IsJobReassigned(markErr) {
+		if err := a.recordPaneSweepPaneGone(ctx, latest); err != nil {
+			a.warn("pane of job %s not recorded as gone: %v", latest.ID, err)
+		}
 		if err := s.announceLostClose(ctx, a, latest, task, end); err != nil {
 			a.warn("lost close of job %s not judged; not reaped: %v", latest.ID, err)
 			return
