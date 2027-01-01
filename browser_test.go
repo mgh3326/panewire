@@ -854,6 +854,15 @@ func TestBrowserChromeSwitchValues(t *testing.T) {
 		want string
 	}{
 		{"chrome", []string{"chrome", "--user-data-dir=/tmp/a folder"}, "/tmp/a folder"},
+		{"chrome", []string{"chrome", "-user-data-dir=/tmp/a folder"}, "/tmp/a folder"},
+		{"chrome", []string{"chrome", "--user-data-dir=/tmp/run", "-user-data-dir=/work/protected"}, "/work/protected"},
+		{"chrome", []string{"chrome", "-user-data-dir=/work/protected", "--user-data-dir=/tmp/run"}, "/tmp/run"},
+		{"chrome", []string{"chrome", "--user-data-dir=/tmp/run", "-user-data-dir", "/tmp/positional"}, ""},
+		{"chrome", []string{"chrome", "-user-data-dir", "-user-data-dir=/tmp/selected"}, "/tmp/selected"},
+		{"chrome", []string{"chrome", "-user-data-dir=/tmp/run", "--", "-user-data-dir=/tmp/ignored"}, "/tmp/run"},
+		{"chrome", []string{"chrome", "---user-data-dir=/tmp/ignored"}, ""},
+		{"chrome", []string{"chrome", "user-data-dir=/tmp/ignored"}, ""},
+		{"firefox", []string{"firefox", "-user-data-dir=/tmp/ignored"}, ""},
 		{"chrome", []string{"chrome", "--user-data-dir=/tmp/run", "--user-data-dir=/work/protected"}, "/work/protected"},
 		{"chrome", []string{"chrome", "--user-data-dir=/work/protected", "--user-data-dir=/tmp/run"}, "/tmp/run"},
 		{"chrome", []string{"chrome", "--user-data-dir=/work/protected", "--user-data-dir", "/tmp/positional"}, ""},
@@ -880,12 +889,14 @@ func TestBrowserLastProfileKeep(t *testing.T) {
 		Scope: "jobs", Keep: []browserKeep{{Profile: protected, Lane: "sample"}},
 	}}
 	p := browserFixture(t, "linux")[12]
-	p.profile = browserProfile(p.name, []string{"chrome", "--user-data-dir=/tmp/run", "--user-data-dir=" + protected})
-	listing := browserListing{}
-	listing.add(pass.judge(p, browserOwner{Pane: "p", Gone: pass.now.Add(-browserGrace)}, ""))
-	row := listing.Rows[0]
-	if row.Reason != "named_by_lane" || row.Verdict != "keep" || listing.WouldQuit != 0 {
-		t.Fatalf("protected browser contributed %d bytes with verdict %s/%s", listing.WouldQuit, row.Verdict, row.Reason)
+	for _, prefix := range []string{"-", "--"} {
+		p.profile = browserProfile(p.name, []string{"chrome", "--user-data-dir=/tmp/run", prefix + "user-data-dir=" + protected})
+		listing := browserListing{}
+		listing.add(pass.judge(p, browserOwner{Pane: "p", Gone: pass.now.Add(-browserGrace)}, ""))
+		row := listing.Rows[0]
+		if row.Reason != "named_by_lane" || row.Verdict != "keep" || listing.WouldQuit != 0 {
+			t.Errorf("%s switch: protected browser contributed %d bytes with verdict %s/%s", prefix, listing.WouldQuit, row.Verdict, row.Reason)
+		}
 	}
 }
 

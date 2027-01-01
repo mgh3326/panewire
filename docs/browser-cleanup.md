@@ -31,9 +31,10 @@ and their parent chains. A change of identity or parent in a browser or its
 ancestors triggers a fresh snapshot, up to three attempts in the pass.
 Persistent changes or other read failures in those chains cancel the pass.
 
-Only browsers supply arguments. Chromium browsers use `--user-data-dir=<folder>`
-before `--`. A bare `--user-data-dir` selects the default profile. Firefox
-uses `-profile <folder>`. Other processes can link a browser to a pane.
+The observer reads arguments only for browsers. Chromium uses the last
+`--user-data-dir=<folder>` or `-user-data-dir=<folder>` before `--`. A final
+bare switch selects the default profile. Firefox uses `-profile <folder>`.
+Other processes can link a browser to a pane.
 The node counts each tree once under its outermost browser.
 The row displays the root's profile. A named profile anywhere in the tree
 protects the whole tree. In `jobs` scope a default browser profile also

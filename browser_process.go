@@ -398,9 +398,9 @@ func browserProfile(name string, args []string) string {
 			}
 			continue
 		}
-		// Chromium keeps the last switch. A bare switch clears an
-		// earlier directory without consuming the next positional value.
-		if key, value, _ := strings.Cut(arg, "="); key == "--user-data-dir" {
+		// Both POSIX prefixes address the same Chromium switch. The
+		// last one wins, and a bare switch clears the earlier directory.
+		if key, value, _ := strings.Cut(arg, "="); key == "--user-data-dir" || key == "-user-data-dir" {
 			profile = value
 		}
 	}
