@@ -260,3 +260,41 @@ func relayFirstDeliveryRows(t *testing.T, store *Store) string {
 	}
 	return out
 }
+
+func TestRelayPaneReplyLastAt(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "store.sqlite3")
+	store, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 1, "pane-a", "answer", "order", base.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 1, "pane-a", "answer", "order", base.Add(5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordRelayDeliveredText(ctx, "lane-a", 2, "pane-a", "older answer", "decision", base); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := store.RelayPaneReplyLastAt(ctx, "pane-a")
+	if err != nil || !ok || got.UnixMilli() != base.Add(time.Minute).UnixMilli() {
+		t.Fatalf("reply last at = %v ok=%t err=%v, want %v", got, ok, err, base.Add(time.Minute))
+	}
+	if _, err := store.db.Exec("DROP TABLE relay_pane_reply"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.db.Close()
+	got, ok, err = upgraded.RelayPaneReplyLastAt(ctx, "pane-a")
+	if err != nil || ok {
+		t.Fatalf("reply last at after adding empty table = %v ok=%t err=%v, want none", got, ok, err)
+	}
+}

@@ -64,23 +64,34 @@ func laneEventAnswersDecision(notifyType, eventID string) bool {
 // on this answer must fail closed. A job whose newest spawned pane is not pane
 // answers ErrJobPaneChanged, so a reused job id cannot vouch for another pane.
 func OpenLaneQuestion(inboxRoot, jobID, pane string, now time.Time, timeout time.Duration) (string, bool, error) {
+	id, _, open, _, err := OpenLaneQuestionAt(inboxRoot, jobID, pane, now, timeout)
+	return id, open, err
+}
+
+// OpenLaneQuestionAt is OpenLaneQuestion and also returns the timestamp of
+// the newest lane question and whether the ledger is completed without any
+// waiting-decision or decision-resumed record. A close guard can use that
+// state to limit independently recorded replies to completed jobs.
+func OpenLaneQuestionAt(inboxRoot, jobID, pane string, now time.Time, timeout time.Duration) (string, time.Time, bool, bool, error) {
 	if !validID(jobID) || pane == "" {
-		return "", false, errors.New("invalid job or pane")
+		return "", time.Time{}, false, false, errors.New("invalid job or pane")
 	}
 	if timeout <= 0 {
 		timeout = DefaultDecisionTimeout
 	}
-	since, resumed, spawned, err := readJobDecisionLedger(filepath.Join(inboxRoot, "jobs", jobID, "events"))
+	ledger, err := readJobDecisionLedger(filepath.Join(inboxRoot, "jobs", jobID, "events"))
 	if err != nil {
-		return "", false, err
+		return "", time.Time{}, false, false, err
 	}
 	// A job whose launch failed before its spawn receipt committed has no
 	// job.spawned to compare: the caller's pane is the only identity its records
 	// can have, and the hk 3179 no-work path still needs to release it.
-	if spawned != "" && spawned != pane {
-		return "", false, ErrJobPaneChanged
+	if ledger.spawned != "" && ledger.spawned != pane {
+		return "", time.Time{}, false, false, ErrJobPaneChanged
 	}
-	return openQuestionSince(inboxRoot, pane, since, resumed, now, timeout)
+	id, at, open, err := openQuestionSince(inboxRoot, pane, ledger.since, ledger.resumed, now, timeout)
+	eligible := ledger.completed && !ledger.waitingDecision && !ledger.decisionResumed
+	return id, at, open, eligible, err
 }
 
 // noOpenAttemptQuestion is the close guard of an attempt that wrote no
@@ -90,62 +101,71 @@ func OpenLaneQuestion(inboxRoot, jobID, pane string, now time.Time, timeout time
 // as OpenLaneQuestion's do.
 func noOpenAttemptQuestion(a *App, jobID, pane string, claimed, now time.Time) bool {
 	inboxRoot := filepath.Dir(a.Jobs)
-	since, resumed, _, err := readJobDecisionLedger(filepath.Join(inboxRoot, "jobs", jobID, "events"))
+	ledger, err := readJobDecisionLedger(filepath.Join(inboxRoot, "jobs", jobID, "events"))
 	if err != nil {
 		return false
 	}
-	if claimed.After(since) {
-		since = claimed
+	if claimed.After(ledger.since) {
+		ledger.since = claimed
 	}
-	_, open, err := openQuestionSince(inboxRoot, pane, since, resumed, now, DecisionTimeout())
+	_, _, open, err := openQuestionSince(inboxRoot, pane, ledger.since, ledger.resumed, now, DecisionTimeout())
 	return err == nil && !open
 }
 
 // openQuestionSince is the question pane is still waiting on among its lane
 // events from since on.
-func openQuestionSince(inboxRoot, pane string, since time.Time, resumed map[string]bool, now time.Time, timeout time.Duration) (string, bool, error) {
+func openQuestionSince(inboxRoot, pane string, since time.Time, resumed map[string]bool, now time.Time, timeout time.Duration) (string, time.Time, bool, error) {
 	latest, err := newestLaneEventFromPane(filepath.Join(inboxRoot, "events-lane"), pane, since)
 	if err != nil {
-		return "", false, err
+		return "", time.Time{}, false, err
 	}
 	if latest.id == "" || !LaneEventAsksDecision(latest.notifyType, latest.text) {
-		return "", false, nil
+		return "", time.Time{}, false, nil
 	}
 	if now.Sub(latest.at) >= timeout {
-		return "", false, nil
+		return "", time.Time{}, false, nil
 	}
 	// A resume answers only the question whose id it names: the watcher stamps
 	// it at write time, which can be after a newer question's mtime, so a time
 	// comparison would let an old resume close a new question (hk 4658).
 	if resumed[latest.id] {
-		return "", false, nil
+		return "", time.Time{}, false, nil
 	}
-	return latest.id, true, nil
+	return latest.id, latest.at, true, nil
 }
 
 // readJobDecisionLedger reads the job's events in ledger order (file-name
-// order) and reports the start of the question window, the event ids
-// job.decision_resumed answered, and the pane the newest job.spawned named.
-func readJobDecisionLedger(dir string) (since time.Time, resumed map[string]bool, spawned string, err error) {
+// order) and reports the start of the question window, question resume ids,
+// newest spawned pane, completion and decision lifecycle records.
+type jobDecisionLedger struct {
+	since           time.Time
+	resumed         map[string]bool
+	spawned         string
+	completed       bool
+	waitingDecision bool
+	decisionResumed bool
+}
+
+func readJobDecisionLedger(dir string) (jobDecisionLedger, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		// A job whose launch never wrote an event has no events folder; that
 		// is an empty ledger, not an unreadable one, or its pane could never
 		// be released (hk 3179).
 		if errors.Is(err, fs.ErrNotExist) {
-			return time.Time{}, nil, "", nil
+			return jobDecisionLedger{}, nil
 		}
-		return time.Time{}, nil, "", err
+		return jobDecisionLedger{}, err
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-	resumed = map[string]bool{}
+	ledger := jobDecisionLedger{resumed: map[string]bool{}}
 	for _, entry := range entries {
 		if !entry.Type().IsRegular() || filepath.Ext(entry.Name()) != ".json" {
 			continue
 		}
 		body, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
-			return time.Time{}, nil, "", err
+			return jobDecisionLedger{}, err
 		}
 		var event struct {
 			Kind string `json:"kind"`
@@ -159,7 +179,7 @@ func readJobDecisionLedger(dir string) (since time.Time, resumed map[string]bool
 			} `json:"payload"`
 		}
 		if err := json.Unmarshal(body, &event); err != nil || event.Kind == "" && event.Type != "job.revoked" {
-			return time.Time{}, nil, "", errors.New("unreadable job event")
+			return jobDecisionLedger{}, errors.New("unreadable job event")
 		}
 		at := eventTime(event.CreatedAt, event.TS)
 		if at.IsZero() {
@@ -169,16 +189,21 @@ func readJobDecisionLedger(dir string) (since time.Time, resumed map[string]bool
 		}
 		switch event.Kind {
 		case "job.spawned":
-			since, spawned = at, event.Payload.PaneID
+			ledger.since, ledger.spawned = at, event.Payload.PaneID
 		case "job.reclaim":
-			since = at
+			ledger.since = at
+		case "job.completed":
+			ledger.completed = true
+		case "job.waiting_decision":
+			ledger.waitingDecision = true
 		case "job.decision_resumed":
+			ledger.decisionResumed = true
 			if event.Payload.EventID != "" {
-				resumed[event.Payload.EventID] = true
+				ledger.resumed[event.Payload.EventID] = true
 			}
 		}
 	}
-	return since, resumed, spawned, nil
+	return ledger, nil
 }
 
 // laneQuestion holds the newest non-info event the pane sent in the question window.

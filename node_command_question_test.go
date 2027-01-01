@@ -2,11 +2,151 @@ package panewire
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestNodeCommandPaneCloseQuestionReply(t *testing.T) {
+	const cwd = "/work/a"
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	questionAt := now.Add(-5 * time.Minute)
+
+	tests := []struct {
+		name   string
+		events []struct {
+			at       time.Time
+			typeName string
+			text     string
+		}
+		reply      string
+		replyAt    time.Time
+		delivery   bool
+		prompt     bool
+		noStore    bool
+		failedRead bool
+		noComplete bool
+		waiting    bool
+		resumed    bool
+		wantClose  bool
+	}{
+		{name: "order reply", reply: "order", replyAt: now.Add(-time.Minute), delivery: true, wantClose: true},
+		{name: "decision reply", reply: "decision", replyAt: now.Add(-time.Minute), delivery: true, wantClose: true},
+		{name: "proven prompt", prompt: true, replyAt: now.Add(-time.Minute), wantClose: true},
+		{name: "no delivery"},
+		{name: "blocked notice", reply: "blocked", replyAt: now.Add(-time.Minute), delivery: true},
+		{name: "findings notice", reply: "findings", replyAt: now.Add(-time.Minute), delivery: true},
+		{name: "info notice", reply: "info", replyAt: now.Add(-time.Minute), delivery: true},
+		{name: "ready notice", reply: "ready", replyAt: now.Add(-time.Minute), delivery: true},
+		{name: "untyped delivery", replyAt: now.Add(-time.Minute), delivery: true},
+		{name: "order before question", reply: "order", replyAt: questionAt.Add(-time.Second), delivery: true},
+		{name: "recent order", reply: "order", replyAt: now.Add(-59 * time.Second), delivery: true},
+		{name: "new question after order", reply: "order", replyAt: now.Add(-time.Minute), delivery: true, events: []struct {
+			at       time.Time
+			typeName string
+			text     string
+		}{{at: now.Add(-30 * time.Second), typeName: "decision", text: "One more?"}}},
+		{name: "unproven prompt", prompt: true, replyAt: now.Add(-time.Minute)},
+		{name: "no store", reply: "order", replyAt: now.Add(-time.Minute), delivery: true, noStore: true},
+		{name: "failed read", reply: "order", replyAt: now.Add(-time.Minute), delivery: true, failedRead: true},
+		{name: "not completed", reply: "order", replyAt: now.Add(-time.Minute), delivery: true, noComplete: true},
+		{name: "waiting decision", reply: "order", replyAt: now.Add(-time.Minute), delivery: true, waiting: true},
+		{name: "resumed another question", reply: "order", replyAt: now.Add(-time.Minute), delivery: true, resumed: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			inbox := t.TempDir()
+			jobEvents := []map[string]any{
+				map[string]any{"kind": "job.claimed", "created_at": questionAt.Add(-2 * time.Minute).Format(time.RFC3339Nano), "payload": map[string]any{"role": "reviewer"}},
+				map[string]any{"kind": "job.spawned", "created_at": questionAt.Add(-time.Minute).Format(time.RFC3339Nano), "payload": map[string]any{"pane_id": "w1:p1", "role": "reviewer"}},
+			}
+			if tc.waiting {
+				jobEvents = append(jobEvents, map[string]any{"kind": "job.waiting_decision", "created_at": questionAt.Add(30 * time.Second).Format(time.RFC3339Nano), "payload": map[string]any{"event_id": "other-question"}})
+			}
+			if tc.resumed {
+				jobEvents = append(jobEvents, map[string]any{"kind": "job.decision_resumed", "created_at": questionAt.Add(45 * time.Second).Format(time.RFC3339Nano), "payload": map[string]any{"event_id": "other-question"}})
+			}
+			if !tc.noComplete {
+				jobEvents = append(jobEvents, map[string]any{"kind": "job.completed", "created_at": questionAt.Add(time.Minute).Format(time.RFC3339Nano)})
+			}
+			markLostJobEvents(t, inbox, "job-a", jobEvents...)
+			writeLaneEventFile(t, inbox, "0001.json", questionAt, map[string]any{"kind": "lane.event", "pane_id": "w1:p1", "event_id": "q1", "notify_type": "decision", "text": "Question?"})
+			for i, event := range tc.events {
+				writeLaneEventFile(t, inbox, fmt.Sprintf("%04d.json", i+2), event.at, map[string]any{"kind": "lane.event", "pane_id": "w1:p1", "event_id": fmt.Sprintf("q%d", i+2), "notify_type": event.typeName, "text": event.text})
+			}
+			var store *Store
+			if !tc.noStore {
+				var err error
+				store, err = OpenStore(filepath.Join(t.TempDir(), "store.sqlite3"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer store.db.Close()
+				if tc.delivery {
+					if err := store.RecordRelayDeliveredText(t.Context(), "lane-a", 1, "w1:p1", "answer", tc.reply, tc.replyAt); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.prompt {
+					result := "proven"
+					if tc.name == "unproven prompt" {
+						result = "unproven"
+					}
+					if _, err := store.db.Exec(`INSERT INTO deliveries(delivery_id,resolved_pane_id,completed_at_ms,submission_result) VALUES('d1','w1:p1',?,?)`, tc.replyAt.UnixMilli(), result); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.failedRead {
+					if err := store.db.Close(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			fake := &nodeFakeHerdr{agents: []string{nodeAgentList(nodeAgentJSON("w1:p1", "job-a", "done", cwd))}, read: nodeReapScreen("❯ ")}
+			client := &HubClient{jobsInboxRoot: inbox, outbox: store, now: func() time.Time { return now }, nodeCloseSettle: time.Millisecond, nodeHerdr: fake.run}
+			args := map[string]any{"pane_id": "w1:p1", "name": "job-a", "agent_status": "done", "cwd": cwd, "question_job": "job-a"}
+			result, code := nodeRun(t, client, nodeCommandPaneClose, args)
+			closed := code == "" && result["outcome"] == nodePaneClosed
+			if closed != tc.wantClose || (tc.wantClose && fake.called("pane", "close") != 1) || (!tc.wantClose && (code != "" || result["outcome"] != nodePaneQuestionOpen || fake.called("pane", "close") != 0)) {
+				t.Fatalf("result=%v code=%q closes=%d, wantClose=%t", result, code, fake.called("pane", "close"), tc.wantClose)
+			}
+		})
+	}
+}
+
+func TestNodeCommandPaneCloseQuestionBlockedNoticeThenOrder(t *testing.T) {
+	const cwd = "/work/a"
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	questionAt := now.Add(-3 * time.Minute)
+	inbox := t.TempDir()
+	markLostJobEvents(t, inbox, "job-a", map[string]any{"kind": "job.spawned", "created_at": questionAt.Add(-time.Minute).Format(time.RFC3339Nano), "payload": map[string]any{"pane_id": "w1:p1"}}, map[string]any{"kind": "job.completed", "created_at": questionAt.Add(time.Minute).Format(time.RFC3339Nano)})
+	writeLaneEventFile(t, inbox, "0001.json", questionAt, map[string]any{"kind": "lane.event", "pane_id": "w1:p1", "event_id": "q1", "notify_type": "decision", "text": "Question?"})
+	store, err := OpenStore(filepath.Join(t.TempDir(), "store.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.db.Close()
+	fake := &nodeFakeHerdr{agents: []string{nodeAgentList(nodeAgentJSON("w1:p1", "job-a", "done", cwd))}, read: nodeReapScreen("❯ ")}
+	client := &HubClient{jobsInboxRoot: inbox, outbox: store, now: func() time.Time { return now }, nodeCloseSettle: time.Millisecond, nodeHerdr: fake.run}
+	args := map[string]any{"pane_id": "w1:p1", "name": "job-a", "agent_status": "done", "cwd": cwd, "question_job": "job-a"}
+	if err := store.RecordRelayDeliveredText(t.Context(), "lane-a", 1, "w1:p1", "blocked review notice", "blocked", questionAt.Add(15*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	result, code := nodeRun(t, client, nodeCommandPaneClose, args)
+	if code != "" || result["outcome"] != nodePaneQuestionOpen || fake.called("pane", "close") != 0 {
+		t.Fatalf("between notice and order: result=%v code=%q closes=%d", result, code, fake.called("pane", "close"))
+	}
+	if err := store.RecordRelayDeliveredText(t.Context(), "lane-a", 2, "w1:p1", "answer", "order", questionAt.Add(66*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	now = questionAt.Add(186 * time.Second)
+	result, code = nodeRun(t, client, nodeCommandPaneClose, args)
+	if code != "" || result["outcome"] != nodePaneClosed || fake.called("pane", "close") != 1 {
+		t.Fatalf("two minutes after order: result=%v code=%q closes=%d", result, code, fake.called("pane", "close"))
+	}
+}
 
 // writeLaneEventFile writes one lane-event record and stamps the mtime the
 // question was asked at.

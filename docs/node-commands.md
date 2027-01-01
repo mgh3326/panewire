@@ -171,8 +171,12 @@ asks or answers. A question is open when the newest non-`info` event asks one
 (by type `decision` or `blocked`, or by an `ESC` text marker), it is younger
 than the six-hour `decisionTimeout`, and no `job.decision_resumed` answers
 it. The text marker also works for old records with no notify type. A later
-non-`info` lane event from the pane answers the question. Stall and idle-wake
-notices are sent by the node. An open question refuses the close with
+non-`info` lane event from the pane answers the question. The node also counts
+an `order` or `decision` it delivered to the pane, or a proven prompt
+submission to that pane, when it was after the question and at least 60 seconds
+ago. Other delivered lane events, including `blocked`, `findings`, `info`,
+untyped events and `ready`, do not count as answers. Stall and idle-wake notices
+are sent by the node. An open question refuses the close with
 `question-open`.
 An unreadable record answers `close_failed`. A ledger whose newest spawned
 pane is another pane answers `pane-changed`.
@@ -182,7 +186,7 @@ pane is another pane answers `pane-changed`.
 | `closed` | Matched and `herdr pane close` succeeded. |
 | `pane-changed` | Identity/status changed, or composer is not proven empty; not closed. |
 | `pane-gone` | No such pane; nothing to close. |
-| `question-open` | `question_job`'s newest lane event from this pane asks an unanswered question; not closed. |
+| `question-open` | `question_job`'s newest lane event from this pane asks an unanswered question and no eligible reply was delivered at least 60 seconds ago; not closed. |
 
 A failed close answers `close_failed`. Acting ops run one at a time per node.
 

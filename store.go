@@ -249,6 +249,15 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// relay_pane_reply records only delivered order and decision replies. It is
+	// intentionally not seeded from relay_delivered: older rows do not preserve
+	// the notify type needed to distinguish a reply from a review notice.
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS relay_pane_reply (
+	 pane TEXT PRIMARY KEY, replied_at INTEGER NOT NULL
+	)`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if _, err := db.Exec(`INSERT INTO relay_pane_last_delivery(pane,delivered_at)
 SELECT pane, MAX(delivered_at) FROM relay_delivered WHERE 1 GROUP BY pane
 ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_last_delivery.delivered_at, excluded.delivered_at)`); err != nil {
