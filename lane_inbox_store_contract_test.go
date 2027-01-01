@@ -1,40 +1,29 @@
 package panewire
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io/fs"
-	"log/slog"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/stdlib"
 )
-
-// hubTestDatabaseURLEnv names a disposable Postgres database. CI sets it from
-// a service container; locally it is unset and the Postgres half skips — no
-// database server is started on a host for these tests.
-const hubTestDatabaseURLEnv = "PANEWIRE_TEST_HUB_DATABASE_URL"
 
 // hubTestMySQLURLEnv names a disposable MySQL server, as a mysql:// URL whose
 // user may create and drop databases. CI sets it from a service container;
-// locally it is unset and the MySQL half skips, as the Postgres half does.
+// locally it is unset and the MySQL half skips — no database server is started
+// on a host for these tests.
 const hubTestMySQLURLEnv = "PANEWIRE_TEST_HUB_MYSQL_URL"
 
 // laneInboxBackend opens fresh, empty storage. The returned opener opens that
@@ -50,17 +39,6 @@ func laneInboxBackends() []laneInboxBackend {
 			path := freshLaneInboxFile(t)
 			return func() *laneInboxStore {
 				s, err := openLaneInboxStoreTimed(t, path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = s.close() })
-				return s
-			}
-		}},
-		{name: "postgres", fresh: func(t *testing.T) func() *laneInboxStore {
-			config, _ := hubPostgresTestSchema(t)
-			return func() *laneInboxStore {
-				s, err := openLaneInboxStorePostgresConfig(context.Background(), config.Copy())
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -121,54 +99,14 @@ func hubMySQLTestDatabase(t *testing.T) (*mysql.Config, string) {
 	return config, u.String()
 }
 
-// hubPostgresTestSchema creates a private schema in the CI database and
-// returns a config and a DSN whose search_path points at it. The schema is
-// dropped when the test ends, so runs with -count=N never share rows.
-func hubPostgresTestSchema(t *testing.T) (*pgx.ConnConfig, string) {
-	t.Helper()
-	base := os.Getenv(hubTestDatabaseURLEnv)
-	if base == "" {
-		t.Skip(hubTestDatabaseURLEnv + " is unset; the Postgres backend runs in CI against a service container")
-	}
-	admin, err := pgx.ParseConfig(base)
-	if err != nil {
-		t.Fatal("test database URL is invalid")
-	}
-	schema := "pwtest_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	db := stdlib.OpenDB(*admin)
-	t.Cleanup(func() { _ = db.Close() })
-	if _, err := db.Exec(`CREATE SCHEMA ` + schema); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if _, err := db.Exec(`DROP SCHEMA ` + schema + ` CASCADE`); err != nil {
-			t.Error(err)
-		}
-	})
-	config := admin.Copy()
-	config.RuntimeParams["search_path"] = schema
-	u, err := url.Parse(base)
-	if err != nil || u.Scheme == "" {
-		t.Fatal("test database URL must be a postgres:// URL")
-	}
-	query := u.Query()
-	query.Set("search_path", schema)
-	u.RawQuery = query.Encode()
-	return config, u.String()
-}
-
 // hubInboxStorage names where a test hub keeps its inbox: a SQLite file, or
-// a Postgres schema or MySQL database when dsn is set.
+// a MySQL database when dsn is set.
 type hubInboxStorage struct{ path, dsn string }
 
 // forEachHubInboxStorage runs a hub-level inbox test once per backend.
 func forEachHubInboxStorage(t *testing.T, run func(t *testing.T, storage hubInboxStorage)) {
 	t.Run("sqlite", func(t *testing.T) {
 		run(t, hubInboxStorage{path: freshLaneInboxFile(t)})
-	})
-	t.Run("postgres", func(t *testing.T) {
-		_, dsn := hubPostgresTestSchema(t)
-		run(t, hubInboxStorage{dsn: dsn})
 	})
 	t.Run("mysql", func(t *testing.T) {
 		_, dsn := hubMySQLTestDatabase(t)
@@ -455,129 +393,21 @@ func TestLaneInboxStoreContractSurvivesReopen(t *testing.T) {
 	})
 }
 
-// hubPostgresSchemaState is everything a migration could change in the test
-// schema: columns, indexes, constraints, and the recorded migrations.
-func hubPostgresSchemaState(t *testing.T, s *laneInboxStore) []string {
-	t.Helper()
-	rows, err := s.db.Query(`
-SELECT 'column '||table_name||'.'||column_name||' '||data_type||' '||is_nullable||' '||coalesce(column_default,'')
-  FROM information_schema.columns WHERE table_schema=current_schema()
-UNION ALL SELECT 'index '||indexname||' '||indexdef FROM pg_indexes WHERE schemaname=current_schema()
-UNION ALL SELECT 'constraint '||conname||' '||pg_get_constraintdef(oid) FROM pg_constraint WHERE connamespace=current_schema()::regnamespace
-UNION ALL SELECT 'migration '||version||' '||applied_at::text FROM panewire_schema_migrations
-ORDER BY 1`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var state []string
-	for rows.Next() {
-		var line string
-		if err := rows.Scan(&line); err != nil {
-			t.Fatal(err)
-		}
-		state = append(state, line)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	return state
-}
-
-func hubPostgresMigrationCount(t *testing.T) int {
-	t.Helper()
-	names, err := fs.Glob(hubPostgresMigrations, "hub_postgres_migrations/*.sql")
-	if err != nil || len(names) == 0 {
-		t.Fatalf("embedded migrations = %v, %v", names, err)
-	}
-	return len(names)
-}
-
-// Applying the migrations a second time changes nothing: same columns,
-// indexes, constraints, and the same recorded versions and times.
-func TestLaneInboxStorePostgresMigrationsTwiceChangeNothing(t *testing.T) {
-	config, _ := hubPostgresTestSchema(t)
-	first, err := openLaneInboxStorePostgresConfig(context.Background(), config.Copy())
-	if err != nil {
-		t.Fatal(err)
-	}
-	before := hubPostgresSchemaState(t, first)
-	_ = first.close()
-	if !slices.ContainsFunc(before, func(line string) bool { return strings.HasPrefix(line, "column lane_inbox.must_ack ") }) {
-		t.Fatalf("schema lacks must_ack: %v", before)
-	}
-	second, err := openLaneInboxStorePostgresConfig(context.Background(), config.Copy())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer second.close()
-	if after := hubPostgresSchemaState(t, second); !slices.Equal(before, after) {
-		t.Fatalf("second migration run changed the schema:\nbefore %v\nafter  %v", before, after)
-	}
-	var versions int
-	if err := second.db.QueryRow(`SELECT count(*) FROM panewire_schema_migrations`).Scan(&versions); err != nil || versions != hubPostgresMigrationCount(t) {
-		t.Fatalf("recorded migrations = %d, %v", versions, err)
-	}
-}
-
-// Hubs starting at once on an empty database all open it, and each
-// migration is applied once: one recorded row each, and no start fails on a
-// second CREATE racing the first.
-func TestLaneInboxStorePostgresConcurrentStartsMigrateOnce(t *testing.T) {
-	config, _ := hubPostgresTestSchema(t)
-	const hubs = 4
-	stores := make([]*laneInboxStore, hubs)
-	errs := make([]error, hubs)
-	var start, wg sync.WaitGroup
-	start.Add(1)
-	for i := range hubs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			start.Wait()
-			stores[i], errs[i] = openLaneInboxStorePostgresConfig(context.Background(), config.Copy())
-		}()
-	}
-	start.Done()
-	wg.Wait()
-	for i, err := range errs {
-		if err != nil {
-			t.Fatalf("hub %d failed to start: %v", i, err)
-		}
-		defer stores[i].close()
-	}
-	rows, err := stores[0].db.Query(`SELECT version, count(*) FROM panewire_schema_migrations GROUP BY version`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	versions := 0
-	for rows.Next() {
-		var version string
-		var n int
-		if err := rows.Scan(&version, &n); err != nil || n != 1 {
-			t.Fatalf("migration %s recorded %d times, %v", version, n, err)
-		}
-		versions++
-	}
-	if err := rows.Err(); err != nil || versions != hubPostgresMigrationCount(t) {
-		t.Fatalf("recorded versions = %d, %v", versions, err)
-	}
-}
-
-// Every database call in the store and the Postgres backend passes a context
+// Every database call in the store and the MySQL backend passes a context
 // (the CodeRabbit Major on #126). The store's contexts come from
 // s.op/s.opWithin and carry a deadline.
 func TestLaneInboxStoreCallsTakeAContext(t *testing.T) {
 	bare := map[string]bool{"Exec": true, "Query": true, "QueryRow": true, "Begin": true, "Ping": true, "Prepare": true}
-	for _, file := range []string{"lane_inbox_store.go", "lane_inbox_store_postgres.go"} {
+	for _, file := range []string{"lane_inbox_store.go", "hub_mysql.go"} {
 		parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		ast.Inspect(parsed, func(n ast.Node) bool {
 			if call, ok := n.(*ast.CallExpr); ok {
-				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && bare[sel.Sel.Name] {
+				// A database Query takes a statement; url.URL's Query, which
+				// hub_mysql.go calls, takes nothing.
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && bare[sel.Sel.Name] && !(sel.Sel.Name == "Query" && len(call.Args) == 0) {
 					t.Errorf("%s: %s() without a context; use %sContext", file, sel.Sel.Name, sel.Sel.Name)
 				}
 			}
@@ -587,7 +417,7 @@ func TestLaneInboxStoreCallsTakeAContext(t *testing.T) {
 }
 
 // abort (hub Close) ends a store call that waits on a locked table instead
-// of leaving Close to wait out the op timeout. Postgres ends the wait at
+// of leaving Close to wait out the op timeout. MySQL ends the wait at
 // once. SQLite's lock wait is its busy handler, which an interrupt does not
 // cut short; busy_timeout (5s) already bounded it before this store had a
 // context, so that is the bound asserted there.
@@ -596,16 +426,7 @@ func TestLaneInboxStoreContractAbortEndsAStalledCall(t *testing.T) {
 		s := open()
 		// A second connection holds the write lock the next write needs.
 		var unlock func()
-		if s.dialect == dialectPostgres {
-			conn, err := s.db.Conn(context.Background())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := conn.ExecContext(context.Background(), `BEGIN; LOCK TABLE lane_inbox_batches IN ACCESS EXCLUSIVE MODE`); err != nil {
-				t.Fatal(err)
-			}
-			unlock = func() { _, _ = conn.ExecContext(context.Background(), `ROLLBACK`); _ = conn.Close() }
-		} else if s.dialect == dialectMySQL {
+		if s.dialect == dialectMySQL {
 			conn, err := s.db.Conn(context.Background())
 			if err != nil {
 				t.Fatal(err)
@@ -719,96 +540,13 @@ func TestLaneInboxStoreContractMustAck(t *testing.T) {
 	})
 }
 
-func TestHubServerOpensPostgresInbox(t *testing.T) {
-	_, dsn := hubPostgresTestSchema(t)
-	now := time.UnixMilli(1_700_000_000_000).UTC()
-	fallback := filepath.Join(t.TempDir(), "unused.sqlite3")
-	h, err := NewHubServer(HubServerConfig{Tokens: map[string]string{"operator": "op"}, InboxStorePath: fallback, InboxDatabaseURL: dsn, Now: func() time.Time { return now }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Close()
-	if h.inbox == nil || h.inbox.store.dialect != dialectPostgres {
-		t.Fatal("hub did not open the Postgres inbox")
-	}
-	if _, err := os.Stat(fallback); err == nil {
-		t.Fatal("hub created the SQLite fallback while a database URL was set")
-	}
-}
-
-// A database URL is a credential: a failed connect must not echo the
-// password, user, or host, in the error or the hub log. Port 1 on loopback
-// refuses at once; no database server is involved.
-func TestHubDatabaseURLNeverEchoed(t *testing.T) {
-	const dsn = "postgres://pwsecretuser:pwsecretpass@127.0.0.1:1/pwsecretdb?connect_timeout=2"
-	var logs bytes.Buffer
-	_, err := NewHubServer(HubServerConfig{Tokens: map[string]string{"operator": "op"}, InboxDatabaseURL: dsn, Logger: slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))})
-	if err == nil {
-		t.Fatal("hub started with an unreachable database")
-	}
-	for _, secret := range []string{"pwsecret", "127.0.0.1"} {
-		if strings.Contains(err.Error(), secret) || strings.Contains(logs.String(), secret) {
-			t.Fatalf("error %q or log %q echoes %q", err, logs.String(), secret)
-		}
-	}
-	// The CLI path: the DSN comes from the environment, and the rejection is
-	// printed with its wrapping.
-	auth := filepath.Join(t.TempDir(), "auth.env")
-	if err := os.WriteFile(auth, []byte("HUB_TOKEN_operator=op\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv(hubDatabaseURLEnv, dsn)
-	_, _, _, err = newHubServerForCLI([]string{"--hub-auth", auth}, slog.New(slog.NewTextHandler(&logs, nil)))
-	if err == nil || !strings.Contains(err.Error(), "hub database connect failed") {
-		t.Fatalf("hub CLI error = %v, want the database connect failure", err)
-	}
-	for _, secret := range []string{"pwsecret", "127.0.0.1:1"} {
-		if strings.Contains(err.Error(), secret) || strings.Contains(logs.String(), secret) {
-			t.Fatalf("CLI error %q or log %q echoes %q", err, logs.String(), secret)
-		}
-	}
-	if _, err := openLaneInboxStorePostgres(context.Background(), "postgres://pwsecretuser:pwsecretpass@[::1"); err == nil || strings.Contains(err.Error(), "pwsecret") {
-		t.Fatalf("parse error = %v", err)
-	}
-}
-
-// A producer ACK waits for a durable commit: every pooled connection runs
-// with synchronous_commit=on, even when the DSN asks for less.
-func TestLaneInboxStorePostgresForcesSynchronousCommit(t *testing.T) {
-	_, dsn := hubPostgresTestSchema(t)
-	u, err := url.Parse(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	query := u.Query()
-	query.Set("synchronous_commit", "off")
-	u.RawQuery = query.Encode()
-	s, err := openLaneInboxStorePostgres(context.Background(), u.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.close()
-	// Hold every pool slot at once so each connection is checked.
-	conns := make([]*sql.Conn, 4)
-	for i := range conns {
-		if conns[i], err = s.db.Conn(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		defer conns[i].Close()
-		var setting string
-		if err := conns[i].QueryRowContext(context.Background(), `SHOW synchronous_commit`).Scan(&setting); err != nil || setting != "on" {
-			t.Fatalf("connection %d synchronous_commit = %q, %v", i, setting, err)
-		}
-	}
-}
-
 // A store error after connect is logged without the server's address on
-// Postgres; SQLite errors keep their text.
+// MySQL; SQLite errors keep their text.
 func TestLaneInboxStoreLoggableErrors(t *testing.T) {
-	leaky := &net.OpError{Op: "read", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 5432}, Err: errors.New("i/o timeout")}
-	pg := &laneInboxStore{dialect: dialectPostgres}
-	if got := pg.loggable("startup recovery", leaky).Error(); strings.Contains(got, "192.0.2.7") || got != "hub database startup recovery failed (*net.OpError)" {
-		t.Fatalf("postgres loggable = %q", got)
+	leaky := &net.OpError{Op: "read", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 3306}, Err: errors.New("i/o timeout")}
+	my := &laneInboxStore{dialect: dialectMySQL}
+	if got := my.loggable("startup recovery", leaky).Error(); strings.Contains(got, "192.0.2.7") || got != "hub database startup recovery failed (*net.OpError)" {
+		t.Fatalf("mysql loggable = %q", got)
 	}
 	lite := &laneInboxStore{dialect: dialectSQLite}
 	if got := lite.loggable("startup recovery", errors.New("fixture recovery failure")); got.Error() != "fixture recovery failure" {
@@ -942,40 +680,6 @@ func TestLaneInboxStoreContractSettled(t *testing.T) {
 		}
 		expect("plain", true)
 	})
-}
-
-// A database that recorded 0011_spawn_attempt_grants as it was before
-// spawn_attempt_start_by existed (438be187) still gets that table on
-// upgrade, from its own migration (hk 4612).
-func TestLaneInboxStorePostgresUpgradeAfterOlder0011AddsStartBy_t4612(t *testing.T) {
-	config, _ := hubPostgresTestSchema(t)
-	first, err := openLaneInboxStorePostgresConfig(context.Background(), config.Copy())
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Roll the schema back to what the 438be187 hub left: 0011 recorded,
-	// no spawn_attempt_start_by and no later migration that adds it.
-	for _, statement := range []string{
-		`DROP TABLE spawn_attempt_start_by`,
-		`DELETE FROM panewire_schema_migrations WHERE version='0014_spawn_attempt_start_by'`,
-	} {
-		if _, err := first.db.Exec(statement); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var recorded bool
-	if err := first.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM panewire_schema_migrations WHERE version='0011_spawn_attempt_grants')`).Scan(&recorded); err != nil || !recorded {
-		t.Fatalf("0011 recorded=%v err=%v", recorded, err)
-	}
-	_ = first.close()
-	second, err := openLaneInboxStorePostgresConfig(context.Background(), config.Copy())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer second.close()
-	if err := second.recordSpawnStartBy(context.Background(), "00000000-0000-4000-8000-000000461299", 1); err != nil {
-		t.Fatalf("upgraded database lacks spawn_attempt_start_by: %v", err)
-	}
 }
 
 // hk 5138: the commandcode account credit mark is durable in both dialects, a

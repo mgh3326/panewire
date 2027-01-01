@@ -77,40 +77,14 @@ func TestHubMySQLMigrationsAreOneGuardedStatement(t *testing.T) {
 
 func TestHubMigrationNumbersAreUnique(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		fsys      fs.FS
-		pattern   string
-		allowList map[string]bool
+		name    string
+		fsys    fs.FS
+		pattern string
 	}{
 		{
 			name:    "MySQL",
 			fsys:    hubMySQLMigrations,
 			pattern: "hub_mysql_migrations/*.sql",
-		},
-		{
-			name:    "PostgreSQL",
-			fsys:    hubPostgresMigrations,
-			pattern: "hub_postgres_migrations/*.sql",
-			allowList: map[string]bool{
-				"0010_spawn_claimed_host.sql":                 true,
-				"0010_spawn_placement_snapshots_delivery.sql": true,
-				"0011_hub_quota_refresh.sql":                  true,
-				"0011_spawn_attempt_grants.sql":               true,
-				"0015_consults_updated.sql":                   true,
-				"0015_spawn_expires.sql":                      true,
-				"0033_spawn_tried.sql":                        true,
-				"0033_supersede_lane_cause.sql":               true,
-				"0004_inbox_surfaces.sql":                     true,
-				"0004_spawn_operations.sql":                   true,
-				"0008_drain_wake_lanes.sql":                   true,
-				"0008_spawn_placement.sql":                    true,
-				"0009_spawn_exclusions.sql":                   true,
-				"0009_spawn_placement_snapshots.sql":          true,
-				"0021_consult_caller.sql":                     true,
-				"0021_pool_actions.sql":                       true,
-				"0022_account_credit_marks.sql":               true,
-				"0022_spawn_placed_account.sql":               true,
-			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -126,8 +100,7 @@ func TestHubMigrationNumbersAreUnique(t *testing.T) {
 					t.Errorf("%s: a migration is NNNN_feature.sql", name)
 					continue
 				}
-				file := strings.TrimPrefix(name, m[1]+"/")
-				if other, dup := seen[m[2]]; dup && !(tc.allowList[file] && tc.allowList[strings.TrimPrefix(other, m[1]+"/")]) {
+				if other, dup := seen[m[2]]; dup {
 					max := 0
 					for number := range seen {
 						if n, err := strconv.Atoi(number); err == nil && n > max {
@@ -168,8 +141,8 @@ func TestParseHubMySQLMigrationRefusesAFileThatIsNotOneGuardedStatement(t *testi
 
 // columnsOf is the column names of the CREATE TABLE and ALTER TABLE ADD COLUMN
 // statements in files, by table, less the tables a later statement drops. It
-// reads both dialects' DDL: it takes the first word of each comma-separated
-// item of a table body that is not a constraint or an index.
+// takes the first word of each comma-separated item of a table body that is not
+// a constraint or an index.
 func columnsOf(t *testing.T, sources []string) map[string]map[string]bool {
 	t.Helper()
 	create := regexp.MustCompile(`(?is)^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)\s*\((.*)\)[^)]*$`)
@@ -253,42 +226,6 @@ func migrationSources(t *testing.T, fsys fs.ReadFileFS, pattern string) []string
 		sources = append(sources, string(body))
 	}
 	return sources
-}
-
-// The MySQL schema has every table and column the Postgres migrations leave
-// (the whole schema after phase 0), and one table more: the supersede row
-// lock. A column added to a Postgres migration without a MySQL file fails here.
-func TestHubMySQLMigrationsCoverThePostgresSchema(t *testing.T) {
-	postgres := columnsOf(t, migrationSources(t, hubPostgresMigrations, "hub_postgres_migrations/*.sql"))
-	mysqlTables := columnsOf(t, migrationSources(t, hubMySQLMigrations, "hub_mysql_migrations/*.sql"))
-	if len(postgres) < 20 {
-		t.Fatalf("read %d Postgres tables; the DDL reader no longer finds them", len(postgres))
-	}
-	for table, cols := range postgres {
-		got, ok := mysqlTables[table]
-		if !ok {
-			t.Errorf("table %s has no MySQL migration", table)
-			continue
-		}
-		for col := range cols {
-			if !got[col] {
-				t.Errorf("table %s: column %s is in Postgres and not in MySQL", table, col)
-			}
-		}
-		for col := range got {
-			if !cols[col] {
-				t.Errorf("table %s: column %s is in MySQL and not in Postgres", table, col)
-			}
-		}
-	}
-	for table := range mysqlTables {
-		if _, ok := postgres[table]; !ok {
-			t.Errorf("table %s is in MySQL only", table)
-		}
-	}
-	if _, ok := mysqlTables["quota_refresh_failures"]; ok {
-		t.Error("quota_refresh_failures is dropped in phase 0 and must not be carried to MySQL")
-	}
 }
 
 func TestHubMySQLConfig(t *testing.T) {
@@ -495,7 +432,7 @@ func TestMySQLDuplicateKeyNoOpIsNotInsertIgnore(t *testing.T) {
 			t.Errorf("insertIgnore(%q) = %s", target, got)
 		}
 	}
-	for _, d := range []sqlDialect{dialectSQLite, dialectPostgres, dialectMySQL} {
+	for _, d := range []sqlDialect{dialectSQLite, dialectMySQL} {
 		if got := d.insertOnce(`INSERT INTO t(a,b) VALUES(?,?)`, "a"); strings.Contains(strings.ToUpper(got), "IGNORE") {
 			t.Errorf("insertOnce = %s", got)
 		}
@@ -536,8 +473,7 @@ func TestHubDatabaseURLNeverEchoedForMySQL(t *testing.T) {
 	}
 }
 
-// The scheme chooses the backend and nothing else does: a mysql:// URL is
-// never read as Postgres (and a Postgres URL is never read as MySQL).
+// A mysql:// URL, in either case, is read as MySQL; another scheme is refused.
 func TestOpenLaneInboxStoreURLChoosesByScheme(t *testing.T) {
 	for _, c := range []struct{ url, want string }{
 		{"mysql://u:p@127.0.0.1:1/db", "MySQL error"},
@@ -546,13 +482,11 @@ func TestOpenLaneInboxStoreURLChoosesByScheme(t *testing.T) {
 			t.Errorf("%s: err = %v", c.url, err)
 		}
 	}
-	// A URL of another scheme goes to Postgres, whose parser refuses it
-	// without a connection.
 	if _, err := openLaneInboxStoreURL(context.Background(), "MYSQL://u@127.0.0.1:1/db"); err == nil || !strings.Contains(err.Error(), "hub database connect failed") {
 		t.Errorf("an upper-case scheme was not read as MySQL: %v", err)
 	}
 	if _, err := openLaneInboxStoreURL(context.Background(), "mysql-ish://u@127.0.0.1:1/db"); !errors.Is(err, errHubDatabaseURL) {
-		t.Errorf("another scheme: err = %v, want the Postgres parser's refusal", err)
+		t.Errorf("another scheme: err = %v, want the invalid URL refusal", err)
 	}
 }
 

@@ -2,8 +2,6 @@ package panewire
 
 import (
 	"bytes"
-	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -327,66 +325,6 @@ func TestLaneInboxAckStateBackfillIsOnceAndResumable(t *testing.T) {
 	defer s.db.Close()
 	if states, err := s.ackStates([]string{"old-ev"}, ""); err != nil || len(states) != 1 {
 		t.Fatalf("row left unfilled after reopen: %+v %v", states, err)
-	}
-}
-
-// Migration 0005 fills event_id for rows stored before the column. It runs on
-// Postgres only (CI): the UPDATE is replayed over rows left empty, as a store
-// from before the migration would hold them.
-func TestPostgresAckStateMigrationBackfillsExistingRows(t *testing.T) {
-	config, _ := hubPostgresTestSchema(t)
-	store, err := openLaneInboxStorePostgresConfig(context.Background(), config.Copy())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.close()
-	rows := map[string]struct{ payload, want string }{
-		"plain":    {`{"job_id":"j","event_id":"ev-plain"}`, "ev-plain"},
-		"indented": {"  \n{\"job_id\":\"j\",\"event_id\":\"ev-indented\"}", "ev-indented"},
-		"nul-body": {`{"text":"a\u0000b","event_id":"ev-nul-body"}`, "ev-nul-body"},
-		"nul-id":   {`{"event_id":"a\u0000b"}`, ""},
-		// An escaped backslash followed by u0000 or u0001 is text, not a control
-		// character, and a real U+0001 is storable: only a NUL empties the id.
-		"backslash-body":     {`{"text":"a\\u0000b","event_id":"ev-backslash-body"}`, "ev-backslash-body"},
-		"backslash-id":       {`{"event_id":"a\\u0000b"}`, `a\u0000b`},
-		"backslash-u0001-id": {`{"event_id":"a\\u0001b"}`, `a\u0001b`},
-		"u0001-id":           {`{"event_id":"a\u0001b"}`, "a\x01b"},
-		"no-id":              {`{"job_id":"j"}`, ""},
-		"array":              {`[1]`, ""},
-		"scalar":             {`"str"`, ""},
-		"not-json":           {`nonsense`, ""},
-	}
-	for key, row := range rows {
-		if _, err := store.db.Exec(`INSERT INTO lane_inbox(event_key,lane,kind,class,payload,created_at) VALUES($1,'lane-a','lane.event','inbox',$2,1)`, key, row.payload); err != nil {
-			t.Fatal(key, err)
-		}
-	}
-	// Why both casts in 0005 read a rewritten payload: record what -> alone does
-	// with a NUL in another field.
-	var raw sql.NullString
-	probe := store.db.QueryRow(`SELECT ($1::text::json->'event_id')::text`, rows["nul-body"].payload).Scan(&raw)
-	t.Logf("-> on the stored nul-body payload: %q, %v", raw.String, probe)
-	migration, err := hubPostgresMigrations.ReadFile("hub_postgres_migrations/0005_inbox_ack_state.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var update string
-	for _, line := range strings.Split(string(migration), "\n") {
-		if strings.HasPrefix(line, "UPDATE lane_inbox") {
-			update = line
-		}
-	}
-	if update == "" {
-		t.Fatal("0005 has no backfill UPDATE")
-	}
-	if _, err := store.db.Exec(update); err != nil {
-		t.Fatalf("backfill aborted on a legacy row: %v", err)
-	}
-	for key, row := range rows {
-		var got string
-		if err := store.db.QueryRow(`SELECT event_id FROM lane_inbox WHERE event_key=$1`, key).Scan(&got); err != nil || got != row.want {
-			t.Errorf("%s: event_id %q, want %q (%v)", key, got, row.want, err)
-		}
 	}
 }
 

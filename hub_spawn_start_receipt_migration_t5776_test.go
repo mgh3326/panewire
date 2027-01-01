@@ -7,20 +7,16 @@ import (
 )
 
 // hk 5776 review: start_receipt_ms is read and written by every bind, so a hub on
-// Postgres or MySQL, whose schema comes only from the migration files, needs the
-// column there. This reads the files themselves (no database), so it runs
-// everywhere.
+// MySQL, whose schema comes only from the migration files, needs the column
+// there. This reads the files themselves (no database), so it runs everywhere.
 func TestStartReceiptColumnHasAMigrationOnEveryDialect_t5776(t *testing.T) {
-	postgres := columnsOf(t, migrationSources(t, hubPostgresMigrations, "hub_postgres_migrations/*.sql"))
 	mysql := columnsOf(t, migrationSources(t, hubMySQLMigrations, "hub_mysql_migrations/*.sql"))
-	for name, tables := range map[string]map[string]map[string]bool{"postgres": postgres, "mysql": mysql} {
-		if !tables["spawn_operations"]["start_receipt_ms"] {
-			t.Errorf("%s migrations do not add spawn_operations.start_receipt_ms", name)
-		}
+	if !mysql["spawn_operations"]["start_receipt_ms"] {
+		t.Error("mysql migrations do not add spawn_operations.start_receipt_ms")
 	}
 }
 
-// The receipt round-trips on every backend the suite opens (Postgres in CI): a bind
+// The receipt round-trips on every backend the suite opens (MySQL in CI): a bind
 // writes the column, the node's receipt sets it once, and a new bind clears it.
 func TestStartReceiptRoundTripsOnEveryBackend_t5776(t *testing.T) {
 	forEachLaneInboxBackend(t, func(t *testing.T, open func() *laneInboxStore) {

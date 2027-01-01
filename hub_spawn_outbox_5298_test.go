@@ -88,8 +88,8 @@ func TestSpawnOutboxPlacementRowFollowsSnapshot_t5298(t *testing.T) {
 
 // The upgrade copies every snapshot not yet recorded (0 and frozen 2) and every
 // notification not yet delivered (0, held 2, publishing 3) into the outboxes
-// and nothing else. Postgres migration 0028 also copies the rows, while
-// the SQLite and MySQL startup paths reconcile them after creating the tables.
+// and nothing else. The SQLite and MySQL startup paths reconcile them after
+// creating the tables.
 func TestSpawnOutboxUpgradeBackfillsPendingRows_t5298(t *testing.T) {
 	forEachLaneInboxBackend(t, func(t *testing.T, open func() *laneInboxStore) {
 		s := open()
@@ -99,8 +99,6 @@ func TestSpawnOutboxUpgradeBackfillsPendingRows_t5298(t *testing.T) {
 		// The store as the previous release left it: no outbox, history only.
 		legacy := []string{`DROP TABLE placement_record_outbox`, `DROP TABLE spawn_notice_outbox`}
 		switch s.dialect {
-		case dialectPostgres:
-			legacy = append(legacy, `DELETE FROM panewire_schema_migrations WHERE version='0028_spawn_outboxes'`)
 		case dialectMySQL:
 			legacy = append(legacy, `DELETE FROM panewire_schema_migrations WHERE version IN ('0020_placement_record_outbox','0021_spawn_notice_outbox')`)
 		}
@@ -324,8 +322,6 @@ func TestSpawnOutboxReconcileReadsOwedRowsByIndex_t5298(t *testing.T) {
 		catalog := `SELECT name FROM sqlite_master WHERE type='index'`
 		noticeIndex := "spawn_notifications_undelivered"
 		switch s.dialect {
-		case dialectPostgres:
-			catalog = `SELECT indexname FROM pg_indexes WHERE schemaname=current_schema()`
 		case dialectMySQL:
 			catalog = `SELECT index_name FROM information_schema.statistics WHERE table_schema=DATABASE()
 				AND seq_in_index=1 AND ((table_name='spawn_placement_snapshots' AND column_name='recorded')
@@ -391,11 +387,11 @@ func TestSpawnOutboxReconcileRunsUnderTheStartupDeadline_t5298(t *testing.T) {
 	})
 }
 
-// The Postgres migration run reads whole history tables (the outbox migration's
-// partial indexes and copy), so it runs under the start-up budget and not the
-// 10 s connect timeout (review of hk 5298). This checks the bound the open path
-// gives the run; the migration itself runs in the CI postgres job.
-func TestHubPostgresMigrationRunsUnderTheStartupBudget_t5298(t *testing.T) {
+// A migration run reads whole history tables (the outbox migration's partial
+// indexes and copy), so it runs under the start-up budget and not the 10 s
+// connect timeout (review of hk 5298). This checks the bound the open path
+// gives the run; the migration itself runs in the CI mysql job.
+func TestHubMigrationRunsUnderTheStartupBudget_t5298(t *testing.T) {
 	ctx, cancel := hubMigrationContext(context.Background())
 	defer cancel()
 	deadline, ok := ctx.Deadline()

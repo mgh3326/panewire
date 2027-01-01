@@ -129,14 +129,11 @@ func TestSpawnTraceRefusedAttemptsAndQueueWait_t6074(t *testing.T) {
 }
 
 // hk 6074: trace_history is read and written by every renewal and by the landed
-// trace, so a hub on Postgres or MySQL, whose schema comes only from the
-// migration files, needs the column there too (see the hk 5776 check).
+// trace, so a hub on MySQL, whose schema comes only from the migration files,
+// needs the column there too (see the hk 5776 check).
 func TestSpawnTraceHistoryColumnHasAMigrationOnEveryDialect_t6074(t *testing.T) {
-	postgres := columnsOf(t, migrationSources(t, hubPostgresMigrations, "hub_postgres_migrations/*.sql"))
 	mysql := columnsOf(t, migrationSources(t, hubMySQLMigrations, "hub_mysql_migrations/*.sql"))
-	for name, tables := range map[string]map[string]map[string]bool{"postgres": postgres, "mysql": mysql} {
-		if !tables["spawn_operations"]["trace_history"] {
-			t.Errorf("%s migrations do not add spawn_operations.trace_history", name)
-		}
+	if !mysql["spawn_operations"]["trace_history"] {
+		t.Error("mysql migrations do not add spawn_operations.trace_history")
 	}
 }

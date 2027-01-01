@@ -2,7 +2,6 @@ package panewire
 
 import (
 	"fmt"
-	"io/fs"
 	"net/http"
 	"strings"
 	"testing"
@@ -199,25 +198,4 @@ func TestConsultRowWithoutStoredOwnerReadsRequesterRule(t *testing.T) {
 	if got := stored.ownerLane(); got != "panewire-design" {
 		t.Fatalf("stored owner = %q, want panewire-design", got)
 	}
-}
-
-// The PostgreSQL hub skips ensureConsults and reads consult_requests.owner in
-// every consult query, so a versioned migration must add the column. The
-// migration applies in CI's PostgreSQL contract test; this keeps the guard in
-// the local run too.
-func TestConsultOwnerHasPostgresMigration(t *testing.T) {
-	names, err := fs.Glob(hubPostgresMigrations, "hub_postgres_migrations/*.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range names {
-		body, err := hubPostgresMigrations.ReadFile(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(string(body), "ALTER TABLE consult_requests ADD COLUMN owner TEXT NOT NULL DEFAULT ''") {
-			return
-		}
-	}
-	t.Fatal("no PostgreSQL migration adds consult_requests.owner")
 }

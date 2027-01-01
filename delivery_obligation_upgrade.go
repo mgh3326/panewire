@@ -11,7 +11,6 @@ package panewire
 
 import (
 	"context"
-	"database/sql"
 )
 
 // obligationEarlierCopiesVersion is the row the marking adds to the migration
@@ -71,20 +70,4 @@ func (s *laneInboxStore) earlierObligationCopiesRecorded(ctx context.Context) (b
 	var recorded int
 	err := s.db.QueryRowContext(ctx, s.q(`SELECT COUNT(*) FROM panewire_schema_migrations WHERE version=?`), obligationEarlierCopiesVersion).Scan(&recorded)
 	return recorded > 0, err
-}
-
-// copyEarlierObligationCopiesRecord makes a Postgres or MySQL copy target
-// record the marking exactly when its source does (recorded), in the
-// transaction that copies the obligations. Without the record the target's next
-// start marks the copied rows; with it, that start leaves them alone.
-func copyEarlierObligationCopiesRecord(ctx context.Context, target *sql.Tx, recorded bool) error {
-	// The version is a constant, so no dialect's placeholder is needed.
-	if _, err := target.ExecContext(ctx, `DELETE FROM panewire_schema_migrations WHERE version='`+obligationEarlierCopiesVersion+`'`); err != nil {
-		return err
-	}
-	if !recorded {
-		return nil
-	}
-	_, err := target.ExecContext(ctx, `INSERT INTO panewire_schema_migrations(version) VALUES('`+obligationEarlierCopiesVersion+`')`)
-	return err
 }

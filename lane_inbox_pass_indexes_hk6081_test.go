@@ -9,44 +9,34 @@ import (
 	"time"
 )
 
-// The held and digest passes (hk 6081) each have a partial index on SQLite
-// and Postgres and a composite key on MySQL. These names must match in every
+// The held and digest passes (hk 6081) each have a partial index on SQLite and
+// a composite key on MySQL. These names must match in every
 // dialect's DDL.
 var laneInboxPassIndexes = []string{"lane_inbox_hold_pending", "lane_inbox_digest_pending"}
 
 // hk 6081 review: the indexes must exist on every dialect, and the schema for
-// each comes only from its migration files (Postgres and MySQL) or from
-// openLaneInboxStore (SQLite). Like the t5776 check, this reads the files, so it
-// runs without a database.
+// each comes only from its migration files (MySQL) or from openLaneInboxStore
+// (SQLite). Like the t5776 check, this reads the files, so it runs without a
+// database.
 func TestLaneInboxPassIndexesHaveAMigrationOnEveryDialect_hk6081(t *testing.T) {
-	postgresCreate := regexp.MustCompile(`CREATE INDEX IF NOT EXISTS (\w+) ON lane_inbox\(`)
 	mysqlKey := regexp.MustCompile(`ADD KEY (\w+) \(`)
-	for _, c := range []struct {
-		name    string
-		sources []string
-		find    *regexp.Regexp
-	}{
-		{"postgres", migrationSources(t, hubPostgresMigrations, "hub_postgres_migrations/*.sql"), postgresCreate},
-		{"mysql", migrationSources(t, hubMySQLMigrations, "hub_mysql_migrations/*.sql"), mysqlKey},
-	} {
-		found := map[string]bool{}
-		for _, source := range c.sources {
-			for _, m := range c.find.FindAllStringSubmatch(source, -1) {
-				found[m[1]] = true
-			}
+	found := map[string]bool{}
+	for _, source := range migrationSources(t, hubMySQLMigrations, "hub_mysql_migrations/*.sql") {
+		for _, m := range mysqlKey.FindAllStringSubmatch(source, -1) {
+			found[m[1]] = true
 		}
-		for _, index := range laneInboxPassIndexes {
-			if !found[index] {
-				t.Errorf("%s migrations do not create lane_inbox index %s", c.name, index)
-			}
+	}
+	for _, index := range laneInboxPassIndexes {
+		if !found[index] {
+			t.Errorf("mysql migrations do not create lane_inbox index %s", index)
 		}
 	}
 }
 
 // The SQLite plans of both pass statements search the new partial indexes and
 // never scan lane_inbox itself. This fails on the base schema, where both plans
-// are "SCAN lane_inbox". Postgres and MySQL planners depend on table size, so
-// their plans are not asserted here.
+// are "SCAN lane_inbox". MySQL's planner depends on table size, so its plans
+// are not asserted here.
 func TestLaneInboxPassQueriesUseTheirPartialIndexes_hk6081(t *testing.T) {
 	s, err := openLaneInboxStore(filepath.Join(t.TempDir(), "inbox.sqlite3"))
 	if err != nil {
@@ -165,8 +155,8 @@ func laneInboxIDs(t *testing.T, s *laneInboxStore, query string) []int64 {
 	return ids
 }
 
-// The two passes select and claim the same rows on every backend (SQLite,
-// Postgres and MySQL in CI). The fixture expects the sets the base predicates
+// The two passes select and claim the same rows on every backend (SQLite and,
+// in CI, MySQL). The fixture expects the sets the base predicates
 // select, so this fails if the migration or index change altered a result.
 func TestLaneInboxPassesClaimTheSameRowsOnEveryBackend_hk6081(t *testing.T) {
 	forEachLaneInboxBackend(t, func(t *testing.T, open func() *laneInboxStore) {

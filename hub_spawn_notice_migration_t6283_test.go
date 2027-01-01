@@ -95,33 +95,27 @@ func spawnNoticeBackfillFile(t *testing.T, fsys fs.ReadFileFS, dir string) strin
 	return string(body)
 }
 
-// The Postgres and MySQL files select the rows the SQLite backfill selects.
-// SQLite reads both texts (the MySQL one without its LIMIT), so a predicate
-// that drifts fails here, without a database server.
+// The MySQL file selects the rows the SQLite backfill selects. SQLite reads its
+// text (without its LIMIT), so a predicate that drifts fails here, without a
+// database server.
 func TestSpawnNoticeBackfillFilesSelectTheSameRows_t6283(t *testing.T) {
 	mysqlFile, err := parseHubMySQLMigration(spawnNoticeBackfillFile(t, hubMySQLMigrations, "hub_mysql_migrations"))
 	if err != nil || mysqlFile.batchRows != 1000 {
 		t.Fatalf("MySQL backfill: batch=%d err=%v, want batches of 1000", mysqlFile.batchRows, err)
 	}
-	for name, statement := range map[string]string{
-		"postgres": spawnNoticeBackfillFile(t, hubPostgresMigrations, "hub_postgres_migrations"),
-		"mysql":    regexp.MustCompile(`(?i)\s+LIMIT\s+\d+$`).ReplaceAllString(mysqlFile.statement, ""),
-	} {
-		t.Run(name, func(t *testing.T) {
-			s := openSpawnStore(t, filepath.Join(t.TempDir(), "inbox.sqlite3"))
-			rows := legacySpawnNotices()
-			seedLegacySpawnNotices(t, s, rows)
-			if _, err := s.db.Exec(statement); err != nil {
-				t.Fatal(err)
-			}
-			for _, row := range rows {
-				want := row.recorded
-				if row.marked {
-					want = 1
-				}
-				wantSpawnNoticeMarks(t, s, want, row.event)
-			}
-		})
+	statement := regexp.MustCompile(`(?i)\s+LIMIT\s+\d+$`).ReplaceAllString(mysqlFile.statement, "")
+	s := openSpawnStore(t, filepath.Join(t.TempDir(), "inbox.sqlite3"))
+	rows := legacySpawnNotices()
+	seedLegacySpawnNotices(t, s, rows)
+	if _, err := s.db.Exec(statement); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		want := row.recorded
+		if row.marked {
+			want = 1
+		}
+		wantSpawnNoticeMarks(t, s, want, row.event)
 	}
 }
 

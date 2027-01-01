@@ -132,11 +132,17 @@ func runHubPinStopCLI(args []string, stderr io.Writer) int {
 
 func openHubCheckpointStore(ctx context.Context, databaseURL, inbox string) (*laneInboxStore, error) {
 	if databaseURL != "" {
-		db, err := openStoreCopyDB(ctx, databaseURL, false)
+		// The store as it is: no migration runs here.
+		config, err := hubMySQLConfig(databaseURL)
 		if err != nil {
 			return nil, err
 		}
-		return newLaneInboxStore(db.db, db.dialect), nil
+		db, err := openHubMySQL(ctx, config)
+		if err != nil {
+			return nil, err
+		}
+		db.SetMaxOpenConns(1)
+		return newLaneInboxStore(db, dialectMySQL), nil
 	}
 	path, err := filepath.Abs(inbox)
 	if err != nil {

@@ -17,7 +17,7 @@ import (
 
 // The placed columns migrate with the store on both dialects: a fresh store
 // applies them, and a store from before them gains them on upgrade (hk 5124).
-// Postgres runs in CI only; locally its half skips without a database.
+// MySQL runs in CI only; locally its half skips without a database.
 func TestPlacedColumnsMigrationAppliesBothDialects_t5124(t *testing.T) {
 	forEachLaneInboxBackend(t, func(t *testing.T, open func() *laneInboxStore) {
 		s := open()
@@ -55,7 +55,7 @@ func TestPlacedColumnsMigrationAppliesBothDialects_t5124(t *testing.T) {
 			t.Fatalf("fresh placed = %q/%d, want commandcode:fp1/1", bound.PlacedAccountKey, bound.PlacedAttempt)
 		}
 		// MySQL's initial spawn_operations migration already includes these
-		// columns. SQLite and Postgres also have a pre-column schema to upgrade.
+		// columns. SQLite also has a pre-column schema to upgrade.
 		if s.dialect != dialectMySQL {
 			for _, statement := range []string{
 				`ALTER TABLE spawn_operations DROP COLUMN placed_account_key`,
@@ -64,11 +64,6 @@ func TestPlacedColumnsMigrationAppliesBothDialects_t5124(t *testing.T) {
 				if _, err := s.db.Exec(statement); err != nil {
 					t.Fatal(err)
 				}
-			}
-		}
-		if s.dialect == dialectPostgres {
-			if _, err := s.db.Exec(`DELETE FROM panewire_schema_migrations WHERE version='0022_spawn_placed_account'`); err != nil {
-				t.Fatal(err)
 			}
 		}
 		if s.dialect != dialectSQLite {

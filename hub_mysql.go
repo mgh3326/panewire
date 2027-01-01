@@ -28,7 +28,7 @@ import (
 )
 
 // The hub store on MySQL (hk 4898 phase 1b; docs/hub-mysql.md). The dialect
-// below is the third implementation of the seam in hub_sql_dialect.go. This
+// below is the second implementation of the seam in hub_sql_dialect.go. This
 // file also holds what opening a MySQL store needs: the URL and its pinned
 // CA, the connection pool, and the migration runner for hub_mysql_migrations.
 
@@ -53,11 +53,9 @@ var hubMySQLMigrations embed.FS
 
 type mysqlDialect struct{}
 
-func (mysqlDialect) rebind(query string) string { return query }
-
 // begin states READ COMMITTED on every transaction: InnoDB's default is
-// REPEATABLE READ with next-key locks, and the hub's statements assume the
-// level Postgres gives them. The driver issues SET TRANSACTION ISOLATION
+// REPEATABLE READ with next-key locks, and the hub's statements assume READ
+// COMMITTED. The driver issues SET TRANSACTION ISOLATION
 // LEVEL ahead of START TRANSACTION.
 func (mysqlDialect) begin(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
 	return db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -211,18 +209,14 @@ func (mysqlDialect) storedKey(key string) any {
 	return []byte(key)
 }
 
-func (d mysqlDialect) storedKeys(key string) []any { return []any{d.storedKey(key)} }
-
-// storedKeyForms: MySQL stores one form per key (a digest when oversized), so
-// the stored value is its only form.
-func (mysqlDialect) storedKeyForms(stored any) []any { return []any{stored} }
-
 func (mysqlDialect) ownsSchema() bool { return false }
 
 // batchOrder is the AUTO_INCREMENT column MySQL needs in place of a rowid.
 func (mysqlDialect) batchOrder() string { return "seq" }
 
-func (mysqlDialect) laneInboxInsert() string { return dialectPostgres.laneInboxInsert() }
+func (mysqlDialect) laneInboxInsert() string {
+	return `INSERT INTO lane_inbox(event_key,lane,kind,class,payload,created_at,read_at,due_at,digest_at,must_ack,hold_until,sender,event_id,cause,delivery_stage,delivery_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+}
 
 // beforeInboxPrune does nothing: InnoDB hands out an AUTO_INCREMENT id above
 // the largest it ever gave, even after a prune empties the table.

@@ -4,7 +4,6 @@ package panewire
 // columns on a store from before them.
 
 import (
-	"bytes"
 	"errors"
 	"slices"
 	"strings"
@@ -417,57 +416,5 @@ func TestDeliveryNoticeColumnsAddedToOlderStore_t6821(t *testing.T) {
 		if err := s.close(); err != nil {
 			t.Fatal(err)
 		}
-	}
-}
-
-// A copy from a source without the notice columns copies the others; any other
-// difference in columns still refuses it.
-func TestStoreCopyColumnsFromOlderSource_t6821(t *testing.T) {
-	target := []string{"id", "lane", "notice_due_at", "told_at"}
-	for _, tc := range []struct {
-		table  string
-		source []string
-		same   bool
-	}{
-		{"delivery_obligations", []string{"id", "lane"}, true},
-		{"delivery_obligations", target, true},
-		{"delivery_obligations", []string{"id", "notice_due_at", "told_at"}, false},
-		{"delivery_obligations", []string{"id", "lane", "extra"}, false},
-		{"delivery_incidents", []string{"id", "lane"}, false},
-	} {
-		got := storeCopyColumnsFrom(tc.table, target, tc.source)
-		if storeCopySameColumns(got, tc.source) != tc.same {
-			t.Errorf("%s from %v: columns %v, same=%v", tc.table, tc.source, got, !tc.same)
-		}
-	}
-	if !slices.Equal(target, []string{"id", "lane", "notice_due_at", "told_at"}) {
-		t.Fatalf("the target's columns were changed: %v", target)
-	}
-}
-
-// CI runs this against both database services.
-func TestHubStoreCopyFromOlderSourceWithoutNoticeColumns_t6821(t *testing.T) {
-	mysqlConfig, mysqlURL := hubMySQLTestDatabase(t)
-	_, pgURL := hubPostgresTestSchema(t)
-	source, err := openLaneInboxStoreMySQLConfig(t.Context(), mysqlConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = source.close() })
-	// The source's hub has started on a build with hk 6433.
-	recordSpawnBoundBackfill(t, source)
-	now := time.UnixMilli(1_700_000_000_000).UTC()
-	if err := source.createObligation(t.Context(), newDeliveryObligation{key: "k", relayID: 1, kind: "lane.event", lane: "wk"}, now, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := source.db.ExecContext(t.Context(), `ALTER TABLE delivery_obligations DROP KEY delivery_obligations_incident, DROP COLUMN notice_due_at, DROP COLUMN told_at`); err != nil {
-		t.Fatal(err)
-	}
-	var report bytes.Buffer
-	if err := copyHubStore(t.Context(), mysqlURL, pgURL, "", false, false, &report); err != nil {
-		t.Fatalf("copy from an older source: %v\n%s", err, report.String())
-	}
-	if !strings.Contains(report.String(), "delivery_obligations source=1 ") {
-		t.Fatalf("report:\n%s", report.String())
 	}
 }

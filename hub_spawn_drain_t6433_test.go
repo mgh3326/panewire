@@ -3,9 +3,7 @@ package panewire
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
@@ -430,14 +428,6 @@ func TestBoundExclusiveSpawnsReturnsOldestPerMachine_t6433(t *testing.T) {
 	})
 }
 
-// recordSpawnBoundBackfill is the source hub's start for a store-copy test.
-func recordSpawnBoundBackfill(t *testing.T, s *laneInboxStore) {
-	t.Helper()
-	if err := s.backfillSpawnBoundMachines(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // forgetSpawnBoundBackfill makes the store look as it did before the backfill
 // ran, so the next start runs it.
 func forgetSpawnBoundBackfill(t *testing.T, s *laneInboxStore) {
@@ -558,51 +548,4 @@ func TestBoundMachineBackfillBoundedBatches_t6404(t *testing.T) {
 			t.Fatalf("marks = %+v, want the three backfilled machines only", marks)
 		}
 	})
-}
-
-// A source that has not run the backfill is refused; its own start records it.
-func TestStoreCopySourceSpawnBoundBackfilledSQLite_t6433(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "source.sqlite")
-	s := openSpawnStore(t, path)
-	src, err := openStoreCopyDB(t.Context(), "sqlite://"+path, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer src.db.Close()
-	check := func(label string, want bool) {
-		t.Helper()
-		got, err := storeCopySourceSpawnBoundBackfilled(t.Context(), src)
-		if err != nil || got != want {
-			t.Fatalf("%s: backfilled=%v err=%v, want %v", label, got, err, want)
-		}
-	}
-	check("a store started on this build", true)
-	forgetSpawnBoundBackfill(t, s)
-	check("a store without the backfill", false)
-	if notices, err := storeCopySourceBackfilled(t.Context(), src); err != nil || !notices {
-		t.Fatalf("the notice backfill is its own record: %v %v", notices, err)
-	}
-	recordSpawnBoundBackfill(t, s)
-	check("after the source's start", true)
-}
-
-// The copier refuses such a source before it touches the target. Its name puts
-// it in the CI job that has a MySQL server.
-func TestStoreCopyIntoMySQLRefusesUnbackfilledSource_t6433(t *testing.T) {
-	_, targetURL := hubMySQLTestDatabase(t)
-	path := filepath.Join(t.TempDir(), "source.sqlite")
-	forgetSpawnBoundBackfill(t, openSpawnStore(t, path))
-	err := copyHubStore(t.Context(), "sqlite://"+path, targetURL, "", false, false, io.Discard)
-	if !errors.Is(err, errStoreCopySourceSpawnBoundNotBackfilled) {
-		t.Fatalf("source without the backfill: %v", err)
-	}
-	target, err := openStoreCopyDB(t.Context(), targetURL, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer target.db.Close()
-	var tables int
-	if err := target.db.QueryRow(`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()`).Scan(&tables); err != nil || tables != 0 {
-		t.Fatalf("refused copy touched the target: %d tables, %v", tables, err)
-	}
 }

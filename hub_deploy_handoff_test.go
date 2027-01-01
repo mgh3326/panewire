@@ -3,6 +3,7 @@ package panewire
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -231,53 +232,60 @@ func TestHubReadyOperationFinalRecheckDeadline(t *testing.T) {
 	}
 }
 
-func TestHubStoreCopyCarriesStopCheckpointAndPin(t *testing.T) {
-	source := deployCheckpointHub(t, filepath.Join(t.TempDir(), "source.sqlite3"), time.Now)
-	deployCheckpointGate(t, source, deployTestOperation)
-	source.nodes["machine-a"] = &hubNodeRecord{state: "connected", lastPing: source.now()}
-	source.Drain(time.Second)
-	src := source.inbox.store
-	if err := src.pinDeployCheckpoint(t.Context(), deployTestOperation); err != nil {
-		t.Fatal(err)
-	}
-	target, err := openLaneInboxStore(filepath.Join(t.TempDir(), "target.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer target.close()
-	read, err := src.beginTx(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer read.Rollback()
-	write, err := target.beginTx(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer write.Rollback()
-	from := &storeCopyDB{db: src.db, dialect: src.dialect, sqlite: true}
-	to := &storeCopyDB{db: target.db, dialect: target.dialect, sqlite: true}
-	for _, table := range storeCopyTables {
-		if !slices.Contains([]string{"hub_stop_nodes", "hub_running_instance", "hub_stop_checkpoints", "hub_deploy_operations"}, table.name) {
-			continue
+// The backup hook pins the stopped hub's checkpoint through the store as it
+// is, on whichever database the hub runs on.
+func TestHubPinStopPinsTheStopOnEveryBackend(t *testing.T) {
+	forEachHubInboxStorage(t, func(t *testing.T, storage hubInboxStorage) {
+		path := storage.path
+		if storage.dsn != "" {
+			path = filepath.Join(t.TempDir(), "unused.sqlite3")
 		}
-		columns, err := storeCopyColumns(t.Context(), write, table.name)
+		deployStopHub(t, HubServerConfig{InboxStorePath: path, InboxDatabaseURL: storage.dsn})
+		t.Setenv(hubDatabaseURLEnv, storage.dsn)
+		if rc := runHubPinStopCLI([]string{"--operation", deployTestOperation, "--inbox-store", path}, t.Output()); rc != ExitOK {
+			t.Fatalf("pin exit=%d", rc)
+		}
+		var s *laneInboxStore
+		var err error
+		if storage.dsn == "" {
+			s, err = openLaneInboxStore(path)
+		} else {
+			s, err = openLaneInboxStoreURL(t.Context(), storage.dsn)
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := storeCopyScan(t.Context(), read, from, to, write, table, columns, true); err != nil {
-			t.Fatal(err)
+		defer s.close()
+		cohort, err := s.readDeployCheckpoint(t.Context(), s.db, deployTestOperation)
+		if err != nil || !slices.Equal(cohort, []string{"machine-a"}) {
+			t.Fatalf("pinned cohort=%v, error=%v", cohort, err)
 		}
-	}
-	if err := write.Commit(); err != nil {
+		if storage.dsn != "" {
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("pin-stop touched the SQLite path while a database URL was set: %v", err)
+			}
+		}
+	})
+}
+
+// deployStopHub runs a hub through the restart gate for deployTestOperation and
+// drains it with one node connected, leaving a stop checkpoint to pin.
+func deployStopHub(t *testing.T, config HubServerConfig) {
+	t.Helper()
+	t.Setenv(crashReportDSNEnv, "")
+	config.Tokens = map[string]string{"operator": t14OperatorToken}
+	h, err := NewHubServer(config)
+	if err != nil {
 		t.Fatal(err)
 	}
-	cohort, err := target.readDeployCheckpoint(t.Context(), target.db, deployTestOperation)
-	if err != nil || !slices.Equal(cohort, []string{"machine-a"}) {
-		t.Fatalf("copied cohort=%v, error=%v", cohort, err)
+	t.Cleanup(func() { _ = h.Close() })
+	if err := h.loadStopNodes(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	var complete int64
-	if err := target.db.QueryRowContext(t.Context(), "SELECT last_seen FROM hub_stop_nodes WHERE machine_id = ''").Scan(&complete); err != nil || complete == 0 {
-		t.Fatalf("copied legacy complete marker=%d, error=%v", complete, err)
+	deployCheckpointGate(t, h, deployTestOperation)
+	h.nodes["machine-a"] = &hubNodeRecord{state: "connected", lastPing: h.now()}
+	h.Drain(time.Second)
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
