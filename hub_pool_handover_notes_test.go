@@ -1,6 +1,7 @@
 package panewire
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -116,6 +117,33 @@ func TestHandoverJobNotesMaximumParagraph(t *testing.T) {
 	notes.Largest[0].Path += "123456789"
 	if validNodeJobNotesResult(notes) {
 		t.Fatal("oversize list accepted")
+	}
+}
+
+func TestPoolHandoverQuestionBriefBudget(t *testing.T) {
+	const job = "sample"
+	f := handoverFixture(t, job, 1, 0)
+	host := spawnHolderHost(f.holder)
+	fileHandoverEvent(t, f, host, f.holder.Outcome.Pane, f.holder.Owner, "question-a", "decision", strings.Repeat("x", 1024), f.hub.now())
+	exhaustion := window5h()
+	check := handoverReadReply(job)
+	var read nodeHandoverCheckResult
+	if err := json.Unmarshal(mustJSON(check), &read); err != nil {
+		t.Fatal(err)
+	}
+	base, err := handoverSuccessorRequest(f.holder.Request, job, job+"-q1", handoverExclude(exhaustion), host, exhaustion, read, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.holder.Request.Brief += strings.Repeat("x", hubSpawnMaxBriefBytes-len(base.Brief)-512)
+	var logs bytes.Buffer
+	f.hub.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	if result := sweepHandover(t, f, exhaustion, check); result.action != poolJobQueued {
+		t.Fatal(result)
+	}
+	brief := readOnlyPoolAction(t, f.hub).Data.Handover.Successor.Brief
+	if strings.Contains(brief, "question-a") || !strings.Contains(brief, "old job folder") || strings.Count(logs.String(), "level=WARN") != 1 {
+		t.Fatalf("logs=%s brief bytes=%d", logs.String(), len(brief))
 	}
 }
 

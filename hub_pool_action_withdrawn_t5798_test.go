@@ -104,7 +104,7 @@ func TestWithdrawnHandoverStaysReconciledUntilTheNodeProvesSettled_t5798(t *test
 		}
 		assertWithdrawnAndFenced(t, f, action)
 	}
-	if lines := ownerLines(t, f.hub, "pool-handover:"); len(lines) != 1 {
+	if lines := ownerLines(t, f.hub, "pool-handover-failed:"); len(lines) != 1 {
 		t.Fatalf("owner notices=%q, want exactly one", lines)
 	}
 	if ids := spawnOperations(t, f.hub, job+"-q1"); len(ids) != 0 {
@@ -188,7 +188,7 @@ func TestWithdrawnHandoverSurvivesACrashAfterItsFirstWriteAndACapableReconnect_t
 		t.Fatal(err)
 	}
 	assertWithdrawnAndFenced(t, f, action)
-	if lines := ownerLines(t, f.hub, "pool-handover:"); len(lines) != 1 {
+	if lines := ownerLines(t, f.hub, "pool-handover-failed:"); len(lines) != 1 {
 		t.Fatalf("owner notices=%q, want the one notice", lines)
 	}
 }

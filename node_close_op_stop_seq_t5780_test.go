@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/mgh3326/panewire/internal/fleet"
 )
@@ -48,6 +49,40 @@ func TestCloseOpFencedToTheStopsPaneState_t5780(t *testing.T) {
 			}
 			if closes := fake.called("pane", "close"); tc.closed != (closes == 1) || tc.closed != (result["outcome"] == fleet.CloseOpClosed) {
 				t.Fatalf("outcome=%v closes=%d, want closed=%v", result["outcome"], closes, tc.closed)
+			}
+		})
+	}
+}
+
+func TestCloseOpHandoverQuestionGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		handover bool
+		seq      int
+		reason   string
+	}{
+		{"limit stop", true, 5, ""},
+		{"idle hand-over", true, 0, handoverQuestionOpen},
+		{"other close", false, 5, handoverQuestionOpen},
+		{"resumed", true, 3, handoverPaneChanged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newHandoverReadRig(t, false)
+			writeLaneEventFile(t, rig.client.jobsInboxRoot, "0001.json", time.Now(), map[string]any{"kind": "lane.event", "pane_id": "w1:p1", "event_id": "question", "notify_type": "decision", "text": "Which option?"})
+			rig.fake.agents = []string{nodeAgentList(`{"pane_id":"w1:p1","name":"job-a","agent_status":"idle","agent":"claude","cwd":"` + rig.work + `","tab_id":"t1","state_change_seq":5}`)}
+			if !tc.handover {
+				delete(rig.args, "handover")
+			}
+			if tc.seq != 0 {
+				rig.args["stop_seq"] = tc.seq
+			}
+			got := rig.close(t)
+			if tc.reason == "" {
+				if got["outcome"] != fleet.CloseOpClosed || rig.fake.called("pane", "close") != 1 {
+					t.Fatalf("close=%v", got)
+				}
+			} else if got["outcome"] != fleet.CloseOpRefused || (tc.handover && got["reason"] != tc.reason) || rig.fake.called("pane", "close") != 0 {
+				t.Fatalf("close=%v, want refusal %s", got, tc.reason)
 			}
 		})
 	}

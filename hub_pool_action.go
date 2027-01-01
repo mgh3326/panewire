@@ -522,7 +522,7 @@ func (h *HubServer) giveUpClosingFencedHandover(ctx context.Context, action pool
 }
 
 // withdrawHandover records a hand-over's failure and its withdrawal in one
-// update, then delivers the owner's notice (once: its id is the hand-over's). The
+// update, then delivers the owner's notice (once per job epoch). The
 // row stays non-final. A crash between the two leaves a withdrawn row that
 // resumes the notice and is never offered a close or a retry, whatever a
 // reconnecting node's journal says.
@@ -560,8 +560,7 @@ func handoverFailureAdvice(reason string) string {
 }
 
 func (h *HubServer) noticeWithdrawnHandover(ctx context.Context, action poolAction) error {
-	eventID := handoverNoticeID(action)
-	owned, err := h.inbox.store.poolNoticeOwned(ctx, action.Data.Owner, eventID)
+	eventID, owned, err := h.blockedHandoverNotice(ctx, action, action.Data.Owner, handoverNoticeID(action))
 	if err != nil || owned {
 		return err
 	}

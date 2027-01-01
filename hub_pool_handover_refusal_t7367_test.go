@@ -36,7 +36,7 @@ func TestRefusedStopDecisionSurvivesReannouncementAndHubRestart_t7367(t *testing
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("rows after reannouncement=%+v err=%v, want the original row only", rows, err)
 	}
-	if lines := ownerLines(t, f.hub, "pool-exhausted:"); len(lines) != 1 {
+	if lines := ownerLines(t, f.hub, "pool-handover-failed:"); len(lines) != 1 {
 		t.Fatalf("owner decisions=%q, want exactly the original notice", lines)
 	}
 }
@@ -70,5 +70,59 @@ func TestRefusedStopIdentityAllowsANewStopOrAttempt_t7367(t *testing.T) {
 				t.Fatalf("stop decision match=%v err=%v, want %v", got, err, tc.wantHit)
 			}
 		})
+	}
+}
+
+func TestHandoverBlockedNoticePerJobEpoch(t *testing.T) {
+	f := handoverFixture(t, "sample", 1, 0)
+	row := poolAction{Job: f.job, Epoch: 1, Node: spawnHolderHost(f.holder), Data: poolActionData{Owner: f.holder.Owner, Handover: &poolHandover{Reason: handoverDirty, StopEvent: "first"}}}
+	refuse := func() {
+		t.Helper()
+		if result := f.hub.sendHandoverRefusal(t.Context(), row); result.action != poolJobNotified {
+			t.Fatal(result)
+		}
+	}
+	refuse()
+	row.Data.Handover.Successor.RequestID = "second"
+	row.Data.Handover.Reason = handoverPaneChanged
+	if err := f.hub.noticeWithdrawnHandover(t.Context(), row); err != nil {
+		t.Fatal(err)
+	}
+	row.Data.Handover.StopEvent = "third"
+	refuse()
+	row.Epoch++
+	refuse()
+	row.Job = "another"
+	refuse()
+	items, err := f.hub.inbox.store.list(f.holder.Owner, false)
+	if err != nil || len(items) != 3 {
+		t.Fatalf("items=%v err=%v", items, err)
+	}
+	want := map[string]bool{"pool-handover-failed:sample:1": true, "pool-handover-failed:sample:2": true, "pool-handover-failed:another:2": true}
+	for _, item := range items {
+		if !want[item.Event.EventID] || item.Event.NotifyType != "blocked" {
+			t.Fatalf("unexpected notice %v", item)
+		}
+		delete(want, item.Event.EventID)
+	}
+}
+
+func TestHandoverLegacyNoticesSurviveRestart(t *testing.T) {
+	f := handoverFixture(t, "sample", 1, 0)
+	row := poolAction{Job: f.job, Epoch: 1, Data: poolActionData{Owner: f.holder.Owner, Handover: &poolHandover{Reason: handoverDirty, StopEvent: "stop", Successor: fleet.Submission{RequestID: "successor"}}}}
+	for _, id := range []string{handoverNoticeID(row), poolStopNoticeID(row.Job, row.Data.Handover.StopEvent)} {
+		if !f.hub.notifyPoolExhaustedAs(t.Context(), window5h(), f.holder, "implementer", handoverDirty, id).acted() {
+			t.Fatal("seed notice")
+		}
+	}
+	restartPoolActionHub(t, f)
+	if err := f.hub.noticeWithdrawnHandover(t.Context(), row); err != nil {
+		t.Fatal(err)
+	}
+	if result := f.hub.sendHandoverRefusal(t.Context(), row); result.action != poolJobNotified {
+		t.Fatal(result)
+	}
+	if got := ownerLines(t, f.hub, ""); len(got) != 2 {
+		t.Fatalf("after restart: %v", got)
 	}
 }

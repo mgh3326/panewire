@@ -84,19 +84,19 @@ func TestConfirmedReboundSettlesWhenCloseAttemptIsUnavailable_t7370(t *testing.T
 			if err != nil || len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal || rows[0].Data.Handover.Reason != tc.why || rows[0].Data.Handover.Attempt != tc.attempt || rows[0].Data.Handover.AttemptUnavailable != (tc.attempt == "") {
 				t.Fatalf("rows=%+v err=%v, want refusal reason %q", rows, err, tc.why)
 			}
-			notices := ownerLines(t, f.hub, "pool-exhausted:")
+			notices := ownerLines(t, f.hub, "pool-handover-failed:")
 			if len(notices) != 1 || !strings.Contains(notices[0], tc.why) {
 				t.Fatalf("owner notices=%q, want one notice with reason %q", notices, tc.why)
 			}
 			settled, filed = deliver(t, f, stopEvent(job, "ev-rebound-retry"), serve(tc.attempt))
 			rows, err = f.hub.inbox.store.poolActionsOf(t.Context(), job)
-			if settled != 1 || filed != 0 || err != nil || len(rows) != 1 || len(ownerLines(t, f.hub, "pool-exhausted:")) != 1 {
-				t.Fatalf("replay settled=%d filed=%d notices=%q", settled, filed, ownerLines(t, f.hub, "pool-exhausted:"))
+			if settled != 1 || filed != 0 || err != nil || len(rows) != 1 || len(ownerLines(t, f.hub, "pool-handover-failed:")) != 1 {
+				t.Fatalf("replay settled=%d filed=%d notices=%q", settled, filed, ownerLines(t, f.hub, "pool-handover-failed:"))
 			}
 			settled, filed = deliver(t, f, stopEvent(job, "ev-reprompted"), serve("00009-job.reprompted.json"))
 			rows, err = f.hub.inbox.store.poolActionsOf(t.Context(), job)
-			if settled != 1 || filed != 0 || err != nil || len(rows) != 2 || len(ownerLines(t, f.hub, "pool-exhausted:")) != 2 {
-				t.Fatalf("new attempt settled=%d filed=%d rows=%+v notices=%q", settled, filed, rows, ownerLines(t, f.hub, "pool-exhausted:"))
+			if settled != 1 || filed != 0 || err != nil || len(rows) != 2 || len(ownerLines(t, f.hub, "pool-handover-failed:")) != 1 {
+				t.Fatalf("new attempt settled=%d filed=%d rows=%+v notices=%q", settled, filed, rows, ownerLines(t, f.hub, "pool-handover-failed:"))
 			}
 		})
 	}

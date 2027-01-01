@@ -106,7 +106,7 @@ func TestPoolHandoverMissingJobProofFinishesHandoverFailed_t5296(t *testing.T) {
 		t.Fatalf("row=%+v handover=%+v, want refused handover_failed job_missing", row, row.Data.Handover)
 	}
 	assertJobFence(t, f, job, "")
-	lines := ownerLines(t, f.hub, "pool-handover:")
+	lines := ownerLines(t, f.hub, "pool-handover-failed:")
 	if len(lines) != 1 || !strings.Contains(lines[0], job) || !strings.Contains(lines[0], handoverJobMissing) {
 		t.Fatalf("owner notice=%q, want one hand-over failed line", lines)
 	}

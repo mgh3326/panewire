@@ -467,10 +467,9 @@ func (client *HubClient) runPaneCloseOp(ctx context.Context, args nodePaneCloseO
 		return nodePaneCloseOpResult{Outcome: outcome}, ""
 	}
 	closeArgs := nodePaneCloseArgs{PaneID: args.PaneID, Name: args.Name, AgentStatus: args.AgentStatus, Cwd: args.Cwd, AllowUnnamed: args.AllowUnnamed, StopSeq: args.StopSeq, guardedHandover: args.Handover != nil, target: target}
-	if target.role == "implementer" {
-		// An idle implementer may be waiting on an ESC answer: the hub's
-		// hand-over close keeps the open-question guard pane.close has
-		// (hk 4633).
+	// An idle implementer may be waiting for an answer. Only a hand-over
+	// fenced to the observed limit stop carries the question to a successor.
+	if target.role == "implementer" && (args.Handover == nil || args.StopSeq == nil) {
 		closeArgs.QuestionJob = args.Job
 	}
 	var prepared nodeHandoverPrepared

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket/wsjson"
 
@@ -113,6 +114,107 @@ func answerHandoverCheck(t *testing.T, f *quotaReplaceFixture, patch map[string]
 		default:
 			t.Fatalf("unexpected node command %s for an announced implementer stop", command["op"])
 		}
+	}
+}
+
+func fileHandoverEvent(t *testing.T, f *quotaReplaceFixture, sender, pane, lane, id, kind, text string, at time.Time) {
+	t.Helper()
+	e := hubJobEventPayload{EventID: id, JobID: laneEventTransportID(lane, id), OwnerLane: lane, PaneID: pane, NotifyType: kind, Text: text, Epoch: 1}
+	if _, err := f.hub.inbox.store.putFrom(sender, relayEventDedupeKey("lane.event", e), lane, "lane.event", "inbox", e, at, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHandoverCarriesQuestionAtAnnouncedStop(t *testing.T) {
+	const job = "sample"
+	f := announcedFixture(t, job)
+	fileHandoverEvent(t, f, spawnHolderHost(f.holder), f.holder.Outcome.Pane, f.holder.Owner, "question-a", "decision", "Which option?", f.hub.now())
+	queueAnnouncedRow(t, f, "announcement")
+	action := closeHandover(t, f, readOnlyPoolAction(t, f.hub))
+	finishSettled(t, f)
+	next := action.Data.Handover.Job
+	if ids := spawnOperations(t, f.hub, next); len(ids) != 1 {
+		t.Fatalf("successor operations=%v", ids)
+	}
+	task, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{"question-a", "Which option?", "task's comments", "your own decision", "Continue work"} {
+		if !strings.Contains(task.Request.Brief, part) {
+			t.Fatalf("missing %q in %s", part, task.Request.Brief)
+		}
+	}
+	items, err := f.hub.inbox.store.list(f.holder.Owner, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range items {
+		if item.Event.NotifyType == "blocked" {
+			t.Fatalf("unexpected refusal %v", item)
+		}
+	}
+}
+
+func TestHandoverQuestionHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name, later string
+		want, reply bool
+	}{
+		{"ready", "ready", false, false},
+		{"info", "info", true, false},
+		{"other pane", "", false, false},
+		{"other host", "", false, false},
+		{"before spawn", "", false, false},
+		{"stall", "", false, false},
+		{"order", "order", true, true},
+		{"decision", "decision", true, true},
+		{"early order", "", true, false},
+		{"long", "", true, false},
+		{"unreadable", "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const job = "sample"
+			f := announcedFixture(t, job)
+			host, pane, id, at := spawnHolderHost(f.holder), f.holder.Outcome.Pane, "question-a", f.hub.now()
+			question := "Which option?"
+			switch tc.name {
+			case "other pane":
+				pane = "w99:p99"
+			case "other host":
+				host = "other"
+			case "before spawn":
+				at = f.holder.Created.Add(-time.Second)
+			case "stall":
+				id = "stall:question-a"
+			case "long":
+				question = strings.Repeat("界", 350)
+			case "early order":
+				fileHandoverEvent(t, f, host, "", job, "early", "order", "Earlier answer", at)
+			}
+			fileHandoverEvent(t, f, host, pane, f.holder.Owner, id, "decision", question, at)
+			if tc.later != "" {
+				lane := f.holder.Owner
+				if tc.reply {
+					lane = job
+					pane = ""
+				}
+				fileHandoverEvent(t, f, host, pane, lane, "later", tc.later, "Later answer", at)
+			}
+			if tc.name == "unreadable" {
+				if _, err := f.hub.inbox.store.db.Exec("UPDATE lane_inbox SET payload='{' WHERE event_id='question-a'"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			queueAnnouncedRow(t, f, "stop")
+			brief := readOnlyPoolAction(t, f.hub).Data.Handover.Successor.Brief
+			if strings.Contains(brief, "question-a") != tc.want || strings.Contains(brief, "Later answer") != tc.reply || strings.Contains(brief, "Earlier answer") || strings.Contains(brief, "may have an unanswered question") != (tc.name == "unreadable") {
+				t.Fatal(brief)
+			}
+			if tc.name == "long" && (!strings.Contains(brief, strings.Repeat("界", 341)) || strings.Contains(brief, strings.Repeat("界", 342)) || !utf8.ValidString(brief)) {
+				t.Fatal(brief)
+			}
+		})
 	}
 }
 
@@ -318,7 +420,7 @@ func TestAnnouncedImplementerStopOnADirtyWorktreeIsRefusedWithOneDecision_t5780(
 	if rows := handoverRowsOf(t, f, job); len(rows) != 0 {
 		t.Fatalf("a refused hand-over left a hand-over row: %+v", rows)
 	}
-	lines := ownerLines(t, f.hub, "pool-exhausted:")
+	lines := ownerLines(t, f.hub, "pool-handover-failed:")
 	if len(lines) != 1 || !strings.Contains(lines[0], handoverDirty) || !strings.Contains(lines[0], job) {
 		t.Fatalf("owner decisions=%q, want exactly one naming %s", lines, handoverDirty)
 	}
@@ -346,7 +448,7 @@ func TestAnnouncedStopResendFindsItsOutcomeBeforeProbing_t5780(t *testing.T) {
 	if rows := handoverRowsOf(t, f, job); len(rows) != 0 {
 		t.Fatalf("the resend queued a hand-over after the refusal: %+v", rows)
 	}
-	if lines := ownerLines(t, f.hub, "pool-exhausted:"); len(lines) != 1 {
+	if lines := ownerLines(t, f.hub, "pool-handover-failed:"); len(lines) != 1 {
 		t.Fatalf("owner decisions=%q, want still one", lines)
 	}
 	// A new producer event with a new stop sequence is decided afresh, and the clean branch now hands over.
@@ -590,7 +692,7 @@ func TestOverlappingDeliveriesOfOneAnnouncementAreSerialized_t5780(t *testing.T)
 	if len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal || rows[0].Data.Handover.StopEvent != "ev-1" || rows[0].Data.Handover.Reason != handoverDirty || rows[0].Phase != poolActionDone {
 		t.Fatalf("rows=%+v, want one final refusal row keyed by the announcement", rows)
 	}
-	if lines := ownerLines(t, f.hub, "pool-exhausted:"); len(lines) != 1 {
+	if lines := ownerLines(t, f.hub, "pool-handover-failed:"); len(lines) != 1 {
 		t.Fatalf("owner decisions=%q, want one", lines)
 	}
 }
@@ -636,7 +738,7 @@ func TestFencedHandoverIsReleasedWhenTheNodeCanNoLongerFenceTheClose_t5780(t *te
 	if len(rows) != 1 || rows[0].Phase != poolActionRefused || rows[0].Data.Handover.Reason != "stop_seq_unsupported" || rows[0].Data.Handover.StopSeq == nil {
 		t.Fatalf("rows=%+v, want a refused row with the reason and the stored fence", rows)
 	}
-	if lines := ownerLines(t, f.hub, "pool-handover:"); len(lines) != 1 || !strings.Contains(lines[0], "stop_seq_unsupported") {
+	if lines := ownerLines(t, f.hub, "pool-handover-failed:"); len(lines) != 1 || !strings.Contains(lines[0], "stop_seq_unsupported") {
 		t.Fatalf("owner notice=%q", lines)
 	}
 }
@@ -724,7 +826,7 @@ func TestSnapshotOfAScreenStopIsBoundToTheStopSequence_t5780(t *testing.T) {
 		if settled != 1 {
 			t.Fatalf("settled=%d", settled)
 		}
-		lines := ownerLines(t, f.hub, "pool-exhausted:")
+		lines := ownerLines(t, f.hub, "pool-handover-failed:")
 		if len(lines) != 1 || !strings.Contains(lines[0], "snapshot_stop_seq_unsupported") {
 			t.Fatalf("owner decisions=%q", lines)
 		}
@@ -775,7 +877,7 @@ func TestSavedRefusalIsReplayedBeforeAnyCapabilityFallback_t5780(t *testing.T) {
 	if settled != 1 || filed != 0 {
 		t.Fatalf("settled=%d filed=%d, want the saved refusal answered and no loss filed", settled, filed)
 	}
-	if lines := ownerLines(t, f.hub, "pool-exhausted:"); len(lines) != 1 || !strings.Contains(lines[0], handoverDirty) {
+	if lines := ownerLines(t, f.hub, "pool-handover-failed:"); len(lines) != 1 || !strings.Contains(lines[0], handoverDirty) {
 		t.Fatalf("the stored refusal's notice was not finished: %q", lines)
 	}
 }
@@ -875,7 +977,7 @@ func TestClosingFencedHandoverOnADowngradedNodeIsGivenUpNotReplayed_t5780(t *tes
 	if len(rows) != 1 || rows[0].ID != action.ID || rows[0].Phase != poolActionPending || !rows[0].Data.Withdrawn || rows[0].Data.Handover.Outcome != handoverFailed || rows[0].Data.Handover.Reason != "stop_seq_unsupported" || rows[0].Data.Handover.StopSeq == nil {
 		t.Fatalf("rows=%+v, want the original row withdrawn with its fence recorded and no retry row", rows)
 	}
-	lines := ownerLines(t, f.hub, "pool-handover:")
+	lines := ownerLines(t, f.hub, "pool-handover-failed:")
 	if len(lines) != 1 || !strings.Contains(lines[0], "unsettled after a node downgrade") || !strings.Contains(lines[0], roleHeldPane) {
 		t.Fatalf("owner notices=%q, want exactly one naming the pane", lines)
 	}

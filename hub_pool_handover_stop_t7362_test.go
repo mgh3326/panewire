@@ -84,7 +84,7 @@ func TestPoolHandoverPaneChangeRefusalNamesItsRule_t7362(t *testing.T) {
 	if len(rows) != 1 || rows[0].Data.Handover.Reason != handoverPaneChanged {
 		t.Fatalf("rows=%+v, want the refusal's own reason kept", rows)
 	}
-	lines := ownerLines(t, f.hub, "pool-handover:")
+	lines := ownerLines(t, f.hub, "pool-handover-failed:")
 	if len(lines) != 1 || !strings.Contains(lines[0], "("+handoverPaneChanged+")") || !strings.Contains(lines[0], "will not retry") {
 		t.Fatalf("notice=%q, want the pane_changed reason and that the hub will not retry", lines)
 	}
@@ -144,7 +144,7 @@ func TestHandoverAnnouncementPreservesDeadlineWithoutProbeHistory(t *testing.T) 
 	event := stopEvent(f.job, "late-stop")
 	event.Reason = fmt.Sprintf("quota_stop pool=claude at=%d seq=7", f.hub.now().Add(-8*time.Minute).Unix())
 	settled, filed := deliver(t, f, event, func() { answerHandoverCheck(t, f, map[string]any{"outcome": handoverGitUnread}) })
-	lines := ownerLines(t, f.hub, "pool-exhausted:")
+	lines := ownerLines(t, f.hub, "pool-handover-failed:")
 	if settled != 1 || filed != 0 || len(lines) != 1 || !strings.Contains(lines[0], "gave_up_worktree_git_unread") || strings.Contains(lines[0], "attempt") {
 		t.Fatalf("delivery=%d/%d notices=%q", settled, filed, lines)
 	}

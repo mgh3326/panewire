@@ -1196,7 +1196,7 @@ receipt and requires HEAD to equal the branch tip on origin. The outcome is
 `branch_mismatch`, `git_failed`, `git_unread` or `not-a-job`; an `ok` result names the
 worktree root, branch and pushed commit. No worktree content is uploaded.
 The hub sends the saved branch, origin and commit with `pane.close_op`. The
-node reads the remote tip before the final pane and open-question checks,
+node reads the remote tip before the final pane and any applicable open-question checks,
 then repeats the local worktree check against that tip with a two-second
 deadline immediately before closing. A refusal and its reason are journalled,
 so status and replay retain them across restart. A writer racing the close
@@ -1223,9 +1223,11 @@ whole half once more at once, while the command's own context is still alive:
 the `prepare` half (the worktree identity reads and `ls-remote`) or the `local`
 half (the last local check, under a new two-second deadline in
 `pane.close_op`; `worktree.handover_check` has only the command's run budget).
-Before `pane.close_op` runs the `local` half again it takes the final pane and
-open-question look again, so a question asked or a pane resumed during the
-failed read still holds the close (`question_open` or `pane_changed`). A look
+Before `pane.close_op` retries the local check it checks the pane again.
+A resumed pane refuses the close (`pane_changed`). An open question also
+refuses it (`question_open`) unless both `handover` and `stop_seq` are present.
+That pair binds the close to the announced limit stop, and the successor
+carries the question. Older nodes may still return `question_open`. A look
 that cannot be read leaves `git_failed`, and so does one that finds the pane
 gone: a `gone` close would settle a hand-over whose worktree no read has proved.
 The `local` half does not run again when the command's context ended during
