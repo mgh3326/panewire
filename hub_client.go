@@ -1469,15 +1469,20 @@ var relayLateDrawWindow = 2 * time.Second
 
 // relayAwaitDraw re-reads pane while drawing says reads can still be from
 // before the send or the return took effect, until deadline. The reads type and
-// press nothing; a failed read keeps the one before it.
+// press nothing. A read without the visible screen keeps the one before it, and
+// drawing is still shown it: the transcript read fails on its own, and what it
+// proves counts.
 func relayAwaitDraw(ctx context.Context, pane, harness string, deadline time.Time, reads relayPaneReads, drawing func(relayPaneReads) bool) relayPaneReads {
 	for drawing(reads) && time.Now().Before(deadline) {
 		if ctxwait.Sleep(ctx, 100*time.Millisecond) != nil {
 			break
 		}
-		if next := relayReadPane(ctx, pane, harness).withPresend(reads); next.visibleOK {
-			reads = next
+		next := relayReadPane(ctx, pane, harness).withPresend(reads)
+		if !next.visibleOK {
+			drawing(next)
+			continue
 		}
+		reads = next
 	}
 	return reads
 }

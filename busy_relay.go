@@ -1420,7 +1420,11 @@ func (manager *relayBusyManager) deliverRows(parent context.Context, items []rel
 		splitRows := func(retrySpent bool) {
 			manager.client.endPaneSends(parent, group[0].Pane, sends)
 			for _, item := range group {
-				manager.deliverRows(parent, []relayHeld{item}, expired, retrySpent)
+				// Each row is a send of its own, made after the ones before it,
+				// so it passes the release gate again: the pane's occupant, its
+				// working state or the row's job may have changed since.
+				keep, _ := manager.filterDeliverableHeld(parent, []relayHeld{item}, expired)
+				manager.deliverRows(parent, keep, expired, retrySpent)
 			}
 		}
 		if result.Evidence == relayBatchRowByRowEvidence {

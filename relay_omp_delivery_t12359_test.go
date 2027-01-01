@@ -5,6 +5,7 @@ package panewire
 // that needs a screen no capture shows edits one and says so.
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"path/filepath"
@@ -222,20 +223,29 @@ func TestOmp1991EmptyComposerHintsReadEmpty_12359(t *testing.T) {
 	}
 }
 
-// t12359Batch relays two rows as one release into a fake omp pane. herdr says
-// idle throughout. before is the screen ahead of any send, batch the screen
-// after a batch is typed, and singles the screens after the first and second
-// row typed on its own. The captures' b1 and b2 nonces become the rows' own.
-func t12359Batch(t *testing.T, before, batch string, singles []string, edit func(string) string, failReads ...int) (typed, kinds []string, reasons []string) {
+// t12359Opts changes what t12359Batch's fake pane does.
+type t12359Opts struct {
+	edit      func(string) string // applied to every screen after a send
+	failReads []int               // visible reads, counted from 1, that fail
+	onSingle  string              // shell run as a row typed on its own is sent; $d is the fake's dir
+}
+
+// t12359Batch relays two leased rows as one release into a fake omp pane. herdr
+// says idle throughout unless a hook changes it. before is the screen ahead of
+// any send, batch the screen after a batch is typed, and singles the screens
+// after the first and second row typed on its own. The captures' b1 and b2
+// nonces become the rows' own.
+func t12359Batch(t *testing.T, before, batch string, singles []string, opts t12359Opts) (typed, kinds []string, reasons []string) {
 	t.Helper()
 	rig := t3276Start(t)
+	lease := relayOccupant{Agent: "omp", Name: t3276Worker, Terminal: "t1"}.key()
 	var rows []relayHeld
 	for index, id := range []string{"ev-12359-a", "ev-12359-b"} {
 		directive := rig.send(id, "findings", "[worker] progress "+string(rune('a'+index)))
 		if directive.Deliver != relayDeliverDirective {
 			t.Fatalf("directive deliver = %q, want the one a worker directive is retried under", directive.Deliver)
 		}
-		rows = append(rows, relayHeld{Pane: directive.Pane, Lane: directive.Lane, EventID: directive.EventID, JobID: directive.JobID, Text: directive.Text, DeliverPolicy: directive.Deliver, HeldSince: time.Now(), RecvSeq: int64(index)})
+		rows = append(rows, relayHeld{Pane: directive.Pane, Lane: directive.Lane, EventID: directive.EventID, JobID: directive.JobID, Text: directive.Text, DeliverPolicy: directive.Deliver, Lease: lease, HeldSince: time.Now(), RecvSeq: int64(index)})
 	}
 	nonces := strings.NewReplacer("[r12359b1]", relayNonce(rows[0]), "[r12359b2]", relayNonce(rows[1]))
 	dir := t.TempDir()
@@ -243,15 +253,20 @@ func t12359Batch(t *testing.T, before, batch string, singles []string, edit func
 		visible, unwrapped := omp1991(t, name)
 		for key, screen := range map[string]string{"visible": visible, "recent-unwrapped": unwrapped} {
 			screen = nonces.Replace(screen)
-			if edit != nil && stage != "before" {
-				screen = edit(screen)
+			if opts.edit != nil && stage != "before" {
+				screen = opts.edit(screen)
 			}
 			if err := os.WriteFile(filepath.Join(dir, stage+"."+key), []byte(screen), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
-	for _, n := range failReads {
+	for name, value := range map[string]string{"status": "idle", "terminal": "t1"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range opts.failReads {
 		if err := os.WriteFile(filepath.Join(dir, "fail"+strconv.Itoa(n)), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -264,7 +279,9 @@ func t12359Batch(t *testing.T, before, batch string, singles []string, edit func
 	installFakeHerdr(t, dir, `#!/bin/sh
 d=`+shellQuote(dir)+`
 case "$1 $2" in
-"agent get") echo '{"result":{"agent":{"agent":"omp","agent_status":"idle","pane_id":"w1:pW"}}}' ;;
+"agent get")
+  [ -e "$d/getfail" ] && exit 1
+  printf '{"result":{"type":"agent_info","agent":{"agent":"omp","agent_status":"%s","name":"`+t3276Worker+`","pane_id":"w1:pW","terminal_id":"%s"}}}\n' "$(cat "$d/status")" "$(cat "$d/terminal")" ;;
 "agent read")
   src=visible; prev=
   for a in "$@"; do [ "$prev" = "--source" ] && src=$a; prev=$a; done
@@ -277,7 +294,8 @@ case "$1 $2" in
   printf '%s\n' "$4" >> "$d/typed"
   case "$4" in
     "[batch "*) echo batch > "$d/stage" ;;
-    *) n=$(( $(cat "$d/singles" 2>/dev/null || echo 0) + 1 )); echo $n > "$d/singles"; echo "single$n" > "$d/stage" ;;
+    *) n=$(( $(cat "$d/singles" 2>/dev/null || echo 0) + 1 )); echo $n > "$d/singles"; echo "single$n" > "$d/stage"
+      `+cmp.Or(opts.onSingle, ":")+` ;;
   esac ;;
 esac
 `)
@@ -304,7 +322,7 @@ esac
 // line, so only its first nonce is on screen. It is sent row by row instead,
 // and each row's own line carries its nonce.
 func TestOmpBatchIntoRunningTurnProvesEveryRow_12359(t *testing.T) {
-	typed, kinds, reasons := t12359Batch(t, "working-empty", "working-steering-batch", []string{"working-steering-first", "working-steering-second"}, nil)
+	typed, kinds, reasons := t12359Batch(t, "working-empty", "working-steering-batch", []string{"working-steering-first", "working-steering-second"}, t12359Opts{})
 	if got := t3276Count(kinds, "relay.delivered"); got != 2 || len(reasons) != 0 {
 		t.Fatalf("delivered=%d unconfirmed=%v, want both rows delivered", got, reasons)
 	}
@@ -317,7 +335,7 @@ func TestOmpBatchIntoRunningTurnProvesEveryRow_12359(t *testing.T) {
 // and an idle pane keeps the batch. The second nonce is cut from the capture.
 func TestOmpBatchEchoLackingANonceStaysUncertain_12359(t *testing.T) {
 	var second string
-	typed, kinds, reasons := t12359Batch(t, "idle-empty", "batch-submitted", nil, func(screen string) string {
+	typed, kinds, reasons := t12359Batch(t, "idle-empty", "batch-submitted", nil, t12359Opts{edit: func(screen string) string {
 		lines := strings.Split(screen, "\n")
 		for i, line := range lines {
 			if start := strings.Index(line, " 2) [r"); start >= 0 {
@@ -326,7 +344,7 @@ func TestOmpBatchEchoLackingANonceStaysUncertain_12359(t *testing.T) {
 			}
 		}
 		return strings.Join(lines, "\n")
-	})
+	}})
 	if second == "" {
 		t.Fatal("the capture edit found no second nonce")
 	}
@@ -384,13 +402,13 @@ func TestOmpDraftOfAgentsHintWordsIsNotTypedOver_12359(t *testing.T) {
 // by one. The retry is spent: a row whose own read fails is not read again.
 func TestOmpBatchSplitsAfterItsRetry_12359(t *testing.T) {
 	singles := []string{"working-steering-first", "working-steering-second"}
-	typed, kinds, reasons := t12359Batch(t, "working-empty", "working-steering-batch", singles, nil, 1)
+	typed, kinds, reasons := t12359Batch(t, "working-empty", "working-steering-batch", singles, t12359Opts{failReads: []int{1}})
 	if got := t3276Count(kinds, "relay.delivered"); got != 2 || len(reasons) != 0 || len(typed) != 2 {
 		t.Fatalf("delivered=%d unconfirmed=%v typed=%q, want both rows typed alone and delivered", got, reasons, typed)
 	}
 	// Visible reads: 1 fails, 2 is the retry's, 3 the first row's own. Only the
 	// second row is typed, so its screen is the one showing both nonces.
-	typed, kinds, reasons = t12359Batch(t, "working-empty", "working-steering-batch", singles[1:], nil, 1, 3)
+	typed, kinds, reasons = t12359Batch(t, "working-empty", "working-steering-batch", singles[1:], t12359Opts{failReads: []int{1, 3}})
 	if got := t3276Count(kinds, "relay.delivered"); got != 1 || len(reasons) != 1 || len(typed) != 1 || !strings.Contains(typed[0], "progress b") {
 		t.Fatalf("delivered=%d unconfirmed=%v typed=%q, want only the second row typed", got, reasons, typed)
 	}
@@ -414,5 +432,110 @@ func TestOmpEchoSeenOnceStaysProven_12359(t *testing.T) {
 	}
 	if got := calls(); task683Count(got, "send-keys") != 1 {
 		t.Fatalf("herdr calls = %q, want one return", got)
+	}
+}
+
+// mergewake r5117735068: each row split from a batch is a send of its own, so
+// it passes the release gate again. After the first row is sent, the pane's
+// occupant is replaced, cannot be read, or turns working; the second row is not
+// typed into it.
+func TestOmpSplitRowsPassTheReleaseGate_12359(t *testing.T) {
+	singles := []string{"working-steering-first", "working-steering-second"}
+	for name, test := range map[string]struct {
+		hook, kind string
+	}{
+		"replaced":   {`echo t2 > "$d/terminal"`, "relay.dropped"},
+		"unreadable": {`: > "$d/getfail"`, "relay.held"},
+		"working":    {`echo working > "$d/status"`, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			typed, kinds, reasons := t12359Batch(t, "working-empty", "working-steering-batch", singles, t12359Opts{onSingle: test.hook})
+			if len(typed) != 1 || !strings.Contains(typed[0], "progress a") {
+				t.Fatalf("typed = %q, want only the first row", typed)
+			}
+			if t3276Count(kinds, "relay.delivered") != 1 || len(reasons) != 0 {
+				t.Fatalf("kinds=%v unconfirmed=%v, want the first row delivered", kinds, reasons)
+			}
+			dropped := 0
+			if test.kind == "relay.dropped" {
+				dropped = 1
+			}
+			if t3276Count(kinds, "relay.dropped") != dropped || (test.kind != "" && t3276Count(kinds, test.kind) != 1) {
+				t.Fatalf("kinds = %v, want %q for the second row", kinds, test.kind)
+			}
+		})
+	}
+}
+
+// omp1991FailingHerdr is an omp pane whose visible and recent-unwrapped reads
+// walk their own captures; an empty name is a read that fails. The last entry
+// repeats.
+func omp1991FailingHerdr(t *testing.T, visible, unwrapped []string) (calls func() []string) {
+	t.Helper()
+	dir := t.TempDir()
+	for key, names := range map[string][]string{"visible": visible, "recent-unwrapped": unwrapped} {
+		for i, name := range names {
+			if name == "" {
+				continue
+			}
+			screen := ompFixture(t, "19.9.1-"+name+"-"+strings.TrimPrefix(key, "recent-")+".txt")
+			files := []string{key + "." + strconv.Itoa(i+1)}
+			if i == len(names)-1 {
+				files = append(files, key+".last")
+			}
+			for _, file := range files {
+				if err := os.WriteFile(filepath.Join(dir, file), []byte(screen), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	installFakeHerdr(t, dir, `#!/bin/sh
+d=`+shellQuote(dir)+`
+echo "$2" >> "$d/calls"
+case "$2" in
+get) echo '{"result":{"agent":{"agent":"omp"}}}' ;;
+read)
+  src=visible; prev=
+  for a in "$@"; do [ "$prev" = "--source" ] && src=$a; prev=$a; done
+  n=$(( $(cat "$d/$src.idx" 2>/dev/null || echo 0) + 1 )); echo $n > "$d/$src.idx"
+  f="$d/$src.$n"
+  if [ "$n" -gt '`+strconv.Itoa(len(visible))+`' ]; then f="$d/$src.last"; fi
+  cat "$f" 2>/dev/null || exit 1 ;;
+esac
+`)
+	return func() []string {
+		b, err := os.ReadFile(filepath.Join(dir, "calls"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Fields(string(b))
+	}
+}
+
+// mergewake r5117735071: the two reads fail on their own. The echo one of them
+// shows during the wait is proof even when the other fails.
+func TestOmpEchoOnOneReadSurvivesTheOtherFailing_12359(t *testing.T) {
+	for name, reads := range map[string]struct{ visible, unwrapped []string }{
+		"visible fails": {
+			[]string{"idle-empty", "after-return-ghost-1", "", "idle-empty"},
+			[]string{"idle-empty", "after-return-ghost-1", "after-return-ghost-3", "idle-empty"},
+		},
+		"unwrapped fails": {
+			[]string{"idle-empty", "after-return-ghost-1", "after-return-ghost-3", "idle-empty"},
+			[]string{"idle-empty", "after-return-ghost-1", "", "idle-empty"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			omp1991NoObserveWindow(t)
+			calls := omp1991FailingHerdr(t, reads.visible, reads.unwrapped)
+			result := defaultHubRelayInjectVerdict(context.Background(), "w1:p1", omp1991Ghost, nil)
+			if result.Outcome != relayInjectDelivered || !slices.Equal(result.Proven, []string{"[r12359a2]"}) {
+				t.Fatalf("result=%+v, want delivered on the echo", result)
+			}
+			if got := calls(); task683Count(got, "prompt") != 1 || task683Count(got, "send-keys") != 0 {
+				t.Fatalf("herdr calls = %q, want one prompt and no return", got)
+			}
+		})
 	}
 }

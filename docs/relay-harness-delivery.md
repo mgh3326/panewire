@@ -220,7 +220,8 @@ Three omp 19.9.1 behaviours have their own rules (hk 12359):
   is `unproven:composer_cleared`, which is not retyped. A nonce echoed on any
   of these reads stays proven.
 - A batch is not typed into a screen that shows a running turn, because its one
-  cut line would show only the first nonce. Its rows are typed one by one.
+  cut line would show only the first nonce. Its rows are typed one by one, and
+  each passes the release gate again before it is typed.
 
 cmd uses the same proof, and its transport is different: herdr answers
 `agent get` and `agent read` for a cmd pane but refuses `agent prompt` and
