@@ -376,6 +376,16 @@ func TestStallNoticePlainCaseConditionsFailLeaveBlocked(t *testing.T) {
 			},
 		},
 		{
+			name:  "record pane differs from notice pane without job route",
+			lanes: `{"lanes":{"stalltest-design":{"machine":"host-a","pane":"w1:design"},"ops-lane":{"machine":"host-a","pane":"w1:ops"}}}`,
+			setup: func(t *testing.T, h *HubServer) {
+				h.mu.Lock()
+				h.jobs[stallAckJob].Pane = "w1:other"
+				h.mu.Unlock()
+				stallAckAckOrder(t, h, "ev-condition")
+			},
+		},
+		{
 			name: "agent label other than job id", lanes: stallAckLanes,
 			setup: func(t *testing.T, h *HubServer) {
 				h.mu.Lock()

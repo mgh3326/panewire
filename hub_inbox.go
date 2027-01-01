@@ -494,16 +494,16 @@ func (h *HubServer) jobTaskID(ctx context.Context, jobID string) (string, *fleet
 
 // stallNoticePlainCase reports whether every condition other than the store
 // read holds for converting a stall notice: inbox-only destination lane, a
-// matching job record on the sender node whose agent label is the job id, no
-// other route naming the job or this machine and pane (sinks included), and a
-// valid own route if present. It reads one route snapshot.
+// matching job record on the sender node at the notice pane whose agent label
+// is the job id, no other route naming the job or this machine and pane (sinks
+// included), and a valid own route if present. It reads one route snapshot.
 func (h *HubServer) stallNoticePlainCase(lane, job, pane, senderID string) bool {
 	if h.inbox.policy.inboxOnlyClass(lane, h.now()) == "" || senderID == "" {
 		return false
 	}
 	h.mu.Lock()
 	record := h.jobs[job]
-	ok := record != nil && record.Node == senderID && record.AgentLabel == job
+	ok := record != nil && record.Node == senderID && record.AgentLabel == job && record.Pane == pane
 	h.mu.Unlock()
 	if !ok {
 		return false
