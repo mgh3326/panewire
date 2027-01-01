@@ -1,7 +1,10 @@
 #!/bin/sh
 # Print true when the change from <base> to HEAD calls for the postgres and
 # mysql jobs, false when it does not. Any failure exits non-zero, and the
-# caller then runs both jobs.
+# caller then runs both jobs. A 'false' also lets the push to main skip them
+# (scripts/ci-reuse-tree.py), so what the jobs run on counts as well as the
+# store's code: the dependencies, the database images, the toolchain setup, the
+# workflow, the jobs' scripts and this one.
 #
 #   ci-store-paths.sh <base commit>
 set -eu
@@ -26,7 +29,7 @@ matches() {
 	esac
 }
 
-if matches -E '^(lane_inbox|delivery_obligation|delivery_incident|inbox_|hub_inbox|hub_postgres|hub_mysql|hub_database|hub_sql|hub_unconfirmed|hub_spawn_task_store|hub_store|store)[^/]*\.go$|^hub\.go$|^ci_db_tests_discovery_test\.go$|^scripts/ci-db-(tests|results)\.sh$|^hub_(postgres|mysql)_migrations/' <<EOT
+if matches -E '^(lane_inbox|delivery_obligation|delivery_incident|inbox_|hub_inbox|hub_postgres|hub_mysql|hub_database|hub_sql|hub_unconfirmed|hub_spawn_task_store|hub_store|store)[^/]*\.go$|^hub\.go$|^ci_db_tests_discovery_test\.go$|^scripts/ci-(db-tests|db-results|start-db|store-paths|store-copy-key-mutant)\.sh$|^hub_(postgres|mysql)_migrations/|^go\.(mod|sum)$|^\.github/workflows/ci\.yml$|^\.github/actions/setup-go-cached/' <<EOT
 $changed
 EOT
 then

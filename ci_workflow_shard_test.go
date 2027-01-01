@@ -109,7 +109,7 @@ func TestCIRequiredCheckGatesVetAndShards(t *testing.T) {
 			t.Errorf("%s must run on pull requests only: %s", name, jobs[name].If)
 		}
 	}
-	for _, want := range []string{"gofmt -l .", "go vet ./...", "go build ./...", "go list ./..."} {
+	for _, want := range []string{"gofmt -l .", "go vet ./...", "go build ./...", "go list ./...", "sh -n deploy/alloy/install-linux.sh deploy/alloy/run-alloy.sh"} {
 		if !strings.Contains(jobs["vet"].runs(), want) {
 			t.Errorf("vet job missing %q", want)
 		}

@@ -92,7 +92,7 @@ def validate(wf_text: str, ci_text: str) -> None:
         r"(?m)^      (\w[\w-]*): (\w+)",
         re.search(r"(?m)^    permissions:\n((?:      .*\n)+)", ci_call.group(0)).group(1),
     ))
-    union_needed = {k: max(LEVELS[d[k]] for d in [callee_top, *callee_jobs]) for k in
+    union_needed = {k: max(LEVELS[d[k]] for d in [callee_top, *callee_jobs] if k in d) for k in
                     {k for d in [callee_top, *callee_jobs] for k in d}}
     assert union_needed.keys() == caller_grants.keys(), \
         f"calling job must grant exactly the callee's declared scopes: {caller_grants} vs {union_needed}"
@@ -407,6 +407,12 @@ mutant_deploy_perm = wf.replace(
 )
 expect_red(mutant_deploy_perm, ci, "deploy-without-statuses")
 
+# Mutant 16: the ci job drops a scope a called job asks for -> must be RED.
+mutant_ci_perm = wf.replace("      actions: read\n    uses: ./.github/workflows/ci.yml",
+                            "    uses: ./.github/workflows/ci.yml")
+assert mutant_ci_perm != wf
+expect_red(mutant_ci_perm, ci, "ci-without-actions-read")
+
 # The workflow checkout must keep the candidate pin while the launcher uses
 # the reusable workflow's own revision.
 mutant_build_launcher = replace_checkout_ref(
@@ -438,7 +444,7 @@ mutant_postgres_refs = replace_checkout_ref(
 )
 expect_red(wf, mutant_postgres_refs, "postgres-candidate-launcher-ref-swapped")
 
-print("structural checks ok (incl. 17 mutants)")
+print("structural checks ok (incl. 18 mutants)")
 PY
 
 # --- live-ish harness: resolver + checkout simulation against a fixture repo ---

@@ -109,5 +109,7 @@ go test -race -run '^TestQuiet' .
 go test -race -run '^(TestAsyncSpawn|TestSpawn|TestNodeSpawn)' .
 ```
 
-`.github/workflows/ci.yml` runs the first three on PRs and on main. The three
-`-race` commands run in `.github/workflows/deploy.yml`, after main's CI passes.
+`.github/workflows/ci.yml` runs the first three on PRs and on main; a push to
+main skips them for a tree the PR run already passed (`docs/releasing.md`).
+The three `-race` commands run in `.github/workflows/deploy.yml`, after main's
+CI passes.

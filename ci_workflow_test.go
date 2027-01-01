@@ -53,15 +53,15 @@ func TestCITiers(t *testing.T) {
 		t.Fatal("a pull request's new run must cancel its older run")
 	}
 	postOnly := map[string]string{
-		"post-test":  `${{ github.event_name != 'pull_request' && contains(fromJSON('["all","test"]'), inputs.suite || 'all') }}`,
-		"post-shard": `${{ github.event_name != 'pull_request' && contains(fromJSON('["all","test"]'), inputs.suite || 'all') }}`,
+		"post-test":  `${{ !cancelled() && github.event_name != 'pull_request' && contains(fromJSON('["all","test"]'), inputs.suite || 'all') && !(needs.reuse.result == 'success' && needs.reuse.outputs.tests == 'true') }}`,
+		"post-shard": `${{ !cancelled() && github.event_name != 'pull_request' && contains(fromJSON('["all","test"]'), inputs.suite || 'all') && !(needs.reuse.result == 'success' && needs.reuse.outputs.tests == 'true') }}`,
 		// postgres also runs on a pull request that touches the inbox store
 		// (store-paths), because the production hub keeps its inbox there.
 		// Only an answer of 'false' skips it, so a failed store-paths runs it.
-		"postgres": `${{ !cancelled() && ((github.event_name != 'pull_request' && contains(fromJSON('["all","postgres"]'), inputs.suite || 'all')) || (github.event_name == 'pull_request' && needs.store-paths.outputs.store != 'false')) }}`,
+		"postgres": `${{ !cancelled() && ((github.event_name != 'pull_request' && contains(fromJSON('["all","postgres"]'), inputs.suite || 'all') && !(needs.reuse.result == 'success' && needs.reuse.outputs.db == 'true')) || (github.event_name == 'pull_request' && needs.store-paths.outputs.store != 'false')) }}`,
 		// mysql is postgres's twin (hk 4898): the same store contract suite
 		// on a MySQL service container, under the same gate.
-		"mysql": `${{ !cancelled() && ((github.event_name != 'pull_request' && contains(fromJSON('["all","mysql"]'), inputs.suite || 'all')) || (github.event_name == 'pull_request' && needs.store-paths.outputs.store != 'false')) }}`,
+		"mysql": `${{ !cancelled() && ((github.event_name != 'pull_request' && contains(fromJSON('["all","mysql"]'), inputs.suite || 'all') && !(needs.reuse.result == 'success' && needs.reuse.outputs.db == 'true')) || (github.event_name == 'pull_request' && needs.store-paths.outputs.store != 'false')) }}`,
 	}
 	for name, job := range w.Jobs {
 		if condition, ok := postOnly[name]; ok && job.If == condition {
@@ -159,10 +159,10 @@ func TestCITiers(t *testing.T) {
 		t.Error("main stage must run the MySQL suite without -race")
 	}
 	gate := w.Jobs["ci-ok"]
-	if gate.If != "${{ always() && (contains(needs.*.result, 'failure') || !contains(needs.*.result, 'cancelled')) }}" {
+	if gate.If != "${{ always() && (contains(needs.*.result, 'failure') || !contains(needs.*.result, 'cancelled') || (!cancelled() && needs.test.result != 'cancelled' && needs.post-test.result != 'cancelled' && needs.post-shard.result != 'cancelled' && needs.postgres.result != 'cancelled' && needs.mysql.result != 'cancelled' && needs.auto-tag-test.result != 'cancelled')) }}" {
 		t.Fatal("ci-ok cancellation rule changed")
 	}
-	for _, required := range []string{"test", "post-test", "post-shard", "postgres", "mysql", "auto-tag-test"} {
+	for _, required := range []string{"test", "post-test", "post-shard", "postgres", "mysql", "auto-tag-test", "store-paths", "reuse"} {
 		if !slices.Contains(gate.Needs, required) {
 			t.Errorf("ci-ok must need %s", required)
 		}
