@@ -166,6 +166,10 @@ type HubServerConfig struct {
 	// snapshot to hk (docs/fleet-status.md). Zero keeps it off, so a config
 	// built for a test never writes; a negative value is invalid.
 	FleetStatusInterval time.Duration
+	// OldRowsInterval is how often the hub looks for a new UTC date to list the
+	// old rows that could be cleared (docs/hub-spawn-operations.md, "Old rows").
+	// Zero keeps the list off, so a config built for a test never writes.
+	OldRowsInterval time.Duration
 	// FleetStatusPublish replaces the hk document write in tests; nil writes
 	// with fleet.PutHKDocument under the hub's hk credential.
 	FleetStatusPublish func(context.Context, string) error
@@ -976,6 +980,8 @@ type HubServer struct {
 	hostDisk        hostDiskState
 	hostDiskLanes   []string
 	hostDiskDocRead func(context.Context, string) (string, bool, error)
+	// oldRows is the daily old-rows list (hub_old_rows.go).
+	oldRows hubOldRows
 	// runnerSeats is the CI runner seat decision (hk 10942,
 	// runner_seats_record.go), nil when off. runnerSeatDocRead is the hk read
 	// test seam.
@@ -1234,6 +1240,7 @@ func NewHubServer(config HubServerConfig) (*HubServer, error) {
 	hub.loadOneTimeActions()
 	hub.fleetStatusInterval = config.FleetStatusInterval
 	hub.fleetStatusPublish = config.FleetStatusPublish
+	hub.oldRows.every = config.OldRowsInterval
 	hub.fleetStatusPlanFn = config.FleetStatusPlans
 	hub.loops = newLoopLedgerState()
 	hub.loopsLane = config.LoopsNoticeLane
@@ -3199,6 +3206,7 @@ func (h *HubServer) RunMaintenance(ctx context.Context) {
 	h.startPoolActions(ctx)
 	go h.runFleetStatus(ctx)
 	go h.runHostDisk(ctx)
+	go h.runOldRows(ctx)
 	go h.runRunnerSeats(ctx)
 	h.startSpawnCoordinator(ctx)
 	h.startConsultCoordinator(ctx)
