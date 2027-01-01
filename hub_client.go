@@ -663,6 +663,7 @@ func (client *HubClient) Run(ctx context.Context) {
 	go client.runCreditRejectionRecovery(ctx)
 	go client.runLaneReconcile(ctx)
 	go client.runPoolHolds(ctx)
+	go client.runBrowserListing(ctx)
 	go client.runTaskPaneSweep(ctx)
 	go client.runJobDirTTL(ctx)
 	go client.runCheckoutRevisit(ctx)
