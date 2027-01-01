@@ -210,13 +210,15 @@ typed then waits in omp's queue, which draws it as one cut line.
 Three omp 19.9.1 behaviours have their own rules (hk 12359):
 
 - While background agents run, the placeholder is `←← to see N running
-  agent(s)`. It reads as an empty composer under the same rule.
+  agent(s)`. It reads as an empty composer under the same rule, and only as
+  drawn: far to the right of the glyph, with its word spacing.
 - For a moment after a send or a return, omp still draws the old screen,
   sometimes with a dim word completion after the text. The relay re-reads for
   at most 2 s, typing and pressing nothing, before it judges the composer. A
   composer holding anything but the text, or the text with more after it, is
   judged at once. Text that was seen in the composer and left it with no echo
-  is `unproven:composer_cleared`, which is not retyped.
+  is `unproven:composer_cleared`, which is not retyped. A nonce echoed on any
+  of these reads stays proven.
 - A batch is not typed into a screen that shows a running turn, because its one
   cut line would show only the first nonce. Its rows are typed one by one.
 

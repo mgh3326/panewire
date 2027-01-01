@@ -8,7 +8,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -224,13 +226,16 @@ func TestOmp1991EmptyComposerHintsReadEmpty_12359(t *testing.T) {
 // idle throughout. before is the screen ahead of any send, batch the screen
 // after a batch is typed, and singles the screens after the first and second
 // row typed on its own. The captures' b1 and b2 nonces become the rows' own.
-func t12359Batch(t *testing.T, before, batch string, singles []string, edit func(string) string) (typed, kinds []string, reasons []string) {
+func t12359Batch(t *testing.T, before, batch string, singles []string, edit func(string) string, failReads ...int) (typed, kinds []string, reasons []string) {
 	t.Helper()
 	rig := t3276Start(t)
 	var rows []relayHeld
 	for index, id := range []string{"ev-12359-a", "ev-12359-b"} {
-		directive := rig.send(id, "report", "[worker] progress "+string(rune('a'+index)))
-		rows = append(rows, relayHeld{Pane: directive.Pane, Lane: directive.Lane, EventID: directive.EventID, JobID: directive.JobID, Text: directive.Text, HeldSince: time.Now(), RecvSeq: int64(index)})
+		directive := rig.send(id, "findings", "[worker] progress "+string(rune('a'+index)))
+		if directive.Deliver != relayDeliverDirective {
+			t.Fatalf("directive deliver = %q, want the one a worker directive is retried under", directive.Deliver)
+		}
+		rows = append(rows, relayHeld{Pane: directive.Pane, Lane: directive.Lane, EventID: directive.EventID, JobID: directive.JobID, Text: directive.Text, DeliverPolicy: directive.Deliver, HeldSince: time.Now(), RecvSeq: int64(index)})
 	}
 	nonces := strings.NewReplacer("[r12359b1]", relayNonce(rows[0]), "[r12359b2]", relayNonce(rows[1]))
 	dir := t.TempDir()
@@ -246,6 +251,11 @@ func t12359Batch(t *testing.T, before, batch string, singles []string, edit func
 			}
 		}
 	}
+	for _, n := range failReads {
+		if err := os.WriteFile(filepath.Join(dir, "fail"+strconv.Itoa(n)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	write("before", before)
 	write("batch", batch)
 	for index, name := range singles {
@@ -258,6 +268,10 @@ case "$1 $2" in
 "agent read")
   src=visible; prev=
   for a in "$@"; do [ "$prev" = "--source" ] && src=$a; prev=$a; done
+  if [ "$src" = visible ]; then
+    n=$(( $(cat "$d/reads" 2>/dev/null || echo 0) + 1 )); echo $n > "$d/reads"
+    [ -e "$d/fail$n" ] && exit 1
+  fi
   cat "$d/$(cat "$d/stage" 2>/dev/null || echo before).$src" ;;
 "agent prompt")
   printf '%s\n' "$4" >> "$d/typed"
@@ -321,5 +335,84 @@ func TestOmpBatchEchoLackingANonceStaysUncertain_12359(t *testing.T) {
 	}
 	if t3276Count(kinds, "relay.delivered") != 1 || len(reasons) != 1 || !strings.Contains(reasons[0], "nonce_missing") {
 		t.Fatalf("kinds=%v unconfirmed=%v, want one delivered and one nonce_missing", kinds, reasons)
+	}
+}
+
+// mergewake r5116892147: the first read after the send is still the empty
+// screen, a later one shows the text in the composer, then it is gone with no
+// echo. That send is not typed again.
+func TestOmpTextSeenWhileObservingIsNotRetyped_12359(t *testing.T) {
+	previous := relayObserveWindow
+	relayObserveWindow = 700 * time.Millisecond
+	t.Cleanup(func() { relayObserveWindow = previous })
+	result, calls := omp1991Relay(t, omp1991Ghost, "idle-empty", "idle-empty", "after-return-ghost-1", "idle-empty")
+	if result.Outcome != relayInjectMaybeInPane || result.Evidence != "unproven:composer_cleared" || relayRetriesOnce(result) {
+		t.Fatalf("result=%+v, want unproven:composer_cleared and no retry", result)
+	}
+	if task683Count(calls, "prompt") != 1 || task683Count(calls, "send-keys") != 0 {
+		t.Fatalf("herdr calls = %q, want one prompt and no return", calls)
+	}
+}
+
+// mergewake r5116892161, r5116894383: a typed draft of the agents hint's words
+// is not the right-aligned placeholder, so nothing is typed over it. Each
+// frame is the capture with its composer row edited.
+func TestOmpDraftOfAgentsHintWordsIsNotTypedOver_12359(t *testing.T) {
+	visible, unwrapped := omp1991(t, "idle-agents-hint-one")
+	placeholder := regexp.MustCompile(`(?m)^╰─ +←← to see 1 running agent$`)
+	for _, draft := range []string{
+		"╰─ ←← to see 2 running agents",
+		"╰─ ←←tosee1runningagent",
+		"╰─        ←←tosee1runningagent",
+	} {
+		if !placeholder.MatchString(visible) {
+			t.Fatal("the capture has no placeholder row")
+		}
+		_, calls := task683FakeHerdr(t, "omp", []string{placeholder.ReplaceAllLiteralString(visible, draft)}, []string{placeholder.ReplaceAllLiteralString(unwrapped, draft)})
+		result := defaultHubRelayInjectVerdict(context.Background(), "w1:p1", omp1991Redraw, nil)
+		if result.Outcome != relayInjectMaybeInPane || result.Evidence != "presend:composer_pending" {
+			t.Errorf("%q: result=%+v, want presend:composer_pending", draft, result)
+		}
+		if got := calls(); task683Count(got, "prompt") != 0 || task683Count(got, "send-keys") != 0 {
+			t.Errorf("%q: herdr calls = %q, want nothing typed or pressed", draft, got)
+		}
+	}
+}
+
+// mergewake r5116892155, r5116894389: the first read before the batch fails and
+// the retry finds a running turn. Nothing was typed, so the rows still go one
+// by one. The retry is spent: a row whose own read fails is not read again.
+func TestOmpBatchSplitsAfterItsRetry_12359(t *testing.T) {
+	singles := []string{"working-steering-first", "working-steering-second"}
+	typed, kinds, reasons := t12359Batch(t, "working-empty", "working-steering-batch", singles, nil, 1)
+	if got := t3276Count(kinds, "relay.delivered"); got != 2 || len(reasons) != 0 || len(typed) != 2 {
+		t.Fatalf("delivered=%d unconfirmed=%v typed=%q, want both rows typed alone and delivered", got, reasons, typed)
+	}
+	// Visible reads: 1 fails, 2 is the retry's, 3 the first row's own. Only the
+	// second row is typed, so its screen is the one showing both nonces.
+	typed, kinds, reasons = t12359Batch(t, "working-empty", "working-steering-batch", singles[1:], nil, 1, 3)
+	if got := t3276Count(kinds, "relay.delivered"); got != 1 || len(reasons) != 1 || len(typed) != 1 || !strings.Contains(typed[0], "progress b") {
+		t.Fatalf("delivered=%d unconfirmed=%v typed=%q, want only the second row typed", got, reasons, typed)
+	}
+}
+
+// mergewake r5116894391: after the return one frame echoes the first member
+// only and the next shows neither. The member that was seen stays proven. The
+// composer frame is the after-return-1 capture holding a batch's two nonces.
+func TestOmpEchoSeenOnceStaysProven_12359(t *testing.T) {
+	text := "[r12359b1] first [r12359b2] second"
+	var visible, unwrapped []string
+	for _, name := range []string{"idle-empty", "after-return-1", "working-steering-batch", "idle-empty"} {
+		v, u := omp1991(t, name)
+		visible = append(visible, strings.ReplaceAll(v, omp1991Redraw, text))
+		unwrapped = append(unwrapped, strings.ReplaceAll(u, omp1991Redraw, text))
+	}
+	_, calls := task683FakeHerdr(t, "omp", visible, unwrapped)
+	result := defaultHubRelayInjectVerdict(context.Background(), "w1:p1", text, nil)
+	if result.Outcome != relayInjectDelivered || !slices.Equal(result.Proven, []string{"[r12359b1]"}) {
+		t.Fatalf("result=%+v, want the first member proven and only it", result)
+	}
+	if got := calls(); task683Count(got, "send-keys") != 1 {
+		t.Fatalf("herdr calls = %q, want one return", got)
 	}
 }

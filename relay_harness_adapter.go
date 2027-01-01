@@ -49,7 +49,8 @@ type relayHarnessAdapter struct {
 	// row. It is not composer text, so the row is cut at it.
 	composerHint string
 	// composerCounterHint matches the same kind of hint when its text carries a
-	// count, against the whole glyph row with whitespace removed (hk 12359).
+	// count, against the glyph row as drawn: its right-alignment padding and
+	// word spacing tell it from a typed draft of the same words (hk 12359).
 	composerCounterHint *regexp.Regexp
 	// drawsLate marks a harness that, for a moment after herdr returns from a
 	// send, still draws the screen from before it took the Enter. An unproven
@@ -136,9 +137,9 @@ const ompComposerGlyph = "╰─"
 const ompComposerHint = "⇧⇥ to change thinking effort"
 
 // ompAgentsHintRE is omp 19.9.1's other empty-composer hint, drawn while
-// background agents run ("╰─    ←← to see 2 running agents"), matched with
-// whitespace removed.
-var ompAgentsHintRE = regexp.MustCompile(`^╰─←←tosee[1-9][0-9]*runningagents?$`)
+// background agents run ("╰─    ←← to see 2 running agents"). Typed text
+// starts one space after the glyph; the placeholder sits far to the right.
+var ompAgentsHintRE = regexp.MustCompile(`^╰─ {4,}←← to see [1-9][0-9]* running agents?$`)
 
 // ompRunningStatusRE is the head of omp's status row while a turn runs: a
 // braille spinner and the elapsed time ("⠸ 5s > ..."), where an idle pane
@@ -201,11 +202,10 @@ func harnessLoginScreen(kind, screen string) bool {
 // emptyComposerRow reports whether row, the glyph row with nothing below it,
 // holds only the glyph and one of the harness's hints.
 func (adapter relayHarnessAdapter) emptyComposerRow(row string) bool {
-	compact := compactWhitespace(row)
-	if adapter.composerHint != "" && compact == compactWhitespace(adapter.composerGlyph+adapter.composerHint) {
+	if adapter.composerHint != "" && compactWhitespace(row) == compactWhitespace(adapter.composerGlyph+adapter.composerHint) {
 		return true
 	}
-	return adapter.composerCounterHint != nil && adapter.composerCounterHint.MatchString(compact)
+	return adapter.composerCounterHint != nil && adapter.composerCounterHint.MatchString(strings.TrimRight(row, " \t\r"))
 }
 
 // relayDrawsLate reports whether harness is re-read while its screen can still
