@@ -25,9 +25,17 @@ type browserListing struct {
 	WouldQuit int64        `json:"would_quit_rss_bytes"`
 }
 
+func (listing *browserListing) add(row browserRow) {
+	if row.Verdict == "would_quit" {
+		listing.WouldQuit += row.Memory
+	}
+	listing.Rows = append(listing.Rows, row)
+}
+
 // The single observer goroutine owns the write and warning state. See
 // docs/browser-cleanup.md for observation and publication intervals.
 type browserObserver struct {
+	sameShell              func(browserProc) bool
 	home                   string
 	processes              func(context.Context) (map[int]browserProc, error)
 	shells                 func(context.Context) (map[string]int, error)
@@ -53,7 +61,7 @@ func (client *HubClient) runBrowserListing(ctx context.Context) {
 	if err != nil || client.machineID == "" {
 		return
 	}
-	observer := browserObserver{home: home, processes: observeBrowsers, put: fleet.PutHKDocument}
+	observer := browserObserver{home: home, processes: observeBrowsers, sameShell: systemBrowserSource().sameShell, put: fleet.PutHKDocument}
 	observer.shells = func(ctx context.Context) (map[string]int, error) {
 		app, err := fleet.New(io.Discard, io.Discard)
 		if err != nil {
@@ -131,7 +139,7 @@ func (b *browserObserver) pass(ctx context.Context, client *HubClient) {
 	pass := browserPass{home: b.home, config: cfg, now: now, shells: map[browserID]string{}}
 	for pane, pid := range panes {
 		shell, ok := procs[pid]
-		if !ok || pane == "" || pass.shells[shell.browserID] != "" {
+		if !ok || pane == "" || pass.shells[shell.browserID] != "" || !b.sameShell(shell) {
 			return
 		}
 		pass.shells[shell.browserID] = pane
@@ -148,10 +156,7 @@ func (b *browserObserver) pass(ctx context.Context, client *HubClient) {
 	listing := browserListing{Machine: client.machineID, At: pass.now, Scope: cfg.Scope, Rows: make([]browserRow, 0, len(roots))}
 	for _, p := range roots {
 		row := pass.judge(p, owners[p.browserID], live[p.browserID])
-		if row.Verdict == "would_quit" {
-			listing.WouldQuit += row.Memory
-		}
-		listing.Rows = append(listing.Rows, row)
+		listing.add(row)
 	}
 	b.publish(ctx, listing)
 }

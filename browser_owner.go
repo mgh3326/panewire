@@ -12,7 +12,9 @@ import (
 // A Linux boot epoch is a wall-clock estimate. Use only the boot ID
 // and raw ticks there. Darwin supplies a kernel birth timeval directly.
 func (p browserProc) matchesBirth(linuxStart string, nanos int64) bool {
-	if p.LinuxStart != "" || linuxStart != "" {
+	// A legacy owner predates the Linux key. Backfill it only from
+	// the same pid and exact timestamp, never over a mismatched key.
+	if linuxStart != "" {
 		return p.LinuxStart == linuxStart
 	}
 	return p.Started.UnixNano() == nanos
@@ -56,6 +58,7 @@ func (s *Store) browserOwners(ctx context.Context, pass browserPass, procs map[i
 		if !ok || !p.matchesBirth(o.LinuxStart, started) {
 			continue
 		}
+		o.LinuxStart = p.LinuxStart
 		// Refresh the display timestamp after a clock step, only when
 		// the stable identity still names the recorded shell.
 		if shell, ok := procs[o.Shell.PID]; ok && shell.matchesBirth(o.Shell.LinuxStart, o.Shell.Started.UnixNano()) {

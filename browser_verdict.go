@@ -2,6 +2,7 @@ package panewire
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -78,6 +79,15 @@ func (pass browserPass) defaultProfile(p browserProc) bool {
 	var folders []string
 	switch p.name {
 	case "Google Chrome", "chrome":
+		// Linux channel launchers use a chrome binary and distinct roots.
+		// See Chromium docs/user_data_dir.md.
+		if p.name == "chrome" {
+			for _, channel := range []string{"google-chrome-beta", "google-chrome-unstable"} {
+				if browserPath(p.profile) == browserPath(filepath.Join(pass.home, ".config", channel)) {
+					return true
+				}
+			}
+		}
 		folders = []string{"google-chrome", "Google/Chrome"}
 	case "Google Chrome for Testing", "chrome-headless-shell":
 		folders = []string{"google-chrome-for-testing", "Google/Chrome for Testing", "google-chrome", "Google/Chrome"}
@@ -149,6 +159,15 @@ func (pass browserPass) folderJob(p browserProc) (string, bool) {
 	return ended, false
 }
 
+func (pass browserPass) keptByLane(p browserProc) bool {
+	for _, k := range pass.config.Keep {
+		if browserInside(k.Profile, p.profile) {
+			return true
+		}
+	}
+	return false
+}
+
 // See docs/browser-cleanup.md for the ordered rules. The caller has already
 // required a complete snapshot and committed the owner transaction (rule 1).
 func (pass browserPass) judge(p browserProc, o browserOwner, live string) browserRow {
@@ -158,11 +177,9 @@ func (pass browserPass) judge(p browserProc, o browserOwner, live string) browse
 	} else if p.profile == "" {
 		row.Profile = "none"
 	}
-	for _, k := range pass.config.Keep {
-		if browserInside(k.Profile, p.profile) {
-			row.Reason = "named_by_lane"
-			return row
-		}
+	if pass.keptByLane(p) || slices.ContainsFunc(p.members, pass.keptByLane) {
+		row.Reason = "named_by_lane"
+		return row
 	}
 	switch {
 	case live != "":
@@ -195,7 +212,7 @@ func (pass browserPass) judge(p browserProc, o browserOwner, live string) browse
 			row.Verdict, row.Reason = "would_quit", "no_owner"
 		}
 	}
-	if row.Verdict == "would_quit" && pass.config.Scope == "jobs" && row.Profile == "default" {
+	if row.Verdict == "would_quit" && pass.config.Scope == "jobs" && (row.Profile == "default" || slices.ContainsFunc(p.members, pass.defaultProfile)) {
 		row.Verdict, row.Reason = "keep", "default_profile"
 	}
 	return row

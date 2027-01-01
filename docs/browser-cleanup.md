@@ -27,6 +27,9 @@ skips the pass and warns once per file change.
 
 Each minute the node takes one timed process snapshot for the current user.
 It counts each tree once under its outermost browser or browser tool.
+The row displays the root's profile. A named profile anywhere in the tree
+protects the whole tree. In `jobs` scope a default browser profile also
+protects the tree, including the standard Linux Chrome Beta and Dev folders.
 The local SQLite owner record ties a process to a pane and its shell by
 both pid and start time. It survives a parent exit and a restart. The
 grace begins at the first successful observation without that same pane

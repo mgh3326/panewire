@@ -27,6 +27,10 @@ type browserID struct {
 }
 
 type browserProc struct {
+	uid int
+	// Only roots receive this evidence. Each matching descendant contributes
+	// protection even though the listing displays only the root's fields.
+	members []browserProc
 	browserID
 	parent                   int
 	rss                      int64
@@ -151,6 +155,21 @@ func (source browserSource) identity(pid int, boot browserBoot) (browserIdentity
 	return source.linuxIdentity(pid, boot)
 }
 
+// Pane lookup returns just a pid. Bind it only if the kernel still
+// identifies the same shell after that lookup. A pass cannot span boots,
+// so use the boot ID from its own snapshot with the freshly read ticks.
+func (source browserSource) sameShell(p browserProc) bool {
+	current, err := source.identity(p.PID, browserBoot{})
+	if err != nil || current.skip || current.uid != p.uid {
+		return false
+	}
+	if source.darwinInfo != nil {
+		return current.started.Equal(p.Started)
+	}
+	boot, _, ok := strings.Cut(p.LinuxStart, "/")
+	return ok && boot != "" && p.LinuxStart == boot+"/"+strconv.FormatUint(current.ticks, 10)
+}
+
 // Discard command lines at the input boundary. Only an allowlisted
 // executable, a tool match and the profile folder survive parsing.
 func parseBrowserPS(ctx context.Context, data string, uid int, platform string, scannerPID int, source browserSource) (map[int]browserProc, error) {
@@ -225,7 +244,7 @@ func parseBrowserPS(ctx context.Context, data string, uid int, platform string, 
 				}
 			}
 		}
-		p := browserProc{browserID: id, parent: parent, rss: rss * 1024, count: 1}
+		p := browserProc{browserID: id, uid: before.uid, parent: before.parent, rss: rss * 1024, count: 1}
 
 		switch {
 		case slices.Contains(browserNames, name):
@@ -329,7 +348,15 @@ func browserProfile(name string, args []string) string {
 		if value, ok := strings.CutPrefix(arg, flag+"="); ok {
 			return value
 		}
-		if arg == flag && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+		// Chromium requires the value in the switch itself. Its next
+		// token may be a positional URL, even after a bare profile switch.
+		if arg != flag {
+			continue
+		}
+		if name != "firefox" {
+			return ""
+		}
+		if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 			return args[i+1]
 		}
 	}
@@ -369,6 +396,9 @@ func browserTrees(procs map[int]browserProc, shells map[browserID]string) ([]bro
 		}
 		row.rss += p.rss
 		row.count++
+		if p.kind != "" && p.PID != root.PID {
+			row.members = append(row.members, p)
+		}
 		roots[root.browserID] = row
 		// A matching descendant can become a root after its wrapper exits.
 		if p.kind != "" {
