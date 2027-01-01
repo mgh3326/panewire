@@ -27,6 +27,9 @@ func TestNodeCommandPaneCloseQuestionReply(t *testing.T) {
 		prompt     bool
 		noStore    bool
 		failedRead bool
+		noComplete bool
+		waiting    bool
+		resumed    bool
 		wantClose  bool
 	}{
 		{name: "order reply", reply: "order", replyAt: now.Add(-time.Minute), delivery: true, wantClose: true},
@@ -48,15 +51,27 @@ func TestNodeCommandPaneCloseQuestionReply(t *testing.T) {
 		{name: "unproven prompt", prompt: true, replyAt: now.Add(-time.Minute)},
 		{name: "no store", reply: "order", replyAt: now.Add(-time.Minute), delivery: true, noStore: true},
 		{name: "failed read", reply: "order", replyAt: now.Add(-time.Minute), delivery: true, failedRead: true},
+		{name: "not completed", reply: "order", replyAt: now.Add(-time.Minute), delivery: true, noComplete: true},
+		{name: "waiting decision", reply: "order", replyAt: now.Add(-time.Minute), delivery: true, waiting: true},
+		{name: "resumed another question", reply: "order", replyAt: now.Add(-time.Minute), delivery: true, resumed: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			inbox := t.TempDir()
-			markLostJobEvents(t, inbox, "job-a",
+			jobEvents := []map[string]any{
 				map[string]any{"kind": "job.claimed", "created_at": questionAt.Add(-2 * time.Minute).Format(time.RFC3339Nano), "payload": map[string]any{"role": "reviewer"}},
 				map[string]any{"kind": "job.spawned", "created_at": questionAt.Add(-time.Minute).Format(time.RFC3339Nano), "payload": map[string]any{"pane_id": "w1:p1", "role": "reviewer"}},
-				map[string]any{"kind": "job.completed", "created_at": questionAt.Add(time.Minute).Format(time.RFC3339Nano)},
-			)
+			}
+			if tc.waiting {
+				jobEvents = append(jobEvents, map[string]any{"kind": "job.waiting_decision", "created_at": questionAt.Add(30 * time.Second).Format(time.RFC3339Nano), "payload": map[string]any{"event_id": "other-question"}})
+			}
+			if tc.resumed {
+				jobEvents = append(jobEvents, map[string]any{"kind": "job.decision_resumed", "created_at": questionAt.Add(45 * time.Second).Format(time.RFC3339Nano), "payload": map[string]any{"event_id": "other-question"}})
+			}
+			if !tc.noComplete {
+				jobEvents = append(jobEvents, map[string]any{"kind": "job.completed", "created_at": questionAt.Add(time.Minute).Format(time.RFC3339Nano)})
+			}
+			markLostJobEvents(t, inbox, "job-a", jobEvents...)
 			writeLaneEventFile(t, inbox, "0001.json", questionAt, map[string]any{"kind": "lane.event", "pane_id": "w1:p1", "event_id": "q1", "notify_type": "decision", "text": "Question?"})
 			for i, event := range tc.events {
 				writeLaneEventFile(t, inbox, fmt.Sprintf("%04d.json", i+2), event.at, map[string]any{"kind": "lane.event", "pane_id": "w1:p1", "event_id": fmt.Sprintf("q%d", i+2), "notify_type": event.typeName, "text": event.text})
