@@ -119,7 +119,11 @@ type FleetStateMessage struct {
 		Reason    string  `json:"reason"`
 		Source    string  `json:"source"`
 		// Usable is the hub's own verdict for the host (placementUsable).
-		Usable softBool `json:"usable,omitempty"`
+		Usable        softBool  `json:"usable,omitempty"`
+		MemoryFreePct softFloat `json:"memory_free_pct"`
+		SwapUsedMB    softFloat `json:"swap_used_mb"`
+		SwapInPerS    softFloat `json:"swap_in_per_s"`
+		Pressure      softFloat `json:"pressure"`
 		PlacementSignals
 		Signals *hubSignals `json:"signals,omitempty"`
 	} `json:"load,omitempty"`
@@ -390,7 +394,7 @@ func (a *App) hubHosts(ctx context.Context) ([]HostView, string) {
 			continue
 		}
 		hv := HostView{Name: m.Host, Connected: true, ProbeOnly: reasonHasToken(m.Load.Reason, ProbeOnlyToken), Reason: m.Load.Reason, Signals: m.Load.PlacementSignals, Source: m.Load.Source}
-		hv.Extra = HostExtra{Usable: m.Load.Usable.v, MeasuredAt: m.MeasuredAt}
+		hv.Extra = HostExtra{Usable: m.Load.Usable.v, MeasuredAt: m.MeasuredAt, MemFreePct: m.Load.MemoryFreePct.v, SwapUsedMB: m.Load.SwapUsedMB.v, SwapInPerS: m.Load.SwapInPerS.v, Pressure: m.Load.Pressure.v}
 		if m.Load.Signals != nil {
 			hv.Signals = m.Load.Signals.PlacementSignals
 			hv.Extra.CPUBusy1m, hv.Extra.SwapInLinux = m.Load.Signals.CPUBusy1m.v, m.Load.Signals.SwapInLinux.true()

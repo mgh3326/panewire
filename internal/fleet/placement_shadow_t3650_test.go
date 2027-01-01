@@ -378,6 +378,25 @@ func TestPlacementShadowArmPanic_T3650(t *testing.T) {
 	}
 }
 
+func TestPlacementShadowPressureArmPanic_T12367(t *testing.T) {
+	a, s, _ := workerFleet(t, map[string]float64{"mac-b": 100, "cloud-small": 50, "cloud-tiny": 40, "pi": 30})
+	a.shadowProbe = func(arm string) {
+		if arm == shadowArmPressure {
+			panic("boom in pressure")
+		}
+	}
+	events := shadowEvents(a)
+	sel, err := a.selectProfile(context.Background(), s)
+	if err != nil || sel.chosen.host != "mac-b" {
+		t.Fatalf("spawn must proceed on the live choice: %v %+v", err, sel)
+	}
+	ev := shadowEventOf(t, *events)
+	arm := ev.Shadow.Arms[shadowArmPressure]
+	if ev.Outcome != shadowError || arm.Outcome != shadowError || !strings.Contains(arm.Error, "boom") || len(arm.Order) != 0 {
+		t.Fatalf("event outcome=%q pressure arm=%+v", ev.Outcome, arm)
+	}
+}
+
 // (g) The event stays bounded however many hosts the fleet has.
 func TestPlacementShadowEventBounded_T3650(t *testing.T) {
 	a, s, _, src := hostFirstFixture(t, "implementer", "B", workerRows, map[string]string{"mac-b": testClaudeB}, nil)

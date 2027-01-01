@@ -38,6 +38,7 @@ const (
 	shadowArmFixed    = "fixed"
 	shadowArmMeasured = "measured"
 	shadowArmClaim    = "claim"
+	shadowArmPressure = "pressure"
 
 	shadowAgree       = "agree"
 	shadowOrderDiffer = "order_differs"
@@ -89,8 +90,7 @@ type HostExtra struct {
 	SwapInLinux bool
 	// Usable is the hub's own verdict (fleet-state path only).
 	Usable *bool
-	// The node's memory telemetry (the /v1/placement path carries it; the
-	// fleet-state load value does not).
+	// The node's memory telemetry, carried by both /v1/placement and fleet state.
 	MemFreePct, SwapUsedMB, SwapInPerS, Pressure *float64
 	// MeasuredAt is when the hub measured the host (fleet-state path only).
 	MeasuredAt time.Time
@@ -664,6 +664,73 @@ func shadowMeasured(hosts []selHost, req shadowReq, pol shadowPolicy) []selHost 
 	return out
 }
 
+// shadowPressure ranks by the hub's CPU and jobs terms, macOS pressure level,
+// and effective power. It intentionally ignores available memory, page-ins,
+// swap rate and load per core.
+func shadowPressure(hosts []selHost, req shadowReq, pol shadowPolicy) []selHost {
+	out, _ := shadowFixed(hosts, req, pol)
+	terms := make(map[string]float64, len(out))
+	for i := range out {
+		h := &out[i]
+		term, known, refuse := pressureMemory(*h)
+		if h.memExcluded {
+			if h.fit = h.fitNoMem; h.fit == "" && (!known || refuse || h.awake && !hubUsable(*h, true)) {
+				h.fit = "memory_refused"
+			}
+		} else if h.fit == "" && refuse {
+			h.fit = "memory_refused"
+		}
+		terms[h.name] = term
+		if h.view == nil || h.view.Signals.Terms == nil {
+			continue
+		}
+		sig := h.view.Signals
+		power := shadowDefaultPower
+		if sig.Power != nil && *sig.Power > 0 {
+			power = *sig.Power
+		}
+		bridged := 0
+		if sig.BridgedJobs != nil {
+			bridged = *sig.BridgedJobs
+		}
+		score := sig.Terms.CPU*term*sig.Terms.Jobs*power - float64(bridged)*pol.bridgeCost*100/power
+		h.score = &score
+		free := sig.Terms.CPU * term * sig.Terms.Jobs
+		h.below, h.floorValue = free < pol.freeFloor, free*power
+		h.floorValue = *h.score
+	}
+	shadowDecide(out, req, pol, func(h selHost) (float64, float64, bool) {
+		if h.view == nil || h.view.Signals.Terms == nil {
+			return 0, 0, false
+		}
+		power := shadowDefaultPower
+		if h.view.Signals.Power != nil && *h.view.Signals.Power > 0 {
+			power = *h.view.Signals.Power
+		}
+		f := h.view.Signals.Terms.CPU * terms[h.name] * h.view.Signals.Terms.Jobs
+		return f, power, true
+	}, true)
+	return out
+}
+
+func pressureMemory(h selHost) (term float64, known, refuse bool) {
+	if h.view == nil || h.view.Extra.Pressure == nil || !slices.Contains(hostCaps(h.cfg), "macos") || slices.Contains(hostCaps(h.cfg), "linux") {
+		return 1, false, false
+	}
+	level := *h.view.Extra.Pressure
+	if level < 0 || level > 2 {
+		return 1, false, false
+	}
+	switch level {
+	case 0:
+		return 1, true, false
+	case 1:
+		return 0.5, true, false
+	default:
+		return 0, true, true
+	}
+}
+
 func shadowRank(order []selHost) []fleetevent.ShadowHostRank {
 	out := make([]fleetevent.ShadowHostRank, 0, len(order))
 	for _, h := range order {
@@ -770,6 +837,7 @@ func (a *App) recordPlacementShadow(s Spawn, role string, tags []string, hosts, 
 		}},
 		{shadowArmMeasured, func() []selHost { return shadowMeasured(hosts, req, pol) }},
 		{shadowArmClaim, func() []selHost { return shadowClaimed(hosts, req, pol) }},
+		{shadowArmPressure, func() []selHost { return shadowPressure(hosts, req, pol) }},
 	}
 	outcome, all := shadowAgree, map[string]bool{}
 	for _, arm := range arms {
@@ -800,7 +868,7 @@ func (a *App) recordPlacementShadow(s Spawn, role string, tags []string, hosts, 
 	if len(liveRank) == 0 && len(sh.Inputs) == 0 {
 		return nil
 	}
-	detail := fmt.Sprintf("work_class=%s role=%s fixed=%s measured=%s claim=%s", req.class, role, sh.Arms[shadowArmFixed].Outcome, sh.Arms[shadowArmMeasured].Outcome, sh.Arms[shadowArmClaim].Outcome)
+	detail := fmt.Sprintf("work_class=%s role=%s fixed=%s measured=%s claim=%s pressure=%s", req.class, role, sh.Arms[shadowArmFixed].Outcome, sh.Arms[shadowArmMeasured].Outcome, sh.Arms[shadowArmClaim].Outcome, sh.Arms[shadowArmPressure].Outcome)
 	return &shadowRecord{job: s.Job, reason: req.class, outcome: outcome, detail: detail, sh: sh}
 }
 
