@@ -1,7 +1,7 @@
 # Restarting a node daemon without losing work
 
 Applies to `panewire daemon` on a fleet node. Hub restarts are a different
-runbook (`docs/hub-postgres.md`). Part of the uninterrupted-deploys work
+runbook (`docs/hub-store.md`). Part of the uninterrupted-deploys work
 (hk 4361, slice R3).
 
 ## What a stop does

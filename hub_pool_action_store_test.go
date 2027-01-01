@@ -19,7 +19,7 @@ func TestPoolActionRetryBackoffIsBounded(t *testing.T) {
 	}
 }
 
-// The name puts this contract in CI's Postgres migration and store job.
+// The name puts this contract in CI's MySQL store job.
 func TestLaneInboxStorePoolActionsSurviveRestart(t *testing.T) {
 	for _, backend := range laneInboxBackends() {
 		t.Run(backend.name, func(t *testing.T) {

@@ -3,7 +3,7 @@
 R19 relayed reports from files the node rescanned every ten seconds, and the
 "already sent" mark lived in node memory. A restart therefore replayed
 everything the inbox still held. R20 keeps the files but moves the canonical
-record into Postgres, behind handoffkeep.
+record into handoffkeep.
 
 The same cursor machinery also carries direct producer notifications under the
 [R21 lane-event contract](r21-lane-event.md); its separate key and isolated
@@ -60,7 +60,7 @@ one answers a resend instead of swallowing it.
 **The event files are no longer the canonical record.** They are the offline
 fallback: they let `panewire emit` succeed with no daemon running, and they let
 a node that was offline hand its backlog to the hub on reconnect. The answer to
-"was this report delivered" lives only in Postgres.
+"was this report delivered" lives only in handoffkeep.
 
 ## What a node already delivered, and a gap after a restart
 
@@ -315,8 +315,8 @@ delivery (hk 4289, step T1: hk 6384). It lives in the hub store, beside
 `lane_inbox`, and shares the inbox item's `event_key` and `relay_id`. The
 handoffkeep row stays the record of the event and of its delivery.
 
-Four tables, with the same columns on SQLite, Postgres (migrations 0040 and
-0044) and MySQL (migrations 0033-0036 and 0041):
+Four tables, with the same columns on SQLite and MySQL (migrations 0033-0036
+and 0041):
 
 | Table | Holds |
 |---|---|
@@ -325,7 +325,7 @@ Four tables, with the same columns on SQLite, Postgres (migrations 0040 and
 | `delivery_incidents` | one row per notice episode: its key, members, announced count, last notice and close reason ("Incidents and notices") |
 | `delivery_notice_slots` | when each (design lane, machine, fault) was last told, kept across incidents |
 
-`panewire hub store-copy` carries all four. Retention keeps the record of a
+Retention keeps the record of a
 finished delivery for 30 days past its close, then prunes it: a `confirmed`
 or `settled` obligation whose `updated_at` is past the window, a closed
 incident no obligation still names, and a notice slot past its `notice_at`
@@ -475,8 +475,6 @@ first fault is recorded. Backoff between budget copies is 1, 5 and 15 minutes.
   the revive marks every labelled `working_wait_expired` row `revived`, once per
   store (`PRAGMA user_version` 3 on SQLite, a `panewire_schema_migrations` row
   elsewhere). Rows labelled after that start keep their revive.
-  `hub store-copy` of `delivery_obligations` carries that record: the target
-  holds it exactly when the source does.
 - A row with no route spends nothing and is announced `relay.unrouted` once per
   process. The missing route is no notice of its own; a node's drop it replaces
   is still told ("Incidents and notices"). A `lane.event` is retired as
@@ -489,7 +487,7 @@ first fault is recorded. Backoff between budget copies is 1, 5 and 15 minutes.
 
 hk 4289 T4 (hk 6821). Which rows the design lane is told of, and when, is in
 [relay-harness-delivery.md](relay-harness-delivery.md), "Escalation". Migration
-0044 (MySQL 0041, and an `ALTER TABLE` at open on SQLite) adds to
+0041 (MySQL, and an `ALTER TABLE` at open on SQLite) adds to
 `delivery_obligations`:
 
 | Column | Holds |
@@ -520,8 +518,6 @@ hk 4289 T4 (hk 6821). Which rows the design lane is told of, and when, is in
   open.
 - A close sets `open_slot` to NULL and detaches the members (`incident_id` 0,
   `noticed` back to `exhausted`). A `moot` close also clears their due notices.
-- `hub store-copy` reads a source without the two new columns as having
-  nothing due.
 
 A `pane_account_prompt` incident keys on `<machine> <pane>` in the `machine`
 column, and its slot holds until a delivery to that pane clears `notice_at`, so

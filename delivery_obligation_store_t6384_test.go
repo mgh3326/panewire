@@ -6,8 +6,7 @@ import (
 	"time"
 )
 
-// hk 6384: the obligation store behaves the same on SQLite, Postgres and
-// MySQL. Killed by: a statement that spells one dialect's form, a schema that
+// hk 6384: the obligation store behaves the same on SQLite and MySQL. Killed by: a statement that spells one dialect's form, a schema that
 // differs on one backend, a transition that rewrites a final row, or an adopt
 // cursor that only updates a row already there.
 func TestObligationStoreContract(t *testing.T) {

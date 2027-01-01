@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// accountCreditMarkSchema is also installed by Postgres migration 0022.
+// accountCreditMarkSchema is also installed by MySQL migration 0015.
 const accountCreditMarkSchema = `CREATE TABLE IF NOT EXISTS account_credit_marks (
  account_key TEXT PRIMARY KEY, pool TEXT NOT NULL, marked_ms BIGINT NOT NULL)`
 

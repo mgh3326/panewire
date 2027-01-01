@@ -8,7 +8,7 @@ import (
 // hubSpawnActions excludes an operator abandon while this hub is dispatching
 // or reconciling the same request, and excludes dispatch while abandon probes
 // the node. The durable row, not this process-local fence, is the proof that a
-// request was sent. There is one hub per database (docs/hub-postgres.md).
+// request was sent. There is one hub per database (docs/hub-store.md).
 type hubSpawnActions struct {
 	mu     sync.Mutex
 	active map[string]bool

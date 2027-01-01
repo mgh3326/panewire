@@ -245,8 +245,7 @@ only a row with it set (or a bound legacy row, which keeps its own guard) may be
 placed. `TestUnboundConditionedRowReturnsToWaiting` covers both `accepted` and
 `deadline_exceeded`.
 
-The startup migration (`0017_spawn_waiting_conditions.sql`, SQLite: an
-idempotent `UPDATE` at open) is a fast path for unbound conditioned rows an
+The startup step (on SQLite, an idempotent `UPDATE` at open) is a fast path for unbound conditioned rows an
 older hub left executable — `accepted`, `deadline_exceeded` — and moves them to
 `waiting`. It never takes a row another owner holds: `staged` belongs to the
 ladder (`activateStagedSpawn`/`cancelStagedSpawn`/`discardStagedSpawn` CAS on
@@ -316,7 +315,7 @@ class of a reason set is the class of its codes at the set's age: the
 across re-parks of the same set. `GET /v1/spawns/<request>` reads
 `park_class` with `needs_person` or `self_clearing` while the request is
 parked. The stored set's start is `spawn_operations.park_reason_since_ms`
-(postgres 0049, mysql 0046; 0 means no park). A host refusal names its sub-reason in the tried list
+(mysql 0046; 0 means no park). A host refusal names its sub-reason in the tried list
 (`not_accepting(on_battery)`, not a bare `not_accepting`), so the park reads
 its cause. Needs-person parks send the operator-desk notice below; capacity
 parks retain the existing owner notice behavior.
@@ -327,8 +326,8 @@ by default), the hub sends `operator-desk` one line, regardless of urgency:
 
 `[panewire] SPAWN_NEEDS_PERSON <job> task=<hk id or -> host=<host> reason=<code> since=<UTC> clears=<action> owner=<lane> request=<id>`
 
-The stored marker is `spawn_operations.park_desk_notice_reason` (postgres
-0050, mysql 0049). The notice uses `blocked` for an explicit urgent request or hk task priority 1
+The stored marker is `spawn_operations.park_desk_notice_reason` (mysql
+0049). The notice uses `blocked` for an explicit urgent request or hk task priority 1
 or 2; otherwise it uses `info`. `clears` comes from the closed
 `internal/parkreason` vocabulary. A durable marker on the operation and stable
 lane-event ID key delivery by request and reason set, so a hub restart cannot
@@ -338,8 +337,7 @@ the existing owner `SPAWN_PARKED` behavior and never send a desk line.
 
 Any other refusal ends the request as before. A row with no limit is never
 parked. A parked row stays `status='accepted'`, unbound and holding its
-reservation, with `park_reason` and `next_check_ms` (migration
-`0018_spawn_parked.sql`). The coordinator scan skips an accepted row until
+reservation, with `park_reason` and `next_check_ms`. The coordinator scan skips an accepted row until
 `next_check_ms`; `GET /v1/spawns/<request>` reads `parked` with `reason` and
 `next_check_at` while it is ahead, and `accepted` once it is due. The next
 check is one back-off base ahead, spread ±20 % (24–36 s by default), and never
@@ -555,7 +553,7 @@ repeats while the request stays parked for the reason the notice named, a park
 that names other blockers may send one more, and a later attempt that parks
 again for an already-judged reason stays quiet. The judgement is durable —
 `park_judged_reason` (the reason set last judged, told or not) and
-`park_notice_ms` (when the owner was told; `0019_spawn_park_notice.sql`) — so a
+`park_notice_ms` (when the owner was told) — so a
 restart neither repeats nor loses a notice: a row parked before the restart is
 told by the hub that starts after it. The event id also names the wait start
 and the reason set (`spawn-park:<request>:<park_since_ms>:<reason>`), so a
@@ -570,7 +568,7 @@ handoffkeep took the durable row (or refused it for good).
 
 ### Rolling back past parking
 
-`0018_spawn_parked.sql` only adds `park_reason`, `next_check_ms`,
+The parking migration only adds `park_reason`, `next_check_ms`,
 `failed_attempts` and `claim_result` (default `''`, 0, 0, `''`); an older hub neither reads nor writes
 them. A parked row is `status='accepted'` with `node_id IS NULL`, so an older
 hub's coordinator scan lists it and its bind CAS matches it: the older hub
@@ -580,7 +578,7 @@ a stale `park_reason` that a newer hub ignores (a bound row never reads
 parked) and clears at its next bind. `TestOlderHubPlacesParkedRowsAsAccepted_t4661`
 runs those predicates against a parked row.
 
-`0019_spawn_park_notice.sql` adds only `park_since_ms`, `park_priority` (-1),
+The park notice migration adds only `park_since_ms`, `park_priority` (-1),
 `park_notice_ms`, `park_judged_reason` (0 and `''`) and
 `park_priority_failures` (0); an older hub neither
 reads nor writes them either, so a rollback loses no queue state. A newer hub
@@ -635,7 +633,7 @@ whole queue, with every producer frozen:
 
 ### Rolling back past the time limit
 
-The migration is additive: `0015_spawn_expires.sql` adds `expires_ms`
+The migration is additive: it adds `expires_ms`
 (SQLite: `ALTER TABLE` at start) with default 0, which an older hub neither
 reads nor writes. Rows that hold `given_up` are a new value of `status`. An
 older hub (checked against the code of e00bb952) lists it in no status query:
@@ -658,7 +656,7 @@ runs the predicates above against a `given_up` row.
 
 ### Rolling back past start conditions
 
-Decision 254: the migration is additive. `0017_spawn_waiting_conditions.sql`
+Decision 254: the migration is additive. It
 adds `conditions_met_ms` and `condition_result` (SQLite: `ALTER TABLE` at
 start) with defaults an older hub neither reads nor writes, and moves unbound
 `accepted` and `deadline_exceeded` conditioned rows that never passed the queue
@@ -748,8 +746,8 @@ and `claim: durable_hub_reservation`. This is a hub DB reservation; the immutabl
 handoffkeep job claim is made later on the actual executing host. No reservation
 is claimed under the hub's host and then transferred to a node.
 
-The hub requires its durable inbox database (SQLite with FULL synchronization or
-Postgres). With the store absent, aborted or unavailable it refuses acceptance.
+The hub requires its durable inbox database (SQLite with FULL synchronization, or
+MySQL). With the store absent, aborted or unavailable it refuses acceptance.
 The reservation and payload digest commit together. A request key and identical
 payload replay the existing operation; a different payload returns 409. A live
 job reservation or direct task/role reservation blocks a distinct request.
@@ -943,7 +941,7 @@ minutes the hub writes the end of each such job. The rule:
   holds the job's operation lock, the lock `panewire done` and the watcher's
   quota-stop records take, so a completion or a quota-stop record cannot land
   between the proof and the hk write
-  ([node-commands.md](node-commands.md#job-mark_lost)). The record is written
+  ([node-commands.md](node-commands.md#jobmark_lost)). The record is written
   `lost`, not `completed`: completing a job uploads its report through
   `panewire done`, which belongs to the job itself or to mergewake's reap.
 - **The hub never closes the pane.** Closing it belongs to the node's ended-job
@@ -1205,8 +1203,7 @@ both in batches of 500 by request id:
 - **Backfill, once.** Rows bound before the columns existed are filled at the
   first start of a hub that has them. The start records it
   (`go_spawn_operations_bound_exclusive_backfill` in
-  `panewire_schema_migrations`; on SQLite `PRAGMA user_version` 2), and
-  `hub store-copy` refuses a source without that record.
+  `panewire_schema_migrations`; on SQLite `PRAGMA user_version` 2).
 - **Repair, at every start** (the one exception to "the columns are filled
   once"). A hub rolled back past the columns neither writes nor clears them, so
   after a later upgrade a row can hold blank or stale values. Each start reads
@@ -1392,7 +1389,7 @@ sent merely because a deadline expired.
 
 | Failure | Recovery contract | Test / explicit non-goal |
 | --- | --- | --- |
-| Hub restart after reservation | Reopen the same operation; no second acceptance/host claim. | `TestSpawnReservationSurvivesRestartAndReplaysLostResponse`, `TestLaneInboxStoreSpawnDurabilityContract` (SQLite and CI Postgres). |
+| Hub restart after reservation | Reopen the same operation; no second acceptance/host claim. | `TestSpawnReservationSurvivesRestartAndReplaysLostResponse`, `TestLaneInboxStoreSpawnDurabilityContract` (SQLite and CI MySQL). |
 | Deadline before dispatch | An unbound or unsent bound request cannot have launched. Its landing wait ends the attempt without waiting for a node slot: a request with a limit starts the next attempt under the same reservation, or is `given_up` at its limit ([Time limit](#time-limit)); a row with no limit ends `retryable` and releases its reservation as before. | `TestAsyncSpawnUndispatchedTimeoutStartsNextAttempt`, `TestQueuedBoundDeadlineExpiresWithNodeSlotBusy_t4581`, `TestUnstartedRequestGivenUpAtItsLimit_t4660`, `TestRequestWithoutExpiryKeepsRetryableTimeout_t4660`. |
 | Containment or disconnect before send | Unbind unsent rows even when another request occupies the node slot; on a failed store write keep the original binding for recovery. | `TestContainmentUnbindsQueuedRowsDespiteStoreFailure_t4581`, `TestDisconnectUnbindsOnlyUnsentRowsWhenWriterIsStuck_t4581`. |
 | Eligible refusal before a host-bound job claim | Atomically record the exclusion and unbind; recovery continues placement with the same logical attempt. | `TestRefusalExclusionSurvivesStoreRestartAndResetsOnRetry_t4581`, `TestRefusalWakesRealPlacementOnAnotherNode_t4581`. |
@@ -1404,7 +1401,7 @@ sent merely because a deadline expired.
 | Node restart while executing | Never rerun the spawn. The restarted node settles the executing row from herdr and the job's local spawn record, which counts only when its `node_request_id` is the row's own request (hk 5829: a foreign attempt's record, or one an older node wrote without the binding, proves nothing and leaves the row executing): the recorded pane alive as an agent completes it with the job's receipt (the hub still verifies the pane before accepting it), a pane in neither the agent nor the pane list completes it `lost` with a reason, and anything unproven (a pane only in the pane list, a label match without a record, herdr unreadable) leaves it executing and answers `unknown`. A spawn cut off after `tab create` and before the brief has no `job.spawned`, but the launch wrote `job.pane_opened` when the create answered and writes `job.brief_submitting` before anything can type (hk 9755): with the pane_opened record and no brief_submitting of this request, a pane proven the spawn's own (the killed-agent-start proof, which here also accepts the unnamed row of a recorded `devin` or `cmd` harness, hk 9773; never a label match alone) is closed (that pane only, never its tab) and the row completes `lost` as `cut_off_before_brief`, not retryable, but only while the node clock is within 10 minutes of the event's recorded time and the job's ledger read whole; a recorded pane already gone completes `lost` as `pane_gone`; a later, undated or unproven pane is never closed and leaves the row executing. With any brief_submitting record of this request nothing is closed and no label rule applies: the recorded pane gone from both lists completes `lost` as `pane_gone`, anything else stays executing (hk 9780). Past the deadline, `unknown` with no pane bearing the job label finishes the request `failed` (`orphaned_after_restart`) and releases its reservation; a labelled pane keeps it for the operator. The node's stop first waits (30 s) for a launch, injection or result upload in flight. See [node restart](runbooks/node-restart.md). | `TestSpawnSettle*`, `TestHubEndsCutOffSettledSpawn*`, `TestStopDrain*`, `TestNodeSpawnJournalRestartDedupAndLostResultReplay`, `TestNodeSpawnReplayAnswersUnknownAfterRestart`, `TestStrandedSpawnUnknownWithoutPaneFailsAndReleases`, `TestStrandedSpawnStaysPendingWithoutProof`. |
 | Lost event or lost ACK | Commit state and outbox atomically; retry with a stable event id and actual job id. | `TestSpawnOutboxFailureRollsBackResult`, `TestAsyncSpawnLostEventRetriesWithStableJobIdentity`. |
 | Process pressure / shutdown | Bounded execution and persisted pending work. | `TestAsyncSpawnWorkersBoundedAndIndependentOfHTTP`, `TestAsyncSpawnOutlivesSubmittingHTTPContext`; HTTP-independent execution lifetime is owned by maintenance/shutdown, never the POST context. |
-| Backend migration | Never silently drop reservations or tombstones. | Spawn store contract refuses the inbox-only SQLite-to-Postgres migrator when spawn rows exist. Full backend transfer is a separate migration, not an inbox-only copy. |
+| Backend migration | Never silently drop reservations or tombstones. | No command copies a store between backends ([hub store](hub-store.md#moving-between-backends)). A transfer is a separate migration, not an inbox-only copy. |
 
 ### A request the node never started
 
@@ -1947,16 +1944,14 @@ A spawn that names an hk task (`--task`) and reaches a final failure
 That is the line the wake skill asks sessions to write by hand; the hub
 writing it keeps the stuck-work wait accurate without a session in the loop.
 The comment posts once per request id in every path the hub can observe: the
-operation carries a posted-at mark (`task_fail_notice_ms`, migration
-`0023_spawn_task_fail_notice.sql`) that survives a hub restart, and failed
+operation carries a posted-at mark (`task_fail_notice_ms`) that survives a hub restart, and failed
 and refused rows that predate the mark are stamped judged at migration time
 and never post. The transaction that ends an operation as failed or refused
 also writes its `task_fail_notice_outbox` row; the sweep reads only that
 outbox, and recording the mark deletes the row. A post hk refuses for good is dropped loudly, while any other
 failure stays pending and retries on later sweeps: one hk attempt per due
 row per sweep, then a growing per-row delay persisted on the row's
-`task_fail_notice_outbox` entry (`retry_ms`, migration
-`0030_spawn_queue_outbox.sql`; 30s doubling to 10m; the older
+`task_fail_notice_outbox` entry (`retry_ms`; 30s doubling to 10m; the older
 `task_fail_retry_ms` column is no longer written), so an outage costs one bounded sweep and cheap skips
 instead of stalling scheduling (one warn per failure streak). The mark and
 the retry delay are written detached from the sweep budget, so a spent
@@ -2043,7 +2038,7 @@ uses a fake transport and also checks that ordinary HTTP traffic is untraced.
 
 A spawn's `runtug.spawn` trace starts at acceptance, not at the attempt that
 landed (hk 6074). Each attempt that ended unstarted and was renewed is kept on
-the operation in `trace_history` (postgres 0037, mysql 0030), with its end time,
+the operation in `trace_history` (mysql 0030), with its end time,
 its bounded refusal reason and its stage durations. The renewal writes that
 record in the same transaction as the retry, and the next attempt's window opens
 at the instant the last one ended, so the windows cover acceptance to landed.
@@ -2056,7 +2051,7 @@ checkout sub-stages `lock_wait`, `fetch` and `worktree_add` are drawn inside the
 checkout step and are not counted again. The landed trace also carries the
 `node_open_dispatches` and `node_queued_spawns` tags (hk 7125): the queue the
 attempt joined, counted at its first scheduling pass and stored on the operation
-(`spawn_operations.open_dispatches` and `queued_spawns`, postgres 0048, mysql
+(`spawn_operations.open_dispatches` and `queued_spawns`, mysql
 0045; -1 means no pass recorded them). `node_open_dispatches` is the node's
 in-flight dispatches, the attempt itself included when that pass sends it, capped
 by the node's slots. `node_queued_spawns` is the other operations bound to the
@@ -2115,8 +2110,7 @@ read the work still to do and not the whole of `spawn_operations`. The row is
 inserted in the transaction that inserts the operation and deleted in the
 transaction that ends it; `next_check_ms` mirrors the operation's parked wake
 time and every writer of that column copies it across in the same
-transaction. Migration `0030_spawn_queue_outbox.sql` copies the operations that
-predate the tables on Postgres. On both dialects, every start also runs
+transaction. On both dialects, every start also runs
 `reconcileSpawnQueue`: it queues each non-terminal operation, refreshes the
 queued `next_check_ms`, drops queue rows of terminal or removed operations, adds
 an outbox row for each unjudged failed or refused operation, and drops outbox
@@ -2161,7 +2155,7 @@ design hk:doc `design/2026-11-18/pw-4898-hub-store-mysql` §2-§3).
   `spawn_notifications`; the outbox row does not wait for telemetry. A
   succeeded outcome owes none, so its notice is written with
   `telemetry_recorded=1`, and the older ones were marked once (hk 6283;
-  postgres 0039, mysql 0032, SQLite at start).
+  mysql 0032, SQLite at start).
 - Retention (hk 5297, `hub_store_retention.go` `spawnOperationsRetirable`):
   the hourly pass deletes a `spawn_operations` row 30 days after its
   `terminal_ms` only when no `spawn_reservations` row names it and nothing
@@ -2196,8 +2190,7 @@ design hk:doc `design/2026-11-18/pw-4898-hub-store-mysql` §2-§3).
   recorded and every notification not yet delivered, and drops a row whose work
   is done. That carries over the pending rows at the upgrade, and after a
   rollback it takes in what an older hub binary left, since that binary writes
-  and seals history rows without touching the outboxes. Migration
-  `0028_spawn_outboxes.sql` creates the Postgres tables and does the same copy.
+  and seals history rows without touching the outboxes.
 
 ## Old rows
 
@@ -2287,7 +2280,6 @@ empty string decodes, so only the functions below are affected.
 | `hub_jobs.go` `releaseEndedJobRole` | when the job ends | returns; a listed row holds no task role | no |
 | `hub_spawn_orphan.go` `releaseSpawnRole` | when the request is finished | frees the slot by request id; a listed row holds none | no |
 | `hub_spawn_reviewer_end.go` `endPostedReviewerJobs` | never: rows created in the last 14 days | skipped | no |
-| `hub_store_copy.go` (table copy) | on a store copy | copies the row as it is | no |
 | `hub_old_rows.go` `oldOperationsPage` | daily | counted as `no_brief` | no |
 
 ### Readers of a snapshot body
@@ -2305,5 +2297,4 @@ A listed snapshot has `recorded=1` and no outbox row.
 | `hub_spawn_quota_full.go` `savedPlacementChoice` | never: the pass in progress | no saved choice | no |
 | `hub_placement_stall.go` `noteMissingPlacementSnapshot` | never: an attempt that just landed | warns that the snapshot is missing | no |
 | `hub_placement_record.go` `freezeSpawnPlacementForRetry`, `pendingPlacementSnapshots`; `hub_placement_reconcile.go` `sealReconciledPlacement` | never: `recorded=0` or outbox rows only | not read | no |
-| `hub_store_copy.go` (table copy) | on a store copy | copies the row as it is | no |
 | `hub_old_rows.go` `oldSnapshotsPage` | daily | still listed, with 0 bytes | no |

@@ -190,8 +190,7 @@ func oldActiveConsultIDs(t *testing.T, s *laneInboxStore) []string {
 
 // hk 5300: a rollback to a binary that predates the column writes "-q<n>" rows
 // with replaced_from NULL. The next start marks them on either backend, not
-// only the SQLite one; Postgres runs it on each start, not only in migration
-// 0031.
+// only the SQLite one.
 func TestSpawnReplacedFromBackfillsOnEveryStart(t *testing.T) {
 	forEachLaneInboxBackend(t, func(t *testing.T, open func() *laneInboxStore) {
 		first := open()

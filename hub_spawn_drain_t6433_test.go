@@ -307,8 +307,8 @@ func TestExclusiveWaitingOnBindingDoesNotStarveMachine_t6404(t *testing.T) {
 	}
 }
 
-// The postgres and mysql CI jobs select store tests by name (ci.yml), so the
-// dialect cases also run under one they match.
+// The mysql CI job selects store tests by name (ci.yml), so the dialect cases
+// also run under one it matches.
 func TestLaneInboxStoreSpawnDrain_t6433(t *testing.T) {
 	t.Run("bind", TestBindWritesBoundMachineAndExclusive_t6404)
 	t.Run("oldest per machine", TestBoundExclusiveSpawnsReturnsOldestPerMachine_t6433)

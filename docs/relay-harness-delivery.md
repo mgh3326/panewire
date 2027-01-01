@@ -670,13 +670,12 @@ closed.
 - **Closing a filed day.** Only the rows the filing pass read are marked filed; a
   row retired while the pass runs stays owed for the next pass.
 - **Survival.** The rows live in `relay_stale_notice_rows`, and the lane
-  bindings in `relay_stale_notice_lanes` (hub store, SQLite, Postgres migrations
-  0043, 0045 and 0046 (the `job_via` column), MySQL migrations 0039, 0042 and
-  0043), so a restart mid-day keeps
+  bindings in `relay_stale_notice_lanes` (hub store, SQLite, MySQL migrations
+  0039, 0042 and 0043 (the `job_via` column)), so a restart mid-day keeps
   them. A filed day's rows are pruned after 14 days. Bindings are kept: one row
   per change of a lane's job, keyed `(worker_lane, first_ms)`. A SQLite store
   with the first key is rebuilt on open. Rolling back past this change: on
-  Postgres and SQLite an older binary's binding writes fail, a known degradation,
+  SQLite an older binary's binding writes fail, a known degradation,
   so rows received in that window fall back to the lanes.json hint or the notice
   lane. On MySQL the older binary's writes go through `ON DUPLICATE KEY UPDATE`
   and do not fail; a write for an already-held `(worker_lane, first_ms)` is a
@@ -711,5 +710,5 @@ never stored and concurrent drops; `delivery_incident_t6821_test.go` pins the
 incidents, their window across closes and restarts, the closes, the timing per
 fault and the withheld notice, `delivery_incident_loss_t6821_test.go` the rows
 a lost route, age, a restart or a failed read would otherwise end silently, and
-`delivery_incident_store_t6821_test.go` the store on all three backends. `relay_unconfirmed_quiet_legacy_t3431_test.go`
+`delivery_incident_store_t6821_test.go` the store on both backends. `relay_unconfirmed_quiet_legacy_t3431_test.go`
 pins the hub with no inbox store.

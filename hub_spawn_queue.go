@@ -31,14 +31,14 @@ import (
 	"time"
 )
 
-// spawnQueueTable is the SQLite form; the Postgres form is migration 0030.
+// spawnQueueTable is the SQLite form; the MySQL form is migration 0022.
 const spawnQueueTable = `CREATE TABLE IF NOT EXISTS spawn_queue (request_id TEXT PRIMARY KEY,next_check_ms BIGINT NOT NULL DEFAULT 0)`
 
 // spawnQueueNextCheckIndex serves the coordinator's due-time read.
 const spawnQueueNextCheckIndex = `CREATE INDEX IF NOT EXISTS spawn_queue_next_check ON spawn_queue(next_check_ms,request_id)`
 
-// taskFailNoticeOutboxTable is the SQLite form; the Postgres form is
-// migration 0030.
+// taskFailNoticeOutboxTable is the SQLite form; the MySQL form is migration
+// 0023.
 const taskFailNoticeOutboxTable = `CREATE TABLE IF NOT EXISTS task_fail_notice_outbox (request_id TEXT PRIMARY KEY,retry_ms BIGINT NOT NULL DEFAULT 0)`
 
 // taskFailNoticeOutboxIndex serves the sweep's due read.
@@ -119,7 +119,7 @@ func (s *laneInboxStore) syncSpawnQueueNextCheck(ctx context.Context, ex spawnQu
 // this release must queue what that binary left running, refresh the wake
 // times it changed, drop what it ended, and drop the outbox rows it already
 // posted and marked. The same pass is the copy of operations that predate the
-// tables (Postgres also does it once in migration 0030). It must follow
+// tables. It must follow
 // backfillSpawnTaskFailNotices on SQLite: a failure that stamp judged has its
 // mark set and is not owed again. The caller gives it the startup deadline.
 func (s *laneInboxStore) reconcileSpawnQueue(ctx context.Context) error {

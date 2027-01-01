@@ -1,7 +1,7 @@
 # Hub database health
 
 The hub keeps its state in a database (`PANEWIRE_HUB_DATABASE_URL`, see
-[hub-mysql.md](hub-mysql.md) and [hub-postgres.md](hub-postgres.md)). Its alerts
+[hub-store.md](hub-store.md) and [hub-mysql.md](hub-mysql.md)). Its alerts
 and its lane notices are rows in that same database, so when the database fails
 the hub cannot report the failure through them. This page is the contract for
 how the hub watches its own database and reports it out of band (hk 8177).

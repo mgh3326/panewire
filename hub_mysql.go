@@ -499,10 +499,9 @@ func openHubMySQL(ctx context.Context, config *mysql.Config) (*sql.DB, error) {
 		return nil, hubDatabaseError("connect", err)
 	}
 	// Producer ACKs follow the commit, so the server must flush its log at
-	// every commit, as the SQLite store's FULL synchronous commits do and as
-	// Postgres' synchronous_commit=on is set per session. MySQL has no
-	// session setting for it: the hub reads the server's and refuses to open
-	// on a relaxed one.
+	// every commit, as the SQLite store's FULL synchronous commits do. MySQL
+	// has no session setting for it: the hub reads the server's and refuses to
+	// open on a relaxed one.
 	var flush int
 	if err := db.QueryRowContext(ctx, `SELECT @@GLOBAL.innodb_flush_log_at_trx_commit`).Scan(&flush); err != nil {
 		db.Close()

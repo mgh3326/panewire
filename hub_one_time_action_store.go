@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// oneTimeActionSchema is also installed by Postgres migrations 0026, 0034 and 0042 (MySQL 0019, 0027 and 0038).
+// oneTimeActionSchema is also installed by MySQL migrations 0019, 0027 and 0038.
 // The milliseconds are UTC; 0 means unset: told_ms is 0 while a recurrence is
 // untold, gone_ms is 0 while the need shows, confirmed_ms is 0 until anti-flap
 // clearing confirms the need gone. wait_task_id and wait_id name the

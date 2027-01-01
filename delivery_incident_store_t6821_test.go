@@ -12,7 +12,7 @@ import (
 )
 
 // The due marks, the join, the notice commit and the closes hold on SQLite,
-// Postgres and MySQL alike.
+// and MySQL alike.
 func TestObligationStoreContractIncidents(t *testing.T) {
 	forEachLaneInboxBackend(t, func(t *testing.T, open func() *laneInboxStore) {
 		s := open()

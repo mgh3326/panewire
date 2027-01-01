@@ -986,7 +986,7 @@ Node sweep behaviour (see [pane-sweep.md](pane-sweep.md)).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `remove_worktrees` | `true` | After the sweep closes a job, remove the worktree the node prepared under `work_root` and its local branch: a clean, merged worktree when the task completed; any worktree, after saving its changes, when the end was not a merge (see [pane-sweep.md](pane-sweep.md#the-worktree)). `false` keeps every worktree. |
+| `remove_worktrees` | `true` | After the sweep closes a job, remove the worktree the node prepared under `work_root` and its local branch: a clean, merged worktree when the task completed; any worktree, after saving its changes, when the end was not a merge (see [pane-sweep.md](pane-sweep.md#worktree)). `false` keeps every worktree. |
 
 ## `[reap]`
 
@@ -1436,8 +1436,8 @@ settlement, like every hub close); that end reason is the only marker.
 The owner lane hears one `info` lane.event, `[panewire] closed <parent> on
 <host>: superseded by <successor>`, once the node proves the close settled.
 When an explicit implementer successor request is accepted while the switch is
-on, the hub arms it in `supersede_landings` (Postgres migration
-`0025_supersede_landings.sql`) with the fence generation current at that
+on, the hub arms it in `supersede_landings` (MySQL migration
+`0018_supersede_landings.sql`) with the fence generation current at that
 moment. The row becomes a pending intent **in the same transaction that makes
 the spawn `succeeded`**, only if the fence has not moved: if that write fails,
 the outcome is rolled back and recovered through the usual bound-request
@@ -2700,8 +2700,6 @@ does not pick up later bullets, such as the test-host rule (one rule on
 every host since hk 4496). Selection order
 is default → host → profile → local.brief_preamble. Missing block names refuse.
 The policy version and selected block appear in every brief and dry-run output.
-See [DESIGN.md](../DESIGN.md#standard-brief-preamble-the-single-source-of-fleet-rules)
-for ownership and distribution.
 
 | Environment | Meaning |
 | --- | --- |
@@ -2716,7 +2714,7 @@ for ownership and distribution.
 | `XDG_CACHE_HOME` | Cache home of the bench catalog read (`$XDG_CACHE_HOME/panewire/bench`); default `~/.cache`. |
 | `ARTIFICIAL_ANALYSIS_API_KEY` | Free Artificial Analysis Data API key for `panewire catalog aa-sync`; else the mode-0600 `$XDG_CONFIG_HOME/panewire/aa.env`. |
 | `PANEWIRE_NODE_ENV` | Panewire node env file for `HUB_MACHINE_ID` (job record host id); default `~/.config/panewire/hub-node.env`, or `[quota].node_env`. |
-| `PANEWIRE_HUB_DATABASE_URL` | The hub's database. Unset: the SQLite file at `--inbox-store`. A `postgres://` URL selects Postgres ([hub inbox on Postgres](hub-postgres.md)); a `mysql://` URL selects MySQL, `mysql://user:password@host:port/database?tls-ca=/path/to/ca.pem` ([hub store on MySQL](hub-mysql.md)). The scheme chooses; there is no second key. The URL is a credential, read from the environment only. |
+| `PANEWIRE_HUB_DATABASE_URL` | The hub's database. Unset: the SQLite file at `--inbox-store`. A `mysql://` URL selects MySQL, `mysql://user:password@host:port/database?tls-ca=/path/to/ca.pem` ([hub store on MySQL](hub-mysql.md)). Any other value is refused and the hub does not start ([hub store](hub-store.md)). The scheme chooses; there is no second key. The URL is a credential, read from the environment only. |
 | `ARBITER_INBOX_ROOT` | Jobs root; production guard requires the canonical inbox. |
 | `HERDR_SESSION` | Herdr session passed through or selected for remote execution. |
 | `PANEWIRE_E6_ARM` | Exact experiment marker when policy requires one: `<canon>@<effort>`, or `<canon>@` (nothing after the `@`) for a rung whose catalog effort is empty, such as `devin-ds41-max@`. The marker names the rung the spawn resolves to: the seat gate refuses `<canon>@` for a rung with an effort and `<canon>@<effort>` for an effortless rung. A hub spawn carries it to the hub and node, so it applies to `--host auto|local|NAME` alike; a marker whose canon differs from `-m` is refused at submit (exit 2). |
@@ -3274,7 +3272,7 @@ The rules are in [pane-sweep.md](pane-sweep.md). Two daemon flags configure it:
 The sweep needs `--hub-url`, `--hub-token-env` and `--hub-jobs-root`, and reads
 hk through `handoffkeep_env` in the node's `spawn.json`. After a close it also
 removes the worktree the node prepared, unless `[sweep].remove_worktrees` is
-`false`; see [pane-sweep.md](pane-sweep.md#the-worktree).
+`false`; see [pane-sweep.md](pane-sweep.md#worktree).
 
 ## Quota pool reconciliation
 

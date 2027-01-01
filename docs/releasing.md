@@ -63,7 +63,7 @@ job of `.github/workflows/ci.yml` asks
 | Answer | When | Skipped on that push |
 |---|---|---|
 | `tests=true` | an unexpired artifact of that exact tree, from a successful `pull_request` run of `ci.yml` whose head is in this repository | `post-test`, `post-shard` |
-| `db=true` | the same, `store` is `false`, that base tree is the tree `main` had before this push, and the push run of `ci.yml` on `main` succeeded for that head | `postgres`, `mysql` |
+| `db=true` | the same, `store` is `false`, that base tree is the tree `main` had before this push, and the push run of `ci.yml` on `main` succeeded for that head | `mysql` |
 
 Everything else runs everything: another tree, no artifact, a pull request
 from a fork, an API error, no answer within 60 seconds, or a `reuse` job that
@@ -74,10 +74,10 @@ So a green main run means that the tree of that commit passed `post-test` and
 `post-shard`, or their pull request equivalents `vet` and `shard` in the run
 that `reuse` names in its log. With `db=true`, neither that run nor the main
 run ran a database test of this tree: the change touches neither the inbox
-store nor what the database jobs run on, such as the driver versions, the
-database images and the jobs' own files (`scripts/ci-store-paths.sh` holds that
+store nor what the database job runs on, such as the driver versions, the
+database image and the job's own files (`scripts/ci-store-paths.sh` holds that
 rule). After a red or cancelled
-main run, the next push therefore runs the databases again, until a main run is
+main run, the next push therefore runs the database job again, until a main run is
 green. The check names do not change, and `deploy.yml` runs as before.
 
 ## How hosts get it

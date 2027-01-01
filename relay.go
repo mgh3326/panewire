@@ -584,7 +584,7 @@ func laneEventFromStored(record handoffkeepRelayEvent) hubJobEventPayload {
 // stands for no durable row is deleted, never left behind.
 //
 // relayJobEvent routes, persists, then injects. The order is the contract:
-// Postgres is the canonical record of "was this reported", so injecting an
+// handoffkeep is the canonical record of "was this reported", so injecting an
 // event nobody durably stored is how a restart turns into a resend storm.
 func (h *HubServer) relayJobEvent(kind string, event hubJobEventPayload) {
 	h.relayJobEventFrom("", kind, event)
@@ -668,7 +668,7 @@ func relayEventAlreadyDelivered(status int, stored handoffkeepRelayEvent, event 
 }
 
 // reacknowledgeRelayEvent answers a resend of an event this hub already took.
-// The row is in Postgres, so the node is owed relay.persisted and nothing
+// The row is in handoffkeep, so the node is owed relay.persisted and nothing
 // else: re-injecting would put the same note in the pane twice, and staying
 // silent would keep the node resending it after every restart forever.
 func (h *HubServer) reacknowledgeRelayEvent(kind string, event hubJobEventPayload, key string, knownID int64) {
@@ -1084,7 +1084,7 @@ func (h *HubServer) broadcastRelayTruncated(event hubJobEventPayload) {
 
 // broadcastRelayReplayExhausted keeps a row the hub has stopped replaying
 // visible. Dropping it silently is how a stuck record turns into an
-// unexplained gap between Postgres and the pane.
+// unexplained gap between handoffkeep and the pane.
 func (h *HubServer) broadcastRelayReplayExhausted(record handoffkeepRelayEvent) {
 	if !h.countReplayExhaustedEvent(record.ID) {
 		return
@@ -1538,7 +1538,7 @@ func (h *HubServer) retireRelayReplay(record handoffkeepRelayEvent, reason strin
 	return true
 }
 
-// replayUndeliveredRelayEvents re-routes what Postgres still holds as
+// replayUndeliveredRelayEvents re-routes what handoffkeep still holds as
 // undelivered. It runs once at startup and never re-persists: the row exists.
 func (h *HubServer) replayUndeliveredRelayEvents(ctx context.Context) {
 	if h.handoffkeep == nil {

@@ -558,7 +558,7 @@ without that token keeps mergewake's own bound.
   A retry of the request then reads rc 0 `ESCALATED`. A replay of the landed
   step is the existing staged-replay path, so no owed row is needed after it.
 - **Restart.** The owed request is a row in `ladder_deferred_steps` (SQLite,
-  MySQL migration 0050, Postgres migration 0054). A restart keeps it, and the
+  MySQL migration 0050). A restart keeps it, and the
   next sweep runs it, including a notice row whose owner event was not recorded.
 - **Open ESC.** The hub reads no lane inbox. The only signal it uses for an
   author waiting on its own lane is the node's `question-open` close refusal;

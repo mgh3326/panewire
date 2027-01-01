@@ -6,7 +6,7 @@ import (
 )
 
 // hk 5297: the hub store's retention pass (hub_store_retention.go). Each case
-// runs on SQLite and, in CI, on Postgres through the backend harness.
+// runs on SQLite and, in CI, on MySQL through the backend harness.
 
 const retentionDay = 24 * time.Hour
 

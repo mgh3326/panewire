@@ -9,8 +9,8 @@ import (
 )
 
 // MySQL assigns a SET list left to right, so an expression sees the columns an
-// earlier assignment of the same statement already set; Postgres and SQLite
-// read the old row for every expression. A store UPDATE whose later assignment
+// earlier assignment of the same statement already set; SQLite reads the old
+// row for every expression. A store UPDATE whose later assignment
 // reads an earlier-assigned column would run on the dialects with different
 // results. Every such pair is either ordered so the answers agree, and listed
 // here with the reason, or not written.

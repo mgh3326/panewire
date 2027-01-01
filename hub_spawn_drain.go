@@ -139,7 +139,7 @@ var (
 )
 
 // spawnBoundBackfillVersion is the row the backfill adds to the migration
-// ledger on Postgres and MySQL. No migration file has this name.
+// ledger on MySQL. No migration file has this name.
 const spawnBoundBackfillVersion = "go_spawn_operations_bound_exclusive_backfill"
 
 // sqliteSpawnBoundVersion is the PRAGMA user_version a SQLite store holds once

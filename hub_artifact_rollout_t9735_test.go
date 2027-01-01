@@ -962,8 +962,8 @@ func TestArtifactHeartbeatCompletesWhileStoreIsBlocked(t *testing.T) {
 	}
 }
 
-// The store functions answer the same on every backend. Postgres and MySQL run
-// in CI, whose database jobs select tests by name: keep LaneInboxStore in it.
+// The store functions answer the same on every backend. MySQL runs in CI, whose
+// database job selects tests by name: keep LaneInboxStore in it.
 func TestLaneInboxStoreArtifactRolloutContract(t *testing.T) {
 	for _, backend := range laneInboxBackends() {
 		t.Run(backend.name, func(t *testing.T) {

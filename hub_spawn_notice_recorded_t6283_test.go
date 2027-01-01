@@ -19,7 +19,7 @@ import (
 // hk 6283: a succeeded outcome owes no failure event, so its spawn notice is
 // written telemetry_recorded=1, and a one-time backfill marks the succeeded
 // rows written before. Every other notice keeps the mark it had. The tests
-// named LaneInboxStore run on SQLite and, in CI, on Postgres and MySQL.
+// named LaneInboxStore run on SQLite and, in CI, on MySQL.
 
 const spawnNoticeBackfillLog = "hub backfilled succeeded spawn notifications as telemetry-recorded"
 

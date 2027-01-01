@@ -473,8 +473,7 @@ func (h *HubServer) wakeParkedSpawns(ctx context.Context, ticked bool) {
 // read the row's old values).
 //
 // MySQL assigns a SET list left to right, so a later expression sees the
-// columns an earlier one set; Postgres and SQLite read the old row for all of
-// them. TestHubUpdatesReadNoEarlierAssignment holds every update to the order
+// columns an earlier one set; SQLite reads the old row for all of them. TestHubUpdatesReadNoEarlierAssignment holds every update to the order
 // that gives the same answer on both. Here park_priority, its failure count
 // and park_since_ms, which they read, come last; park_reason and next_check_ms
 // read each other, so next_check_ms goes first and park_reason reads it after:

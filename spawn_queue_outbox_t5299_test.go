@@ -14,7 +14,7 @@ import (
 )
 
 // Tests for spawn_queue and task_fail_notice_outbox (hk 5299). The store
-// tests run on both dialects (Postgres in CI); the hub tests use SQLite.
+// tests run on both dialects (MySQL in CI); the hub tests use SQLite.
 
 // queueTestTerminal lists the terminal statuses on its own, not through the
 // production constant, so a change to that list shows up here.

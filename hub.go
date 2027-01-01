@@ -58,7 +58,7 @@ type HubServerConfig struct {
 	// CLI defaults to the embedded receiving-lane policy and a durable hub DB.
 	DeliveryPolicyPath string
 	InboxStorePath     string
-	// InboxDatabaseURL, when set, puts the inbox on Postgres instead of
+	// InboxDatabaseURL, when set, puts the inbox on MySQL instead of
 	// InboxStorePath. It is a credential: never log it.
 	InboxDatabaseURL string
 	Tokens           map[string]string
@@ -3226,7 +3226,7 @@ func (h *HubServer) RunMaintenance(ctx context.Context) {
 	// HK availability must not delay startup or a later assignment's sweep.
 	go h.sweepOwnerAssignments(ctx)
 	// Startup replay runs once, before the first keepalive tick: whatever
-	// Postgres still holds as undelivered predates this process.
+	// handoffkeep still holds as undelivered predates this process.
 	h.replayUndeliveredRelayEvents(ctx)
 	interval := h.keepaliveInterval
 	if halfStale := h.staleAfter / 2; halfStale > 0 && halfStale < interval {

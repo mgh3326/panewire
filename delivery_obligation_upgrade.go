@@ -7,14 +7,14 @@ package panewire
 // was reported maybe typed. Read by this build, the row would still be owed a
 // revive, so it is marked as having had it. It runs once per store: this build
 // labels rows too (a budget copy that ends in a working expiry), and those are
-// still owed their revive. A store copy carries the record with the rows.
+// still owed their revive.
 
 import (
 	"context"
 )
 
 // obligationEarlierCopiesVersion is the row the marking adds to the migration
-// ledger on Postgres and MySQL. No migration file has this name.
+// ledger on MySQL. No migration file has this name.
 const obligationEarlierCopiesVersion = "go_delivery_obligations_earlier_copies_revived"
 
 // sqliteObligationEarlierCopiesVersion is the PRAGMA user_version a SQLite

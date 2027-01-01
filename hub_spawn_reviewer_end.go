@@ -72,7 +72,7 @@ var reviewerEndPage = 500
 
 // succeededSpawnIDs lists the request ids of the succeeded operations created
 // since `since`, newest first. It reads no payload: on MySQL (index
-// spawn_operations_created) and on SQLite and Postgres (spawn_operations_succeeded)
+// spawn_operations_created) and on SQLite (spawn_operations_succeeded)
 // the ids come from the index alone. It is one read, not pages: MySQL sorted the
 // whole range again for every LIMIT page (hk 6394), so N rows cost N times the
 // page count.

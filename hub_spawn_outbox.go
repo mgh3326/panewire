@@ -80,16 +80,15 @@ func (s *laneInboxStore) dequeueDeliveredSpawnNotice(ctx context.Context, x sqlE
 // The owed rows of the two history tables, as a partial index each: the
 // reconcile below reads only these, so its cost follows the rows still owed
 // (a handful), not the retained history. The predicates match the reconcile's
-// word for word, which is what lets either planner use them. Postgres makes
-// the same two in migration 0028.
+// word for word, which is what lets the planner use them.
 const (
 	spawnPlacementUnsealedIndex        = `CREATE INDEX IF NOT EXISTS spawn_placement_snapshots_unsealed ON spawn_placement_snapshots(request_id,attempt) WHERE recorded<>1`
 	spawnNotificationsUndeliveredIndex = `CREATE INDEX IF NOT EXISTS spawn_notifications_undelivered ON spawn_notifications(event_id) WHERE delivered<>1`
 )
 
 // ensureSpawnOutboxes creates the SQLite outbox tables and reconciles both
-// outboxes with the history tables (reconcileSpawnOutboxes). Postgres gets its
-// tables from migration 0028.
+// outboxes with the history tables (reconcileSpawnOutboxes). MySQL gets its
+// tables from migrations 0020 and 0021.
 func (s *laneInboxStore) ensureSpawnOutboxes(parent context.Context) error {
 	ctx, done := s.opWithin(parent, laneInboxStartupTimeout)
 	defer done()
