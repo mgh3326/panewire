@@ -1623,13 +1623,25 @@ func (client *HubClient) nodePaneCloseWith(ctx context.Context, args nodePaneClo
 			if client.jobsInboxRoot == "" {
 				return nodeCloseHookStop{code: "jobs_root_unset"}
 			}
-			_, open, err := fleet.OpenLaneQuestion(client.jobsInboxRoot, args.QuestionJob, args.PaneID, client.nowUTC(), fleet.DecisionTimeout())
+			now := client.nowUTC()
+			_, questionAt, open, err := fleet.OpenLaneQuestionAt(client.jobsInboxRoot, args.QuestionJob, args.PaneID, now, fleet.DecisionTimeout())
 			switch {
 			case errors.Is(err, fleet.ErrJobPaneChanged):
 				return nodeCloseHookStop{outcome: nodePaneChanged}
 			case err != nil:
 				return nodeCloseHookStop{code: "close_failed"}
 			case open:
+				client.outboxMu.Lock()
+				store := client.outbox
+				client.outboxMu.Unlock()
+				if store != nil {
+					replyAt, found, readErr := store.RelayPaneReplyLastAt(ctx, args.PaneID)
+					if readErr != nil {
+						slog.Warn("could not read pane question reply", "pane", args.PaneID, "job", args.QuestionJob)
+					} else if found && replyAt.After(questionAt) && !replyAt.After(now.Add(-time.Minute)) {
+						return nil
+					}
+				}
 				return nodeCloseHookStop{outcome: nodePaneQuestionOpen}
 			}
 		}

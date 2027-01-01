@@ -64,21 +64,29 @@ func laneEventAnswersDecision(notifyType, eventID string) bool {
 // on this answer must fail closed. A job whose newest spawned pane is not pane
 // answers ErrJobPaneChanged, so a reused job id cannot vouch for another pane.
 func OpenLaneQuestion(inboxRoot, jobID, pane string, now time.Time, timeout time.Duration) (string, bool, error) {
+	id, _, open, err := OpenLaneQuestionAt(inboxRoot, jobID, pane, now, timeout)
+	return id, open, err
+}
+
+// OpenLaneQuestionAt is OpenLaneQuestion and also returns the timestamp of
+// the newest lane question, which callers can compare with independently
+// recorded replies.
+func OpenLaneQuestionAt(inboxRoot, jobID, pane string, now time.Time, timeout time.Duration) (string, time.Time, bool, error) {
 	if !validID(jobID) || pane == "" {
-		return "", false, errors.New("invalid job or pane")
+		return "", time.Time{}, false, errors.New("invalid job or pane")
 	}
 	if timeout <= 0 {
 		timeout = DefaultDecisionTimeout
 	}
 	since, resumed, spawned, err := readJobDecisionLedger(filepath.Join(inboxRoot, "jobs", jobID, "events"))
 	if err != nil {
-		return "", false, err
+		return "", time.Time{}, false, err
 	}
 	// A job whose launch failed before its spawn receipt committed has no
 	// job.spawned to compare: the caller's pane is the only identity its records
 	// can have, and the hk 3179 no-work path still needs to release it.
 	if spawned != "" && spawned != pane {
-		return "", false, ErrJobPaneChanged
+		return "", time.Time{}, false, ErrJobPaneChanged
 	}
 	return openQuestionSince(inboxRoot, pane, since, resumed, now, timeout)
 }
@@ -97,30 +105,30 @@ func noOpenAttemptQuestion(a *App, jobID, pane string, claimed, now time.Time) b
 	if claimed.After(since) {
 		since = claimed
 	}
-	_, open, err := openQuestionSince(inboxRoot, pane, since, resumed, now, DecisionTimeout())
+	_, _, open, err := openQuestionSince(inboxRoot, pane, since, resumed, now, DecisionTimeout())
 	return err == nil && !open
 }
 
 // openQuestionSince is the question pane is still waiting on among its lane
 // events from since on.
-func openQuestionSince(inboxRoot, pane string, since time.Time, resumed map[string]bool, now time.Time, timeout time.Duration) (string, bool, error) {
+func openQuestionSince(inboxRoot, pane string, since time.Time, resumed map[string]bool, now time.Time, timeout time.Duration) (string, time.Time, bool, error) {
 	latest, err := newestLaneEventFromPane(filepath.Join(inboxRoot, "events-lane"), pane, since)
 	if err != nil {
-		return "", false, err
+		return "", time.Time{}, false, err
 	}
 	if latest.id == "" || !LaneEventAsksDecision(latest.notifyType, latest.text) {
-		return "", false, nil
+		return "", time.Time{}, false, nil
 	}
 	if now.Sub(latest.at) >= timeout {
-		return "", false, nil
+		return "", time.Time{}, false, nil
 	}
 	// A resume answers only the question whose id it names: the watcher stamps
 	// it at write time, which can be after a newer question's mtime, so a time
 	// comparison would let an old resume close a new question (hk 4658).
 	if resumed[latest.id] {
-		return "", false, nil
+		return "", time.Time{}, false, nil
 	}
-	return latest.id, true, nil
+	return latest.id, latest.at, true, nil
 }
 
 // readJobDecisionLedger reads the job's events in ledger order (file-name

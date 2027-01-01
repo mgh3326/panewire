@@ -62,6 +62,12 @@ func (s *Store) recordRelayDelivered(ctx context.Context, lane string, eventID i
 		return err
 	}
 	if inserted == 1 {
+		if notifyType == "order" || notifyType == "decision" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO relay_pane_reply(pane,replied_at) VALUES(?,?)
+ON CONFLICT(pane) DO UPDATE SET replied_at=MAX(relay_pane_reply.replied_at, excluded.replied_at)`, pane, at.UnixMilli()); err != nil {
+				return err
+			}
+		}
 		// order_at is the newest order and other_at the newest order that is no
 		// blocked-head notice, so both only ever move forward. blocked_head
 		// follows the newest order; a late older one leaves it alone, and two
@@ -97,6 +103,38 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_last_delivery.delive
 		return err
 	}
 	return tx.Commit()
+}
+
+// RelayPaneReplyLastAt returns the newest delivered order/decision reply or
+// proven prompt submission for pane. Both reads must succeed so callers fail
+// closed when either source is unavailable.
+func (s *Store) RelayPaneReplyLastAt(ctx context.Context, pane string) (time.Time, bool, error) {
+	relayAt, relayOK, err := s.relayPaneReplyLastAt(ctx, pane)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	promptAt, promptOK, err := s.ProvenDeliveryLastAt(ctx, pane)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if promptOK && (!relayOK || promptAt.After(relayAt)) {
+		return promptAt, true, nil
+	}
+	return relayAt, relayOK, nil
+}
+
+func (s *Store) relayPaneReplyLastAt(ctx context.Context, pane string) (time.Time, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var repliedAt int64
+	err := s.db.QueryRowContext(ctx, `SELECT replied_at FROM relay_pane_reply WHERE pane=?`, pane).Scan(&repliedAt)
+	if err == sql.ErrNoRows {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return time.UnixMilli(repliedAt), true, nil
 }
 
 // RelayDeliveredLastAt is when the newest relay delivery to pane was recorded;
