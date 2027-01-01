@@ -1,7 +1,6 @@
 package panewire
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -103,25 +102,31 @@ func browserPath(path string) string {
 	if !filepath.IsAbs(path) {
 		return ""
 	}
-	dir := filepath.Clean(path)
+	// EvalSymlinks walks the input in order. In particular, resolving
+	// link/.. can lead somewhere entirely different from dropping both.
+	var suffix []string
 	for {
-		if _, err := os.Lstat(dir); !os.IsNotExist(err) {
-			break
+		if resolved, err := filepath.EvalSymlinks(path); err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return resolved
 		}
-		if filepath.Dir(dir) == dir {
-			break
+		dir, name := filepath.Split(strings.TrimRight(path, "/"))
+		if dir == "" {
+			return ""
 		}
-		dir = filepath.Dir(dir)
+		suffix = append(suffix, name)
+		path = dir
 	}
-	rel, err := filepath.Rel(dir, path)
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(fleet.ResolvedPath(dir), rel)
 }
 
 func browserInside(root, path string) bool {
-	return filepath.IsAbs(root) && filepath.IsAbs(path) && nodePathWithin(browserPath(root), browserPath(path))
+	if !filepath.IsAbs(root) || !filepath.IsAbs(path) {
+		return false
+	}
+	root, path = browserPath(root), browserPath(path)
+	return root != "" && path != "" && nodePathWithin(root, path)
 }
 
 // Every matching job must be old enough. A shared worktree may have both

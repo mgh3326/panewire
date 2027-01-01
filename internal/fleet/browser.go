@@ -54,13 +54,22 @@ func (a *App) BrowserJobs() ([]BrowserJob, error) {
 			}
 			rec := stalePaneRecorded(events)
 			row.Pane, row.Recorded = rec.pane, rec.at
+			// The checkout is already in use before the final spawn receipt.
+			// A new attempt supersedes an earlier terminal event.
+			pending := false
 			for _, ev := range ledgerOrder(events) {
-				if ev.Kind == "job.spawned" {
-					row.Worktree = str(ev.Payload, "cwd")
+				switch ev.Kind {
+				case eventPaneOpened, eventBriefSubmitting, "job.spawned":
+					pending = ev.Kind != "job.spawned"
+					if cwd := str(ev.Payload, "cwd"); cwd != "" {
+						row.Worktree = cwd
+					}
+				case "job.completed", "job.joined", "job.revoked", "job.handed_off", "job.lost":
+					pending = false
 				}
 			}
 			// A readable ledger without a judgeable attempt still protects its folders.
-			if j, err := foldJob(id, events); err == nil && j.Terminal && !j.Reassigned {
+			if j, err := foldJob(id, events); err == nil && j.Terminal && !j.Reassigned && !pending {
 				row.Ended = j.At
 			}
 		}

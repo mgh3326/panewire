@@ -37,3 +37,19 @@ func TestBrowserInventory(t *testing.T) {
 		t.Fatal("accepted missing ledger")
 	}
 }
+
+func TestBrowserPendingWorktree(t *testing.T) {
+	for _, kind := range []string{eventPaneOpened, eventBriefSubmitting} {
+		t.Run(kind, func(t *testing.T) {
+			f := newPaneSweepFixture(t)
+			f.job("old", "implementer", "42", map[string]any{"cwd": "/work/shared"})
+			putEvent(t, f.a, "old", "job.completed", nil)
+			putEvent(t, f.a, "pending", "job.claim", map[string]any{"task_id": "43"})
+			putEvent(t, f.a, "pending", kind, map[string]any{"cwd": "/work/shared", "pane_id": "next"})
+			jobs, err := f.a.BrowserJobs()
+			if err != nil || len(jobs) != 2 || jobs[0].Worktree != jobs[1].Worktree || jobs[1].Worktree != "/work/shared" || !jobs[1].Ended.IsZero() {
+				t.Fatalf("pending attempt %+v %v", jobs, err)
+			}
+		})
+	}
+}

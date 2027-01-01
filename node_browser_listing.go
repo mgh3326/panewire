@@ -2,6 +2,7 @@ package panewire
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -37,6 +38,16 @@ type browserObserver struct {
 	retry                  bool
 }
 
+// An unreadable session configuration is missing pane evidence. Only
+// resolveHubSpawnConfig knows which missing file means the default session.
+func (client *HubClient) browserSession() (string, error) {
+	cfg, _, err := client.resolveHubSpawnConfig()
+	if err != nil {
+		return "", err
+	}
+	return cmp.Or(cfg.HERDRSession, hubSpawnDefaultSession), nil
+}
+
 func (client *HubClient) runBrowserListing(ctx context.Context) {
 	home, err := os.UserHomeDir()
 	if err != nil || client.machineID == "" {
@@ -48,7 +59,10 @@ func (client *HubClient) runBrowserListing(ctx context.Context) {
 		if err != nil {
 			return nil, err
 		}
-		app.HerdrSession = client.nodeSpawnSession()
+		app.HerdrSession, err = client.browserSession()
+		if err != nil {
+			return nil, err
+		}
 		return app.BrowserShells(ctx)
 	}
 	observer.ledger = func() ([]fleet.BrowserJob, error) {

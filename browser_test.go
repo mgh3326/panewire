@@ -3,6 +3,7 @@ package panewire
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,11 +43,11 @@ func TestBrowserVerdict(t *testing.T) {
 		chain, listed, young bool
 		jobs                 []fleet.BrowserJob
 	}{
-		{"unreadable", "jobs", "", open, true, true, false, nil},
+		{"unreadable", "jobs", alias + "/safe/data", open, true, true, false, nil},
 		{"named_by_lane", "jobs", alias + "/safe/data", open, true, true, false, nil},
 		{"live_pane", "jobs", "", open, true, true, false, nil},
 		{"owner_pane_open", "jobs", "", recent, false, true, false, nil},
-		{"grace", "jobs", "", recent, false, false, false, nil},
+		{"grace", "jobs", work + "/data", recent, false, false, false, []fleet.BrowserJob{live}},
 		{"owner_gone", "jobs", work + "/data", gone, false, false, false, []fleet.BrowserJob{live}},
 		{"live_job_folder", "jobs", work + "/data", browserOwner{}, false, false, false, []fleet.BrowserJob{ended, live}},
 		{"job_ended", "jobs", work + "/data", browserOwner{}, false, false, false, []fleet.BrowserJob{ended}},
@@ -74,10 +75,34 @@ func TestBrowserVerdict(t *testing.T) {
 				ancestor = "p"
 			}
 			if tc.want == "unreadable" {
-				if _, err := (*Store)(nil).browserOwners(t.Context(), pass, nil, nil); err == nil {
-					t.Fatal("accepted unavailable store")
+				dir := filepath.Join(home, ".config", "panewire")
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
 				}
+				raw, err := json.Marshal(pass.config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeMode0600(t, dir, "browsers.json", string(raw))
+				observer := browserObserver{home: home,
+					processes: func(context.Context) (map[int]browserProc, error) { return map[int]browserProc{p.PID: p}, nil },
+					shells:    func(context.Context) (map[string]int, error) { return map[string]int{}, nil },
+					ledger:    func() ([]fleet.BrowserJob, error) { return nil, nil },
+					put: func(context.Context, string, string, string, string) error {
+						t.Fatal("published named profile without store")
+						return nil
+					},
+				}
+				if pass.judge(p, tc.owner, ancestor).Reason != "named_by_lane" {
+					t.Fatal("missing competing keep rule")
+				}
+				observer.pass(t.Context(), &HubClient{machineID: "test", now: func() time.Time { return now }})
 				return
+			}
+			if tc.want == "grace" {
+				if reason := pass.judge(p, browserOwner{}, "").Reason; reason != "live_job_folder" {
+					t.Fatal("missing competing live job")
+				}
 			}
 			row := pass.judge(p, tc.owner, ancestor)
 			want := "keep"
@@ -93,6 +118,11 @@ func TestBrowserVerdict(t *testing.T) {
 
 func browserFixture(t *testing.T, platform string) map[int]browserProc {
 	t.Helper()
+	return browserSnapshot(t, platform, 0)
+}
+
+func browserSnapshot(t *testing.T, platform string, offset int) map[int]browserProc {
+	t.Helper()
 	data, err := os.ReadFile("testdata/browser_" + platform + ".txt")
 	if err != nil {
 		t.Fatal(err)
@@ -104,13 +134,42 @@ func browserFixture(t *testing.T, platform string) map[int]browserProc {
 		return map[string]string{"/proc/10/exe": "/bin/bash", "/proc/11/exe": "/bin/node", "/proc/12/exe": "/bin/chrome-headless-shell", "/proc/13/exe": "/bin/helper", "/proc/14/exe": "/bin/firefox"}[path], nil
 	}
 	read := func(path string) ([]byte, error) {
+		if path == "/proc/stat" {
+			return []byte("btime 1798761600\n"), nil
+		}
+		if strings.HasSuffix(path, "/stat") {
+			var pid int
+			fmt.Sscanf(path, "/proc/%d/stat", &pid)
+			ticks := map[int]int{10: 0, 11: 6000, 12: 12000, 13: 12100}[pid] + offset
+			return []byte(fmt.Sprintf("%d (a ) b) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %d", pid, ticks)), nil
+		}
+		if offset == 3 && path == "/proc/12/cmdline" {
+			return []byte("chrome\x00--user-data-dir=alias/../data\x00"), nil
+		}
 		if path == "/proc/11/cmdline" {
 			return []byte("node\x00@playwright/mcp\x00--other=MARKED_PRIVATE_VALUE\x00"), nil
 		}
 		return []byte("chrome-headless-shell\x00--user-data-dir=/tmp/a folder\x00"), nil
 	}
 	cwd := func(context.Context, int64) (string, error) { return "/work/sample", nil }
-	procs, err := parseBrowserPS(t.Context(), string(data), 501, platform, link, read, cwd)
+	source := browserSource{link: link, read: read, cwd: cwd}
+	source.darwinStart = func(pid int) (time.Time, error) {
+		epoch := time.Date(2027, 1, 1, 0, 0, 0, offset*1000, time.UTC)
+		return epoch.Add(map[int]time.Duration{10: 0, 11: time.Minute, 12: 2 * time.Minute, 13: 2*time.Minute + time.Second}[pid]), nil
+	}
+	source.darwinArgs = func(pid int) ([]byte, error) {
+		if pid == 13 {
+			return browserArgv("firefox", "-profile", "/tmp/example"), nil
+		}
+		switch offset {
+		case 1:
+			return browserArgv("chrome", "--other=prefix --user-data-dir=/tmp/MARKED_PRIVATE_VALUE"), nil
+		case 2:
+			return browserArgv("chrome", "--user-data-dir=/Users/sample/Library/Application Support/Google/Chrome"), nil
+		}
+		return browserArgv("chrome", "--user-data-dir=/tmp/sample", "--other=MARKED_PRIVATE_VALUE"), nil
+	}
+	procs, err := parseBrowserPS(t.Context(), string(data), 501, platform, 0, source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,6 +189,154 @@ func TestBrowserPS(t *testing.T) {
 		if platform == "linux" && (rows[0].name != "node" || procs[12].name != "chrome-headless-shell" || procs[12].profile != "/tmp/a folder") {
 			t.Fatal("proc executable or arguments")
 		}
+	}
+}
+
+func browserArgv(args ...string) []byte {
+	raw := binary.NativeEndian.AppendUint32(nil, uint32(len(args)))
+	return append(raw, []byte("/Applications/Example\x00\x00"+strings.Join(args, "\x00")+"\x00--user-data-dir=/tmp/MARKED_PRIVATE_VALUE\x00")...)
+}
+
+func TestBrowserDarwinArguments(t *testing.T) {
+	if _, err := browserDarwinArgv(browserArgv("tool")[:5]); err == nil {
+		t.Fatal("accepted truncated argv")
+	}
+	for _, mode := range []int{1, 2} {
+		p := browserSnapshot(t, "macos", mode)[11]
+		if mode == 2 && p.profile != "/Users/sample/Library/Application Support/Google/Chrome" {
+			t.Error("spaced profile truncated")
+		}
+		if mode == 1 && p.profile != "" {
+			t.Error("unrelated argument became a profile")
+		}
+		pass := browserPass{home: "/Users/sample", config: browserConfig{Scope: "jobs"}, now: p.Started.Add(24 * time.Hour)}
+		row := pass.judge(p, browserOwner{Pane: "p", Gone: p.Started}, "")
+		listing, err := json.Marshal(browserListing{Rows: []browserRow{row}})
+		if err != nil || strings.Contains(string(listing), "MARKED_PRIVATE_VALUE") || row.Reason != "default_profile" {
+			t.Errorf("mode %d profile failed protection or privacy", mode)
+		}
+	}
+}
+
+func TestBrowserWrapperExit(t *testing.T) {
+	procs := browserFixture(t, "linux")
+	shell := procs[10].browserID
+	id := procs[12].browserID
+	pass := browserPass{now: id.Started.Add(time.Hour), config: browserConfig{Scope: "jobs"}, shells: map[browserID]string{shell: "p"}}
+	path := filepath.Join(t.TempDir(), "store.db")
+	db, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { db.Close() }()
+	observe := func(want string) {
+		t.Helper()
+		roots, live := browserTrees(procs, pass.shells)
+		owners, err := db.browserOwners(t.Context(), pass, procs, live)
+		if err != nil || len(roots) != 1 {
+			t.Fatalf("roots %+v error %v", roots, err)
+		}
+		p := roots[0]
+		if row := pass.judge(p, owners[p.browserID], live[p.browserID]); row.Reason != want {
+			t.Fatalf("want %s got %+v", want, row)
+		}
+	}
+	observe("live_pane")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(procs, 11)
+	p := procs[12]
+	p.parent = 1
+	procs[12] = p
+	pass.now = pass.now.Add(time.Minute)
+	observe("owner_pane_open")
+	delete(pass.shells, shell)
+	observe("grace")
+	pass.now = pass.now.Add(browserGrace)
+	observe("owner_gone")
+}
+
+func TestBrowserProcessBirth(t *testing.T) {
+	for _, platform := range []string{"linux", "macos"} {
+		a, b := browserSnapshot(t, platform, 1), browserSnapshot(t, platform, 2)
+		for _, pid := range []int{10, 11} {
+			if a[pid].browserID == b[pid].browserID || a[pid].Started.Unix() != b[pid].Started.Unix() {
+				t.Fatalf("%s pid %d: %v %v", platform, pid, a[pid].Started, b[pid].Started)
+			}
+		}
+	}
+}
+
+func TestBrowserMissingExecutable(t *testing.T) {
+	data, err := os.ReadFile("testdata/browser_linux.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := func(path string) (string, error) {
+		if path != "/proc/10/exe" {
+			t.Fatal("unexpected path", path)
+		}
+		return "", os.ErrNotExist
+	}
+	read := func(path string) ([]byte, error) {
+		if path == "/proc/stat" {
+			return []byte("btime 1798761600\n"), nil
+		}
+		return []byte("10 (bash) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"), nil
+	}
+	if _, err := parseBrowserPS(t.Context(), string(data), 501, "linux", 0, browserSource{link: link, read: read}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("want executable read error, got %v", err)
+	}
+}
+
+func TestBrowserLinkBeforeParent(t *testing.T) {
+	root := t.TempDir()
+	tree := filepath.Join(root, "live")
+	if err := os.MkdirAll(filepath.Join(tree, "sub"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(tree, "sub"), filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	pass := browserPass{now: time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC), config: browserConfig{Scope: "jobs"}, jobs: []fleet.BrowserJob{{ID: "old", Dir: root, Ended: time.Unix(1, 0)}, {ID: "new", Worktree: tree}}}
+	p := browserSnapshot(t, "linux", 3)[12]
+	if p.profile != p.cwd+"/alias/../data" {
+		t.Fatal("relative profile lost the link before resolution")
+	}
+	p.profile = root + strings.TrimPrefix(p.profile, p.cwd)
+
+	if row := pass.judge(p, browserOwner{}, ""); row.Reason != "live_job_folder" {
+		t.Fatalf("wrong target %+v", row)
+	}
+	pass.config.Keep = []browserKeep{{Profile: tree, Lane: "example"}}
+	if row := pass.judge(p, browserOwner{}, ""); row.Reason != "named_by_lane" {
+		t.Fatalf("missed protected folder %+v", row)
+	}
+}
+
+func TestBrowserSession(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "spawn.json")
+	client := &HubClient{spawnConfigPath: path}
+	if _, err := client.browserSession(); err == nil {
+		t.Fatal("explicit missing session silently defaulted")
+	}
+	client.spawnConfigDefault = true
+	if session, err := client.browserSession(); err != nil || session != hubSpawnDefaultSession {
+		t.Fatalf("implicit default %q %v", session, err)
+	}
+	writeMode0600(t, dir, "spawn.json", "{")
+	if _, err := client.browserSession(); err == nil {
+		t.Fatal("malformed session silently defaulted")
+	}
+	client.spawnConfigPath = t14SpawnConfig(t, t.TempDir())
+	if session, err := client.browserSession(); err != nil || session != "worker" {
+		t.Fatalf("configured session %q %v", session, err)
 	}
 }
 
@@ -269,7 +476,7 @@ func TestBrowserPass(t *testing.T) {
 			pass(time.Minute)
 			check("owner_pane_open")
 			shell := procs[10]
-			shell.Started = shell.Started.Add(time.Hour)
+			shell.Started = browserSnapshot(t, "linux", 1)[10].Started
 			procs[10] = shell
 			pass(5 * time.Minute)
 			check("grace")
@@ -295,7 +502,7 @@ func TestBrowserPass(t *testing.T) {
 			}
 			delete(procs, 12)
 			delete(procs, 13)
-			p.Started = now
+			p.Started = browserSnapshot(t, "linux", 1)[11].Started
 			procs[11] = p
 			source = "write"
 			pass(5 * time.Minute)
