@@ -37,7 +37,7 @@ func jobSelection(s Spawn, source string) map[string]any {
 	selection := map[string]any{}
 	if s.Sel != nil {
 		if chosen, ok := s.Sel["chosen"].(map[string]any); ok {
-			selection["chosen"] = copySelectionFields(chosen, "why", "grade", "tier", "projected_pct", "reset_in_s", "waste_urgency", "model_id")
+			selection["chosen"] = copySelectionFields(chosen, "why", "grade", "tier", "projected_pct", "reset_in_s", "waste_urgency", "model_id", "raised_from")
 		}
 		if urgency := s.Sel["urgency_source"]; urgency != nil {
 			selection["policy"] = map[string]any{"urgency_source": urgency}

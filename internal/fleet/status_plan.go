@@ -51,6 +51,7 @@ func (a *App) PlanStatusGrades(ctx context.Context, grades []string) []StatusPla
 			grade: grade, t: StatusPlanT, role: "implementer",
 			urgency: urgencyNormal, urgencySource: "default",
 			gradeSource: "without_task", route: route,
+			automaticImplementer: true,
 		}
 		sel, err := a.selectFor(ctx, s, req)
 		if sel != nil && sel.chosen != nil {

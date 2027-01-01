@@ -1588,7 +1588,7 @@ func (a *App) placeAuto(ctx context.Context, s Spawn, brief string) (bool, map[s
 					res.note = "launch_failed"
 				}
 				s.placement.started = false
-				s.placement.execution = PlacementExecution{}
+				s.placement.execution, s.placement.selection = PlacementExecution{}, nil
 			}
 		}()
 		if a.PlacementTry != nil && !s.DryRun {
@@ -1630,6 +1630,9 @@ func (a *App) placeAuto(ctx context.Context, s Spawn, brief string) (bool, map[s
 				try.spawn.Sel = map[string]any{}
 			}
 			try.spawn.Sel["launch_fallbacks"] = fallbacks
+			if s.placement != nil {
+				s.placement.selection = try.spawn.Sel
+			}
 			if err := hkCommentTask(ctx, s.Task, fmt.Sprintf("Launch fallback: from-profile=%s rc=70 reason=harness_version to-profile=%s host=%s", try.from, try.spawn.Profile, c.name)); err != nil {
 				a.warn("launch fallback task comment failed: %v", err)
 			}

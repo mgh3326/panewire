@@ -627,7 +627,11 @@ func buildHubPlacementRecord(task hubSpawnTask, tr fleet.PlacementTrace, attempt
 	}
 	switch {
 	case o.RC == 0:
-		rec.Outcome, rec.Reason = "placed", tr.StateReason
+		raised := tr.Raised
+		if o.Profile != "" && o.Profile != tr.Profile {
+			raised = "" // the node launched another seat than the one marked
+		}
+		rec.Outcome, rec.Reason = "placed", fleet.PlacedReason(tr.StateReason, raised)
 	case !o.NodeResult:
 		// No node answer arrived — a bound attempt that starved in the
 		// queue never contacted its host, so like every other pre-claim

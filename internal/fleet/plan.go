@@ -115,6 +115,7 @@ func (a *App) planCmd(ctx context.Context, args []string) (err error) {
 	cwd, _ := os.Getwd()
 	s := Spawn{CWD: cwd, Profile: "auto", Host: "auto", Role: o.role, T: o.t, Tags: o.tags, Effort: o.effort, ExcludeHosts: o.exclude, ExcludePools: o.excludePool, AllowEscalation: o.allowEscalation, ParentFamily: o.authorFamily, Urgency: o.urgency, DryRun: true}
 	req := selReq{grade: o.grade, t: o.t, role: o.role, tags: tags, effort: o.effort, allowEscalation: o.allowEscalation, authorFamily: o.authorFamily, excludePools: excludePools, urgency: urgencyNormal, urgencySource: "default", creditAt: creditAt}
+	req.automaticImplementer = o.role == "implementer"
 	req.expected = expected
 	req.gradeSource = "without_task"
 	if flagPassed(f, "grade") {
@@ -163,6 +164,9 @@ func (a *App) planCmd(ctx context.Context, args []string) (err error) {
 		out["chosen"] = map[string]any{"host": host, "account_key": c.accountKey, "routing_role": req.route.role, "outcome_code": outcomeAdmitted, "seat": c.seatName, "model_id": c.row.ModelID, "effort": c.row.Effort, "pool": c.row.Pool, "tier": c.tierName, "grade": c.row.Grade, "waste_risk": c.risk}
 		if c.announced != nil {
 			out["chosen"].(map[string]any)["announced_reset"] = c.announced.record()
+		}
+		if c.raisedOver != nil {
+			out["chosen"].(map[string]any)["raised_from"] = c.raisedOver.record()
 		}
 	}
 	out["outcome_code"] = outcomeForError(placeErr)

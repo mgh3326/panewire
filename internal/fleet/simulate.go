@@ -446,10 +446,11 @@ func (a *App) simulate(ctx context.Context, args []string) error {
 	}
 	p := &selPlan{policy: policy, order: slices.Clone(policy.Order), at: now}
 	p.req = selReq{grade: doc.Grade, role: firstNonempty(doc.Role, "implementer"), effort: doc.Effort, allowEscalation: doc.AllowEscalation, urgency: urgencyNormal, urgencySource: "simulation"}
+	p.req.automaticImplementer = p.req.role == "implementer"
 	var pending []*selCand
 	for _, sc := range doc.Candidates {
 		row := CatalogRow{Profile: sc.Profile, Effort: sc.Effort, Grade: sc.Grade, ModelID: sc.ModelID, Pool: sc.Pool, Gate: sc.Gate, Score: sc.Score, RetiredAt: sc.RetiredAt}
-		c := &selCand{row: row, seatName: firstNonempty(sc.Seat, sc.Profile), tier: -1, policySeat: policy.isSeat(row, p.req.grade)}
+		c := &selCand{row: row, seatName: firstNonempty(sc.Seat, sc.Profile), tier: -1, policySeat: policy.isSeat(row, p.req.grade), raise: policy.raiseFor(row, p.req)}
 		p.cands = append(p.cands, c)
 		_, validGrade := gradeOrder[row.Grade]
 		free := sc.Free || policy.isFree(row)

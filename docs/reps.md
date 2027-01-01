@@ -27,10 +27,31 @@ is unchanged.
 - Local pending intents are merged in every read. `--json` prints
   `{"reps": [...], "source": ...}`. The source gets `-truncated` only for a
   full-window read that hit 5000 rows; a `--limit` that hk met is not truncated.
-- `panewire reps compare` groups by `profile@effort` with `count`, `completed`,
-  `rounds` and `blockers`.
+- `panewire reps compare` groups rows by seat; see "Comparing seats".
 - `panewire reps pending list|retry origin:N|drop origin:N` manages intents a
   failed write left in `~/.local/state/panewire/reps.json`.
+
+## Comparing seats
+
+`panewire reps compare` groups by `profile@effort`. Rows whose `table_grade` is
+higher than their `grade` (a stronger seat on lower work, for example one the
+pool policy raised: docs/config.md, "Unused raise") form their own group, keyed
+`profile@effort+above_grade`, and every group says `above_grade`. A row without
+`table_grade`, or with an unrated one, is not above its grade.
+
+Besides `--profile`, `--grade`, `--effort` and `--area`, compare filters on the
+client by `--tier Tn` and by `--repo OWNER/NAME` (case ignored). A row's
+repository is `notes.outcome.repo`, else `notes.repo`; a row naming neither is
+left out by `--repo`.
+
+| Field | Meaning | Rows it rests on |
+|---|---|---|
+| `count`, `completed`, `rounds`, `blockers` | Rows, completed rows, and the sums of rounds and blockers. | `count` |
+| `time_to_merge_s_median` | Median `time_to_merge_s`. | `time_to_merge_s_rows`: rows with a merge time. |
+| `mean_rounds` | Mean rounds. | `mean_rounds_rows`: rows with rounds above 0. |
+| `high_critical_share` | Share (0 to 1) of rows with a high or critical finding. | `high_critical_rows`: rows that record findings. |
+
+A figure with no rows is left out rather than printed as 0.
 
 ## Manual credit
 

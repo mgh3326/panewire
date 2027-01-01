@@ -1891,6 +1891,41 @@ and on `chosen` its `tier`, `grade`, `waste_risk`, `waste_group`,
 `--dry-run` prints `urgency=<v> source=<s> tiers=<a>><b>...` before the full
 record.
 
+### Unused raise
+
+When much of a weekly window is about to be lost, a stronger row of the same
+account can use it at no extra cost. `unused_raise` names that row. It is off
+unless the key is present, and the built-in order does not carry it.
+
+```json
+"unused_raise": [
+  {"pool": "claude", "grades": ["A", "A+"], "row": "opus@medium",
+   "min_unused_pct": 50, "horizon_hours": 24}
+]
+```
+
+| Point | Rule |
+|---|---|
+| Entry | All five fields are required. The policy is refused for an invalid `pool` name, an empty `grades` or an unknown grade, a `row` that is not `profile@effort` with a known effort, `min_unused_pct` outside 0–100, `horizon_hours` not above 0, or two entries for one pool and grade. |
+| Requests | An automatic (`-m auto`) choice for the `implementer` role whose task grade is in `grades`. A pinned profile or `--effort`, `--allow-escalation`, a ladder step, a work list, another routing role and `panewire resolve` are never raised. |
+| Condition, per account | The named row is at waste risk, its unused share at reset is at least `min_unused_pct`, and its reset is at most `horizon_hours` away. An unread or stale reading never raises. |
+| Effect | The named row, if it passed every other rule (catalog gate, presence, quota, caps, exclusions), moves to directly ahead of the first row of its own account in its band. No other candidate moves, so the order between accounts and pools stays. |
+| Refused at admission | The next candidate is tried as usual, and a job on it is not marked. A raised row's quota exhaustion is not applied to the account's other rows. |
+| Mark | Only when the chosen row is the named row and this rule moved it: `chosen.raised_from` holds `row` (the `profile@effort` that would have been first for the account), its `grade`, and the `unused_at_reset_pct` and `reset_hours` read. |
+| Grade | The task's grade is unchanged in its title, receipts and result row. |
+
+The mark appears in `plan --json`, `--dry-run`, `simulate` and the job's hk
+selection. The placement record of a placed job carries it as its `reason`,
+`raised from <profile@effort>: <n> % unused, reset in <h> h`, after the state
+reason when there is one (`<state reason>; raised from ...`).
+
+To turn it on, add the key to the pool-order policy file of the host that makes
+the choice (the hub, for a hub-submitted spawn); to turn it off, remove the key
+or set it to `[]`. Try an entry first with
+`panewire simulate --selection FILE --policy FILE`. A panewire without this key
+warns about it and ignores it. `panewire reps compare` sets raised seats beside
+the others (docs/reps.md, "Comparing seats").
+
 ### `panewire simulate`
 
 `panewire simulate --selection FILE [--now RFC3339] [--policy FILE]

@@ -461,6 +461,9 @@ func (sp *selPresence) admitHostFirst(ctx context.Context, s Spawn, p *selPlan, 
 	p.policyBandSeats = nil
 	bands := make([][2][]*selCand, len(ranked))
 	passByHost := make(map[*selCand]map[string]int)
+	// An unused raise depends on which rows a host holds, so each host keeps
+	// its own marks.
+	raised := make([]map[*selCand]*raisedFrom, len(ranked))
 	secondBand := false
 	for i, h := range ranked {
 		var present []*selCand
@@ -470,6 +473,12 @@ func (sp *selPresence) admitHostFirst(ctx context.Context, s Spawn, p *selPlan, 
 			}
 		}
 		orderSelCands(present)
+		raised[i] = map[*selCand]*raisedFrom{}
+		for _, c := range present {
+			if c.raisedOver != nil {
+				raised[i][c] = c.raisedOver
+			}
+		}
 		for i, c := range present {
 			if isPolicyBandSeat(present, i) {
 				if p.policyBandSeats == nil {
@@ -495,7 +504,7 @@ func (sp *selPresence) admitHostFirst(ctx context.Context, s Spawn, p *selPlan, 
 			}
 		}
 	}
-	st := &hostAdmission{refusedOn: map[*selCand]string{}, exhausted: map[string]hostTry{}, down: map[string]string{}, failedOn: map[*selCand]map[string]bool{}}
+	st := &hostAdmission{refusedOn: map[*selCand]string{}, exhausted: map[string]hostTry{}, down: map[string]string{}, failedOn: map[*selCand]map[string]bool{}, raised: raised}
 	sp.admitPass(ctx, s, p, pending, ranked, st, 1, func(i int) []*selCand { return bands[i][0] })
 	livePass := 1
 	if p.chosen == nil && secondBand {
@@ -536,6 +545,8 @@ type hostAdmission struct {
 	// Unlike refusedOn, the walk does not skip the candidate on other hosts for
 	// it; the waste_first arm reads it per host.
 	failedOn map[*selCand]map[string]bool
+	// raised holds, for each ranked host, the rows its order raised.
+	raised []map[*selCand]*raisedFrom
 }
 
 func (st *hostAdmission) markFailed(c *selCand, host string) {
@@ -596,6 +607,7 @@ func (sp *selPresence) admitPass(ctx context.Context, s Spawn, p *selPlan, pendi
 				continue
 			}
 			c.reason, c.code, c.outcome = "", "", ""
+			c.raisedOver = st.raised[i][c]
 			role := s.Role
 			if p.req.route.top() {
 				role = p.req.route.role
@@ -623,7 +635,9 @@ func (sp *selPresence) admitPass(ctx context.Context, s Spawn, p *selPlan, pendi
 				c.outcome = "dropped:" + c.reason
 			}
 			t.tries = append(t.tries, hostTry{cand: c, result: "refused", reason: c.reason, code: c.code})
-			if c.code == outcomeQuotaExhausted && c.reason != "projected_exhaust" {
+			// A raised row's refusal holds for that row alone: the row it moved
+			// ahead of is judged as it would have been without the raise.
+			if c.code == outcomeQuotaExhausted && c.reason != "projected_exhaust" && c.raisedOver == nil {
 				st.exhausted[c.accountKey] = hostTry{result: "skipped", reason: "refused_on:" + h.name + ":" + c.reason, code: c.code}
 			}
 			if hostGateFailure(err) {
@@ -632,7 +646,7 @@ func (sp *selPresence) admitPass(ctx context.Context, s Spawn, p *selPlan, pendi
 			switch {
 			case !hostGateFailure(err):
 				st.refusedOn[c] = h.name
-			case c.code == outcomeNoEligibleHost:
+			case c.code == outcomeNoEligibleHost && c.raisedOver == nil:
 				down = "host_unavailable:" + c.reason
 				st.down[h.name] = down
 			}
