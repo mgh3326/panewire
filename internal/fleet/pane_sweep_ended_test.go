@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -437,6 +438,9 @@ func TestPaneSweepFinalLossReviewEdges(t *testing.T) {
 			pane := f.job("j", role, task)
 			putEvent(t, f.a, "j", "job.lost", map[string]any{"pane_id": pane, "reason": "quota_stop", "pool": "pool-a"})
 			f.shut[pane] = true
+			f.sweeper.TaskState = func(context.Context, string) (TaskStatus, error) {
+				return TaskStatus{State: f.tasks["42"], JobID: "j"}, nil
+			}
 			tc.change(f, pane)
 			check := func(wantReap string, wantFinal bool) {
 				t.Helper()
@@ -460,6 +464,9 @@ func TestPaneSweepFinalLossReviewEdges(t *testing.T) {
 			}
 			f.endedSweep(61, time.Hour)
 			check(tc.reap, tc.final)
+			if tc.name == "hub reassigned" && len(f.ownerNotices()) != 0 {
+				t.Fatalf("reassigned job sent notices %v", f.ownerNotices())
+			}
 			if tc.final && str(f.store.record(t, "j"), "state") != "lost" {
 				t.Fatal("the shared job record was not marked lost")
 			}
@@ -825,8 +832,14 @@ func TestPaneSweepDoesNotFinalLossACommittedDone(t *testing.T) {
 				f.store.records["j"][key] = value
 			}
 
+			f.sweeper.TaskState = func(context.Context, string) (TaskStatus, error) {
+				return TaskStatus{State: "open", JobID: "j"}, nil
+			}
 			assertNoFinal := func() {
 				t.Helper()
+				if got := f.ownerNotices(); len(got) != 0 {
+					t.Fatalf("completed job sent notices %v", got)
+				}
 				events, err := f.a.events("j")
 				if err != nil {
 					t.Fatal(err)

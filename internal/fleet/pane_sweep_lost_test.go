@@ -177,21 +177,18 @@ func TestPaneSweepLostCloseRetry(t *testing.T) {
 
 func TestPaneSweepLostCloseSharedSuccessor(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		successor bool
+		name, state, endReason string
 	}{
-		{"confirmed handover then timeout", true},
-		{"unverified shared job", false},
+		{"confirmed handover then timeout", "lost", "quota_stop handed_over_to=next"},
+		{"completed at settlement", "completed", ""},
+		{"unverified shared job", "lost", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := lostCloseFixture(t)
 			// Leave only the mark and settlement reads before the notice.
 			f.sweeper.settledFailures = map[string]bool{"j": true}
 			rec := f.store.records["j"]
-			rec["state"] = "lost"
-			if tc.successor {
-				rec["end_reason"] = "quota_stop handed_over_to=next"
-			}
+			rec["state"], rec["end_reason"] = tc.state, tc.endReason
 			gets := 0
 			f.a.JobStore = revokingJobStore{JobStore: f.store, onGet: func() error {
 				gets++
@@ -205,8 +202,8 @@ func TestPaneSweepLostCloseSharedSuccessor(t *testing.T) {
 			if gets < 2 || f.reaped("j") == nil || len(f.ownerNotices()) != 0 {
 				t.Fatalf("gets %d reap %v notices %v", gets, f.reaped("j"), f.ownerNotices())
 			}
-			if tc.successor && (gets != 2 || sweepFinalLosses(t, f, "j") != 0) {
-				t.Fatalf("handover should settle the loss without another lookup: gets %d", gets)
+			if (tc.endReason != "" || tc.state == "completed") && (gets != 2 || sweepFinalLosses(t, f, "j") != 0) {
+				t.Fatalf("settled job should need no further lookup: gets %d", gets)
 			}
 		})
 	}
@@ -251,5 +248,73 @@ func TestPaneSweepLostCloseJobCheckout(t *testing.T) {
 	body := emitArg(got[0], "--text")
 	if strings.Contains(body, "worktree (kept)") || !strings.Contains(body, "last working directory: "+cwd) || !strings.Contains(body, patch) {
 		t.Fatalf("checkout notice %q", body)
+	}
+}
+
+func TestPaneSweepLostCloseNewTerminalDuringScreenRead(t *testing.T) {
+	for _, kind := range []string{"job.revoked", "job.completed"} {
+		t.Run(kind, func(t *testing.T) {
+			f := lostCloseFixture(t)
+			f.onPaneRead(func() { putEvent(t, f.a, "j", kind, nil) })
+			f.at(0)
+			f.at(61)
+			if j := mustLoadJob(t, f.a, "j"); j.Ended != kind || len(f.ownerNotices()) != 0 {
+				t.Fatalf("end %s reaped %v notices %v", j.Ended, j.Reaped, f.ownerNotices())
+			}
+		})
+	}
+}
+
+func TestPaneSweepLostCloseGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		state, node string
+		epoch, want int
+	}{
+		{"current grant", "lost", "node-a", 7, 1},
+		{"new node", "spawned", "node-b", 7, 0},
+		{"new epoch on same node", "spawned", "node-a", 8, 0},
+		{"completed after settlement", "completed", "node-a", 7, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := lostCloseFixture(t)
+			f.a.JobOwnerNode = "node-a"
+			f.sweeper.settledFailures = map[string]bool{"j": true}
+			rec := f.store.records["j"]
+			rec["state"] = "lost"
+			gets := 0
+			f.a.JobStore = revokingJobStore{JobStore: f.store, onGet: func() error {
+				gets++
+				// Change the shared record after settlement, before emit.
+				if gets == 3 {
+					rec["state"] = tc.state
+					rec["owner_node"], rec["owner_epoch"] = tc.node, tc.epoch
+				}
+				return nil
+			}}
+			j := mustLoadJob(t, f.a, "j")
+			f.sweeper.reapSweptPaneHeld(t.Context(), f.a, j, j, j.Task, paneSweepJobEnd(j, ""), jobSession{}, false, f.now)
+			if gets != 3 || f.reaped("j") == nil || len(f.ownerNotices()) != tc.want {
+				t.Fatalf("reap %v notices %v warnings %s", f.reaped("j"), f.ownerNotices(), f.warnings())
+			}
+		})
+	}
+}
+
+func TestPaneSweepLostCloseRecoveredReason(t *testing.T) {
+	f := lostCloseFixture(t)
+	j := mustLoadJob(t, f.a, "j")
+	f.shut[j.Pane] = true
+	if err := f.a.recordPaneSweepEndIntent(t.Context(), j, paneSweepJobEnd(j, "open")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.a.recordPaneSweepFinalLoss(t.Context(), j); err != nil {
+		t.Fatal(err)
+	}
+	f.restart()
+	f.endedSweep(123, time.Hour)
+	got := f.ownerNotices()
+	if len(got) != 1 || !strings.Contains(emitArg(got[0], "--text"), "quota_stop") || strings.Contains(emitArg(got[0], "--text"), paneSweepFinalLossReason) {
+		t.Fatalf("first recovered notice %v", got)
 	}
 }
