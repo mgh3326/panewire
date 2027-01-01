@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"slices"
@@ -340,7 +341,7 @@ func TestPoolHandoverReportsAWorktreeDirtiedBeforeClose(t *testing.T) {
 	if ids := spawnOperations(t, f.hub, job+"-q1"); len(ids) != 0 {
 		t.Fatalf("successor operations=%v", ids)
 	}
-	lines := ownerLines(t, f.hub, "pool-handover:")
+	lines := ownerLines(t, f.hub, "pool-handover-failed:")
 	if len(lines) != 1 || !strings.Contains(lines[0], handoverDirty) || !strings.Contains(lines[0], "panewire spawn") {
 		t.Fatalf("notice=%q", lines)
 	}
@@ -370,7 +371,7 @@ func TestPoolHandoverRefusedStopIsNotHandedOverAgain_t7362(t *testing.T) {
 	if rows := handoverRowsOf(t, f, job); len(rows) != 1 {
 		t.Fatalf("hand-over rows=%d after repeated sweeps, want the one refused row", len(rows))
 	}
-	if lines := ownerLines(t, f.hub, "pool-handover:"); len(lines) != 1 {
+	if lines := ownerLines(t, f.hub, "pool-handover-failed:"); len(lines) != 1 {
 		t.Fatalf("owner notices=%q, want exactly the refusal", lines)
 	}
 	later := exhaustion
@@ -1331,7 +1332,7 @@ func TestPoolHandoverDevinFreeLimitBlockedPane(t *testing.T) {
 	if ids := spawnOperations(t, f.hub, handover.Job); len(ids) != 0 {
 		t.Fatalf("successor submitted after refusal: %v", ids)
 	}
-	noticeID := handoverNoticeID(action)
+	noticeID := fmt.Sprintf("pool-handover-failed:%s:%d", job, action.Epoch)
 	if lines := ownerLines(t, f.hub, noticeID); len(lines) != 1 || !strings.Contains(lines[0], "pane_blocked") {
 		t.Fatalf("owner notices = %q, want one notice naming pane_blocked", lines)
 	}

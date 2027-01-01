@@ -391,7 +391,7 @@ func nodeCommandPaneCloseFields(raw json.RawMessage) bool {
 }
 
 // nodePaneCloseOpFields accepts pane.close_op's required fields plus any subset
-// of the optional handover guard and stop_seq (hk 5780).
+// of handover, stop_seq and question_carried.
 func nodePaneCloseOpFields(raw json.RawMessage) bool {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil || fields == nil {
@@ -405,7 +405,7 @@ func nodePaneCloseOpFields(raw json.RawMessage) bool {
 		delete(fields, name)
 	}
 	for key, value := range fields {
-		if (key != "handover" && key != "stop_seq") || isJSONNull(value) {
+		if (key != "handover" && key != "stop_seq" && key != "question_carried") || isJSONNull(value) {
 			return false
 		}
 	}

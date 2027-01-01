@@ -446,21 +446,27 @@ func (h *HubServer) reconcilePoolActionStep(ctx context.Context, action poolActi
 	default:
 		return errors.New("unknown close status")
 	}
-	args := action.Data.Args
+	args := *action.Data.Args
 	if args.RequestID != action.ID || args.Job != action.Job || args.Epoch != action.Epoch {
 		return errors.New("close arguments do not match ownership")
 	}
 	if action.Data.Kind == poolActionKindHandover && args.Handover == nil {
 		return errors.New("handover close guard unavailable")
 	}
+	// Keep the saved command stable across upgrades. Check the capability
+	// again under the dispatch lock in case the node reconnected meanwhile.
+	args.QuestionCarried = false
+	if ho := action.Data.Handover; action.Data.Kind == poolActionKindHandover && ho != nil && ho.QuestionHandled && args.StopSeq != nil {
+		_, args.QuestionCarried = h.nodeCapability(action.Node, hubCapabilityCloseOpQuestionCarried)
+	}
 	// Once the action is stored, I1 prevents its ownership changing. An absent
 	// in-memory job after hub restart does not prevent replay of this binding.
 	allowed := func() bool {
 		job, node := h.jobs[action.Job], h.nodes[action.Node]
-		return (job == nil || job.Node == action.Node && job.Epoch == action.Epoch) && node != nil && node.agent != nil && node.capabilities[hubCapabilityCloseOps] && (action.Data.Kind != poolActionKindHandover || node.capabilities[hubCapabilityHandoverCheck]) && (args.StopSeq == nil || node.capabilities[hubCapabilityCloseOpStopSeq])
+		return (job == nil || job.Node == action.Node && job.Epoch == action.Epoch) && node != nil && node.agent != nil && node.capabilities[hubCapabilityCloseOps] && (action.Data.Kind != poolActionKindHandover || node.capabilities[hubCapabilityHandoverCheck]) && (args.StopSeq == nil || node.capabilities[hubCapabilityCloseOpStopSeq]) && (!args.QuestionCarried || node.capabilities[hubCapabilityCloseOpQuestionCarried])
 	}
 	var result nodePaneCloseOpResult
-	if !h.nodeCallWhere(ctx, action.Node, nodeCommandPaneCloseOp, *args, hubNodeCommandWait, &result, allowed) {
+	if !h.nodeCallWhere(ctx, action.Node, nodeCommandPaneCloseOp, args, hubNodeCommandWait, &result, allowed) {
 		return errors.New("close ownership, capability or answer unavailable")
 	}
 	switch result.Outcome {
@@ -522,7 +528,7 @@ func (h *HubServer) giveUpClosingFencedHandover(ctx context.Context, action pool
 }
 
 // withdrawHandover records a hand-over's failure and its withdrawal in one
-// update, then delivers the owner's notice (once: its id is the hand-over's). The
+// update, then delivers the owner's notice (once per job epoch). The
 // row stays non-final. A crash between the two leaves a withdrawn row that
 // resumes the notice and is never offered a close or a retry, whatever a
 // reconnecting node's journal says.
@@ -560,8 +566,7 @@ func handoverFailureAdvice(reason string) string {
 }
 
 func (h *HubServer) noticeWithdrawnHandover(ctx context.Context, action poolAction) error {
-	eventID := handoverNoticeID(action)
-	owned, err := h.inbox.store.poolNoticeOwned(ctx, action.Data.Owner, eventID)
+	eventID, owned, err := h.blockedHandoverNotice(ctx, action, action.Data.Owner, handoverNoticeID(action))
 	if err != nil || owned {
 		return err
 	}

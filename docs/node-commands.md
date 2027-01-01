@@ -198,6 +198,18 @@ A failed close answers `close_failed`. Acting ops run one at a time per node.
 `attempt` and `end_reason` (see "Hub close protocol"), all required
 (`allow_unnamed` included).
 
+For a guarded hand-over with `stop_seq`, a node advertising
+`pane_close_op_question_carried_v1` accepts the optional boolean
+`question_carried`. A true value transfers responsibility for the open
+question to the successor. The hub sets `QuestionHandled` only when the
+successor brief includes the reminder to check the task comments for
+answers. Even the shortest reminder must leave 16 KiB free before the
+job folder note. A question can still be in transit after an empty lookup.
+Before each send it checks the connected node's
+capability and sets the flag on a copy of the arguments. The flag is outside
+the journal identity. A legacy action, an older hub, or an older node keeps
+the open-question guard. A replay respects any journalled refusal.
+
 `epoch` is the hub's ownership epoch for the job. The node refuses
 `epoch_mismatch` before acting if it differs from its latest assigned epoch
 (initially 1). After a node restart a new request at an epoch later than 1
@@ -1196,7 +1208,7 @@ receipt and requires HEAD to equal the branch tip on origin. The outcome is
 `branch_mismatch`, `git_failed`, `git_unread` or `not-a-job`; an `ok` result names the
 worktree root, branch and pushed commit. No worktree content is uploaded.
 The hub sends the saved branch, origin and commit with `pane.close_op`. The
-node reads the remote tip before the final pane and open-question checks,
+node reads the remote tip before the final pane and any applicable open-question checks,
 then repeats the local worktree check against that tip with a two-second
 deadline immediately before closing. A refusal and its reason are journalled,
 so status and replay retain them across restart. A writer racing the close
@@ -1223,9 +1235,10 @@ whole half once more at once, while the command's own context is still alive:
 the `prepare` half (the worktree identity reads and `ls-remote`) or the `local`
 half (the last local check, under a new two-second deadline in
 `pane.close_op`; `worktree.handover_check` has only the command's run budget).
-Before `pane.close_op` runs the `local` half again it takes the final pane and
-open-question look again, so a question asked or a pane resumed during the
-failed read still holds the close (`question_open` or `pane_changed`). A look
+Before `pane.close_op` retries the local check it checks the pane again.
+A resumed pane refuses the close (`pane_changed`). An open question also
+refuses it (`question_open`) unless the close has the `handover` guard,
+the observed `stop_seq` and `question_carried: true`. A look
 that cannot be read leaves `git_failed`, and so does one that finds the pane
 gone: a `gone` close would settle a hand-over whose worktree no read has proved.
 The `local` half does not run again when the command's context ended during

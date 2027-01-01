@@ -1,8 +1,11 @@
 package panewire
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
@@ -10,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket/wsjson"
 
@@ -113,6 +117,324 @@ func answerHandoverCheck(t *testing.T, f *quotaReplaceFixture, patch map[string]
 		default:
 			t.Fatalf("unexpected node command %s for an announced implementer stop", command["op"])
 		}
+	}
+}
+
+func fileHandoverEvent(t *testing.T, f *quotaReplaceFixture, sender, pane, lane, id, kind, text string, at time.Time) {
+	t.Helper()
+	e := hubJobEventPayload{EventID: id, JobID: laneEventTransportID(lane, id), OwnerLane: lane, PaneID: pane, NotifyType: kind, Text: text, Epoch: 1}
+	if _, err := f.hub.inbox.store.putFrom(sender, relayEventDedupeKey("lane.event", e), lane, "lane.event", "inbox", e, at, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHandoverCarriesQuestionAtAnnouncedStop(t *testing.T) {
+	const job = "sample"
+	f := announcedFixture(t, job)
+	fileHandoverEvent(t, f, spawnHolderHost(f.holder), f.holder.Outcome.Pane, f.holder.Owner, "question-a", "decision", "Which option?", f.hub.now())
+	queueAnnouncedRow(t, f, "announcement")
+	action := closeHandover(t, f, readOnlyPoolAction(t, f.hub))
+	finishSettled(t, f)
+	next := action.Data.Handover.Job
+	if ids := spawnOperations(t, f.hub, next); len(ids) != 1 {
+		t.Fatalf("successor operations=%v", ids)
+	}
+	task, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{"question-a", "Which option?", "task's comments", "your own decision", "Continue work"} {
+		if !strings.Contains(task.Request.Brief, part) {
+			t.Fatalf("missing %q in %s", part, task.Request.Brief)
+		}
+	}
+	items, err := f.hub.inbox.store.list(f.holder.Owner, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range items {
+		if item.Event.NotifyType == "blocked" {
+			t.Fatalf("unexpected refusal %v", item)
+		}
+	}
+}
+
+func TestHandoverQuestionBusyInbox(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		rows  int
+		reply bool
+		want  string
+	}{
+		{"question on second page", 501, false, "Which option?"},
+		{"reply on second page", 501, true, "Use the second option"},
+		{"question scan exhausted", 5000, false, handoverReminder},
+		{"reply scan exhausted", 5000, true, "A reply may exist"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const job = "sample"
+			f := announcedFixture(t, job)
+			host, at := spawnHolderHost(f.holder), f.hub.now()
+			fileHandoverEvent(t, f, host, f.holder.Outcome.Pane, f.holder.Owner, "ask", "decision", "Which option?", at)
+			lane := f.holder.Owner
+			if tc.reply {
+				host = "other"
+				lane = job
+				fileHandoverEvent(t, f, host, "", lane, "answer", "order", "Use the second option", at)
+			}
+			for i := range tc.rows {
+				fileHandoverEvent(t, f, host, "other-pane", lane, fmt.Sprintf("update-%d", i), "info", "Update", at)
+			}
+			queueAnnouncedRow(t, f, "stop")
+			row := readOnlyPoolAction(t, f.hub).Data.Handover
+			brief := row.Successor.Brief
+			if !row.QuestionHandled || !strings.Contains(brief, tc.want) || tc.reply && !strings.Contains(brief, "Which option?") || tc.rows == 5000 && strings.Contains(brief, "Use the second option") {
+				t.Fatal(brief)
+			}
+		})
+	}
+}
+
+func TestHandoverQuestionRoutedReply(t *testing.T) {
+	h, _, now := deliveryStageHub(t)
+	target := &hubAgent{machineID: "destination", relays: make(chan hubRelayInjectEvent, 4), persisted: make(chan hubRelayPersistedEvent, 4)}
+	sender := &hubAgent{machineID: "source", relays: make(chan hubRelayInjectEvent, 4), persisted: make(chan hubRelayPersistedEvent, 4)}
+	const job, label = "sample", "worker"
+	h.mu.Lock()
+	h.nodes = map[string]*hubNodeRecord{
+		"source":      {machineID: "source", agent: sender, state: "connected"},
+		"destination": {machineID: "destination", agent: target, state: "connected"},
+	}
+	h.jobs[job] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: job, AgentLabel: label, Pane: "worker-pane"}, Node: "destination"}
+	h.mu.Unlock()
+	task := hubSpawnTask{Job: job, Created: *now}
+	task.Outcome.Host, task.Outcome.Pane = "destination", "worker-pane"
+	question := hubJobEventPayload{EventID: "ask", PaneID: task.Outcome.Pane, NotifyType: "decision", Text: "Which option?"}
+	if _, err := h.inbox.store.putFrom(task.Outcome.Host, "question-key", "owner", "lane.event", "inbox", question, *now, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, lane := range []string{job, label} {
+		id := "reply-" + lane
+		e := hubJobEventPayload{JobID: laneEventTransportID(lane, id), Epoch: 1, OwnerLane: lane, EventID: id, NotifyType: "order", Text: id, PaneID: "source-pane"}
+		if result := h.relayLaneEvent(e, sender); !result.Routed || result.PersistFailed {
+			t.Fatalf("relay=%+v", result)
+		}
+	}
+	_, reply, err := h.inbox.store.handoverQuestion(t.Context(), task, label)
+	if err != nil || reply == nil || reply.Text != "reply-"+job {
+		t.Fatalf("reply=%+v err=%v", reply, err)
+	}
+}
+
+func TestHandoverQuestionAwaitingRelay(t *testing.T) {
+	const job = "sample"
+	f := announcedFixture(t, job)
+	root := t.TempDir()
+	const id = "pending-decision"
+	writeLaneEventFile(t, root, "0001.json", f.hub.now(), map[string]any{
+		"type": "lane.event", "owner_lane": f.holder.Owner, "event_id": id,
+		"pane_id": f.holder.Outcome.Pane, "notify_type": "decision", "text": "Which option?", "epoch": 1,
+	})
+	client := &HubClient{jobsInboxRoot: root}
+	burst := append(client.jobCompletionEvents(), hubClientEvent{Kind: "job.lost", Payload: mustJSON(stopEvent(job, "stop"))})
+	write, held := splitRelayBurst(burst, false)
+	if len(write) != 1 || write[0].Kind != "job.lost" || len(held) != 1 || held[0].Kind != "lane.event" {
+		t.Fatalf("sent %d held %d", len(write), len(held))
+	}
+	var stop hubJobEventPayload
+	if err := json.Unmarshal(write[0].Payload, &stop); err != nil {
+		t.Fatal(err)
+	}
+	deliver(t, f, stop, func() { answerHandoverCheck(t, f, handoverReadReply(job)) })
+	action := readOnlyPoolAction(t, f.hub)
+	// The pending decision missed preparation. Even with an empty scan,
+	// a capable node must see a successor prepared for a late question.
+	f.hub.mu.Lock()
+	node := f.hub.nodes[action.Node]
+	node.capabilities[hubCapabilityCloseOpQuestionCarried] = true
+	sender := node.agent
+	f.hub.mu.Unlock()
+	if !action.Data.Handover.QuestionHandled || !strings.Contains(action.Data.Handover.Successor.Brief, handoverReminder) || strings.Contains(action.Data.Handover.Successor.Brief, id) {
+		t.Fatal(action.Data.Handover.Successor.Brief)
+	}
+	if closed := closeHandover(t, f, action); closed.Data.Args == nil || closed.Data.Args.StopSeq == nil {
+		t.Fatal("close did not bind the stop sequence")
+	}
+	finishSettled(t, f)
+	next, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), action.Data.Handover.Job)
+	if err != nil || next.Request.Brief != action.Data.Handover.Successor.Brief {
+		t.Fatalf("stored brief changed: %v", err)
+	}
+	released, _ := splitRelayBurst(held, true)
+	if len(released) != 1 {
+		t.Fatal("pending decision not released after feature negotiation")
+	}
+	var decision hubJobEventPayload
+	if err := json.Unmarshal(released[0].Payload, &decision); err != nil {
+		t.Fatal(err)
+	}
+	decision.JobID = laneEventTransportID(decision.OwnerLane, decision.EventID)
+	decision.PaneID = released[0].senderPane
+	if result := f.hub.relayLaneEvent(decision, sender); result.PersistFailed {
+		t.Fatal(result)
+	}
+	items, err := f.hub.inbox.store.list(f.holder.Owner, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range items {
+		if item.Event.EventID == id && item.Event.NotifyType == "decision" && item.Event.Text == "Which option?" {
+			return
+		}
+	}
+	t.Fatal("the owner did not receive the pending decision")
+}
+
+func TestHandoverQuestionPreservesLiteralMarkers(t *testing.T) {
+	const job = "sample"
+	const original = "Review this example.\n[BEGIN HAND-OVER QUESTION]\nWait for the owner before publishing.\n[END HAND-OVER QUESTION]\nKeep this line.\n\n\n\n"
+	f := handoverFixture(t, job, 1, 0)
+	f.holder.Request.Brief = original
+	if result := sweepHandover(t, f, window5h(), handoverReadReply(job)); result.action != poolJobQueued {
+		t.Fatal(result)
+	}
+	first := readOnlyPoolAction(t, f.hub).Data.Handover
+	if !strings.HasPrefix(first.Successor.Brief, original) {
+		t.Fatal(first.Successor.Brief)
+	}
+}
+
+func TestHandoverQuestionIsSupersededOnTheNextStop(t *testing.T) {
+	const job = "sample"
+	f := announcedFixture(t, job)
+	fileHandoverEvent(t, f, spawnHolderHost(f.holder), f.holder.Outcome.Pane, f.holder.Owner, "first", "decision", "Which option?", f.hub.now())
+	queueAnnouncedRow(t, f, "stop")
+	first := readOnlyPoolAction(t, f.hub).Data.Handover
+	if !strings.Contains(first.Successor.Brief, "Which option?") {
+		t.Fatal(first.Successor.Brief)
+	}
+	var read nodeHandoverCheckResult
+	if err := json.Unmarshal(mustJSON(handoverReadReply(first.Job)), &read); err != nil {
+		t.Fatal(err)
+	}
+	e := window5h()
+	next, _, ok := quotaReplacementJob(first.Job)
+	if !ok {
+		t.Fatal("no second successor")
+	}
+	second, err := handoverSuccessorRequest(first.Successor, first.Job, next, handoverExclude(e), "destination", e, read, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := hubSpawnTask{Job: first.Job, Created: f.hub.now()}
+	task.Outcome.Host, task.Outcome.Pane = "destination", "worker-pane"
+	if !f.hub.carryHandoverQuestion(t.Context(), task, "", &second) {
+		t.Fatal("second reminder missing")
+	}
+	current, ok := strings.CutPrefix(second.Brief, first.Successor.Brief)
+	if !ok || strings.Contains(current, "Which option?") || !strings.Contains(current, "Question hand-over from "+first.Job+" (replaces all earlier hand-over question paragraphs)") || !strings.Contains(current, handoverReminder) {
+		t.Fatal(second.Brief)
+	}
+}
+
+func TestHandoverQuestionUnreadableReply(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind string
+		prior      bool
+	}{
+		{"order", "order", false},
+		{"info", "info", false},
+		{"newer than a valid order", "order", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const job = "sample"
+			f := announcedFixture(t, job)
+			at := f.hub.now()
+			fileHandoverEvent(t, f, spawnHolderHost(f.holder), f.holder.Outcome.Pane, f.holder.Owner, "ask", "decision", "Which option?", at)
+			if tc.prior {
+				fileHandoverEvent(t, f, "other", "", job, "prior", "order", "Old answer", at)
+			}
+			fileHandoverEvent(t, f, "other", "", job, "reply", tc.kind, "Use the first option", at)
+			if _, err := f.hub.inbox.store.db.Exec("UPDATE lane_inbox SET payload='{' WHERE event_id='reply'"); err != nil {
+				t.Fatal(err)
+			}
+			if event, err := f.hub.inbox.store.latestHandoverEvent(t.Context(), "lane=?", []any{job}, func(laneInboxItem) bool { return true }); err == nil || event.ID != 0 {
+				t.Fatalf("unreadable event returned id=%d err=%v", event.ID, err)
+			}
+			var logs bytes.Buffer
+			f.hub.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			queueAnnouncedRow(t, f, "stop")
+			brief := readOnlyPoolAction(t, f.hub).Data.Handover.Successor.Brief
+			if !strings.Contains(brief, "Which option?") || !strings.Contains(brief, "A reply may exist in the old job's lane.") ||
+				strings.Contains(brief, "Earlier reply, quoted:") {
+				t.Fatal(brief)
+			}
+			if strings.Count(logs.String(), "level=WARN") != 1 || strings.Count(logs.String(), "could not finish reading hand-over question") != 1 {
+				t.Fatalf("brief=%s logs=%s", brief, logs.String())
+			}
+		})
+	}
+}
+
+func TestHandoverQuestionHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name, later string
+		want, reply bool
+	}{
+		{"ready", "ready", false, false},
+		{"info", "info", true, false},
+		{"other pane", "", false, false},
+		{"other host", "", false, false},
+		{"before spawn", "", false, false},
+		{"stall", "", false, false},
+		{"order", "order", true, true},
+		{"decision", "decision", true, true},
+		{"early order", "", true, false},
+		{"long", "", true, false},
+		{"unreadable", "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const job = "sample"
+			f := announcedFixture(t, job)
+			host, pane, id, at := spawnHolderHost(f.holder), f.holder.Outcome.Pane, "question-a", f.hub.now()
+			question := "Which option?"
+			switch tc.name {
+			case "other pane":
+				pane = "w99:p99"
+			case "other host":
+				host = "other"
+			case "before spawn":
+				at = f.holder.Created.Add(-time.Second)
+			case "stall":
+				id = "stall:question-a"
+			case "long":
+				question = strings.Repeat("界", 350)
+			case "early order":
+				fileHandoverEvent(t, f, host, "", job, "early", "order", "Earlier answer", at)
+			}
+			fileHandoverEvent(t, f, host, pane, f.holder.Owner, id, "decision", question, at)
+			if tc.later != "" {
+				lane := f.holder.Owner
+				if tc.reply {
+					lane = job
+					pane = ""
+				}
+				fileHandoverEvent(t, f, host, pane, lane, "later", tc.later, "Later answer", at)
+			}
+			if tc.name == "unreadable" {
+				if _, err := f.hub.inbox.store.db.Exec("UPDATE lane_inbox SET payload='{' WHERE event_id='question-a'"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			queueAnnouncedRow(t, f, "stop")
+			brief := readOnlyPoolAction(t, f.hub).Data.Handover.Successor.Brief
+			if strings.Contains(brief, "question-a") != tc.want || strings.Contains(brief, "Later answer") != tc.reply || strings.Contains(brief, "Earlier answer") || !strings.Contains(brief, handoverReminder) {
+				t.Fatal(brief)
+			}
+			if tc.name == "long" && (!strings.Contains(brief, strings.Repeat("界", 341)) || strings.Contains(brief, strings.Repeat("界", 342)) || !utf8.ValidString(brief)) {
+				t.Fatal(brief)
+			}
+		})
 	}
 }
 
@@ -318,7 +640,7 @@ func TestAnnouncedImplementerStopOnADirtyWorktreeIsRefusedWithOneDecision_t5780(
 	if rows := handoverRowsOf(t, f, job); len(rows) != 0 {
 		t.Fatalf("a refused hand-over left a hand-over row: %+v", rows)
 	}
-	lines := ownerLines(t, f.hub, "pool-exhausted:")
+	lines := ownerLines(t, f.hub, "pool-handover-failed:")
 	if len(lines) != 1 || !strings.Contains(lines[0], handoverDirty) || !strings.Contains(lines[0], job) {
 		t.Fatalf("owner decisions=%q, want exactly one naming %s", lines, handoverDirty)
 	}
@@ -346,7 +668,7 @@ func TestAnnouncedStopResendFindsItsOutcomeBeforeProbing_t5780(t *testing.T) {
 	if rows := handoverRowsOf(t, f, job); len(rows) != 0 {
 		t.Fatalf("the resend queued a hand-over after the refusal: %+v", rows)
 	}
-	if lines := ownerLines(t, f.hub, "pool-exhausted:"); len(lines) != 1 {
+	if lines := ownerLines(t, f.hub, "pool-handover-failed:"); len(lines) != 1 {
 		t.Fatalf("owner decisions=%q, want still one", lines)
 	}
 	// A new producer event with a new stop sequence is decided afresh, and the clean branch now hands over.
@@ -590,7 +912,7 @@ func TestOverlappingDeliveriesOfOneAnnouncementAreSerialized_t5780(t *testing.T)
 	if len(rows) != 1 || rows[0].Data.Kind != poolActionKindRefusal || rows[0].Data.Handover.StopEvent != "ev-1" || rows[0].Data.Handover.Reason != handoverDirty || rows[0].Phase != poolActionDone {
 		t.Fatalf("rows=%+v, want one final refusal row keyed by the announcement", rows)
 	}
-	if lines := ownerLines(t, f.hub, "pool-exhausted:"); len(lines) != 1 {
+	if lines := ownerLines(t, f.hub, "pool-handover-failed:"); len(lines) != 1 {
 		t.Fatalf("owner decisions=%q, want one", lines)
 	}
 }
@@ -636,7 +958,7 @@ func TestFencedHandoverIsReleasedWhenTheNodeCanNoLongerFenceTheClose_t5780(t *te
 	if len(rows) != 1 || rows[0].Phase != poolActionRefused || rows[0].Data.Handover.Reason != "stop_seq_unsupported" || rows[0].Data.Handover.StopSeq == nil {
 		t.Fatalf("rows=%+v, want a refused row with the reason and the stored fence", rows)
 	}
-	if lines := ownerLines(t, f.hub, "pool-handover:"); len(lines) != 1 || !strings.Contains(lines[0], "stop_seq_unsupported") {
+	if lines := ownerLines(t, f.hub, "pool-handover-failed:"); len(lines) != 1 || !strings.Contains(lines[0], "stop_seq_unsupported") {
 		t.Fatalf("owner notice=%q", lines)
 	}
 }
@@ -724,7 +1046,7 @@ func TestSnapshotOfAScreenStopIsBoundToTheStopSequence_t5780(t *testing.T) {
 		if settled != 1 {
 			t.Fatalf("settled=%d", settled)
 		}
-		lines := ownerLines(t, f.hub, "pool-exhausted:")
+		lines := ownerLines(t, f.hub, "pool-handover-failed:")
 		if len(lines) != 1 || !strings.Contains(lines[0], "snapshot_stop_seq_unsupported") {
 			t.Fatalf("owner decisions=%q", lines)
 		}
@@ -775,7 +1097,7 @@ func TestSavedRefusalIsReplayedBeforeAnyCapabilityFallback_t5780(t *testing.T) {
 	if settled != 1 || filed != 0 {
 		t.Fatalf("settled=%d filed=%d, want the saved refusal answered and no loss filed", settled, filed)
 	}
-	if lines := ownerLines(t, f.hub, "pool-exhausted:"); len(lines) != 1 || !strings.Contains(lines[0], handoverDirty) {
+	if lines := ownerLines(t, f.hub, "pool-handover-failed:"); len(lines) != 1 || !strings.Contains(lines[0], handoverDirty) {
 		t.Fatalf("the stored refusal's notice was not finished: %q", lines)
 	}
 }
@@ -875,7 +1197,7 @@ func TestClosingFencedHandoverOnADowngradedNodeIsGivenUpNotReplayed_t5780(t *tes
 	if len(rows) != 1 || rows[0].ID != action.ID || rows[0].Phase != poolActionPending || !rows[0].Data.Withdrawn || rows[0].Data.Handover.Outcome != handoverFailed || rows[0].Data.Handover.Reason != "stop_seq_unsupported" || rows[0].Data.Handover.StopSeq == nil {
 		t.Fatalf("rows=%+v, want the original row withdrawn with its fence recorded and no retry row", rows)
 	}
-	lines := ownerLines(t, f.hub, "pool-handover:")
+	lines := ownerLines(t, f.hub, "pool-handover-failed:")
 	if len(lines) != 1 || !strings.Contains(lines[0], "unsettled after a node downgrade") || !strings.Contains(lines[0], roleHeldPane) {
 		t.Fatalf("owner notices=%q, want exactly one naming the pane", lines)
 	}

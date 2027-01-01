@@ -228,7 +228,7 @@ func TestPoolHandoverWithdrawnClosedPredecessorSettlesBeforeRefusal_T9656(t *tes
 			if role := taskRoleOf(t, h, f.holder.Request.RequestID); role != "42:implementer" {
 				t.Fatalf("predecessor role=%q, want 42:implementer", role)
 			}
-			if lines := ownerLines(t, h, "pool-handover:"); len(lines) != 1 {
+			if lines := ownerLines(t, h, "pool-handover-failed:"); len(lines) != 1 {
 				t.Fatalf("owner notices=%q, want one withdrawal notice", lines)
 			}
 			t9656AssertRoutes(t, h, routes)

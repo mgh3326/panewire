@@ -1,9 +1,12 @@
 package panewire
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mgh3326/panewire/internal/fleet"
 )
@@ -16,6 +19,95 @@ var closingStatus = poolActionReply{op: nodeCommandPaneCloseStatus, result: map[
 
 func statusOf(state string, released, settled bool) poolActionReply {
 	return poolActionReply{op: nodeCommandPaneCloseStatus, result: map[string]any{"state": state, "released": released, "settled": settled, "attempt": "00002-job.spawned.json"}}
+}
+
+func TestHandoverQuestionCarriedNegotiation(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		legacy, capable, tight bool
+	}{
+		{"old row", true, true, false},
+		{"old node", false, false, false},
+		{"new row and node", false, true, false},
+		{"one byte over", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const job = "sample"
+			f := announcedFixture(t, job)
+			if tc.tight {
+				check := handoverReadReply(job)
+				stop := window5h()
+				seq := int64(7)
+				stop.StopSeq = &seq
+				configureHandoverFixture(f, job, 1, time.Hour)
+				sizeHandoverQuestionBrief(t, f, stop, check, (16<<10)-1)
+				var logs bytes.Buffer
+				f.hub.logger = slog.New(slog.NewTextHandler(&logs, nil))
+				if got := sweepHandover(t, f, stop, check); got.action != poolJobQueued {
+					t.Fatal(got)
+				}
+				if strings.Count(logs.String(), "level=WARN") != 1 {
+					t.Fatal(logs.String())
+				}
+			} else {
+				queueAnnouncedRow(t, f, "event")
+			}
+			action := readOnlyPoolAction(t, f.hub)
+			ho := action.Data.Handover
+			wantReminder := !tc.tight
+			if ho.QuestionHandled != wantReminder || strings.Contains(ho.Successor.Brief, handoverReminder) != wantReminder {
+				t.Fatalf("handled=%t, tight=%t", ho.QuestionHandled, tc.tight)
+			}
+			if tc.legacy {
+				action.Data.Handover.QuestionHandled = false
+				if err := f.hub.inbox.store.savePoolAction(t.Context(), action, f.hub.now()); err != nil {
+					t.Fatal(err)
+				}
+				action = readOnlyPoolAction(t, f.hub)
+			}
+			f.hub.mu.Lock()
+			f.hub.nodes[action.Node].capabilities[hubCapabilityCloseOpQuestionCarried] = tc.capable
+			f.hub.mu.Unlock()
+			want := !tc.legacy && tc.capable && !tc.tight
+			result := map[string]any{"outcome": fleet.CloseOpRefused, "replayed": false, "reason": handoverQuestionOpen}
+			if want {
+				result = map[string]any{"outcome": fleet.CloseOpClosed, "replayed": false}
+			}
+			commands, err := stepRecording(t, f, action,
+				poolStatus(nodeCloseOpNone, false, false),
+				idlePane(job, "/work/project.checkout", "idle"),
+				idlePane(job, "/work/project.checkout", "idle"),
+				poolActionReply{op: nodeCommandPaneCloseOp, result: result})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var args map[string]json.RawMessage
+			if err := json.Unmarshal(commands[len(commands)-1]["args"], &args); err != nil {
+				t.Fatal(err)
+			}
+			if len(args["stop_seq"]) == 0 || len(args["handover"]) == 0 {
+				t.Fatal("missing stop guard")
+			}
+			if value, ok := args["question_carried"]; ok != want || ok && string(value) != "true" {
+				t.Fatalf("close=%s", commands[len(commands)-1]["args"])
+			}
+			stored := storedPoolAction(t, f, job)
+			if stored.Data.Args == nil || stored.Data.Args.QuestionCarried || (!want && (stored.Phase != poolActionRefused || stored.Data.Handover.Reason != handoverQuestionOpen)) {
+				t.Fatalf("stored=%+v", stored)
+			}
+			if !want {
+				return
+			}
+			// Replay the saved request against a downgraded node.
+			f.hub.mu.Lock()
+			delete(f.hub.nodes[action.Node].capabilities, hubCapabilityCloseOpQuestionCarried)
+			f.hub.mu.Unlock()
+			replay, err := stepRecording(t, f, stored, closingStatus, poolActionReply{op: nodeCommandPaneCloseOp, result: map[string]any{"outcome": fleet.CloseOpClosed, "replayed": true}})
+			if err != nil || strings.Contains(string(replay[1]["args"]), "question_carried") {
+				t.Fatalf("replay=%s err=%v", replay, err)
+			}
+		})
+	}
 }
 
 // closingOnDowngradedNode queues a fenced hand-over, lets the node begin its close,
@@ -104,7 +196,7 @@ func TestWithdrawnHandoverStaysReconciledUntilTheNodeProvesSettled_t5798(t *test
 		}
 		assertWithdrawnAndFenced(t, f, action)
 	}
-	if lines := ownerLines(t, f.hub, "pool-handover:"); len(lines) != 1 {
+	if lines := ownerLines(t, f.hub, "pool-handover-failed:"); len(lines) != 1 {
 		t.Fatalf("owner notices=%q, want exactly one", lines)
 	}
 	if ids := spawnOperations(t, f.hub, job+"-q1"); len(ids) != 0 {
@@ -188,7 +280,7 @@ func TestWithdrawnHandoverSurvivesACrashAfterItsFirstWriteAndACapableReconnect_t
 		t.Fatal(err)
 	}
 	assertWithdrawnAndFenced(t, f, action)
-	if lines := ownerLines(t, f.hub, "pool-handover:"); len(lines) != 1 {
+	if lines := ownerLines(t, f.hub, "pool-handover-failed:"); len(lines) != 1 {
 		t.Fatalf("owner notices=%q, want the one notice", lines)
 	}
 }
