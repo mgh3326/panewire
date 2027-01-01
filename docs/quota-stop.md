@@ -291,15 +291,19 @@ decides with the §Implementer rule (the job's start, the task's priority and
      filing time and quotes the latest subsequent order or decision in the
      old job's lane, including a delivery routed to its worker label when
      the original destination was the job. Each quote is limited to 1 KiB of source text.
-     Read the task comments for an answer after that time and follow it.
-     Otherwise ask again as your own `decision` before the affected step and
-     continue independent work. A failed or incomplete question scan adds a
-     reminder to read the comments. An incomplete reply scan keeps the
-     question and says a reply may exist. The hub reserves room for the
-     shortest saved-notes command and tries the reminder if the quote cannot
-     fit or fails validation. If neither fits, the node keeps its guard.
-     The next hand-over removes the previous question between the exact
-     `[BEGIN HAND-OVER QUESTION]` and `[END HAND-OVER QUESTION]` lines.
+     The hub reserves room for the shortest saved-notes command and the
+     reminder before it tries to add the quotes. If a reply scan is
+     incomplete, the quote says a reply may exist. If the quotes do not
+     fit or fail validation, the hub tries the reminder alone. If even
+     that fails, the node keeps its open-question guard.
+
+     A limit stop can arrive before a pending question on the same node.
+     Each successor reads the task comments before any step that needs a
+     decision, even if the hub found no question. Follow an answer given
+     after the question or ask again if there is none. A late question
+     still goes to its owner. The hub preserves the entire previous brief.
+     Each new question paragraph names the job it came from and supersedes
+     the earlier hand-over question paragraphs.
 
      Both forms of the continuation note name the old job folder
      `<host>:jobs/<old job>/`, which ordinary cleanup removes. When the

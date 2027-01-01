@@ -224,24 +224,93 @@ func TestHandoverQuestionRoutedReply(t *testing.T) {
 	}
 }
 
-func TestHandoverQuestionIsReplacedOnTheNextStop(t *testing.T) {
+func TestHandoverQuestionAwaitingRelay(t *testing.T) {
 	const job = "sample"
 	f := announcedFixture(t, job)
-	const instructions = "Earlier question (event user text)\nKeep these instructions.\n"
+	root := t.TempDir()
+	const id = "pending-decision"
+	writeLaneEventFile(t, root, "0001.json", f.hub.now(), map[string]any{
+		"type": "lane.event", "owner_lane": f.holder.Owner, "event_id": id,
+		"pane_id": f.holder.Outcome.Pane, "notify_type": "decision", "text": "Which option?", "epoch": 1,
+	})
+	client := &HubClient{jobsInboxRoot: root}
+	burst := append(client.jobCompletionEvents(), hubClientEvent{Kind: "job.lost", Payload: mustJSON(stopEvent(job, "stop"))})
+	write, held := splitRelayBurst(burst, false)
+	if len(write) != 1 || write[0].Kind != "job.lost" || len(held) != 1 || held[0].Kind != "lane.event" {
+		t.Fatalf("sent %d held %d", len(write), len(held))
+	}
+	var stop hubJobEventPayload
+	if err := json.Unmarshal(write[0].Payload, &stop); err != nil {
+		t.Fatal(err)
+	}
+	deliver(t, f, stop, func() { answerHandoverCheck(t, f, handoverReadReply(job)) })
+	action := readOnlyPoolAction(t, f.hub)
+	// The pending decision missed preparation. Even with an empty scan,
+	// a capable node must see a successor prepared for a late question.
+	f.hub.mu.Lock()
+	node := f.hub.nodes[action.Node]
+	node.capabilities[hubCapabilityCloseOpQuestionCarried] = true
+	sender := node.agent
+	f.hub.mu.Unlock()
+	if !action.Data.Handover.QuestionHandled || !strings.Contains(action.Data.Handover.Successor.Brief, handoverReminder) || strings.Contains(action.Data.Handover.Successor.Brief, id) {
+		t.Fatal(action.Data.Handover.Successor.Brief)
+	}
+	if closed := closeHandover(t, f, action); closed.Data.Args == nil || closed.Data.Args.StopSeq == nil {
+		t.Fatal("close did not bind the stop sequence")
+	}
+	finishSettled(t, f)
+	next, err := f.hub.inbox.store.latestSpawnForJob(t.Context(), action.Data.Handover.Job)
+	if err != nil || next.Request.Brief != action.Data.Handover.Successor.Brief {
+		t.Fatalf("stored brief changed: %v", err)
+	}
+	released, _ := splitRelayBurst(held, true)
+	if len(released) != 1 {
+		t.Fatal("pending decision not released after feature negotiation")
+	}
+	var decision hubJobEventPayload
+	if err := json.Unmarshal(released[0].Payload, &decision); err != nil {
+		t.Fatal(err)
+	}
+	decision.JobID = laneEventTransportID(decision.OwnerLane, decision.EventID)
+	decision.PaneID = released[0].senderPane
+	if result := f.hub.relayLaneEvent(decision, sender); result.PersistFailed {
+		t.Fatal(result)
+	}
+	items, err := f.hub.inbox.store.list(f.holder.Owner, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range items {
+		if item.Event.EventID == id && item.Event.NotifyType == "decision" && item.Event.Text == "Which option?" {
+			return
+		}
+	}
+	t.Fatal("the owner did not receive the pending decision")
+}
+
+func TestHandoverQuestionPreservesLiteralMarkers(t *testing.T) {
+	const job = "sample"
+	const original = "Review this example.\n[BEGIN HAND-OVER QUESTION]\nWait for the owner before publishing.\n[END HAND-OVER QUESTION]\nKeep this line.\n\n\n\n"
+	f := handoverFixture(t, job, 1, 0)
+	f.holder.Request.Brief = original
+	if result := sweepHandover(t, f, window5h(), handoverReadReply(job)); result.action != poolJobQueued {
+		t.Fatal(result)
+	}
+	first := readOnlyPoolAction(t, f.hub).Data.Handover
+	if !strings.HasPrefix(first.Successor.Brief, original) {
+		t.Fatal(first.Successor.Brief)
+	}
+}
+
+func TestHandoverQuestionIsSupersededOnTheNextStop(t *testing.T) {
+	const job = "sample"
+	f := announcedFixture(t, job)
 	fileHandoverEvent(t, f, spawnHolderHost(f.holder), f.holder.Outcome.Pane, f.holder.Owner, "first", "decision", "Which option?", f.hub.now())
 	queueAnnouncedRow(t, f, "stop")
 	first := readOnlyPoolAction(t, f.hub).Data.Handover
 	if !strings.Contains(first.Successor.Brief, "Which option?") {
 		t.Fatal(first.Successor.Brief)
 	}
-	for _, marker := range []string{handoverQuestionStart, handoverQuestionEnd, " " + handoverQuestionStart} {
-		text := instructions + "\n" + marker + "\nKeep this line.\n"
-		if priorHandoverBrief(text) != text {
-			t.Fatal("unpaired marker removed user text")
-		}
-	}
-	const original = instructions + "\n" + handoverQuestionStart + "\nUser text without a matching end.\n"
-	first.Successor.Brief = original + first.Successor.Brief
 	var read nodeHandoverCheckResult
 	if err := json.Unmarshal(mustJSON(handoverReadReply(first.Job)), &read); err != nil {
 		t.Fatal(err)
@@ -255,7 +324,13 @@ func TestHandoverQuestionIsReplacedOnTheNextStop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(second.Brief, "Which option?") || strings.Contains(second.Brief, "your own decision") || !strings.HasPrefix(second.Brief, original) || !strings.Contains(second.Brief, "old job folder") {
+	task := hubSpawnTask{Job: first.Job, Created: f.hub.now()}
+	task.Outcome.Host, task.Outcome.Pane = "destination", "worker-pane"
+	if !f.hub.carryHandoverQuestion(t.Context(), task, "", &second, nil) {
+		t.Fatal("second reminder missing")
+	}
+	current, ok := strings.CutPrefix(second.Brief, first.Successor.Brief)
+	if !ok || strings.Contains(current, "Which option?") || !strings.Contains(current, "Question hand-over from "+first.Job+" (replaces all earlier hand-over question paragraphs)") || !strings.Contains(current, handoverReminder) {
 		t.Fatal(second.Brief)
 	}
 }
@@ -312,7 +387,7 @@ func TestHandoverQuestionHistory(t *testing.T) {
 			}
 			queueAnnouncedRow(t, f, "stop")
 			brief := readOnlyPoolAction(t, f.hub).Data.Handover.Successor.Brief
-			if strings.Contains(brief, "question-a") != tc.want || strings.Contains(brief, "Later answer") != tc.reply || strings.Contains(brief, "Earlier answer") || strings.Contains(brief, "may have an unanswered question") != (tc.name == "unreadable") {
+			if strings.Contains(brief, "question-a") != tc.want || strings.Contains(brief, "Later answer") != tc.reply || strings.Contains(brief, "Earlier answer") || !strings.Contains(brief, handoverReminder) {
 				t.Fatal(brief)
 			}
 			if tc.name == "long" && (!strings.Contains(brief, strings.Repeat("界", 341)) || strings.Contains(brief, strings.Repeat("界", 342)) || !utf8.ValidString(brief)) {

@@ -879,20 +879,14 @@ func (s *laneInboxStore) latestHandoverEvent(ctx context.Context, where string, 
 	return laneInboxItem{}, errors.New("hand-over inbox scan reached its row limit")
 }
 
-const (
-	handoverQuestionStart = "[BEGIN HAND-OVER QUESTION]"
-	handoverQuestionEnd   = "[END HAND-OVER QUESTION]"
-	handoverReminder      = "The old job may have an unanswered question, so read the task's comments."
-)
+const handoverReminder = "The old job may have asked a question not shown here. Read the task's comments before a step that needs a decision. Follow the answer or ask again if there is none."
 
-// carryHandoverQuestion returns true when the successor has instructions or
-// a complete scan established that the pane has no question to hand over.
+// A stop can reach the hub before the node's pending pane events. Only a
+// successor that received the reminder can take over the node's guard.
 func (h *HubServer) carryHandoverQuestion(ctx context.Context, task hubSpawnTask, label string, request *fleet.Submission, notes *nodeJobNotesResult) bool {
 	item, reply, err := h.inbox.store.handoverQuestion(ctx, task, label)
 	if err != nil {
 		h.logger.Warn("could not finish reading hand-over question", "job", task.Job, "error", err)
-	} else if item.Event.EventID == "" {
-		return true
 	}
 	// Reserve the shortest saved-notes retrieval command first.
 	room := hubSpawnMaxBriefBytes - len(request.Brief)
@@ -900,7 +894,7 @@ func (h *HubServer) carryHandoverQuestion(ctx context.Context, task hubSpawnTask
 		room -= len(savedHandoverNotesCommand(notes.Key)) + 2
 	}
 	add := func(text string) bool {
-		paragraph := "\n" + handoverQuestionStart + "\n" + text + "\n" + handoverQuestionEnd + "\n"
+		paragraph := fmt.Sprintf("\nQuestion hand-over from %s (replaces all earlier hand-over question paragraphs). %s%s\n", task.Job, text, handoverReminder)
 		if len(paragraph) > room {
 			return false
 		}
@@ -919,15 +913,16 @@ func (h *HubServer) carryHandoverQuestion(ctx context.Context, task hubSpawnTask
 		} else if err != nil {
 			paragraph += " A reply may exist in the old job's lane."
 		}
-		paragraph += " Read the task's comments for an answer given after that time. If there is one, follow it. Otherwise ask the same question again as your own decision event before the step it concerns. Continue work that does not depend on the answer."
+		paragraph += " For this question, use an answer given after that time. Otherwise ask it again as your own decision event before the step it concerns. Continue work that does not depend on the answer. "
 		if add(paragraph) {
 			return true
 		}
-		if err == nil {
-			h.logger.Warn("hand-over question did not fit or validate in successor brief", "job", task.Job)
-		}
 	}
-	return add(handoverReminder)
+	handled := add("")
+	if err == nil && (item.Event.EventID != "" || !handled) {
+		h.logger.Warn("hand-over question did not fit or validate in successor brief", "job", task.Job, "reminder_included", handled)
+	}
+	return handled
 }
 
 // prepareHandover reads the old worktree's branch and start point through
@@ -1135,27 +1130,6 @@ func hkRecordTaskID(record map[string]any) string {
 	return ""
 }
 
-// Only remove a complete generated block with exact marker lines.
-func priorHandoverBrief(brief string) string {
-	// A quote is a single line because the event id and texts use %q.
-	// Do not pair a stray marker in the original instructions with a later
-	// generated end marker.
-	start := "\n" + handoverQuestionStart + "\n"
-	i := strings.LastIndex(brief, start)
-	if i < 0 {
-		return brief
-	}
-	line, rest, ok := strings.Cut(brief[i+len(start):], "\n")
-	if !ok || line == "" {
-		return brief
-	}
-	after, paired := strings.CutPrefix(rest, handoverQuestionEnd+"\n")
-	if !paired {
-		return brief
-	}
-	return brief[:i] + after
-}
-
 // handoverSuccessorRequest is the stored successor: the quota replacement's
 // submission (same role, owner and brief, job <old>-q<n>, the spent pool
 // excluded) as a spec checkout of the branch at its last pushed commit — or,
@@ -1203,7 +1177,7 @@ func handoverSuccessorRequest(old fleet.Submission, oldJob, newJob, exclude, hos
 		checkout.Fetch = snapshot.Ref
 	}
 	next.Repository = fleet.Repository{Name: old.Repository.Name, Origin: checkout.Origin, Worktree: dir, Checkout: checkout}
-	next.Brief = strings.TrimRight(priorHandoverBrief(old.Brief), "\n") + handoverNote(oldJob, exhaustion, read, snapshot, host, hubSpawnArg(next.Args, "--report-relative"))
+	next.Brief = old.Brief + handoverNote(oldJob, exhaustion, read, snapshot, host, hubSpawnArg(next.Args, "--report-relative"))
 	return next, nil
 }
 

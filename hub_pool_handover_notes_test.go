@@ -150,7 +150,7 @@ func TestPoolHandoverQuestionBriefBudget(t *testing.T) {
 
 func TestPoolHandoverJobNotesBriefBudget(t *testing.T) {
 	const job = "sample"
-	for _, space := range []int{1024, 512, 220, 0} {
+	for _, space := range []int{1024, 512, 220, 1, 0} {
 		t.Run(fmt.Sprintf("space-%d", space), func(t *testing.T) {
 			f := handoverSnapshotFixture(t, job, 1, 3*time.Hour)
 			host := spawnHolderHost(f.holder)
@@ -181,15 +181,16 @@ func TestPoolHandoverJobNotesBriefBudget(t *testing.T) {
 			if _, err := fleet.ValidateSubmission(request); err != nil {
 				t.Fatal(err)
 			}
-			prefix := strings.TrimRight(f.holder.Request.Brief, "\n")
+			prefix := f.holder.Request.Brief
 			if !strings.HasPrefix(request.Brief, prefix) {
 				t.Fatal("original instructions changed")
 			}
-			if space == 0 {
+			if space <= 1 {
+				// An empty inbox can also mean that a decision is still in transit.
 				if readOnlyPoolAction(t, f.hub).Data.Handover.QuestionHandled {
 					t.Fatal("no room for a reminder")
 				}
-				if len(request.Brief) != hubSpawnMaxBriefBytes {
+				if len(request.Brief) != hubSpawnMaxBriefBytes-space {
 					t.Fatal("lost original continuation")
 				}
 				return

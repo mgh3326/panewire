@@ -201,9 +201,10 @@ A failed close answers `close_failed`. Acting ops run one at a time per node.
 For a guarded hand-over with `stop_seq`, a node advertising
 `pane_close_op_question_carried_v1` accepts the optional boolean
 `question_carried`. A true value transfers responsibility for the open
-question to the successor. The hub records `QuestionHandled` with the
-prepared submission when the lookup found no question or the brief includes
-the question or a reminder. Before each send it checks the connected node's
+question to the successor. The hub sets `QuestionHandled` only when the
+successor brief includes the reminder to check the task comments for
+answers. A question can still be in transit when a lookup returns no rows.
+Before each send it checks the connected node's
 capability and sets the flag on a copy of the arguments. The flag is outside
 the journal identity. A legacy action, an older hub, or an older node keeps
 the open-question guard. A replay respects any journalled refusal.
