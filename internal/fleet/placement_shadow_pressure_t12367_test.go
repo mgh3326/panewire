@@ -66,7 +66,7 @@ func TestPlacementShadowPressureArm_T12367(t *testing.T) {
 	}
 
 	floor := pressureTestHost("floor", ptrF(0), "macos")
-	floor.memExcluded, floor.fit, floor.fitNoMem = true, "excluded", ""
+	floor.memExcluded, floor.memOnly, floor.fit, floor.fitNoMem = true, true, "excluded", ""
 	usable := true
 	floor.view.Extra.Usable = &usable
 	got = pressureRanked([]selHost{floor}, pol)
@@ -77,7 +77,7 @@ func TestPlacementShadowPressureArm_T12367(t *testing.T) {
 	if got = pressureRanked([]selHost{floor}, pol); len(got) != 0 {
 		t.Fatalf("unknown level restored memory-floor host: %+v", got)
 	}
-	floor.memExcluded, floor.fit, floor.fitNoMem = false, "other-refusal", ""
+	floor.memExcluded, floor.memOnly, floor.fit, floor.fitNoMem = false, false, "other-refusal", ""
 	floor.view.Extra.Pressure = ptrF(0)
 	if got = pressureRanked([]selHost{floor}, pol); len(got) != 0 {
 		t.Fatalf("pressure arm lifted a non-memory refusal: %+v", got)

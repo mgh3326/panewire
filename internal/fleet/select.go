@@ -896,13 +896,16 @@ type selHost struct {
 	// The fields below are read only by the shadow comparison
 	// (placement_shadow.go); no live decision uses them. view is the hub's
 	// reading of this host (nil when it sent none), local5 the local load5 per
-	// core, guard the local max_load_ratio, memExcluded marks a host dropped
-	// only by the hub's memory admission floor, and fitNoMem is what fit would
-	// be without that exclusion.
+	// core, guard the local max_load_ratio, memExcluded marks a remote host
+	// dropped only by the hub's memory admission floor (the live selection
+	// reads it too), memOnly marks a host, local or remote, whose hub refusal
+	// is memory pressure alone (the pressure arm reads it), and fitNoMem is
+	// what fit would be without that refusal.
 	view        *HostView
 	local5      *float64
 	guard       *float64
 	memExcluded bool
+	memOnly     bool
 	fitNoMem    string
 	// slotFull marks a host the hub reported slot-full and hubHosts left out of
 	// the host list, so it has no view.
@@ -1031,8 +1034,12 @@ func (a *App) newSelPresence(ctx context.Context, s Spawn, req selReq) *selPrese
 			}
 			return ""
 		}
+		// A local host has no hub exclusion to set memExcluded, so its memory-only
+		// refusal is read from the hub's reason; a host cut by config or a flag
+		// is not judged on memory alone.
+		h.memOnly = h.memExcluded || local && !h.excluded && h.view != nil && onlyMemoryNotAccepting(h.view.Reason)
 		h.fit = fit(h.excluded)
-		if h.memExcluded {
+		if h.memOnly {
 			h.fitNoMem = fit(false)
 		}
 		sp.hosts = append(sp.hosts, h)
