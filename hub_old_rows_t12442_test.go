@@ -100,6 +100,22 @@ func oldRowsHash(ids ...string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// oldRowsSQLite is a store for the cases no dialect changes. It stays off
+// laneInboxBackends: CI requires every test that reaches it to run on each
+// database.
+func oldRowsSQLite(t *testing.T) *laneInboxStore {
+	t.Helper()
+	s, err := openLaneInboxStoreTimed(t, freshLaneInboxFile(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.close() })
+	if err := errors.Join(s.ensureSpawnTasks(), s.ensureConsults()); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
 func TestOldRowsOperationsKeptPerReason_t12442(t *testing.T) {
 	for _, backend := range laneInboxBackends() {
 		t.Run(backend.name, func(t *testing.T) {
@@ -303,7 +319,7 @@ func TestOldRowsPages_t12442(t *testing.T) {
 func TestOldRowsFailedPageWritesNothingAndWarnsOnce_t12442(t *testing.T) {
 	for _, set := range []string{"operations", "snapshots"} {
 		t.Run(set, func(t *testing.T) {
-			s := retentionStore(t, laneInboxBackends()[0])
+			s := oldRowsSQLite(t)
 			oldRowsSeedPages(t, s)
 			k := newOldRowsHK(t, s)
 			k.h.oldRows.pageSize, k.h.oldRows.pageTimeout = 2, 2*time.Second
@@ -334,7 +350,7 @@ func TestOldRowsFailedPageWritesNothingAndWarnsOnce_t12442(t *testing.T) {
 }
 
 func TestOldRowsDocumentNamesNothingAndRewrites_t12442(t *testing.T) {
-	s := retentionStore(t, laneInboxBackends()[0])
+	s := oldRowsSQLite(t)
 	oldRowsSeedPages(t, s)
 	k := newOldRowsHK(t, s)
 	first := k.write(t)
@@ -363,7 +379,7 @@ func TestOldRowsDocumentNamesNothingAndRewrites_t12442(t *testing.T) {
 }
 
 func TestOldRowsHKReadFailureWritesNothing_t12442(t *testing.T) {
-	s := retentionStore(t, laneInboxBackends()[0])
+	s := oldRowsSQLite(t)
 	k := newOldRowsHK(t, s)
 	k.h.oldRows.docRead = func(context.Context, string) (string, bool, error) { return "", false, errors.New("hk is down") }
 	k.h.stepOldRows(t.Context())
