@@ -1,6 +1,6 @@
 package panewire
 
-// Contract: docs/hub-postgres.md, "Scan cost" (hk 5302, phase 0 of hk 4898;
+// Contract: docs/hub-store.md, "Scan cost" (hk 5302, phase 0 of hk 4898;
 // design hk:doc design/2026-11-18/pw-4898-hub-store-mysql §3).
 //
 // The hub's polling loops used to read their store on every tick: the spawn

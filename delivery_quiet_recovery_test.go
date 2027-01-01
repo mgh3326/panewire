@@ -471,7 +471,7 @@ func TestQuietKillSwitchBypassesStore(t *testing.T) {
 	if inbox, err := newHubInbox("off", t.TempDir(), ""); err != nil || inbox != nil {
 		t.Fatal(inbox, err)
 	}
-	if inbox, err := newHubInbox("off", "", "postgres://pwsecretuser:pwsecretpass@127.0.0.1:1/db?connect_timeout=2"); err != nil || inbox != nil {
+	if inbox, err := newHubInbox("off", "", "mysql://pwsecretuser:pwsecretpass@127.0.0.1:1/db"); err != nil || inbox != nil {
 		t.Fatal(inbox, err)
 	}
 }

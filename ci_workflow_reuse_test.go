@@ -199,15 +199,15 @@ func ciPushContext(result, tests, db string) ciExprContext {
 }
 
 // TestCIWorkflowReuseJobConditions evaluates the conditions of the reuse job
-// and of the four jobs its answer can skip, for every kind of run.
+// and of the three jobs its answer can skip, for every kind of run.
 func TestCIWorkflowReuseJobConditions(t *testing.T) {
 	jobs := readCIReuseJobs(t)
-	type want struct{ reuse, post, postgres, mysql bool }
+	type want struct{ reuse, post, mysql bool }
 	check := func(name string, context ciExprContext, want want) {
 		t.Helper()
 		for job, runs := range map[string]bool{
 			"reuse": want.reuse, "post-test": want.post, "post-shard": want.post,
-			"postgres": want.postgres, "mysql": want.mysql,
+			"mysql": want.mysql,
 		} {
 			if got := ciJobStarts(t, jobs[job], context); got != runs {
 				t.Errorf("%s: %s starts=%t, want %t", name, job, got, runs)
@@ -219,13 +219,13 @@ func TestCIWorkflowReuseJobConditions(t *testing.T) {
 		for _, db := range []bool{false, true} {
 			name := "push tests=" + strconv.FormatBool(tests) + " db=" + strconv.FormatBool(db)
 			check(name, ciPushContext("success", strconv.FormatBool(tests), strconv.FormatBool(db)),
-				want{reuse: true, post: !tests, postgres: !db, mysql: !db})
+				want{reuse: true, post: !tests, mysql: !db})
 		}
 	}
 	for _, result := range []string{"skipped", "failure", "cancelled"} {
-		check("push, reuse "+result, ciPushContext(result, "true", "true"), want{true, true, true, true})
+		check("push, reuse "+result, ciPushContext(result, "true", "true"), want{true, true, true})
 	}
-	check("push, reuse answered nothing", ciPushContext("success", "", ""), want{true, true, true, true})
+	check("push, reuse answered nothing", ciPushContext("success", "", ""), want{true, true, true})
 
 	for _, store := range []string{"true", "false", ""} {
 		runs := store != "false"
@@ -237,7 +237,7 @@ func TestCIWorkflowReuseJobConditions(t *testing.T) {
 			"needs.store_paths.result":        "success",
 			"needs.store_paths.outputs.store": store,
 			"needs.reuse.result":              "skipped",
-		}, want{postgres: runs, mysql: runs})
+		}, want{mysql: runs})
 	}
 
 	// A dispatch reaches ci.yml through ci-any-ref's workflow_call, and a
@@ -247,21 +247,20 @@ func TestCIWorkflowReuseJobConditions(t *testing.T) {
 		{"workflow_dispatch", "ci-any-ref.yml"},
 		{"push", "another-caller.yml"},
 	} {
-		for _, suite := range []string{"all", "test", "postgres", "mysql"} {
+		for _, suite := range []string{"all", "test", "mysql"} {
 			context := ciPushContext("skipped", "", "")
 			context["github.event_name"] = caller.event
 			context["github.workflow_ref"] = ciReuseRepository + "/.github/workflows/" + caller.file + "@refs/heads/main"
 			context["inputs.suite"] = suite
 			check(caller.event+" call, suite "+suite, context, want{
-				post:     suite == "all" || suite == "test",
-				postgres: suite == "all" || suite == "postgres",
-				mysql:    suite == "all" || suite == "mysql",
+				post:  suite == "all" || suite == "test",
+				mysql: suite == "all" || suite == "mysql",
 			})
 		}
 	}
 	branch := ciPushContext("skipped", "", "")
 	branch["github.ref"] = "refs/heads/other"
-	check("push to another branch", branch, want{post: true, postgres: true, mysql: true})
+	check("push to another branch", branch, want{post: true, mysql: true})
 }
 
 // TestCIWorkflowReuseGateJobStarts evaluates the condition of ci-ok itself:
@@ -285,7 +284,6 @@ func TestCIWorkflowReuseGateJobStarts(t *testing.T) {
 		{name: "test cancelled", results: map[string]string{"test": "cancelled"}},
 		{name: "post-test cancelled", results: map[string]string{"post-test": "cancelled"}},
 		{name: "post-shard cancelled", results: map[string]string{"post-shard": "cancelled"}},
-		{name: "postgres cancelled", results: map[string]string{"postgres": "cancelled"}},
 		{name: "mysql cancelled", results: map[string]string{"mysql": "cancelled"}},
 		{name: "auto-tag-test cancelled", results: map[string]string{"auto-tag-test": "cancelled"}},
 	} {
@@ -335,11 +333,11 @@ func TestCIWorkflowReuseRecordsStoreAgainstMainOnly(t *testing.T) {
 func TestCIWorkflowReuseGateResults(t *testing.T) {
 	gate := readCIReuseJobs(t)["ci-ok"].Steps[0]
 	results := []string{"skipped", "success", "failure"}
-	run := func(context ciExprContext, post, shard, postgres, mysql string) (bool, string) {
+	run := func(context ciExprContext, post, shard, mysql string) (bool, string) {
 		t.Helper()
 		cmd := exec.Command("bash", "-e", "-c", gate.Run)
 		cmd.Env = append(os.Environ(), "EVENT=push", "SUITE=all", "AUTO_TAG_RESULT=success", "TEST_RESULT=skipped",
-			"POST_TEST_RESULT="+post, "POST_SHARD_RESULT="+shard, "POSTGRES_RESULT="+postgres, "MYSQL_RESULT="+mysql)
+			"POST_TEST_RESULT="+post, "POST_SHARD_RESULT="+shard, "MYSQL_RESULT="+mysql)
 		for _, name := range []string{"REUSE_TESTS", "REUSE_DB"} {
 			cmd.Env = append(cmd.Env, name+"="+strconv.FormatBool(evalCIExpr(t, gate.Env[name], context) == true))
 		}
@@ -357,14 +355,12 @@ func TestCIWorkflowReuseGateResults(t *testing.T) {
 			context := ciPushContext("success", strconv.FormatBool(tests), strconv.FormatBool(db))
 			for _, post := range results {
 				for _, shard := range results {
-					for _, postgres := range results {
-						for _, mysql := range results {
-							ok, out := run(context, post, shard, postgres, mysql)
-							want := post == wanted(tests) && shard == wanted(tests) && postgres == wanted(db) && mysql == wanted(db)
-							if ok != want {
-								t.Errorf("tests=%t db=%t post=%s shard=%s postgres=%s mysql=%s: ok=%t, want %t: %s",
-									tests, db, post, shard, postgres, mysql, ok, want, out)
-							}
+					for _, mysql := range results {
+						ok, out := run(context, post, shard, mysql)
+						want := post == wanted(tests) && shard == wanted(tests) && mysql == wanted(db)
+						if ok != want {
+							t.Errorf("tests=%t db=%t post=%s shard=%s mysql=%s: ok=%t, want %t: %s",
+								tests, db, post, shard, mysql, ok, want, out)
 						}
 					}
 				}
@@ -374,10 +370,10 @@ func TestCIWorkflowReuseGateResults(t *testing.T) {
 	// A reuse job that did not succeed skipped nothing, whatever it set.
 	for _, result := range []string{"skipped", "failure", "cancelled"} {
 		context := ciPushContext(result, "true", "true")
-		if ok, out := run(context, "success", "success", "success", "success"); !ok {
+		if ok, out := run(context, "success", "success", "success"); !ok {
 			t.Errorf("reuse %s, everything ran: %s", result, out)
 		}
-		if ok, out := run(context, "skipped", "skipped", "skipped", "skipped"); ok {
+		if ok, out := run(context, "skipped", "skipped", "skipped"); ok {
 			t.Errorf("reuse %s, everything skipped, must fail: %s", result, out)
 		}
 	}

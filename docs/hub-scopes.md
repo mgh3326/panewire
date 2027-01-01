@@ -48,7 +48,7 @@ lane with `{"all":true}`, including items intended for other agents.
 | `state.read` | `GET /v1/state` ([fleet-state.md](fleet-state.md)) |
 | `consult` | `POST /v1/consults` and `GET /v1/consults/{id}` ([consult-on-request.md](consult-on-request.md)); a node credential needs no scope for these routes |
 
-The hub's ticker issues `pane.sweep` (see [pane-sweep.md](pane-sweep.md#hub-ordered-sweep)) the same way: the endpoint refuses it for every caller, so no scope grants it.
+The hub's ticker issues `pane.sweep` (see [pane-sweep.md](pane-sweep.md#timing)) the same way: the endpoint refuses it for every caller, so no scope grants it.
 
 Every other route keeps the authentication it had: operator-only, node-only
 for the websocket and a node's own lanes, CF Access where the UI and chat

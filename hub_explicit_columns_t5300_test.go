@@ -1,7 +1,6 @@
 package panewire
 
 import (
-	"context"
 	"maps"
 	"testing"
 	"time"
@@ -109,40 +108,6 @@ func TestSpawnReplacedFromBackfillsOnStartSQLite(t *testing.T) {
 	}
 }
 
-// hk 5300 (postgres 0031): the same backfill, run by the migration on a
-// database that recorded the file before its rows were set. CI only.
-func TestLaneInboxStorePostgresUpgradeBackfillsReplacedFrom_t5300(t *testing.T) {
-	config, _ := hubPostgresTestSchema(t)
-	first, err := openLaneInboxStorePostgresConfig(context.Background(), config.Copy())
-	if err != nil {
-		t.Fatal(err)
-	}
-	claimSpawnForTest(t, first, "301", "mwr-3-q1", "")
-	// Roll the schema back to what the hub before 0031 left: the column is
-	// NULL and the migration is not recorded.
-	for _, statement := range []string{
-		`UPDATE spawn_operations SET replaced_from=NULL`,
-		`DELETE FROM panewire_schema_migrations WHERE version='0031_explicit_columns'`,
-	} {
-		if _, err := first.db.Exec(statement); err != nil {
-			t.Fatal(err)
-		}
-	}
-	_ = first.close()
-	second, err := openLaneInboxStorePostgresConfig(context.Background(), config.Copy())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer second.close()
-	got, err := second.quotaSuccessorSpawns(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 1 || got[0].Job != "mwr-3-q1" || got[0].ReplacedFrom != "mwr-3" {
-		t.Fatalf("after the 0031 backfill: %+v, want mwr-3-q1 replacing mwr-3", got)
-	}
-}
-
 // The consult active set is the old OR query's rows, in the same created
 // order, on a fixture with every state, including answered rows both notified
 // and not.
@@ -225,8 +190,7 @@ func oldActiveConsultIDs(t *testing.T, s *laneInboxStore) []string {
 
 // hk 5300: a rollback to a binary that predates the column writes "-q<n>" rows
 // with replaced_from NULL. The next start marks them on either backend, not
-// only the SQLite one; Postgres runs it on each start, not only in migration
-// 0031.
+// only the SQLite one.
 func TestSpawnReplacedFromBackfillsOnEveryStart(t *testing.T) {
 	forEachLaneInboxBackend(t, func(t *testing.T, open func() *laneInboxStore) {
 		first := open()

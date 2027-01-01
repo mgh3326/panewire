@@ -446,8 +446,7 @@ drop, a rate-limit skip, a non-2xx, a network error, a timeout or shutdown leave
 the need untold, and the next sighting tries again. Hub shutdown stops the
 worker, cancels its request and joins it before the store closes. With no Sentry
 DSN nothing is told, and the next report tries again. The told state is kept in
-the hub store (table `one_time_action_notices`: Postgres migrations 0026, 0034
-and 0042; MySQL migrations 0019, 0027 and 0038) and read back at start, so a hub
+the hub store (table `one_time_action_notices`: MySQL migrations 0019, 0027 and 0038) and read back at start, so a hub
 restart does not tell a standing need again. The latest login-need sighting is
 stored too, so a delayed report computed before that sighting cannot clear the
 need after restart. While a need stands, the hub also holds one

@@ -211,7 +211,7 @@ passes still notify jobs that were placed after it fired.
 **Command Code is scoped to the account (hk 5138).** That pool holds several
 accounts per host and fleet-wide, so its rejection marks only the job's
 recorded `account_key`, never the pool. The mark is stored in the hub database
-(both the SQLite and Postgres schemas), served to selection in the fleet
+(both the SQLite and MySQL schemas), served to selection in the fleet
 snapshot, and skipped there with reason `credit_exhausted account=<key>` — the
 path a 7d-exhausted account takes, leaving the pool's other accounts placeable.
 It lifts at the first quota reading of that account observed after the mark

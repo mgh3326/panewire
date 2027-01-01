@@ -14,7 +14,7 @@ import (
 // it, so reproduce the case by starting the run with an unreachable
 // placeholder:
 //
-//	PANEWIRE_HUB_DATABASE_URL=postgres://127.0.0.1:1/unreachable go test -run TestHubCLIIgnoresInheritedDatabaseURL_t6486 .
+//	PANEWIRE_HUB_DATABASE_URL=mysql://127.0.0.1:1/unreachable go test -run TestHubCLIIgnoresInheritedDatabaseURL_t6486 .
 //
 // Without the clear, the hub tries that URL and fails here.
 func TestHubCLIIgnoresInheritedDatabaseURL_t6486(t *testing.T) {

@@ -33,8 +33,7 @@ func ValidID(value string) bool {
 // A READY inbox item lists the completions merged into it
 // (merged_completions): the hub's dedupe key of each, its NUL separators
 // written as newlines. No field of a completion may hold either, so two keys
-// stay two entries, and the item's JSON never holds a \u0000, which
-// PostgreSQL's JSON operators refuse.
+// stay two entries, and the item's JSON never holds a \u0000.
 
 // MergedCompletionKey is one entry of that list for a completion's dedupe key.
 func MergedCompletionKey(dedupeKey string) string {

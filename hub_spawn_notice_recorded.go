@@ -6,7 +6,7 @@ package panewire
 // telemetry_recorded=0 says a spawn notice may still owe an error event or a
 // warning, and retention keeps its operation while one does. A succeeded
 // outcome owes neither, so its notice is written 1. Rows written before that
-// are marked once: on Postgres and MySQL by the migration file whose name ends
+// are marked once: on MySQL by the migration file whose name ends
 // succeededNoticeMigration, on SQLite by backfillSucceededSpawnNotices.
 
 import (

@@ -1,11 +1,11 @@
 package panewire
 
 // hk 6935 (round 4 review of #935): a node's drop is one UPDATE, and it must
-// assign each column once. Postgres rejects a column assigned twice in one SET
-// list, and a job_ended or maybe-typed drop did so on this branch. The first
+// assign each column once. A job_ended or maybe-typed drop assigned a column
+// twice on this branch. The first
 // test checks the statement text for every fault, so it runs on any build; the
-// second runs the same drops through each store backend, Postgres and MySQL
-// included when CI sets their URLs.
+// second runs the same drops through each store backend, MySQL included
+// when CI sets its URL.
 
 import (
 	"regexp"

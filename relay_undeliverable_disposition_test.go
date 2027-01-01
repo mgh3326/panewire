@@ -224,7 +224,6 @@ func TestUndeliverableRecoveryUsesLogicalKeyAcrossStoredDialects(t *testing.T) {
 		dialect sqlDialect
 		owner   string
 	}{
-		{name: "postgres", dialect: postgresDialect{}, owner: "lane-dead"},
 		{name: "mysql oversized", dialect: mysqlDialect{}, owner: strings.Repeat("o", mysqlEventKeyMax)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -335,7 +334,7 @@ func (r *dispositionFlagRows) Next(dest []driver.Value) error {
 func TestUndeliverableDispositionBindsIntegerFlags(t *testing.T) {
 	capture := &dispositionFlagCapture{}
 	db := sql.OpenDB(dispositionFlagConnector{capture: capture})
-	store := newLaneInboxStore(db, postgresDialect{})
+	store := newLaneInboxStore(db, mysqlDialect{})
 	t.Cleanup(func() { _ = store.close() })
 	changed, err := store.declareUndeliverable(relayEventDedupeKey("lane.event", dispositionEvent("integer-flags")), "job-ended", time.Now().Add(-time.Minute), "pane_absent", "lane-sender", "lane-owner", 0, false, time.Now())
 	if err != nil || !changed {

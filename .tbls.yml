@@ -2,7 +2,7 @@ name: panewire_hub
 desc: |
   Built with MySQL ${MYSQL_VERSION:-8.4} in CI (production is MySQL 26.10.0-cloud, CI is 8.4).
 
-  The hub's MySQL store: 41 tables in eight domains (viewpoints). Each table's comment says why it exists, its role, the store functions that read and write it (file.go:function), and its retention rule as the code has it. MySQL has no foreign keys here (hk 6128); the relations below name each join, lookup or sweep the code walks. Store-to-store copy (hub_store_copy.go) is a migration path and is not listed per table.
+  The hub's MySQL store: 41 tables in eight domains (viewpoints). Each table's comment says why it exists, its role, the store functions that read and write it (file.go:function), and its retention rule as the code has it. MySQL has no foreign keys here (hk 6128); the relations below name each join, lookup or sweep the code walks.
 
   Roles (one per table):
   - source of record: the row a fact is read from
@@ -277,7 +277,7 @@ comments:
       Why: binds a worker lane to the job its route named when a lane.event arrived, so a row retired after its route is gone still names its job (hk 6924). One row per change of the lane's job, keyed by the receipt time (hk 6994).
       Role: lookup.
       Read: relay_stale_notice_store.go:staleReplayJobAt, bindStaleReplayLane (the binding in force at the receipt); relay_stale_notice.go:staleReplayJobOf.
-      Write: relay_stale_notice_store.go:bindStaleReplayLane (INSERT IGNORE), from relay.go:relayLaneEventContext through noteStaleReplayLane once the row is persisted; migrateStaleReplayBindingKey rebuilds the table for the (worker_lane, first_ms) key on SQLite open only — Postgres and MySQL take the same key change in hub_postgres_migrations/0045 and hub_mysql_migrations/0042.
+      Write: relay_stale_notice_store.go:bindStaleReplayLane (INSERT IGNORE), from relay.go:relayLaneEventContext through noteStaleReplayLane once the row is persisted; migrateStaleReplayBindingKey rebuilds the table for the (worker_lane, first_ms) key on SQLite open only — MySQL takes the same key change in hub_mysql_migrations/0042.
       Retention: none: one row per change of a lane's job.
       Relations: none by design. relay_id is the handoffkeep relay row id.
   - table: drain_wake_lanes
@@ -411,7 +411,7 @@ comments:
       Retention: none deleted. endSupersedeLandings marks old armed or pending rows done. spawnOperationsRetirable holds an operation while its landing is not done.
   - table: supersede_lane_cause
     tableComment: |
-      Why: the row lock of one (lane, cause) supersede. Postgres takes an advisory lock for the life of the transaction; MySQL has no such form (GET_LOCK outlives the transaction), so the lock is an upsert on a row keyed by the SHA-256 of the pair (migration 0025).
+      Why: the row lock of one (lane, cause) supersede. MySQL has no advisory lock that lasts as long as a transaction (GET_LOCK outlives the transaction), so the lock is an upsert on a row keyed by the SHA-256 of the pair (migration 0025).
       Role: lock/fence/cursor.
       Read: none; the row is locked, never read.
       Write: hub_mysql.go:lockLaneCause (INSERT ... ON DUPLICATE KEY UPDATE inside the transaction).
@@ -460,7 +460,7 @@ comments:
     tableComment: |
       Why: the ledger of applied migration files for the MySQL hub store, so each file runs once. It also records the one-time Go backfill of spawn_operations' drain columns.
       Role: ledger.
-      Read: hub_mysql.go:migrateHubMySQLConn (COUNT by version); hub_spawn_drain.go:spawnBoundBackfillRecorded; hub_store_copy_backfill.go:storeCopySourceRecords.
+      Read: hub_mysql.go:migrateHubMySQLConn (COUNT by version); hub_spawn_drain.go:spawnBoundBackfillRecorded.
       Write: hub_mysql.go:migrateHubMySQLConn (INSERT version); hub_spawn_drain.go:backfillSpawnBoundMachines (INSERT its version); the table is created by hubMySQLLedger.
       Retention: none.
       Relations: none by design. It describes the schema, not the data; nothing references it.

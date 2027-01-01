@@ -21,11 +21,11 @@ func TestCIStartDBPullAndHealth(t *testing.T) {
 		wantRun    string
 		wantOutput string
 	}{
-		{name: "hub succeeds", pulls: "ok", healthy: true, wantPulls: 1, wantRun: "postgres:17", wantOutput: "Docker Hub"},
-		{name: "mirror succeeds", pulls: "fail,ok", healthy: true, wantPulls: 2, wantRun: "public.ecr.aws/docker/library/postgres:17", wantOutput: "AWS public mirror"},
-		{name: "second round hub succeeds", pulls: "fail,fail,ok", healthy: true, wantPulls: 3, wantRun: "postgres:17", wantOutput: "Docker Hub"},
-		{name: "all pulls fail", pulls: "fail,fail,fail,fail,fail,fail", wantErr: true, wantPulls: 6, wantOutput: "postgres:17"},
-		{name: "health timeout logs container", pulls: "ok", wantErr: true, wantPulls: 1, wantRun: "postgres:17", wantOutput: "last container logs:\ncontainer log tail"},
+		{name: "hub succeeds", pulls: "ok", healthy: true, wantPulls: 1, wantRun: "mysql:8.4", wantOutput: "Docker Hub"},
+		{name: "mirror succeeds", pulls: "fail,ok", healthy: true, wantPulls: 2, wantRun: "public.ecr.aws/docker/library/mysql:8.4", wantOutput: "AWS public mirror"},
+		{name: "second round hub succeeds", pulls: "fail,fail,ok", healthy: true, wantPulls: 3, wantRun: "mysql:8.4", wantOutput: "Docker Hub"},
+		{name: "all pulls fail", pulls: "fail,fail,fail,fail,fail,fail", wantErr: true, wantPulls: 6, wantOutput: "mysql:8.4"},
+		{name: "health timeout logs container", pulls: "ok", wantErr: true, wantPulls: 1, wantRun: "mysql:8.4", wantOutput: "last container logs:\ncontainer log tail"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -47,7 +47,7 @@ case "$1" in
     ;;
   run) exit 0 ;;
   inspect) [ "$FAKE_HEALTHY" = yes ] && echo healthy || echo starting ;;
-  exec) echo "PostgreSQL 17.0" ;;
+  exec) echo "8.4.0" ;;
   logs) echo "container log tail" ;;
 esac
 `)
@@ -62,7 +62,7 @@ esac
 				"FAKE_HEALTHY="+map[bool]string{true: "yes", false: "no"}[tc.healthy],
 				"CI_DB_SLEEP="+filepath.Join(dir, "fake-sleep"),
 			)
-			cmd := exec.Command("scripts/ci-start-db.sh", "postgres")
+			cmd := exec.Command("scripts/ci-start-db.sh", "mysql")
 			cmd.Env = env
 			out, err := cmd.CombinedOutput()
 			if (err != nil) != tc.wantErr {
@@ -106,7 +106,7 @@ esac
 				t.Errorf("run command %q does not use %q", runLine, tc.wantRun)
 			}
 			if !tc.wantErr || tc.wantRun != "" {
-				if len(lines) == 0 || lines[0] != "rm -f panewire-ci-postgres" {
+				if len(lines) == 0 || lines[0] != "rm -f panewire-ci-mysql" {
 					t.Errorf("did not remove leftover container first: %s", calls)
 				}
 			}
@@ -121,7 +121,7 @@ func TestCIStartDBUsage(t *testing.T) {
 	}{
 		{name: "no arguments"},
 		{name: "unknown", args: []string{"unknown"}},
-		{name: "too many valid", args: []string{"postgres", "mysql"}},
+		{name: "too many valid", args: []string{"mysql", "mysql"}},
 		{name: "valid then unknown", args: []string{"mysql", "unknown"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -159,10 +159,7 @@ func TestCIWorkflowsStartAndRemoveDatabases(t *testing.T) {
 		path, job, database, url string
 		workflowRevision         bool
 	}{
-		{".github/workflows/ci.yml", "postgres", "postgres", "postgres://postgres@localhost:55432/panewire?sslmode=disable", true},
-		{".github/workflows/ci.yml", "mysql", "postgres", "postgres://postgres@localhost:55432/panewire?sslmode=disable", true},
 		{".github/workflows/ci.yml", "mysql", "mysql", "mysql://root@127.0.0.1:53306/panewire", true},
-		{".github/workflows/deploy.yml", "postgres", "postgres", "postgres://postgres@localhost:55432/panewire?sslmode=disable", true},
 		{".github/workflows/schema-doc.yml", "schema-doc", "mysql", "mysql://root@127.0.0.1:53306/panewire", false},
 	}
 	for _, check := range checks {
@@ -221,10 +218,7 @@ func TestCIWorkflowsStartAndRemoveDatabases(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse database URL: %v", err)
 			}
-			wantPort := parsedURL.Port() + ":5432"
-			if check.database == "mysql" {
-				wantPort = parsedURL.Hostname() + ":" + parsedURL.Port() + ":3306"
-			}
+			wantPort := parsedURL.Hostname() + ":" + parsedURL.Port() + ":3306"
 			if gotPort := runCIDBLauncherAndReadPort(t, check.database); gotPort != wantPort {
 				t.Errorf("launcher publishes %q for %s, URL %q requires %q", gotPort, check.database, check.url, wantPort)
 			}

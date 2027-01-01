@@ -93,8 +93,7 @@ func TestLaneInboxQuarantinedClaimStaysUnclaimed_hk7117(t *testing.T) {
 
 // A store opened from before hk 7117 holds quarantined unsent batches. Opening
 // it again makes them terminal, and leaves sent batches and quarantine rows as
-// they were. SQLite only: the Postgres and MySQL twins are migrations 0047 and
-// 0044, checked below.
+// they were. SQLite only: the MySQL twin is migration 0044, checked below.
 func TestLaneInboxOpenMakesExistingQuarantinedBatchesTerminal_hk7117(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "inbox.sqlite3")
 	s, err := openLaneInboxStore(path)
@@ -122,16 +121,9 @@ func TestLaneInboxOpenMakesExistingQuarantinedBatchesTerminal_hk7117(t *testing.
 	}
 }
 
-// Both migration files carry the same data change and parse as one guarded
-// statement, so a run on Postgres or MySQL does what the SQLite open does.
+// The MySQL file carries the same data change and parses as one guarded
+// statement, so a run on MySQL does what the SQLite open does.
 func TestLaneInboxQuarantineTerminalMigrationsExist_hk7117(t *testing.T) {
-	pg, err := hubPostgresMigrations.ReadFile("hub_postgres_migrations/0047_lane_inbox_quarantine_terminal.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(pg), "SET sent=2 WHERE sent=0 AND id IN (SELECT batch_id FROM lane_inbox_batch_quarantine)") {
-		t.Errorf("postgres 0047 does not mark quarantined unsent batches terminal:\n%s", pg)
-	}
 	body, err := hubMySQLMigrations.ReadFile("hub_mysql_migrations/0044_lane_inbox_quarantine_terminal.sql")
 	if err != nil {
 		t.Fatal(err)

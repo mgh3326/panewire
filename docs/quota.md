@@ -441,8 +441,8 @@ two hosts). panewire now resolves launches from the live catalog and
   and one day, pacelever's defaults and panewire's own. When a cached catalog
   refuses a request, the lookup reads handoffkeep once more before it
   refuses, so a new row is found by the next lookup; that read replaces the
-  cache the selection also reads (see [Shadow and native
-  launch](#shadow-and-native-launch)). Without a usable catalog there are no
+  cache the selection also reads (see [Native launch
+  lookup](#native-launch-lookup)). Without a usable catalog there are no
   launch rows; panewire supplies no bundled catalog rows.
 - **The model-family policy** (`policy/model-families`) for family identity by
   quota pool and the family ladder metadata. It is a best-effort family

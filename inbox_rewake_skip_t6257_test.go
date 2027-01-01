@@ -412,9 +412,7 @@ var laneInboxWriteSQL = regexp.MustCompile("(UPDATE|DELETE FROM|INSERT INTO|INSE
 // Every function that writes lane_inbox is either one that calls
 // noteInboxChanged or one named here as touching neither a row's presence nor
 // a column the unread predicate reads. A new writer fails this test until it
-// bumps the signal or is listed with its reason. The dynamic copy writes of
-// `hub store-copy` (hub_store_copy.go) build their SQL from table names; they
-// run with the hub stopped (docs/hub-mysql.md#cutover-and-rollback).
+// bumps the signal or is listed with its reason.
 func TestInboxChangeSignalEveryLaneInboxWriterBumps(t *testing.T) {
 	bumps := []string{"putFrom", "read", "ack", "fileUnread", "prune", "mergeCompletion", "declareUndeliverable", "markUndeliverableWork"}
 	exempt := map[string]string{

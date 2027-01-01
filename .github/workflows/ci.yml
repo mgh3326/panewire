@@ -3,8 +3,8 @@ name: CI
 # What a green main run proves. The tree of the pushed commit passed the tests,
 # in this run or in the pull request run that the reuse job found: a push to
 # main does not run post-test and post-shard again for a tree that a pull
-# request run already passed, and does not run postgres and mysql either when
-# that change did not touch the inbox store or what the database jobs run on
+# request run already passed, and does not run mysql either when
+# that change did not touch the inbox store or what the database job runs on
 # (the pull request run then ran no database test of that tree) and the run of the previous main head is green.
 # docs/releasing.md holds the rule.
 
@@ -20,7 +20,7 @@ on:
         default: ''
         type: string
       suite:
-        description: Which suites to run (all, test, postgres, mysql)
+        description: Which suites to run (all, test, mysql)
         required: false
         default: all
         type: string
@@ -99,7 +99,7 @@ jobs:
     # not a red verdict, so this job is then skipped, as ci-ok is (hk 2924).
     # Any failure still runs it, and it fails.
     if: ${{ always() && github.event_name == 'pull_request' && (contains(needs.*.result, 'failure') || !contains(needs.*.result, 'cancelled')) }}
-    needs: [vet, shard, postgres, mysql]
+    needs: [vet, shard, mysql]
     strategy:
       fail-fast: false
       matrix:
@@ -110,14 +110,11 @@ jobs:
         env:
           VET_RESULT: ${{ needs.vet.result }}
           SHARD_RESULT: ${{ needs.shard.result }}
-          POSTGRES_RESULT: ${{ needs.postgres.result }}
           MYSQL_RESULT: ${{ needs.mysql.result }}
         run: |
           [ "$VET_RESULT" = success ] || { echo "vet job did not succeed: $VET_RESULT"; exit 1; }
           [ "$SHARD_RESULT" = success ] || { echo "a test shard did not succeed: $SHARD_RESULT"; exit 1; }
-          # postgres runs only when the PR touches the inbox store.
-          case "$POSTGRES_RESULT" in success|skipped) ;; *) echo "postgres job did not succeed: $POSTGRES_RESULT"; exit 1 ;; esac
-          # mysql runs on the same pull requests as postgres.
+          # mysql runs only when the PR touches the inbox store.
           case "$MYSQL_RESULT" in success|skipped) ;; *) echo "mysql job did not succeed: $MYSQL_RESULT"; exit 1 ;; esac
 
   reuse:
@@ -210,9 +207,8 @@ jobs:
 
   store-paths:
     # Pull request only: does this change touch the hub inbox store, or what
-    # the database jobs run on? The
-    # production hub keeps its inbox in Postgres (and moves to MySQL, hk 4898),
-    # so such a PR also runs the postgres and mysql jobs below before merge
+    # the database job runs on? The production hub keeps its inbox in MySQL
+    # (hk 4898), so such a PR also runs the mysql job below before merge
     # (operator decision 2026-11-06); every other PR stays light.
     # scripts/ci-store-paths.sh holds the rule.
     if: ${{ github.event_name == 'pull_request' }}
@@ -228,7 +224,7 @@ jobs:
       - id: paths
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        # A check that fails says nothing about the change, so both jobs run.
+        # A check that fails says nothing about the change, so the job runs.
         run: |
           store=true
           if answer=$(scripts/ci-store-paths.sh "$BASE_SHA") && [ "$answer" = false ]; then
@@ -236,85 +232,13 @@ jobs:
           fi
           echo "store=$store" >> "$GITHUB_OUTPUT"
 
-  postgres:
-    # The hub inbox's Postgres backend (docs/hub-postgres.md). Service
-    # containers exist only on Linux runners, and hosts never run a database
-    # for tests, so this is the only place the Postgres half of the store
-    # contract runs. Trust auth keeps a password out of this public file; the
-    # service is published on 55432, not the default port.
-    # Post-merge and dispatch runs, and a pull request whose store-paths
-    # job found an inbox-store change. A main push whose reuse job answered
-    # db=true skips it.
-    needs: [store-paths, reuse]
-    if: ${{ !cancelled() && ((github.event_name != 'pull_request' && contains(fromJSON('["all","postgres"]'), inputs.suite || 'all') && !(needs.reuse.result == 'success' && needs.reuse.outputs.db == 'true')) || (github.event_name == 'pull_request' && needs.store-paths.outputs.store != 'false')) }}
-    runs-on: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PANEWIRE_POST_LINUX_RUNNER) || 'ubuntu-latest' }}
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          ref: ${{ inputs.ref }}
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: .ci-launcher
-          sparse-checkout: scripts/ci-start-db.sh
-          sparse-checkout-cone-mode: false
-      - name: Start Postgres
-        run: .ci-launcher/scripts/ci-start-db.sh postgres
-      - uses: ./.github/actions/setup-go-cached
-      - name: store contract and must-ack on Postgres
-        if: ${{ github.event_name == 'pull_request' }}
-        env:
-          PANEWIRE_TEST_HUB_DATABASE_URL: postgres://postgres@localhost:55432/panewire?sslmode=disable
-        shell: bash
-        # A skip here would mean the Postgres half silently did not run;
-        # scripts/ci-db-results.sh says which skips are expected. Two race runs
-        # can pass go test's default 10m on a slow runner, hence -timeout.
-        run: |
-          set -o pipefail
-          pattern=$(scripts/ci-db-tests.sh postgres race)
-          scripts/ci-db-tests.sh names race > "$RUNNER_TEMP/backend-tests.txt"
-          status=0
-          go test -race -count=2 -timeout 20m -v -run "$pattern" . 2>&1 | tee "$RUNNER_TEMP/postgres-test.log" || status=$?
-          scripts/ci-db-results.sh postgres "$RUNNER_TEMP/postgres-test.log" "$RUNNER_TEMP/backend-tests.txt"
-          exit "$status"
-      # Main stage (r2 §1): the full Postgres integration test, without -race,
-      # for every store test: a job that runs is never narrowed by changed paths.
-      - name: store contract on Postgres (main stage, no race)
-        if: ${{ github.event_name != 'pull_request' }}
-        env:
-          PANEWIRE_TEST_HUB_DATABASE_URL: postgres://postgres@localhost:55432/panewire?sslmode=disable
-        shell: bash
-        run: |
-          set -o pipefail
-          pattern=$(scripts/ci-db-tests.sh postgres)
-          scripts/ci-db-tests.sh names > "$RUNNER_TEMP/backend-tests.txt"
-          status=0
-          go test -count=1 -v -run "$pattern" . 2>&1 | tee "$RUNNER_TEMP/postgres-store.log" || status=$?
-          scripts/ci-db-results.sh postgres "$RUNNER_TEMP/postgres-store.log" "$RUNNER_TEMP/backend-tests.txt"
-          exit "$status"
-      - name: migration and startup check on Postgres (main stage)
-        if: ${{ github.event_name != 'pull_request' }}
-        env:
-          PANEWIRE_TEST_HUB_DATABASE_URL: postgres://postgres@localhost:55432/panewire?sslmode=disable
-        shell: bash
-        run: |
-          set -o pipefail
-          go test -count=1 -v -run 'HubServerOpensPostgresInbox|HubDatabaseURL' . 2>&1 | tee "$RUNNER_TEMP/postgres-migrate.log"
-          if grep -- '--- SKIP' "$RUNNER_TEMP/postgres-migrate.log" | grep -qiv mysql; then
-            echo "a Postgres test skipped"; exit 1
-          fi
-      - name: Remove Postgres
-        if: always()
-        run: docker rm -f panewire-ci-postgres || true
-
   mysql:
     # The hub inbox's MySQL backend (docs/hub-mysql.md, hk 4898 phase 1b): the
-    # same store contract suite as the postgres job above, run against a MySQL
-    # 8.4 service container, so the three dialects are held to one suite. Like
-    # Postgres it needs a Linux runner's service container, and hosts never run
-    # a database for tests. The root account has no password (the service is
-    # bound to the runner's loopback, 127.0.0.1:53306) and the URL is loopback, so it
+    # store contract suite against a MySQL 8.4 service container. Service
+    # containers exist only on Linux runners, and hosts never run a database
+    # for tests, so this is the only place the MySQL half of the store contract
+    # runs. The root account has no password (the service is bound to the
+    # runner's loopback, 127.0.0.1:53306) and the URL is loopback, so it
     # carries no CA; a hub's URL always does (hubMySQLConfig).
     # Post-merge and dispatch runs, and a pull request whose store-paths job
     # found an inbox-store change. A main push whose reuse job answered
@@ -333,25 +257,11 @@ jobs:
           path: .ci-launcher
           sparse-checkout: scripts/ci-start-db.sh
           sparse-checkout-cone-mode: false
-      - name: Start Postgres
-        run: .ci-launcher/scripts/ci-start-db.sh postgres
       - name: Start MySQL
         run: .ci-launcher/scripts/ci-start-db.sh mysql
       - uses: ./.github/actions/setup-go-cached
-      - name: store copy round trips
+      - name: obligation store contract on MySQL
         env:
-          PANEWIRE_TEST_HUB_DATABASE_URL: postgres://postgres@localhost:55432/panewire?sslmode=disable
-          PANEWIRE_TEST_HUB_MYSQL_URL: mysql://root@127.0.0.1:53306/panewire
-        shell: bash
-        run: |
-          set -o pipefail
-          go test -count=1 -v -run '^TestHubStoreCopy(RoundTrips|MySQLFreshStats|FromOlderSourceWithoutDeliveryTables_t6486|HighWaterSkipsMissingOlderSourceTables_t6507|FromOlderSourceWithoutNoticeColumns_t6821|KeepsBackfilledNoticeMarks_t6326|RefusesUnbackfilledSource_t6326)$|^TestObligationStoreContractCopyCarriesMarking$' . 2>&1 | tee "$RUNNER_TEMP/store-copy.log"
-          if grep -q -- '--- SKIP' "$RUNNER_TEMP/store-copy.log"; then
-            echo "store copy integration skipped"; exit 1
-          fi
-      - name: obligation store contract on Postgres and MySQL
-        env:
-          PANEWIRE_TEST_HUB_DATABASE_URL: postgres://postgres@localhost:55432/panewire?sslmode=disable
           PANEWIRE_TEST_HUB_MYSQL_URL: mysql://root@127.0.0.1:53306/panewire
         shell: bash
         # Both backends must run here: a skip would leave a dialect untested.
@@ -361,10 +271,6 @@ jobs:
           if grep -q -- '--- SKIP' "$RUNNER_TEMP/obligation-contract.log"; then
             echo "an obligation store contract test skipped"; exit 1
           fi
-      - name: copied-back key mutation probe
-        env:
-          PANEWIRE_TEST_HUB_DATABASE_URL: postgres://postgres@localhost:55432/panewire?sslmode=disable
-        run: scripts/ci-store-copy-key-mutant.sh
       - name: store contract and must-ack on MySQL
         if: ${{ github.event_name == 'pull_request' }}
         env:
@@ -399,16 +305,13 @@ jobs:
       - name: Remove MySQL
         if: always()
         run: docker rm -f panewire-ci-mysql || true
-      - name: Remove Postgres
-        if: always()
-        run: docker rm -f panewire-ci-postgres || true
 
   ci-ok:
     # Aggregate gate check: PR CI reports a check run named ci-ok. On
     # dispatches, a partial suite must not mint an exact 'ci-ok' check run.
     name: ${{ (inputs.suite || 'all') == 'all' && 'ci-ok' || format('ci-ok ({0})', inputs.suite) }}
     runs-on: ubuntu-latest
-    needs: [test, post-test, post-shard, postgres, mysql, auto-tag-test, store-paths, reuse]
+    needs: [test, post-test, post-shard, mysql, auto-tag-test, store-paths, reuse]
     # A needed job that was only cancelled (a hosted runner not acquired) is
     # not a red verdict: ci-ok is then skipped, which mergewake reads as
     # unknown and holds on, instead of failing and reading as Red. Any
@@ -417,7 +320,7 @@ jobs:
     # reuse and store-paths only choose which jobs run, and the jobs run when
     # either is cancelled, so their cancellation alone does not skip the gate
     # while the run itself goes on.
-    if: ${{ always() && (contains(needs.*.result, 'failure') || !contains(needs.*.result, 'cancelled') || (!cancelled() && needs.test.result != 'cancelled' && needs.post-test.result != 'cancelled' && needs.post-shard.result != 'cancelled' && needs.postgres.result != 'cancelled' && needs.mysql.result != 'cancelled' && needs.auto-tag-test.result != 'cancelled')) }}
+    if: ${{ always() && (contains(needs.*.result, 'failure') || !contains(needs.*.result, 'cancelled') || (!cancelled() && needs.test.result != 'cancelled' && needs.post-test.result != 'cancelled' && needs.post-shard.result != 'cancelled' && needs.mysql.result != 'cancelled' && needs.auto-tag-test.result != 'cancelled')) }}
     outputs:
       ok: ${{ steps.gate.outputs.ok }}
     steps:
@@ -429,7 +332,6 @@ jobs:
           POST_TEST_RESULT: ${{ needs.post-test.result }}
           POST_SHARD_RESULT: ${{ needs.post-shard.result }}
           EVENT: ${{ github.event_name }}
-          POSTGRES_RESULT: ${{ needs.postgres.result }}
           MYSQL_RESULT: ${{ needs.mysql.result }}
           SUITE: ${{ inputs.suite || 'all' }}
           REUSE_TESTS: ${{ needs.reuse.result == 'success' && needs.reuse.outputs.tests == 'true' }}
@@ -449,29 +351,25 @@ jobs:
             fi
           }
           case "$SUITE" in
-            all|test|postgres|mysql) ;;
+            all|test|mysql) ;;
             *) echo "unknown suite: $SUITE"; exit 1 ;;
           esac
           case "$SUITE" in all|test) test=yes ;; *) test=no ;; esac
-          case "$SUITE" in all|postgres) postgres=yes ;; *) postgres=no ;; esac
           case "$SUITE" in all|mysql) mysql=yes ;; *) mysql=no ;; esac
           if [ "$EVENT" = pull_request ]; then
             require yes test "$TEST_RESULT"
             require no post-test "$POST_TEST_RESULT"
             require no post-shard "$POST_SHARD_RESULT"
-            # A PR runs postgres and mysql only for an inbox-store change.
-            case "$POSTGRES_RESULT" in success|skipped) ;; *) echo "postgres job did not succeed: $POSTGRES_RESULT"; exit 1 ;; esac
+            # A PR runs mysql only for an inbox-store change.
             case "$MYSQL_RESULT" in success|skipped) ;; *) echo "mysql job did not succeed: $MYSQL_RESULT"; exit 1 ;; esac
-            postgres=checked
             mysql=checked
           else
             require no test "$TEST_RESULT"
             if [ "$REUSE_TESTS" = true ]; then test=no; fi
-            if [ "$REUSE_DB" = true ]; then postgres=no mysql=no; fi
+            if [ "$REUSE_DB" = true ]; then mysql=no; fi
             require "$test" post-test "$POST_TEST_RESULT"
             require "$test" post-shard "$POST_SHARD_RESULT"
           fi
-          [ "$postgres" = checked ] || require "$postgres" postgres "$POSTGRES_RESULT"
           [ "$mysql" = checked ] || require "$mysql" mysql "$MYSQL_RESULT"
           echo "ok=true" >> "${GITHUB_OUTPUT:-/dev/null}"
       # A pull request run that passed the gate records the tree its jobs

@@ -10,7 +10,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 )
@@ -30,9 +29,9 @@ const (
 // transition carries it, so a final row never changes again.
 const obligationOpen = `state IN ('` + obligationOwed + `','` + obligationNoticed + `','` + obligationExhausted + `')`
 
-// deliveryObligationSchema is SQLite's form of the four tables; Postgres has
-// them in migrations 0040 and 0044 and MySQL in migrations 0033-0036 and 0041.
-// addDeliveryNoticeColumns adds what 0044 and 0041 add. result_id and
+// deliveryObligationSchema is SQLite's form of the four tables; MySQL has them
+// in migrations 0033-0036 and 0041. addDeliveryNoticeColumns adds what 0041
+// adds. result_id and
 // open_slot are NULL when unset: every backend keeps NULLs distinct under a
 // plain UNIQUE, and MySQL has no partial indexes.
 var deliveryObligationSchema = []string{
@@ -104,19 +103,6 @@ type newDeliveryObligation struct {
 // createObligation stores one owed obligation, first due at due. An event key
 // that has one keeps it unchanged.
 func (s *laneInboxStore) createObligation(parent context.Context, o newDeliveryObligation, now, due time.Time) error {
-	// A key with a second stored form (an oversized one copied back from
-	// MySQL) is not caught by the unique key, so it is looked up first.
-	if where, keys := s.eventKeyPredicate(o.key); len(keys) > 1 {
-		ctx, done := s.op(parent)
-		defer done()
-		var n int
-		if err := s.db.QueryRowContext(ctx, s.q(`SELECT count(*) FROM delivery_obligations WHERE `+where), keys...).Scan(&n); err != nil {
-			return err
-		}
-		if n > 0 {
-			return nil
-		}
-	}
 	return s.insertObligation(parent, o, now, due)
 }
 
@@ -142,7 +128,7 @@ func (s *laneInboxStore) adoptObligations(parent context.Context, rows []newDeli
 	}
 	var keys []any
 	for _, row := range rows {
-		keys = append(keys, s.dialect.storedKeys(row.key)...)
+		keys = append(keys, s.storedKey(row.key))
 	}
 	tracked, err := s.trackedObligationKeys(parent, keys)
 	if err != nil {
@@ -150,7 +136,7 @@ func (s *laneInboxStore) adoptObligations(parent context.Context, rows []newDeli
 	}
 	var first error
 	for _, row := range rows {
-		if slices.ContainsFunc(s.dialect.storedKeys(row.key), func(k any) bool { return tracked[string(storeCopyBytes(k))] }) {
+		if tracked[string(storedKeyBytes(s.storedKey(row.key)))] {
 			continue
 		}
 		if err := s.insertObligation(parent, row, now, due); err != nil && first == nil {
@@ -231,7 +217,7 @@ func scanOpenObligation(row interface{ Scan(...any) error }) (openObligation, er
 // tracks reports whether the obligation is the one for the hub key. A key is
 // never read back from its stored form, only compared with it.
 func (s *laneInboxStore) tracks(o openObligation, key string) bool {
-	return slices.ContainsFunc(s.dialect.storedKeys(key), func(k any) bool { return bytes.Equal(storeCopyBytes(k), o.storedKey) })
+	return bytes.Equal(storedKeyBytes(s.storedKey(key)), o.storedKey)
 }
 
 // dueObligations is at most limit open obligations due by now, the longest due
@@ -372,10 +358,8 @@ func (s *laneInboxStore) obligationInboxSettled(parent context.Context, id int64
 	if err != nil {
 		return false, err
 	}
-	forms := s.dialect.storedKeyForms(stored)
-	marks := strings.TrimSuffix(strings.Repeat("?,", len(forms)), ",")
 	var n int
-	err = s.db.QueryRowContext(ctx, s.q(`SELECT count(*) FROM lane_inbox WHERE event_key IN (`+marks+`) AND delivered_at<? AND `+laneInboxSettled), append(forms, deliveredBefore.UnixMilli())...).Scan(&n)
+	err = s.db.QueryRowContext(ctx, s.q(`SELECT count(*) FROM lane_inbox WHERE event_key IN (?) AND delivered_at<? AND `+laneInboxSettled), stored, deliveredBefore.UnixMilli()).Scan(&n)
 	return n > 0, err
 }
 

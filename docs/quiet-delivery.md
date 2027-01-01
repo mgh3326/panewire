@@ -676,15 +676,13 @@ predicate reads (`superseded_at`, `must_ack`, `acked_at`, `class`, `read_at`) do
 not call it: `makeBatchesDue`, `makeHeldBatches`, `releaseBatchClaims`,
 `recordDelivery`, `recordStage`, `recordStageByRelayID`, `linkRelayID`, and the
 start-up and migration writes (`recoverMustAct`, `prepareInbox`, the backfills),
-which run before the hub serves. `hub store-copy` writes the table too, but only
-with the hub stopped ([cutover](hub-mysql.md#cutover-and-rollback)). A new writer
+which run before the hub serves. A new writer
 must call `noteInboxChanged` or be listed as exempt in
 `TestInboxChangeSignalEveryLaneInboxWriterBumps`; `TestInboxChangeSignalEveryWriterBumps`
 drives each writer and asserts the version moved.
 
 The signal lives in the hub process, so it is sound only while this hub is the
-only writer of `lane_inbox`. No other binary writes the table; `hub store-copy`
-requires every hub process to be stopped ([cutover](hub-mysql.md#cutover-and-rollback)).
+only writer of `lane_inbox`. No other binary writes the table.
 
 ### A design lane with no live pane
 
@@ -745,8 +743,8 @@ file that has the new keys, so remove them before you downgrade.
 ## Durability and replay
 
 `--inbox-store PATH` chooses a private, persistent SQLite database on the hub;
-setting `PANEWIRE_HUB_DATABASE_URL` puts the same store on Postgres instead
-(see [hub inbox on Postgres](hub-postgres.md)). The SQLite default is `os.UserConfigDir()/panewire/hub-inbox.sqlite3` (on Linux normally
+setting `PANEWIRE_HUB_DATABASE_URL` to a `mysql://` URL puts the same store on
+MySQL instead (see [hub store](hub-store.md)). The SQLite default is `os.UserConfigDir()/panewire/hub-inbox.sqlite3` (on Linux normally
 `$HOME/.config/panewire/hub-inbox.sqlite3`). It uses WAL and FULL synchronous
 commits; the database is mode 0600. The hub stores full originals and the chosen
 class before acknowledging a quiet event to the producer. Inbox acceptance does
@@ -757,8 +755,8 @@ current relay contract has no class/read/ack/escalation fields; extending it wou
 require a coordinated second repository/schema release. The hub is already the
 receiving-lane authority, so a local durable store keeps this one PR deployable.
 Back up a SQLite store with SQLite's backup API, or stop the hub and copy the DB
-and any `-wal`/`-shm` sidecars; back up a Postgres store with the database's own
-backups (see [hub inbox on Postgres](hub-postgres.md#backup)). Do not delete it
+and any `-wal`/`-shm` sidecars; back up a MySQL store with the database's own
+backups (see [hub store](hub-store.md#backup)). Do not delete it
 during rollback.
 
 The hub prunes completed inbox history on its first maintenance tick and hourly

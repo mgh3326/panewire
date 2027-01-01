@@ -81,10 +81,9 @@ func defaultHubInboxPath() string {
 	return filepath.Join(root, "panewire", "hub-inbox.sqlite3")
 }
 
-// newHubInbox opens the Postgres or MySQL store when databaseURL is set (its
-// scheme chooses, openLaneInboxStoreURL) and the SQLite file at storePath
-// otherwise; an empty storePath disables only the SQLite
-// fallback.
+// newHubInbox opens the MySQL store when databaseURL is set
+// (openLaneInboxStoreURL refuses any other scheme) and the SQLite file at
+// storePath otherwise; an empty storePath disables only the SQLite fallback.
 func newHubInbox(policyPath, storePath, databaseURL string) (*hubInbox, error) {
 	if policyPath == "off" || (storePath == "" && databaseURL == "") {
 		return nil, nil

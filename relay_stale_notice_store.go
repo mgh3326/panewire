@@ -13,8 +13,8 @@ import (
 	"strings"
 )
 
-// relayStaleNoticeSchema is SQLite's form of the table. Postgres has it in
-// migration 0043 and MySQL in migration 0039; both carry the same columns.
+// relayStaleNoticeSchema is SQLite's form of the table. MySQL has it in
+// migration 0039, with the same columns.
 var relayStaleNoticeSchema = []string{
 	`CREATE TABLE IF NOT EXISTS relay_stale_notice_rows (
  relay_id INTEGER PRIMARY KEY, notice_day VARCHAR(32) NOT NULL, design_lane VARCHAR(255) NOT NULL,
@@ -61,7 +61,7 @@ type staleReplayRow struct {
 }
 
 // addStaleReplayJobVia adds job_via to a SQLite store written before hk 7098. The
-// Postgres and MySQL twins are migrations 0046 and 0043.
+// MySQL twin is migration 0043.
 func addStaleReplayJobVia(ctx context.Context, db *sql.DB) error {
 	_, err := addTableColumn(ctx, db, "relay_stale_notice_rows", "job_via", "VARCHAR(16) NOT NULL DEFAULT ''")
 	return err
@@ -93,7 +93,7 @@ func (s *laneInboxStore) bindStaleReplayLane(parent context.Context, lane, job s
 // migrateStaleReplayBindingKey rebuilds a SQLite store's binding table from its
 // first key, (worker_lane, job), to (worker_lane, first_ms), keeping its rows
 // (hk 6994). A store with the new key, or with no table yet, is left as it is.
-// Postgres and MySQL take the same change in migrations 0045 and 0042.
+// MySQL takes the same change in migration 0042.
 func (s *laneInboxStore) migrateStaleReplayBindingKey(parent context.Context) error {
 	ctx, done := s.op(parent)
 	defer done()

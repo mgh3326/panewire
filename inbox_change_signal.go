@@ -13,8 +13,7 @@ import "sync"
 // read_at), calls noteInboxChanged after its commit. The writers are listed in
 // docs/quiet-delivery.md#the-re-wake and pinned by
 // TestInboxChangeSignalEveryLaneInboxWriterBumps. Only the hub process writes
-// these rows while it serves (hub store-copy needs the hub stopped), so the
-// in-process counter is complete.
+// these rows while it serves, so the in-process counter is complete.
 //
 // A reader loads the version before it queries: a write that commits between
 // the load and the query is seen by the query and costs one extra read next

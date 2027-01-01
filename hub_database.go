@@ -5,30 +5,24 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // hubDatabaseURLEnv names the hub's database URL. When it is unset the hub
-// keeps the SQLite inbox store; a postgres:// value selects Postgres (see
-// docs/hub-postgres.md) and a mysql:// value selects MySQL (see
-// docs/hub-mysql.md). The value carries a credential, so it is never logged or
-// echoed in an error.
+// keeps the SQLite inbox store; a mysql:// value selects MySQL (see
+// docs/hub-mysql.md) and any other value is refused. The value carries a
+// credential, so it is never logged or echoed in an error.
 const hubDatabaseURLEnv = "PANEWIRE_HUB_DATABASE_URL"
 
 const hubConnectTimeout = 10 * time.Second
 
-// openLaneInboxStoreURL opens the hub store the database URL names: mysql://
-// is MySQL, anything else is read as a Postgres URL. The scheme alone chooses;
-// no error names the URL.
+// openLaneInboxStoreURL opens the hub store the database URL names. MySQL is
+// the one database a URL may name: any other value is refused before a
+// connection is made, never read as a SQLite path, and no error names it.
 func openLaneInboxStoreURL(ctx context.Context, databaseURL string) (*laneInboxStore, error) {
-	if strings.HasPrefix(strings.ToLower(databaseURL), "mysql://") {
-		return openLaneInboxStoreMySQL(ctx, databaseURL)
-	}
-	return openLaneInboxStorePostgres(ctx, databaseURL)
+	return openLaneInboxStoreMySQL(ctx, databaseURL)
 }
 
 // hubMigrationContext bounds one migration run. A migration may read whole
@@ -45,8 +39,8 @@ func hubMigrationContext(parent context.Context) (context.Context, context.Cance
 var errHubDatabaseURL = errors.New("hub database URL is invalid")
 
 // hubDatabaseErr is a driver error reduced to the failed step and, for a
-// server error, its SQLSTATE or MySQL error number. Its text never holds user,
-// host, database or password.
+// server error, its MySQL error number. Its text never holds user, host,
+// database or password.
 type hubDatabaseErr struct{ msg string }
 
 func (e *hubDatabaseErr) Error() string { return e.msg }
@@ -60,13 +54,10 @@ func hubDatabaseError(step string, err error) error {
 		return reduced
 	}
 	var certErr *hubMySQLCertError
-	var pgErr *pgconn.PgError
 	var myErr *mysql.MySQLError
 	switch {
 	case errors.As(err, &certErr):
 		return &hubDatabaseErr{certErr.reduced(step)}
-	case errors.As(err, &pgErr):
-		return &hubDatabaseErr{fmt.Sprintf("hub database %s failed: SQLSTATE %s", step, pgErr.Code)}
 	case errors.As(err, &myErr):
 		return &hubDatabaseErr{fmt.Sprintf("hub database %s failed: MySQL error %d", step, myErr.Number)}
 	case errors.Is(err, context.DeadlineExceeded):

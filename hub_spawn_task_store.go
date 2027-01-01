@@ -325,19 +325,15 @@ func (s *laneInboxStore) ensureSpawnTasks() error {
 			return err
 		}
 	}
-	// Stores from before hk 4460 lack the placement columns (postgres: the
-	// 0008 migration). A restart restores counts from these two columns, and
-	// refresh_waits arrived with hk 4600 (postgres: 0011). The four parked
-	// notice columns are hk 4662's (postgres: 0019); the placed seat columns
-	// are hk 5124's (postgres: 0022), task_fail_notice_ms is hk 5137's
-	// (postgres: 0023), task_fail_retry_ms is hk 5137's (postgres: 0024), and
-	// replaced_from is hk 5300's (postgres: 0031), replaced_reason is hk 5690's
-	// (postgres: 0035), trace_history is hk 6074's (postgres: 0037, mysql:
-	// 0030), and bound_machine and exclusive are hk 6433's (postgres: 0041,
-	// mysql: 0037), open_dispatches and queued_spawns are hk 7125's
-	// (postgres: 0048, mysql: 0045), and park_reason_since_ms is hk 7319's
-	// (postgres: 0049, mysql: 0046); park_desk_notice_reason is hk 7320's
-	// (postgres: 0050, mysql: 0049).
+	// Stores from before hk 4460 lack the placement columns. A restart restores
+	// counts from these two columns, and refresh_waits arrived with hk 4600. The
+	// four parked notice columns are hk 4662's; the placed seat columns are hk
+	// 5124's, task_fail_notice_ms and task_fail_retry_ms are hk 5137's,
+	// replaced_from is hk 5300's, replaced_reason is hk 5690's, trace_history is
+	// hk 6074's (mysql: 0030), bound_machine and exclusive are hk 6433's (mysql:
+	// 0037), open_dispatches and queued_spawns are hk 7125's (mysql: 0045),
+	// park_reason_since_ms is hk 7319's (mysql: 0046) and
+	// park_desk_notice_reason is hk 7320's (mysql: 0049).
 	for _, column := range []string{`placed_ms BIGINT NOT NULL DEFAULT 0`, `claimed_ms BIGINT NOT NULL DEFAULT 0`, `exclusions TEXT NOT NULL DEFAULT '[]'`, `claimed_host TEXT NOT NULL DEFAULT ''`, `refresh_waits TEXT NOT NULL DEFAULT '[]'`, `tried TEXT NOT NULL DEFAULT '[]'`, `expires_ms BIGINT NOT NULL DEFAULT 0`, `conditions_met_ms BIGINT NOT NULL DEFAULT 0`, `condition_result TEXT NOT NULL DEFAULT ''`, `park_reason TEXT NOT NULL DEFAULT ''`, `next_check_ms BIGINT NOT NULL DEFAULT 0`, `failed_attempts INTEGER NOT NULL DEFAULT 0`, `claim_result TEXT NOT NULL DEFAULT ''`, `park_since_ms BIGINT NOT NULL DEFAULT 0`, `park_priority INTEGER NOT NULL DEFAULT -1`, `park_notice_ms BIGINT NOT NULL DEFAULT 0`, `park_judged_reason TEXT NOT NULL DEFAULT ''`, `park_priority_failures INTEGER NOT NULL DEFAULT 0`, `placed_account_key TEXT NOT NULL DEFAULT ''`, `placed_attempt INTEGER NOT NULL DEFAULT 0`, `task_fail_notice_ms BIGINT NOT NULL DEFAULT 0`, `task_fail_retry_ms BIGINT NOT NULL DEFAULT 0`, `replaced_from TEXT`, `replaced_reason TEXT NOT NULL DEFAULT ''`, `start_receipt_ms BIGINT NOT NULL DEFAULT 0`, `trace_history TEXT NOT NULL DEFAULT '[]'`, `bound_machine TEXT NOT NULL DEFAULT ''`, `exclusive INTEGER NOT NULL DEFAULT 0`, `open_dispatches INTEGER NOT NULL DEFAULT -1`, `queued_spawns INTEGER NOT NULL DEFAULT -1`, `park_reason_since_ms BIGINT NOT NULL DEFAULT 0`, `park_desk_notice_reason TEXT NOT NULL DEFAULT ''`} {
 		if _, err := s.db.ExecContext(ctx, `ALTER TABLE spawn_operations ADD COLUMN `+column); err != nil {
 			if err := ignoreDuplicateColumn(err); err != nil {
@@ -350,12 +346,12 @@ func (s *laneInboxStore) ensureSpawnTasks() error {
 			return err
 		}
 	}
-	// park_reason_since_ms is hk 7319's (postgres: 0049, mysql: 0046): a row
+	// park_reason_since_ms is hk 7319's (mysql: 0046): a row
 	// parked before the column keeps its wait start.
 	if err := s.backfillSpawnParkReasonSince(ctx); err != nil {
 		return err
 	}
-	// The retention clocks (hk 5297; Postgres 0028): when an operation became
+	// The retention clocks (hk 5297): when an operation became
 	// terminal, and when a pool action became final. Rows final before the
 	// column exists are dated at this start, so they keep a full window.
 	for _, column := range []string{`ALTER TABLE spawn_operations ADD COLUMN terminal_ms BIGINT NOT NULL DEFAULT 0`, `ALTER TABLE pool_actions ADD COLUMN final_ms BIGINT NOT NULL DEFAULT 0`} {
@@ -377,9 +373,9 @@ func (s *laneInboxStore) ensureSpawnTasks() error {
 	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS pool_actions_final ON pool_actions(final_ms) WHERE phase IN ('done','refused')`); err != nil {
 		return err
 	}
-	// The coordinator's periodic spawn scans, indexed the way the Postgres
-	// twin is (hk 4889, migration 0020): each statement reads one small key
-	// set, and without an index it read the whole table every tick.
+	// The coordinator's periodic spawn scans (hk 4889): each statement reads
+	// one small key set, and without an index it read the whole table every
+	// tick.
 	for _, index := range []string{
 		`CREATE INDEX IF NOT EXISTS spawn_notifications_delivered ON spawn_notifications(delivered,created_ms)`,
 		`CREATE INDEX IF NOT EXISTS spawn_operations_status ON spawn_operations(status)`,
@@ -410,9 +406,9 @@ func (s *laneInboxStore) ensureSpawnTasks() error {
 	if _, err := s.db.ExecContext(ctx, `UPDATE spawn_operations SET status='waiting' WHERE status IN ('accepted','deadline_exceeded','deadline_exceeded_grant') AND node_id IS NULL AND conditions_met_ms=0 AND payload LIKE '%"start_conditions":%'`); err != nil {
 		return err
 	}
-	// The spawn-failure task comment mark is hk 5137's (postgres: 0023): when
-	// the sweep judged the row's final failure; the retry column (postgres:
-	// 0024) holds a row hk did not take's next attempt. Failed and refused
+	// The spawn-failure task comment mark is hk 5137's: when the sweep judged
+	// the row's final failure; the retry column holds a row hk did not take's
+	// next attempt. Failed and refused
 	// rows that predate the columns are stamped judged once, so the first
 	// sweep after deploy does not repost history; rows that turn final later
 	// keep mark 0 and post normally. The mark suppresses a repost once its
@@ -421,7 +417,7 @@ func (s *laneInboxStore) ensureSpawnTasks() error {
 	if err := s.backfillSpawnTaskFailNotices(ctx, time.Now().UTC()); err != nil {
 		return err
 	}
-	// spawn_queue and task_fail_notice_outbox are hk 5299's (postgres: 0030).
+	// spawn_queue and task_fail_notice_outbox are hk 5299's.
 	// They reconcile with the operations at every start, after the stamp
 	// above: a failure that backfill judged has its mark set and is not owed
 	// again. Like the outboxes below, the reconcile takes the startup deadline
@@ -430,7 +426,7 @@ func (s *laneInboxStore) ensureSpawnTasks() error {
 		return err
 	}
 	// Succeeded outcomes' notices written before they were inserted recorded
-	// (hk 6283; postgres: 0039, mysql: 0032).
+	// (hk 6283; mysql: 0032).
 	if err := s.backfillSucceededSpawnNotices(s.life); err != nil {
 		return err
 	}
@@ -449,7 +445,7 @@ func (s *laneInboxStore) ensureSpawnTasks() error {
 	if err := s.repairSpawnBoundMachines(s.life); err != nil {
 		return err
 	}
-	// The placement-record and notice outboxes (hk 5298; postgres: 0028). They
+	// The placement-record and notice outboxes (hk 5298). They
 	// take the startup deadline from the store's life, not what is left of this
 	// call's ordinary one: the reconcile reads the history's owed rows.
 	return s.ensureSpawnOutboxes(s.life)
@@ -1384,7 +1380,7 @@ func (s *laneInboxStore) quotaSuccessorSpawns(parent context.Context) ([]hubSpaw
 }
 
 // backfillSpawnReplacedFrom sets replaced_from on a "<old>-q<n>" row an older
-// hub wrote before the column (postgres: 0031 does the same in SQL). It reads
+// hub wrote before the column. It reads
 // only rows still NULL, so once a row is set no later start rewrites it.
 func (s *laneInboxStore) backfillSpawnReplacedFrom(ctx context.Context) error {
 	type successor struct{ id, parent string }

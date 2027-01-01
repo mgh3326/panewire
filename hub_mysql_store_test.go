@@ -433,8 +433,8 @@ func TestHubServerOpensMySQLInbox(t *testing.T) {
 }
 
 // A producer ACK waits for a durable commit, so the hub refuses a server that
-// does not flush its log at every commit. MySQL has no session setting for it
-// (Postgres' synchronous_commit is one): the hub reads the server's.
+// does not flush its log at every commit. MySQL has no session setting for it:
+// the hub reads the server's.
 func TestLaneInboxStoreMySQLRefusesARelaxedServer(t *testing.T) {
 	config, _ := hubMySQLTestDatabase(t)
 	admin, err := openHubMySQL(context.Background(), config.Clone())

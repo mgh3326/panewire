@@ -40,7 +40,7 @@ the session proof is the authority (see
 [pane-sweep.md](pane-sweep.md#close)).
 
 The hub's `pane.sweep` command runs a second, ended-job sweep on the hub's
-schedule; see [pane-sweep.md](pane-sweep.md#hub-ordered-sweep).
+schedule; see [pane-sweep.md](pane-sweep.md#timing).
 
 ## Hub endpoints
 
@@ -803,7 +803,7 @@ sends only `expected_owner` and the greater `owner` epoch, and hk leaves the
 state, result and other fields unchanged. An hk older than v0.0.376 answers
 `job_state_conflict` to that update, so the reassignment stays refused.
 The hub stores assignments and transfer intents alongside its SQLite inbox,
-or under its panewire state directory when it uses PostgreSQL or no inbox.
+or under its panewire state directory when it uses MySQL or no inbox.
 Keep that directory across hub restarts: recovery checks hk's node, epoch, and
 non-terminal state before redelivering a successor's durable assignment. It
 removes the transfer intent after persisting that assignment, which also retains
@@ -1115,7 +1115,7 @@ the nodes before the hub for `panewire jobs close` to work end to end.
 ### `pane.sweep`
 
 `args: {age_s}`, an integer from `0` to one year in seconds (`365*24*60*60`).
-The hub's ticker sends it (see [pane-sweep.md](pane-sweep.md#hub-ordered-sweep));
+The hub's ticker sends it (see [pane-sweep.md](pane-sweep.md#timing));
 no `node.command` caller may issue it, and the public endpoint refuses it.
 
 The node runs its sweep with `age_s` as the close deadline (see

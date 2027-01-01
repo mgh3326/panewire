@@ -21,10 +21,9 @@ import (
 // This is the hub's durable queue, not the node's filesystem emit spool.
 // Synchronous commits precede producer ACKs. The SQLite database and its WAL
 // belong on persistent storage and must be backed up together using SQLite;
-// the Postgres backend (lane_inbox_store_postgres.go) holds the same tables.
-// Both backends run the same statements through s.q, which only rebinds
-// placeholders; what differs is asked of the dialect (hub_sql_dialect.go), so
-// one method set is the store contract for either.
+// the MySQL backend (hub_mysql.go) holds the same tables. Both backends run the
+// same statements; what differs is asked of the dialect (hub_sql_dialect.go),
+// so one method set is the store contract for either.
 type laneInboxStore struct {
 	db      *sql.DB
 	dialect sqlDialect
@@ -176,8 +175,8 @@ func openLaneInboxStore(path string) (*laneInboxStore, error) {
 		`CREATE INDEX IF NOT EXISTS lane_inbox_due ON lane_inbox(due_at) WHERE class='inbox' AND read_at=0 AND escalation_batch=''`,
 		`CREATE INDEX IF NOT EXISTS lane_inbox_digest ON lane_inbox(lane,digest_at) WHERE digest_at>0 AND digest_batch=''`,
 		// The batch page counts each pending batch's items through these two
-		// claim columns (hk 4889; the Postgres twin is migration 0020). Most
-		// items carry neither, so the indexes stay partial.
+		// claim columns (hk 4889). Most items carry neither, so the indexes stay
+		// partial.
 		`CREATE INDEX IF NOT EXISTS lane_inbox_digest_batch ON lane_inbox(digest_batch) WHERE digest_batch<>''`,
 		`CREATE INDEX IF NOT EXISTS lane_inbox_escalation_batch ON lane_inbox(escalation_batch) WHERE escalation_batch<>''`,
 		// Pruning must not let SQLite reuse a deleted, publicly ackable ID.
@@ -186,7 +185,7 @@ func openLaneInboxStore(path string) (*laneInboxStore, error) {
 		`CREATE TABLE IF NOT EXISTS lane_inbox_batches (id TEXT PRIMARY KEY, lane TEXT NOT NULL, text TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0)`,
 		`CREATE TABLE IF NOT EXISTS lane_inbox_batch_quarantine (batch_id TEXT PRIMARY KEY, reason TEXT NOT NULL)`,
 		// Stores that quarantined a batch before sent=2 existed: make it terminal
-		// (hk 7117). Idempotent; the Postgres and MySQL twin is migration 0047/0044.
+		// (hk 7117). Idempotent; the MySQL twin is migration 0044.
 		`UPDATE lane_inbox_batches SET sent=2 WHERE sent=0 AND id IN (SELECT batch_id FROM lane_inbox_batch_quarantine)`,
 		`CREATE TABLE IF NOT EXISTS drain_wake_lanes (lane TEXT PRIMARY KEY, pending INTEGER NOT NULL DEFAULT 0, last_sent INTEGER NOT NULL DEFAULT 0)`,
 		`CREATE TABLE IF NOT EXISTS hub_stop_nodes (machine_id TEXT PRIMARY KEY, last_seen INTEGER NOT NULL)`,
@@ -289,8 +288,8 @@ func openLaneInboxStore(path string) (*laneInboxStore, error) {
 	}
 	// The held and digest passes (hk 6081) scan these predicates in id order.
 	// Each index is partial on the pass's own predicate and holds only the
-	// rows the pass can claim; the Postgres twin is migration 0038 and MySQL's
-	// is 0031, which cannot be partial. The indexes are additive: an older
+	// rows the pass can claim; MySQL's twin is migration 0031, which cannot be
+	// partial. The indexes are additive: an older
 	// binary never names them.
 	for _, q := range []string{
 		`CREATE INDEX IF NOT EXISTS lane_inbox_hold_pending ON lane_inbox(id) WHERE hold_until>0 AND digest_batch='' AND acked_at=0 AND superseded_at=0`,
@@ -371,9 +370,10 @@ func (s *laneInboxStore) opWithin(parent context.Context, timeout time.Duration)
 	return ctx, func() { stop(); cancel() }
 }
 
-// q rebinds the store's ?-placeholders for the backend.
+// q is a statement as the backend takes it: both take the ?-placeholders the
+// store's statements are written with.
 func (s *laneInboxStore) q(query string) string {
-	return s.dialect.rebind(query)
+	return query
 }
 
 // beginTx opens a transaction at the isolation level the dialect names. Every
@@ -387,14 +387,10 @@ func (s *laneInboxStore) storedKey(key string) any {
 	return s.dialect.storedKey(key)
 }
 
-// eventKeyPredicate matches both representations found after a MySQL
-// copy-back, while preserving the original PostgreSQL form for older rows.
+// eventKeyPredicate is the WHERE term for the row of a hub key, and its bound
+// argument.
 func (s *laneInboxStore) eventKeyPredicate(key string) (string, []any) {
-	keys := s.dialect.storedKeys(key)
-	if len(keys) > 1 {
-		return "event_key IN (?,?)", keys
-	}
-	return "event_key=?", keys
+	return "event_key=?", []any{s.storedKey(key)}
 }
 
 // close ends every in-flight call, then closes the database.
@@ -729,7 +725,7 @@ func (s *laneInboxStore) putFrom(sender, key, lane, kind, class string, e hubJob
 	}
 	due, digest, read := int64(0), int64(0), int64(0)
 	mustAck := mustAckNotifyTypes[e.NotifyType]
-	// must_ack is an INTEGER column on both backends; Postgres takes no bool.
+	// must_ack is an INTEGER column on both backends.
 	mustAckColumn := 0
 	if mustAck {
 		mustAckColumn = 1
@@ -759,7 +755,7 @@ func (s *laneInboxStore) putFrom(sender, key, lane, kind, class string, e hubJob
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Only an id the lookup route would accept is stored, so a producer id
-	// Postgres text cannot hold never fails the insert.
+	// the column cannot hold never fails the insert.
 	eventID := e.EventID
 	if !validLaneEventID(eventID) {
 		eventID = ""
@@ -777,20 +773,6 @@ func (s *laneInboxStore) putFrom(sender, key, lane, kind, class string, e hubJob
 	defer tx.Rollback()
 	if e.Cause != "" {
 		if err := s.dialect.lockLaneCause(ctx, tx, lane, e.Cause); err != nil {
-			return laneInboxItem{}, err
-		}
-	}
-	// MySQL stores oversized keys as digests. A copied-back PostgreSQL
-	// store may therefore contain the digest while older PostgreSQL rows
-	// retain their original hex-encoded keys. See docs/hub-mysql.md.
-	keys := s.dialect.storedKeys(key)
-	if len(keys) > 1 {
-		digest := keys[1]
-		item, err := scanLaneInbox(tx.QueryRowContext(ctx, s.q(`SELECT `+laneInboxColumns+` FROM lane_inbox WHERE event_key=?`), digest))
-		if err == nil {
-			return item, nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
 			return laneInboxItem{}, err
 		}
 	}
@@ -1411,7 +1393,7 @@ func earliestDue(a, b int64) int64 {
 const laneInboxBatchPageLimit = 100
 
 // laneInboxPendingBatchesQuery is the batch page without its order (SQLite's
-// rowid or Postgres's seq) and LIMIT. Each count is the old OR over the two
+// rowid or MySQL's seq) and LIMIT. Each count is the old OR over the two
 // claim columns split into two disjoint sums: a correlated OR cannot use an
 // index on either column, so every pending batch used to re-read the whole of
 // lane_inbox (hk 4889). A row claimed through digest_batch counts in the first

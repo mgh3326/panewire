@@ -235,7 +235,7 @@ type hubObligationCounts struct {
 }
 
 // deliveryCounts reads the counters off the store, so a hub restart loses
-// nothing and a store copy carries them. Each transition moves a count once.
+// nothing. Each transition moves a count once.
 func (s *laneInboxStore) deliveryCounts(parent context.Context) (hubObligationCounts, error) {
 	var c hubObligationCounts
 	ctx, done := s.op(parent)

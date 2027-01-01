@@ -1,15 +1,12 @@
 package panewire
 
 import (
-	"context"
-	"slices"
-	"strings"
 	"testing"
 	"time"
 )
 
 // hk 5297: the hub store's retention pass (hub_store_retention.go). Each case
-// runs on SQLite and, in CI, on Postgres through the backend harness.
+// runs on SQLite and, in CI, on MySQL through the backend harness.
 
 const retentionDay = 24 * time.Hour
 
@@ -285,28 +282,8 @@ func TestSpawnTerminalStampsRetentionClock_t5297(t *testing.T) {
 	}
 }
 
-// The Postgres migration drops quota_refresh_failures, adds the two clocks and
-// keeps every existing final row. It runs in CI with the Postgres backend.
-func TestHubStoreRetentionPostgresMigrationAddsClocks_t5297(t *testing.T) {
-	config, _ := hubPostgresTestSchema(t)
-	s, err := openLaneInboxStorePostgresConfig(context.Background(), config.Copy())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.close()
-	state := hubPostgresSchemaState(t, s)
-	if slices.ContainsFunc(state, func(line string) bool { return strings.Contains(line, "quota_refresh_failures") }) {
-		t.Fatalf("quota_refresh_failures survived the migration: %v", state)
-	}
-	for _, want := range []string{"column spawn_operations.terminal_ms ", "column pool_actions.final_ms "} {
-		if !slices.ContainsFunc(state, func(line string) bool { return strings.HasPrefix(line, want) }) {
-			t.Fatalf("schema lacks %q: %v", want, state)
-		}
-	}
-}
-
 // retentionStore is a fresh backend store with the spawn tables the hub creates
-// at start (ensureSpawnTasks is a no-op on Postgres, whose migrations create them).
+// at start (ensureSpawnTasks is a no-op on MySQL, whose migrations create them).
 func retentionStore(t *testing.T, backend laneInboxBackend) *laneInboxStore {
 	t.Helper()
 	s := backend.fresh(t)()

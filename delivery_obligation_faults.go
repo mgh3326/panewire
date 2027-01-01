@@ -302,9 +302,8 @@ func (s *laneInboxStore) markOrphanedDropDue(parent context.Context, relayID int
 
 // obligationDropStatement is the one UPDATE of a node's drop: the fault, the
 // due mark it makes, and the reopen of a safe fault that settles a maybe-typed
-// verdict (obligationReopenWhen). Each column is assigned once, since Postgres
-// rejects a column assigned twice in one SET list; the statement tests check
-// that for every dialect. MySQL reads an assigned column's new value, so the
+// verdict (obligationReopenWhen). Each column is assigned once; the statement
+// tests check that for every dialect. MySQL reads an assigned column's new value, so the
 // reopen reads the stored row before state is assigned, and fault is assigned
 // last.
 func obligationDropStatement(fault, harness string, now time.Time, where string, keys []any) (string, []any) {

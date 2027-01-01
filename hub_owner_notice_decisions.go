@@ -17,7 +17,7 @@ import (
 )
 
 // ownerNoticeDecisionsTable creates the decision table on the sqlite hub store
-// (the postgres copy is migration 0032).
+// (the MySQL copy is migration 0024).
 const ownerNoticeDecisionsTable = `CREATE TABLE IF NOT EXISTS owner_notice_decisions (event_key TEXT PRIMARY KEY,lane TEXT NOT NULL,cause TEXT NOT NULL,decision TEXT NOT NULL,day TEXT NOT NULL,at_ms BIGINT NOT NULL)`
 
 // ownerNoticeDecisionsWindowIndex serves the repeat window and the day's counts.

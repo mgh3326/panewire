@@ -2,7 +2,6 @@ package panewire
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"fmt"
 	"io"
@@ -963,8 +962,8 @@ func TestArtifactHeartbeatCompletesWhileStoreIsBlocked(t *testing.T) {
 	}
 }
 
-// The store functions answer the same on every backend. Postgres and MySQL run
-// in CI, whose database jobs select tests by name: keep LaneInboxStore in it.
+// The store functions answer the same on every backend. MySQL runs in CI, whose
+// database job selects tests by name: keep LaneInboxStore in it.
 func TestLaneInboxStoreArtifactRolloutContract(t *testing.T) {
 	for _, backend := range laneInboxBackends() {
 		t.Run(backend.name, func(t *testing.T) {
@@ -1006,34 +1005,5 @@ func TestLaneInboxStoreArtifactRolloutContract(t *testing.T) {
 			write(artifactChanges{gone: []hubArtifactRolloutKey{upper.key}, forgot: []hubArtifactLaneKey{told.key}})
 			check([]artifactRolloutRow{lower}, nil)
 		})
-	}
-}
-
-func TestArtifactStoreCopyReadsMissingRolloutTablesAsEmpty(t *testing.T) {
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	tx, err := db.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	older := &storeCopyDB{db: db, dialect: dialectSQLite, sqlite: true}
-	for _, name := range []string{"artifact_rollouts", "artifact_lane_heads"} {
-		table, ok := storeCopyTableNamed(name)
-		if !ok {
-			t.Fatalf("%s is not a portable table", name)
-		}
-		cols, err := storeCopySourceColumns(t.Context(), tx, older, table)
-		if err != nil || cols != nil {
-			t.Fatalf("%s: columns %v, err %v", name, cols, err)
-		}
-		got, err := storeCopyScan(t.Context(), tx, older, older, nil, table, nil, false)
-		if err != nil || got.count != 0 || got.sum != sha256.Sum256(nil) {
-			t.Fatalf("%s: scan %+v, err %v", name, got, err)
-		}
 	}
 }

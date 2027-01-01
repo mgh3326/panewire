@@ -148,7 +148,7 @@ func testIdleWakeKeepsReadOnDelivery(t *testing.T, storage hubInboxStorage) {
 }
 
 // A store created before must_ack existed gains the column; its rows keep
-// their recorded read state. SQLite only: no Postgres inbox predates must_ack
+// their recorded read state. SQLite only: no MySQL inbox predates must_ack
 // (migration 0001 creates the column).
 func TestLaneInboxMustAckMigration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "inbox.sqlite3")

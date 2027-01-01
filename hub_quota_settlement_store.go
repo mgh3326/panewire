@@ -7,8 +7,7 @@ import (
 	"time"
 )
 
-// quotaSettlementSchema is also installed by Postgres migration 0061 and MySQL
-// migration 0058. A row is an end the hub still owes the predecessor's
+// quotaSettlementSchema is also installed by MySQL migration 0058. A row is an end the hub still owes the predecessor's
 // assignment after a quota replacement (hk 9734). The table holds open debts
 // only: a finished one is deleted, so it needs no retention pass.
 const quotaSettlementSchema = `CREATE TABLE IF NOT EXISTS quota_settlements (

@@ -1,9 +1,9 @@
 #!/bin/sh
 # Discover the Go tests that reach a backend helper: forEachLaneInboxBackend,
-# laneInboxBackends or forEachHubInboxStorage. A database job's pattern also has
-# fixed names, for tests of one database that reach none of them.
+# laneInboxBackends or forEachHubInboxStorage. The database job's pattern also
+# has fixed names, for tests of MySQL alone that reach none of them.
 #
-#   ci-db-tests.sh postgres|mysql [race]  the -run pattern for that database job
+#   ci-db-tests.sh mysql [race]           the -run pattern for the database job
 #   ci-db-tests.sh names [race]           the discovered tests, one a line
 #   ci-db-tests.sh files [race]           the files that declare them
 #
@@ -14,14 +14,11 @@ set -eu
 mode=${1:-}
 tags=${2:-}
 case "$mode" in
-	postgres)
-		legacy='LaneInboxStore|ObligationStoreContract|MustAck|IdleWakeKeepsRead|HubServerOpensPostgresInbox|HubDatabaseURL|^TestPostgresAckStateMigrationBackfillsExistingRows$|^TestHubStoreRetentionPostgresMigrationAddsClocks_t5297$'
-		;;
 	mysql)
-		legacy='LaneInboxStore|ObligationStoreContract|MustAck|IdleWakeKeepsRead|HubServerOpensMySQLInbox|HubDatabaseURL|MySQL|^TestHubStoreCopyHighWaterSkipsMissingOlderSourceTables_t6507$'
+		legacy='LaneInboxStore|ObligationStoreContract|MustAck|IdleWakeKeepsRead|HubServerOpensMySQLInbox|HubDatabaseURL|MySQL'
 		;;
 	names | files) ;;
-	*) echo "usage: ci-db-tests.sh <postgres|mysql|names|files> [race]" >&2; exit 2 ;;
+	*) echo "usage: ci-db-tests.sh <mysql|names|files> [race]" >&2; exit 2 ;;
 esac
 
 cd "$(dirname "$0")/.."

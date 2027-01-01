@@ -14,7 +14,7 @@ import (
 )
 
 // Tests for spawn_queue and task_fail_notice_outbox (hk 5299). The store
-// tests run on both dialects (Postgres in CI); the hub tests use SQLite.
+// tests run on both dialects (MySQL in CI); the hub tests use SQLite.
 
 // queueTestTerminal lists the terminal statuses on its own, not through the
 // production constant, so a change to that list shows up here.
@@ -435,8 +435,8 @@ func checkBackfilled(t *testing.T, s *laneInboxStore, queued []string, owed map[
 }
 
 // Every start makes the queue and the outbox equal the operations: it copies
-// the operations that predate the tables (SQLite; Postgres by migration), and
-// it does not put a judged failure back.
+// the operations that predate the tables, and it does not put a judged failure
+// back.
 func TestSpawnQueueReconcileCopiesExistingRows_t5299(t *testing.T) {
 	forEachLaneInboxBackend(t, func(t *testing.T, open func() *laneInboxStore) {
 		s := queueTestStore(t, open)
@@ -528,9 +528,9 @@ func TestSpawnQueueReconcileAfterARollback_t5299(t *testing.T) {
 	})
 }
 
-// Postgres re-runs its recorded backfill migration. SQLite exercises the
-// portable statements from that file. MySQL recreates the two tables from
-// its own migrations and backfills them during startup reconciliation.
+// A start backfills the two tables: SQLite finds them emptied, and MySQL
+// recreates them from its own migrations and backfills them during startup
+// reconciliation.
 func TestSpawnQueueMigrationBackfills_t5299(t *testing.T) {
 	forEachLaneInboxBackend(t, func(t *testing.T, open func() *laneInboxStore) {
 		s := queueTestStore(t, open)
@@ -539,10 +539,7 @@ func TestSpawnQueueMigrationBackfills_t5299(t *testing.T) {
 		checkBackfilled(t, s, queued, owed, judged)
 
 		statements := []string{`DELETE FROM spawn_queue`, `DELETE FROM task_fail_notice_outbox`}
-		switch s.dialect {
-		case dialectPostgres:
-			statements = append(statements, `DELETE FROM panewire_schema_migrations WHERE version='0030_spawn_queue_outbox'`)
-		case dialectMySQL:
+		if s.dialect == dialectMySQL {
 			statements = []string{
 				`DROP TABLE spawn_queue`,
 				`DROP TABLE task_fail_notice_outbox`,
@@ -553,19 +550,6 @@ func TestSpawnQueueMigrationBackfills_t5299(t *testing.T) {
 			if _, err := s.db.Exec(statement); err != nil {
 				t.Fatal(err)
 			}
-		}
-		if s.dialect == dialectSQLite {
-			body, err := hubPostgresMigrations.ReadFile("hub_postgres_migrations/0030_spawn_queue_outbox.sql")
-			if err != nil {
-				t.Fatal(err)
-			}
-			for range 2 {
-				if _, err := s.db.Exec(string(body)); err != nil {
-					t.Fatal(err)
-				}
-				checkBackfilled(t, s, queued, owed, judged)
-			}
-			return
 		}
 		for range 2 {
 			_ = s.close()

@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -124,29 +123,12 @@ func recordedStore(t *testing.T, dialect sqlDialect) (*laneInboxStore, *stmtLog)
 	return s, log
 }
 
-// testRebind is the Postgres placeholder numbering, written independently of
-// the dialect's own so the expected text is not the code under test.
-func testRebind(query string) string {
-	var out strings.Builder
-	n := 0
-	for _, r := range query {
-		if r != '?' {
-			out.WriteRune(r)
-			continue
-		}
-		n++
-		out.WriteString("$" + strconv.Itoa(n))
-	}
-	return out.String()
-}
-
-// The generated text of every seam operation, per dialect. SQLite and
-// Postgres spell the same forms alike, so one expectation serves both; the
-// MySQL dialect of hk 4898 adds its own column here. A change to any text is a
-// change to the statements the live hub runs: update this table on purpose.
+// The generated text of every seam operation, per dialect. A change to any text
+// is a change to the statements the live hub runs: update this table on
+// purpose.
 func TestSQLDialectGeneratedStatements(t *testing.T) {
 	const insert = `INSERT INTO t(a,b) VALUES(?,?)`
-	// want is the text SQLite and Postgres share; mysql is the MySQL text.
+	// want is the SQLite text; mysql is the MySQL text.
 	cases := []struct {
 		name        string
 		gen         func(d sqlDialect) string
@@ -201,7 +183,7 @@ func TestSQLDialectGeneratedStatements(t *testing.T) {
 		name    string
 		dialect sqlDialect
 		mysql   bool
-	}{{"sqlite", dialectSQLite, false}, {"postgres", dialectPostgres, false}, {"mysql", dialectMySQL, true}} {
+	}{{"sqlite", dialectSQLite, false}, {"mysql", dialectMySQL, true}} {
 		for _, c := range cases {
 			want := c.want
 			if d.mysql {
@@ -212,44 +194,32 @@ func TestSQLDialectGeneratedStatements(t *testing.T) {
 			}
 		}
 	}
-	if got := dialectSQLite.rebind(`SELECT ? FROM t WHERE a=? AND b=?`); got != `SELECT ? FROM t WHERE a=? AND b=?` {
-		t.Errorf("sqlite rebind = %s", got)
-	}
-	if got := dialectPostgres.rebind(`SELECT ? FROM t WHERE a=? AND b=?`); got != `SELECT $1 FROM t WHERE a=$2 AND b=$3` {
-		t.Errorf("postgres rebind = %s", got)
-	}
-	if got := dialectMySQL.rebind(`SELECT ? FROM t WHERE a=? AND b=?`); got != `SELECT ? FROM t WHERE a=? AND b=?` {
-		t.Errorf("mysql rebind = %s", got)
-	}
-	if got := dialectSQLite.batchOrder() + "/" + dialectPostgres.batchOrder() + "/" + dialectMySQL.batchOrder(); got != "rowid/seq/seq" {
+	if got := dialectSQLite.batchOrder() + "/" + dialectMySQL.batchOrder(); got != "rowid/seq" {
 		t.Errorf("batchOrder = %s", got)
 	}
 }
 
 // The lane_inbox INSERT is the one statement whose column list differs: SQLite
-// takes the id from its floor row, Postgres from an identity column.
+// takes the id from its floor row, MySQL from an AUTO_INCREMENT column.
 func TestSQLDialectLaneInboxInsert(t *testing.T) {
 	const tail = `event_key,lane,kind,class,payload,created_at,read_at,due_at,digest_at,must_ack,hold_until,sender,event_id,cause,delivery_stage,delivery_at) VALUES(`
-	if got, want := dialectPostgres.laneInboxInsert(), `INSERT INTO lane_inbox(`+tail+`?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`; got != want {
-		t.Errorf("postgres insert:\n got %s\nwant %s", got, want)
-	}
-	if dialectMySQL.laneInboxInsert() != dialectPostgres.laneInboxInsert() {
-		t.Errorf("mysql insert:\n got %s\nwant the Postgres text", dialectMySQL.laneInboxInsert())
+	if got, want := dialectMySQL.laneInboxInsert(), `INSERT INTO lane_inbox(`+tail+`?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`; got != want {
+		t.Errorf("mysql insert:\n got %s\nwant %s", got, want)
 	}
 	if got, want := dialectSQLite.laneInboxInsert(), `INSERT INTO lane_inbox(id,`+tail+`(SELECT max(COALESCE((SELECT max(id) FROM lane_inbox),0),floor)+1 FROM lane_inbox_id_floor WHERE singleton=1),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`; got != want {
 		t.Errorf("sqlite insert:\n got %s\nwant %s", got, want)
 	}
 }
 
-// Every transaction states its isolation: READ COMMITTED on Postgres and on
-// MySQL (whose InnoDB default is REPEATABLE READ with next-key locks), which a
-// server default must not change, and the driver's own on SQLite.
+// Every transaction states its isolation: READ COMMITTED on MySQL (whose InnoDB
+// default is REPEATABLE READ with next-key locks), which a server default must
+// not change, and the driver's own on SQLite.
 func TestSQLDialectBeginsAtItsIsolationLevel(t *testing.T) {
 	for _, c := range []struct {
 		name    string
 		dialect sqlDialect
 		want    sql.IsolationLevel
-	}{{"sqlite", dialectSQLite, sql.LevelDefault}, {"postgres", dialectPostgres, sql.LevelReadCommitted}, {"mysql", dialectMySQL, sql.LevelReadCommitted}} {
+	}{{"sqlite", dialectSQLite, sql.LevelDefault}, {"mysql", dialectMySQL, sql.LevelReadCommitted}} {
 		s, log := recordedStore(t, c.dialect)
 		tx, err := s.beginTx(context.Background())
 		if err != nil {
@@ -262,9 +232,8 @@ func TestSQLDialectBeginsAtItsIsolationLevel(t *testing.T) {
 	}
 }
 
-// The two locks, per dialect. Postgres holds them as transaction advisory
-// locks; SQLite sends nothing, its single writer already serializes both.
-// MySQL takes the migration lock as a session lock it gives back, and the
+// The two locks, per dialect. SQLite sends nothing, its single writer already
+// serializes both. MySQL takes the migration lock as a session lock it gives back, and the
 // supersede lock as a row lock the transaction's end releases.
 func TestSQLDialectLocks(t *testing.T) {
 	ctx := context.Background()
@@ -274,7 +243,6 @@ func TestSQLDialectLocks(t *testing.T) {
 		want    []string
 	}{
 		{"sqlite", dialectSQLite, nil},
-		{"postgres", dialectPostgres, []string{`SELECT pg_advisory_xact_lock($1)`, `SELECT pg_advisory_xact_lock(hashtext($1))`}},
 		{"mysql", dialectMySQL, []string{
 			`SELECT GET_LOCK(CONCAT('panewire-migrate-',MD5(DATABASE())),?)`,
 			`INSERT INTO supersede_lane_cause(lock_key) VALUES(SHA2(?,256)) AS incoming ON DUPLICATE KEY UPDATE lock_key=supersede_lane_cause.lock_key`,
@@ -320,14 +288,11 @@ func TestMySQLLaneCauseLockKeysThePair(t *testing.T) {
 	}
 }
 
-// The event key: raw on SQLite, hex on Postgres.
+// The event key: raw on both, as text on SQLite and as bytes on MySQL.
 func TestSQLDialectStoredKey(t *testing.T) {
 	key := "lane.event\x00ev-1\xff"
 	if got := dialectSQLite.storedKey(key); got != key {
 		t.Errorf("sqlite storedKey = %q", got)
-	}
-	if got := dialectPostgres.storedKey(key); got != "6c616e652e6576656e740065762d31ff" {
-		t.Errorf("postgres storedKey = %q", got)
 	}
 	if got, ok := dialectMySQL.storedKey(key).([]byte); !ok || string(got) != key {
 		t.Errorf("mysql storedKey = %#v, want the raw bytes", dialectMySQL.storedKey(key))
@@ -335,15 +300,14 @@ func TestSQLDialectStoredKey(t *testing.T) {
 }
 
 // The statements the store's call sites send. Each is the text the hub ran
-// before the seam existed (SQLite form; Postgres numbers the placeholders; the
-// MySQL text is spelled out where it differs), so
-// moving a call site off the seam or changing what it spells fails here, per
+// before the seam existed (SQLite form; the MySQL text is spelled out where it
+// differs), so moving a call site off the seam or changing what it spells fails here, per
 // dialect, without a database.
 func TestHubStoreCallSiteStatements(t *testing.T) {
 	ctx := context.Background()
 	now := time.UnixMilli(1_700_000_000_000).UTC()
-	// want is the SQLite text (Postgres numbers its placeholders); mysql, when
-	// set, is the MySQL text of a statement that differs.
+	// want is the SQLite text; mysql, when set, is the MySQL text of a statement
+	// that differs.
 	calls := []struct {
 		name        string
 		run         func(s *laneInboxStore)
@@ -400,17 +364,15 @@ func TestHubStoreCallSiteStatements(t *testing.T) {
 	for _, d := range []struct {
 		name    string
 		dialect sqlDialect
-		bind    func(string) string
 		mysql   bool
 	}{
-		{"sqlite", dialectSQLite, func(q string) string { return q }, false},
-		{"postgres", dialectPostgres, testRebind, false},
-		{"mysql", dialectMySQL, func(q string) string { return q }, true},
+		{"sqlite", dialectSQLite, false},
+		{"mysql", dialectMySQL, true},
 	} {
 		for _, c := range calls {
 			s, log := recordedStore(t, d.dialect)
 			c.run(s)
-			want := d.bind(c.want)
+			want := c.want
 			if d.mysql && c.mysql != "" {
 				want = c.mysql
 			}
@@ -423,8 +385,8 @@ func TestHubStoreCallSiteStatements(t *testing.T) {
 
 // Where a dialect difference exists, a store query asks the dialect for it. The
 // forms below are the ones the seam owns; spelled inline in a store file they
-// would run on one backend and break on the next. A file that is the seam, or
-// the Postgres backend's own connection and ledger code, may spell them.
+// would run on one backend and break on the next. The file that is the seam may
+// spell them.
 func TestHubStoreQueriesGoThroughTheDialectSeam(t *testing.T) {
 	forbidden := []struct{ form, use string }{
 		{`ON CONFLICT`, "dialect.insertIgnore / upsert / upsertWhere / upsertGreatest"},
@@ -432,8 +394,6 @@ func TestHubStoreQueriesGoThroughTheDialectSeam(t *testing.T) {
 		{`DO NOTHING`, "dialect.insertIgnore"},
 		{`ON DUPLICATE KEY`, "dialect.upsert"},
 		{`INSERT IGNORE`, "dialect.insertIgnore"},
-		{`pg_advisory`, "dialect.lockMigration / lockLaneCause"},
-		{`hashtext(`, "dialect.lockLaneCause"},
 		{`CAST(`, "dialect.castInt"},
 		{` ESCAPE `, "dialect.escapeClause"},
 		{`'||`, "dialect.concat"},
@@ -444,7 +404,7 @@ func TestHubStoreQueriesGoThroughTheDialectSeam(t *testing.T) {
 		{`dialect !=`, "a dialect method (ownsSchema, ...)"},
 		{`LIMIT ?)`, "dialect.updateOrdered / deleteWhereIn"},
 	}
-	exempt := map[string]bool{"hub_sql_dialect.go": true, "lane_inbox_store_postgres.go": true}
+	exempt := map[string]bool{"hub_sql_dialect.go": true}
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)

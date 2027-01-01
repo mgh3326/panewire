@@ -833,7 +833,7 @@ func TestR20PersistFailureSkipsInject(t *testing.T) {
 	}
 }
 
-// TE3: a restarted hub re-injects what Postgres still holds as undelivered.
+// TE3: a restarted hub re-injects what handoffkeep still holds as undelivered.
 func TestR20StartupReinjectsUndelivered(t *testing.T) {
 	fake, client, closeServer := newFakeHandoffkeep(t)
 	defer closeServer()

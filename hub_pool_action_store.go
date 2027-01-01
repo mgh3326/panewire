@@ -10,8 +10,8 @@ import (
 	"github.com/mgh3326/panewire/internal/fleet"
 )
 
-// poolActionSchema is also installed by Postgres migration 0021; final_ms is
-// Postgres 0028's column, which an older SQLite file gets from ensureSpawnTasks.
+// poolActionSchema is also installed by MySQL migration 0014. An older SQLite
+// file gets final_ms from ensureSpawnTasks.
 const poolActionSchema = `CREATE TABLE IF NOT EXISTS pool_actions (
  id TEXT PRIMARY KEY, job TEXT NOT NULL, node TEXT NOT NULL,
  epoch BIGINT NOT NULL CHECK(epoch>0),
@@ -453,8 +453,8 @@ func (s *laneInboxStore) replaceSupersedeAction(parent context.Context, old, nex
 	return tx.Commit()
 }
 
-// supersedeFenceSchema and supersedeLandingSchema are also installed by
-// Postgres migration 0025.
+// supersedeFenceSchema and supersedeLandingSchema are also installed by MySQL
+// migrations 0016 and 0018.
 const supersedeFenceSchema = `CREATE TABLE IF NOT EXISTS supersede_fence (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation BIGINT NOT NULL)`
 

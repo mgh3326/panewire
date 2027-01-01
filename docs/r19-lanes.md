@@ -73,7 +73,7 @@ without that flag the switch is held in memory.
 ```
 
 The transport this contract rides on changed in R20: relay events are now
-persisted to Postgres before injection and acknowledged back. See
+persisted to handoffkeep before injection and acknowledged back. See
 [r20-relay-persistence.md](r20-relay-persistence.md).
 
 Direct producer notifications use the related [R21 lane-event
