@@ -320,14 +320,40 @@ func browserDarwinArgv(raw []byte) ([]string, error) {
 	return args, nil
 }
 
+const playwrightMCP = "@playwright/mcp"
+
 func browserTool(args []string) bool {
 	for _, arg := range args {
-		// Accept package names, versioned packages and paths to their scripts.
-		for _, tool := range []string{"@playwright/mcp", "chrome-devtools-mcp", "puppeteer"} {
-			left, right, found := strings.Cut(arg, tool)
-			if found && (left == "" || strings.HasSuffix(left, "/") || strings.HasSuffix(left, "=")) && (right == "" || strings.HasPrefix(right, "/") || strings.HasPrefix(right, "@") || strings.HasPrefix(right, ".")) {
-				return true
-			}
+		if browserToolName(arg) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func browserToolName(arg string) string {
+	// Accept package names, versioned packages and paths to their scripts.
+	for _, tool := range []string{playwrightMCP, "chrome-devtools-mcp", "puppeteer"} {
+		left, right, found := strings.Cut(arg, tool)
+		if found && (left == "" || strings.HasSuffix(left, "/") || strings.HasSuffix(left, "=")) && (right == "" || strings.HasPrefix(right, "/") || strings.HasPrefix(right, "@") || strings.HasPrefix(right, ".")) {
+			return tool
+		}
+	}
+	return ""
+}
+
+// A package named in an unrelated option does not give the option
+// parser permission to treat a following positional value as a path.
+func playwrightProfileArgs(name string, args []string) bool {
+	if name != "node" && name != "npm" {
+		return false
+	}
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if tool := browserToolName(arg); tool != "" {
+			return tool == playwrightMCP
 		}
 	}
 	return false
@@ -348,12 +374,13 @@ func browserProfile(name string, args []string) string {
 		if value, ok := strings.CutPrefix(arg, flag+"="); ok {
 			return value
 		}
-		// Chromium requires the value in the switch itself. Its next
-		// token may be a positional URL, even after a bare profile switch.
 		if arg != flag {
 			continue
 		}
-		if name != "firefox" {
+		// Chromium treats a bare switch as empty. The next token may
+		// be a private positional URL. Only consume separate values for
+		// a command that declares this form before the switch.
+		if name != "firefox" && !playwrightProfileArgs(name, args[1:i]) {
 			return ""
 		}
 		if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {

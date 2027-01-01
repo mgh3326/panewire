@@ -180,6 +180,9 @@ func browserSample(t *testing.T, platform string, offset int) (map[int]browserPr
 		if offset == 3 && path == "/proc/12/cmdline" {
 			return []byte("chrome\x00--user-data-dir=alias/../data\x00"), nil
 		}
+		if path == "/proc/11/cmdline" && offset == 8 {
+			return []byte("node\x00/opt/node_modules/@playwright/mcp/cli.js\x00--user-data-dir\x00/work/protected\x00"), nil
+		}
 		if path == "/proc/11/cmdline" {
 			return []byte("node\x00@playwright/mcp\x00--other=MARKED_PRIVATE_VALUE\x00"), nil
 		}
@@ -690,6 +693,27 @@ func TestBrowserPass(t *testing.T) {
 	}
 }
 
+func TestBrowserProtectedMCP(t *testing.T) {
+	procs := browserSnapshot(t, "linux", 8)
+	// The server is idle and has no browser child to supply a profile.
+	delete(procs, 12)
+	delete(procs, 13)
+	roots, _ := browserTrees(procs, nil)
+	if len(roots) != 1 || roots[0].kind != "tool" || roots[0].count != 1 {
+		t.Fatal("expected one idle tool")
+	}
+	owner := browserOwner{Pane: "p", Gone: roots[0].Started}
+	pass := browserPass{home: t.TempDir(), now: owner.Gone.Add(browserGrace), config: browserConfig{Scope: "jobs", Keep: []browserKeep{{Profile: "/work/protected", Lane: "example"}}}}
+	row := pass.judge(roots[0], owner, "")
+	if row.Verdict != "keep" || row.Reason != "named_by_lane" || row.Profile != "/work/protected" {
+		t.Fatalf("lost protected directory: %+v", row)
+	}
+	pass.config.Keep = nil
+	if got := pass.judge(roots[0], owner, ""); got.Reason != "owner_gone" {
+		t.Fatalf("control: %+v", got)
+	}
+}
+
 func TestBrowserChromeSwitchValues(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -698,6 +722,15 @@ func TestBrowserChromeSwitchValues(t *testing.T) {
 	}{
 		{"chrome", []string{"chrome", "--user-data-dir=/tmp/a folder"}, "/tmp/a folder"},
 		{"chrome", []string{"chrome", "--user-data-dir", "/tmp/positional"}, ""},
+		{"node", []string{"node", "/opt/node_modules/@playwright/mcp/cli.js", "--user-data-dir", "/tmp/a folder"}, "/tmp/a folder"},
+		{"npm", []string{"npm", "exec", "@playwright/mcp@latest", "--user-data-dir", "/tmp/example"}, "/tmp/example"},
+		{"node", []string{"node", "chrome-devtools-mcp", "--user-data-dir", "https://example.org/?secret=sample"}, ""},
+		{"node", []string{"node", "--user-data-dir", "/tmp/positional", "@playwright/mcp"}, ""},
+		{"node", []string{"node", "puppeteer", "--other=@playwright/mcp", "--user-data-dir", "/tmp/positional"}, ""},
+		{"node", []string{"node", "--other=@playwright/mcp", "--user-data-dir", "/tmp/positional"}, ""},
+		{"node", []string{"node", "puppeteer", "--user-data-dir", "/tmp/positional"}, ""},
+		{"node", []string{"node", "@playwright/mcp", "--", "--user-data-dir", "/tmp/positional"}, ""},
+		{"chrome", []string{"chrome", "@playwright/mcp", "--user-data-dir", "/tmp/positional"}, ""},
 		{"firefox", []string{"firefox", "-profile", "/tmp/a folder"}, "/tmp/a folder"},
 		{"firefox", []string{"firefox", "--", "-profile", "/tmp/positional"}, ""},
 	} {
