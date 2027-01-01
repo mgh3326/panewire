@@ -179,6 +179,8 @@ type nodePaneCloseOpArgs struct {
 	// with its stop_seq. Sent only to a node advertising
 	// hubCapabilityCloseOpStopSeq.
 	StopSeq *int64 `json:"stop_seq,omitempty"`
+	// QuestionCarried is negotiated on each delivery, outside the journal identity.
+	QuestionCarried bool `json:"question_carried,omitempty"`
 }
 
 // nodeHandoverSnapshotBound binds a snapshot hand-over's close (hk 5324) to
@@ -467,9 +469,9 @@ func (client *HubClient) runPaneCloseOp(ctx context.Context, args nodePaneCloseO
 		return nodePaneCloseOpResult{Outcome: outcome}, ""
 	}
 	closeArgs := nodePaneCloseArgs{PaneID: args.PaneID, Name: args.Name, AgentStatus: args.AgentStatus, Cwd: args.Cwd, AllowUnnamed: args.AllowUnnamed, StopSeq: args.StopSeq, guardedHandover: args.Handover != nil, target: target}
-	// An idle implementer may be waiting for an answer. Only a hand-over
-	// fenced to the observed limit stop carries the question to a successor.
-	if target.role == "implementer" && (args.Handover == nil || args.StopSeq == nil) {
+	// Only a fenced hand-over prepared by a question-aware hub can
+	// transfer responsibility for the answer to the successor.
+	if target.role == "implementer" && (args.Handover == nil || args.StopSeq == nil || !args.QuestionCarried) {
 		closeArgs.QuestionJob = args.Job
 	}
 	var prepared nodeHandoverPrepared

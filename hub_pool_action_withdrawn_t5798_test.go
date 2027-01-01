@@ -18,6 +18,72 @@ func statusOf(state string, released, settled bool) poolActionReply {
 	return poolActionReply{op: nodeCommandPaneCloseStatus, result: map[string]any{"state": state, "released": released, "settled": settled, "attempt": "00002-job.spawned.json"}}
 }
 
+func TestHandoverQuestionCarriedNegotiation(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		legacy, capable bool
+	}{
+		{"old row", true, true},
+		{"old node", false, false},
+		{"new row and node", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const job = "sample"
+			f := announcedFixture(t, job)
+			queueAnnouncedRow(t, f, "event")
+			action := readOnlyPoolAction(t, f.hub)
+			if !action.Data.Handover.QuestionHandled {
+				t.Fatal("new row lacks the completed lookup")
+			}
+			if tc.legacy {
+				action.Data.Handover.QuestionHandled = false
+				if err := f.hub.inbox.store.savePoolAction(t.Context(), action, f.hub.now()); err != nil {
+					t.Fatal(err)
+				}
+				action = readOnlyPoolAction(t, f.hub)
+			}
+			f.hub.mu.Lock()
+			f.hub.nodes[action.Node].capabilities[hubCapabilityCloseOpQuestionCarried] = tc.capable
+			f.hub.mu.Unlock()
+			want := !tc.legacy && tc.capable
+			result := map[string]any{"outcome": fleet.CloseOpRefused, "replayed": false, "reason": handoverQuestionOpen}
+			if want {
+				result = map[string]any{"outcome": fleet.CloseOpClosed, "replayed": false}
+			}
+			commands, err := stepRecording(t, f, action,
+				poolStatus(nodeCloseOpNone, false, false),
+				idlePane(job, "/work/project.checkout", "idle"),
+				idlePane(job, "/work/project.checkout", "idle"),
+				poolActionReply{op: nodeCommandPaneCloseOp, result: result})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var args map[string]json.RawMessage
+			if err := json.Unmarshal(commands[len(commands)-1]["args"], &args); err != nil {
+				t.Fatal(err)
+			}
+			if value, ok := args["question_carried"]; ok != want || ok && string(value) != "true" {
+				t.Fatalf("close=%s", commands[len(commands)-1]["args"])
+			}
+			stored := storedPoolAction(t, f, job)
+			if stored.Data.Args == nil || stored.Data.Args.QuestionCarried || (!want && (stored.Phase != poolActionRefused || stored.Data.Handover.Reason != handoverQuestionOpen)) {
+				t.Fatalf("stored=%+v", stored)
+			}
+			if !want {
+				return
+			}
+			// Replay the saved request against a downgraded node.
+			f.hub.mu.Lock()
+			delete(f.hub.nodes[action.Node].capabilities, hubCapabilityCloseOpQuestionCarried)
+			f.hub.mu.Unlock()
+			replay, err := stepRecording(t, f, stored, closingStatus, poolActionReply{op: nodeCommandPaneCloseOp, result: map[string]any{"outcome": fleet.CloseOpClosed, "replayed": true}})
+			if err != nil || strings.Contains(string(replay[1]["args"]), "question_carried") {
+				t.Fatalf("replay=%s err=%v", replay, err)
+			}
+		})
+	}
+}
+
 // closingOnDowngradedNode queues a fenced hand-over, lets the node begin its close,
 // and withdraws the close fence capability: the row the next pass meets is closing
 // on a node that can no longer fence it.

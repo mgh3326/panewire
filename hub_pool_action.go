@@ -446,21 +446,27 @@ func (h *HubServer) reconcilePoolActionStep(ctx context.Context, action poolActi
 	default:
 		return errors.New("unknown close status")
 	}
-	args := action.Data.Args
+	args := *action.Data.Args
 	if args.RequestID != action.ID || args.Job != action.Job || args.Epoch != action.Epoch {
 		return errors.New("close arguments do not match ownership")
 	}
 	if action.Data.Kind == poolActionKindHandover && args.Handover == nil {
 		return errors.New("handover close guard unavailable")
 	}
+	// Keep the saved command stable across upgrades. Check the capability
+	// again under the dispatch lock in case the node reconnected meanwhile.
+	args.QuestionCarried = false
+	if ho := action.Data.Handover; action.Data.Kind == poolActionKindHandover && ho != nil && ho.QuestionHandled && args.StopSeq != nil {
+		_, args.QuestionCarried = h.nodeCapability(action.Node, hubCapabilityCloseOpQuestionCarried)
+	}
 	// Once the action is stored, I1 prevents its ownership changing. An absent
 	// in-memory job after hub restart does not prevent replay of this binding.
 	allowed := func() bool {
 		job, node := h.jobs[action.Job], h.nodes[action.Node]
-		return (job == nil || job.Node == action.Node && job.Epoch == action.Epoch) && node != nil && node.agent != nil && node.capabilities[hubCapabilityCloseOps] && (action.Data.Kind != poolActionKindHandover || node.capabilities[hubCapabilityHandoverCheck]) && (args.StopSeq == nil || node.capabilities[hubCapabilityCloseOpStopSeq])
+		return (job == nil || job.Node == action.Node && job.Epoch == action.Epoch) && node != nil && node.agent != nil && node.capabilities[hubCapabilityCloseOps] && (action.Data.Kind != poolActionKindHandover || node.capabilities[hubCapabilityHandoverCheck]) && (args.StopSeq == nil || node.capabilities[hubCapabilityCloseOpStopSeq]) && (!args.QuestionCarried || node.capabilities[hubCapabilityCloseOpQuestionCarried])
 	}
 	var result nodePaneCloseOpResult
-	if !h.nodeCallWhere(ctx, action.Node, nodeCommandPaneCloseOp, *args, hubNodeCommandWait, &result, allowed) {
+	if !h.nodeCallWhere(ctx, action.Node, nodeCommandPaneCloseOp, args, hubNodeCommandWait, &result, allowed) {
 		return errors.New("close ownership, capability or answer unavailable")
 	}
 	switch result.Outcome {

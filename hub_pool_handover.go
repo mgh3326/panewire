@@ -106,6 +106,8 @@ type poolHandover struct {
 	// Task is the effective task the old job holds: the close is withdrawn
 	// once hk binds it to another job.
 	Task string `json:",omitempty"`
+	// Pre-upgrade rows leave the open-question guard in force on replay.
+	QuestionHandled bool `json:",omitempty"`
 	// StopSeq is the pane state a screen stop was observed in (hk 5780): the
 	// node's close refuses a pane that left it, so a pane that resumed (and
 	// settled idle again) after the announcement is never closed for it.
@@ -810,68 +812,122 @@ func (h *HubServer) notifyPoolWait(ctx context.Context, exhaustion poolExhaustio
 	return poolJobResult{action: poolJobNotified, role: role, why: why}
 }
 
-// handoverQuestion scans only the old host's recent lane events. A reply
-// provides context even when the hub cannot tell whether it answered the question.
-func (s *laneInboxStore) handoverQuestion(parent context.Context, task hubSpawnTask) (laneInboxItem, *hubJobEventPayload, error) {
+// handoverQuestion returns the question even if only the reply scan failed.
+func (s *laneInboxStore) handoverQuestion(parent context.Context, task hubSpawnTask, label string) (laneInboxItem, *hubJobEventPayload, error) {
 	ctx, cancel := s.op(parent)
 	defer cancel()
-	question, err := s.latestHandoverEvent(ctx, "sender=? AND created_at>=?", []any{spawnHolderHost(task), task.Created.UnixMilli()}, func(event hubJobEventPayload) bool {
+	question, err := s.latestHandoverEvent(ctx, "sender=? AND created_at>=?", []any{spawnHolderHost(task), task.Created.UnixMilli()}, func(item laneInboxItem) bool {
+		event := item.Event
 		return event.PaneID == task.Outcome.Pane && event.NotifyType != "info" && fleet.LaneEventSentByPane(event.NotifyType, event.EventID)
 	})
 	if err != nil || !fleet.LaneEventAsksDecision(question.Event.NotifyType, question.Event.Text) {
 		return laneInboxItem{}, nil, err
 	}
-	// The inbox id breaks ties when both messages arrived in one millisecond.
-	reply, err := s.latestHandoverEvent(ctx, "lane=? AND (created_at>? OR (created_at=? AND id>?))", []any{task.Job, question.CreatedAt, question.CreatedAt, question.ID}, func(event hubJobEventPayload) bool {
-		return event.NotifyType == "order" || event.NotifyType == "decision"
-	})
+	// The relay can file a job-addressed order under its worker label.
+	// Check the original destination to exclude mail to a reused label.
+	if label == "" {
+		label = task.Job
+	}
+	reply, err := s.latestHandoverEvent(ctx, "lane IN (?,?) AND (created_at>? OR (created_at=? AND id>?))",
+		[]any{task.Job, label, question.CreatedAt, question.CreatedAt, question.ID}, func(item laneInboxItem) bool {
+			event := item.Event
+			addressed := event.OwnerLane == task.Job || item.Lane == task.Job && event.OwnerLane == ""
+			return addressed && (event.NotifyType == "order" || event.NotifyType == "decision")
+		})
 	if reply.ID == 0 {
 		return question, nil, err
 	}
 	return question, &reply.Event, nil
 }
 
-func (s *laneInboxStore) latestHandoverEvent(ctx context.Context, where string, args []any, matches func(hubJobEventPayload) bool) (laneInboxItem, error) {
-	query := "SELECT " + laneInboxColumns + " FROM lane_inbox WHERE kind='lane.event' AND " + where + " ORDER BY created_at DESC,id DESC LIMIT 500"
-	rows, err := s.db.QueryContext(ctx, s.q(query), args...)
-	if err != nil {
-		return laneInboxItem{}, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		item, err := scanLaneInbox(rows)
-		if err != nil || matches(item.Event) {
-			return item, err
+// latestHandoverEvent reads at most ten pages per lookup. The inbox id
+// breaks ties between messages received in the same millisecond.
+func (s *laneInboxStore) latestHandoverEvent(ctx context.Context, where string, args []any, matches func(laneInboxItem) bool) (laneInboxItem, error) {
+	const batch = 500
+	const limit = 5000
+	const earlier = " AND (created_at<? OR (created_at=? AND id<?))"
+	newest := " ORDER BY created_at DESC,id DESC LIMIT " + strconv.Itoa(batch)
+	query := "SELECT " + laneInboxColumns + " FROM lane_inbox WHERE kind='lane.event' AND " + where
+	n := len(args)
+	for scanned := 0; scanned < limit; scanned += batch {
+		rows, err := s.db.QueryContext(ctx, s.q(query+newest), args...)
+		if err != nil {
+			return laneInboxItem{}, err
 		}
+		var last laneInboxItem
+		count := 0
+		for rows.Next() {
+			item, err := scanLaneInbox(rows)
+			if err != nil || matches(item) {
+				rows.Close()
+				return item, err
+			}
+			last = item
+			count++
+		}
+		if err := rows.Close(); err != nil {
+			return laneInboxItem{}, err
+		}
+		if err := rows.Err(); err != nil || count < batch {
+			return laneInboxItem{}, err
+		}
+		if scanned == 0 {
+			query += earlier
+		}
+		args = append(args[:n], last.CreatedAt, last.CreatedAt, last.ID)
 	}
-	return laneInboxItem{}, rows.Err()
+	return laneInboxItem{}, errors.New("hand-over inbox scan reached its row limit")
 }
 
-func (h *HubServer) carryHandoverQuestion(ctx context.Context, task hubSpawnTask, request *fleet.Submission) {
-	item, reply, err := h.inbox.store.handoverQuestion(ctx, task)
-	var paragraph string
-	switch {
-	case err != nil:
-		h.logger.Warn("could not read hand-over question", "job", task.Job)
-		paragraph = "\nThe old job may have an unanswered question, so read the task's comments.\n"
-	case item.Event.EventID == "":
-		return
-	default:
-		paragraph = fmt.Sprintf("\nEarlier question (event %q at %s), quoted: %q.", item.Event.EventID, time.UnixMilli(item.CreatedAt).UTC().Format(time.RFC3339Nano), utf8PrefixWithin(item.Event.Text, 1<<10))
+const (
+	handoverQuestionStart = "[BEGIN HAND-OVER QUESTION]"
+	handoverQuestionEnd   = "[END HAND-OVER QUESTION]"
+	handoverReminder      = "The old job may have an unanswered question, so read the task's comments."
+)
+
+// carryHandoverQuestion returns true when the successor has instructions or
+// a complete scan established that the pane has no question to hand over.
+func (h *HubServer) carryHandoverQuestion(ctx context.Context, task hubSpawnTask, label string, request *fleet.Submission, notes *nodeJobNotesResult) bool {
+	item, reply, err := h.inbox.store.handoverQuestion(ctx, task, label)
+	if err != nil {
+		h.logger.Warn("could not finish reading hand-over question", "job", task.Job, "error", err)
+	} else if item.Event.EventID == "" {
+		return true
+	}
+	// Reserve the shortest saved-notes retrieval command first.
+	room := hubSpawnMaxBriefBytes - len(request.Brief)
+	if notes != nil && notes.Outcome == "saved" {
+		room -= len(savedHandoverNotesCommand(notes.Key)) + 2
+	}
+	add := func(text string) bool {
+		paragraph := "\n" + handoverQuestionStart + "\n" + text + "\n" + handoverQuestionEnd + "\n"
+		if len(paragraph) > room {
+			return false
+		}
+		candidate := *request
+		candidate.Brief += paragraph
+		if _, invalid := fleet.ValidateSubmission(candidate); invalid != nil {
+			return false
+		}
+		*request = candidate
+		return true
+	}
+	if item.Event.EventID != "" {
+		paragraph := fmt.Sprintf("Earlier question (event %q at %s), quoted: %q.", item.Event.EventID, time.UnixMilli(item.CreatedAt).UTC().Format(time.RFC3339Nano), utf8PrefixWithin(item.Event.Text, 1<<10))
 		if reply != nil {
 			paragraph += fmt.Sprintf(" Earlier reply, quoted: %q.", utf8PrefixWithin(reply.Text, 1<<10))
+		} else if err != nil {
+			paragraph += " A reply may exist in the old job's lane."
 		}
-		paragraph += " Read the task's comments for an answer given after that time. If there is one, follow it. Otherwise ask the same question again as your own decision event before the step it concerns. Continue work that does not depend on the answer.\n"
-	}
-	withQuestion := *request
-	withQuestion.Brief += paragraph
-	if _, invalid := fleet.ValidateSubmission(withQuestion); len(withQuestion.Brief) > hubSpawnMaxBriefBytes || invalid != nil {
+		paragraph += " Read the task's comments for an answer given after that time. If there is one, follow it. Otherwise ask the same question again as your own decision event before the step it concerns. Continue work that does not depend on the answer."
+		if add(paragraph) {
+			return true
+		}
 		if err == nil {
 			h.logger.Warn("hand-over question did not fit or validate in successor brief", "job", task.Job)
 		}
-		return
 	}
-	*request = withQuestion
+	return add(handoverReminder)
 }
 
 // prepareHandover reads the old worktree's branch and start point through
@@ -959,15 +1015,15 @@ func (h *HubServer) prepareHandover(ctx context.Context, exhaustion *poolExhaust
 		return nil, "invalid_label", false
 	}
 	// Only a valid successor can justify publishing the predecessor's files.
-	h.carryHandoverQuestion(ctx, task, &request)
 	notes := h.handoverJobNotes(ctx, host, task.Job, taskID)
+	handled := h.carryHandoverQuestion(ctx, task, label, &request, notes)
 	budget := min(4<<10, hubSpawnMaxBriefBytes-len(request.Brief))
 	paragraph := handoverJobParagraph(host, task.Job, notes, budget)
-	if paragraph == "" {
+	if paragraph == "" && handled {
 		// The hand-over must still proceed when the original instructions
 		// and the checkout note already consume the entire brief.
 		h.logger.Warn("no room for hand-over notes in successor brief", "job", task.Job, "available_bytes", budget)
-	} else {
+	} else if paragraph != "" {
 		withNotes := request
 		withNotes.Brief += paragraph
 		if _, err := fleet.ValidateSubmission(withNotes); err == nil {
@@ -977,7 +1033,7 @@ func (h *HubServer) prepareHandover(ctx context.Context, exhaustion *poolExhaust
 		}
 	}
 	return &poolHandover{Successor: request, Job: newJob, Pool: exhaustion.Pool, Cause: exhaustion.Cause, Reset: exhaustionResetUnix(*exhaustion), Account: exhaustion.Account,
-		Task: taskID, Cwd: probe.row.Cwd, Branch: read.Branch, Snapshot: snapshot, StopSeq: exhaustion.StopSeq, StopEvent: exhaustion.StopEvent, Attempt: exhaustion.StopAttempt}, "", false
+		Task: taskID, Cwd: probe.row.Cwd, Branch: read.Branch, Snapshot: snapshot, QuestionHandled: handled, StopSeq: exhaustion.StopSeq, StopEvent: exhaustion.StopEvent, Attempt: exhaustion.StopAttempt}, "", false
 }
 
 // handoverSnapshot runs worktree.handover_snapshot for a worktree the check
@@ -1079,6 +1135,27 @@ func hkRecordTaskID(record map[string]any) string {
 	return ""
 }
 
+// Only remove a complete generated block with exact marker lines.
+func priorHandoverBrief(brief string) string {
+	// A quote is a single line because the event id and texts use %q.
+	// Do not pair a stray marker in the original instructions with a later
+	// generated end marker.
+	start := "\n" + handoverQuestionStart + "\n"
+	i := strings.LastIndex(brief, start)
+	if i < 0 {
+		return brief
+	}
+	line, rest, ok := strings.Cut(brief[i+len(start):], "\n")
+	if !ok || line == "" {
+		return brief
+	}
+	after, paired := strings.CutPrefix(rest, handoverQuestionEnd+"\n")
+	if !paired {
+		return brief
+	}
+	return brief[:i] + after
+}
+
 // handoverSuccessorRequest is the stored successor: the quota replacement's
 // submission (same role, owner and brief, job <old>-q<n>, the spent pool
 // excluded) as a spec checkout of the branch at its last pushed commit — or,
@@ -1126,7 +1203,7 @@ func handoverSuccessorRequest(old fleet.Submission, oldJob, newJob, exclude, hos
 		checkout.Fetch = snapshot.Ref
 	}
 	next.Repository = fleet.Repository{Name: old.Repository.Name, Origin: checkout.Origin, Worktree: dir, Checkout: checkout}
-	next.Brief = strings.TrimRight(old.Brief, "\n") + handoverNote(oldJob, exhaustion, read, snapshot, host, hubSpawnArg(next.Args, "--report-relative"))
+	next.Brief = strings.TrimRight(priorHandoverBrief(old.Brief), "\n") + handoverNote(oldJob, exhaustion, read, snapshot, host, hubSpawnArg(next.Args, "--report-relative"))
 	return next, nil
 }
 
@@ -1149,6 +1226,10 @@ func (h *HubServer) handoverJobNotes(ctx context.Context, host, job, taskID stri
 	return &result
 }
 
+func savedHandoverNotesCommand(key string) string {
+	return fmt.Sprintf("Please read it first: `handoffkeep doc get %s`.", key)
+}
+
 // Both checkout forms end with the same job-folder paragraph (docs/quota-stop.md).
 func handoverJobParagraph(host, job string, notes *nodeJobNotesResult, budget int) string {
 	// Every form is a complete paragraph, including the final newline.
@@ -1168,7 +1249,7 @@ func handoverJobParagraph(host, job string, notes *nodeJobNotesResult, budget in
 	var status string
 	switch notes.Outcome {
 	case "saved":
-		status = fmt.Sprintf("Please read it first: `handoffkeep doc get %s`.", notes.Key)
+		status = savedHandoverNotesCommand(notes.Key)
 		full += fmt.Sprintf(" Saved %d files in one document.", notes.Saved)
 	case "none":
 		status = "No eligible notes were found."

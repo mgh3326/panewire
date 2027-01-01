@@ -198,6 +198,16 @@ A failed close answers `close_failed`. Acting ops run one at a time per node.
 `attempt` and `end_reason` (see "Hub close protocol"), all required
 (`allow_unnamed` included).
 
+For a guarded hand-over with `stop_seq`, a node advertising
+`pane_close_op_question_carried_v1` accepts the optional boolean
+`question_carried`. A true value transfers responsibility for the open
+question to the successor. The hub records `QuestionHandled` with the
+prepared submission when the lookup found no question or the brief includes
+the question or a reminder. Before each send it checks the connected node's
+capability and sets the flag on a copy of the arguments. The flag is outside
+the journal identity. A legacy action, an older hub, or an older node keeps
+the open-question guard. A replay respects any journalled refusal.
+
 `epoch` is the hub's ownership epoch for the job. The node refuses
 `epoch_mismatch` before acting if it differs from its latest assigned epoch
 (initially 1). After a node restart a new request at an epoch later than 1
@@ -1225,9 +1235,8 @@ half (the last local check, under a new two-second deadline in
 `pane.close_op`; `worktree.handover_check` has only the command's run budget).
 Before `pane.close_op` retries the local check it checks the pane again.
 A resumed pane refuses the close (`pane_changed`). An open question also
-refuses it (`question_open`) unless both `handover` and `stop_seq` are present.
-That pair binds the close to the announced limit stop, and the successor
-carries the question. Older nodes may still return `question_open`. A look
+refuses it (`question_open`) unless the close has the `handover` guard,
+the observed `stop_seq` and `question_carried: true`. A look
 that cannot be read leaves `git_failed`, and so does one that finds the pane
 gone: a `gone` close would settle a hand-over whose worktree no read has proved.
 The `local` half does not run again when the command's context ended during

@@ -141,15 +141,16 @@ func TestPoolHandoverQuestionBriefBudget(t *testing.T) {
 	if result := sweepHandover(t, f, exhaustion, check); result.action != poolJobQueued {
 		t.Fatal(result)
 	}
-	brief := readOnlyPoolAction(t, f.hub).Data.Handover.Successor.Brief
-	if strings.Contains(brief, "question-a") || !strings.Contains(brief, "old job folder") || strings.Count(logs.String(), "level=WARN") != 1 {
+	row := readOnlyPoolAction(t, f.hub).Data.Handover
+	brief := row.Successor.Brief
+	if !row.QuestionHandled || !strings.Contains(brief, handoverReminder) || strings.Contains(brief, "question-a") || !strings.Contains(brief, "old job folder") || strings.Count(logs.String(), "level=WARN") != 1 {
 		t.Fatalf("logs=%s brief bytes=%d", logs.String(), len(brief))
 	}
 }
 
 func TestPoolHandoverJobNotesBriefBudget(t *testing.T) {
 	const job = "sample"
-	for _, space := range []int{1024, 220, 0} {
+	for _, space := range []int{1024, 512, 220, 0} {
 		t.Run(fmt.Sprintf("space-%d", space), func(t *testing.T) {
 			f := handoverSnapshotFixture(t, job, 1, 3*time.Hour)
 			host := spawnHolderHost(f.holder)
@@ -167,6 +168,9 @@ func TestPoolHandoverJobNotesBriefBudget(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.holder.Request.Brief += strings.Repeat("x", hubSpawnMaxBriefBytes-len(base.Brief)-space)
+			if space == 512 || space == 0 {
+				fileHandoverEvent(t, f, host, f.holder.Outcome.Pane, job, "tight", "decision", strings.Repeat("x", 110), f.hub.now())
+			}
 			key := "handover-notes/" + job + "/sha256/" + digest("notes")
 			reply := nodeJobNotesResult{Outcome: "saved", Key: key, Saved: 1, Left: 2, LeftBytes: 123, Largest: []jobNoteFile{{strings.Repeat("a", 1024), 120}, {strings.Repeat("b", 1024), 3}}}
 			result := sweepHandoverSnapshot(t, f, exhaustion, check, nil, map[string]any{"result": reply})
@@ -182,10 +186,16 @@ func TestPoolHandoverJobNotesBriefBudget(t *testing.T) {
 				t.Fatal("original instructions changed")
 			}
 			if space == 0 {
+				if readOnlyPoolAction(t, f.hub).Data.Handover.QuestionHandled {
+					t.Fatal("no room for a reminder")
+				}
 				if len(request.Brief) != hubSpawnMaxBriefBytes {
 					t.Fatal("lost original continuation")
 				}
 				return
+			}
+			if space == 512 && (strings.Contains(request.Brief, "Earlier question") || !strings.Contains(request.Brief, handoverReminder)) {
+				t.Fatal("question displaced saved notes")
 			}
 			if space == 1024 && !strings.Contains(request.Brief, "another host") {
 				t.Fatal("missing host advice")

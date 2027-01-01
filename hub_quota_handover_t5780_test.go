@@ -3,6 +3,7 @@ package panewire
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -153,6 +154,109 @@ func TestHandoverCarriesQuestionAtAnnouncedStop(t *testing.T) {
 		if item.Event.NotifyType == "blocked" {
 			t.Fatalf("unexpected refusal %v", item)
 		}
+	}
+}
+
+func TestHandoverQuestionBusyInbox(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		rows  int
+		reply bool
+		want  string
+	}{
+		{"question on second page", 501, false, "Which option?"},
+		{"reply on second page", 501, true, "Use the second option"},
+		{"question scan exhausted", 5000, false, handoverReminder},
+		{"reply scan exhausted", 5000, true, "A reply may exist"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const job = "sample"
+			f := announcedFixture(t, job)
+			host, at := spawnHolderHost(f.holder), f.hub.now()
+			fileHandoverEvent(t, f, host, f.holder.Outcome.Pane, f.holder.Owner, "ask", "decision", "Which option?", at)
+			lane := f.holder.Owner
+			if tc.reply {
+				host = "other"
+				lane = job
+				fileHandoverEvent(t, f, host, "", lane, "answer", "order", "Use the second option", at)
+			}
+			for i := range tc.rows {
+				fileHandoverEvent(t, f, host, "other-pane", lane, fmt.Sprintf("update-%d", i), "info", "Update", at)
+			}
+			queueAnnouncedRow(t, f, "stop")
+			row := readOnlyPoolAction(t, f.hub).Data.Handover
+			brief := row.Successor.Brief
+			if !row.QuestionHandled || !strings.Contains(brief, tc.want) || tc.reply && !strings.Contains(brief, "Which option?") || tc.rows == 5000 && strings.Contains(brief, "Use the second option") {
+				t.Fatal(brief)
+			}
+		})
+	}
+}
+
+func TestHandoverQuestionRoutedReply(t *testing.T) {
+	h, _, now := deliveryStageHub(t)
+	target := &hubAgent{machineID: "destination", relays: make(chan hubRelayInjectEvent, 4), persisted: make(chan hubRelayPersistedEvent, 4)}
+	sender := &hubAgent{machineID: "source", relays: make(chan hubRelayInjectEvent, 4), persisted: make(chan hubRelayPersistedEvent, 4)}
+	const job, label = "sample", "worker"
+	h.mu.Lock()
+	h.nodes = map[string]*hubNodeRecord{
+		"source":      {machineID: "source", agent: sender, state: "connected"},
+		"destination": {machineID: "destination", agent: target, state: "connected"},
+	}
+	h.jobs[job] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: job, AgentLabel: label, Pane: "worker-pane"}, Node: "destination"}
+	h.mu.Unlock()
+	task := hubSpawnTask{Job: job, Created: *now}
+	task.Outcome.Host, task.Outcome.Pane = "destination", "worker-pane"
+	question := hubJobEventPayload{EventID: "ask", PaneID: task.Outcome.Pane, NotifyType: "decision", Text: "Which option?"}
+	if _, err := h.inbox.store.putFrom(task.Outcome.Host, "question-key", "owner", "lane.event", "inbox", question, *now, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, lane := range []string{job, label} {
+		id := "reply-" + lane
+		e := hubJobEventPayload{JobID: laneEventTransportID(lane, id), Epoch: 1, OwnerLane: lane, EventID: id, NotifyType: "order", Text: id, PaneID: "source-pane"}
+		if result := h.relayLaneEvent(e, sender); !result.Routed || result.PersistFailed {
+			t.Fatalf("relay=%+v", result)
+		}
+	}
+	_, reply, err := h.inbox.store.handoverQuestion(t.Context(), task, label)
+	if err != nil || reply == nil || reply.Text != "reply-"+job {
+		t.Fatalf("reply=%+v err=%v", reply, err)
+	}
+}
+
+func TestHandoverQuestionIsReplacedOnTheNextStop(t *testing.T) {
+	const job = "sample"
+	f := announcedFixture(t, job)
+	const instructions = "Earlier question (event user text)\nKeep these instructions.\n"
+	fileHandoverEvent(t, f, spawnHolderHost(f.holder), f.holder.Outcome.Pane, f.holder.Owner, "first", "decision", "Which option?", f.hub.now())
+	queueAnnouncedRow(t, f, "stop")
+	first := readOnlyPoolAction(t, f.hub).Data.Handover
+	if !strings.Contains(first.Successor.Brief, "Which option?") {
+		t.Fatal(first.Successor.Brief)
+	}
+	for _, marker := range []string{handoverQuestionStart, handoverQuestionEnd, " " + handoverQuestionStart} {
+		text := instructions + "\n" + marker + "\nKeep this line.\n"
+		if priorHandoverBrief(text) != text {
+			t.Fatal("unpaired marker removed user text")
+		}
+	}
+	const original = instructions + "\n" + handoverQuestionStart + "\nUser text without a matching end.\n"
+	first.Successor.Brief = original + first.Successor.Brief
+	var read nodeHandoverCheckResult
+	if err := json.Unmarshal(mustJSON(handoverReadReply(first.Job)), &read); err != nil {
+		t.Fatal(err)
+	}
+	e := window5h()
+	next, _, ok := quotaReplacementJob(first.Job)
+	if !ok {
+		t.Fatal("no second successor")
+	}
+	second, err := handoverSuccessorRequest(first.Successor, first.Job, next, handoverExclude(e), "destination", e, read, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(second.Brief, "Which option?") || strings.Contains(second.Brief, "your own decision") || !strings.HasPrefix(second.Brief, original) || !strings.Contains(second.Brief, "old job folder") {
+		t.Fatal(second.Brief)
 	}
 }
 

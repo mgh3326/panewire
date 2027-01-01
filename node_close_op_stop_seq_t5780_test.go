@@ -56,20 +56,24 @@ func TestCloseOpFencedToTheStopsPaneState_t5780(t *testing.T) {
 
 func TestCloseOpHandoverQuestionGuard(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		handover bool
-		seq      int
-		reason   string
+		name              string
+		handover, carried bool
+		seq               int
+		reason            string
 	}{
-		{"limit stop", true, 5, ""},
-		{"idle hand-over", true, 0, handoverQuestionOpen},
-		{"other close", false, 5, handoverQuestionOpen},
-		{"resumed", true, 3, handoverPaneChanged},
+		{"limit stop", true, true, 5, ""},
+		{"legacy request", true, false, 5, handoverQuestionOpen},
+		{"idle hand-over", true, true, 0, handoverQuestionOpen},
+		{"other close", false, true, 5, handoverQuestionOpen},
+		{"resumed", true, true, 3, handoverPaneChanged},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rig := newHandoverReadRig(t, false)
 			writeLaneEventFile(t, rig.client.jobsInboxRoot, "0001.json", time.Now(), map[string]any{"kind": "lane.event", "pane_id": "w1:p1", "event_id": "question", "notify_type": "decision", "text": "Which option?"})
 			rig.fake.agents = []string{nodeAgentList(`{"pane_id":"w1:p1","name":"job-a","agent_status":"idle","agent":"claude","cwd":"` + rig.work + `","tab_id":"t1","state_change_seq":5}`)}
+			if tc.carried {
+				rig.args["question_carried"] = true
+			}
 			if !tc.handover {
 				delete(rig.args, "handover")
 			}
@@ -114,6 +118,8 @@ func TestCloseOpArgsAcceptTheStopSequence_t5780(t *testing.T) {
 		"stop_seq":         {with(map[string]any{"stop_seq": 7}), true},
 		"handover":         {with(map[string]any{"handover": guard}), true},
 		"both":             {with(map[string]any{"handover": guard, "stop_seq": 7}), true},
+		"carried":          {with(map[string]any{"handover": guard, "stop_seq": 7, "question_carried": true}), true},
+		"null carried":     {with(map[string]any{"question_carried": nil}), false},
 		"null stop_seq":    {with(map[string]any{"stop_seq": nil}), false},
 		"negative seq":     {with(map[string]any{"stop_seq": -1}), false},
 		"unknown optional": {with(map[string]any{"stop_seq": 7, "extra": 1}), false},

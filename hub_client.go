@@ -2227,6 +2227,10 @@ const hubCapabilityCloseStopSeq = "pane_close_stop_seq_v1"
 // for a stop it cannot fence.
 const hubCapabilityCloseOpStopSeq = "pane_close_op_stop_seq_v1"
 
+// A node with this capability accepts the per-delivery question guard
+// override on pane.close_op. See docs/node-commands.md.
+const hubCapabilityCloseOpQuestionCarried = "pane_close_op_question_carried_v1"
+
 // hubCapabilitySpawnExpires is advertised by a node whose job.spawn decoder
 // reads expires_ms. The hub sends the request's absolute expiry only to such a
 // node, which writes it into the job.spawned receipt as expires_at so the
@@ -2244,7 +2248,7 @@ const hubCapabilityConsultStamp = "consult_stamp_v1"
 // hubSpawnCapabilities is what an upgraded node always advertises in hello;
 // close_ops_v1 is added while the node is ready for it
 // (spawnHelloCapabilities).
-var hubSpawnCapabilities = []string{"spawn_v2", "spawn_ops_v1", hubCapabilitySpawnGrant, hubCapabilityCloseQuestion, hubCapabilityCloseStopSeq, hubCapabilityCloseOpStopSeq, hubCapabilitySpawnExpires, hubCapabilityConsultStamp, hubCapabilityOwnerNotify, hubCapabilityApplied, hubFeatureLaunchFaultSuccessor, hubCapabilityRelayNotifyType}
+var hubSpawnCapabilities = []string{"spawn_v2", "spawn_ops_v1", hubCapabilitySpawnGrant, hubCapabilityCloseQuestion, hubCapabilityCloseStopSeq, hubCapabilityCloseOpStopSeq, hubCapabilityCloseOpQuestionCarried, hubCapabilitySpawnExpires, hubCapabilityConsultStamp, hubCapabilityOwnerNotify, hubCapabilityApplied, hubFeatureLaunchFaultSuccessor, hubCapabilityRelayNotifyType}
 
 // hubCapabilityOwnerNotify is advertised by a node whose spawn argument rule
 // accepts --owner-notify (hk 5360). The hub strips the flag for any other node;

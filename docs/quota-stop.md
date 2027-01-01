@@ -81,7 +81,7 @@ An implementer is not carried on by this close. Its announced stop is routed thr
 
 - **Who reads the role.** The replacement worker, from the stored submission it already loads, after the drain check. The node's websocket reader does no store I/O and files nothing for a quota stop. A stop for a job the hub does not carry on (a consult, a job it never spawned, an unreadable submission) goes to the ordinary loss relay, which owns its receipt: the worker never acknowledges that as a settled control event, so a relay that could not persist leaves the stop with its node.
 - **The fence.** The announcement's pane sequence (`seq=` in the reason) is stored with the hand-over row and sent as `stop_seq` on `worktree.handover_snapshot` (the node reads the job's own pane immediately before it pushes the snapshot ref, and publishes nothing for a pane that left the state: outcome `pane_changed`) and on `pane.close_op` (read again at the close boundary, after the worktree check). Each needs its capability: `handover_snapshot_stop_seq_v1` for the snapshot (a node without it is not asked; a dirty worktree is refused with `snapshot_stop_seq_unsupported`) and `pane_close_op_stop_seq_v1` for the close. A connected node without the close capability, or a stop that names no sequence, is filed as a plain loss, as before; a node that is not connected leaves the stop with it. A queued row is checked again when it is sent: a node that reconnects as an older binary releases a request not begun and the owner is told (`stop_seq_unsupported`).
-- **A blocked limit dialog.** The manager hands over an implementer blocked on its limit dialog, and herdr cannot resume a blocked pane. Such a row is not held for an idle pane: the hub's pre-close check and the node's close admit a blocked implementer only for this guarded hand-over close at the exact announced sequence (the node otherwise closes a blocked pane only for a reviewer, as a blocked implementer may be waiting on an ESC answer). The node skips the open-question guard for a hand-over bound to the announced sequence. The stopped pane cannot continue, so the successor gets the question in its brief.
+- **A blocked limit dialog.** The manager hands over an implementer blocked on its limit dialog, and herdr cannot resume a blocked pane. Such a row is not held for an idle pane: the hub's pre-close check and the node's close admit a blocked implementer only for this guarded hand-over close at the exact announced sequence (the node otherwise closes a blocked pane only for a reviewer, as a blocked implementer may be waiting on an ESC answer). The node skips the open-question guard only when the fenced hand-over also has [`question_carried: true`](node-commands.md#close-operations). An old row or a node without the capability retains the guard.
 - **The pointer.** The old record ends `quota_stop pool=<pool> handed_over_to=<new job>`, an implementer's pointer, as the requester contract below reads it (the sweep's hand-over of an exhausted pool still writes `replaced_by=`).
 - **The decision.** The manager decided, so the hub does not repeat the §Implementer wait rule: it checks that the task still names the job, builds the successor on the same branch with `--exclude-pool` for the band the stop spent (an account-scoped stop excludes only the account), and stores one hand-over row. The stored successor carries the ordinary launch deadline — the stopped request's own when it is 600 to 3600 seconds, else 600 — not the 150 s a reviewer replacement gets, because the hand-over row, not a replacement budget, follows it (hk 11231). A clean, pushed branch continues on another host; dirty or unpushed work is saved as a verified snapshot where the node advertises `handover_snapshot_v1`; otherwise the hub refuses, leaves the pane open and records the refusal (for example, `dirty_worktree`).
 - **One decision per stop (hk 7362).** A stop is its quota window (pool, cause, account, reset), and an announced stop also carries the pane sequence it was seen in; two different sequences are two stops. Once a hand-over of the job for a stop has failed, that stop creates no second hand-over row and no second owner notice, whether it comes from a sweep or an announcement, and survives a restart, because the failed row is stored. A new window, or an announcement at another sequence, is decided afresh. The hub records each refusal but sends the owner only one `blocked` refusal notice per job and epoch (`pool-handover-failed:<job>:<epoch>`). It logs later refusals at INFO with the job and reason. A refused close names the node's rule, not a default: `pane_changed` (the pane left the stopped state before the close), `question_open` (an unfenced close or an older node found an open question), `dirty_worktree` or `unpushed_commits`. The owner's notice says what the hub leaves open: the pane stays open and the hub does not retry the stop, so the owner ends or respawns the job.
@@ -285,15 +285,21 @@ decides with the §Implementer rule (the job's start, the task's priority and
 
      Before the job-folder paragraph the hub quotes the last question if
      the most recent non-`info` lane event sent by the old pane asks one.
-     It checks up to 500 recent events from that host since the spawn request,
+     It reads up to 5,000 events per lookup in pages of 500, starting with
+     the newest events since the spawn request on the old host,
      ignoring stall and idle-wake notices. The note gives the event ID and UTC
      filing time and quotes the latest subsequent order or decision in the
-     old job's lane, if present. Each quote is limited to 1 KiB of source text.
+     old job's lane, including a delivery routed to its worker label when
+     the original destination was the job. Each quote is limited to 1 KiB of source text.
      Read the task comments for an answer after that time and follow it.
      Otherwise ask again as your own `decision` before the affected step and
-     continue independent work. A failed read adds a reminder to check the
-     comments. The hub warns on a failed read or an invalid or oversized
-     paragraph and proceeds with the validated brief.
+     continue independent work. A failed or incomplete question scan adds a
+     reminder to read the comments. An incomplete reply scan keeps the
+     question and says a reply may exist. The hub reserves room for the
+     shortest saved-notes command and tries the reminder if the quote cannot
+     fit or fails validation. If neither fits, the node keeps its guard.
+     The next hand-over removes the previous question between the exact
+     `[BEGIN HAND-OVER QUESTION]` and `[END HAND-OVER QUESTION]` lines.
 
      Both forms of the continuation note name the old job folder
      `<host>:jobs/<old job>/`, which ordinary cleanup removes. When the
@@ -336,7 +342,8 @@ decides with the §Implementer rule (the job's start, the task's priority and
      [the snapshot checks for `worktree.remove`](node-commands.md#snapshot).
   3. **Close.** The reconciler closes the old pane through `pane.close_op` to
      the job's node at its epoch, keeping `pane.close`'s open-question guard
-     for an implementer unless the hand-over carries `stop_seq`. The node writes the old record `lost` with
+     for an implementer unless the hand-over carries both `stop_seq` and
+     `question_carried: true`. The node writes the old record `lost` with
      `end_reason="quota_stop pool=<pool> replaced_by=<new job>"`, the pinned
      format (`TestQuotaStopEndReasonFormatIsPinned`), before the submit,
      because the spawn refuses a task still bound to a job that is not lost.
