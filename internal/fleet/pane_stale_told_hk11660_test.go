@@ -488,10 +488,13 @@ func TestStalePaneStepLeavesTheEndedPaneCount_hk11660(t *testing.T) {
 	}
 }
 
-// told appends the notice record as the job's newest event, an hour from now.
-func told(t *testing.T, a *App, job string) {
+// nodeNoteKinds are the node's own notes: each reader below skips them all.
+var nodeNoteKinds = []string{StalePaneToldKind, LongRunToldKind}
+
+// told appends the node note kind as the job's newest event, an hour from now.
+func told(t *testing.T, a *App, job, kind string) {
 	t.Helper()
-	if err := a.event(t.Context(), job, StalePaneToldKind, map[string]any{"activity_at": a.Now().Format(time.RFC3339Nano)}); err != nil {
+	if err := a.event(t.Context(), job, kind, map[string]any{"activity_at": a.Now().Format(time.RFC3339Nano)}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -503,35 +506,37 @@ func TestStalePaneRecordChangesNoEndOrWatcherState_hk11660(t *testing.T) {
 		"quota stop": {"kind": "job.lost", "reason": "quota_stop", "pool": "some-pool"},
 		"reaped":     {"kind": "job.reaped"},
 	} {
-		t.Run(name, func(t *testing.T) {
-			f := newPaneSweepFixture(t)
-			f.leftJob("j", "implementer")
-			if end != nil {
-				putEvent(t, f.a, "j", end["kind"].(string), end)
-			}
-			read := func() (Job, decisionMark, bool, time.Time) {
-				j, err := f.a.job("j")
-				if err != nil {
-					t.Fatal(err)
+		for _, kind := range nodeNoteKinds {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				f := newPaneSweepFixture(t)
+				f.leftJob("j", "implementer")
+				if end != nil {
+					putEvent(t, f.a, "j", end["kind"].(string), end)
 				}
-				_, announced := announcedQuotaStop(j)
-				return j, viewLedger(j.Events).decision(), announced, f.sweeper.paneSweepEndAt(j, f.now)
-			}
-			f.now = staleStart.Add(time.Hour)
-			before, mark, announced, endAt := read()
-			told(t, f.a, "j")
-			after, markAfter, announcedAfter, endAtAfter := read()
-			if len(after.Events) != len(before.Events)+1 {
-				t.Fatal("no record written")
-			}
-			before.Events, after.Events = nil, nil
-			if x, y := jsonText(t, before), jsonText(t, after); x != y {
-				t.Fatalf("job changed:\n%s\n%s", x, y)
-			}
-			if mark != markAfter || announced != announcedAfter || !endAt.Equal(endAtAfter) {
-				t.Fatalf("decision %+v → %+v, announced %v → %v, end %v → %v", mark, markAfter, announced, announcedAfter, endAt, endAtAfter)
-			}
-		})
+				read := func() (Job, decisionMark, bool, time.Time) {
+					j, err := f.a.job("j")
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, announced := announcedQuotaStop(j)
+					return j, viewLedger(j.Events).decision(), announced, f.sweeper.paneSweepEndAt(j, f.now)
+				}
+				f.now = staleStart.Add(time.Hour)
+				before, mark, announced, endAt := read()
+				told(t, f.a, "j", kind)
+				after, markAfter, announcedAfter, endAtAfter := read()
+				if len(after.Events) != len(before.Events)+1 {
+					t.Fatal("no record written")
+				}
+				before.Events, after.Events = nil, nil
+				if x, y := jsonText(t, before), jsonText(t, after); x != y {
+					t.Fatalf("job changed:\n%s\n%s", x, y)
+				}
+				if mark != markAfter || announced != announcedAfter || !endAt.Equal(endAtAfter) {
+					t.Fatalf("decision %+v → %+v, announced %v → %v, end %v → %v", mark, markAfter, announced, announcedAfter, endAt, endAtAfter)
+				}
+			})
+		}
 	}
 }
 
@@ -547,22 +552,24 @@ func jsonText(t *testing.T, v any) string {
 // The sweep closes a completed job's pane at the same time with or without the
 // record.
 func TestStalePaneRecordKeepsTheSweepsCloseTime_hk11660(t *testing.T) {
-	for _, record := range []bool{false, true} {
-		f := newPaneSweepFixture(t)
-		pane := f.job("r", "reviewer", "7")
-		putEvent(t, f.a, "r", "job.completed", map[string]any{})
-		end := f.activity("r")
-		// A working pane closes only at its deadline, an hour after the end.
-		f.status[pane] = "working"
-		if record {
-			f.now = end.Add(59 * time.Minute)
-			told(t, f.a, "r")
-		}
-		f.passAt(end.Add(time.Hour - time.Second))
-		early := f.closed()
-		f.passAt(end.Add(time.Hour))
-		if len(early) != 0 || !slices.Equal(f.closed(), []string{pane}) {
-			t.Fatalf("record %v: closed %v then %v", record, early, f.closed())
+	for _, kind := range nodeNoteKinds {
+		for _, record := range []bool{false, true} {
+			f := newPaneSweepFixture(t)
+			pane := f.job("r", "reviewer", "7")
+			putEvent(t, f.a, "r", "job.completed", map[string]any{})
+			end := f.activity("r")
+			// A working pane closes only at its deadline, an hour after the end.
+			f.status[pane] = "working"
+			if record {
+				f.now = end.Add(59 * time.Minute)
+				told(t, f.a, "r", kind)
+			}
+			f.passAt(end.Add(time.Hour - time.Second))
+			early := f.closed()
+			f.passAt(end.Add(time.Hour))
+			if len(early) != 0 || !slices.Equal(f.closed(), []string{pane}) {
+				t.Fatalf("record %v: closed %v then %v", record, early, f.closed())
+			}
 		}
 	}
 }
@@ -578,41 +585,45 @@ func (f *paneSweepFixture) passAt(now time.Time) {
 // A failed spawn is quiet, and so ended by the sweep, whether or not its owner
 // was told about its pane.
 func TestStalePaneRecordLeavesAFailedSpawnQuiet_hk11660(t *testing.T) {
-	f := newPaneSweepFixture(t)
-	putEvent(t, f.a, "j", "job.claim", map[string]any{"owner_lane": "owner", "task_id": "7", "role": "implementer"})
-	putEvent(t, f.a, "j", "job.cleanup_refused", map[string]any{"pane_id": "p-j", "label": "j"})
-	f.now = f.activity("j").Add(failedSpawnQuietAge)
-	quiet := func() bool {
-		j, err := f.a.job("j")
-		if err != nil {
-			t.Fatal(err)
+	for _, kind := range nodeNoteKinds {
+		f := newPaneSweepFixture(t)
+		putEvent(t, f.a, "j", "job.claim", map[string]any{"owner_lane": "owner", "task_id": "7", "role": "implementer"})
+		putEvent(t, f.a, "j", "job.cleanup_refused", map[string]any{"pane_id": "p-j", "label": "j"})
+		f.now = f.activity("j").Add(failedSpawnQuietAge)
+		quiet := func() bool {
+			j, err := f.a.job("j")
+			if err != nil {
+				t.Fatal(err)
+			}
+			failed, ok := failedSpawnOf(j)
+			if !ok {
+				t.Fatal("not a failed spawn")
+			}
+			return failed.quiet(f.now)
 		}
-		failed, ok := failedSpawnOf(j)
-		if !ok {
-			t.Fatal("not a failed spawn")
+		if !quiet() {
+			t.Fatal("not quiet without the record")
 		}
-		return failed.quiet(f.now)
-	}
-	if !quiet() {
-		t.Fatal("not quiet without the record")
-	}
-	told(t, f.a, "j")
-	if !quiet() {
-		t.Fatal("the record ended the quiet")
+		told(t, f.a, "j", kind)
+		if !quiet() {
+			t.Fatal("the record ended the quiet")
+		}
 	}
 }
 
 func TestStalePaneRecordKeepsTheJobDirsAge_JobDir_hk11660(t *testing.T) {
-	for _, record := range []bool{false, true} {
-		r := newTTLRig(t)
-		r.seedJob("j")
-		if record {
-			r.now = r.base.Add(72 * time.Hour)
-			told(t, r.a, "j")
-			r.now = r.base.Add(73 * time.Hour)
-		}
-		if got := line(r.pass(false), "j"); !strings.Contains(got, "reason=confirmed ") {
-			t.Fatalf("record %v: %q", record, got)
+	for _, kind := range nodeNoteKinds {
+		for _, record := range []bool{false, true} {
+			r := newTTLRig(t)
+			r.seedJob("j")
+			if record {
+				r.now = r.base.Add(72 * time.Hour)
+				told(t, r.a, "j", kind)
+				r.now = r.base.Add(73 * time.Hour)
+			}
+			if got := line(r.pass(false), "j"); !strings.Contains(got, "reason=confirmed ") {
+				t.Fatalf("record %v: %q", record, got)
+			}
 		}
 	}
 }
@@ -620,21 +631,23 @@ func TestStalePaneRecordKeepsTheJobDirsAge_JobDir_hk11660(t *testing.T) {
 // `panewire prune` reads the age of the newest event of a live job whose pane
 // is gone.
 func TestStalePaneRecordKeepsThePruneAge_hk11660(t *testing.T) {
-	for _, record := range []bool{false, true} {
-		r := newTTLRig(t)
-		putEvent(t, r.a, "j", "job.claim", map[string]any{"owner_lane": "owner", "task_id": "7", "role": "implementer"})
-		putEvent(t, r.a, "j", "job.spawned", map[string]any{"pane_id": "p-j", "label": "j"})
-		r.now = r.base.Add(48 * time.Hour)
-		if record {
-			told(t, r.a, "j")
-		}
-		var out bytes.Buffer
-		r.a.Out = &out
-		if err := r.a.hygiene(t.Context(), "prune", []string{"--job", "j"}); err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(out.String(), "job=j pane=p-j action=reap reason=stale-pane-absent") {
-			t.Fatalf("record %v: %q", record, out.String())
+	for _, kind := range nodeNoteKinds {
+		for _, record := range []bool{false, true} {
+			r := newTTLRig(t)
+			putEvent(t, r.a, "j", "job.claim", map[string]any{"owner_lane": "owner", "task_id": "7", "role": "implementer"})
+			putEvent(t, r.a, "j", "job.spawned", map[string]any{"pane_id": "p-j", "label": "j"})
+			r.now = r.base.Add(48 * time.Hour)
+			if record {
+				told(t, r.a, "j", kind)
+			}
+			var out bytes.Buffer
+			r.a.Out = &out
+			if err := r.a.hygiene(t.Context(), "prune", []string{"--job", "j"}); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), "job=j pane=p-j action=reap reason=stale-pane-absent") {
+				t.Fatalf("record %v: %q", record, out.String())
+			}
 		}
 	}
 }

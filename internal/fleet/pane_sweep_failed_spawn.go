@@ -237,11 +237,11 @@ func (f failedSpawn) ofAttempt(j Job) Job {
 }
 
 // quiet reports that no event is younger than failedSpawnQuietAge. Neither
-// the sweep's own records of a close or a reap nor a stale-pane notice is a
+// the sweep's own records of a close or a reap nor a note of the node is a
 // sign that the job is in use.
 func (f failedSpawn) quiet(now time.Time) bool {
 	return !slices.ContainsFunc(f.job.Events, func(ev Event) bool {
-		return ev.Kind != failedSpawnClosedKind && ev.Kind != paneSweepEndIntentKind && ev.Kind != StalePaneToldKind &&
+		return ev.Kind != failedSpawnClosedKind && ev.Kind != paneSweepEndIntentKind && !NodeNoteKind(ev.Kind) &&
 			now.Sub(ev.when) < failedSpawnQuietAge
 	})
 }

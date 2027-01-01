@@ -84,10 +84,10 @@ func (s *TaskPaneSweeper) paneSweepTakenOverLeft(ctx context.Context, a *App, j 
 		return paneSweepMatches(j, ag) && slices.Contains(paneSweepIdleStatus, ag.Status)
 	})
 	recent := slices.ContainsFunc(j.Events, func(ev Event) bool {
-		// The sweep's own notice and intent say nothing of the job's use. A
+		// The node's own notes and the sweep's intent say nothing of the job's use. A
 		// withdrawn intent does count, so a refused close waits before it is
 		// tried again.
-		own := ev.Kind == StalePaneToldKind || ev.Kind == paneSweepEndIntentKind && !payloadBool(ev.Payload, "cancelled")
+		own := NodeNoteKind(ev.Kind) || ev.Kind == paneSweepEndIntentKind && !payloadBool(ev.Payload, "cancelled")
 		return !own && now.Sub(ev.when) < paneSweepTakenOverAge
 	})
 	if !idle || recent || s.PaneDelivered == nil || !paneSweepNoOpenQuestion(a, j, now) {

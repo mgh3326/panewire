@@ -3,6 +3,7 @@ package panewire
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
@@ -264,6 +265,12 @@ func (client *HubClient) sweepTaskPanes(ctx context.Context, sweeper *fleet.Task
 	if listed {
 		client.writeStalePaneListing(ctx, stale)
 	}
+	// The long runs with nothing pushed are judged after the stale panes, on
+	// the node's own pass only, and outside taskPaneSweepMu: it asks each
+	// job's remote (internal/fleet/long_run_notice.go).
+	if err == nil {
+		sweeper.TellLongRuns(ctx, app, client.longRunNoticeSetting())
+	}
 	// Reports an ended job announced but never published are retried here, on
 	// their own budget and outside taskPaneSweepMu: an upload that waits on hk
 	// must not hold the hub's pane.sweep command (report_republish.go). The job
@@ -380,6 +387,28 @@ func (client *HubClient) expireJobDirs(ctx context.Context, app *fleet.App, expi
 		return nil
 	}
 	return listing
+}
+
+// longRunNoticeSetting is spawn.json's long_run_notice, read on each pass; nil,
+// the defaults, when the file or the key is absent or the file cannot be read.
+// It does not go through the spawn config loader, so a file that refuses spawns
+// (enabled false) still turns the notice off.
+func (client *HubClient) longRunNoticeSetting() json.RawMessage {
+	info, err := os.Lstat(client.spawnConfigPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 {
+		return nil
+	}
+	contents, err := os.ReadFile(client.spawnConfigPath)
+	if err != nil {
+		return nil
+	}
+	var config struct {
+		LongRunNotice json.RawMessage `json:"long_run_notice"`
+	}
+	if json.NewDecoder(bytes.NewReader(contents)).Decode(&config) != nil {
+		return nil
+	}
+	return config.LongRunNotice
 }
 
 // slogWarnWriter sends the fleet app's warning lines to the daemon's log.

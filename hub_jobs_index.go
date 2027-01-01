@@ -340,9 +340,9 @@ func reduceHubJobEvents(jobID string, events []hubIndexedEvent) hubJobReduction 
 	var r hubJobReduction
 	for i := range events {
 		ev := &events[i]
-		// A stale-pane notice is the node's own note, not the job's activity
-		// (internal/fleet/pane_stale_told.go).
-		if ev.kind != fleet.StalePaneToldKind && !ev.eventTime.Before(r.lastEvent) {
+		// The node's own notes are not the job's activity
+		// (fleet.NodeNoteKind).
+		if !fleet.NodeNoteKind(ev.kind) && !ev.eventTime.Before(r.lastEvent) {
 			r.lastEvent = ev.eventTime
 			r.lastEventKind = ev.kind
 		}
@@ -509,7 +509,7 @@ func (r hubJobReduction) activeJob() (HubActiveJob, bool) {
 func newHubIndexedJob(id string, dir os.FileInfo, settled bool, load hubJobEventsLoad) *hubIndexedJob {
 	job := &hubIndexedJob{id: id, dir: dir, settled: settled, events: load.events, ended: load.ended, bindings: load.bindings, reduction: reduceHubJobEvents(id, load.events)}
 	for i := range load.events {
-		if load.events[i].kind != fleet.StalePaneToldKind && load.events[i].eventTime.After(job.newest) {
+		if !fleet.NodeNoteKind(load.events[i].kind) && load.events[i].eventTime.After(job.newest) {
 			job.newest = load.events[i].eventTime
 		}
 	}

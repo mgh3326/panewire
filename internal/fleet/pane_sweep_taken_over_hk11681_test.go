@@ -212,14 +212,16 @@ func TestPaneSweepKeepsAnImplementerNotTakenOver_hk11681(t *testing.T) {
 	}
 }
 
-// The stale notice's own record is no activity.
+// A note of the node is no activity.
 func TestPaneSweepTakenOverIgnoresTheStaleNoticeRecord_hk11681(t *testing.T) {
-	r := newTakenOver(t, nil)
-	r.resumed()
-	r.now = r.now.Add(time.Hour)
-	putEvent(t, r.a, "j", StalePaneToldKind, map[string]any{})
-	r.at(61)
-	r.wantClosed()
+	for _, kind := range nodeNoteKinds {
+		r := newTakenOver(t, nil)
+		r.resumed()
+		r.now = r.now.Add(time.Hour)
+		putEvent(t, r.a, "j", kind, map[string]any{})
+		r.at(61)
+		r.wantClosed()
+	}
 }
 
 // What changes between the decision and the close keeps the pane.

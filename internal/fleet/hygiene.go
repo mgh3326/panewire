@@ -114,7 +114,7 @@ func (a *App) hygiene(ctx context.Context, kind string, args []string) error {
 			reason = a.reapPRKeep(ctx, j, parents, prs)
 		}
 		if kind == "prune" && reason == "live" && !present && !j.Keep {
-			events := slices.DeleteFunc(slices.Clone(j.Events), func(ev Event) bool { return ev.Kind == StalePaneToldKind })
+			events := slices.DeleteFunc(slices.Clone(j.Events), func(ev Event) bool { return NodeNoteKind(ev.Kind) })
 			if len(events) > 0 && a.Now().Sub(events[len(events)-1].when) >= staleAge {
 				reason = "stale-pane-absent"
 			}

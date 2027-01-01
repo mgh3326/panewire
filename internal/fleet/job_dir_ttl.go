@@ -393,11 +393,11 @@ func (p *JobDirTTL) decide(ctx context.Context, a *App, root, id string, panes j
 			return keep("failure-refresh-pending")
 		}
 		archivedReceipts := validatedArchiveReportReceipts(ctx, path, id, j)
-		// An archived receipt and a stale-pane notice are the node's own
-		// records: neither is activity that makes the dir younger.
+		// An archived receipt and the node's own notes are its own records:
+		// none is activity that makes the dir younger.
 		ownRecords := slices.Collect(maps.Keys(archivedReceipts))
 		for _, ev := range j.Events {
-			if ev.Kind == StalePaneToldKind {
+			if NodeNoteKind(ev.Kind) {
 				ownRecords = append(ownRecords, ev.name)
 			}
 		}
