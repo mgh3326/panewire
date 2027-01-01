@@ -1097,3 +1097,182 @@ func TestBrowserShellRecheck(t *testing.T) {
 		t.Fatal("replacement shell overwrote complete evidence")
 	}
 }
+
+type browserHerdr func(line string) fleet.Result
+
+func (herdr browserHerdr) Run(_ context.Context, c fleet.Command) fleet.Result {
+	return herdr(strings.Join(c.Args, " "))
+}
+
+func TestBrowserUnrestoredPaneStartsGrace(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, ".config", "panewire")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeMode0600(t, dir, "browsers.json", `{"scope":"jobs"}`)
+	db := NewMemoryStore(t)
+	defer db.Close()
+	now := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
+	client := &HubClient{machineID: "sample", outbox: db, now: func() time.Time { return now }}
+	procs := browserFixture(t, "linux")
+	other := procs[10]
+	other.PID, other.parent = 20, 1
+	procs[20] = other
+	unrestored := false
+	app := &fleet.App{Runner: browserHerdr(func(line string) fleet.Result {
+		switch {
+		case line == "pane list":
+			return fleet.Result{Out: `{"result":{"panes":[{"pane_id":"p"},{"pane_id":"q"}]}}`}
+		case line == "pane process-info --pane p" && unrestored:
+			return fleet.Result{Code: 1, Err: `{"error":{"code":"pane_not_found"}}`}
+		case line == "pane process-info --pane p":
+			return fleet.Result{Out: `{"result":{"process_info":{"shell_pid":10,"foreground_processes":[]}}}`}
+		case line == "pane process-info --pane q":
+			return fleet.Result{Out: `{"result":{"process_info":{"shell_pid":20,"foreground_processes":[]}}}`}
+		case line == "pane get p" && unrestored:
+			return fleet.Result{Out: `{"result":{"pane":{"pane_id":"p","restore_error":"Saved directory is unavailable."}}}`}
+		}
+		return fleet.Result{Code: 1, Err: "unexpected call"}
+	})}
+	var listing browserListing
+	var writes int
+	b := browserObserver{home: home,
+		sameShell: func(browserProc) bool { return true },
+		processes: func(context.Context) (map[int]browserProc, error) { return procs, nil },
+		shells:    app.BrowserShells,
+		ledger:    func() ([]fleet.BrowserJob, error) { return nil, nil },
+		put: func(_ context.Context, _, _, _, body string) error {
+			writes++
+			listing = browserListing{}
+			return json.Unmarshal([]byte(body), &listing)
+		},
+	}
+	b.pass(t.Context(), client)
+	if writes != 1 || len(listing.Rows) != 1 || listing.Rows[0].Reason != "live_pane" || listing.Rows[0].Pane != "p" {
+		t.Fatalf("writes %d, listing %+v", writes, listing)
+	}
+	unrestored = true
+	now = now.Add(5 * time.Minute)
+	b.pass(t.Context(), client)
+	if writes != 2 || len(listing.Rows) != 1 || listing.Rows[0].Reason != "grace" || listing.Rows[0].Pane != "p" {
+		t.Fatalf("writes %d, listing %+v", writes, listing)
+	}
+	var raw string
+	if err := db.db.QueryRow("SELECT owner FROM browser_owners WHERE pid=12").Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var owner browserOwner
+	if err := json.Unmarshal([]byte(raw), &owner); err != nil || owner.Pane != "p" || !owner.Gone.Equal(now) {
+		t.Fatalf("owner %+v %v", owner, err)
+	}
+}
+
+func TestBrowserFailedPassLog(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(old)
+	home := t.TempDir()
+	dir := filepath.Join(home, ".config", "panewire")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	db := NewMemoryStore(t)
+	defer db.Close()
+	now := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
+	client := &HubClient{machineID: "sample", outbox: db, now: func() time.Time { return now }}
+	var step string
+	bad := errors.New("MARKED_PRIVATE_VALUE")
+	b := browserObserver{home: home,
+		sameShell: func(browserProc) bool { return true },
+		processes: func(context.Context) (map[int]browserProc, error) {
+			if step == "processes" {
+				return nil, bad
+			}
+			return map[int]browserProc{}, nil
+		},
+		shells: func(context.Context) (map[string]int, error) {
+			switch step {
+			case "panes":
+				return nil, &fleet.BrowserPaneError{Pane: "p", Code: "pane_not_found", Err: bad}
+			case "pane list":
+				return nil, bad
+			case "shell_changed":
+				return map[string]int{"p": 999}, nil
+			}
+			return nil, nil
+		},
+		ledger: func() ([]fleet.BrowserJob, error) {
+			if step == "ledger" {
+				return nil, bad
+			}
+			return nil, nil
+		},
+		put: func(context.Context, string, string, string, string) error { return nil },
+	}
+	// pass runs n passes a minute apart and returns what they logged.
+	pass := func(failing string, n int) string {
+		t.Helper()
+		step = failing
+		client.outbox = db
+		if failing == "store" {
+			client.outbox = nil
+		}
+		logs.Reset()
+		for range n {
+			now = now.Add(time.Minute)
+			b.pass(t.Context(), client)
+		}
+		return logs.String()
+	}
+	silent := func(failing string, n int) {
+		t.Helper()
+		if got := pass(failing, n); got != "" {
+			t.Fatalf("%d %q passes logged %s", n, failing, got)
+		}
+	}
+	one := func(failing string, want ...string) {
+		t.Helper()
+		got := pass(failing, 1)
+		if strings.Count(got, "\n") != 1 || strings.Contains(got, "MARKED_PRIVATE_VALUE") {
+			t.Fatalf("%q logged %q", failing, got)
+		}
+		for _, part := range want {
+			if !strings.Contains(got, part) {
+				t.Fatalf("%q logged %q, want %s", failing, got, part)
+			}
+		}
+	}
+
+	// No setting file: nothing is observed or logged.
+	silent("processes", 10)
+
+	writeMode0600(t, dir, "browsers.json", `{"scope":"jobs"}`)
+	silent("processes", 4)
+	silent("", 1) // A working pass before the warning ends the run silently.
+	silent("processes", 4)
+	one("processes", "level=WARN", "step=processes")
+	silent("processes", 10)
+	one("panes", "level=WARN", "step=panes", "pane=p", "code=pane_not_found")
+	silent("panes", 10)
+	one("shell_changed", "level=WARN", "step=shell_changed")
+	one("ledger", "level=WARN", "step=ledger")
+	one("store", "level=WARN", "step=store")
+	one("pane list", "level=WARN", "step=panes", `pane=""`, `code=""`)
+	now = now.Add(24*time.Hour - 2*time.Minute)
+	silent("pane list", 1)
+	one("pane list", "level=WARN", "step=panes")
+	one("", "level=INFO", "works again")
+	silent("", 1)
+
+	// Removing the setting forgets the run.
+	silent("ledger", 4)
+	if err := os.Remove(filepath.Join(dir, "browsers.json")); err != nil {
+		t.Fatal(err)
+	}
+	silent("ledger", 1)
+	writeMode0600(t, dir, "browsers.json", `{"scope":"jobs"}`)
+	silent("ledger", 4)
+	one("ledger", "level=WARN", "step=ledger")
+}

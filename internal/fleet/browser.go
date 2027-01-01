@@ -1,15 +1,30 @@
 package fleet
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/herdrpanes"
 )
 
-// BrowserShells needs positive evidence for every listed pane. A missing
-// shell would make an open pane look abandoned (docs/browser-cleanup.md).
+// BrowserPaneError names the pane whose shell stopped BrowserShells. Code is
+// herdr's error code, empty when herdr gave none.
+type BrowserPaneError struct {
+	Pane, Code string
+	Err        error
+}
+
+func (e *BrowserPaneError) Error() string { return e.Err.Error() }
+
+func (e *BrowserPaneError) Unwrap() error { return e.Err }
+
+// BrowserShells needs positive evidence for every listed pane: its shell, or
+// proof that it has none. A missing shell would make an open pane look
+// abandoned (docs/browser-cleanup.md).
 func (a *App) BrowserShells(ctx context.Context) (map[string]int, error) {
 	panes, err := a.panes(ctx)
 	if err != nil {
@@ -17,12 +32,20 @@ func (a *App) BrowserShells(ctx context.Context) (map[string]int, error) {
 	}
 	shells := make(map[string]int, len(panes))
 	for _, p := range panes {
-		info, err := a.pinfo(ctx, p.Pane)
+		answer := a.processInfoAnswer(ctx, p.Pane)
+		info, err := parseProcessInfo(answer)
 		if err != nil {
-			return nil, err
+			var code string
+			if answer.Code != 0 {
+				code = cmp.Or(herdrpanes.ErrorCode([]byte(answer.Out)), herdrpanes.ErrorCode([]byte(answer.Err)))
+			}
+			if code == "pane_not_found" && a.paneUnrestored(ctx, p.Pane) {
+				continue
+			}
+			return nil, &BrowserPaneError{Pane: p.Pane, Code: code, Err: err}
 		}
 		if info.ShellPID <= 0 || shells[p.Pane] != 0 {
-			return nil, errors.New("ambiguous pane shell")
+			return nil, &BrowserPaneError{Pane: p.Pane, Err: errors.New("ambiguous pane shell")}
 		}
 		shells[p.Pane] = info.ShellPID
 	}

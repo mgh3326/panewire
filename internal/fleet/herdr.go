@@ -395,8 +395,32 @@ type processInfo struct {
 	} `json:"foreground_processes"`
 }
 
+// paneUnrestored reports that `pane get` answers this same pane with a restore
+// error: herdr could not restore it after a restart, so it has no shell and no
+// screen. Any other answer proves nothing.
+func (a *App) paneUnrestored(ctx context.Context, pane string) bool {
+	get := a.call(ctx, "herdr", "pane", "get", pane)
+	var answer struct {
+		Result struct {
+			Pane struct {
+				ID           string `json:"pane_id"`
+				RestoreError string `json:"restore_error"`
+			} `json:"pane"`
+		} `json:"result"`
+	}
+	return get.Code == 0 && json.Unmarshal([]byte(get.Out), &answer) == nil &&
+		answer.Result.Pane.ID == pane && strings.TrimSpace(answer.Result.Pane.RestoreError) != ""
+}
+
 func (a *App) pinfo(ctx context.Context, pane string) (processInfo, error) {
-	r := a.call(ctx, "herdr", "pane", "process-info", "--pane", pane)
+	return parseProcessInfo(a.processInfoAnswer(ctx, pane))
+}
+
+func (a *App) processInfoAnswer(ctx context.Context, pane string) Result {
+	return a.call(ctx, "herdr", "pane", "process-info", "--pane", pane)
+}
+
+func parseProcessInfo(r Result) (processInfo, error) {
 	var p processInfo
 	if e := check(r, "process-info"); e != nil {
 		return p, e

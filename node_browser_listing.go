@@ -44,6 +44,37 @@ type browserObserver struct {
 	invalid, lastBody      [32]byte
 	lastWrite, nextVerdict time.Time
 	retry                  bool
+	// Consecutive failed passes, and the step and time of the last warning.
+	failures   int
+	warnedStep string
+	warnedAt   time.Time
+}
+
+// failed counts a pass that stopped at step. The fifth in a row warns, then a
+// new step or a day does (docs/browser-cleanup.md).
+func (b *browserObserver) failed(now time.Time, step string, err error) {
+	b.failures++
+	if b.failures < 5 || step == b.warnedStep && now.Sub(b.warnedAt) < 24*time.Hour {
+		return
+	}
+	attrs := []any{"step", step}
+	if step == "panes" {
+		// The error text holds command output, so only these two fields go
+		// out. Both stay empty when no single pane failed.
+		pane := &fleet.BrowserPaneError{}
+		errors.As(err, &pane)
+		attrs = append(attrs, "pane", pane.Pane, "code", pane.Code)
+	}
+	slog.Warn("browser listing pass keeps failing", attrs...)
+	b.warnedStep, b.warnedAt = step, now
+}
+
+// observed ends a run of failed passes.
+func (b *browserObserver) observed() {
+	if b.warnedStep != "" {
+		slog.Info("browser listing pass works again")
+	}
+	b.failures, b.warnedStep = 0, ""
 }
 
 // An unreadable session configuration is missing pane evidence. Only
@@ -123,6 +154,7 @@ func (b *browserObserver) pass(ctx context.Context, client *HubClient) {
 	cfg, ok := b.setting()
 	if !ok {
 		b.nextVerdict = time.Time{}
+		b.failures, b.warnedStep = 0, ""
 		return
 	}
 	now := client.nowUTC()
@@ -136,28 +168,37 @@ func (b *browserObserver) pass(ctx context.Context, client *HubClient) {
 			break
 		}
 		if !errors.Is(err, errBrowserChanged) || attempt == 3 || ctx.Err() != nil {
+			b.failed(now, "processes", err)
 			return
 		}
 	}
 	panes, err := b.shells(ctx)
 	if err != nil {
+		b.failed(now, "panes", err)
 		return
 	}
 	pass := browserPass{home: b.home, config: cfg, now: now, shells: map[browserID]string{}}
 	for pane, pid := range panes {
 		shell, ok := procs[pid]
 		if !ok || pane == "" || pass.shells[shell.browserID] != "" || !b.sameShell(shell) {
+			b.failed(now, "shell_changed", nil)
 			return
 		}
 		pass.shells[shell.browserID] = pane
 	}
 	pass.jobs, err = b.ledger()
 	if err != nil {
+		b.failed(now, "ledger", err)
 		return
 	}
 	roots, live := browserTrees(procs, pass.shells)
 	owners, err := client.relayStore().browserOwners(ctx, pass, procs, live)
-	if err != nil || pass.now.Before(b.nextVerdict) && !b.retry {
+	if err != nil {
+		b.failed(now, "store", err)
+		return
+	}
+	b.observed()
+	if pass.now.Before(b.nextVerdict) && !b.retry {
 		return
 	}
 	listing := browserListing{Machine: client.machineID, At: pass.now, Scope: cfg.Scope, Rows: make([]browserRow, 0, len(roots))}

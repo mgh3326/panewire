@@ -2,7 +2,6 @@ package fleet
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -441,17 +440,7 @@ func (a *App) failedSpawnScreen(ctx context.Context, f failedSpawn, first failed
 		if first.hasAgent || (herdrpanes.ErrorCode([]byte(read.Out)) != "pane_not_found" && herdrpanes.ErrorCode([]byte(read.Err)) != "pane_not_found") {
 			return false, err
 		}
-		get := a.call(ctx, "herdr", "pane", "get", f.pane)
-		var answer struct {
-			Result struct {
-				Pane struct {
-					ID           string `json:"pane_id"`
-					RestoreError string `json:"restore_error"`
-				} `json:"pane"`
-			} `json:"result"`
-		}
-		if get.Code != 0 || json.Unmarshal([]byte(get.Out), &answer) != nil ||
-			answer.Result.Pane.ID != f.pane || strings.TrimSpace(answer.Result.Pane.RestoreError) == "" {
+		if !a.paneUnrestored(ctx, f.pane) {
 			return false, err
 		}
 		return true, nil
