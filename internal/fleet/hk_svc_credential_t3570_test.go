@@ -134,7 +134,7 @@ func svcCredCallers() []svcCredCaller {
 			if err != nil {
 				return err
 			}
-			_, _, err = store.ReadReps(ctx, "")
+			_, _, err = store.ReadReps(ctx, "", 0)
 			return err
 		}},
 		{name: "presence", route: "/v1/quota/presence", call: func(ctx context.Context, t *testing.T) error {

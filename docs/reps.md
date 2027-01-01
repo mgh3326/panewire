@@ -11,9 +11,22 @@ is unchanged.
   envelope. Outcome fields (first CI green, findings by severity, revert,
   time to merge, experiment) ride inside `notes`, as pacelever sends them.
   `origin_id` is the upsert key, so a retry cannot duplicate a successful write.
-- `panewire reps list` reads `GET /v1/bench/reps?limit=5000` and merges local
-  pending intents; `--profile`, `--grade`, `--effort`, `--area` and `--limit`
-  filter client side. `--json` prints `{"reps": [...], "source": ...}`.
+- `panewire reps list` and `compare` read `GET /v1/bench/reps?limit=5000`, and
+  add `profile=P` when `--profile` is set. hk filters by `profile` only and
+  returns its newest rows first by insertion id, up to `limit`. `--grade`,
+  `--effort`, `--area` and `--limit` filter client side, and `--profile` is
+  checked again after hydration, so the client filter stays the last word.
+  `--grade` and `--effort` are never sent: rows under a replaced effort are
+  settled on the client.
+- `panewire reps list --limit N` (N from 1 to 5000, with no `--grade`,
+  `--effort` or `--area`) reads `limit=N` instead. `list` then sorts what hk
+  returned by `recorded_at` and cuts to N, so the output equals the first N of
+  the full read only while hk's newest-N by insertion id are the newest N by
+  `recorded_at`. A writer clock running ahead, or a row inserted later with an
+  older `recorded_at`, can change the first N; the full read has no such gap.
+- Local pending intents are merged in every read. `--json` prints
+  `{"reps": [...], "source": ...}`. The source gets `-truncated` only for a
+  full-window read that hit 5000 rows; a `--limit` that hk met is not truncated.
 - `panewire reps compare` groups by `profile@effort` with `count`, `completed`,
   `rounds` and `blockers`.
 - `panewire reps pending list|retry origin:N|drop origin:N` manages intents a

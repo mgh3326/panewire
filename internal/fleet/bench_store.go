@@ -187,14 +187,28 @@ func (s *BenchStore) retryRep(ctx context.Context, r Rep) (Rep, error) {
 	return r, nil
 }
 
-// ReadReps lists the stored reps, merging any local pending intents. The source
-// is "handoffkeep" (with "-truncated" at the 5000-row window), or "local".
-func (s *BenchStore) ReadReps(ctx context.Context, profile string) ([]Rep, string, error) {
+// repsWindow is the most rows hk returns for one read. hk orders them newest
+// first by insertion id, and its read is capped at this many.
+const repsWindow = 5000
+
+// ReadReps lists the stored reps, merging any local pending intents. hk filters
+// by profile and returns at most limit rows, or the full repsWindow when limit
+// is 0. The source is "handoffkeep", with "-truncated" when a full-window read
+// reached the cap. docs/reps.md, "Reps", says what each read asks.
+func (s *BenchStore) ReadReps(ctx context.Context, profile string, limit int) ([]Rep, string, error) {
 	var body struct {
 		Reps []Rep `json:"reps"`
 	}
 	source := "handoffkeep"
-	if err := s.hk.request(ctx, http.MethodGet, "/v1/bench/reps?limit=5000", nil, &body); err != nil {
+	window := repsWindow
+	if limit > 0 {
+		window = limit
+	}
+	query := url.Values{"limit": {strconv.Itoa(window)}}
+	if profile != "" {
+		query.Set("profile", profile)
+	}
+	if err := s.hk.request(ctx, http.MethodGet, "/v1/bench/reps?"+query.Encode(), nil, &body); err != nil {
 		return nil, source, err
 	}
 	rows := make([]Rep, 0, len(body.Reps))
@@ -227,7 +241,9 @@ func (s *BenchStore) ReadReps(ctx context.Context, profile string) ([]Rep, strin
 		rows = append(rows, r)
 	}
 	uniqueRepRows(rows)
-	if len(body.Reps) >= 5000 {
+	// A read that asked for a limit answers its question when hk meets it, so
+	// only a full-window read can be truncated.
+	if limit == 0 && len(body.Reps) >= repsWindow {
 		source += "-truncated"
 	}
 	return rows, source, nil

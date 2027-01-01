@@ -210,7 +210,7 @@ func (a *App) repsList(ctx context.Context, command string, args []string, out, 
 	if err != nil {
 		return fail(exitConfig, "%v", err)
 	}
-	rows, source, err := store.ReadReps(ctx, values["profile"])
+	rows, source, err := store.ReadReps(ctx, values["profile"], repsHKLimit(command, values))
 	if err != nil {
 		return fail(exitUsage, "%v", err)
 	}
@@ -335,6 +335,21 @@ func (a *App) repsPending(ctx context.Context, args []string, out io.Writer) err
 		return fail(exitUsage, "pending origin not found")
 	}
 	return fail(exitUsage, "reps pending requires list, retry or drop")
+}
+
+// repsHKLimit is the row count to ask hk for, or 0 for its full window. Only
+// `list --limit N`, with N from 1 to repsWindow and no --grade, --effort or
+// --area, asks for N: hk then returns its newest N rows, which are the first N
+// rows list prints when recorded_at follows insertion order (docs/reps.md).
+func repsHKLimit(command string, values map[string]string) int {
+	if command != "list" || values["grade"] != "" || values["effort"] != "" || values["area"] != "" {
+		return 0
+	}
+	n, err := strconv.Atoi(values["limit"])
+	if err != nil || n < 1 || n > repsWindow {
+		return 0
+	}
+	return n
 }
 
 func intFlag(values map[string]string, name string, def int) (int, error) {
