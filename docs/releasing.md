@@ -56,13 +56,14 @@ still stamps `pw-<first 7 hex of HEAD>`.
 A push to `main` does not always run the tests again. The pull request run
 tests the merge result, and when its `ci-ok` job passes, it uploads the
 artifact `tested-tree-<git tree>`, kept 14 days, with the answer of
-`store-paths`. On the push, the `reuse` job of `.github/workflows/ci.yml` asks
+`store-paths` and the tree of the base it merged into. On the push, the `reuse`
+job of `.github/workflows/ci.yml` asks
 `scripts/ci-reuse-tree.py` whether the tree of the pushed commit is there:
 
 | Answer | When | Skipped on that push |
 |---|---|---|
 | `tests=true` | an unexpired artifact of that exact tree, from a successful `pull_request` run of `ci.yml` whose head is in this repository | `post-test`, `post-shard` |
-| `db=true` | the same, `store` is `false`, and the push run of `ci.yml` on `main` succeeded for the head `main` had before this push | `postgres`, `mysql` |
+| `db=true` | the same, `store` is `false`, that base tree is the tree `main` had before this push, and the push run of `ci.yml` on `main` succeeded for that head | `postgres`, `mysql` |
 
 Everything else runs everything: another tree, no artifact, a pull request
 from a fork, an API error, no answer within 60 seconds, or a `reuse` job that

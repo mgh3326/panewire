@@ -12,8 +12,10 @@ The pull request run's ci-ok job uploads the artifact tested-tree-<tree>.
 tests=true only when an unexpired artifact of that exact name belongs to a
 successful pull_request run of .github/workflows/ci.yml from this repository
 and names the same tree. db=true only when it also records store=false (that
-run skipped the databases because the change does not touch the inbox store)
-and CI's push run on main succeeded for BEFORE_SHA. A red or cancelled run
+run skipped the databases because the change does not touch the inbox store),
+the base it merged into has BEFORE_SHA's tree, so that the change judged is the
+change pushed, and CI's push run on main succeeded for BEFORE_SHA. A red or
+cancelled run
 there may be the only one that ran the databases on an earlier store change, so
 this push then runs them. A green one ran them or, by this same rule, follows a
 run that did.
@@ -64,7 +66,7 @@ def main_passed(api, repo, sha):
 
 
 def lookup(api, repo, tree):
-    """(run id, the run skipped the databases) of a run that passed tree, or None."""
+    """(run id, its artifact's record) of a run that passed tree, or None."""
     name = f"tested-tree-{tree}"
     for artifact in json.loads(api(f"artifacts?name={name}&per_page=100"))["artifacts"]:
         if artifact["name"] != name or artifact["expired"] is not False:
@@ -81,7 +83,7 @@ def lookup(api, repo, tree):
         if record["tree"] != tree:
             note(f"run {run_id} does not count: its artifact names tree {record['tree']!r}")
             continue
-        return run_id, record["store"] == "false"
+        return run_id, record
     return None
 
 
@@ -92,21 +94,28 @@ def main():
         tree = output(["git", "rev-parse", "HEAD^{tree}"], deadline).decode().strip()
         repo = os.environ["GITHUB_REPOSITORY"]
 
+        def repo_api(path):
+            return output(["gh", "api", f"repos/{repo}/{path}"], deadline)
+
         def api(path):
-            return output(["gh", "api", f"repos/{repo}/actions/{path}"], deadline)
+            return repo_api(f"actions/{path}")
 
         found = lookup(api, repo, tree)
         if found is None:
             note(f"no pull request run passed tree {tree}; every test runs")
         else:
-            run_id, no_store_change = found
+            run_id, record = found
             before = os.environ["BEFORE_SHA"]
             # Both answers or neither: an API error here must not leave tests=true.
-            db = no_store_change and main_passed(api, repo, before)
+            if record["store"] == "false":
+                if record.get("base") != json.loads(repo_api(f"git/commits/{before}"))["tree"]["sha"]:
+                    note(f"run {run_id} did not merge into the tree of {before}, so the databases run")
+                elif not main_passed(api, repo, before):
+                    note(f"no green main run of {before}, so the databases run")
+                else:
+                    db = True
             tests = True
             note(f"relied on run {run_id}: it passed tree {tree}")
-            if no_store_change and not db:
-                note(f"no green main run of {before}, so the databases run")
     except Exception as err:  # Any failure means "run everything".
         note(f"lookup failed, so every test runs: {type(err).__name__}: {err}")
     print(f"tests={str(tests).lower()}")

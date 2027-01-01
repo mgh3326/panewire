@@ -47,6 +47,9 @@ func TestCIReuseTreeLookup(t *testing.T) {
 	git("init", "-q", "-b", "main")
 	git("add", "-A")
 	git("commit", "-q", "-m", "base")
+	base := git("rev-parse", "HEAD^{tree}")
+	writeScratchFile(t, repo, "file.txt", "changed\n")
+	git("commit", "-q", "-am", "change")
 	tree := git("rev-parse", "HEAD^{tree}")
 
 	var step string
@@ -76,8 +79,8 @@ func TestCIReuseTreeLookup(t *testing.T) {
 		if err := json.Unmarshal(raw, &holds); err != nil {
 			t.Fatal(err)
 		}
-		if len(holds) != 2 || holds["tree"] != tree || holds["store"] != store {
-			t.Fatalf("record holds %v, want tree %s and store %q", holds, tree, store)
+		if len(holds) != 3 || holds["tree"] != tree || holds["store"] != store || holds["base"] != base {
+			t.Fatalf("record holds %v, want tree %s, store %q and base %s", holds, tree, store, base)
 		}
 		return raw
 	}
@@ -106,14 +109,15 @@ func TestCIReuseTreeLookup(t *testing.T) {
 		return raw
 	}
 
-	// answers is what the fake API serves: one artifact of one run, and CI's
-	// push runs on main for the head it had before the push.
+	// answers is what the fake API serves: one artifact of one run, and the
+	// tree and CI push runs of the head main had before the push.
 	before := strings.Repeat("b", 40)
 	type answers struct {
 		artifacts []map[string]any
 		run       map[string]any
 		file      []byte
 		mainRuns  []map[string]any
+		mainTree  string
 	}
 	passing := func() answers {
 		return answers{
@@ -122,7 +126,8 @@ func TestCIReuseTreeLookup(t *testing.T) {
 				"path": ".github/workflows/ci.yml", "event": "pull_request", "status": "completed", "conclusion": "success",
 				"head_repository": map[string]any{"full_name": ciReuseRepository},
 			},
-			file: zipped(record("false")),
+			file:     zipped(record("false")),
+			mainTree: base,
 			mainRuns: []map[string]any{{
 				"path": ".github/workflows/ci.yml", "event": "push", "head_branch": "main", "head_sha": before,
 				"status": "completed", "conclusion": "success",
@@ -141,6 +146,7 @@ func TestCIReuseTreeLookup(t *testing.T) {
 		run101   = "repos_owner_repo_actions_runs_101"
 		file7    = "repos_owner_repo_actions_artifacts_7_zip"
 		mainList = "repos_owner_repo_actions_workflows_ci.yml_runs_head_sha_"
+		commit   = "repos_owner_repo_git_commits_"
 		all      = "tests=true\ndb=true\n"
 		testOnly = "tests=true\ndb=false\n"
 		nothing  = "tests=false\ndb=false\n"
@@ -165,6 +171,13 @@ func TestCIReuseTreeLookup(t *testing.T) {
 		{name: "a green run of another commit", change: mainRunField("head_sha", strings.Repeat("c", 40)), want: testOnly},
 		{name: "a green run that is not a push", change: mainRunField("event", "workflow_dispatch"), want: testOnly},
 		{name: "API error on the main run", missing: mainList, want: nothing},
+		// As when a direct push restores an earlier tree: the run judged
+		// another change than the one pushed.
+		{name: "the run merged into another tree than main had", change: func(a *answers) { a.mainTree = strings.Repeat("d", 40) }, want: testOnly},
+		{name: "an artifact without a base", change: func(a *answers) {
+			a.file = zipped(encode(map[string]any{"tree": tree, "store": "false"}))
+		}, want: testOnly},
+		{name: "API error on the commit before the push", missing: commit, want: nothing},
 		{name: "no artifact", change: func(a *answers) { a.artifacts = []map[string]any{} }, want: nothing},
 		{name: "expired", change: func(a *answers) { a.artifacts[0]["expired"] = true }, want: nothing},
 		{name: "an artifact of another name", change: func(a *answers) { a.artifacts[0]["name"] = "tested-tree-0000" }, want: nothing},
@@ -197,6 +210,7 @@ func TestCIReuseTreeLookup(t *testing.T) {
 			for endpoint, body := range map[string][]byte{
 				list + tree + "_per_page_100": encode(map[string]any{"total_count": len(served.artifacts), "artifacts": served.artifacts}),
 				run101:                        encode(served.run),
+				commit + before:               encode(map[string]any{"tree": map[string]any{"sha": served.mainTree}}),
 				mainList + before + "_event_push_branch_main_per_page_100": encode(map[string]any{"workflow_runs": served.mainRuns}),
 				file7: served.file,
 			} {

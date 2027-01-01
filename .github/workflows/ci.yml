@@ -481,6 +481,8 @@ jobs:
         continue-on-error: true
         with:
           ref: ${{ inputs.ref }}
+          # The merge commit's first parent: the base the jobs merged into.
+          fetch-depth: 2
       - name: Record the tested tree
         id: tree
         if: ${{ github.event_name == 'pull_request' }}
@@ -492,7 +494,8 @@ jobs:
           STORE: ${{ github.event.pull_request.base.ref == 'main' && needs.store-paths.outputs.store || 'true' }}
         run: |
           tree=$(git rev-parse 'HEAD^{tree}')
-          jq -n --arg tree "$tree" --arg store "$STORE" '{tree: $tree, store: $store}' > "$RUNNER_TEMP/tested-tree.json"
+          base=$(git rev-parse 'HEAD^1^{tree}')
+          jq -n --arg tree "$tree" --arg store "$STORE" --arg base "$base" '{tree: $tree, store: $store, base: $base}' > "$RUNNER_TEMP/tested-tree.json"
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
       - name: Upload the tested tree
         if: ${{ github.event_name == 'pull_request' && steps.tree.outcome == 'success' }}

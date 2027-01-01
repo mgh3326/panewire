@@ -448,7 +448,7 @@ func TestCIWorkflowReuseIsBackedByThePullRequestRun(t *testing.T) {
 		}
 	}
 	checkout, record, upload := gate.Steps[1], gate.Steps[2], gate.Steps[3]
-	if !strings.HasPrefix(checkout.Uses, "actions/checkout@") || checkout.With["ref"] != "${{ inputs.ref }}" || checkout.If != onPullRequest {
+	if !strings.HasPrefix(checkout.Uses, "actions/checkout@") || checkout.With["ref"] != "${{ inputs.ref }}" || checkout.With["fetch-depth"] != 2 || checkout.If != onPullRequest {
 		t.Errorf("ci-ok must check out the commit the other jobs did: %+v", checkout)
 	}
 	if record.ID != "tree" || record.If != onPullRequest {
