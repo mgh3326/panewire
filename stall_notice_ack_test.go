@@ -11,13 +11,27 @@ import (
 )
 
 const (
-	stallAckDesign = "stalltest-design"
-	stallAckJob    = "stalltest-job"
-	stallAckPane   = "w1:worker"
-	stallAckEvent  = "stall:key"
+	stallAckDesign  = "stalltest-design"
+	stallAckOps     = "ops-lane"
+	stallAckJob     = "stalltest-job"
+	stallAckPane    = "w1:worker"
+	stallAckOpsPane = "w1:ops"
+	stallAckEvent   = "stall:key"
 )
 
-const stallAckLanes = `{"lanes":{"stalltest-design":{"machine":"host-a","pane":"w1:design"},"stalltest-job":{"machine":"host-a","pane":"w1:worker"}}}`
+const stallAckLanes = `{"lanes":{"stalltest-design":{"machine":"host-a","pane":"w1:design"},"ops-lane":{"machine":"host-a","pane":"w1:ops"},"stalltest-job":{"machine":"host-a","pane":"w1:worker"}}}`
+
+func stallAckLanesWith(jobRoute, extra string) string {
+	entries := []string{
+		`"stalltest-design":{"machine":"host-a","pane":"w1:design"}`,
+		`"ops-lane":{"machine":"host-a","pane":"w1:ops"}`,
+		`"stalltest-job":` + jobRoute,
+	}
+	if extra != "" {
+		entries = append(entries, extra)
+	}
+	return `{"lanes":{` + strings.Join(entries, ",") + `}}`
+}
 
 func stallAckHub(t *testing.T) (*HubServer, *hubAgent, *bytes.Buffer) {
 	t.Helper()
@@ -28,11 +42,14 @@ func stallAckHubLanes(t *testing.T, lanes string) (*HubServer, *hubAgent, *bytes
 	t.Helper()
 	logs := &bytes.Buffer{}
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	_, hk, closeHK := newFakeHandoffkeep(t)
+	t.Cleanup(closeHK)
 	h, err := NewHubServer(HubServerConfig{
 		Tokens:             map[string]string{"operator": "op", "host-a": "node"},
 		ReportRelayPath:    r20LanesFile(t, lanes),
 		DeliveryPolicyPath: "default",
 		InboxStorePath:     filepath.Join(t.TempDir(), "inbox.sqlite3"),
+		handoffkeep:        hk,
 		Now:                func() time.Time { return now },
 		Logger:             slog.New(slog.NewTextHandler(logs, nil)),
 	})
@@ -49,14 +66,29 @@ func stallAckHubLanes(t *testing.T, lanes string) (*HubServer, *hubAgent, *bytes
 		sessionSnapshot: &hubSessionSnapshotRecord{
 			sessions: []HubSession{
 				{PaneID: "w1:design", Status: "idle", Harness: "claude"},
+				{PaneID: stallAckOpsPane, Status: "working", Harness: "claude"},
 				{PaneID: stallAckPane, Status: "working", Harness: "claude"},
 			},
 			snapshotStatus: hubSnapshotStatusOK,
 			receivedAt:     now,
 		},
 	}
+	h.jobs[stallAckJob] = &hubJobRecord{
+		HubActiveJob: HubActiveJob{JobID: stallAckJob, AgentLabel: stallAckJob, Epoch: 1, OwnerLane: stallAckDesign, Pane: stallAckPane},
+		Node:         "host-a",
+	}
 	h.mu.Unlock()
 	return h, agent, logs
+}
+
+func stallAckSetPaneStatus(h *HubServer, pane, status string) {
+	h.mu.Lock()
+	for i := range h.nodes["host-a"].sessionSnapshot.sessions {
+		if h.nodes["host-a"].sessionSnapshot.sessions[i].PaneID == pane {
+			h.nodes["host-a"].sessionSnapshot.sessions[i].Status = status
+		}
+	}
+	h.mu.Unlock()
 }
 
 func stallAckKey(lane, kind, notifyType, eventID string) string {
@@ -81,20 +113,30 @@ func stallAckAck(t *testing.T, h *HubServer, item laneInboxItem, lane string, at
 	}
 }
 
+func stallAckAckOrder(t *testing.T, h *HubServer, eventID string) {
+	t.Helper()
+	order := stallAckRow(t, h, stallAckJob, "lane.event", "order", eventID)
+	stallAckAck(t, h, order, stallAckJob, h.now().Add(time.Second))
+}
+
 func stallAckText(job string) string {
 	return "[stall] job " + job + " pane " + stallAckPane + " owner owner idle 31 min examination stall-examination/key: screen-secret"
 }
 
-func stallAckNotice(eventID, notifyType, text string) hubJobEventPayload {
+func stallAckNoticeOn(lane, eventID, notifyType, text string) hubJobEventPayload {
 	return hubJobEventPayload{
-		JobID:      laneEventTransportID(stallAckDesign, eventID),
+		JobID:      laneEventTransportID(lane, eventID),
 		Epoch:      1,
-		OwnerLane:  stallAckDesign,
+		OwnerLane:  lane,
 		EventID:    eventID,
 		NotifyType: notifyType,
 		PaneID:     stallAckPane,
 		Text:       text,
 	}
+}
+
+func stallAckNotice(eventID, notifyType, text string) hubJobEventPayload {
+	return stallAckNoticeOn(stallAckDesign, eventID, notifyType, text)
 }
 
 func stallAckAssert(t *testing.T, h *HubServer, agent *hubAgent, logs *bytes.Buffer, eventID, wantType string, wantWake, wantInfoLog, wantWarn bool) {
@@ -147,8 +189,26 @@ func stallAckAssert(t *testing.T, h *HubServer, agent *hubAgent, logs *bytes.Buf
 	}
 }
 
-// A stall notice is filed as info when the job's newest order is acknowledged,
-// and stays blocked with its wake when it is not (hk 11995).
+func stallAckAssertOpsBlocked(t *testing.T, h *HubServer, logs *bytes.Buffer, eventID string) {
+	t.Helper()
+	items, err := h.inbox.store.list(stallAckOps, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("ops lane items=%d %+v, want one stall notice", len(items), items)
+	}
+	item := items[0]
+	if item.Event.EventID != eventID || item.Event.NotifyType != "blocked" || item.Class != "interrupt" || item.ReadAt != 0 || item.AckedAt != 0 || !item.MustAck {
+		t.Fatalf("ops-lane notice stored as %+v, want base-commit blocked interrupt", item)
+	}
+	if strings.Contains(logs.String(), "stall notice filed as info") {
+		t.Fatalf("unexpected info conversion on non-inbox-only lane: %q", logs.String())
+	}
+}
+
+// With the plain-case conditions true, an acknowledged newest order files the
+// notice as info; otherwise it stays blocked with its base delivery (hk 11995).
 func TestStallNoticeNewestOrderAckedFiledInfo(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	type testCase struct {
@@ -216,16 +276,14 @@ func TestStallNoticeNewestOrderAckedFiledInfo(t *testing.T) {
 		{
 			name: "text starts with cause",
 			setup: func(t *testing.T, h *HubServer) {
-				order := stallAckRow(t, h, stallAckJob, "lane.event", "order", "ev-order-cause")
-				stallAckAck(t, h, order, stallAckJob, now.Add(time.Second))
+				stallAckAckOrder(t, h, "ev-order-cause")
 			},
 			eventID: stallAckEvent, text: "Claude login changed: " + stallAckText(stallAckJob), wantType: "blocked", wantWake: true,
 		},
 		{
 			name: "job id not valid",
 			setup: func(t *testing.T, h *HubServer) {
-				order := stallAckRow(t, h, stallAckJob, "lane.event", "order", "ev-order-badjob")
-				stallAckAck(t, h, order, stallAckJob, now.Add(time.Second))
+				stallAckAckOrder(t, h, "ev-order-badjob")
 			},
 			eventID: stallAckEvent, text: stallAckText("not/a/job"), wantType: "blocked", wantWake: true,
 		},
@@ -246,8 +304,8 @@ func TestStallNoticeNewestOrderAckedFiledInfo(t *testing.T) {
 		cases = append(cases, testCase{
 			name: "newest order acked type " + typ,
 			setup: func(t *testing.T, h *HubServer) {
-				order := stallAckRow(t, h, stallAckJob, "lane.event", typ, "ev-"+typ)
-				stallAckAck(t, h, order, stallAckJob, now.Add(time.Second))
+				row := stallAckRow(t, h, stallAckJob, "lane.event", typ, "ev-"+typ)
+				stallAckAck(t, h, row, stallAckJob, now.Add(time.Second))
 			},
 			eventID: stallAckEvent, text: stallAckText(stallAckJob), wantType: "info", wantInfoLog: true,
 		})
@@ -266,115 +324,110 @@ func TestStallNoticeNewestOrderAckedFiledInfo(t *testing.T) {
 	}
 }
 
-// A job id may differ from the lane that holds its orders: a job-id-addressed
-// order is stored under the agent label, and a registered lane is keyed by its
-// own row name bound to the job (hk 11995).
-func TestStallNoticeResolvesJobLane(t *testing.T) {
-	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	registered := func(lane string) string {
-		return `{"lanes":{"stalltest-design":{"machine":"host-a","pane":"w1:design"},"stalltest-job":{"machine":"host-a","pane":"w1:worker"},"` + lane + `":{"machine":"host-a","pane":"w1:worker","job":"stalltest-job"}}}`
-	}
-	for _, tc := range []struct {
-		name      string
-		lanes     string
-		orderLane string
-		jobRecord bool
-		label     string
-	}{
-		{name: "routed agent label differs from job id", lanes: stallAckLanes, orderLane: "stalltest-label", jobRecord: true, label: "stalltest-label"},
-		{name: "registered spawn label differs from job id", lanes: registered("stalltest-label"), orderLane: "stalltest-label"},
-		{name: "registered takeover lane differs from job id", lanes: registered("stalltest-takeover"), orderLane: "stalltest-takeover", jobRecord: true, label: "stalltest-label"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h, agent, logs := stallAckHubLanes(t, tc.lanes)
-			if tc.jobRecord {
-				h.mu.Lock()
-				h.jobs[stallAckJob] = &hubJobRecord{HubActiveJob: HubActiveJob{JobID: stallAckJob, AgentLabel: tc.label, Epoch: 1, OwnerLane: stallAckDesign}, Node: "host-a"}
-				h.mu.Unlock()
-			}
-			order := stallAckRow(t, h, tc.orderLane, "lane.event", "order", "ev-lane-diff")
-			stallAckAck(t, h, order, tc.orderLane, now.Add(time.Second))
-			logs.Reset()
-			res := h.relayLaneEvent(stallAckNotice(stallAckEvent, "blocked", stallAckText(stallAckJob)), agent)
-			if res.ID == 0 || res.PersistFailed || res.Machine != "inbox" {
-				t.Fatalf("relay result=%+v, want an inbox item", res)
-			}
-			stallAckAssert(t, h, agent, logs, stallAckEvent, "info", false, true, false)
-		})
-	}
-}
-
-// The newest order is taken across every lane that can route orders to the
-// job's pane, not only one bound or label lane (hk 11995).
-func TestStallNoticeNewestOrderAcrossJobLanes(t *testing.T) {
-	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	allBound := `{"lanes":{` +
-		`"stalltest-design":{"machine":"host-a","pane":"w1:design"},` +
-		`"stalltest-job":{"machine":"host-a","pane":"w1:worker"},` +
-		`"stalltest-label":{"machine":"host-a","pane":"w1:worker","job":"stalltest-job"},` +
-		`"stalltest-takeover":{"machine":"host-a","pane":"w1:worker","job":"stalltest-job"}}}`
-	withAlias := `{"lanes":{` +
-		`"stalltest-design":{"machine":"host-a","pane":"w1:design"},` +
-		`"stalltest-alias":{"machine":"host-a","pane":"w1:worker"}}}`
+// Every failure of the plain-case conditions leaves the notice as on the base
+// commit even when the job-id lane has an acknowledged newest order (hk 11995).
+func TestStallNoticePlainCaseConditionsFailLeaveBlocked(t *testing.T) {
+	jobRoute := `{"machine":"host-a","pane":"w1:worker"}`
 	type testCase struct {
-		name     string
-		lanes    string
-		setup    func(t *testing.T, h *HubServer)
-		wantType string
-		wantWake bool
-		wantInfo bool
-	}
-	addJob := func(h *HubServer, label string) {
-		h.mu.Lock()
-		h.jobs[stallAckJob] = &hubJobRecord{
-			HubActiveJob: HubActiveJob{JobID: stallAckJob, AgentLabel: label, Epoch: 1, OwnerLane: stallAckDesign, Pane: stallAckPane},
-			Node:         "host-a",
-		}
-		h.mu.Unlock()
+		name    string
+		lanes   string
+		lane    string
+		sendNil bool
+		setup   func(t *testing.T, h *HubServer)
+		opsBase bool
 	}
 	cases := []testCase{
 		{
-			name:  "newer unacked label order over older acked takeover order",
-			lanes: allBound,
+			name:  "non inbox-only ops-lane idle",
+			lanes: stallAckLanes, lane: stallAckOps, opsBase: true,
 			setup: func(t *testing.T, h *HubServer) {
-				addJob(h, "stalltest-label")
-				older := stallAckRow(t, h, "stalltest-takeover", "lane.event", "order", "ev-older-takeover")
-				stallAckAck(t, h, older, "stalltest-takeover", now.Add(time.Second))
-				stallAckRow(t, h, "stalltest-label", "lane.event", "order", "ev-newer-unacked-label")
+				stallAckSetPaneStatus(h, stallAckOpsPane, "idle")
+				stallAckAckOrder(t, h, "ev-condition")
 			},
-			wantType: "blocked", wantWake: true,
 		},
 		{
-			name:  "newer acked job id order over older unacked takeover order",
-			lanes: allBound,
+			name:  "non inbox-only ops-lane working",
+			lanes: stallAckLanes, lane: stallAckOps, opsBase: true,
 			setup: func(t *testing.T, h *HubServer) {
-				addJob(h, "stalltest-label")
-				stallAckRow(t, h, "stalltest-takeover", "lane.event", "order", "ev-older-unacked-takeover")
-				newer := stallAckRow(t, h, stallAckJob, "lane.event", "order", "ev-newer-acked-jobid")
-				stallAckAck(t, h, newer, stallAckJob, now.Add(time.Second))
+				stallAckSetPaneStatus(h, stallAckOpsPane, "working")
+				stallAckAckOrder(t, h, "ev-condition")
 			},
-			wantType: "info", wantInfo: true,
 		},
 		{
-			name:  "newer acked label order over older unacked takeover order",
-			lanes: allBound,
-			setup: func(t *testing.T, h *HubServer) {
-				addJob(h, "stalltest-label")
-				stallAckRow(t, h, "stalltest-takeover", "lane.event", "order", "ev-older-unacked-takeover")
-				newer := stallAckRow(t, h, "stalltest-label", "lane.event", "order", "ev-newer-acked-label")
-				stallAckAck(t, h, newer, "stalltest-label", now.Add(time.Second))
-			},
-			wantType: "info", wantInfo: true,
+			name: "empty senderID", lanes: stallAckLanes, sendNil: true,
+			setup: func(t *testing.T, h *HubServer) { stallAckAckOrder(t, h, "ev-condition") },
 		},
 		{
-			name:  "acked order in alias lane for the same pane",
-			lanes: withAlias,
+			name: "no job record", lanes: stallAckLanes,
 			setup: func(t *testing.T, h *HubServer) {
-				addJob(h, "stalltest-label")
-				order := stallAckRow(t, h, "stalltest-alias", "lane.event", "order", "ev-alias-acked")
-				stallAckAck(t, h, order, "stalltest-alias", now.Add(time.Second))
+				h.mu.Lock()
+				delete(h.jobs, stallAckJob)
+				h.mu.Unlock()
+				stallAckAckOrder(t, h, "ev-condition")
 			},
-			wantType: "info", wantInfo: true,
+		},
+		{
+			name: "record on another node", lanes: stallAckLanes,
+			setup: func(t *testing.T, h *HubServer) {
+				h.mu.Lock()
+				h.jobs[stallAckJob].Node = "host-b"
+				h.mu.Unlock()
+				stallAckAckOrder(t, h, "ev-condition")
+			},
+		},
+		{
+			name: "agent label other than job id", lanes: stallAckLanes,
+			setup: func(t *testing.T, h *HubServer) {
+				h.mu.Lock()
+				h.jobs[stallAckJob].AgentLabel = "stalltest-other-label"
+				h.mu.Unlock()
+				stallAckAckOrder(t, h, "ev-condition")
+			},
+		},
+		{
+			name:  "another route names this job",
+			lanes: stallAckLanesWith(jobRoute, `"stalltest-alias":{"machine":"host-a","pane":"w1:other","job":"stalltest-job"}`),
+			setup: func(t *testing.T, h *HubServer) { stallAckAckOrder(t, h, "ev-condition") },
+		},
+		{
+			name:  "another route same machine and pane empty job",
+			lanes: stallAckLanesWith(jobRoute, `"stalltest-alias":{"machine":"host-a","pane":"w1:worker"}`),
+			setup: func(t *testing.T, h *HubServer) { stallAckAckOrder(t, h, "ev-condition") },
+		},
+		{
+			name:  "another route same machine and pane this job",
+			lanes: stallAckLanesWith(jobRoute, `"stalltest-alias":{"machine":"host-a","pane":"w1:worker","job":"stalltest-job"}`),
+			setup: func(t *testing.T, h *HubServer) { stallAckAckOrder(t, h, "ev-condition") },
+		},
+		{
+			name:  "another route same machine and pane another job",
+			lanes: stallAckLanesWith(jobRoute, `"stalltest-alias":{"machine":"host-a","pane":"w1:worker","job":"stalltest-other-job"}`),
+			setup: func(t *testing.T, h *HubServer) { stallAckAckOrder(t, h, "ev-condition") },
+		},
+		{
+			name:  "sink route on that pane",
+			lanes: stallAckLanesWith(jobRoute, `"stalltest-sink":{"machine":"host-a","pane":"w1:worker","sink":true}`),
+			setup: func(t *testing.T, h *HubServer) { stallAckAckOrder(t, h, "ev-condition") },
+		},
+		{
+			name:  "sink route naming this job",
+			lanes: stallAckLanesWith(jobRoute, `"stalltest-sink":{"machine":"host-a","pane":"w1:other","job":"stalltest-job","sink":true}`),
+			setup: func(t *testing.T, h *HubServer) { stallAckAckOrder(t, h, "ev-condition") },
+		},
+		{
+			name:  "job own route is a sink",
+			lanes: stallAckLanesWith(`{"machine":"host-a","pane":"w1:worker","sink":true}`, ""),
+			setup: func(t *testing.T, h *HubServer) { stallAckAckOrder(t, h, "ev-condition") },
+		},
+		{
+			name:  "job own route on another pane",
+			lanes: stallAckLanesWith(`{"machine":"host-a","pane":"w1:other"}`, ""),
+			setup: func(t *testing.T, h *HubServer) { stallAckAckOrder(t, h, "ev-condition") },
+		},
+		{
+			name:  "job own route bound to another job",
+			lanes: stallAckLanesWith(`{"machine":"host-a","pane":"w1:worker","job":"stalltest-other-job"}`, ""),
+			setup: func(t *testing.T, h *HubServer) { stallAckAckOrder(t, h, "ev-condition") },
 		},
 	}
 	for _, tc := range cases {
@@ -382,17 +435,34 @@ func TestStallNoticeNewestOrderAcrossJobLanes(t *testing.T) {
 			h, agent, logs := stallAckHubLanes(t, tc.lanes)
 			tc.setup(t, h)
 			logs.Reset()
-			res := h.relayLaneEvent(stallAckNotice(stallAckEvent, "blocked", stallAckText(stallAckJob)), agent)
-			if res.ID == 0 || res.PersistFailed || res.Machine != "inbox" {
+			lane := tc.lane
+			if lane == "" {
+				lane = stallAckDesign
+			}
+			event := stallAckNoticeOn(lane, stallAckEvent, "blocked", stallAckText(stallAckJob))
+			var res relayLaneEventResult
+			if tc.sendNil {
+				res = h.relayLaneEvent(event, nil)
+			} else {
+				res = h.relayLaneEvent(event, agent)
+			}
+			if res.ID == 0 || res.PersistFailed {
+				t.Fatalf("relay result=%+v, want a stored notice", res)
+			}
+			if tc.opsBase {
+				stallAckAssertOpsBlocked(t, h, logs, stallAckEvent)
+				return
+			}
+			if res.Machine != "inbox" {
 				t.Fatalf("relay result=%+v, want an inbox item", res)
 			}
-			stallAckAssert(t, h, agent, logs, stallAckEvent, tc.wantType, tc.wantWake, tc.wantInfo, false)
+			stallAckAssert(t, h, agent, logs, stallAckEvent, "blocked", true, false, false)
 		})
 	}
 }
 
-// The same stall event sent twice keeps one row with its first type, even when
-// the order's acknowledgement changes between the two sends (hk 11995).
+// The same stall event sent twice keeps one row with its first type, in both
+// directions of a change of the acknowledgement between the two (hk 11995).
 func TestStallNoticeDuplicateKeepsFirstType(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	t.Run("acknowledged between sends keeps blocked", func(t *testing.T) {
@@ -410,8 +480,7 @@ func TestStallNoticeDuplicateKeepsFirstType(t *testing.T) {
 	})
 	t.Run("new unacked order between sends keeps info", func(t *testing.T) {
 		h, agent, logs := stallAckHub(t)
-		order := stallAckRow(t, h, stallAckJob, "lane.event", "order", "ev-dup-info")
-		stallAckAck(t, h, order, stallAckJob, now.Add(time.Second))
+		stallAckAckOrder(t, h, "ev-dup-info")
 		e := stallAckNotice(stallAckEvent, "blocked", stallAckText(stallAckJob))
 		if res := h.relayLaneEvent(e, agent); res.ID == 0 || res.PersistFailed {
 			t.Fatalf("first relay=%+v", res)
@@ -427,7 +496,6 @@ func TestStallNoticeDuplicateKeepsFirstType(t *testing.T) {
 // A worker's blocked event and a stall-info: event are filed as on the base
 // commit whatever the job's order acknowledgement is (hk 11995).
 func TestStallNoticeOtherEventsUnchanged(t *testing.T) {
-	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name               string
 		eventID            string
@@ -461,8 +529,7 @@ func TestStallNoticeOtherEventsUnchanged(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, agent, logs := stallAckHub(t)
-			order := stallAckRow(t, h, stallAckJob, "lane.event", "order", "ev-other-"+tc.eventID)
-			stallAckAck(t, h, order, stallAckJob, now.Add(time.Second))
+			stallAckAckOrder(t, h, "ev-other-"+tc.eventID)
 			logs.Reset()
 			res := h.relayLaneEvent(stallAckNotice(tc.eventID, tc.notifyType, tc.text), agent)
 			if res.ID == 0 || res.PersistFailed || res.Machine != "inbox" {

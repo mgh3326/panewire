@@ -240,12 +240,16 @@ func (h *HubServer) receiveInbox(kind string, event *hubJobEventPayload, sender 
 			event.NotifyType = "decision"
 		}
 	}
-	// A stall notice for a job whose newest order in its own lane inbox is
-	// acknowledged is filed as info, not blocked: the author handled the order
-	// without a push and ended its turn, so it stays readable and wakes nobody.
+	// A stall notice is filed as info only in the plain case: the receiving
+	// lane is inbox-only now, the notice names a job the hub holds on the
+	// sender's node with its agent label equal to the job id, no other route
+	// names that job or that machine and pane (sinks included), the job's own
+	// route if any is not a sink and points at that machine and pane under an
+	// empty or same-job binding, and the newest order in the job-id lane is
+	// acknowledged. Any doubt leaves the notice blocked and its delivery alone.
 	if kind == "lane.event" && event.NotifyType == "blocked" && strings.HasPrefix(event.EventID, stallNoticeEventIDPrefix) {
-		if job, ok := stallNoticeJob(event.EventID, event.Text); ok {
-			acked, err := h.inbox.store.newestOrderAcked(h.stallNoticeLanes(job)...)
+		if job, pane, ok := stallNoticeJobPane(event.EventID, event.Text); ok && h.stallNoticePlainCase(lane, job, pane, senderID) {
+			acked, err := h.inbox.store.newestOrderAcked(job)
 			if err != nil {
 				h.logger.Warn("stall notice acknowledgement read failed", "job", job, "error", h.inbox.store.loggable("stall notice acknowledgement", err))
 			} else if acked {
@@ -488,54 +492,61 @@ func (h *HubServer) jobTaskID(ctx context.Context, jobID string) (string, *fleet
 	return "", app, nil
 }
 
-// stallNoticeLanes lists every lane key whose orders can reach a job's pane:
-// the job id, the job's agent label, rows bound to the job, and unsink routes
-// for the job's machine and pane. Their newest order decides the notice.
-func (h *HubServer) stallNoticeLanes(job string) []string {
+// stallNoticePlainCase reports whether every condition other than the store
+// read holds for converting a stall notice: inbox-only destination lane, a
+// matching job record on the sender node whose agent label is the job id, no
+// other route naming the job or this machine and pane (sinks included), and a
+// valid own route if present. It reads one route snapshot.
+func (h *HubServer) stallNoticePlainCase(lane, job, pane, senderID string) bool {
+	if h.inbox.policy.inboxOnlyClass(lane, h.now()) == "" || senderID == "" {
+		return false
+	}
 	h.mu.Lock()
 	record := h.jobs[job]
-	node, pane, label := "", "", ""
-	if record != nil {
-		node, pane, label = record.Node, record.Pane, record.AgentLabel
-	}
+	ok := record != nil && record.Node == senderID && record.AgentLabel == job
 	h.mu.Unlock()
-	lanes := []string{job}
-	seen := map[string]bool{job: true}
-	add := func(lane string) {
-		if lane == "" || seen[lane] {
-			return
-		}
-		seen[lane] = true
-		lanes = append(lanes, lane)
+	if !ok {
+		return false
 	}
-	add(label)
-	for lane, route := range loadReportRelayRoutes(h.reportRelayPath) {
-		if route.Sink {
+	routes, raw := loadReportRelayRouteSnapshot(h.reportRelayPath)
+	for key, route := range routes {
+		if key == job {
+			if route.Sink || route.Machine != senderID || route.Pane != pane || (route.Job != "" && route.Job != job) {
+				return false
+			}
 			continue
 		}
-		if route.Job == job || (record != nil && pane != "" && route.Machine == node && route.Pane == pane) {
-			add(lane)
+		machine, routePane := route.Machine, route.Pane
+		if rawRoute, exists := raw[key]; exists && route.Sink {
+			machine, routePane = rawRoute.Machine, rawRoute.Pane
+		}
+		if route.Job == job || (machine == senderID && routePane == pane) {
+			return false
 		}
 	}
-	return lanes
+	return true
 }
 
-// stallNoticeJob extracts <job> from a stall notice whose text starts with
-// "[stall] job <job> pane " and returns it when it is a valid job id. A notice
-// with a cause in front of "[stall]" does not match.
-func stallNoticeJob(eventID, text string) (string, bool) {
+// stallNoticeJobPane extracts <job> and <pane> from a stall notice whose text
+// starts with "[stall] job <job> pane <pane> owner " and returns them when the
+// job id is valid. A notice with a cause in front of "[stall]" does not match.
+func stallNoticeJobPane(eventID, text string) (string, string, bool) {
 	if !strings.HasPrefix(eventID, stallNoticeEventIDPrefix) {
-		return "", false
+		return "", "", false
 	}
 	rest, ok := strings.CutPrefix(text, "[stall] job ")
 	if !ok {
-		return "", false
+		return "", "", false
 	}
-	job, _, ok := strings.Cut(rest, " pane ")
+	job, rest, ok := strings.Cut(rest, " pane ")
 	if !ok || !hubJobIDPattern.MatchString(job) {
-		return "", false
+		return "", "", false
 	}
-	return job, true
+	pane, _, ok := strings.Cut(rest, " owner ")
+	if !ok || pane == "" {
+		return "", "", false
+	}
+	return job, pane, true
 }
 
 // inboxImmediate promotes an inbox-class event to immediate delivery when the
