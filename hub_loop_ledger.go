@@ -56,6 +56,7 @@ import (
 //   - fleet_status (scan): ticks and errors only.
 //   - pane_sweep (scan): ticks and errors only.
 //   - reviewer_end (scan): ticks and errors only.
+//   - old_rows (scan): ticks and errors only.
 //
 // Docs: docs/loops.md. The row format leaves room for per-node rows: every
 // row carries its own machine ("hub" here; hk 5117 adds node rows).
@@ -75,6 +76,7 @@ const (
 	loopFleetStatus        loopMechanism = "fleet_status"
 	loopPaneSweep          loopMechanism = "pane_sweep"
 	loopReviewerEnd        loopMechanism = "reviewer_end"
+	loopOldRows            loopMechanism = "old_rows"
 )
 
 // loopMechanisms is the closed row list: the daily document carries exactly
@@ -92,6 +94,7 @@ var loopMechanisms = []loopMechanism{
 	loopFleetStatus,
 	loopPaneSweep,
 	loopReviewerEnd,
+	loopOldRows,
 }
 
 type loopKind int
@@ -105,7 +108,7 @@ const (
 // passes (scan). The progress rule applies to flow mechanisms only.
 func loopKindOf(m loopMechanism) loopKind {
 	switch m {
-	case loopPoolTriggers, loopFleetStatus, loopPaneSweep, loopReviewerEnd:
+	case loopPoolTriggers, loopFleetStatus, loopPaneSweep, loopReviewerEnd, loopOldRows:
 		return loopKindScan
 	default:
 		return loopKindFlow
@@ -523,6 +526,14 @@ func (h *HubServer) loopInterval(m loopMechanism) time.Duration {
 			return 0
 		}
 		return h.fleetStatusInterval
+	case loopOldRows:
+		if h == nil {
+			return hubOldRowsCheckEvery
+		}
+		if h.oldRows.every <= 0 {
+			return 0
+		}
+		return h.oldRows.every
 	case loopPaneSweep:
 		if h == nil {
 			return defaultHubPaneSweepInterval

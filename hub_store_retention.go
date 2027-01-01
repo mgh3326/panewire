@@ -91,22 +91,42 @@ const retiredSpawnGrants = `SELECT so.node_id FROM spawn_operations so WHERE so.
 // spawn_attempt_start_by so retention advances (hk 6084).
 const retiredSpawnStartBy = `SELECT so.node_id FROM spawn_operations so WHERE so.status IN (` + spawnTerminalStatuses + `) AND so.terminal_ms>0 AND so.terminal_ms<? AND so.node_id IS NOT NULL AND EXISTS (SELECT 1 FROM spawn_attempt_start_by sb WHERE sb.node_id=so.node_id) ORDER BY so.terminal_ms,so.request_id LIMIT ?`
 
-// spawnOperationsRetirable are operations terminal past the cut that no other
-// row still needs. Each NOT EXISTS is one table that points at the operation
+// spawnEndedBefore is the condition on an operation so that it became terminal
+// before the bound cut.
+const spawnEndedBefore = `so.status IN (` + spawnTerminalStatuses + `) AND so.terminal_ms>0 AND so.terminal_ms<?`
+
+// spawnHold is one way another row still needs an ended operation so: when is
+// the SQL condition on so, and reason names it in the old-rows list.
+type spawnHold struct{ reason, when string }
+
+// spawnStillNeededBy is what keeps an ended operation from retention, its
+// reservation aside. Each condition is one row that points at the operation
 // while its row is live: an undelivered or unrecorded notification, an
 // unrecorded placement snapshot, an unfinished supersede landing, a queued or
-// unnotified consult, a live pool action of the job, and a reservation. A
-// failed or refused operation whose hk task-failure comment is unposted stays,
-// since the sweep still owes that comment.
-const spawnOperationsRetirable = `SELECT so.request_id FROM spawn_operations so WHERE so.status IN (` + spawnTerminalStatuses + `) AND so.terminal_ms>0 AND so.terminal_ms<?
- AND NOT (so.status IN ('failed','refused') AND so.task_fail_notice_ms=0)
- AND NOT EXISTS (SELECT 1 FROM spawn_notifications n WHERE n.request_id=so.request_id AND (n.delivered=0 OR n.telemetry_recorded=0))
- AND NOT EXISTS (SELECT 1 FROM spawn_placement_snapshots p WHERE p.request_id=so.request_id AND p.recorded=0)
- AND NOT EXISTS (SELECT 1 FROM supersede_landings l WHERE (l.request_id=so.request_id OR l.parent=so.request_id OR l.successor=so.request_id) AND l.state<>'done')
- AND NOT EXISTS (SELECT 1 FROM consult_requests c WHERE c.request_id=so.request_id AND (c.state IN ('queued','running') OR (c.state='answered' AND c.notified=0)))
- AND NOT EXISTS (SELECT 1 FROM pool_actions a WHERE a.job=so.job AND a.phase IN ('pending','guarded','settled'))
+// unnotified consult, or a live pool action of the job. A failed or refused
+// operation whose hk task-failure comment is unposted stays too, since the
+// sweep still owes that comment. The old-rows list (hub_old_rows.go) keeps
+// back the same rows.
+var spawnStillNeededBy = []spawnHold{
+	{"task_fail_notice_owed", `(so.status IN ('failed','refused') AND so.task_fail_notice_ms=0)`},
+	{"notification_owed", `EXISTS (SELECT 1 FROM spawn_notifications n WHERE n.request_id=so.request_id AND (n.delivered=0 OR n.telemetry_recorded=0))`},
+	{"snapshot_unrecorded", `EXISTS (SELECT 1 FROM spawn_placement_snapshots p WHERE p.request_id=so.request_id AND p.recorded=0)`},
+	{"supersede_landing_open", `EXISTS (SELECT 1 FROM supersede_landings l WHERE (l.request_id=so.request_id OR l.parent=so.request_id OR l.successor=so.request_id) AND l.state<>'done')`},
+	{"consult_live", `EXISTS (SELECT 1 FROM consult_requests c WHERE c.request_id=so.request_id AND (c.state IN ('queued','running') OR (c.state='answered' AND c.notified=0)))`},
+	{"pool_action_live", `EXISTS (SELECT 1 FROM pool_actions a WHERE a.job=so.job AND a.phase IN ('pending','guarded','settled'))`},
+}
+
+// spawnOperationsRetirable are operations terminal past the cut that no other
+// row still needs: none of spawnStillNeededBy, and no reservation.
+var spawnOperationsRetirable = func() string {
+	query := `SELECT so.request_id FROM spawn_operations so WHERE ` + spawnEndedBefore
+	for _, hold := range spawnStillNeededBy {
+		query += "\n AND NOT " + hold.when
+	}
+	return query + `
  AND NOT EXISTS (SELECT 1 FROM spawn_reservations r WHERE r.request_id=so.request_id)
  ORDER BY so.terminal_ms,so.request_id LIMIT ?`
+}()
 
 // terminalObligations are closed obligations past the cut: state moved out of
 // obligationOpen's set ('owed','noticed','exhausted', confirmed at

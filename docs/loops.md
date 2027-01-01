@@ -40,6 +40,7 @@ the first tick of the next date, then the bucket is dropped.
 | `fleet_status` | scan | — | — | — |
 | `pane_sweep` | scan | — | — | — |
 | `reviewer_end` | scan | — | — | — |
+| `old_rows` | scan | — | — | — |
 
 `last_tick` is the hub clock (`HubServer.now`); no `time.Now()` inline.
 Every pass ticks at its top, including passes that find nothing to do.

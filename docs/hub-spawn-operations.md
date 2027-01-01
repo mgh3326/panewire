@@ -2198,3 +2198,112 @@ design hk:doc `design/2026-11-18/pw-4898-hub-store-mysql` §2-§3).
   rollback it takes in what an older hub binary left, since that binary writes
   and seals history rows without touching the outboxes. Migration
   `0028_spawn_outboxes.sql` creates the Postgres tables and does the same copy.
+
+## Old rows
+
+Once a UTC day the hub writes the hk document `ops/hub-old-rows`
+(`hub_old_rows.go`): what could be cleared from ended requests, which is the
+`brief` inside `payload` and the body of a placement snapshot. It clears and
+deletes nothing. A later change may empty those two texts, never the rows, for
+rows such a list counted, after an approval.
+
+**An operation is listed** when its status is terminal, its `terminal_ms` is
+more than 30 days old, its brief is not empty, and none of these holds it:
+
+| Reason in `kept` | Holds the row while |
+|---|---|
+| `task_fail_notice_owed` | it is `failed` or `refused` and the task-failure comment is unposted |
+| `notification_owed` | a notification is undelivered or has unrecorded telemetry |
+| `snapshot_unrecorded` | a placement snapshot is unrecorded |
+| `supersede_landing_open` | a supersede landing that names it is not `done` |
+| `consult_live` | its consult is queued, running, or answered and unnotified |
+| `pool_action_live` | its job has a `pending`, `guarded` or `settled` pool action |
+| `task_role_held` | its reservation still holds a `task_role` |
+| `ladder_step_open` | its job has a `ladder_deferred_steps` row that is not `ended` |
+| `replacement_live` | an operation that is not terminal replaces its job (`replaced_from`, `ladder_step.parent`, or an implementer's `--parent-job`) |
+
+The first six are retention's own conditions (`spawnStillNeededBy`). The
+reservation itself does not hold a row back. `not_ended`,
+`ended_within_30_days` and `no_brief` (which includes an undecodable payload)
+are counted first and alone; every other reason that applies to a row is
+counted, so the reasons can add up to more than the rows kept.
+
+**A snapshot is listed** when `recorded=1`, no `placement_record_outbox` row
+names its attempt, and its operation is terminal for more than 30 days. The
+other rows are counted under `not_recorded`, `outbox_row`, `no_operation`,
+`operation_not_ended` or `operation_ended_within_30_days`, every one that
+applies.
+
+**The document** is JSON: `v`, `at`, `cutoff`, and `operations` and
+`snapshots`, each with `rows`, `bytes` of text, `weeks` (ISO week of the
+operation's end, UTC), `statuses`, `kept` and `ids_sha256`: SHA-256 over the
+sorted ids, each followed by a newline, where an id is the request id for an
+operation and `request_id/attempt` for a snapshot. `operations` also splits
+`rows` into `brief_hk_doc` (the `-p` argument is `hk:doc/...`) and
+`brief_no_hk_doc`. A counted hk document is not proof of an identical copy: a
+successor the hub built keeps its predecessor's `-p` and appends text to the
+brief, and an hk document can be written again. It holds no id, job name or
+text. A document that says the same as the stored one is written again only
+after seven days.
+
+**The pass** is the `old_rows` loop: the hub looks at start and then hourly, and
+runs the pass at the first look of each UTC date. It reads each table in primary
+key pages of at most 1,000 rows, with a time limit per page and no transaction. A failed page, or a failed read or write
+of the document, logs one warning and writes nothing; the next UTC date tries
+again. The list is what was true while the pages were read, so a change that
+clears text has to test each row again as it clears it.
+
+### Readers of a stored brief
+
+A `succeeded` operation means the worker was started, not that its job ended,
+and a listed operation usually keeps its reservation, so a lookup by job still
+finds it. "Acts" marks a reader that would do something with an empty brief
+instead of refusing: **the change that empties briefs must make each of these
+refuse first.** A refusal is not always harmless either: for a job still
+running 30 days after its spawn, `sweepPoolJob`, `escalateAuthorStep` and
+`replaceQuotaStoppedAck` would no longer start a successor.
+
+Every `spawnTaskColumns` read decodes the brief through `scanSpawnTask`; an
+empty string decodes, so only the functions below are affected.
+
+| Reader (file, function) | Meets a row ended over 30 days ago | With an empty brief | Acts |
+|---|---|---|---|
+| `hub_pool_handover.go` `handoverSuccessorRequest`, `carryHandoverQuestion` | when a pool or quota stop hands the job over; both callers validate first | appends the hand-over text to nothing, which validates and would start a worker | **yes** |
+| `hub_escalate_author.go` `escalateAuthorSubmission` (`escalateAuthorBrief`) | on an escalate-author call for the job; `validateLadderHolder` runs first | appends the ladder text to nothing, which would start a worker | **yes** |
+| `hub_quota_withdraw.go` `closeWorkingQuotaSuccessor` | when a quota successor that still works is withdrawn | an unreadable request counts as not a reviewer: the pane is left running and its record is not ended | **yes** |
+| `hub_spawn_live.go` `livePlacedProfile` | for a succeeded row of an active job, when neither outcome nor node request names a profile | the profile is `""`, so a pool count misses the seat | **yes** |
+| `hub_spawn_async.go` `handleSpawnSubmit` | when a client replays the request id, at any age | the stored and sent requests differ: 409 `idempotency_payload_conflict` | no |
+| `hub_spawn_task_store.go` `claimSpawnReplacing` | when the hub builds the same successor id again | a matching `fingerprint` returns the stored row, the payload is not compared, and the new request is validated | no |
+| `hub_spawn_task_store.go` `resumeCleanedSpawn` | never: `retryable` rows only | `ValidateSubmission` refuses | no |
+| `hub_spawn_async.go` `executeSpawnTask` (`fleet` `hubSpawn`), `retryHarnessAfterClaim` | never: pending rows only | `ValidateSubmission` refuses | no |
+| `hub_spawn_launch_fault.go` `launchFaultSuccessorRequest` | never: the attempt being dispatched | `ValidateSubmission` refuses the successor | no |
+| `hub_spawn_role_release.go` `supersedeRetryableHolders` | never: `retryable` rows only | skipped | no |
+| `hub_escalate_author.go` `escalateAuthorStep` (`validateLadderHolder`) | on an escalate-author call for the job | 409 `job_unreadable` | no |
+| `hub_escalate_author.go` `expireStagedLadderSteps` | no: a staged step keeps its holder off the list, and one staged later still finds it | the expired step is skipped on every pass | no |
+| `hub_ladder_release.go` `releaseLadderStage` | on an operator release of a ladder step | 409 `job_unreadable` | no |
+| `hub_pool_exhausted.go` `sweepPoolJob` | while the job is live | skipped as `unreadable_request` | no |
+| `hub_quota_replace.go` `replaceQuotaStoppedAck` (`quotaReplacementRequest`) | when a node reports a quota stop of the job | files the loss and skips `unreadable_request` | no |
+| `hub_quota_replace.go` `quotaSuccessorPending`, `finishQuotaReplacement` | while a successor's pointer to this job is unsettled | the pointer is not written | no |
+| `hub_jobs.go` `releaseEndedJobRole` | when the job ends | returns; a listed row holds no task role | no |
+| `hub_spawn_orphan.go` `releaseSpawnRole` | when the request is finished | frees the slot by request id; a listed row holds none | no |
+| `hub_spawn_reviewer_end.go` `endPostedReviewerJobs` | never: rows created in the last 14 days | skipped | no |
+| `hub_store_copy.go` (table copy) | on a store copy | copies the row as it is | no |
+| `hub_old_rows.go` `oldOperationsPage` | daily | counted as `no_brief` | no |
+
+### Readers of a snapshot body
+
+A listed snapshot has `recorded=1` and no outbox row.
+
+| Reader (file, function) | Meets a listed row | With an empty body | Acts |
+|---|---|---|---|
+| `hub_placement_reconcile.go` `recoverDeferredPlacementSnapshot` | only while a deferred save without a base, left by an older hub, names the attempt | treats the attempt as having no snapshot: can post a conflict notice, or fail on every pass | **yes** |
+| `hub_placement_record.go` `deliverPlacementRecord` | on a wake for the attempt | returns on `recorded` before using the body | no |
+| `hub_placement_record.go` `saveDeferredPlacementSnapshot` | only for a deferred save of the attempt | its compare-and-swap does not match a recorded row | no |
+| `hub_placement_record.go` `persistPlacementTraceLocked`, `deferPlacementTraceSave` | never: the attempt being placed | taken as no earlier trace | no |
+| `hub_placement_record.go` `lockPlacementTrace` | never: replay and attempt end | refuses with `placement trace unavailable for replay` | no |
+| `hub_spawn_async.go` `executeSpawnTask` | never: the attempt being placed | taken as no earlier trace | no |
+| `hub_spawn_quota_full.go` `savedPlacementChoice` | never: the pass in progress | no saved choice | no |
+| `hub_placement_stall.go` `noteMissingPlacementSnapshot` | never: an attempt that just landed | warns that the snapshot is missing | no |
+| `hub_placement_record.go` `freezeSpawnPlacementForRetry`, `pendingPlacementSnapshots`; `hub_placement_reconcile.go` `sealReconciledPlacement` | never: `recorded=0` or outbox rows only | not read | no |
+| `hub_store_copy.go` (table copy) | on a store copy | copies the row as it is | no |
+| `hub_old_rows.go` `oldSnapshotsPage` | daily | still listed, with 0 bytes | no |
