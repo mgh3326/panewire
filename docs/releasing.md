@@ -24,7 +24,7 @@
 
    The release reuses test results only when the gate verifies a successful
    `ci-ok` check from the main CI workflow for a push to `main` at that exact
-   commit. Any other successful gate result, or a skipped gate, leaves the
+   commit ([what that run proves](#what-a-green-main-run-proves)). Any other successful gate result, or a skipped gate, leaves the
    `go vet`, non-root-package tests and root-package test shards to the release
    workflow before publishing. A failed gate runs no tests, builds nothing and
    publishes nothing.
@@ -50,6 +50,32 @@ Triggers in `release.yml`:
 
 A build without a version argument (`sh scripts/build-release.sh dist/release`)
 still stamps `pw-<first 7 hex of HEAD>`.
+
+## What a green main run proves
+
+A push to `main` does not always run the tests again. The pull request run
+tests the merge result, and when its `ci-ok` job passes, it uploads the
+artifact `tested-tree-<git tree>`, kept 14 days, with the answer of
+`store-paths`. On the push, the `reuse` job of `.github/workflows/ci.yml` asks
+`scripts/ci-reuse-tree.py` whether the tree of the pushed commit is there:
+
+| Answer | When | Skipped on that push |
+|---|---|---|
+| `tests=true` | an unexpired artifact of that exact tree, from a successful `pull_request` run of `ci.yml` whose head is in this repository | `post-test`, `post-shard` |
+| `db=true` | the same, and `store` is `false` | `postgres`, `mysql` |
+
+Everything else runs everything: another tree, no artifact, a pull request
+from a fork, an API error, no answer within 60 seconds, or a `reuse` job that
+did not succeed. A dispatch or a `workflow_call` never asks.
+
+So a green main run means that the tree of that commit passed `post-test` and
+`post-shard`, or their pull request equivalents `vet` and `shard` in the run
+that `reuse` names in its log. With `db=true`, neither that run nor the main
+run ran a database test of this tree: the change does not touch the inbox
+store (`scripts/ci-store-paths.sh` holds that rule). Such a run can therefore
+be green after the main run of an earlier store change failed or was cancelled:
+read that run's own `postgres` and `mysql` jobs. The check names do not change,
+and `deploy.yml` runs as before.
 
 ## How hosts get it
 

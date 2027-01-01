@@ -63,8 +63,11 @@ jobs:
             case "$check_state $check_conclusion" in
               "completed success")
                 # Only the full CI workflow on a main push proves that the
-                # release test jobs are already covered. A same-name check
-                # from another workflow still opens the fallback path.
+                # release test jobs are already covered: that run either ran
+                # them on this commit, or skipped them because its reuse job
+                # found the pull request run that passed this exact tree
+                # (ci.yml, docs/releasing.md). A same-name check from another
+                # workflow still opens the fallback path.
                 if [ "$CONTEXT" = "ci-ok" ] && [[ "$details" =~ /actions/runs/([0-9]+)/job/ ]]; then
                   run_id=${BASH_REMATCH[1]}
                   run=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" \

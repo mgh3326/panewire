@@ -1,5 +1,12 @@
 name: CI
 
+# What a green main run proves. The tree of the pushed commit passed the tests,
+# in this run or in the pull request run that the reuse job found: a push to
+# main does not run post-test and post-shard again for a tree that a pull
+# request run already passed, and does not run postgres and mysql either when
+# that change did not touch the inbox store (the pull request run then ran no
+# database test of that tree). docs/releasing.md holds the rule.
+
 on:
   push:
     branches: [main]
@@ -56,6 +63,9 @@ jobs:
       # The shards below run the root package; this runs the rest of ./...
       - name: go test, packages other than the root
         run: go list ./... | grep -v -x "$(go list -m)" | xargs go test
+      # A main push may rely on this job instead of post-test (the reuse job),
+      # so every check of post-test is here too.
+      - run: sh -n deploy/alloy/install-linux.sh deploy/alloy/run-alloy.sh
 
   shard:
     # The root package's tests, split across runners by
@@ -109,6 +119,36 @@ jobs:
           # mysql runs on the same pull requests as postgres.
           case "$MYSQL_RESULT" in success|skipped) ;; *) echo "mysql job did not succeed: $MYSQL_RESULT"; exit 1 ;; esac
 
+  reuse:
+    # A direct push to main only: did the pull request run already pass this
+    # exact tree? Never through workflow_call, where the event and the ref are
+    # the caller's, and workflow_ref names the caller's file.
+    # scripts/ci-reuse-tree.py holds the rule. Every step may fail without
+    # failing the job, and no answer means every test runs.
+    name: reuse
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.workflow_ref == format('{0}/.github/workflows/ci.yml@refs/heads/main', github.repository) }}
+    runs-on: ubuntu-latest
+    # A caller of this workflow must grant these too, though it never runs the
+    # job: without them the calling run does not start.
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tests: ${{ steps.lookup.outputs.tests }}
+      db: ${{ steps.lookup.outputs.db }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          ref: ${{ inputs.ref }}
+      - id: lookup
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-reuse-tree.py >> "$GITHUB_OUTPUT"
+
   post-test:
     # The main stage's basic check set. Race, macOS and the release build live
     # in deploy.yml (operator decision 2026-11-07,
@@ -116,7 +156,10 @@ jobs:
     # stays under ten minutes. The process-group kill and reaping behaviour
     # the R19 quota path depends on differs between Darwin and Linux: Linux
     # here, Darwin in deploy.yml's macos job.
-    if: ${{ github.event_name != 'pull_request' && contains(fromJSON('["all","test"]'), inputs.suite || 'all') }}
+    # Skipped when the reuse job answered tests=true; a reuse job that was
+    # skipped, failed or cancelled runs it. post-shard follows the same rule.
+    needs: [reuse]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && contains(fromJSON('["all","test"]'), inputs.suite || 'all') && !(needs.reuse.result == 'success' && needs.reuse.outputs.tests == 'true') }}
     strategy:
       fail-fast: false
       matrix:
@@ -149,7 +192,8 @@ jobs:
     # Runner and gate follow post-test: a reviewed main push may use the
     # PANEWIRE_POST_LINUX_RUNNER variable; every other run uses ubuntu-latest.
     name: post-shard (${{ matrix.shard }})
-    if: ${{ github.event_name != 'pull_request' && contains(fromJSON('["all","test"]'), inputs.suite || 'all') }}
+    needs: [reuse]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && contains(fromJSON('["all","test"]'), inputs.suite || 'all') && !(needs.reuse.result == 'success' && needs.reuse.outputs.tests == 'true') }}
     strategy:
       fail-fast: false
       matrix:
@@ -196,9 +240,10 @@ jobs:
     # contract runs. Trust auth keeps a password out of this public file; the
     # service is published on 55432, not the default port.
     # Post-merge and dispatch runs, and a pull request whose store-paths
-    # job found an inbox-store change.
-    needs: [store-paths]
-    if: ${{ !cancelled() && ((github.event_name != 'pull_request' && contains(fromJSON('["all","postgres"]'), inputs.suite || 'all')) || (github.event_name == 'pull_request' && needs.store-paths.outputs.store != 'false')) }}
+    # job found an inbox-store change. A main push whose reuse job answered
+    # db=true skips it.
+    needs: [store-paths, reuse]
+    if: ${{ !cancelled() && ((github.event_name != 'pull_request' && contains(fromJSON('["all","postgres"]'), inputs.suite || 'all') && !(needs.reuse.result == 'success' && needs.reuse.outputs.db == 'true')) || (github.event_name == 'pull_request' && needs.store-paths.outputs.store != 'false')) }}
     runs-on: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PANEWIRE_POST_LINUX_RUNNER) || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -269,9 +314,10 @@ jobs:
     # bound to the runner's loopback, 127.0.0.1:53306) and the URL is loopback, so it
     # carries no CA; a hub's URL always does (hubMySQLConfig).
     # Post-merge and dispatch runs, and a pull request whose store-paths job
-    # found an inbox-store change.
-    needs: [store-paths]
-    if: ${{ !cancelled() && ((github.event_name != 'pull_request' && contains(fromJSON('["all","mysql"]'), inputs.suite || 'all')) || (github.event_name == 'pull_request' && needs.store-paths.outputs.store != 'false')) }}
+    # found an inbox-store change. A main push whose reuse job answered
+    # db=true skips it.
+    needs: [store-paths, reuse]
+    if: ${{ !cancelled() && ((github.event_name != 'pull_request' && contains(fromJSON('["all","mysql"]'), inputs.suite || 'all') && !(needs.reuse.result == 'success' && needs.reuse.outputs.db == 'true')) || (github.event_name == 'pull_request' && needs.store-paths.outputs.store != 'false')) }}
     runs-on: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PANEWIRE_POST_LINUX_RUNNER) || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -359,7 +405,7 @@ jobs:
     # dispatches, a partial suite must not mint an exact 'ci-ok' check run.
     name: ${{ (inputs.suite || 'all') == 'all' && 'ci-ok' || format('ci-ok ({0})', inputs.suite) }}
     runs-on: ubuntu-latest
-    needs: [test, post-test, post-shard, postgres, mysql, auto-tag-test]
+    needs: [test, post-test, post-shard, postgres, mysql, auto-tag-test, store-paths, reuse]
     # A needed job that was only cancelled (a hosted runner not acquired) is
     # not a red verdict: ci-ok is then skipped, which mergewake reads as
     # unknown and holds on, instead of failing and reading as Red. Any
@@ -379,8 +425,11 @@ jobs:
           POSTGRES_RESULT: ${{ needs.postgres.result }}
           MYSQL_RESULT: ${{ needs.mysql.result }}
           SUITE: ${{ inputs.suite || 'all' }}
-        # A job the suite selects must succeed. A job it does not select
-        # reports skipped, which passes (ci_workflow_test.go).
+          REUSE_TESTS: ${{ needs.reuse.result == 'success' && needs.reuse.outputs.tests == 'true' }}
+          REUSE_DB: ${{ needs.reuse.result == 'success' && needs.reuse.outputs.db == 'true' }}
+        # A job the suite selects must succeed. A job it does not select, or
+        # that the reuse job's answer skips, reports skipped, which passes
+        # (ci_workflow_test.go).
         run: |
           [ "$AUTO_TAG_RESULT" = success ] || { echo "auto-tag regression failed"; exit 1; }
           require() {
@@ -389,7 +438,7 @@ jobs:
               echo "$name job did not succeed: $result"; exit 1
             fi
             if [ "$selected" = no ] && [ "$result" != skipped ]; then
-              echo "$name job ran outside its suite and reported $result"; exit 1
+              echo "$name job should have been skipped and reported $result"; exit 1
             fi
           }
           case "$SUITE" in
@@ -410,12 +459,41 @@ jobs:
             mysql=checked
           else
             require no test "$TEST_RESULT"
+            if [ "$REUSE_TESTS" = true ]; then test=no; fi
+            if [ "$REUSE_DB" = true ]; then postgres=no mysql=no; fi
             require "$test" post-test "$POST_TEST_RESULT"
             require "$test" post-shard "$POST_SHARD_RESULT"
           fi
           [ "$postgres" = checked ] || require "$postgres" postgres "$POSTGRES_RESULT"
           [ "$mysql" = checked ] || require "$mysql" mysql "$MYSQL_RESULT"
           echo "ok=true" >> "${GITHUB_OUTPUT:-/dev/null}"
+      # A pull request run that passed the gate records the tree its jobs
+      # checked out, for the reuse job of the push to main. None of these steps
+      # fails the gate: without the artifact that push runs everything.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        if: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: true
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Record the tested tree
+        id: tree
+        if: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: true
+        env:
+          STORE: ${{ needs.store-paths.outputs.store }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          jq -n --arg tree "$tree" --arg store "$STORE" '{tree: $tree, store: $store}' > "$RUNNER_TEMP/tested-tree.json"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+      - name: Upload the tested tree
+        if: ${{ github.event_name == 'pull_request' && steps.tree.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tested-tree-${{ steps.tree.outputs.tree }}
+          path: ${{ runner.temp }}/tested-tree.json
+          retention-days: 14
+          if-no-files-found: error
 
   auto-tag-test:
     runs-on: ubuntu-latest

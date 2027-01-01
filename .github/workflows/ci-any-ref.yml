@@ -56,8 +56,11 @@ jobs:
     concurrency:
       group: ci-any-ref-ci-${{ needs.resolve.outputs.sha }}-${{ inputs.suite }}
       cancel-in-progress: true
+    # actions: read is what ci.yml's reuse job asks for. The job never runs in
+    # a call, but without the grant the whole run does not start.
     permissions:
       contents: read
+      actions: read
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ needs.resolve.outputs.sha }}
