@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1888,7 +1889,7 @@ func (s *TaskPaneSweeper) closePane(ctx context.Context, a *App, j Job, task str
 	if err != nil {
 		return paneSweepKept("screen_save_failed")
 	}
-	if end.reason == paneSweepSilentReason {
+	if end.reason == paneSweepSilentReason || end.reason == "job_lost" {
 		end.screenAt = strings.Join(screenAt, " and ")
 	}
 	// A shell is read again after the settle, so a command just typed into it
@@ -2312,6 +2313,8 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	// reap later and sends the same event id again.
 	if end.reason == paneSweepSilentReason && successor == "" {
 		s.announceSilentClose(ctx, a, latest, task, end)
+	} else if end.reason == "job_lost" && !end.leftoverShell && successor == "" && paneSweepTaskRole(latest) && task != "" {
+		s.announceLostClose(ctx, a, latest, task, end)
 	}
 	reaped := map[string]any{"pane_id": j.Pane, "reason": end.reason}
 	if end.leftoverShell {
@@ -2351,6 +2354,45 @@ func (s *TaskPaneSweeper) reapSweptPaneHeld(ctx context.Context, a *App, latest,
 	// before its worktree goes (sweep_handover_ref.go, hk 5870).
 	s.releaseHandoverRefs(ctx, a, str(latest.Receipt, "cwd"), end)
 	s.sweepWorktree(ctx, a, latest, end)
+}
+
+// announceLostClose reads the shared job and task again after the close. A
+// hand-over can be recorded in hk even when the local ledger has no successor.
+func (s *TaskPaneSweeper) announceLostClose(ctx context.Context, a *App, j Job, task string, end paneSweepEnd) {
+	if store, err := a.jobStore(); err == nil {
+		if rec, err := store.Get(ctx, j.ID); err == nil && endReasonNamesSuccessor(rec) {
+			return
+		}
+	}
+	read := s.readTask(ctx, task)
+	standing := "task state could not be read"
+	if read.err == nil {
+		if _, ended := paneSweepTaskEnd(read.status); ended || read.status.Ended() {
+			return
+		}
+		switch read.status.JobID {
+		case j.ID:
+			standing = "task is still open under job " + j.ID
+		case "":
+			standing = "task is still open with no job named"
+		default:
+			return
+		}
+	}
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "unknown"
+	}
+	text := fmt.Sprintf("[panewire] closed the pane of lost job %s, task %s, on %s: %s; no successor was started; %s; start a successor from the pushed branch with --parent-job %s; last screen: %s; worktree (kept): %s",
+		j.ID, task, host, cmp.Or(paneSweepLostReason(j), "no reason recorded"), standing, j.ID,
+		cmp.Or(end.screenAt, "not recorded"), cmp.Or(str(j.Receipt, "cwd"), "none recorded"))
+	text = clip(strings.Join(strings.Fields(text), " "), laneEventTextLimit-len("…"))
+	eventID := fmt.Sprintf("lost-close-%s-%d", j.ID, j.OwnerEpoch)
+	r := a.call(ctx, "panewire", "emit", "--kind", "lane.event", "--lane", cmp.Or(j.Owner, stalePaneFallbackLane), "--type", "blocked",
+		"--event-id", eventID, "--inbox-root", filepath.Dir(a.Jobs), "--text", text)
+	if err := check(r, "lost close notice"); err != nil && !strings.Contains(r.Err, "duplicate event_id") {
+		a.warn("lost close notice not sent for job %s: %v", j.ID, err)
+	}
 }
 
 var errPaneSweepLedgerUnreadable = errors.New("pane sweep ownership ledger unreadable")
