@@ -2,23 +2,13 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 postgres|mysql" >&2
+  echo "usage: $0 mysql" >&2
   exit 2
 }
 
 [[ "$#" -eq 1 ]] || usage
 database=$1
 case "$database" in
-  postgres)
-    image=postgres:17
-    mirror=public.ecr.aws/docker/library/postgres:17
-    name=panewire-ci-postgres
-    port=55432:5432
-    health='pg_isready -U postgres'
-    version=(psql -U postgres -d panewire -Atc 'SHOW server_version')
-    env_args=(-e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=panewire)
-    health_retries=10
-    ;;
   mysql)
     image=mysql:8.4
     mirror=public.ecr.aws/docker/library/mysql:8.4

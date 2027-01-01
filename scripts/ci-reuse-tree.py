@@ -6,7 +6,7 @@ Run in the checkout of the pushed commit, with GITHUB_REPOSITORY, GH_TOKEN
 two lines for $GITHUB_OUTPUT on stdout:
 
     tests=true|false   post-test and post-shard need not run again
-    db=true|false      postgres and mysql need not run either
+    db=true|false      mysql need not run either
 
 The pull request run's ci-ok job uploads the artifact tested-tree-<tree>.
 tests=true only when an unexpired artifact of that exact name belongs to a

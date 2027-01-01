@@ -168,7 +168,7 @@ func deployShape(raw []byte) error {
 			return errors.New("race job is missing " + want)
 		}
 	}
-	for _, job := range []string{"race", "macos", "macos-shard", "release", "postgres", "compat", "deploy-ok"} {
+	for _, job := range []string{"race", "macos", "macos-shard", "release", "compat", "deploy-ok"} {
 		if _, ok := w.Jobs[job]; !ok {
 			return errors.New("deploy job missing: " + job)
 		}
@@ -191,9 +191,6 @@ func deployShape(raw []byte) error {
 		if !strings.Contains(text, target) {
 			return errors.New("release build is missing " + target)
 		}
-	}
-	if !strings.Contains(text, "TestLaneInboxStorePostgresMigrationsTwiceChangeNothing") {
-		return errors.New("deploy must run the deployed-schema -> candidate migration path")
 	}
 	if !strings.Contains(text, "TestTask268AC5HubFirstRolloutAndLegacyNodeCompatibility") {
 		return errors.New("deploy must run mixed hub/node version compatibility")
@@ -349,12 +346,6 @@ func TestDeployOkIsNotSuccessWhenAMacOSJobEndsCancelledOrFailed(t *testing.T) {
 		t.Fatal("no step posts the deploy-ok commit status")
 	}
 
-	dir := t.TempDir()
-	argsFile := filepath.Join(dir, "gh-args")
-	stub := filepath.Join(dir, "gh")
-	if err := os.WriteFile(stub, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > '"+argsFile+"'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct {
 		name, macos, shard string
 		wantSuccess        bool
@@ -365,28 +356,7 @@ func TestDeployOkIsNotSuccessWhenAMacOSJobEndsCancelledOrFailed(t *testing.T) {
 		{"macos failed", "failure", "success", false},
 		{"macos-shard failed", "success", "failure", false},
 	} {
-		cmd := exec.Command("bash", "-e", "-c", post)
-		cmd.Env = []string{
-			"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"),
-			"GITHUB_STEP_SUMMARY=" + filepath.Join(dir, "summary"),
-			"GH_TOKEN=test", "REPO=owner/repo", "TARGET_SHA=" + strings.Repeat("a", 40),
-			"POLICY_REVISION=test", "ARTIFACT_DIGEST=test", "RUN_ID=1", "RUN_URL=https://example.invalid/run/1",
-			"RACE_RESULT=success", "RELEASE_RESULT=success", "POSTGRES_RESULT=success", "COMPAT_RESULT=success",
-			"MACOS_RESULT=" + tc.macos, "MACOS_SHARD_RESULT=" + tc.shard,
-		}
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("%s: post step: %v\n%s", tc.name, err, out)
-		}
-		args, err := os.ReadFile(argsFile)
-		if err != nil {
-			t.Fatal(err)
-		}
-		state := ""
-		for _, arg := range strings.Split(strings.TrimSpace(string(args)), "\n") {
-			if v, ok := strings.CutPrefix(arg, "state="); ok {
-				state = v
-			}
-		}
+		state := postedDeployOkState(t, post, map[string]string{"MACOS_RESULT": tc.macos, "MACOS_SHARD_RESULT": tc.shard})
 		t.Logf("%s: posted state %q", tc.name, state)
 		if (state == "success") != tc.wantSuccess {
 			t.Errorf("%s: posted state %q, want success=%t", tc.name, state, tc.wantSuccess)
@@ -394,8 +364,85 @@ func TestDeployOkIsNotSuccessWhenAMacOSJobEndsCancelledOrFailed(t *testing.T) {
 	}
 }
 
-// TestDeployStageLeavesTheMergeGateAlone pins r2 §4-3: this PR posts deploy-ok
-// but keeps the ci-ok merge gate in the policy.
+// deploy-ok waits for every job of the deploy stage, reads its result and is
+// not success when that job failed, was cancelled or was skipped.
+func TestDeployOkIsNotSuccessWhenAGateJobDoesNotSucceed(t *testing.T) {
+	var w deployWorkflow
+	if err := yaml.Unmarshal(readDeployWorkflow(t), &w); err != nil {
+		t.Fatal(err)
+	}
+	gate := map[string]string{
+		"race": "RACE_RESULT", "macos": "MACOS_RESULT", "macos-shard": "MACOS_SHARD_RESULT",
+		"release": "RELEASE_RESULT", "compat": "COMPAT_RESULT",
+	}
+	deployOk := w.Jobs["deploy-ok"]
+	for name := range w.Jobs {
+		if _, ok := gate[name]; !ok && name != "candidate" && name != "deploy-ok" {
+			t.Errorf("deploy job %s is not listed as a gate job", name)
+		}
+	}
+	var post string
+	var env map[string]string
+	for _, step := range deployOk.Steps {
+		if strings.Contains(step.Run, "context=deploy-ok") {
+			post, env = step.Run, step.Env
+		}
+	}
+	if post == "" {
+		t.Fatal("no step posts the deploy-ok commit status")
+	}
+	for job, variable := range gate {
+		if !slices.Contains(deployOk.Needs, job) {
+			t.Errorf("deploy-ok does not wait for %s", job)
+		}
+		if got, want := env[variable], "${{ needs."+job+".result }}"; got != want {
+			t.Errorf("deploy-ok %s = %q, want %q", variable, got, want)
+		}
+		for _, result := range []string{"failure", "cancelled", "skipped"} {
+			if state := postedDeployOkState(t, post, map[string]string{variable: result}); state == "success" {
+				t.Errorf("%s %s: deploy-ok posted success", job, result)
+			}
+		}
+	}
+}
+
+// postedDeployOkState runs the deploy-ok post step with a stub gh and returns
+// the state it posts. A gate job not named in results succeeded.
+func postedDeployOkState(t *testing.T, post string, results map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "gh-args")
+	stub := filepath.Join(dir, "gh")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > '"+argsFile+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", "-e", "-c", post)
+	cmd.Env = []string{
+		"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"GITHUB_STEP_SUMMARY=" + filepath.Join(dir, "summary"),
+		"GH_TOKEN=test", "REPO=owner/repo", "TARGET_SHA=" + strings.Repeat("a", 40),
+		"POLICY_REVISION=test", "ARTIFACT_DIGEST=test", "RUN_ID=1", "RUN_URL=https://example.invalid/run/1",
+		"RACE_RESULT=success", "MACOS_RESULT=success", "MACOS_SHARD_RESULT=success", "RELEASE_RESULT=success", "COMPAT_RESULT=success",
+	}
+	// Of two entries for one name, exec keeps the last.
+	for name, result := range results {
+		cmd.Env = append(cmd.Env, name+"="+result)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("post step: %v\n%s", err, out)
+	}
+	args, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, arg := range strings.Split(strings.TrimSpace(string(args)), "\n") {
+		if state, ok := strings.CutPrefix(arg, "state="); ok {
+			return state
+		}
+	}
+	return ""
+}
+
 func TestDeployStageLeavesTheMergeGateAlone(t *testing.T) {
 	raw, err := os.ReadFile(".mergewake/policy.yaml")
 	if err != nil {

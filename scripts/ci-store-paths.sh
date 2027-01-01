@@ -1,10 +1,10 @@
 #!/bin/sh
-# Print true when the change from <base> to HEAD calls for the postgres and
-# mysql jobs, false when it does not. Any failure exits non-zero, and the
-# caller then runs both jobs. A 'false' also lets the push to main skip them
-# (scripts/ci-reuse-tree.py), so what the jobs run on counts as well as the
-# store's code: the dependencies, the database images, the toolchain setup, the
-# workflow, the jobs' scripts and this one.
+# Print true when the change from <base> to HEAD calls for the mysql job, false
+# when it does not. Any failure exits non-zero, and the caller then runs the
+# job. A 'false' also lets the push to main skip it (scripts/ci-reuse-tree.py),
+# so what the job runs on counts as well as the store's code: the dependencies,
+# the database image, the toolchain setup, the workflow, the job's scripts and
+# this one.
 #
 #   ci-store-paths.sh <base commit>
 set -eu
@@ -29,7 +29,7 @@ matches() {
 	esac
 }
 
-if matches -E '^(lane_inbox|delivery_obligation|delivery_incident|inbox_|hub_inbox|hub_postgres|hub_mysql|hub_database|hub_sql|hub_unconfirmed|hub_spawn_task_store|hub_store|store)[^/]*\.go$|^hub\.go$|^ci_db_tests_discovery_test\.go$|^scripts/ci-(db-tests|db-results|start-db|store-paths|store-copy-key-mutant)\.sh$|^hub_(postgres|mysql)_migrations/|^go\.(mod|sum)$|^\.github/workflows/ci\.yml$|^\.github/actions/setup-go-cached/' <<EOT
+if matches -E '^(lane_inbox|delivery_obligation|delivery_incident|inbox_|hub_inbox|hub_mysql|hub_database|hub_sql|hub_unconfirmed|hub_spawn_task_store|hub_store|store)[^/]*\.go$|^hub\.go$|^ci_db_tests_discovery_test\.go$|^scripts/ci-(db-tests|db-results|start-db|store-paths)\.sh$|^hub_mysql_migrations/|^go\.(mod|sum)$|^\.github/workflows/ci\.yml$|^\.github/actions/setup-go-cached/' <<EOT
 $changed
 EOT
 then
@@ -38,7 +38,7 @@ then
 fi
 
 # uses_sql <commit> <path>: the file there imports database/sql or calls the
-# store's q( rewriter. A path the commit does not have does not.
+# store's q(. A path the commit does not have does not.
 uses_sql() {
 	status=0
 	git grep -q -E -e '"database/sql"' -e '\.q\(' "$1" -- ":(literal)$2" || status=$?

@@ -157,7 +157,7 @@ def validate(wf_text: str, ci_text: str) -> None:
     assert "suite: ${{ inputs.suite }}" in wf_text
 
     # Suite deploy is the deploy stage (r2 §4-2/§4-4). ci.yml knows only
-    # all|test|postgres, so its job must be gated off, and the deploy job calls
+    # all|test|mysql, so its job must be gated off, and the deploy job calls
     # deploy.yml with the same resolved sha. deploy.yml posts deploy-ok itself,
     # so this workflow must not post a ci-ok status for that suite.
     suite_input = re.search(r"(?ms)^      suite:\n(.*?)(?=^      \w|\Z)", wf_text)
@@ -251,8 +251,8 @@ def validate(wf_text: str, ci_text: str) -> None:
                 f"candidate checkout must use inputs.ref, got {refs[0]!r}"
             assert not repositories, \
                 f"candidate checkout must not override the repository, got {repositories}"
-    assert launcher_count == 2, \
-        f"both database jobs must sparsely checkout their workflow launcher, got {launcher_count}"
+    assert launcher_count == 1, \
+        f"the database job must sparsely checkout its workflow launcher, got {launcher_count}"
     for text in (ci_text, wf_text):
         assert not re.search(r"\bgit (merge(?!-base)|pull|rebase|reset)\b", text), \
             "workflow must not merge or move the checkout onto main"
@@ -423,26 +423,26 @@ mutant_build_launcher = replace_checkout_ref(
 )
 mutant_build_launcher = replace_checkout_ref(
     mutant_build_launcher,
-    "postgres",
+    "mysql",
     "${{ job.workflow_sha }}",
     "${{ inputs.ref }}",
 )
 expect_red(wf, mutant_build_launcher, "build-launcher-ref-swapped")
 
-mutant_postgres_refs = replace_checkout_ref(
+mutant_mysql_refs = replace_checkout_ref(
     ci,
-    "postgres",
+    "mysql",
     "${{ inputs.ref }}",
     "${{ job.workflow_sha }}",
 )
-mutant_postgres_refs = replace_checkout_ref(
-    mutant_postgres_refs,
-    "postgres",
+mutant_mysql_refs = replace_checkout_ref(
+    mutant_mysql_refs,
+    "mysql",
     "${{ job.workflow_sha }}",
     "${{ inputs.ref }}",
     occurrence=1,
 )
-expect_red(wf, mutant_postgres_refs, "postgres-candidate-launcher-ref-swapped")
+expect_red(wf, mutant_mysql_refs, "mysql-candidate-launcher-ref-swapped")
 
 print("structural checks ok (incl. 18 mutants)")
 PY

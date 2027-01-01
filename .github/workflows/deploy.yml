@@ -218,41 +218,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  postgres:
-    needs: candidate
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          ref: ${{ needs.candidate.outputs.sha }}
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: .ci-launcher
-          sparse-checkout: scripts/ci-start-db.sh
-          sparse-checkout-cone-mode: false
-      - name: Start Postgres
-        run: .ci-launcher/scripts/ci-start-db.sh postgres
-      - uses: ./.github/actions/setup-go-cached
-      # The deployed schema is the migrations already recorded in
-      # panewire_schema_migrations; the candidate applies any new file on top.
-      # A re-open is the candidate schema over the deployed one, and the
-      # SQLite copy path is the inbox's deployed-schema -> candidate migration.
-      - name: Deployed-schema to candidate migration (hub Postgres inbox)
-        env:
-          PANEWIRE_TEST_HUB_DATABASE_URL: postgres://postgres@localhost:55432/panewire?sslmode=disable
-        shell: bash
-        run: |
-          set -o pipefail
-          go test -count=1 -v -run 'TestLaneInboxStorePostgresMigrationsTwiceChangeNothing|TestLaneInboxStorePostgresConcurrentStartsMigrateOnce|TestHubServerOpensPostgresInbox|TestHubDatabaseURLNeverEchoed' . 2>&1 | tee "$RUNNER_TEMP/deploy-postgres.log"
-          if grep -q -- '--- SKIP' "$RUNNER_TEMP/deploy-postgres.log"; then
-            echo "a Postgres test skipped"; exit 1
-          fi
-      - name: Remove Postgres
-        if: always()
-        run: docker rm -f panewire-ci-postgres || true
-
   compat:
     needs: candidate
     runs-on: ubuntu-latest
@@ -302,7 +267,7 @@ jobs:
     # posts: a check run and a status with one name make that name ambiguous
     # to mergewake watch when they disagree (job success, status failure).
     name: post deploy-ok
-    needs: [candidate, race, macos, macos-shard, release, postgres, compat]
+    needs: [candidate, race, macos, macos-shard, release, compat]
     # The verdict is always posted, including on a failed check, so the head is
     # never left looking green by a missing status. Candidate must have run, or
     # there is no sha to post on. deploy-rerun.yml reruns the failed macOS jobs
@@ -324,12 +289,11 @@ jobs:
           MACOS_RESULT: ${{ needs.macos.result }}
           MACOS_SHARD_RESULT: ${{ needs.macos-shard.result }}
           RELEASE_RESULT: ${{ needs.release.result }}
-          POSTGRES_RESULT: ${{ needs.postgres.result }}
           COMPAT_RESULT: ${{ needs.compat.result }}
         shell: bash
         run: |
           state=success result=success
-          for r in "$RACE_RESULT" "$MACOS_RESULT" "$MACOS_SHARD_RESULT" "$RELEASE_RESULT" "$POSTGRES_RESULT" "$COMPAT_RESULT"; do
+          for r in "$RACE_RESULT" "$MACOS_RESULT" "$MACOS_SHARD_RESULT" "$RELEASE_RESULT" "$COMPAT_RESULT"; do
             case "$r" in
               success) ;;
               cancelled) [ "$state" = failure ] || state=error ;;

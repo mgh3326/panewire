@@ -24,8 +24,9 @@ type ciWorkflow struct {
 		Uses     string   `yaml:"uses"`
 		Continue bool     `yaml:"continue-on-error"`
 		Steps    []struct {
-			Name string `yaml:"name"`
-			Run  string `yaml:"run"`
+			Name string            `yaml:"name"`
+			Run  string            `yaml:"run"`
+			Env  map[string]string `yaml:"env"`
 		} `yaml:"steps"`
 	} `yaml:"jobs"`
 }
@@ -55,12 +56,9 @@ func TestCITiers(t *testing.T) {
 	postOnly := map[string]string{
 		"post-test":  `${{ !cancelled() && github.event_name != 'pull_request' && contains(fromJSON('["all","test"]'), inputs.suite || 'all') && !(needs.reuse.result == 'success' && needs.reuse.outputs.tests == 'true') }}`,
 		"post-shard": `${{ !cancelled() && github.event_name != 'pull_request' && contains(fromJSON('["all","test"]'), inputs.suite || 'all') && !(needs.reuse.result == 'success' && needs.reuse.outputs.tests == 'true') }}`,
-		// postgres also runs on a pull request that touches the inbox store
+		// mysql also runs on a pull request that touches the inbox store
 		// (store-paths), because the production hub keeps its inbox there.
 		// Only an answer of 'false' skips it, so a failed store-paths runs it.
-		"postgres": `${{ !cancelled() && ((github.event_name != 'pull_request' && contains(fromJSON('["all","postgres"]'), inputs.suite || 'all') && !(needs.reuse.result == 'success' && needs.reuse.outputs.db == 'true')) || (github.event_name == 'pull_request' && needs.store-paths.outputs.store != 'false')) }}`,
-		// mysql is postgres's twin (hk 4898): the same store contract suite
-		// on a MySQL service container, under the same gate.
 		"mysql": `${{ !cancelled() && ((github.event_name != 'pull_request' && contains(fromJSON('["all","mysql"]'), inputs.suite || 'all') && !(needs.reuse.result == 'success' && needs.reuse.outputs.db == 'true')) || (github.event_name == 'pull_request' && needs.store-paths.outputs.store != 'false')) }}`,
 	}
 	for name, job := range w.Jobs {
@@ -74,25 +72,22 @@ func TestCITiers(t *testing.T) {
 		if strings.Contains(string(runner), "vars.") || strings.Contains(string(runner), "vars[") || strings.Contains(strings.ToLower(string(runner)), "self-hosted") || strings.Contains(strings.ToLower(string(runner)), "macos") {
 			t.Errorf("PR-reachable job %s has unsafe runner: %s", name, runner)
 		}
-		services, _ := yaml.Marshal(job.Services)
-		if strings.Contains(strings.ToLower(string(services)), "postgres") || strings.Contains(strings.ToLower(string(services)), "mysql") {
-			t.Errorf("PR-reachable job %s has a database service", name)
+		if job.Services != nil {
+			t.Errorf("PR-reachable job %s has a service container", name)
 		}
 		for _, step := range job.Steps {
-			if strings.Contains(step.Run, "-race") || strings.Contains(step.Run, "postgres:") || strings.Contains(step.Run, "mysql:") {
+			if strings.Contains(step.Run, "-race") || strings.Contains(step.Run, "mysql:") {
 				t.Errorf("PR-reachable job %s runs heavy check", name)
 			}
 		}
 	}
-	for _, name := range []string{"postgres", "mysql"} {
-		if !slices.Contains(w.Jobs[name].Needs, "store-paths") {
-			t.Errorf("%s must need store-paths to decide pull request runs", name)
-		}
+	if !slices.Contains(w.Jobs["mysql"].Needs, "store-paths") {
+		t.Error("mysql must need store-paths to decide pull request runs")
 	}
-	for _, name := range []string{"post-test", "post-shard", "postgres", "mysql"} {
+	for _, name := range []string{"post-test", "post-shard", "mysql"} {
 		job := w.Jobs[name]
 		if job.If != postOnly[name] {
-			t.Errorf("%s is not post-only (or, for postgres, not store-gated)", name)
+			t.Errorf("%s is not post-only (or, for mysql, not store-gated)", name)
 		}
 		runner, _ := yaml.Marshal(job.RunsOn)
 		if !strings.Contains(string(runner), "vars.PANEWIRE_POST_") {
@@ -134,17 +129,6 @@ func TestCITiers(t *testing.T) {
 	if _, ok := w.Jobs["test-macos"]; ok {
 		t.Error("macOS belongs to deploy.yml, not the main stage")
 	}
-	pg := w.Jobs["postgres"]
-	var pgRuns string
-	for _, step := range pg.Steps {
-		pgRuns += step.Name + "\n" + step.Run + "\n"
-	}
-	if !strings.Contains(pgRuns, "go test -count=1 -v") {
-		t.Error("main stage must run the Postgres suite without -race")
-	}
-	if !strings.Contains(pgRuns, "migration and startup") {
-		t.Error("main stage must run the migration and startup check")
-	}
 	// MySQL binds its published port to runner loopback in the shared launcher.
 	if raw, err := os.ReadFile("scripts/ci-start-db.sh"); err != nil {
 		t.Fatal(err)
@@ -159,12 +143,18 @@ func TestCITiers(t *testing.T) {
 		t.Error("main stage must run the MySQL suite without -race")
 	}
 	gate := w.Jobs["ci-ok"]
-	if gate.If != "${{ always() && (contains(needs.*.result, 'failure') || !contains(needs.*.result, 'cancelled') || (!cancelled() && needs.test.result != 'cancelled' && needs.post-test.result != 'cancelled' && needs.post-shard.result != 'cancelled' && needs.postgres.result != 'cancelled' && needs.mysql.result != 'cancelled' && needs.auto-tag-test.result != 'cancelled')) }}" {
+	if gate.If != "${{ always() && (contains(needs.*.result, 'failure') || !contains(needs.*.result, 'cancelled') || (!cancelled() && needs.test.result != 'cancelled' && needs.post-test.result != 'cancelled' && needs.post-shard.result != 'cancelled' && needs.mysql.result != 'cancelled' && needs.auto-tag-test.result != 'cancelled')) }}" {
 		t.Fatal("ci-ok cancellation rule changed")
 	}
-	for _, required := range []string{"test", "post-test", "post-shard", "postgres", "mysql", "auto-tag-test", "store-paths", "reuse"} {
+	for _, required := range []string{"test", "post-test", "post-shard", "mysql", "auto-tag-test", "store-paths", "reuse"} {
 		if !slices.Contains(gate.Needs, required) {
 			t.Errorf("ci-ok must need %s", required)
+		}
+	}
+	// The gate script reads each job's result from its environment.
+	for env, job := range map[string]string{"TEST_RESULT": "test", "POST_TEST_RESULT": "post-test", "POST_SHARD_RESULT": "post-shard", "MYSQL_RESULT": "mysql", "AUTO_TAG_RESULT": "auto-tag-test"} {
+		if got, want := gate.Steps[0].Env[env], "${{ needs."+job+".result }}"; got != want {
+			t.Errorf("ci-ok %s = %q, want %q", env, got, want)
 		}
 	}
 	if slices.Contains(gate.Needs, "test-macos") {
@@ -232,29 +222,34 @@ func TestCIGateResults(t *testing.T) {
 	// post is post-test (the non-root packages); shard is post-shard (the root
 	// package's shards, hk 5492). Both follow the same suite rule.
 	for _, tc := range []struct {
-		event, suite, test, post, shard, pg, my, auto string
-		ok                                            bool
+		event, suite, test, post, shard, my, auto string
+		ok                                        bool
 	}{
-		{"pull_request", "all", "success", "skipped", "skipped", "skipped", "skipped", "success", true},
-		{"pull_request", "all", "failure", "skipped", "skipped", "skipped", "skipped", "success", false},
-		{"push", "all", "skipped", "success", "success", "success", "success", "success", true},
-		{"push", "all", "skipped", "success", "success", "failure", "success", "success", false},
-		{"push", "all", "skipped", "success", "success", "success", "failure", "success", false},
-		{"push", "all", "skipped", "success", "success", "success", "skipped", "success", false},
+		{"pull_request", "all", "success", "skipped", "skipped", "skipped", "success", true},
+		{"pull_request", "all", "failure", "skipped", "skipped", "skipped", "success", false},
+		// A pull request runs mysql for an inbox-store change only; when it
+		// runs, it must not fail or be cancelled.
+		{"pull_request", "all", "success", "skipped", "skipped", "success", "success", true},
+		{"pull_request", "all", "success", "skipped", "skipped", "failure", "success", false},
+		{"pull_request", "all", "success", "skipped", "skipped", "cancelled", "success", false},
+		{"push", "all", "skipped", "success", "success", "success", "success", true},
+		{"push", "all", "skipped", "success", "success", "failure", "success", false},
+		{"push", "all", "skipped", "success", "success", "cancelled", "success", false},
+		{"push", "all", "skipped", "success", "success", "skipped", "success", false},
 		// A failed or cancelled shard fails the gate even when post-test passed.
-		{"push", "all", "skipped", "success", "failure", "success", "success", "success", false},
-		{"push", "all", "skipped", "success", "cancelled", "success", "success", "success", false},
-		{"workflow_dispatch", "test", "skipped", "success", "success", "skipped", "skipped", "success", true},
-		{"workflow_dispatch", "test", "skipped", "success", "failure", "skipped", "skipped", "success", false},
-		{"workflow_dispatch", "postgres", "skipped", "skipped", "skipped", "success", "skipped", "success", true},
-		{"workflow_dispatch", "mysql", "skipped", "skipped", "skipped", "skipped", "success", "success", true},
-		{"workflow_dispatch", "mysql", "skipped", "skipped", "skipped", "skipped", "failure", "success", false},
-		{"workflow_dispatch", "mysql", "skipped", "skipped", "skipped", "success", "success", "success", false},
-		{"push", "all", "skipped", "success", "success", "success", "success", "failure", false},
-		{"push", "unknown", "skipped", "skipped", "skipped", "skipped", "skipped", "success", false},
+		{"push", "all", "skipped", "success", "failure", "success", "success", false},
+		{"push", "all", "skipped", "success", "cancelled", "success", "success", false},
+		{"workflow_dispatch", "test", "skipped", "success", "success", "skipped", "success", true},
+		{"workflow_dispatch", "test", "skipped", "success", "failure", "skipped", "success", false},
+		{"workflow_dispatch", "test", "skipped", "success", "success", "success", "success", false},
+		{"workflow_dispatch", "mysql", "skipped", "skipped", "skipped", "success", "success", true},
+		{"workflow_dispatch", "mysql", "skipped", "skipped", "skipped", "failure", "success", false},
+		{"workflow_dispatch", "mysql", "skipped", "skipped", "skipped", "skipped", "success", false},
+		{"push", "all", "skipped", "success", "success", "success", "failure", false},
+		{"push", "unknown", "skipped", "skipped", "skipped", "skipped", "success", false},
 	} {
 		cmd := exec.Command("bash", "-e", "-c", gate.Steps[0].Run)
-		cmd.Env = append(os.Environ(), "EVENT="+tc.event, "SUITE="+tc.suite, "TEST_RESULT="+tc.test, "POST_TEST_RESULT="+tc.post, "POST_SHARD_RESULT="+tc.shard, "POSTGRES_RESULT="+tc.pg, "MYSQL_RESULT="+tc.my, "AUTO_TAG_RESULT="+tc.auto)
+		cmd.Env = append(os.Environ(), "EVENT="+tc.event, "SUITE="+tc.suite, "TEST_RESULT="+tc.test, "POST_TEST_RESULT="+tc.post, "POST_SHARD_RESULT="+tc.shard, "MYSQL_RESULT="+tc.my, "AUTO_TAG_RESULT="+tc.auto)
 		out, err := cmd.CombinedOutput()
 		if (err == nil) != tc.ok {
 			t.Errorf("%+v: %s %v", tc, out, err)

@@ -391,7 +391,7 @@ func TestSpawnOutboxReconcileRunsUnderTheStartupDeadline_t5298(t *testing.T) {
 // indexes and copy), so it runs under the start-up budget and not the 10 s
 // connect timeout (review of hk 5298). This checks the bound the open path
 // gives the run; the migration itself runs in the CI mysql job.
-func TestHubMigrationRunsUnderTheStartupBudget_t5298(t *testing.T) {
+func TestHubPostgresMigrationRunsUnderTheStartupBudget_t5298(t *testing.T) {
 	ctx, cancel := hubMigrationContext(context.Background())
 	defer cancel()
 	deadline, ok := ctx.Deadline()
