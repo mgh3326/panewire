@@ -150,10 +150,19 @@ func (source browserSource) linuxIdentity(pid int, boot browserBoot) (browserIde
 }
 
 func (source browserSource) identity(pid int, boot browserBoot) (browserIdentity, error) {
+	var id browserIdentity
+	var err error
 	if source.darwinInfo != nil {
-		return source.darwinInfo(pid)
+		id, err = source.darwinInfo(pid)
+	} else {
+		id, err = source.linuxIdentity(pid, boot)
 	}
-	return source.linuxIdentity(pid, boot)
+	// Only the identity lookup can establish that the process is gone.
+	// Its executable, arguments or cwd may be unavailable while it lives.
+	if id.skip || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+		return browserIdentity{}, errBrowserGone
+	}
+	return id, err
 }
 
 // Pane lookup returns just a pid. Bind it only if the kernel still
@@ -161,7 +170,7 @@ func (source browserSource) identity(pid int, boot browserBoot) (browserIdentity
 // so use the boot ID from its own snapshot with the freshly read ticks.
 func (source browserSource) sameShell(p browserProc) bool {
 	current, err := source.identity(p.PID, browserBoot{})
-	if err != nil || current.skip || current.uid != p.uid {
+	if err != nil || current.uid != p.uid {
 		return false
 	}
 	if source.darwinInfo != nil {
@@ -171,11 +180,10 @@ func (source browserSource) sameShell(p browserProc) bool {
 	return ok && boot != "" && p.LinuxStart == boot+"/"+strconv.FormatUint(current.ticks, 10)
 }
 
-var errBrowserChanged = errors.New("browser or ancestor changed during observation")
-
-func browserProcessGone(err error) bool {
-	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
-}
+var (
+	errBrowserChanged = errors.New("browser or ancestor changed during observation")
+	errBrowserGone    = errors.New("process exited or skipped")
+)
 
 func parseBrowserPS(ctx context.Context, data string, uid int, platform string, scannerPID int, source browserSource) (map[int]browserProc, error) {
 	var boot browserBoot
@@ -226,7 +234,7 @@ func parseBrowserPS(ctx context.Context, data string, uid int, platform string, 
 			}
 		}
 		err = source.inspect(ctx, &p, boot)
-		if browserProcessGone(err) {
+		if err == errBrowserGone {
 			continue
 		}
 		if err != nil {
@@ -264,20 +272,21 @@ func parseBrowserPS(ctx context.Context, data string, uid int, platform string, 
 
 func (source browserSource) inspect(ctx context.Context, p *browserProc, boot browserBoot) error {
 	before, err := source.identity(p.PID, boot)
-	if before.skip || browserProcessGone(err) {
-		return os.ErrNotExist
+	if err == errBrowserGone {
+		return err
 	}
 	name := p.name
+	var detailErr error
 	if boot.id != "" {
-		exe, linkErr := source.link(fmt.Sprintf("/proc/%d/exe", p.PID))
-		if linkErr != nil {
-			return linkErr
-		}
-		name = filepath.Base(strings.TrimSuffix(exe, " (deleted)"))
-		if slices.Contains(browserNames, name) {
-			p.name = name
-		} else {
-			name = ""
+		var exe string
+		exe, detailErr = source.link(fmt.Sprintf("/proc/%d/exe", p.PID))
+		if detailErr == nil {
+			name = filepath.Base(strings.TrimSuffix(exe, " (deleted)"))
+			if slices.Contains(browserNames, name) {
+				p.name = name
+			} else {
+				name = ""
+			}
 		}
 	}
 	if err != nil {
@@ -291,22 +300,19 @@ func (source browserSource) inspect(ctx context.Context, p *browserProc, boot br
 	if boot.id != "" {
 		p.LinuxStart = boot.id + "/" + strconv.FormatUint(before.ticks, 10)
 	}
-	if p.name != "" {
-		err = source.describeBrowser(ctx, p)
+	if p.name != "" && detailErr == nil {
+		detailErr = source.describeBrowser(ctx, p)
 	}
 	// A Darwin cwd lookup can report a generic error when the process
 	// exits. Recheck its birth and parent even if reading details failed.
 	after, check := source.identity(p.PID, boot)
-	if after.skip || browserProcessGone(check) {
-		return os.ErrNotExist
-	}
 	if check != nil {
 		return check
 	}
 	if after != before {
 		return errBrowserChanged
 	}
-	return err
+	return detailErr
 }
 
 func (source browserSource) describeBrowser(ctx context.Context, p *browserProc) error {
@@ -381,6 +387,7 @@ func browserProfile(name string, args []string) string {
 		return ""
 	}
 	args = args[1:]
+	var profile string
 	for i, arg := range args {
 		if arg == "--" {
 			break
@@ -391,14 +398,13 @@ func browserProfile(name string, args []string) string {
 			}
 			continue
 		}
-		if arg == "--user-data-dir" {
-			return ""
-		}
-		if value, ok := strings.CutPrefix(arg, "--user-data-dir="); ok {
-			return value
+		// Chromium keeps the last switch. A bare switch clears an
+		// earlier directory without consuming the next positional value.
+		if key, value, _ := strings.Cut(arg, "="); key == "--user-data-dir" {
+			profile = value
 		}
 	}
-	return ""
+	return profile
 }
 
 // A descendant belongs to the outermost match, including through nonmatching

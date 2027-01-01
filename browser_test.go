@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -434,29 +435,44 @@ func TestBrowserBusyHost(t *testing.T) {
 	}
 }
 
+// Fail one lookup. An exiting process also disappears from the next
+// identity lookup, while an unreadable live process still has its stat.
+func browserReadFailure(t *testing.T, path string, failure error, exits bool) browserSource {
+	t.Helper()
+	fixture := browserFixtureSource(t, "linux", 0)
+	src := fixture
+	failed := false
+	src.link = func(file string) (string, error) {
+		if file == path {
+			failed = true
+			return "", failure
+		}
+		return fixture.link(file)
+	}
+	src.read = func(file string) ([]byte, error) {
+		if failed && exits && file == filepath.Join(filepath.Dir(path), "stat") {
+			return nil, os.ErrNotExist
+		}
+		if file == path {
+			failed = true
+			return nil, failure
+		}
+		return fixture.read(file)
+	}
+	return src
+}
+
 func TestBrowserReadFailures(t *testing.T) {
 	data, err := os.ReadFile("testdata/browser_linux.txt")
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture := browserFixtureSource(t, "linux", 0)
 	for _, path := range []string{"/proc/10/exe", "/proc/11/status", "/proc/12/stat", "/proc/12/exe", "/proc/12/cmdline", "/proc/12/cwd"} {
-		for _, failure := range []error{os.ErrNotExist, os.ErrPermission} {
-			src := fixture
-			src.link = func(file string) (string, error) {
-				if file == path {
-					return "", failure
-				}
-				return fixture.link(file)
-			}
-			src.read = func(file string) ([]byte, error) {
-				if file == path {
-					return nil, failure
-				}
-				return fixture.read(file)
-			}
+		for _, failure := range []error{os.ErrNotExist, syscall.ESRCH, os.ErrPermission} {
+			exits := failure != os.ErrPermission
+			src := browserReadFailure(t, path, failure, exits)
 			procs, err := parseBrowserPS(t.Context(), string(data), 501, "linux", 0, src)
-			if failure == os.ErrPermission {
+			if !exits {
 				if !errors.Is(err, failure) {
 					t.Errorf("%s: expected permission failure, got %v", path, err)
 				}
@@ -660,11 +676,23 @@ func TestBrowserPass(t *testing.T) {
 			var last string
 			var listing browserListing
 			bad := errors.New("unavailable")
+			data, err := os.ReadFile("testdata/browser_linux.txt")
+			if err != nil {
+				t.Fatal(err)
+			}
 			observer := browserObserver{home: home, sameShell: func(browserProc) bool { return true },
-				processes: func(context.Context) (map[int]browserProc, error) {
+				processes: func(ctx context.Context) (map[int]browserProc, error) {
 					calls++
-					if source == "ps" {
+					switch source {
+					case "ps":
 						return nil, bad
+					case "cmdline", "cwd", "exe":
+						failure := os.ErrNotExist
+						if source == "cwd" {
+							failure = syscall.ESRCH
+						}
+						src := browserReadFailure(t, "/proc/12/"+source, failure, false)
+						return parseBrowserPS(ctx, string(data), 501, "linux", 0, src)
 					}
 					return procs, nil
 				},
@@ -735,12 +763,16 @@ func TestBrowserPass(t *testing.T) {
 			p.parent = 1
 			p.profile = "/work/data"
 			procs[12] = p
-			for _, failure := range []string{"ps", "panes", "shell", "ledger", "store"} {
+			for _, failure := range []string{"cmdline", "cwd", "exe", "ps", "panes", "shell", "ledger", "store"} {
 				source = failure
 				if failure == "store" {
 					client.outbox = nil
 				}
 				pass(5 * time.Minute)
+				var savedOwner string
+				if err := db.db.QueryRow("SELECT owner FROM browser_owners WHERE pid=12").Scan(&savedOwner); err != nil || savedOwner != owner {
+					t.Fatalf("%s changed the saved owner: %v", failure, err)
+				}
 				if last != saved || writes != 1 {
 					t.Fatal(failure)
 				}
@@ -822,18 +854,38 @@ func TestBrowserChromeSwitchValues(t *testing.T) {
 		want string
 	}{
 		{"chrome", []string{"chrome", "--user-data-dir=/tmp/a folder"}, "/tmp/a folder"},
+		{"chrome", []string{"chrome", "--user-data-dir=/tmp/run", "--user-data-dir=/work/protected"}, "/work/protected"},
+		{"chrome", []string{"chrome", "--user-data-dir=/work/protected", "--user-data-dir=/tmp/run"}, "/tmp/run"},
+		{"chrome", []string{"chrome", "--user-data-dir=/work/protected", "--user-data-dir", "/tmp/positional"}, ""},
+		{"chrome", []string{"chrome", "--user-data-dir=/tmp/run", "--user-data-dir=/work/protected", "--", "--user-data-dir=/tmp/ignored"}, "/work/protected"},
 		{"chrome", []string{"chrome", "--user-data-dir", "/tmp/positional"}, ""},
 		{"chrome", []string{"chrome", "--", "--user-data-dir=/tmp/positional"}, ""},
 		{"firefox", []string{"firefox", "-profile=/tmp/positional"}, ""},
 		{"firefox", []string{"firefox", "--user-data-dir=/tmp/positional"}, ""},
 		{"chrome", []string{"chrome", "-profile", "/tmp/positional"}, ""},
-		{"chrome", []string{"chrome", "--user-data-dir", "--user-data-dir=/tmp/ignored"}, ""},
+		{"chrome", []string{"chrome", "--user-data-dir", "--user-data-dir=/tmp/selected"}, "/tmp/selected"},
 		{"firefox", []string{"firefox", "-profile", "/tmp/a folder"}, "/tmp/a folder"},
 		{"firefox", []string{"firefox", "--", "-profile", "/tmp/positional"}, ""},
 	} {
 		if profile := browserProfile(tc.name, tc.argv); profile != tc.want {
 			t.Errorf("%s profile %q", tc.name, profile)
 		}
+	}
+}
+
+func TestBrowserLastProfileKeep(t *testing.T) {
+	home := t.TempDir()
+	protected := filepath.Join(home, "protected")
+	pass := browserPass{home: home, now: time.Unix(7200, 0), config: browserConfig{
+		Scope: "jobs", Keep: []browserKeep{{Profile: protected, Lane: "sample"}},
+	}}
+	p := browserFixture(t, "linux")[12]
+	p.profile = browserProfile(p.name, []string{"chrome", "--user-data-dir=/tmp/run", "--user-data-dir=" + protected})
+	listing := browserListing{}
+	listing.add(pass.judge(p, browserOwner{Pane: "p", Gone: pass.now.Add(-browserGrace)}, ""))
+	row := listing.Rows[0]
+	if row.Reason != "named_by_lane" || row.Verdict != "keep" || listing.WouldQuit != 0 {
+		t.Fatalf("protected browser contributed %d bytes with verdict %s/%s", listing.WouldQuit, row.Verdict, row.Reason)
 	}
 }
 
