@@ -1,0 +1,29 @@
+
+                                            ████████████
+                                               ██  ██       ▄▀▀▄ █▀▄▀▄ █▀▀▄
+                                               ██  ██       ▀▄▄▀ █ █ █ █▄▄▀
+                                               ▒▒  ██                  █
+                                                   ██       v19.9.1
+
+                        Tip: Hit a Codex rate limit? `/usage reset` spends a saved reset credit
+                                           to immediately restore your quota
+
+
+ [r12359a1] reply once you have checked the finding
+
+
+ ok.
+
+
+ [r12359l1] (같은 내용이 두 번 보이면 재실행 금지) [event] demo-lane :: [mergewake] FINDINGS example/project#4
+ head=4405eab | 3 finding(s) for lane demo-lane: 1) https://github.com/example/project/pull/4#discussion_r5116559541
+ reviewer major 🟨 src/widget-page.js:781, no reply; 2)
+ https://github.com/example/project/pull/4#discussion_r5116559542 reviewer major 🟨 src/widget-page.js:782, no reply;
+ 3) https://github.com/example/project/pull/4#discussion_r5116559543 reviewer major 🟨 src/widget-page.js:783, no
+ reply | a block-class thread clears when it is resolved, or with a reply of Fixed in <sha> or Dismiss: <evidence> |
+ lane=demo-lane via task 100 job demo-lane
+
+
+  ⎋ Working…                                                                                                         ok
+ ⣄ 0s > ◒ stub > 🗑 <PATH> ▶────8%─────────────────────────────────╎─────┃───────128K─
+╰─

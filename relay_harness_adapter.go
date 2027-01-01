@@ -3,6 +3,7 @@ package panewire
 // Contract and per-harness table: docs/relay-harness-delivery.md.
 
 import (
+	"regexp"
 	"strings"
 	"time"
 
@@ -47,6 +48,24 @@ type relayHarnessAdapter struct {
 	// composerHint is the text omp draws right-aligned on an empty composer's
 	// row. It is not composer text, so the row is cut at it.
 	composerHint string
+	// composerCounterHint matches the same kind of hint when its text carries a
+	// count, against the glyph row as drawn: its right-alignment padding and
+	// word spacing tell it from a typed draft of the same words (hk 12359).
+	composerCounterHint *regexp.Regexp
+	// drawsLate marks a harness that, for a moment after herdr returns from a
+	// send, still draws the screen from before it took the Enter. An unproven
+	// composer is then re-read for relayLateDrawWindow before it is judged
+	// (hk 12359). The re-reads type and press nothing.
+	drawsLate bool
+	// turnRunning reports a running turn drawn on the visible screen, for a
+	// harness that draws a message sent into one as a single cut line. A batch
+	// is not typed into such a screen, because that line shows only its first
+	// nonce: its rows are typed one by one instead (hk 12359).
+	turnRunning func(visible string) bool
+	// heldWhileBlocked marks a harness whose open dialog leaves a bare composer,
+	// which the presend check reads as empty. A released row stays held while
+	// herdr says its pane is blocked, until its wait runs out (hk 12359).
+	heldWhileBlocked bool
 	// queued reports the harness's "accepted into the submit-later queue"
 	// evidence on a visible read; nil means the harness shows none.
 	queued func(screen string) bool
@@ -93,7 +112,8 @@ func relayQueuedClaudeCodex(screen string) bool {
 // at the foot of the screen, and a submitted prompt echoed in the transcript
 // above it. Its proof is that echo; a pending paste sits in the composer and is
 // never proof. omp is workingUnprovable: a directive is held while its pane is
-// working, because no capture shows a message typed into a working omp pane.
+// working, because a message typed then waits in omp's queue, which draws each
+// message as one cut line (testdata/relay_omp, 19.9.1-working-steering-*).
 //
 // cmd is also the one pane-level harness: herdr answers agent get and agent
 // read for it but refuses agent prompt and agent send-keys with
@@ -107,7 +127,7 @@ var relayHarnessAdapters = map[string]relayHarnessAdapter{
 	"codex":  {queued: relayQueuedClaudeCodex, proof: relayProofTranscriptEcho, observe: true},
 	"devin":  {composerEdge: isDevinDividerLine, composerGlyph: "❭", queued: devinQueued, proof: relayProofTranscriptEcho, maxAttempts: relayDevinMaxInjectAttempts},
 	"grok":   {proof: relayProofEchoAndWorking, observe: true},
-	"omp":    {composerRow: relayOmpComposerRow, composerGlyph: ompComposerGlyph, composerHint: ompComposerHint, proof: relayProofTranscriptEcho, observe: true, workingUnprovable: true},
+	"omp":    {composerRow: relayOmpComposerRow, composerGlyph: ompComposerGlyph, composerHint: ompComposerHint, composerCounterHint: ompAgentsHintRE, drawsLate: true, turnRunning: relayOmpTurnRunning, heldWhileBlocked: true, proof: relayProofTranscriptEcho, observe: true, workingUnprovable: true},
 	"cmd":    {composerEdge: isClaudeDividerLine, composerGlyph: "❯", proof: relayProofEchoAndWorking, observe: true, paneTransport: true, workingUnprovable: true},
 }
 
@@ -117,8 +137,34 @@ const ompComposerGlyph = "╰─"
 
 // ompComposerHint is the hint omp draws right-aligned on the composer row while
 // the composer is empty ("╰─    ⇧⇥ to change thinking effort"), captured on
-// omp 18.14.2. Typed text replaces it.
+// omp 18.14.2 and 19.9.1. Typed text replaces it.
 const ompComposerHint = "⇧⇥ to change thinking effort"
+
+// ompAgentsHintRE is omp 19.9.1's other empty-composer hint, drawn while
+// background agents run ("╰─    ←← to see 2 running agents"). Typed text
+// starts one space after the glyph; the placeholder sits far to the right.
+var ompAgentsHintRE = regexp.MustCompile(`^╰─ {4,}←← to see [1-9][0-9]* running agents?$`)
+
+// ompRunningStatusRE is the head of omp's status row while a turn runs: a
+// braille spinner and the elapsed time ("⠸ 5s > ..."), where an idle pane
+// draws "π > ...".
+var ompRunningStatusRE = regexp.MustCompile(`^\s*[\x{2800}-\x{28FF}]\s+[0-9]+[smhd]`)
+
+// relayOmpTurnRunning reports whether omp's status row, the last drawn row
+// above the composer, shows a running turn.
+func relayOmpTurnRunning(visible string) bool {
+	lines := strings.Split(visible, "\n")
+	row, ok := relayOmpComposerRow(lines)
+	if !ok {
+		return false
+	}
+	for i := row - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) != "" {
+			return ompRunningStatusRE.MatchString(lines[i])
+		}
+	}
+	return false
+}
 
 // relayOmpComposerRow locates omp's composer and returns the index of its first
 // row. A composer wider than the pane wraps onto continuation rows, each indented
@@ -155,6 +201,29 @@ func relayOmpComposerRow(lines []string) (int, bool) {
 // node reads it on the capture of a spawn that ended rc=76 (quota_login_probe.go).
 func harnessLoginScreen(kind, screen string) bool {
 	return loginscreen.Matches(kind, screen)
+}
+
+// emptyComposerRow reports whether row, the glyph row with nothing below it,
+// holds only the glyph and one of the harness's hints.
+func (adapter relayHarnessAdapter) emptyComposerRow(row string) bool {
+	if adapter.composerHint != "" && compactWhitespace(row) == compactWhitespace(adapter.composerGlyph+adapter.composerHint) {
+		return true
+	}
+	return adapter.composerCounterHint != nil && adapter.composerCounterHint.MatchString(strings.TrimRight(row, " \t\r"))
+}
+
+// relayDrawsLate reports whether harness is re-read while its screen can still
+// be the one from before a send (hk 12359).
+func relayDrawsLate(harness string) bool {
+	adapter, ok := relayAdapterFor(harness)
+	return ok && adapter.drawsLate
+}
+
+// relayHarnessHeldWhileBlocked reports whether a released row of harness stays
+// held while its pane is blocked (hk 12359).
+func relayHarnessHeldWhileBlocked(harness string) bool {
+	adapter, ok := relayAdapterFor(harness)
+	return ok && adapter.heldWhileBlocked
 }
 
 // relayAdapterFor looks a harness name up case-insensitively. An empty or

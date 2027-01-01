@@ -1147,7 +1147,7 @@ func (manager *relayBusyManager) filterDeliverableHeld(parent context.Context, i
 	pane := survivors[0].Pane
 	var occupant relayOccupant
 	occupantKnown, unverifiable := false, false
-	paneWorkingUnprovable := false
+	paneWorkingUnprovable, paneBlocked := false, false
 	runner := manager.client.relayRunnerFor(survivors[0].JobID, pane)
 	if runner == nil {
 		unverifiable = true
@@ -1166,6 +1166,7 @@ func (manager *relayBusyManager) filterDeliverableHeld(parent context.Context, i
 				status, _ := parseRelayAgentStatus(output)
 				harness = parseRelayAgentHarness(output)
 				paneWorkingUnprovable = relayPaneWorkingUnprovable(status, harness)
+				paneBlocked = status == "blocked"
 			} else {
 				unverifiable = true
 			}
@@ -1197,6 +1198,11 @@ func (manager *relayBusyManager) filterDeliverableHeld(parent context.Context, i
 			// pane to turn idle; the lease gate above drops it once the pane is
 			// gone or reused.
 			manager.expireHeldLease(parent, item, relayDroppedJobEnded, harness)
+			continue
+		}
+		if paneBlocked && !expired && relayHarnessHeldWhileBlocked(harness) {
+			// hk 12359: typed now, the row would answer the open dialog. It is
+			// still in the store; the release re-arms its wait.
 			continue
 		}
 		if paneWorkingUnprovable {
@@ -1359,6 +1365,12 @@ func relayBatchGroups(items []relayHeld, expired bool, now time.Time) [][]relayH
 }
 
 func (manager *relayBusyManager) deliver(parent context.Context, items []relayHeld, expired bool) {
+	manager.deliverRows(parent, items, expired, false)
+}
+
+// deliverRows is deliver. retrySpent marks a row split from a batch whose one
+// immediate retry was already used.
+func (manager *relayBusyManager) deliverRows(parent context.Context, items []relayHeld, expired, retrySpent bool) {
 	if len(items) == 0 || items[0].Pane == relayCancelledPane {
 		return
 	}
@@ -1409,9 +1421,25 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 		sends := manager.client.beginPaneSend(parent, group[0].Pane, nil)
 		result := manager.inject(ctx, group, text)
 		cancel()
+		// hk 12359: a batch that was not typed goes row by row, since a row
+		// typed on its own shows its own nonce at the head of its line.
+		splitRows := func(retrySpent bool) {
+			manager.client.endPaneSends(parent, group[0].Pane, sends)
+			for _, item := range group {
+				// Each row is a send of its own, made after the ones before it,
+				// so it passes the release gate again: the pane's occupant, its
+				// working state or the row's job may have changed since.
+				keep, _ := manager.filterDeliverableHeld(parent, []relayHeld{item}, expired)
+				manager.deliverRows(parent, keep, expired, retrySpent)
+			}
+		}
+		if result.Evidence == relayBatchRowByRowEvidence {
+			splitRows(retrySpent)
+			continue
+		}
 		immediate := relayGroupImmediate(group)
 		previousUncertain, earlierMaySent := false, false
-		if immediate && staleScreen == "" && relayRetriesOnce(result) {
+		if immediate && !retrySpent && staleScreen == "" && relayRetriesOnce(result) {
 			earlierMaySent = !relayProvesUntyped(result)
 			previousUncertain = (result.Evidence == "prompt_failed" && strings.EqualFold(result.Harness, "devin")) || (result.Outcome == relayInjectMaybeInPane && !strings.HasPrefix(result.Evidence, "presend:"))
 			// hk 3276: a worker directive is not held for a quieter pane, so a
@@ -1425,6 +1453,12 @@ func (manager *relayBusyManager) deliver(parent context.Context, items []relayHe
 			sends = manager.client.beginPaneSend(parent, group[0].Pane, sends)
 			result = manager.inject(retryContext, group, text)
 			retryCancel()
+			// Only when the first attempt typed nothing either: otherwise the
+			// rows may already be in the pane and stay uncertain.
+			if result.Evidence == relayBatchRowByRowEvidence && !earlierMaySent {
+				splitRows(true)
+				continue
+			}
 		}
 		// hk 11019, hk 11940: the pane shows Claude's account choice or agy's
 		// plan-limit dialog. Only when no earlier attempt can have sent input
