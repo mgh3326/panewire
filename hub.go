@@ -173,6 +173,10 @@ type HubServerConfig struct {
 	// FleetStatusPublish replaces the hk document write in tests; nil writes
 	// with fleet.PutHKDocument under the hub's hk credential.
 	FleetStatusPublish func(context.Context, string) error
+	// QuotaHistory turns on the hourly quota history (docs/quota-history.md),
+	// which reads and writes hk documents. `hub run` sets it; a config built
+	// for a test leaves it off.
+	QuotaHistory bool
 	// LoopsNoticeLane is the lane the loop-ledger silent-stop notice goes to
 	// (docs/loops.md). Empty selects defaultLoopsNoticeLane.
 	LoopsNoticeLane string
@@ -993,6 +997,12 @@ type HubServer struct {
 	fleetStatusInterval time.Duration
 	fleetStatusPublish  func(context.Context, string) error
 	fleetStatusPlanFn   func(context.Context) []fleet.StatusPlan
+	// quotaHistory is owned by the quota history loop alone
+	// (quota_history.go). quotaHistoryRead replaces the hk document read in
+	// tests.
+	quotaHistoryOn   bool
+	quotaHistory     quotaHistoryState
+	quotaHistoryRead func(context.Context, string) (string, bool, error)
 	// launchBackoffs counts consecutive launch failures per (machine, kind),
 	// guarded by mu (hub_readiness.go).
 	launchBackoffs  map[launchKey]*launchBackoff
@@ -1242,6 +1252,7 @@ func NewHubServer(config HubServerConfig) (*HubServer, error) {
 	hub.fleetStatusPublish = config.FleetStatusPublish
 	hub.oldRows.every = config.OldRowsInterval
 	hub.fleetStatusPlanFn = config.FleetStatusPlans
+	hub.quotaHistoryOn = config.QuotaHistory
 	hub.loops = newLoopLedgerState()
 	hub.loopsLane = config.LoopsNoticeLane
 	hub.launchFaultLane = config.LaunchFaultLane
@@ -3205,6 +3216,7 @@ func (h *HubServer) RunMaintenance(ctx context.Context) {
 	}
 	h.startPoolActions(ctx)
 	go h.runFleetStatus(ctx)
+	go h.runQuotaHistory(ctx)
 	go h.runHostDisk(ctx)
 	go h.runOldRows(ctx)
 	go h.runRunnerSeats(ctx)

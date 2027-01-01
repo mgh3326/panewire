@@ -21,6 +21,12 @@ and are read with `| json`.
 | `job_result` | `conflict` | `different_result` | node | a later `done --result` met a different stored result; strict CLI completion exits 75 and keeps the stored result |
 | `job_result` | `missing` | `no_result` | node | a reviewer's completed `done` carried no result |
 | `placement_shadow` | `agree`, `order_differs`, `disagree` or `shadow_error` (the worst of the arms) | the work class (`light`, `heavy`) | node | the spawn engine ranked the hosts for a job; the line compares the live order with the shadow arms and changes nothing live. See [Shadow comparison](placement.md#shadow-comparison) |
+| `quota_reading` | `ok` or `stale` | the pool | hub | once an hour, one line per account and window; `stale` is one line for a recorded account with no fresh reading. See [Quota history](quota-history.md) |
+| `quota_reset` | `ok` | the pool | hub | a window of six days or longer reset; sent after the record is written |
+| `quota_week` | `ok` | the ISO week | hub | the first pass of an ISO week (Asia/Seoul); `detail` is the unused share per pool |
+
+`quota_reading` and `quota_reset` lines carry a `quota` object
+([fields](quota-history.md#events)).
 
 Strict CLI `done --result` completion write refusals write one
 `job.record_failed` event with `{op:"completed", reason:<token>}` and print the

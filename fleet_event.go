@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mgh3326/panewire/internal/fleetevent"
 )
 
 // Fleet events (fleet-event v1) make node-side failures visible after the
@@ -31,6 +33,9 @@ type fleetEvent struct {
 	// (the launch profile and how long the node took); omitted elsewhere.
 	Profile    string `json:"profile,omitempty"`
 	DurationMS *int64 `json:"duration_ms,omitempty"`
+	// Quota is the account window of a quota_reading or quota_reset line
+	// (docs/quota-history.md); omitted elsewhere.
+	Quota *fleetevent.Quota `json:"quota,omitempty"`
 }
 
 const (
@@ -82,6 +87,7 @@ func appendFleetEvent(path string, maxBytes int64, ev fleetEvent) bool {
 	ev.Host, ev.Tool = fleetEventCode(ev.Host), fleetEventCode(ev.Tool)
 	ev.Kind, ev.Outcome, ev.Reason = fleetEventCode(ev.Kind), fleetEventCode(ev.Outcome), fleetEventCode(ev.Reason)
 	ev.Profile = fleetEventCode(ev.Profile)
+	ev.Quota = ev.Quota.Bounded()
 	ev.Job = utf8PrefixWithin(fleetEventRedact(ev.Job), fleetEventMaxJob)
 	ev.RequestID = utf8PrefixWithin(fleetEventRedact(ev.RequestID), fleetEventMaxJob)
 	ev.Detail = utf8PrefixWithin(fleetEventRedact(ev.Detail), fleetEventMaxDetail)
