@@ -297,6 +297,7 @@ func TestSilentPaneKeeps_hk11700(t *testing.T) {
 		}},
 		// An open question does not hold the pane.
 		{name: "open question", after: func(r *silentRig) { r.askQuestion(r.pane, r.now) }, closes: true},
+		{name: "long run record", after: func(r *silentRig) { putEvent(r.t, r.a, "j", LongRunToldKind, map[string]any{}) }, closes: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newSilent(t, tc.spawned)

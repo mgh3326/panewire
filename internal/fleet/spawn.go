@@ -135,7 +135,11 @@ type Spawn struct {
 	// submission (ValidateSubmission) or a node-delivered spawn
 	// (bindNodeSpawn). Its process environment never fills an empty E6Arm;
 	// only a local panewire spawn resolves PANEWIRE_E6_ARM/SCOPEFUEL_E6_ARM.
-	e6ArmLocked     bool
+	e6ArmLocked bool
+	// delegatedTags is the request's tags as an SSH delegation carries them
+	// beside its envelope (delegatedTagsEnv): the job.spawned receipt records
+	// them, and placement never reads them.
+	delegatedTags   string
 	failedHarnesses []string
 	autoSelected    bool
 	requestedEffort string
@@ -2166,6 +2170,9 @@ func (a *App) spawnReceipt(ctx context.Context, s Spawn, seat Seat, launch Launc
 	// consult by its real limit (hk 4747).
 	receipt["expires_at"] = a.spawnExpiresAt(s).UTC().Format(time.RFC3339)
 	receipt["harness_session"] = a.harnessSession(ctx, pane, seat.Kind)
+	// Always a list: a receipt without one is an older release's, which the
+	// long-run notice does not judge (long_run_notice.go).
+	receipt["tags"] = requestTags(s)
 	// What the node put on disk for a checkout spec: "sparse" carries the
 	// paths the request left out, so the reviewer prompt may say they are
 	// absent on purpose (hk 5098). Absent for a spawn with no spec.
@@ -2179,6 +2186,14 @@ func (a *App) spawnReceipt(ctx context.Context, s Spawn, seat Seat, launch Launc
 		receipt["e6_arm"] = s.E6Arm
 	}
 	return receipt
+}
+
+// requestTags is the tags the request named, sorted, empty and not nil when it
+// named none.
+func requestTags(s Spawn) []string {
+	tags, _ := parseTags(cmp.Or(s.Tags, s.delegatedTags))
+	slices.Sort(tags)
+	return append([]string{}, tags...)
 }
 
 func (a *App) writeDeliveredBrief(job, payload string) (string, error) {

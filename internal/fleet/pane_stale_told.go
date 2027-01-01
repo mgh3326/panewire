@@ -208,10 +208,10 @@ func (s *TaskPaneSweeper) stalePane(ctx context.Context, a *App, job staleJob, n
 }
 
 // paneLedgerActivity is the time and kind of the newest ledger event that shows
-// the job in use: any but the node's own stale-pane notice and close intent.
+// the job in use: any but the node's own notes and the sweep's close intent.
 func paneLedgerActivity(events []Event) (last time.Time, kind string) {
 	for _, ev := range ledgerOrder(events) {
-		if ev.Kind != StalePaneToldKind && ev.Kind != paneSweepEndIntentKind && !ev.when.Before(last) {
+		if !NodeNoteKind(ev.Kind) && ev.Kind != paneSweepEndIntentKind && !ev.when.Before(last) {
 			last, kind = ev.when, ev.Kind
 		}
 	}

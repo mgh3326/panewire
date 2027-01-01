@@ -107,12 +107,12 @@ func (a *App) paneSweepSameSession(recorded ...string) bool {
 }
 
 // paneSweepSameRecords reports that latest holds no record seen did not, but for
-// the sweep's own stale-pane notices and close intents. A newer completion, a
+// the node's own notes and the sweep's close intents. A newer completion, a
 // reprompt or a join changes the end a shell was judged on.
 func paneSweepSameRecords(seen, latest Job) bool {
 	records := func(j Job) []Event {
 		return slices.DeleteFunc(ledgerOrder(j.Events), func(ev Event) bool {
-			return ev.Kind == StalePaneToldKind || ev.Kind == paneSweepEndIntentKind
+			return NodeNoteKind(ev.Kind) || ev.Kind == paneSweepEndIntentKind
 		})
 	}
 	return seen.OwnerEpoch == latest.OwnerEpoch && reflect.DeepEqual(records(seen), records(latest))

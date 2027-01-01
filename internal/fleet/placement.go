@@ -1440,7 +1440,11 @@ func (a *App) spawnRemote(ctx context.Context, s Spawn, brief string, c *placeCa
 	if s.placement != nil {
 		s.placement.contactedHost = c.name
 	}
-	r := a.Runner.Run(ctx, Command{Name: "ssh", Args: []string{"-o", "BatchMode=yes", "--", target, "env HERDR_SESSION=" + shellQuote(session) + " panewire _spawn-stdin"}, Input: string(b)})
+	command := "env HERDR_SESSION=" + shellQuote(session)
+	if tags := requestTags(s); len(tags) > 0 {
+		command += " " + delegatedTagsEnv + "=" + shellQuote(strings.Join(tags, ","))
+	}
+	r := a.Runner.Run(ctx, Command{Name: "ssh", Args: []string{"-o", "BatchMode=yes", "--", target, command + " panewire _spawn-stdin"}, Input: string(b)})
 	s.placement.remoteReceipt(c.name, r.Out)
 	fmt.Fprint(a.Err, r.Err)
 	if strings.Contains(r.Out, "OK pane=") {
@@ -2172,6 +2176,12 @@ func mappedCWD(raw any, cwd string) string {
 	return mapped
 }
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
+
+// delegatedTagsEnv carries a delegated request's tags to the executing host.
+// The envelope is decoded strictly, so a new field there would make an older
+// host refuse the spawn; it ignores a variable it does not know.
+const delegatedTagsEnv = "PANEWIRE_DELEGATED_TAGS"
+
 func (a *App) spawnStdin(ctx context.Context) error {
 	b, e := io.ReadAll(io.LimitReader(os.Stdin, 4<<20))
 	if e != nil {
@@ -2204,6 +2214,7 @@ func (a *App) spawnStdin(ctx context.Context) error {
 	}
 	env.Spawn.Prompt = f.Name()
 	env.Spawn.Delegated = true
+	env.Spawn.delegatedTags = os.Getenv(delegatedTagsEnv)
 	return a.Spawn(ctx, env.Spawn)
 }
 

@@ -18,9 +18,6 @@ import (
 // notice's ledger record for activity. The jobs root is under t.TempDir(),
 // herdr and panewire are fixture scripts, and no test writes to the real hk.
 
-// stalePaneRecordName is the notice record as the third event of a ledger.
-const stalePaneRecordName = "00003-" + fleet.StalePaneToldKind + ".json"
-
 func writeStaleLedger(t *testing.T, jobs, job string, at time.Time, kinds ...string) string {
 	t.Helper()
 	events := filepath.Join(jobs, job, "events")
@@ -41,12 +38,15 @@ func writeStaleLedger(t *testing.T, jobs, job string, at time.Time, kinds ...str
 	return events
 }
 
-// addStaleRecord appends the notice record to a ledger of two events, an hour
+// nodeNoteKinds are the node's own notes: each reader below skips them all.
+var nodeNoteKinds = []string{fleet.StalePaneToldKind, fleet.LongRunToldKind}
+
+// addStaleRecord appends the node note kind to a ledger of two events, an hour
 // after at.
-func addStaleRecord(t *testing.T, events string, at time.Time) {
+func addStaleRecord(t *testing.T, events string, at time.Time, kind string) {
 	t.Helper()
-	path := filepath.Join(events, stalePaneRecordName)
-	body := fmt.Sprintf(`{"seq":3,"kind":%q,"payload":{},"created_at":%q}`, fleet.StalePaneToldKind, at.Add(time.Hour).Format(time.RFC3339Nano))
+	path := filepath.Join(events, "00003-"+kind+".json")
+	body := fmt.Sprintf(`{"seq":3,"kind":%q,"payload":{},"created_at":%q}`, kind, at.Add(time.Hour).Format(time.RFC3339Nano))
 	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -168,66 +168,72 @@ func TestNodeStalePaneListingWritesOnChangeAndDaily_hk11660(t *testing.T) {
 // The hub job index takes neither its last event nor its dormancy age from the
 // record.
 func TestHubJobIndexSkipsTheStalePaneRecord_hk11660(t *testing.T) {
-	at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
-	events := writeStaleLedger(t, t.TempDir(), "j", at, "job.claim", "job.spawned")
-	read := func() *hubIndexedJob {
-		t.Helper()
-		load, ok := loadHubJobEvents(events)
-		if !ok {
-			t.Fatal("ledger unread")
+	for _, kind := range nodeNoteKinds {
+		at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+		events := writeStaleLedger(t, t.TempDir(), "j", at, "job.claim", "job.spawned")
+		read := func() *hubIndexedJob {
+			t.Helper()
+			load, ok := loadHubJobEvents(events)
+			if !ok {
+				t.Fatal("ledger unread")
+			}
+			return newHubIndexedJob("j", nil, true, load)
 		}
-		return newHubIndexedJob("j", nil, true, load)
-	}
-	before := read()
-	addStaleRecord(t, events, at)
-	after := read()
-	if len(after.events) != len(before.events)+1 {
-		t.Fatal("record not loaded")
-	}
-	if !after.newest.Equal(before.newest) || !after.reduction.lastEvent.Equal(before.reduction.lastEvent) || after.reduction.lastEventKind != "job.spawned" {
-		t.Fatalf("newest %v → %v, last %v %s → %v %s", before.newest, after.newest,
-			before.reduction.lastEvent, before.reduction.lastEventKind, after.reduction.lastEvent, after.reduction.lastEventKind)
+		before := read()
+		addStaleRecord(t, events, at, kind)
+		after := read()
+		if len(after.events) != len(before.events)+1 {
+			t.Fatal("record not loaded")
+		}
+		if !after.newest.Equal(before.newest) || !after.reduction.lastEvent.Equal(before.reduction.lastEvent) || after.reduction.lastEventKind != "job.spawned" {
+			t.Fatalf("newest %v → %v, last %v %s → %v %s", before.newest, after.newest,
+				before.reduction.lastEvent, before.reduction.lastEventKind, after.reduction.lastEvent, after.reduction.lastEventKind)
+		}
 	}
 }
 
 // Neither stall clock moves for the record.
 func TestStallScanSkipsTheStalePaneRecord_hk11660(t *testing.T) {
-	at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
-	root := t.TempDir()
-	events := writeStaleLedger(t, filepath.Join(root, "jobs"), "j", at, "job.claim", "job.spawned")
-	read := func() (stallJobScan, time.Time) {
-		t.Helper()
-		scan, ok := scanStallJobEvents(events, "j")
-		if !ok {
-			t.Fatal("ledger unread")
+	for _, kind := range nodeNoteKinds {
+		at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+		root := t.TempDir()
+		events := writeStaleLedger(t, filepath.Join(root, "jobs"), "j", at, "job.claim", "job.spawned")
+		read := func() (stallJobScan, time.Time) {
+			t.Helper()
+			scan, ok := scanStallJobEvents(events, "j")
+			if !ok {
+				t.Fatal("ledger unread")
+			}
+			return scan, stallLastFileActivity(root, stallJobRow{JobID: "j"}, os.Lstat)
 		}
-		return scan, stallLastFileActivity(root, stallJobRow{JobID: "j"}, os.Lstat)
-	}
-	before, fileBefore := read()
-	addStaleRecord(t, events, at)
-	after, fileAfter := read()
-	if !after.LastEventAt.Equal(before.LastEventAt) || !fileAfter.Equal(fileBefore) || len(after.Rejections) != 0 || before.LastEventAt.IsZero() {
-		t.Fatalf("last event %v → %v, last file %v → %v", before.LastEventAt, after.LastEventAt, fileBefore, fileAfter)
+		before, fileBefore := read()
+		addStaleRecord(t, events, at, kind)
+		after, fileAfter := read()
+		if !after.LastEventAt.Equal(before.LastEventAt) || !fileAfter.Equal(fileBefore) || len(after.Rejections) != 0 || before.LastEventAt.IsZero() {
+			t.Fatalf("last event %v → %v, last file %v → %v", before.LastEventAt, after.LastEventAt, fileBefore, fileAfter)
+		}
 	}
 }
 
 // job.result counts no activity for the record, so a pane whose job never
 // worked can still be released as unworked.
 func TestNodeJobResultCountsNoActivityForTheStalePaneRecord_hk11660(t *testing.T) {
-	client := newTaskPaneSweepClient(t, time.Minute)
-	at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
-	events := writeStaleLedger(t, filepath.Join(client.jobsInboxRoot, "jobs"), "j", at, "job.claim", "job.pane_opened")
-	read := func() int {
-		t.Helper()
-		got, code := client.nodeJobResult(nodeJobResultArgs{Job: "j"})
-		if code != "" {
-			t.Fatal(code)
+	for _, kind := range nodeNoteKinds {
+		client := newTaskPaneSweepClient(t, time.Minute)
+		at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+		events := writeStaleLedger(t, filepath.Join(client.jobsInboxRoot, "jobs"), "j", at, "job.claim", "job.pane_opened")
+		read := func() int {
+			t.Helper()
+			got, code := client.nodeJobResult(nodeJobResultArgs{Job: "j"})
+			if code != "" {
+				t.Fatal(code)
+			}
+			return *got.(nodeJobResult).ActivityEvents
 		}
-		return *got.(nodeJobResult).ActivityEvents
-	}
-	before := read()
-	addStaleRecord(t, events, at)
-	if after := read(); before != 0 || after != 0 {
-		t.Fatalf("activity events %d → %d", before, after)
+		before := read()
+		addStaleRecord(t, events, at, kind)
+		if after := read(); before != 0 || after != 0 {
+			t.Fatalf("activity events %d → %d", before, after)
+		}
 	}
 }

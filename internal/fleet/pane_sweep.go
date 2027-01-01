@@ -665,6 +665,13 @@ type TaskPaneSweeper struct {
 	// newest pass left open because its task still names it.
 	paneLost    map[string]string
 	staleUntold map[string]time.Time
+	// longRunTried is when a job's long-run notice was last tried without
+	// being recorded, longRunWarned when its unreadable checkout was last
+	// warned of, and longRunBadSetting the invalid setting already warned of
+	// (long_run_notice.go). Only TellLongRuns touches them.
+	longRunTried      map[string]time.Time
+	longRunWarned     map[string]time.Time
+	longRunBadSetting string
 }
 
 func (s *TaskPaneSweeper) info(message string, attrs ...any) {

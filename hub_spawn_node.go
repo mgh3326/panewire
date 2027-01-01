@@ -40,6 +40,10 @@ type hubSpawnConfig struct {
 	// SpawnConcurrency is this host's N concurrent spawns (hk 4578); 0 takes
 	// the per-host default (node_spawn_concurrency.go).
 	SpawnConcurrency int `json:"spawn_concurrency,omitempty"`
+	// LongRunNotice is the long-run notice setting (docs/pane-sweep.md). It
+	// is raw so a wrong value never refuses the file; node_pane_sweep.go
+	// reads it on each pass.
+	LongRunNotice json.RawMessage `json:"long_run_notice,omitempty"`
 	// HandoffkeepEnvDefault is set only by resolveHubSpawnConfig on a node
 	// running on defaults, never from JSON: the credential then resolves as
 	// hkcred.Load does (handoffkeepEnv), without the HANDOFFKEEP_TOKEN

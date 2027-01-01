@@ -951,6 +951,75 @@ writes it when anything but the time changed, and once a day otherwise, so an
 empty list with a recent time says the step runs. A failed write warns and is
 tried again on the next pass.
 
+## Long runs with nothing pushed
+
+A worker that stops loses the work it has not pushed, and nothing else looks at
+a busy one. So after the stale panes the node's own local pass runs one more
+step (`internal/fleet/long_run_notice.go`, decision 682): it tells the owner lane
+once about an implementer that has run past its bound with no end record and
+nothing pushed since it started. A hub-ordered `pane.sweep` does not run it. The
+step stops nothing, types into no pane, closes nothing and ends nothing.
+
+A job folder on the host is told when all of these hold on the pass:
+
+| # | Condition | Otherwise |
+|---|---|---|
+| 1 | the newest claim has a `job.spawned` of role `implementer` that carries the `tags` field (a list, possibly empty), and there is no `job.reaped` | never: a job started by an older version is not judged |
+| 2 | no `job.completed`, `job.escalate` or `job.lost` anywhere in its ledger. A `job.lost` that only announces a quota stop (`quota_stop`, not final) is not one: conditions 3 and 4 judge it | never: it has reported |
+| 3 | no unanswered decision (the pane asked since its spawn, nothing resumed or answered it, and it is younger than the [decision timeout](r21-lane-event.md)) and no announced quota stop whose reset is ahead | wait |
+| 4 | the time since the start is at least the bound: 2 h, or 4 h when a tag is `blender`. The start is the newest of `job.spawned`, a `job.reprompted` with reason `quota_stop_resumed`, and an announced quota reset that has passed | wait |
+| 5 | nothing pushed: `git ls-remote origin` gives no head for the branch checked out in the job's `cwd`, or a head whose committer date, read in that clone, is not after the start. A head the clone does not know counts as pushed | never for a push after the start; asked again on a later pass |
+| 6 | the `cwd` is there, is a git work tree and its remote can be read | wait, with one warning an hour per job at most; never told on a failed read |
+| 7 | there is no `job.long_run_told` in the ledger | never |
+
+A detached head and the remote's default branch are no branch of their own:
+nothing can be pushed from them, so condition 5 is not asked and the line says
+so.
+
+`tags` in `job.spawned` are the tags of the spawn request (`--tags`), sorted,
+`[]` when it named none. An SSH delegation passes them to the executing host in
+`PANEWIRE_DELEGATED_TAGS`; a host of an older version ignores it.
+
+**The line.** A `lane.event` of type `findings` with event id
+`long-run-<job>`, to the job's owner lane, `operator-desk` when it names none:
+
+```
+[panewire] long run with nothing pushed: job <job>, task <id>, host <host>, pane <pane>, 2h05m since the start, changed files 2, commits not pushed 1, last commit <short id> "<subject>" (0h45m old), nothing was stopped
+```
+
+The subject is cut at 120 bytes and made one line. A checkout with no branch of
+its own adds `no branch of its own (detached head)` or `no branch of its own (on
+the default branch <name>)` after the start time. After the emit succeeds, or
+answers that the id is a duplicate, the step writes `job.long_run_told` to the
+ledger and the job is never told again. A failed emit writes no record and is
+tried again on a later pass, at most once an hour per job. The record is the
+node's own note, like `job.stale_pane_told`: it is no end, revival or activity,
+and every reader that skips the one skips the other.
+
+**The setting** is `long_run_notice` in the node's
+[`spawn.json`](config.md), read on each pass, so a change needs no restart:
+
+```json
+{"long_run_notice": {"off": false, "bound_minutes": 120, "tag_bound_minutes": {"blender": 240}}}
+```
+
+| Key | Meaning |
+|---|---|
+| `off` | `true` turns the notice off on this node |
+| `bound_minutes` | the bound of every job, 120 when absent |
+| `tag_bound_minutes` | a bound per tag, `{"blender": 240}` when absent. Given, it replaces that whole default |
+
+The longest bound that matches a job wins, `bound_minutes` among them. Absent,
+the notice is on with the defaults. An invalid value (a wrong type, a number of
+minutes below 1, a tag name no `--tags` can name) warns once, and the defaults
+apply to the whole setting; it never refuses `spawn.json`.
+
+**To turn it off** on a node, add to its `spawn.json`:
+
+```json
+"long_run_notice": {"off": true}
+```
+
 ## Worktree
 
 After it closes a job's pane, the sweep removes the worktree the node

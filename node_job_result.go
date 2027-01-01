@@ -104,12 +104,12 @@ func nodeJobBookkeepingEvent(name string) bool {
 	switch kind {
 	case "job.claim", "job.reclaim", "job.placement", "job.task_link", "job.duplicate_override",
 		"job.spawn_retryable", "job.spawn_aborted", "job.record_failed", "job.cleanup_pending", "job.cleanup_refused", "job.brief_sent",
-		"job.pane_opened", "job.brief_submitting",
-		// The node's note that it told the owner of a pane left without use.
-		fleet.StalePaneToldKind:
+		"job.pane_opened", "job.brief_submitting":
 		return true
 	}
-	return strings.HasPrefix(kind, "lease.") || strings.HasPrefix(kind, "quota_pool.")
+	// The node's own notes, such as that it told the owner of a pane left
+	// without use.
+	return fleet.NodeNoteKind(kind) || strings.HasPrefix(kind, "lease.") || strings.HasPrefix(kind, "quota_pool.")
 }
 
 // openNodeResultFile rejects links and special files, and never blocks on a FIFO

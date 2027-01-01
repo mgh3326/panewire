@@ -627,9 +627,9 @@ func scanStallJobEvents(eventsDir, jobID string) (stallJobScan, bool) {
 			continue
 		}
 		at := event.eventTime(info)
-		// A stale-pane notice is the node's own note, not the job's activity
-		// (internal/fleet/pane_stale_told.go).
-		if event.eventKind() != fleet.StalePaneToldKind && at.After(job.LastEventAt) {
+		// The node's own notes are not the job's activity
+		// (fleet.NodeNoteKind).
+		if !fleet.NodeNoteKind(event.eventKind()) && at.After(job.LastEventAt) {
 			job.LastEventAt = at
 		}
 		seq, _ := hubEventSequence(entry.Name())
@@ -1947,7 +1947,9 @@ func stallLastFileActivity(inboxRoot string, job stallJobRow, lstat func(string)
 	if info, err := os.Lstat(eventsDir); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
 		if entries, err := os.ReadDir(eventsDir); err == nil {
 			for _, entry := range entries {
-				if strings.HasSuffix(entry.Name(), "-"+fleet.StalePaneToldKind+".json") {
+				// The ledger names a file "<seq>-<kind>.json".
+				_, kind, _ := strings.Cut(strings.TrimSuffix(entry.Name(), ".json"), "-")
+				if fleet.NodeNoteKind(kind) {
 					continue
 				}
 				if info, err := entry.Info(); err == nil && info.ModTime().After(latest) {
