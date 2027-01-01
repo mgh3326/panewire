@@ -70,9 +70,6 @@ func browserFolder(path, home string) string {
 }
 
 func (pass browserPass) defaultProfile(p browserProc) bool {
-	if p.kind != "browser" {
-		return false
-	}
 	if p.profile == "" {
 		return true
 	}
@@ -171,11 +168,9 @@ func (pass browserPass) keptByLane(p browserProc) bool {
 // See docs/browser-cleanup.md for the ordered rules. The caller has already
 // required a complete snapshot and committed the owner transaction (rule 1).
 func (pass browserPass) judge(p browserProc, o browserOwner, live string) browserRow {
-	row := browserRow{browserID: browserID{PID: p.PID, Started: p.Started}, Kind: p.kind, Name: p.name, Count: p.count, Memory: p.rss, Profile: browserFolder(p.profile, pass.home), CWD: browserFolder(p.cwd, pass.home), Pane: o.Pane, Job: o.Job, Verdict: "keep"}
+	row := browserRow{browserID: browserID{PID: p.PID, Started: p.Started}, Kind: "browser", Name: p.name, Count: p.count, Memory: p.rss, Profile: browserFolder(p.profile, pass.home), CWD: browserFolder(p.cwd, pass.home), Pane: o.Pane, Job: o.Job, Verdict: "keep"}
 	if pass.defaultProfile(p) {
 		row.Profile = "default"
-	} else if p.profile == "" {
-		row.Profile = "none"
 	}
 	if pass.keptByLane(p) || slices.ContainsFunc(p.members, pass.keptByLane) {
 		row.Reason = "named_by_lane"

@@ -128,9 +128,16 @@ func (b *browserObserver) pass(ctx context.Context, client *HubClient) {
 	now := client.nowUTC()
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	procs, err := b.processes(ctx)
-	if err != nil {
-		return
+	var procs map[int]browserProc
+	for attempt := 1; ; attempt++ {
+		var err error
+		procs, err = b.processes(ctx)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, errBrowserChanged) || attempt == 3 || ctx.Err() != nil {
+			return
+		}
 	}
 	panes, err := b.shells(ctx)
 	if err != nil {

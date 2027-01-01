@@ -25,8 +25,16 @@ skips the pass and warns once per file change.
 
 ## Observation and verdict
 
-Each minute the node takes one timed process snapshot for the current user.
-It counts each tree once under its outermost browser or browser tool.
+Each minute the node takes a timed process snapshot for the current user.
+It omits processes that have exited and ignores read errors outside browsers
+and their parent chains. A change of identity or parent in a browser or its
+ancestors triggers a fresh snapshot, up to three attempts in the pass.
+Persistent changes or other read failures in those chains cancel the pass.
+
+Only browsers supply arguments. Chromium browsers use `--user-data-dir=<folder>`
+before `--`. A bare `--user-data-dir` selects the default profile. Firefox
+uses `-profile <folder>`. Other processes can link a browser to a pane.
+The node counts each tree once under its outermost browser.
 The row displays the root's profile. A named profile anywhere in the tree
 protects the whole tree. In `jobs` scope a default browser profile also
 protects the tree, including the standard Linux Chrome Beta and Dev folders.
@@ -63,13 +71,12 @@ The node replaces `ops/browsers/<machine id>` with a JSON object containing
 `machine`, `at` (UTC), `scope`, `rows` and `would_quit_rss_bytes`, the sum
 for rows with verdict `would_quit`. All other rows have verdict `keep`.
 
-Each row gives `kind` (browser or tool), `name`, `pid`, `started_at`,
+Each row gives `kind` (`browser`), `name`, `pid`, `started_at`,
 `process_count`, `rss_bytes`, `profile`, `cwd`, `owner_pane` and `job` when
 known, `verdict` and `reason`. The count and resident bytes include the row's
 process and its descendants. Shared pages count more than once. A profile is
-`default` for the browser's standard profile, `none` for a tool without a
-profile, or a folder. Profile and working folders show the home folder as
-`~`. Other command arguments stay out of the document, store and logs.
+`default` for the browser's standard profile or a folder.
+Profile and working folders show the home folder as `~`. Other command arguments stay out of the document, store and logs.
 
 A changed row or verdict triggers a write. Memory changes alone wait for
 the next change or the daily refresh. A failed write warns and retries on

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mgh3326/panewire/internal/cmdoutput"
@@ -32,10 +33,10 @@ type browserProc struct {
 	// protection even though the listing displays only the root's fields.
 	members []browserProc
 	browserID
-	parent                   int
-	rss                      int64
-	name, kind, profile, cwd string
-	count                    int
+	parent             int
+	rss                int64
+	name, profile, cwd string
+	count              int
 }
 
 var browserNames = []string{"Google Chrome for Testing", "Google Chrome", "Chromium", "chrome", "chromium", "chrome-headless-shell", "Microsoft Edge", "msedge", "Brave Browser", "firefox"}
@@ -170,8 +171,12 @@ func (source browserSource) sameShell(p browserProc) bool {
 	return ok && boot != "" && p.LinuxStart == boot+"/"+strconv.FormatUint(current.ticks, 10)
 }
 
-// Discard command lines at the input boundary. Only an allowlisted
-// executable, a tool match and the profile folder survive parsing.
+var errBrowserChanged = errors.New("browser or ancestor changed during observation")
+
+func browserProcessGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+}
+
 func parseBrowserPS(ctx context.Context, data string, uid int, platform string, scannerPID int, source browserSource) (map[int]browserProc, error) {
 	var boot browserBoot
 	var err error
@@ -181,8 +186,15 @@ func parseBrowserPS(ctx context.Context, data string, uid int, platform string, 
 			return nil, err
 		}
 	}
+	if strings.TrimSpace(data) == "" {
+		return nil, errors.New("empty process list")
+	}
 	procs := map[int]browserProc{}
+	failures := map[int]error{}
 	for line := range strings.SplitSeq(data, "\n") {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
@@ -200,92 +212,136 @@ func parseBrowserPS(ctx context.Context, data string, uid int, platform string, 
 		if err != nil || procs[pid].PID != 0 {
 			return nil, errors.New("invalid process identity")
 		}
-		var name string
-		var args []string
-		before, err := source.identity(pid, boot)
-		if err != nil {
-			return nil, err
+		for range 9 {
+			_, line, _ = strings.Cut(strings.TrimSpace(line), " ")
 		}
-		if before.skip {
+		p := browserProc{browserID: browserID{PID: pid, Started: started}, uid: user, parent: parent, rss: rss * 1024, count: 1}
+		// Keep the ps hint only for classifying failures. On Linux the
+		// actual executable link alone authorizes an argument read.
+		comm := filepath.Base(strings.TrimSpace(line))
+		for _, name := range browserNames {
+			if comm == name || platform == "linux" && len(comm) == 15 && strings.HasPrefix(name, comm) {
+				p.name = name
+				break
+			}
+		}
+		err = source.inspect(ctx, &p, boot)
+		if browserProcessGone(err) {
 			continue
 		}
-		if before.parent != parent || before.uid != user || before.started.UTC().Truncate(time.Second) != started {
-			return nil, fmt.Errorf("process %d changed since ps: parent %d/%d UID %d/%d started %v/%v", pid, before.parent, parent, before.uid, user, before.started, started)
-		}
-		id := browserID{PID: pid, Started: before.started.UTC()}
-		if platform == "linux" {
-			id.LinuxStart = boot.id + "/" + strconv.FormatUint(before.ticks, 10)
-			dir := filepath.Join("/proc", strconv.Itoa(pid))
-			exe, err := source.link(filepath.Join(dir, "exe"))
-			if err != nil {
-				return nil, err
-			}
-			name = filepath.Base(strings.TrimSuffix(exe, " (deleted)"))
-			if browserCandidate(name) {
-				raw, err := source.read(filepath.Join(dir, "cmdline"))
-				if err != nil {
-					return nil, err
-				}
-				args = strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
-			}
-		} else {
-			for range 9 {
-				_, line, _ = strings.Cut(strings.TrimSpace(line), " ")
-			}
-			name = filepath.Base(strings.TrimSpace(line))
-			if browserCandidate(name) {
-				raw, err := source.darwinArgs(pid)
-				if err != nil {
-					return nil, err
-				}
-				args, err = browserDarwinArgv(raw)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-		p := browserProc{browserID: id, uid: before.uid, parent: before.parent, rss: rss * 1024, count: 1}
-
-		switch {
-		case slices.Contains(browserNames, name):
-			p.kind = "browser"
-		case (name == "node" || name == "npm") && browserTool(args):
-			p.kind = "tool"
-		}
-		if p.kind != "" {
-			p.name = name
-			p.profile = browserProfile(name, args)
-			if platform == "linux" {
-				p.cwd, err = source.link(fmt.Sprintf("/proc/%d/cwd", pid))
-			} else {
-				p.cwd, err = source.cwd(ctx, int64(pid))
-			}
-			if err != nil || !filepath.IsAbs(p.cwd) {
-				return nil, errors.New("browser working folder unreadable")
-			}
-			if p.profile != "" && !filepath.IsAbs(p.profile) {
-				p.profile = p.cwd + "/" + p.profile
-			}
-		}
-		// The executable, argv and cwd were addressed by pid. Reject the
-		// whole snapshot if the kernel evidence changed around those reads.
-		after, err := source.identity(pid, boot)
 		if err != nil {
-			return nil, err
-		}
-		if after != before {
-			return nil, errors.New("process changed during observation")
+			failures[pid] = err
 		}
 		procs[pid] = p
 	}
-	if len(procs) == 0 {
-		return nil, errors.New("empty process list")
+	if len(failures) == 0 {
+		return procs, nil
+	}
+	// The browser can appear later in ps than a failed parent. Defer
+	// deciding which errors matter until all the parent edges are known.
+	var changed bool
+	for _, p := range procs {
+		if p.name == "" {
+			continue
+		}
+		for depth := 0; p.PID != 0 && depth < len(procs); depth++ {
+			if err := failures[p.PID]; err == errBrowserChanged {
+				changed = true
+			} else if err != nil {
+				return nil, err
+			}
+			p = procs[p.parent]
+		}
+	}
+	if changed {
+		return nil, errBrowserChanged
+	}
+	for pid := range failures {
+		delete(procs, pid)
 	}
 	return procs, nil
 }
 
-func browserCandidate(name string) bool {
-	return slices.Contains(browserNames, name) || name == "node" || name == "npm"
+func (source browserSource) inspect(ctx context.Context, p *browserProc, boot browserBoot) error {
+	before, err := source.identity(p.PID, boot)
+	if before.skip || browserProcessGone(err) {
+		return os.ErrNotExist
+	}
+	name := p.name
+	if boot.id != "" {
+		exe, linkErr := source.link(fmt.Sprintf("/proc/%d/exe", p.PID))
+		if linkErr != nil {
+			return linkErr
+		}
+		name = filepath.Base(strings.TrimSuffix(exe, " (deleted)"))
+		if slices.Contains(browserNames, name) {
+			p.name = name
+		} else {
+			name = ""
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if before.parent != p.parent || before.uid != p.uid || before.started.UTC().Truncate(time.Second) != p.Started {
+		return errBrowserChanged
+	}
+	p.name = name
+	p.Started = before.started.UTC()
+	if boot.id != "" {
+		p.LinuxStart = boot.id + "/" + strconv.FormatUint(before.ticks, 10)
+	}
+	if p.name != "" {
+		err = source.describeBrowser(ctx, p)
+	}
+	// A Darwin cwd lookup can report a generic error when the process
+	// exits. Recheck its birth and parent even if reading details failed.
+	after, check := source.identity(p.PID, boot)
+	if after.skip || browserProcessGone(check) {
+		return os.ErrNotExist
+	}
+	if check != nil {
+		return check
+	}
+	if after != before {
+		return errBrowserChanged
+	}
+	return err
+}
+
+func (source browserSource) describeBrowser(ctx context.Context, p *browserProc) error {
+	var args []string
+	var raw []byte
+	var err error
+	if source.darwinArgs == nil {
+		raw, err = source.read(fmt.Sprintf("/proc/%d/cmdline", p.PID))
+		if err != nil {
+			return err
+		}
+		args = strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
+		p.cwd, err = source.link(fmt.Sprintf("/proc/%d/cwd", p.PID))
+	} else {
+		raw, err = source.darwinArgs(p.PID)
+		if err != nil {
+			return err
+		}
+		args, err = browserDarwinArgv(raw)
+		if err != nil {
+			return err
+		}
+		p.cwd, err = source.cwd(ctx, int64(p.PID))
+	}
+	if err != nil {
+		return err
+	}
+	if !filepath.IsAbs(p.cwd) {
+		return errors.New("browser working folder unreadable")
+	}
+	p.profile = browserProfile(p.name, args)
+	if p.profile != "" && !filepath.IsAbs(p.profile) {
+		p.profile = p.cwd + "/" + p.profile
+	}
+	return nil
 }
 
 // KERN_PROCARGS2 starts with argc, the executable and NUL padding.
@@ -320,157 +376,26 @@ func browserDarwinArgv(raw []byte) ([]string, error) {
 	return args, nil
 }
 
-const (
-	playwrightMCP = "@playwright/mcp"
-	devtoolsMCP   = "chrome-devtools-mcp"
-)
-
-func browserTool(args []string) bool {
-	for _, arg := range args {
-		if browserToolName(arg) != "" {
-			return true
-		}
-	}
-	return false
-}
-
-func browserToolName(arg string) string {
-	// Accept package names, versioned packages and paths to their scripts.
-	for _, tool := range []string{playwrightMCP, devtoolsMCP, "puppeteer"} {
-		left, right, found := strings.Cut(arg, tool)
-		if found && (left == "" || strings.HasSuffix(left, "/") || strings.HasSuffix(left, "=")) && (right == "" || strings.HasPrefix(right, "/") || strings.HasPrefix(right, "@") || strings.HasPrefix(right, ".")) {
-			return tool
-		}
-	}
-	return ""
-}
-
-// Stop at the first entry point. Unknown option arity, eval and command
-// strings cannot establish where the tool's own arguments begin.
-func nodeScript(args []string) []string {
-	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
-		arg := args[0]
-		args = args[1:]
-		if arg == "--" {
-			return args
-		}
-		option, _, inline := strings.Cut(arg, "=")
-		switch option {
-		case "--no-warnings", "--trace-warnings", "--enable-source-maps", "--no-deprecation",
-			"--preserve-symlinks", "--preserve-symlinks-main", "--expose-gc",
-			"--inspect", "--inspect-brk", "--inspect-wait":
-			// An optional inspector address attaches with '='.
-		case "-r", "--require", "--import", "--loader", "--experimental-loader",
-			"-C", "--conditions", "--inspect-port", "--title", "--max-old-space-size":
-			if !inline && len(args) > 0 {
-				args = args[1:]
-			}
-		default:
-			return nil
-		}
-	}
-	return args
-}
-
-// npm accepts options on either side of exec (alias x). A package
-// supplied by --package only changes PATH and does not identify the CLI.
-func npmExecTarget(args []string) []string {
-	seenExec := false
-	for len(args) > 0 {
-		option, _, inline := strings.Cut(args[0], "=")
-		switch option {
-		case "--":
-			if !seenExec || args[0] != "--" {
-				return nil
-			}
-			return args[1:]
-		case "-y", "--yes", "--no", "--no-yes", "--silent", "--offline", "--prefer-offline", "--workspaces":
-		case "-w", "--workspace", "--prefix", "--cache", "--registry", "--loglevel":
-			if !inline {
-				if len(args) < 2 {
-					return nil
-				}
-				args = args[1:]
-			}
-		default:
-			if seenExec {
-				return args
-			}
-			if args[0] != "exec" && args[0] != "x" {
-				return nil
-			}
-			seenExec = true
-		}
-		args = args[1:]
-	}
-	return nil
-}
-
-// A tool name anywhere earns a row. Only a known CLI in command position
-// may supply a profile, including when the value is attached with '='.
-func browserToolOptions(name string, args []string) ([]string, bool) {
-	if name == "node" {
-		args = nodeScript(args)
-		if len(args) == 0 {
-			return nil, false
-		}
-		script := "/" + args[0]
-		switch {
-		case strings.HasSuffix(script, "/"+playwrightMCP+"/cli.js"):
-			return args[1:], true
-		case strings.HasSuffix(script, "/"+devtoolsMCP+"/build/src/index.js"),
-			strings.HasSuffix(script, "/"+devtoolsMCP+"/build/src/bin/chrome-devtools-mcp.js"):
-			return args[1:], false
-		case strings.HasSuffix(script, "/npm/bin/npm-cli.js"):
-			args = args[1:]
-		default:
-			return nil, false
-		}
-	}
-	command := npmExecTarget(args)
-	if len(command) == 0 {
-		return nil, false
-	}
-	for _, pkg := range []string{playwrightMCP, devtoolsMCP} {
-		version, versioned := strings.CutPrefix(command[0], pkg+"@")
-		if command[0] == pkg || versioned && version != "" && !strings.ContainsAny(version, "/:@") {
-			return command[1:], pkg == playwrightMCP
-		}
-	}
-	return nil, false
-}
-
 func browserProfile(name string, args []string) string {
-	flag := "--user-data-dir"
-	if name == "firefox" {
-		flag = "-profile"
-	}
-	if len(args) == 0 {
+	if len(args) == 0 || !slices.Contains(browserNames, name) {
 		return ""
 	}
 	args = args[1:]
-	separate := name == "firefox"
-	if name == "node" || name == "npm" {
-		args, separate = browserToolOptions(name, args)
-	}
 	for i, arg := range args {
 		if arg == "--" {
 			break
 		}
-		if value, ok := strings.CutPrefix(arg, flag+"="); ok {
-			return value
-		}
-		if arg != flag {
+		if name == "firefox" {
+			if arg == "-profile" && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				return args[i+1]
+			}
 			continue
 		}
-		// Chromium treats a bare switch as empty. The next token may
-		// be a private positional URL. Only consume separate values for
-		// a command that declares this form before the switch.
-		if !separate {
+		if arg == "--user-data-dir" {
 			return ""
 		}
-		if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
-			return args[i+1]
+		if value, ok := strings.CutPrefix(arg, "--user-data-dir="); ok {
+			return value
 		}
 	}
 	return ""
@@ -486,7 +411,7 @@ func browserTrees(procs map[int]browserProc, shells map[browserID]string) ([]bro
 		var pane string
 		cur := p
 		for depth := 0; cur.PID > 0 && depth < len(procs); depth++ {
-			if cur.kind != "" {
+			if cur.name != "" {
 				root = cur
 			}
 			if pane == "" {
@@ -509,12 +434,12 @@ func browserTrees(procs map[int]browserProc, shells map[browserID]string) ([]bro
 		}
 		row.rss += p.rss
 		row.count++
-		if p.kind != "" && p.PID != root.PID {
+		if p.name != "" && p.PID != root.PID {
 			row.members = append(row.members, p)
 		}
 		roots[root.browserID] = row
 		// A matching descendant can become a root after its wrapper exits.
-		if p.kind != "" {
+		if p.name != "" {
 			live[p.browserID] = pane
 		}
 	}
