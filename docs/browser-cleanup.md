@@ -31,6 +31,20 @@ and their parent chains. A change of identity or parent in a browser or its
 ancestors triggers a fresh snapshot, up to three attempts in the pass.
 Persistent changes or other read failures in those chains cancel the pass.
 
+The node also needs the shell of every listed pane. A restart can leave a pane
+that herdr could not restore: it stays in the pane list, `process-info` answers
+`pane_not_found` and `pane get` answers that same pane with a nonblank
+`restore_error`. Such a pane has no shell, so the pass goes on without it, and
+a browser whose owner record names it starts its grace. Any other unread pane
+cancels the pass.
+
+A node whose passes have failed five times in a row, about five minutes, logs
+one warning with the step that failed: `processes`, `panes`, `shell_changed`,
+`ledger` or `store`. For `panes` it adds the pane id and herdr's error code,
+each empty when there is none. It warns again only when the step changes or
+after 24 hours, and logs once when a pass works again. A failed document write
+has its own warning.
+
 The observer reads arguments only for browsers. Chromium uses the last
 `--user-data-dir=<folder>` or `-user-data-dir=<folder>` before `--`. A final
 bare switch selects the default profile. Firefox uses `-profile <folder>`.
@@ -50,7 +64,7 @@ a folder, any live or uncertain job protects it.
 
 | # | Case | Verdict |
 |---|---|---|
-| 1 | the process list, the pane list, a pane's shell, the ledger or the store could not be read on this pass | no verdicts, no document on this pass |
+| 1 | the process list, the pane list, a pane's shell, the ledger or the store could not be read on this pass; an unrestored pane has no shell to read | no verdicts, no document on this pass |
 | 2 | the profile is inside a `keep` folder | keep `named_by_lane` |
 | 3 | the chain of parents reaches the shell of a listed pane | keep `live_pane` |
 | 4 | an owner record exists and that pane is listed with the same shell (pid and start time) | keep `owner_pane_open` |
