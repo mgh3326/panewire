@@ -4,8 +4,8 @@ name: CI
 # in this run or in the pull request run that the reuse job found: a push to
 # main does not run post-test and post-shard again for a tree that a pull
 # request run already passed, and does not run postgres and mysql either when
-# that change did not touch the inbox store (the pull request run then ran no
-# database test of that tree) and the run of the previous main head is green.
+# that change did not touch the inbox store or what the database jobs run on
+# (the pull request run then ran no database test of that tree) and the run of the previous main head is green.
 # docs/releasing.md holds the rule.
 
 on:
@@ -209,7 +209,8 @@ jobs:
       - run: scripts/ci-test-shard.sh ${{ matrix.shard }}
 
   store-paths:
-    # Pull request only: does this change touch the hub inbox store? The
+    # Pull request only: does this change touch the hub inbox store, or what
+    # the database jobs run on? The
     # production hub keeps its inbox in Postgres (and moves to MySQL, hk 4898),
     # so such a PR also runs the postgres and mysql jobs below before merge
     # (operator decision 2026-11-06); every other PR stays light.
@@ -278,7 +279,7 @@ jobs:
           scripts/ci-db-results.sh postgres "$RUNNER_TEMP/postgres-test.log" "$RUNNER_TEMP/backend-tests.txt"
           exit "$status"
       # Main stage (r2 §1): the full Postgres integration test, without -race,
-      # for every store test, and never narrowed by changed paths.
+      # for every store test: a job that runs is never narrowed by changed paths.
       - name: store contract on Postgres (main stage, no race)
         if: ${{ github.event_name != 'pull_request' }}
         env:
@@ -381,7 +382,7 @@ jobs:
           scripts/ci-db-results.sh mysql "$RUNNER_TEMP/mysql-test.log" "$RUNNER_TEMP/backend-tests.txt"
           exit "$status"
       # Main stage: the full MySQL integration test, without -race, for every
-      # store test, and never narrowed by changed paths.
+      # store test: a job that runs is never narrowed by changed paths.
       - name: store contract on MySQL (main stage, no race)
         if: ${{ github.event_name != 'pull_request' }}
         env:

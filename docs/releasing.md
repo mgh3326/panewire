@@ -73,8 +73,10 @@ whose base is not `main` records `store` as `true`, whatever `store-paths` said.
 So a green main run means that the tree of that commit passed `post-test` and
 `post-shard`, or their pull request equivalents `vet` and `shard` in the run
 that `reuse` names in its log. With `db=true`, neither that run nor the main
-run ran a database test of this tree: the change does not touch the inbox
-store (`scripts/ci-store-paths.sh` holds that rule). After a red or cancelled
+run ran a database test of this tree: the change touches neither the inbox
+store nor what the database jobs run on, such as the driver versions, the
+database images and the jobs' own files (`scripts/ci-store-paths.sh` holds that
+rule). After a red or cancelled
 main run, the next push therefore runs the databases again, until a main run is
 green. The check names do not change, and `deploy.yml` runs as before.
 
