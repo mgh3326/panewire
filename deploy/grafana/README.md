@@ -14,13 +14,13 @@ these files once after merge and again whenever they change.
 
 - `request_id`가 있는 hub coordinator의 spawn 최종 거절을 호스트·사유별 집계 (`spawn`); 같은 호스트의 노드 거절 기록은 제외
 - `request_id`가 없는 node-side `spawn` 거절 기록은 진단용 별도 표시; 직접 CLI와 허브 실행 노드 기록을 포함할 수 있어 고유 시도 수가 아님
-- 선택 호스트와 순위별 배치 (`placement`); `request_id`가 있는 허브 기록만 선택하며 `raw_load`는 대체 순위
+- 선택 호스트별 배치 (`placement`, `outcome=placed`); request_id가 없는 노드 성공 기록만 세며 순위 정보는 없음
 - 호스트와 사유별 placement 거절 (`placement`, `outcome=refused`)
 - `spawn`의 `outcome=stuck` 및 `spawn_held` 분기별 추이
 - kind별 quota shadow 합의 결과 (`quota_gate_shadow`, `quota_pools_shadow`)
 - 후보 제외 배열이 포함된 배치 기록 로그; LogQL이 배열을 후보별 행으로 펼치지 못해 호스트·결과별 집계 대신 원본 배열을 표시
-- 호스트별 배치 결과 (`placement`, `placed` 대 최종 `refused`); 완료 수가 아님
-- request_id 없는 node-local placement records (직접 스폰 + 허브 스폰의 노드 기록); 허브 배치 성공 집계와 분리
+- 호스트별 배치 결정 (`placement`): `placed`는 노드의 request_id 없는 성공 기록, `refused`는 허브의 request_id 있는 최종 거절 기록(호스트 이름은 허브); 완료 수가 아님
+- 호스트별 fleet event 수 (`source="fleet_events"` 전체); 작업을 실행하는 호스트가 여기에 없으면 이벤트가 전송되지 않은 것 (`../alloy/README.md`, "Fleet events")
 - review 결과;
 - reviewer별 실패;
 - outcome이 `refused` 또는 `failed`인 node spawn 거절 (`node_spawn`)

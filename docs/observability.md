@@ -65,12 +65,14 @@ Loki labels stay `kind` and `outcome`; read the arms and account reasons with
 결과만 세어 같은 호스트에 기록될 수 있는 노드 측 `spawn` 거절을 제외합니다.
 `request_id`가 없는 `kind=spawn` 거절은 별도 진단 패널에 표시하며, 직접 CLI 실행과
 허브 실행 노드의 기록이 포함될 수 있어 고유 시도 수로 해석하면 안 됩니다.
-배치 차트는 허브 `placement` 이벤트의 `request_id` 필드가 비어 있지
-않은 행만 세어 request_id가 없는 노드의 `reason=forced` 실행 echo를 제외합니다.
-`node-local placement records (direct spawn + hub spawn node record)` 패널은
-request_id 없는 placement 성공 행을 따로 보여 줍니다. 배치 결과 패널은 호스트별 `placed`와
-최종 `refused`를 비교하며, 현재 완료 이벤트가 없으므로 완료 수를 나타내지
-않습니다.
+배치 차트는 노드가 쓴 `placement` 성공 행(`outcome=placed`, `request_id` 없음)을
+`chosen` 호스트별로 셉니다. 성공 행은 실행 노드가 쓰며 reason이 항상 `forced`라서
+순위 정보가 없습니다. 배치 결정 패널은 같은 성공 행을 기록한 호스트별 `placed`와
+허브가 `request_id`와 함께 쓴 최종 `refused` 행을 비교합니다. 허브는 최종 거절만
+기록하므로 `refused` 행의 호스트 이름은 허브 이름입니다. 현재 완료 이벤트가 없으므로
+완료 수를 나타내지 않습니다. `Fleet events by host` 패널은 `source="fleet_events"`
+행 전체를 호스트별로 세며, 작업을 실행하는 호스트가 이 패널에 행이 없으면 그 호스트는
+이벤트를 보내지 않은 것입니다 (`deploy/alloy/README.md`의 "Fleet events").
 
 `relay` lines are emitted for worker lanes (a lane whose route names a parent)
 and design lanes (a lane another route reports to). There is one line per row

@@ -216,6 +216,11 @@ events` and `// END fleet events`, with platform-specific file paths:
   `$HOME/.local/state`, which is right for the user agent. On Linux, set
   `FLEET_EVENTS_ROOT` to the fleet user's state home, because the Alloy system
   user's `$HOME` is not that user's.
+- A Linux host that runs its own copy of the configuration (a user unit)
+  needs the block between `// BEGIN fleet events` and `// END fleet events`
+  added to that copy by hand. A first start ships at most the burst of the
+  rate limit, and Loki refuses lines older than its limit, so older lines
+  are lost.
 - `loki.process "fleet_events"` turns `host`, `tool`, `kind` and `outcome` into
   labels and sets the timestamp from `ts`. It drops the `filename` label and
   rate-limits each host to 0.5 lines/s with a burst of 200.
