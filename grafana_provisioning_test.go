@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -154,7 +155,7 @@ func TestGrafanaDashboardIsValidAndUsesTheLabelContract(t *testing.T) {
 			checkFleetEventQuery(t, panel.Title, target.Expr)
 		}
 	}
-	for _, want := range []string{"Spawn refusals by host and reason", "Request-ID-less node-side spawn refusals", "Review outcomes", "Node spawn refusals by reason", "Quota observation age (minutes) at refusal"} {
+	for _, want := range []string{"Spawn refusals by host and reason", "Request-ID-less node-side spawn refusals", "Review outcomes", "Node spawn refusals by reason", "Quota observation age (minutes) at refusal", "Placements by chosen host", "Placement decisions: placed vs final refusals by host", "Fleet events by host"} {
 		if !titles[want] {
 			t.Fatalf("dashboard lacks panel %q", want)
 		}
@@ -165,9 +166,9 @@ func TestGrafanaDashboardIsValidAndUsesTheLabelContract(t *testing.T) {
 			panelsByTitle[panel.Title] = panel.Targets[0].Expr
 		}
 	}
-	placement := panelsByTitle["Placements by chosen host and ranking"]
-	if !strings.Contains(placement, `kind="placement"`) || !strings.Contains(placement, `request_id="request_id"`) || !strings.Contains(placement, `request_id != ""`) {
-		t.Errorf("placements must select hub records by request_id presence: %s", placement)
+	placement := panelsByTitle["Placements by chosen host"]
+	if !strings.Contains(placement, `outcome="placed"`) || !strings.Contains(placement, `request_id = ""`) || strings.Contains(placement, `request_id != ""`) {
+		t.Errorf("placements must count node placed lines without a request_id: %s", placement)
 	}
 	refusals := panelsByTitle["Spawn refusals by host and reason"]
 	if strings.Contains(refusals, `host="ncp"`) || !strings.Contains(refusals, `kind="spawn"`) || strings.Contains(refusals, `node_spawn`) || !strings.Contains(refusals, `tool=~"runtug|panewire"`) || !strings.Contains(refusals, `request_id != ""`) {
@@ -182,11 +183,10 @@ func TestGrafanaDashboardIsValidAndUsesTheLabelContract(t *testing.T) {
 		t.Errorf("node refusal panel must filter outcomes: %s", nodeRefusals)
 	}
 	for title, kind := range map[string]string{
-		"Placement refusals by reason":                                        "kind=\"placement\"",
-		"Quota shadow agreement by kind":                                      "kind=~\"quota_gate_shadow|quota_pools_shadow\"",
-		"Placement candidate exclusion records":                               "kind=\"placement\"",
-		"Placement decisions: placed vs final refusals by host":               "kind=\"placement\"",
-		"node-local placement records (direct spawn + hub spawn node record)": "kind=\"placement\"",
+		"Placement refusals by reason":                          "kind=\"placement\"",
+		"Quota shadow agreement by kind":                        "kind=~\"quota_gate_shadow|quota_pools_shadow\"",
+		"Placement candidate exclusion records":                 "kind=\"placement\"",
+		"Placement decisions: placed vs final refusals by host": "kind=\"placement\"",
 	} {
 		if !strings.Contains(panelsByTitle[title], kind) {
 			t.Errorf("dashboard lacks a query for %q with %s: %s", title, kind, panelsByTitle[title])
@@ -195,11 +195,13 @@ func TestGrafanaDashboardIsValidAndUsesTheLabelContract(t *testing.T) {
 	if !strings.Contains(panelsByTitle["Placement refusals by reason"], `request_id="request_id"`) || !strings.Contains(panelsByTitle["Placement refusals by reason"], `request_id != ""`) {
 		t.Errorf("placement refusals must select hub records by request_id: %s", panelsByTitle["Placement refusals by reason"])
 	}
-	if !strings.Contains(panelsByTitle["Placement decisions: placed vs final refusals by host"], `outcome=~"placed|refused"`) || !strings.Contains(panelsByTitle["Placement decisions: placed vs final refusals by host"], `request_id != ""`) {
-		t.Errorf("placement decisions must compare hub placed and refused outcomes: %s", panelsByTitle["Placement decisions: placed vs final refusals by host"])
-	}
-	if !strings.Contains(panelsByTitle["node-local placement records (direct spawn + hub spawn node record)"], `request_id = ""`) {
-		t.Errorf("node-local placement panel must select missing request_id records: %s", panelsByTitle["node-local placement records (direct spawn + hub spawn node record)"])
+	for _, panel := range dashboard.Panels {
+		if panel.Title != "Placement decisions: placed vs final refusals by host" {
+			continue
+		}
+		if len(panel.Targets) != 2 || !strings.Contains(panel.Targets[0].Expr, `outcome="placed"`) || !strings.Contains(panel.Targets[0].Expr, `request_id = ""`) || !strings.Contains(panel.Targets[1].Expr, `outcome="refused"`) || !strings.Contains(panel.Targets[1].Expr, `request_id != ""`) {
+			t.Errorf("placement decisions must count node placed lines without a request_id and hub refusals with one: %+v", panel.Targets)
+		}
 	}
 	if !strings.Contains(panelsByTitle["Spawn stuck and held by branch"], `kind="spawn"`) || !strings.Contains(panelsByTitle["Spawn stuck and held by branch"], `outcome="stuck"`) {
 		t.Errorf("stuck series must select spawn outcome=stuck: %s", panelsByTitle["Spawn stuck and held by branch"])
@@ -214,6 +216,163 @@ func TestGrafanaDashboardIsValidAndUsesTheLabelContract(t *testing.T) {
 	}
 	if dashboard.UID != "fleet-observability" {
 		t.Fatalf("uid %q", dashboard.UID)
+	}
+}
+
+// gridFixtureLine is one fleet-event line as the Alloy pipeline sees it: host
+// is its stream label, and fields are the JSON keys that | json reads.
+type gridFixtureLine struct {
+	host   string
+	fields map[string]string
+}
+
+var (
+	fleetCountQuery  = regexp.MustCompile(`^sum by \(([^)]*)\) \(count_over_time\(\{([^}]*)\}(.*)\s\[\$__auto\]\)\)$`)
+	fleetFieldFilter = regexp.MustCompile(`^(\w+) (=|!=) "([^"]*)"$`)
+)
+
+// evalFleetCountQuery counts the fixture lines a dashboard count query selects,
+// grouped by its sum by labels. It evaluates only the shapes the dashboard uses
+// (an equality stream selector, | json, and request_id presence filters) and
+// fails on any other stage, so a query the table cannot read cannot pass.
+func evalFleetCountQuery(t *testing.T, expr string, lines []gridFixtureLine) map[string]int {
+	t.Helper()
+	parts := fleetCountQuery.FindStringSubmatch(expr)
+	if parts == nil {
+		t.Fatalf("not a sum-by count over a stream selector: %s", expr)
+	}
+	matchers := map[string]string{}
+	for _, matcher := range strings.Split(parts[2], ",") {
+		name, value, ok := strings.Cut(strings.TrimSpace(matcher), "=")
+		if !ok {
+			t.Fatalf("stream matcher %q is not name=value: %s", matcher, expr)
+		}
+		matchers[name] = strings.Trim(value, `"`)
+	}
+	var stages []string
+	for _, stage := range strings.Split(parts[3], "|") {
+		if stage = strings.TrimSpace(stage); stage != "" {
+			stages = append(stages, stage)
+		}
+	}
+	var groupBy []string
+	for _, name := range strings.Split(parts[1], ",") {
+		groupBy = append(groupBy, strings.TrimSpace(name))
+	}
+	counts := map[string]int{}
+	for _, line := range lines {
+		labels := map[string]string{"source": "fleet_events", "host": line.host, "tool": line.fields["tool"], "kind": line.fields["kind"], "outcome": line.fields["outcome"]}
+		selected := true
+		for name, want := range matchers {
+			if labels[name] != want {
+				selected = false
+			}
+		}
+		if !selected {
+			continue
+		}
+		for _, stage := range stages {
+			if strings.HasPrefix(stage, "json ") {
+				continue
+			}
+			filter := fleetFieldFilter.FindStringSubmatch(stage)
+			if filter == nil {
+				t.Fatalf("unsupported stage %q: %s", stage, expr)
+			}
+			got := line.fields[filter[1]]
+			if (filter[2] == "=" && got != filter[3]) || (filter[2] == "!=" && got == filter[3]) {
+				selected = false
+			}
+		}
+		if !selected {
+			continue
+		}
+		key := make([]string, 0, len(groupBy))
+		for _, name := range groupBy {
+			if name == "host" {
+				key = append(key, line.host)
+			} else {
+				key = append(key, line.fields[name])
+			}
+		}
+		counts[strings.Join(key, "/")]++
+	}
+	return counts
+}
+
+// TestGrafanaPlacementPanelsCountWhatIsWritten feeds fixture lines through the
+// placement panels' queries. The hub writes a placement line with a request_id
+// only for a final refusal, and the executing node writes a success without
+// one, so the panels must count each kind of line exactly where it belongs.
+func TestGrafanaPlacementPanelsCountWhatIsWritten(t *testing.T) {
+	raw, err := os.ReadFile("deploy/grafana/fleet-dashboard.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dashboard struct {
+		Panels []struct {
+			Title   string `json:"title"`
+			Targets []struct {
+				Expr string `json:"expr"`
+			} `json:"targets"`
+		} `json:"panels"`
+	}
+	if err := json.Unmarshal(raw, &dashboard); err != nil {
+		t.Fatal(err)
+	}
+	exprs := map[string][]string{}
+	for _, panel := range dashboard.Panels {
+		for _, target := range panel.Targets {
+			exprs[panel.Title] = append(exprs[panel.Title], target.Expr)
+		}
+	}
+	placed := exprs["Placements by chosen host"]
+	decisions := exprs["Placement decisions: placed vs final refusals by host"]
+	fleetEvents := exprs["Fleet events by host"]
+	if len(placed) != 1 || len(decisions) != 2 || len(fleetEvents) != 1 {
+		t.Fatalf("panels have %d, %d and %d queries, want 1, 2 and 1", len(placed), len(decisions), len(fleetEvents))
+	}
+
+	lines := []gridFixtureLine{
+		// A node's success: placed, no request_id, chosen host set.
+		{host: "node-b", fields: map[string]string{"tool": "panewire", "kind": "placement", "outcome": "placed", "chosen": "node-b", "reason": "forced"}},
+		// A node's refusal with no request_id: counts nowhere in the two panels.
+		{host: "node-b", fields: map[string]string{"tool": "panewire", "kind": "placement", "outcome": "refused", "reason": "no_rung"}},
+		// The hub's final refusal: counts once as refused, under the hub's name.
+		{host: "hub-a", fields: map[string]string{"tool": "panewire", "kind": "placement", "outcome": "refused", "reason": "no_rung", "request_id": "r-1"}},
+		// A placed line that carries a request_id is not a node success.
+		{host: "hub-a", fields: map[string]string{"tool": "panewire", "kind": "placement", "outcome": "placed", "chosen": "node-b", "reason": "policy_order", "request_id": "r-2"}},
+		// Other kinds count only in the fleet events panel.
+		{host: "node-b", fields: map[string]string{"tool": "panewire", "kind": "spawn", "outcome": "ok"}},
+	}
+	rows := []struct {
+		name     string
+		expr     string
+		want     map[string]int
+		filtered bool
+	}{
+		{"placements by chosen host", placed[0], map[string]int{"node-b": 1}, true},
+		{"decisions, placed", decisions[0], map[string]int{"node-b": 1}, true},
+		{"decisions, refused", decisions[1], map[string]int{"hub-a": 1}, true},
+		{"fleet events by host", fleetEvents[0], map[string]int{"node-b": 3, "hub-a": 2}, false},
+	}
+	for _, row := range rows {
+		checkFleetEventQuery(t, row.name, row.expr)
+		if got := evalFleetCountQuery(t, row.expr, lines); !reflect.DeepEqual(got, row.want) {
+			t.Errorf("%s counted %v, want %v; query: %s", row.name, got, row.want, row.expr)
+		}
+		if !row.filtered {
+			continue
+		}
+		// Without its request_id filter the row must count a line it should not:
+		// the fixtures have to catch the filter being taken out.
+		unfiltered := strings.NewReplacer(`| request_id != ""`, "", `| request_id = ""`, "").Replace(row.expr)
+		if unfiltered == row.expr {
+			t.Fatalf("%s has no request_id filter to take out: %s", row.name, row.expr)
+		}
+		if got := evalFleetCountQuery(t, unfiltered, lines); reflect.DeepEqual(got, row.want) {
+			t.Errorf("%s still counts %v without its request_id filter; the fixtures do not catch it", row.name, got)
+		}
 	}
 }
 
