@@ -159,7 +159,7 @@ func TestCITiers(t *testing.T) {
 		t.Error("main stage must run the MySQL suite without -race")
 	}
 	gate := w.Jobs["ci-ok"]
-	if gate.If != "${{ always() && (contains(needs.*.result, 'failure') || !contains(needs.*.result, 'cancelled')) }}" {
+	if gate.If != "${{ always() && (contains(needs.*.result, 'failure') || !contains(needs.*.result, 'cancelled') || (!cancelled() && needs.test.result != 'cancelled' && needs.post-test.result != 'cancelled' && needs.post-shard.result != 'cancelled' && needs.postgres.result != 'cancelled' && needs.mysql.result != 'cancelled' && needs.auto-tag-test.result != 'cancelled')) }}" {
 		t.Fatal("ci-ok cancellation rule changed")
 	}
 	for _, required := range []string{"test", "post-test", "post-shard", "postgres", "mysql", "auto-tag-test", "store-paths", "reuse"} {

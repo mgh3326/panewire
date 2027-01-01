@@ -5,7 +5,8 @@ name: CI
 # main does not run post-test and post-shard again for a tree that a pull
 # request run already passed, and does not run postgres and mysql either when
 # that change did not touch the inbox store (the pull request run then ran no
-# database test of that tree). docs/releasing.md holds the rule.
+# database test of that tree) and the run of the previous main head is green.
+# docs/releasing.md holds the rule.
 
 on:
   push:
@@ -147,6 +148,7 @@ jobs:
         timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: python3 scripts/ci-reuse-tree.py >> "$GITHUB_OUTPUT"
 
   post-test:
@@ -410,7 +412,11 @@ jobs:
     # not a red verdict: ci-ok is then skipped, which mergewake reads as
     # unknown and holds on, instead of failing and reading as Red. Any
     # failure still runs the gate, which fails (hk 2924).
-    if: ${{ always() && (contains(needs.*.result, 'failure') || !contains(needs.*.result, 'cancelled')) }}
+    #
+    # reuse and store-paths only choose which jobs run, and the jobs run when
+    # either is cancelled, so their cancellation alone does not skip the gate
+    # while the run itself goes on.
+    if: ${{ always() && (contains(needs.*.result, 'failure') || !contains(needs.*.result, 'cancelled') || (!cancelled() && needs.test.result != 'cancelled' && needs.post-test.result != 'cancelled' && needs.post-shard.result != 'cancelled' && needs.postgres.result != 'cancelled' && needs.mysql.result != 'cancelled' && needs.auto-tag-test.result != 'cancelled')) }}
     outputs:
       ok: ${{ steps.gate.outputs.ok }}
     steps:
@@ -480,7 +486,10 @@ jobs:
         if: ${{ github.event_name == 'pull_request' }}
         continue-on-error: true
         env:
-          STORE: ${{ needs.store-paths.outputs.store }}
+          # store-paths compares with the pull request's base. Only against
+          # main does 'false' say that main gets no inbox-store change: a
+          # stacked pull request's base may hold one and be retargeted later.
+          STORE: ${{ github.event.pull_request.base.ref == 'main' && needs.store-paths.outputs.store || 'true' }}
         run: |
           tree=$(git rev-parse 'HEAD^{tree}')
           jq -n --arg tree "$tree" --arg store "$STORE" '{tree: $tree, store: $store}' > "$RUNNER_TEMP/tested-tree.json"

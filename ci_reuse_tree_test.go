@@ -106,11 +106,14 @@ func TestCIReuseTreeLookup(t *testing.T) {
 		return raw
 	}
 
-	// answers is what the fake API serves: one artifact of one run.
+	// answers is what the fake API serves: one artifact of one run, and CI's
+	// push runs on main for the head it had before the push.
+	before := strings.Repeat("b", 40)
 	type answers struct {
 		artifacts []map[string]any
 		run       map[string]any
 		file      []byte
+		mainRuns  []map[string]any
 	}
 	passing := func() answers {
 		return answers{
@@ -120,7 +123,15 @@ func TestCIReuseTreeLookup(t *testing.T) {
 				"head_repository": map[string]any{"full_name": ciReuseRepository},
 			},
 			file: zipped(record("false")),
+			mainRuns: []map[string]any{{
+				"path": ".github/workflows/ci.yml", "event": "push", "head_branch": "main", "head_sha": before,
+				"status": "completed", "conclusion": "success",
+				"head_repository": map[string]any{"full_name": ciReuseRepository},
+			}},
 		}
+	}
+	mainRunField := func(key string, value any) func(*answers) {
+		return func(a *answers) { a.mainRuns[0][key] = value }
 	}
 	runField := func(key string, value any) func(*answers) {
 		return func(a *answers) { a.run[key] = value }
@@ -129,6 +140,7 @@ func TestCIReuseTreeLookup(t *testing.T) {
 		list     = "repos_owner_repo_actions_artifacts_name_tested-tree-"
 		run101   = "repos_owner_repo_actions_runs_101"
 		file7    = "repos_owner_repo_actions_artifacts_7_zip"
+		mainList = "repos_owner_repo_actions_workflows_ci.yml_runs_head_sha_"
 		all      = "tests=true\ndb=true\n"
 		testOnly = "tests=true\ndb=false\n"
 		nothing  = "tests=false\ndb=false\n"
@@ -144,6 +156,15 @@ func TestCIReuseTreeLookup(t *testing.T) {
 		{name: "a match", want: all},
 		{name: "store true", change: func(a *answers) { a.file = zipped(record("true")) }, want: testOnly},
 		{name: "store-paths gave no answer", change: func(a *answers) { a.file = zipped(record("")) }, want: testOnly},
+		{name: "the main run before the push failed", change: mainRunField("conclusion", "failure"), want: testOnly},
+		{name: "the main run before the push was cancelled", change: mainRunField("conclusion", "cancelled"), want: testOnly},
+		{name: "the main run before the push is still running", change: func(a *answers) {
+			a.mainRuns[0]["status"], a.mainRuns[0]["conclusion"] = "in_progress", nil
+		}, want: testOnly},
+		{name: "no main run before the push", change: func(a *answers) { a.mainRuns = []map[string]any{} }, want: testOnly},
+		{name: "a green run of another commit", change: mainRunField("head_sha", strings.Repeat("c", 40)), want: testOnly},
+		{name: "a green run that is not a push", change: mainRunField("event", "workflow_dispatch"), want: testOnly},
+		{name: "API error on the main run", missing: mainList, want: nothing},
 		{name: "no artifact", change: func(a *answers) { a.artifacts = []map[string]any{} }, want: nothing},
 		{name: "expired", change: func(a *answers) { a.artifacts[0]["expired"] = true }, want: nothing},
 		{name: "an artifact of another name", change: func(a *answers) { a.artifacts[0]["name"] = "tested-tree-0000" }, want: nothing},
@@ -176,13 +197,14 @@ func TestCIReuseTreeLookup(t *testing.T) {
 			for endpoint, body := range map[string][]byte{
 				list + tree + "_per_page_100": encode(map[string]any{"total_count": len(served.artifacts), "artifacts": served.artifacts}),
 				run101:                        encode(served.run),
-				file7:                         served.file,
+				mainList + before + "_event_push_branch_main_per_page_100": encode(map[string]any{"workflow_runs": served.mainRuns}),
+				file7: served.file,
 			} {
 				if tc.missing == "" || !strings.HasPrefix(endpoint, tc.missing) {
 					writeScratchFile(t, fake, endpoint, string(body))
 				}
 			}
-			env := []string{"FAKE_GH_DIR=" + fake, "GITHUB_REPOSITORY=" + ciReuseRepository}
+			env := []string{"FAKE_GH_DIR=" + fake, "GITHUB_REPOSITORY=" + ciReuseRepository, "BEFORE_SHA=" + before}
 			if tc.hang {
 				writeScratchFile(t, fake, "hang", "")
 				env = append(env, "PANEWIRE_REUSE_TIMEOUT=1")

@@ -24,6 +24,7 @@ type ciExprContext map[string]string
 func evalCIExpr(t *testing.T, expression string, context ciExprContext) any {
 	t.Helper()
 	body := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(expression), "${{"), "}}")
+	body = strings.ReplaceAll(body, "needs.*.result", "needsResults()")
 	var source strings.Builder
 	for _, part := range regexp.MustCompile(`'[^']*'|[^']+`).FindAllString(body, -1) {
 		if strings.HasPrefix(part, "'") {
@@ -104,7 +105,15 @@ func evalCIExpr(t *testing.T, expression string, context ciExprContext) any {
 			case "always":
 				return true
 			case "cancelled":
-				return false
+				return context["cancelled"] == "true"
+			case "needsResults":
+				var results []string
+				for path, value := range context {
+					if strings.HasPrefix(path, "needs.") && strings.HasSuffix(path, ".result") {
+						results = append(results, value)
+					}
+				}
+				return results
 			case "fromJSON":
 				var values []string
 				if err := yaml.Unmarshal([]byte(args[0].(string)), &values); err != nil {
@@ -255,6 +264,72 @@ func TestCIWorkflowReuseJobConditions(t *testing.T) {
 	check("push to another branch", branch, want{post: true, postgres: true, mysql: true})
 }
 
+// TestCIWorkflowReuseGateJobStarts evaluates the condition of ci-ok itself:
+// a cancelled test job skips it (not red, hk 2924), a cancelled reuse or
+// store-paths job alone does not, and a cancelled run stays skipped.
+func TestCIWorkflowReuseGateJobStarts(t *testing.T) {
+	gate := readCIReuseJobs(t)["ci-ok"]
+	for _, tc := range []struct {
+		name      string
+		results   map[string]string
+		cancelled bool
+		starts    bool
+	}{
+		{name: "everything passed", starts: true},
+		{name: "reuse cancelled alone", results: map[string]string{"reuse": "cancelled"}, starts: true},
+		{name: "store-paths cancelled alone", results: map[string]string{"store-paths": "cancelled"}, starts: true},
+		{name: "a failure and a cancellation", results: map[string]string{"shard": "success", "test": "failure", "mysql": "cancelled"}, starts: true},
+		{name: "run cancelled while reuse ran", results: map[string]string{"reuse": "cancelled", "post-test": "skipped", "post-shard": "skipped"}, cancelled: true},
+		{name: "run cancelled, jobs cancelled", results: map[string]string{"post-shard": "cancelled"}, cancelled: true},
+		{name: "reuse and a test job cancelled", results: map[string]string{"reuse": "cancelled", "post-shard": "cancelled"}},
+		{name: "test cancelled", results: map[string]string{"test": "cancelled"}},
+		{name: "post-test cancelled", results: map[string]string{"post-test": "cancelled"}},
+		{name: "post-shard cancelled", results: map[string]string{"post-shard": "cancelled"}},
+		{name: "postgres cancelled", results: map[string]string{"postgres": "cancelled"}},
+		{name: "mysql cancelled", results: map[string]string{"mysql": "cancelled"}},
+		{name: "auto-tag-test cancelled", results: map[string]string{"auto-tag-test": "cancelled"}},
+	} {
+		context := ciExprContext{"cancelled": strconv.FormatBool(tc.cancelled)}
+		for _, need := range gate.Needs {
+			result := tc.results[need]
+			if result == "" {
+				result = "success"
+			}
+			context["needs."+strings.ReplaceAll(need, "-", "_")+".result"] = result
+		}
+		if got := ciJobStarts(t, gate, context); got != tc.starts {
+			t.Errorf("%s: ci-ok starts=%t, want %t", tc.name, got, tc.starts)
+		}
+	}
+}
+
+// TestCIWorkflowReuseRecordsStoreAgainstMainOnly evaluates the store value of
+// ci-ok's record step: a pull request into another branch records 'true'.
+func TestCIWorkflowReuseRecordsStoreAgainstMainOnly(t *testing.T) {
+	var expression string
+	for _, step := range readCIReuseJobs(t)["ci-ok"].Steps {
+		if step.ID == "tree" {
+			expression = step.Env["STORE"]
+		}
+	}
+	for _, tc := range []struct{ base, store, want string }{
+		{"main", "false", "false"},
+		{"main", "true", "true"},
+		// store-paths gave no answer: the lookup reads anything but 'false' alike.
+		{"main", "", "true"},
+		{"stacked-on", "false", "true"},
+		{"stacked-on", "true", "true"},
+	} {
+		got := evalCIExpr(t, expression, ciExprContext{
+			"github.event.pull_request.base.ref": tc.base,
+			"needs.store_paths.outputs.store":    tc.store,
+		})
+		if got != tc.want {
+			t.Errorf("base %s, store %q: records %v, want %q", tc.base, tc.store, got, tc.want)
+		}
+	}
+}
+
 // TestCIWorkflowReuseGateResults runs the ci-ok gate on a push, with the reuse
 // values read through the gate's own env expressions.
 func TestCIWorkflowReuseGateResults(t *testing.T) {
@@ -347,6 +422,9 @@ func TestCIWorkflowReuseIsBackedByThePullRequestRun(t *testing.T) {
 	if reuse.Permissions["actions"] != "read" || reuse.Permissions["contents"] != "read" {
 		t.Errorf("reuse permissions: %v", reuse.Permissions)
 	}
+	if lookup := reuse.Steps[len(reuse.Steps)-1]; lookup.Env["BEFORE_SHA"] != "${{ github.event.before }}" {
+		t.Errorf("the lookup must read main's head before the push: %v", lookup.Env)
+	}
 	for _, name := range []string{"tests", "db"} {
 		if reuse.Outputs[name] != "${{ steps.lookup.outputs."+name+" }}" {
 			t.Errorf("reuse output %s: %q", name, reuse.Outputs[name])
@@ -373,7 +451,7 @@ func TestCIWorkflowReuseIsBackedByThePullRequestRun(t *testing.T) {
 	if !strings.HasPrefix(checkout.Uses, "actions/checkout@") || checkout.With["ref"] != "${{ inputs.ref }}" || checkout.If != onPullRequest {
 		t.Errorf("ci-ok must check out the commit the other jobs did: %+v", checkout)
 	}
-	if record.ID != "tree" || record.If != onPullRequest || record.Env["STORE"] != "${{ needs.store-paths.outputs.store }}" {
+	if record.ID != "tree" || record.If != onPullRequest {
 		t.Errorf("record step: %+v", record)
 	}
 	if !strings.HasPrefix(upload.Uses, "actions/upload-artifact@") ||

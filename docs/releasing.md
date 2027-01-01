@@ -62,20 +62,20 @@ artifact `tested-tree-<git tree>`, kept 14 days, with the answer of
 | Answer | When | Skipped on that push |
 |---|---|---|
 | `tests=true` | an unexpired artifact of that exact tree, from a successful `pull_request` run of `ci.yml` whose head is in this repository | `post-test`, `post-shard` |
-| `db=true` | the same, and `store` is `false` | `postgres`, `mysql` |
+| `db=true` | the same, `store` is `false`, and the push run of `ci.yml` on `main` succeeded for the head `main` had before this push | `postgres`, `mysql` |
 
 Everything else runs everything: another tree, no artifact, a pull request
 from a fork, an API error, no answer within 60 seconds, or a `reuse` job that
-did not succeed. A dispatch or a `workflow_call` never asks.
+did not succeed. A dispatch or a `workflow_call` never asks. A pull request
+whose base is not `main` records `store` as `true`, whatever `store-paths` said.
 
 So a green main run means that the tree of that commit passed `post-test` and
 `post-shard`, or their pull request equivalents `vet` and `shard` in the run
 that `reuse` names in its log. With `db=true`, neither that run nor the main
 run ran a database test of this tree: the change does not touch the inbox
-store (`scripts/ci-store-paths.sh` holds that rule). Such a run can therefore
-be green after the main run of an earlier store change failed or was cancelled:
-read that run's own `postgres` and `mysql` jobs. The check names do not change,
-and `deploy.yml` runs as before.
+store (`scripts/ci-store-paths.sh` holds that rule). After a red or cancelled
+main run, the next push therefore runs the databases again, until a main run is
+green. The check names do not change, and `deploy.yml` runs as before.
 
 ## How hosts get it
 
