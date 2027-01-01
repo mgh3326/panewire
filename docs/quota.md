@@ -1,6 +1,6 @@
 # 쿼터 명령
 
-`panewire quota`가 쿼터 인터페이스입니다. 판정, launch lookup, 측정은 panewire의 native 구현만 사용합니다.
+`panewire quota`가 쿼터 인터페이스입니다. 판정, launch lookup, 측정은 panewire의 native 구현만 사용합니다. 허브가 매시간 남기는 계정별 reading, reset 때 남은 미사용 몫, 주간 요약은 [quota history](quota-history.md)에 있습니다.
 
 - `panewire quota status [--json]`은 측정 가능한 native 풀의 저장된 값을 읽습니다. 측정이나 게시를 실행하지 않습니다. 이 host가 presence를 게시하는 credit pool도 각각 한 줄로 보여 줍니다 ([Credit pool presence](#credit-pool-presence)). 텍스트 출력은 HOST, POOL, ACCOUNT, WINDOW, USED, RESETS IN, FRESHNESS, BAND 열을 가진 표로, pool과 window마다 한 행이며 잔여 credits를 아는 commandcode account에는 `balance` 행이 하나 더 붙습니다. 기계용 출력은 `--json`(Status JSON v2)이며 텍스트 표와 독립입니다.
 - `panewire quota announced-reset set|list|clear`는 provider가 미리 공지한 쿼터 reset 시각을 기록합니다. 기록이 유효한 동안 선택은 그 시각으로 pool 순위를 매기며, admission은 바뀌지 않습니다 ([Announced quota reset](config.md#announced-quota-reset)).

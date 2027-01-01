@@ -42,6 +42,8 @@ type Event struct {
 	// Shadow is the placement_shadow comparison (docs/placement.md, "Shadow
 	// comparison"). Other lines omit it.
 	Shadow *PlacementShadow `json:"shadow,omitempty"`
+	// Quota is the account window of a quota_reading or quota_reset line.
+	Quota *Quota `json:"quota,omitempty"`
 }
 
 // PlacementShadow records how alternative host rankings would have ordered the
@@ -307,6 +309,7 @@ func (w *Writer) EmitEvent(ev Event) bool {
 		}
 	}
 	ev.Shadow = ev.Shadow.bounded()
+	ev.Quota = ev.Quota.Bounded()
 	if w.Sink != nil {
 		w.Sink(ev)
 		return true

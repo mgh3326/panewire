@@ -1094,6 +1094,9 @@ func projectAtReset(used *float64, window, resetsAt string, now time.Time) *floa
 	return &x
 }
 
+// WindowDuration is the length a quota window name states (windowDuration).
+func WindowDuration(s string) (time.Duration, error) { return windowDuration(s) }
+
 // windowDuration parses a quota window ("5h", "7d", "1w", "1d12h") with the
 // same grammar as pacelever's Duration.
 func windowDuration(s string) (time.Duration, error) {

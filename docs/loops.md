@@ -41,6 +41,10 @@ the first tick of the next date, then the bucket is dropped.
 | `pane_sweep` | scan | — | — | — |
 | `reviewer_end` | scan | — | — | — |
 | `old_rows` | scan | — | — | — |
+| `quota_history` | scan | — | — | — |
+
+`quota_history` ([quota history](quota-history.md)) wakes every minute and
+works once an hour, at the first wake of a clock hour.
 
 `last_tick` is the hub clock (`HubServer.now`); no `time.Now()` inline.
 Every pass ticks at its top, including passes that find nothing to do.
