@@ -304,6 +304,93 @@ func TestStallNoticeResolvesJobLane(t *testing.T) {
 	}
 }
 
+// The newest order is taken across every lane that can route orders to the
+// job's pane, not only one bound or label lane (hk 11995).
+func TestStallNoticeNewestOrderAcrossJobLanes(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	allBound := `{"lanes":{` +
+		`"stalltest-design":{"machine":"host-a","pane":"w1:design"},` +
+		`"stalltest-job":{"machine":"host-a","pane":"w1:worker"},` +
+		`"stalltest-label":{"machine":"host-a","pane":"w1:worker","job":"stalltest-job"},` +
+		`"stalltest-takeover":{"machine":"host-a","pane":"w1:worker","job":"stalltest-job"}}}`
+	withAlias := `{"lanes":{` +
+		`"stalltest-design":{"machine":"host-a","pane":"w1:design"},` +
+		`"stalltest-alias":{"machine":"host-a","pane":"w1:worker"}}}`
+	type testCase struct {
+		name     string
+		lanes    string
+		setup    func(t *testing.T, h *HubServer)
+		wantType string
+		wantWake bool
+		wantInfo bool
+	}
+	addJob := func(h *HubServer, label string) {
+		h.mu.Lock()
+		h.jobs[stallAckJob] = &hubJobRecord{
+			HubActiveJob: HubActiveJob{JobID: stallAckJob, AgentLabel: label, Epoch: 1, OwnerLane: stallAckDesign, Pane: stallAckPane},
+			Node:         "host-a",
+		}
+		h.mu.Unlock()
+	}
+	cases := []testCase{
+		{
+			name:  "newer unacked label order over older acked takeover order",
+			lanes: allBound,
+			setup: func(t *testing.T, h *HubServer) {
+				addJob(h, "stalltest-label")
+				older := stallAckRow(t, h, "stalltest-takeover", "lane.event", "order", "ev-older-takeover")
+				stallAckAck(t, h, older, "stalltest-takeover", now.Add(time.Second))
+				stallAckRow(t, h, "stalltest-label", "lane.event", "order", "ev-newer-unacked-label")
+			},
+			wantType: "blocked", wantWake: true,
+		},
+		{
+			name:  "newer acked job id order over older unacked takeover order",
+			lanes: allBound,
+			setup: func(t *testing.T, h *HubServer) {
+				addJob(h, "stalltest-label")
+				stallAckRow(t, h, "stalltest-takeover", "lane.event", "order", "ev-older-unacked-takeover")
+				newer := stallAckRow(t, h, stallAckJob, "lane.event", "order", "ev-newer-acked-jobid")
+				stallAckAck(t, h, newer, stallAckJob, now.Add(time.Second))
+			},
+			wantType: "info", wantInfo: true,
+		},
+		{
+			name:  "newer acked label order over older unacked takeover order",
+			lanes: allBound,
+			setup: func(t *testing.T, h *HubServer) {
+				addJob(h, "stalltest-label")
+				stallAckRow(t, h, "stalltest-takeover", "lane.event", "order", "ev-older-unacked-takeover")
+				newer := stallAckRow(t, h, "stalltest-label", "lane.event", "order", "ev-newer-acked-label")
+				stallAckAck(t, h, newer, "stalltest-label", now.Add(time.Second))
+			},
+			wantType: "info", wantInfo: true,
+		},
+		{
+			name:  "acked order in alias lane for the same pane",
+			lanes: withAlias,
+			setup: func(t *testing.T, h *HubServer) {
+				addJob(h, "stalltest-label")
+				order := stallAckRow(t, h, "stalltest-alias", "lane.event", "order", "ev-alias-acked")
+				stallAckAck(t, h, order, "stalltest-alias", now.Add(time.Second))
+			},
+			wantType: "info", wantInfo: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, agent, logs := stallAckHubLanes(t, tc.lanes)
+			tc.setup(t, h)
+			logs.Reset()
+			res := h.relayLaneEvent(stallAckNotice(stallAckEvent, "blocked", stallAckText(stallAckJob)), agent)
+			if res.ID == 0 || res.PersistFailed || res.Machine != "inbox" {
+				t.Fatalf("relay result=%+v, want an inbox item", res)
+			}
+			stallAckAssert(t, h, agent, logs, stallAckEvent, tc.wantType, tc.wantWake, tc.wantInfo, false)
+		})
+	}
+}
+
 // The same stall event sent twice keeps one row with its first type, even when
 // the order's acknowledgement changes between the two sends (hk 11995).
 func TestStallNoticeDuplicateKeepsFirstType(t *testing.T) {

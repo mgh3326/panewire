@@ -781,7 +781,7 @@ effects as the pushed-order skip. The git reads are local and read-only, and
 they share the pushed check's 5-second budget; any failed or slow read examines
 the pane as before.
 
-A stall notice, including one for a completed job, is filed by the hub as an `info` event rather than `blocked` when the job's newest order in its own lane inbox is acknowledged: the author handled that order without a push (for example, answering findings in a PR comment or after a `BLOCKED` notice for a round it had already answered) and ended its turn. It stays readable in the design lane's inbox and wakes nobody. The newest order is the first `lane.event` in that lane's 50 newest inbox rows that is not an `info`, `stall:` or `stall-info:` notice; an acknowledgement older than the order's delivery counts, and a failed read leaves the notice `blocked`.
+A stall notice, including one for a completed job, is filed by the hub as an `info` event rather than `blocked` when the job's newest order across every lane that can route orders to the job's pane is acknowledged: the author handled that order without a push (for example, answering findings in a PR comment or after a `BLOCKED` notice for a round it had already answered) and ended its turn. It stays readable in the design lane's inbox and wakes nobody. The newest order is the newest qualifying `lane.event` (not an `info`, `stall:` or `stall-info:` notice) among those lanes' 50 newest inbox rows; an acknowledgement older than the order's delivery counts, and a failed read leaves the notice `blocked`.
 
 Each examination records
 bounded, redacted screen and herdr state excerpts in hk. A recognised quota stop uses

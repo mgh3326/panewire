@@ -1206,6 +1206,29 @@ func TestLaneInboxStoreContractNewestOrderAcked(t *testing.T) {
 		want(lane, true, "order at the 50th newest row")
 		put(lane, "lane.event", "info", "ev-window-info-49", now.Add(time.Second))
 		want(lane, false, "order beyond the 50 newest rows")
+
+		laneA := "lane-multi-acked"
+		acked := put(laneA, "lane.event", "order", "ev-multi-acked", now)
+		ackRow(acked, laneA, now.Add(time.Second))
+		laneB := "lane-multi-unacked"
+		put(laneB, "lane.event", "order", "ev-multi-unacked", now.Add(2*time.Second))
+		for _, lanes := range [][]string{{laneA, laneB}, {laneB, laneA}} {
+			got, err := s.newestOrderAcked(lanes...)
+			if err != nil || got {
+				t.Fatalf("newestOrderAcked(%v) = %v, %v; want false", lanes, got, err)
+			}
+		}
+		laneC := "lane-multi-older-unacked"
+		put(laneC, "lane.event", "order", "ev-multi-older-unacked", now.Add(3*time.Second))
+		laneD := "lane-multi-newer-acked"
+		newer = put(laneD, "lane.event", "order", "ev-multi-newer-acked", now.Add(4*time.Second))
+		ackRow(newer, laneD, now.Add(5*time.Second))
+		for _, lanes := range [][]string{{laneC, laneD}, {laneD, laneC}} {
+			got, err := s.newestOrderAcked(lanes...)
+			if err != nil || !got {
+				t.Fatalf("newestOrderAcked(%v) = %v, %v; want true", lanes, got, err)
+			}
+		}
 	})
 }
 

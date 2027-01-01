@@ -245,7 +245,7 @@ func (h *HubServer) receiveInbox(kind string, event *hubJobEventPayload, sender 
 	// without a push and ended its turn, so it stays readable and wakes nobody.
 	if kind == "lane.event" && event.NotifyType == "blocked" && strings.HasPrefix(event.EventID, stallNoticeEventIDPrefix) {
 		if job, ok := stallNoticeJob(event.EventID, event.Text); ok {
-			acked, err := h.inbox.store.newestOrderAcked(h.stallNoticeLane(job))
+			acked, err := h.inbox.store.newestOrderAcked(h.stallNoticeLanes(job)...)
 			if err != nil {
 				h.logger.Warn("stall notice acknowledgement read failed", "job", job, "error", h.inbox.store.loggable("stall notice acknowledgement", err))
 			} else if acked {
@@ -488,20 +488,36 @@ func (h *HubServer) jobTaskID(ctx context.Context, jobID string) (string, *fleet
 	return "", app, nil
 }
 
-// stallNoticeLane is the lane that holds a job's orders. A lane row bound to
-// the job (by --job, a spawn label or a takeover) is keyed by its lane name;
-// otherwise the hub routes a job-id-addressed event to the job's agent label;
-// with neither, the job id is the lane name.
-func (h *HubServer) stallNoticeLane(job string) string {
-	if lane, _, count := laneRowForJob(loadReportRelayRoutes(h.reportRelayPath), job); count == 1 {
-		return lane
-	}
+// stallNoticeLanes lists every lane key whose orders can reach a job's pane:
+// the job id, the job's agent label, rows bound to the job, and unsink routes
+// for the job's machine and pane. Their newest order decides the notice.
+func (h *HubServer) stallNoticeLanes(job string) []string {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if record := h.jobs[job]; record != nil && record.AgentLabel != "" {
-		return record.AgentLabel
+	record := h.jobs[job]
+	node, pane, label := "", "", ""
+	if record != nil {
+		node, pane, label = record.Node, record.Pane, record.AgentLabel
 	}
-	return job
+	h.mu.Unlock()
+	lanes := []string{job}
+	seen := map[string]bool{job: true}
+	add := func(lane string) {
+		if lane == "" || seen[lane] {
+			return
+		}
+		seen[lane] = true
+		lanes = append(lanes, lane)
+	}
+	add(label)
+	for lane, route := range loadReportRelayRoutes(h.reportRelayPath) {
+		if route.Sink {
+			continue
+		}
+		if route.Job == job || (record != nil && pane != "" && route.Machine == node && route.Pane == pane) {
+			add(lane)
+		}
+	}
+	return lanes
 }
 
 // stallNoticeJob extracts <job> from a stall notice whose text starts with

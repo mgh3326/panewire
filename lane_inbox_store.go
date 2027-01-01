@@ -854,24 +854,49 @@ func (s *laneInboxStore) firstUnread(parent context.Context, lane string) (*lane
 	return &item, nil
 }
 
-// newestOrderAcked reports whether lane's newest order is acknowledged. It
-// reads the lane's 50 newest rows by id (descending) and takes the first one
-// that is a lane.event whose notify type is not info and whose event id starts
-// with neither stall: nor stall-info:. That row is the newest order; its
+// newestOrderAcked reports whether the newest order across lanes is
+// acknowledged. For each lane it reads the 50 newest rows by id (descending)
+// and takes the first one that is a lane.event whose notify type is not info
+// and whose event id starts with neither stall: nor stall-info:. Among those
+// per-lane newest orders it keeps the one with the greatest id; its
 // acknowledgement answers true, even when the ack predates the row's delivery.
-// No such row in the 50 means no.
-func (s *laneInboxStore) newestOrderAcked(lane string) (bool, error) {
+// No such row in any lane means no.
+func (s *laneInboxStore) newestOrderAcked(lanes ...string) (bool, error) {
+	found := false
+	var newestID int64
+	acked := false
+	for _, lane := range lanes {
+		if lane == "" {
+			continue
+		}
+		item, ok, err := s.newestOrder(lane)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			continue
+		}
+		if !found || item.ID > newestID {
+			found = true
+			newestID = item.ID
+			acked = item.AckedAt > 0
+		}
+	}
+	return acked, nil
+}
+
+func (s *laneInboxStore) newestOrder(lane string) (laneInboxItem, bool, error) {
 	ctx, done := s.op(s.life)
 	defer done()
 	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+laneInboxColumns+` FROM lane_inbox WHERE lane=? ORDER BY id DESC LIMIT 50`), lane)
 	if err != nil {
-		return false, err
+		return laneInboxItem{}, false, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		item, err := scanLaneInbox(rows)
 		if err != nil {
-			return false, err
+			return laneInboxItem{}, false, err
 		}
 		if item.Kind != "lane.event" || item.Event.NotifyType == "info" {
 			continue
@@ -879,12 +904,12 @@ func (s *laneInboxStore) newestOrderAcked(lane string) (bool, error) {
 		if strings.HasPrefix(item.Event.EventID, stallNoticeEventIDPrefix) || strings.HasPrefix(item.Event.EventID, "stall-info:") {
 			continue
 		}
-		return item.AckedAt > 0, nil
+		return item, true, nil
 	}
 	if err := rows.Err(); err != nil {
-		return false, err
+		return laneInboxItem{}, false, err
 	}
-	return false, nil
+	return laneInboxItem{}, false, nil
 }
 
 // list returns up to 500 items, newest first, each with SurfacedAt filled. It
