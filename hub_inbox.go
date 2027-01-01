@@ -240,6 +240,20 @@ func (h *HubServer) receiveInbox(kind string, event *hubJobEventPayload, sender 
 			event.NotifyType = "decision"
 		}
 	}
+	// A stall notice for a job whose newest order in its own lane inbox is
+	// acknowledged is filed as info, not blocked: the author handled the order
+	// without a push and ended its turn, so it stays readable and wakes nobody.
+	if kind == "lane.event" && event.NotifyType == "blocked" && strings.HasPrefix(event.EventID, stallNoticeEventIDPrefix) {
+		if job, ok := stallNoticeJob(event.EventID, event.Text); ok {
+			acked, err := h.inbox.store.newestOrderAcked(job)
+			if err != nil {
+				h.logger.Warn("stall notice acknowledgement read failed", "job", job, "error", h.inbox.store.loggable("stall notice acknowledgement", err))
+			} else if acked {
+				event.NotifyType = "info"
+				h.logger.Info("stall notice filed as info: newest order acknowledged", "job", job, "event_id", event.EventID)
+			}
+		}
+	}
 	class := h.inbox.policy.classify(lane, kind, *event, replay)
 	// hk 3426: a design lane keeps a worker's routine result in its inbox; no
 	// owner-completion or idle promotion below puts it in the pane.
@@ -472,6 +486,24 @@ func (h *HubServer) jobTaskID(ctx context.Context, jobID string) (string, *fleet
 		return strings.TrimSpace(task), app, nil
 	}
 	return "", app, nil
+}
+
+// stallNoticeJob extracts <job> from a stall notice whose text starts with
+// "[stall] job <job> pane " and returns it when it is a valid job id. A notice
+// with a cause in front of "[stall]" does not match.
+func stallNoticeJob(eventID, text string) (string, bool) {
+	if !strings.HasPrefix(eventID, stallNoticeEventIDPrefix) {
+		return "", false
+	}
+	rest, ok := strings.CutPrefix(text, "[stall] job ")
+	if !ok {
+		return "", false
+	}
+	job, _, ok := strings.Cut(rest, " pane ")
+	if !ok || !hubJobIDPattern.MatchString(job) {
+		return "", false
+	}
+	return job, true
 }
 
 // inboxImmediate promotes an inbox-class event to immediate delivery when the
