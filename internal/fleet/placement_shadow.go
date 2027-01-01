@@ -666,14 +666,15 @@ func shadowMeasured(hosts []selHost, req shadowReq, pol shadowPolicy) []selHost 
 
 // shadowPressure ranks by the hub's CPU and jobs terms, macOS pressure level,
 // and effective power. It intentionally ignores available memory, page-ins,
-// swap rate and load per core.
+// swap rate and load per core. A host the hub refused for memory alone (memOnly)
+// is judged by its own pressure reading again; any other refusal stands.
 func shadowPressure(hosts []selHost, req shadowReq, pol shadowPolicy) []selHost {
 	out, _ := shadowFixed(hosts, req, pol)
 	terms := make(map[string]float64, len(out))
 	for i := range out {
 		h := &out[i]
 		term, known, refuse := pressureMemory(*h)
-		if h.memExcluded {
+		if h.memOnly {
 			if h.fit = h.fitNoMem; h.fit == "" && (!known || refuse || h.awake && !hubUsable(*h, true)) {
 				h.fit = "memory_refused"
 			}
@@ -717,18 +718,17 @@ func pressureMemory(h selHost) (term float64, known, refuse bool) {
 	if h.view == nil || h.view.Extra.Pressure == nil || !slices.Contains(hostCaps(h.cfg), "macos") || slices.Contains(hostCaps(h.cfg), "linux") {
 		return 1, false, false
 	}
-	level := *h.view.Extra.Pressure
-	if level < 0 || level > 2 {
-		return 1, false, false
-	}
-	switch level {
+	// Only the three macOS levels are readings: 0.5, 1.5, 3 and -1 are not a
+	// level, so they neither warn nor refuse.
+	switch *h.view.Extra.Pressure {
 	case 0:
 		return 1, true, false
 	case 1:
 		return 0.5, true, false
-	default:
+	case 2:
 		return 0, true, true
 	}
+	return 1, false, false
 }
 
 func shadowRank(order []selHost) []fleetevent.ShadowHostRank {
