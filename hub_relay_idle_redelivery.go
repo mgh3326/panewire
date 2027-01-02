@@ -156,3 +156,9 @@ func relayFirstSentStamp(record handoffkeepRelayEvent) string {
 func relayAgyQuotaDialogLabel(record handoffkeepRelayEvent) string {
 	return "[held while this pane waited at agy's plan-limit dialog - first sent " + relayFirstSentStamp(record) + " - delivered now that it is idle] "
 }
+
+// relayOmpDialogLabel is relayIdleRedeliveryLabel for a "now" row refused while
+// the omp pane showed an open dialog (hk 12534).
+func relayOmpDialogLabel(record handoffkeepRelayEvent) string {
+	return "[held while this pane showed an open dialog - first sent " + relayFirstSentStamp(record) + " - delivered now that it is idle] "
+}

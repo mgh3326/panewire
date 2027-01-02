@@ -34,6 +34,8 @@ func relayDialogDropReason(evidence string) string {
 		return relayDroppedAccountPrompt
 	case relayAgyQuotaDialogEvidence:
 		return relayDroppedAgyQuotaDialog
+	case relayOmpDialogEvidence:
+		return relayDroppedOmpDialog
 	}
 	return ""
 }

@@ -48,12 +48,15 @@ const (
 	// relayDroppedAgyQuotaDialog is relayDroppedAccountPrompt for a row an agy
 	// pane was not sent because its plan-limit dialog is open (hk 11940).
 	relayDroppedAgyQuotaDialog = "pane_agy_quota_dialog"
+	// relayDroppedOmpDialog ends a "now" row an omp pane was not sent because
+	// it shows an open dialog (hk 12534). Nothing was typed.
+	relayDroppedOmpDialog = "pane_omp_dialog"
 )
 
 // refusedAtDialog reports a row that was not typed because only a person can
-// clear what its pane shows. The hub treats the two such reasons alike.
+// clear what its pane shows. The hub treats these reasons alike.
 func refusedAtDialog(reason string) bool {
-	return reason == relayDroppedAccountPrompt || reason == relayDroppedAgyQuotaDialog
+	return reason == relayDroppedAccountPrompt || reason == relayDroppedAgyQuotaDialog || reason == relayDroppedOmpDialog
 }
 
 // awaitsIdleWake reports whether a row dropped for reason had nothing typed and

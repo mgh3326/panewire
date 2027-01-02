@@ -64,7 +64,8 @@ type relayHarnessAdapter struct {
 	turnRunning func(visible string) bool
 	// heldWhileBlocked marks a harness whose open dialog leaves a bare composer,
 	// which the presend check reads as empty. A released row stays held while
-	// herdr says its pane is blocked, until its wait runs out (hk 12359).
+	// herdr says its pane is blocked, until its wait runs out; then the screen
+	// decides again, and an open dialog holds it again (hk 12359, hk 12534).
 	heldWhileBlocked bool
 	// queued reports the harness's "accepted into the submit-later queue"
 	// evidence on a visible read; nil means the harness shows none.

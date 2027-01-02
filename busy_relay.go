@@ -422,6 +422,12 @@ type relayBusyManager struct {
 	// first saw it (hk 3517, cmdStaleWorkingDigest), by pane. It is in memory
 	// only: a node restart starts the frozen window again.
 	cmdScreens map[string]relayScreenSample
+	// screenHeld marks a pane whose held rows an omp screen refused while the
+	// pane was not working (hk 12534, holdUnsteered). Its next wait ends on a
+	// status event only, and is looked at again at the recheck, not at once: the
+	// pane is already idle, so a wait for idle would end immediately. In memory
+	// only: a release clears it, and a refusal sets it again.
+	screenHeld map[string]bool
 	// dedupeRestorePending gates the held-vs-delivered reconcile to the one
 	// resume() that follows restore(): emits made in restore() land before
 	// the relay emitter exists, so the reconcile belongs to the post-hello
@@ -437,7 +443,7 @@ func (client *HubClient) relayBusyManager() *relayBusyManager {
 	client.busyRelayMu.Lock()
 	defer client.busyRelayMu.Unlock()
 	if client.busyRelay == nil {
-		client.busyRelay = &relayBusyManager{client: client, held: make(map[string][]relayHeld), waits: make(map[string]context.CancelFunc), inflight: make(map[int64]struct{}), lanePane: make(map[string]string), dedupeInFlight: make(map[string]chan struct{}), cmdHoldUntil: make(map[int64]time.Time), cmdScreens: make(map[string]relayScreenSample)}
+		client.busyRelay = &relayBusyManager{client: client, held: make(map[string][]relayHeld), waits: make(map[string]context.CancelFunc), inflight: make(map[int64]struct{}), lanePane: make(map[string]string), dedupeInFlight: make(map[string]chan struct{}), cmdHoldUntil: make(map[int64]time.Time), cmdScreens: make(map[string]relayScreenSample), screenHeld: make(map[string]bool)}
 	}
 	return client.busyRelay
 }
@@ -907,7 +913,19 @@ func (manager *relayBusyManager) waitForPane(ctx context.Context, pane string, w
 		return
 	}
 	args := []string{"agent", "wait", pane, "--until", "idle", "--until", "done"}
-	if directiveHeld && !manager.paneWorkingUnprovable(ctx, runner, pane) {
+	screened := false
+	if status, held := manager.screenHeldStatus(ctx, runner, pane); held {
+		screened = true
+		// hk 12534: a row an omp screen refused while its pane was not working
+		// waits for a status event, not for the idle the pane is already in, and
+		// is looked at again at the recheck. A blocked pane can also turn idle
+		// or done, so its wait ends on either.
+		args = []string{"agent", "wait", pane, "--until", "working"}
+		if status == "blocked" {
+			args = []string{"agent", "wait", pane, "--until", "idle", "--until", "done", "--until", "working"}
+		}
+		waitFor = min(waitFor, relayCmdHoldRecheck)
+	} else if directiveHeld && !manager.paneWorkingUnprovable(ctx, runner, pane) {
 		// hk 3276: a directive is held only while the pane is blocked. Once
 		// the prompt is answered the pane turns working, which is no reason
 		// to keep it waiting for the end of the turn. A harness that cannot
@@ -927,6 +945,13 @@ func (manager *relayBusyManager) waitForPane(ctx context.Context, pane string, w
 	// A malformed wait reply cannot safely leave an item held forever. Its
 	// status lookup was already conservative; delivery here is fail-open.
 	if err == nil && !parsed {
+		timedOut = false
+	}
+	// hk 12534: the recheck of a screen hold is not the row's wait ending. Its
+	// ceiling is checked, and the release that follows is no expiry, so no row
+	// is typed with an expiry label it did not earn.
+	if screened && timedOut && !manager.screenWaitDue(pane, manager.client.nowUTC()) {
+		manager.screenRecheck(ctx, pane)
 		timedOut = false
 	}
 	if status == "working" {
@@ -984,6 +1009,7 @@ func (manager *relayBusyManager) releaseWorking(parent context.Context, pane str
 	// set happen under one lock, and only the delivered rows are removed from
 	// the current set: a row an offer holds meanwhile stays held and is armed.
 	manager.mu.Lock()
+	delete(manager.screenHeld, pane)
 	items, err := manager.heldSnapshot(parent, store, pane)
 	if err != nil {
 		manager.mu.Unlock()
@@ -1131,6 +1157,9 @@ func (manager *relayBusyManager) release(parent context.Context, pane string, ex
 		return
 	}
 	manager.mu.Lock()
+	// hk 12534: the wait that ends here is over. An inject that refuses these
+	// rows on a screen marks the pane again (holdUnsteered).
+	delete(manager.screenHeld, pane)
 	items, err := manager.heldSnapshot(parent, store, pane)
 	if err != nil || len(items) == 0 {
 		manager.mu.Unlock()
@@ -1179,8 +1208,11 @@ func (manager *relayBusyManager) release(parent context.Context, pane string, ex
 // kept rows are typed (deliverReleased). A harness that cannot prove text typed
 // into a working pane (cmd) gets nothing typed while that pane is working, on
 // any policy (hk 3370, hk 3384); a directive for omp is the exception, kept
-// for the inject, whose read of the screen decides (hk 12408). Before the wait
-// runs out the row simply stays held; past it the row keeps waiting while its job is live (hk 3411,
+// for the inject, whose read of the screen decides (hk 12408). An omp row the
+// release keeps on a blocked or idle pane is judged by the screen at the inject
+// too: a blocked pane, an open dialog, an unread pane or an unlocated composer
+// holds it again (hk 12534). Before the wait runs out the row simply stays
+// held; past it the row keeps waiting while its job is live (hk 3411,
 // keepWorkingCmdHold) and is dropped and told as working_wait_expired only
 // past the relay.cmd_hold_max ceiling. The exception is a pane proven stuck at
 // working from herdr's own reads (hk 3517, cmdStaleWorkingDigest): its rows are
@@ -1496,6 +1528,11 @@ func (manager *relayBusyManager) deliverRows(parent context.Context, items []rel
 		if directive {
 			ctx = withRelayDirective(ctx, expired, group[0].steerSeen)
 		}
+		// hk 12534: a "now" row skips the holds, but an omp pane's screen still
+		// decides what is typed (relayOmpScreenRefusal).
+		if group[0].DeliverPolicy == "now" {
+			ctx = withRelayNow(ctx)
+		}
 		sends := manager.client.beginPaneSend(parent, group[0].Pane, nil)
 		result := manager.inject(ctx, group, text)
 		cancel()
@@ -1541,11 +1578,15 @@ func (manager *relayBusyManager) deliverRows(parent context.Context, items []rel
 			}
 		}
 		// hk 12408: the working pane could not take the rows, and no earlier
-		// attempt sent anything: they stay held.
-		if strings.HasPrefix(result.Evidence, relaySteerHoldEvidence) && !earlierMaySent {
+		// attempt sent anything: they stay held. hk 12534: so does an omp row at
+		// the end of its wait, or one whose harness is unread, whose presend read
+		// failed again.
+		// A row whose own wait ran out counts as expired, whatever woke the release.
+		rowExpired := expired || relayRowsPastWait(group, now)
+		if (strings.HasPrefix(result.Evidence, relaySteerHoldEvidence) || relayOmpReadHeld(result, group[0].DeliverPolicy == "now", rowExpired)) && !earlierMaySent {
 			manager.client.endPaneSends(parent, group[0].Pane, sends)
 			for _, item := range group {
-				manager.holdUnsteered(parent, item, expired)
+				manager.holdUnsteered(parent, item, rowExpired)
 			}
 			continue
 		}
