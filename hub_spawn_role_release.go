@@ -534,7 +534,7 @@ func (h *HubServer) reclaimSpawnRole(ctx context.Context, app *fleet.App, reques
 	}()
 	priorID, priorJob, priorStatus, readErr := h.inbox.store.spawnRoleOwner(ctx, roleKey)
 	if readErr != nil {
-		return task, jobHeldBody(), errSpawnClaimed
+		return task, h.withJobHolder(ctx, app, spawn, jobHeldBody()), errSpawnClaimed
 	}
 	holder, holderErr := h.inbox.store.spawnTask(ctx, priorID)
 	trace.branch = "holder_unreadable"
@@ -621,7 +621,11 @@ func (h *HubServer) reclaimSpawnRole(ctx context.Context, app *fleet.App, reques
 	if jobHeld {
 		code = "job_already_claimed"
 	}
-	return task, spawnRoleHeldBody(code, spawn.Task, spawn.Role, holder, probe, holderErr == nil), errSpawnClaimed
+	body := spawnRoleHeldBody(code, spawn.Task, spawn.Role, holder, probe, holderErr == nil)
+	if jobHeld {
+		body = h.withJobHolder(ctx, app, spawn, body)
+	}
+	return task, body, errSpawnClaimed
 }
 
 // heldTrace is what a refused reclaim saw: the branch that held, the hk read

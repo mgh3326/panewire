@@ -57,12 +57,28 @@ func (h *HubServer) handleSpawnPlan(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	if existing, found, err := app.ExistingJob(ctx, spawn.Job); err != nil {
+	existing, found, err := app.ExistingJob(ctx, spawn.Job)
+	if err != nil {
 		writeJSON(w, 503, map[string]string{"error": "job_store_unavailable", "fix": "restore handoffkeep access and retry this same request"})
 		return
-	} else if found && !h.retryableClaim(ctx, spawn.Job, existing) {
-		writeJSON(w, 409, map[string]string{"error": "job_already_claimed", "fix": "inspect the existing job; use a new job id for independent work"})
-		return
+	}
+	if found {
+		if !h.retryableClaim(ctx, spawn.Job, existing) {
+			writeJSON(w, 409, h.jobUsedBody(ctx, app, spawn, usedFromRecord(existing)))
+			return
+		}
+	} else if h.inbox != nil {
+		// A job id only a reservation holds is refused here as the submit refuses
+		// it: the submit's claim cannot take a job a reservation holds.
+		holder, held, err := h.inbox.store.spawnJobHolder(ctx, spawn.Job)
+		if err != nil {
+			writeJSON(w, 503, map[string]string{"error": "store_unavailable", "fix": "restore the durable store and retry this same request"})
+			return
+		}
+		if held {
+			writeJSON(w, 409, h.jobUsedBody(ctx, app, spawn, usedFromOperation(holder)))
+			return
+		}
 	}
 	h.bindPlacement(app, planOnlyTransport{})
 	plan, err := app.PlanSubmission(r.Context(), request)
