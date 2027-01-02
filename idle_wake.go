@@ -637,10 +637,17 @@ func (s *Store) decideIdleWakeRoute(ctx context.Context, decision hubIdleWakeRou
 	return candidate, true, nil
 }
 
+// assignedIdleWakesSQL lists the wakes that wait for delivery. It names the
+// partial index, which OpenStore creates, because the planner otherwise takes
+// idle_wake_candidates_due and reads every wake ever assigned (hk 12566). The
+// decision is a literal because SQLite cannot use a partial index when the
+// value is a bound parameter.
+const assignedIdleWakesSQL = `SELECT pane_id,state_change_seq,workspace_id,label,agent_status,changed_at,due_at,settled_at,event_id,owner_lane,text,job_id FROM idle_wake_candidates INDEXED BY idle_wake_candidates_undelivered WHERE decision='assigned' AND materialized_at IS NULL ORDER BY settled_at,pane_id,state_change_seq`
+
 func (s *Store) assignedIdleWakeCandidates(ctx context.Context) ([]idleWakeCandidate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT pane_id,state_change_seq,workspace_id,label,agent_status,changed_at,due_at,settled_at,event_id,owner_lane,text,job_id FROM idle_wake_candidates WHERE decision=? AND materialized_at IS NULL ORDER BY settled_at,pane_id,state_change_seq`, idleWakeDecisionAssigned)
+	rows, err := s.db.QueryContext(ctx, assignedIdleWakesSQL)
 	if err != nil {
 		return nil, err
 	}
