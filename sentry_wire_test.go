@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,4 +91,27 @@ func TestSentryWireOneTimeAction(t *testing.T) {
 		t.Fatalf("accepted=%v err=%v", accepted, err)
 	}
 	sink.AssertGolden(t, filepath.Join("testdata", "sentry_wire", "one_time_action.json"), *writeSentryWireGolden)
+}
+
+// TestSentryWireHeldEventSendsNoClientReport: the per-key bound holds the
+// second identical warning, and the SDK must not report that drop to Sentry.
+// The third event, with another key, carries whatever client report the
+// client would attach to its envelope, so the wire must hold no client_report.
+func TestSentryWireHeldEventSendsNoClientReport(t *testing.T) {
+	sink := sentrywire.NewSink(t)
+	h := asyncSpawnHub(t)
+	client, err := h.newSpawnSentryClient(sink.DSN, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.spawnSentry = client
+	tags := map[string]string{"role_key": "implementer", "branch": "main"}
+	message := "SPAWN_HELD_LOOP main held 3 times in 10m0s"
+	h.captureWarning([]string{"spawn-held-loop", "main"}, message, tags)
+	h.captureWarning([]string{"spawn-held-loop", "main"}, message, tags)
+	h.captureWarning([]string{"spawn-held-loop", "other"}, "SPAWN_HELD_LOOP other held 3 times in 10m0s", tags)
+	h.flushSpawnTrace()
+	if got := sink.ItemTypes(t); strings.Join(got, ",") != "event,event" {
+		t.Fatalf("wire items = %v; want two events and no client_report (the held event is not reported to Sentry)", got)
+	}
 }

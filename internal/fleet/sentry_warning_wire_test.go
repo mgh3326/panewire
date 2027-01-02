@@ -3,6 +3,7 @@ package fleet
 import (
 	"flag"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mgh3326/panewire/internal/sentrywire"
@@ -20,4 +21,19 @@ func TestSentryWireFleetWarning(t *testing.T) {
 	a := &App{StateDir: t.TempDir()}
 	a.captureSentryWarning([]string{"relay-dropped", "cmd"}, "RELAY_DROPPED cmd", map[string]string{"lane": "lane-a"})
 	sink.AssertGolden(t, filepath.Join("testdata", "sentry_wire", "fleet_warning.json"), *writeSentryWireGolden)
+}
+
+// TestSentryWireFleetHeldWarningSendsNoClientReport: the warning bound holds
+// the second identical warning; the drop must not reach Sentry as a client
+// report on the next warning's envelope.
+func TestSentryWireFleetHeldWarningSendsNoClientReport(t *testing.T) {
+	sink := sentrywire.NewSink(t)
+	t.Setenv(sentryWarningDSNEnv, sink.DSN)
+	a := &App{StateDir: t.TempDir()}
+	a.captureSentryWarning([]string{"relay-dropped", "cmd"}, "RELAY_DROPPED cmd", map[string]string{"lane": "lane-a"})
+	a.captureSentryWarning([]string{"relay-dropped", "cmd"}, "RELAY_DROPPED cmd", map[string]string{"lane": "lane-a"})
+	a.captureSentryWarning([]string{"relay-dropped", "other"}, "RELAY_DROPPED other", map[string]string{"lane": "lane-a"})
+	if got := sink.ItemTypes(t); strings.Join(got, ",") != "event,event" {
+		t.Fatalf("wire items = %v; want two events and no client_report", got)
+	}
 }

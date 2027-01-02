@@ -222,6 +222,8 @@ func spawnSentryOptions(dsn string) sentry.ClientOptions {
 		// The legacy transport: the telemetry buffer is the default since
 		// sentry-go 0.46, and the hub's flush accounting was built on this one.
 		DisableTelemetryBuffer: true,
+		// A held event must not surface later as a client_report.
+		DisableClientReports: true,
 	}
 }
 

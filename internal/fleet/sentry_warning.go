@@ -60,8 +60,10 @@ func (a *App) captureSentryWarning(fingerprint []string, message string, tags ma
 		SendDefaultPII: false,
 		BeforeSend:     sentrybound.ScrubEvent,
 		// The legacy transport: the telemetry buffer is the default since
-		// sentry-go 0.46.
+		// sentry-go 0.46. No client reports: they would add items the wire
+		// never carried before sentry-go 0.50.
 		DisableTelemetryBuffer: true,
+		DisableClientReports:   true,
 	})
 	if err != nil {
 		return

@@ -62,20 +62,19 @@ func NewSink(t testing.TB) *Sink {
 	return s
 }
 
-// Normalized returns the items the sink received as an indented JSON array of
-// {"item": type, "payload": ...}, sorted so that the order envelopes arrived
-// in does not matter. Values that differ on every run or machine are replaced
-// by placeholders; see normalize.
-func (s *Sink) Normalized(t testing.TB) []byte {
+// item is one envelope item: its type and its decoded payload.
+type item struct {
+	kind    string
+	payload any
+}
+
+// items decodes every item the sink received, in arrival order.
+func (s *Sink) items(t testing.TB) []item {
 	t.Helper()
 	s.mu.Lock()
 	envelopes := append([][]byte(nil), s.envelopes...)
 	s.mu.Unlock()
-	type item struct {
-		key   string
-		value map[string]any
-	}
-	var items []item
+	var out []item
 	for _, envelope := range envelopes {
 		// Line one is the envelope header; then each item is a header line
 		// and its payload line.
@@ -91,14 +90,42 @@ func (s *Sink) Normalized(t testing.TB) []byte {
 			if err := json.Unmarshal(lines[i+1], &payload); err != nil {
 				t.Fatalf("%s payload: %v", head.Type, err)
 			}
-			normalize(payload, "", false)
-			value := map[string]any{"item": head.Type, "payload": payload}
-			key, err := json.Marshal(value)
-			if err != nil {
-				t.Fatal(err)
-			}
-			items = append(items, item{key: string(key), value: value})
+			out = append(out, item{kind: head.Type, payload: payload})
 		}
+	}
+	return out
+}
+
+// ItemTypes returns the type of every item the sink received, sorted.
+func (s *Sink) ItemTypes(t testing.TB) []string {
+	t.Helper()
+	var kinds []string
+	for _, it := range s.items(t) {
+		kinds = append(kinds, it.kind)
+	}
+	sort.Strings(kinds)
+	return kinds
+}
+
+// Normalized returns the items the sink received as an indented JSON array of
+// {"item": type, "payload": ...}, sorted so that the order envelopes arrived
+// in does not matter. Values that differ on every run or machine are replaced
+// by placeholders; see normalize.
+func (s *Sink) Normalized(t testing.TB) []byte {
+	t.Helper()
+	type keyed struct {
+		key   string
+		value map[string]any
+	}
+	var items []keyed
+	for _, it := range s.items(t) {
+		normalize(it.payload, "")
+		value := map[string]any{"item": it.kind, "payload": it.payload}
+		key, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		items = append(items, keyed{key: string(key), value: value})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].key < items[j].key })
 	list := make([]map[string]any, 0, len(items))
@@ -126,14 +153,15 @@ var placeholders = map[string]string{
 	"server_name":     "<server_name>",
 }
 
-// machineKeys hold facts about the machine and its build: their key names are
-// part of the contract, their values are not.
+// machineKeys hold facts about the machine and its build. Their key sets
+// differ by OS (the module list links platform-specific packages), so each
+// value is one placeholder; the key names are not part of the contract.
 var machineKeys = map[string]bool{"device": true, "os": true, "runtime": true, "modules": true}
 
 // normalize rewrites v in place. The SDK version, under "sdk" and in its
 // "packages" list, is a placeholder too: an SDK bump is reported in the pull
 // request rather than shown as a difference in every golden.
-func normalize(v any, parent string, machine bool) {
+func normalize(v any, parent string) {
 	switch x := v.(type) {
 	case map[string]any:
 		for key, child := range x {
@@ -141,23 +169,19 @@ func normalize(v any, parent string, machine bool) {
 				x[key] = placeholder
 				continue
 			}
+			if machineKeys[key] {
+				x[key] = "<machine>"
+				continue
+			}
 			if key == "version" && (parent == "sdk" || parent == "packages") {
 				x[key] = "<sdk-version>"
 				continue
 			}
-			if machine {
-				if _, nested := child.(map[string]any); !nested {
-					if _, list := child.([]any); !list {
-						x[key] = "<value>"
-						continue
-					}
-				}
-			}
-			normalize(child, key, machine || machineKeys[key])
+			normalize(child, key)
 		}
 	case []any:
 		for _, child := range x {
-			normalize(child, parent, machine)
+			normalize(child, parent)
 		}
 	}
 }

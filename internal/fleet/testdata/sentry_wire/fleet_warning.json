@@ -3,20 +3,9 @@
     "item": "event",
     "payload": {
       "contexts": {
-        "device": {
-          "arch": "<value>",
-          "num_cpu": "<value>"
-        },
-        "os": {
-          "name": "<value>"
-        },
-        "runtime": {
-          "go_maxprocs": "<value>",
-          "go_numcgocalls": "<value>",
-          "go_numroutines": "<value>",
-          "name": "<value>",
-          "version": "<value>"
-        },
+        "device": "<machine>",
+        "os": "<machine>",
+        "runtime": "<machine>",
         "trace": {
           "span_id": "<span_id>",
           "trace_id": "<trace_id>"
@@ -30,25 +19,7 @@
       ],
       "level": "warning",
       "message": "RELAY_DROPPED cmd",
-      "modules": {
-        "github.com/creack/pty": "<value>",
-        "github.com/dustin/go-humanize": "<value>",
-        "github.com/getsentry/sentry-go": "<value>",
-        "github.com/google/uuid": "<value>",
-        "github.com/mattn/go-isatty": "<value>",
-        "github.com/mgh3326/handoffkeep": "<value>",
-        "github.com/mgh3326/panewire": "<value>",
-        "github.com/ncruces/go-strftime": "<value>",
-        "github.com/pelletier/go-toml/v2": "<value>",
-        "github.com/remyoudompheng/bigfft": "<value>",
-        "golang.org/x/sys": "<value>",
-        "golang.org/x/text": "<value>",
-        "gopkg.in/yaml.v3": "<value>",
-        "modernc.org/libc": "<value>",
-        "modernc.org/mathutil": "<value>",
-        "modernc.org/memory": "<value>",
-        "modernc.org/sqlite": "<value>"
-      },
+      "modules": "<machine>",
       "platform": "go",
       "release": "panewire@dev",
       "sdk": {
