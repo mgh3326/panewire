@@ -49,3 +49,23 @@ integration was installed in the private HOME. Each name below is a pair,
 | `working-steering-batch` | a batch of two sent into the turn: one cut line, so only the first member's nonce is on screen |
 | `working-steering-first`, `working-steering-second` | the same two rows sent one by one: a line each, every nonce on screen |
 | `ask-open` | an ask dialog open; the composer row is a bare `╰─` |
+
+### Messages steered into a running turn (hk 12408)
+
+Same setup. The stub held a response open, or answered with a tool call, and the
+screen was read while omp listed or took what `agent prompt` typed. Newer
+builds draw the list's footer as `└ ⌥↑ to edit`, older ones as `└ Alt+↑ to
+edit`. omp never folds the list: a long one scrolls its `Steering · N` header
+out of the read and keeps the footer.
+
+| Name | What it shows |
+|---|---|
+| `steer-one-listed`, `steer-one-taken` | one message in the list, then echoed above the composer while the turn goes on |
+| `steer-long-listed`, `steer-long-taken` | a long message: cut to one list line, echoed wrapped |
+| `steer-two-listed`, `steer-two-one-taken` | two messages listed, then the first taken and the second still listed |
+| `steer-multi-listed`, `steer-multi-taken` | a message of several lines: `↵` in the list, its own lines once taken |
+| `steer-forty-listed` | 39 listed, the header scrolled out of the read |
+| `steer-tool-taken` | typed while a tool ran: omp backgrounds the command and echoes the message at once; a job row sits under the working row |
+| `steer-typed-unsent` | a draft in the composer while a tool runs |
+| `steer-todo-working`, `steer-jobs-working` | a running tool's intent in place of `⎋ Working…`, under the TODO panel, with job rows and the job count in the status row |
+| `approval-open` | a tool approval box while the spinner keeps turning and the composer reads empty; herdr says `blocked` |

@@ -1,0 +1,23 @@
+
+                                            ████████████
+                                               ██  ██       ▄▀▀▄ █▀▄▀▄ █▀▀▄
+                                               ██  ██       ▀▄▄▀ █ █ █ █▄▄▀
+                                               ▒▒  ██                  █
+                                                   ██       v19.9.1
+
+                        Tip: `/shake` rips heavy tool results out of context to reclaim tokens
+                              without a full /compact — `/shake images` drops just images
+
+
+ [r12408h7] hold this turn open
+
+
+ ok.
+
+ Steering · 1
+   1. Order from the design session: answer the open question first. ↵ Second line of the order with the detail. ↵ ↵ …
+   └ ⌥↑ to edit
+
+  ⎋ Working…                                                                                            capture session
+ ⢰ 4s > ◒ stub > 🗑 <PATH> ▶────8%─────────────────────────────────╎─────┃───────128K─
+╰─

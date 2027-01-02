@@ -77,12 +77,26 @@ type relayHarnessAdapter struct {
 	// prompt` both read this one field, so the two cannot disagree about how a
 	// pane is reached.
 	paneTransport bool
-	// workingUnprovable marks a harness that cannot prove a directive typed
-	// into a working pane: its proof needs the composer of an idle or done
-	// pane, so a send into a working one stays unproven and the retry-once rule
-	// would type the directive again (hk 3370). The directive policy holds such
-	// a pane while it is working and types when it turns idle or done.
+	// workingUnprovable marks a harness whose working pane holds a row: it is
+	// not typed into blind, because a send that stays unproven would be typed
+	// again by the retry-once rule (hk 3370). A held row waits for idle or
+	// done. steerBlocker is the one exception, for a directive.
 	workingUnprovable bool
+	// steerBlocker names why a directive must not be typed into a working pane
+	// showing visible, "" when it can be typed and proven there (hk 12408); the
+	// composer must be empty besides. nil means a working pane is never typed
+	// into.
+	steerBlocker func(visible string) string
+	// dialogOpen reports a dialog drawn beside a bare composer, which a return
+	// would answer.
+	dialogOpen func(visible string) bool
+	// returnAbortsTurn marks a harness that ends the running turn on a return
+	// into an empty composer. A composer read as holding the text may be a late
+	// drawing of one already empty, so no return is pressed while a turn runs.
+	returnAbortsTurn bool
+	// splitList cuts a list of queued messages out of the transcript. A listed
+	// message counts by the nonce at the head of its line only.
+	splitList func(transcript string) (rest string, items []string)
 	// observe: a read that shows no proof yet is re-read for the observation
 	// window before the inject is called unconfirmed, because the echo renders
 	// late on a busy pane. Observation never types or presses anything.
@@ -111,9 +125,11 @@ func relayQueuedClaudeCodex(screen string) bool {
 // omp has a captured composer (hk 5413, testdata/relay_omp): a one-row composer
 // at the foot of the screen, and a submitted prompt echoed in the transcript
 // above it. Its proof is that echo; a pending paste sits in the composer and is
-// never proof. omp is workingUnprovable: a directive is held while its pane is
-// working, because a message typed then waits in omp's queue, which draws each
-// message as one cut line (testdata/relay_omp, 19.9.1-working-steering-*).
+// never proof. omp is workingUnprovable, with the steering exception: a
+// directive is typed into a working pane whose screen shows a running turn, an
+// empty composer and no dialog, and is proven by the nonce heading its line of
+// omp's Steering list or by its echo once omp took it (hk 12408,
+// relay_omp_steer.go).
 //
 // cmd is also the one pane-level harness: herdr answers agent get and agent
 // read for it but refuses agent prompt and agent send-keys with
@@ -127,7 +143,7 @@ var relayHarnessAdapters = map[string]relayHarnessAdapter{
 	"codex":  {queued: relayQueuedClaudeCodex, proof: relayProofTranscriptEcho, observe: true},
 	"devin":  {composerEdge: isDevinDividerLine, composerGlyph: "❭", queued: devinQueued, proof: relayProofTranscriptEcho, maxAttempts: relayDevinMaxInjectAttempts},
 	"grok":   {proof: relayProofEchoAndWorking, observe: true},
-	"omp":    {composerRow: relayOmpComposerRow, composerGlyph: ompComposerGlyph, composerHint: ompComposerHint, composerCounterHint: ompAgentsHintRE, drawsLate: true, turnRunning: relayOmpTurnRunning, heldWhileBlocked: true, proof: relayProofTranscriptEcho, observe: true, workingUnprovable: true},
+	"omp":    {composerRow: relayOmpComposerRow, composerGlyph: ompComposerGlyph, composerHint: ompComposerHint, composerCounterHint: ompAgentsHintRE, drawsLate: true, turnRunning: relayOmpTurnRunning, heldWhileBlocked: true, proof: relayProofTranscriptEcho, observe: true, workingUnprovable: true, steerBlocker: relayOmpSteerBlocker, dialogOpen: relayOmpDialogOpen, returnAbortsTurn: true, splitList: relayOmpSplitList},
 	"cmd":    {composerEdge: isClaudeDividerLine, composerGlyph: "❯", proof: relayProofEchoAndWorking, observe: true, paneTransport: true, workingUnprovable: true},
 }
 
@@ -240,16 +256,17 @@ func (adapter relayHarnessAdapter) injectAttempts() int {
 	return relayMaxInjectAttempts
 }
 
-// relayHarnessWorkingUnprovable reports whether a directive for harness is held
-// while its pane is working (hk 3370).
+// relayHarnessWorkingUnprovable reports whether a row for harness is held while
+// its pane is working (hk 3370). A directive for a harness that can be steered
+// (relayHarnessSteers) is the exception.
 func relayHarnessWorkingUnprovable(harness string) bool {
 	adapter, ok := relayAdapterFor(harness)
 	return ok && adapter.workingUnprovable
 }
 
 // relayPaneWorkingUnprovable reports whether a pane in status, occupied by
-// harness, must not be typed into: it is working and its harness cannot prove
-// text typed into a working pane (hk 3370, hk 3384).
+// harness, must not be typed into blind: it is working and its harness cannot
+// prove text typed into just any working pane (hk 3370, hk 3384).
 func relayPaneWorkingUnprovable(status, harness string) bool {
 	return status == "working" && relayHarnessWorkingUnprovable(harness)
 }

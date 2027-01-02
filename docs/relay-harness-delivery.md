@@ -23,17 +23,18 @@ command named (hk 4810).
 
 A worker directive is typed into the pane at once on every harness. It never
 waits for a turn boundary, and a `working` pane is not a reason to refuse or
-defer it, except for a harness whose adapter sets `workingUnprovable` (today
-only cmd, see the adapter table). A `blocked` pane is an exception too: it is waiting on a prompt (a codex
+defer it, except for a harness whose adapter sets `workingUnprovable` (cmd,
+and omp unless its screen allows the send; see the adapter table). A `blocked` pane is an exception too: it is waiting on a prompt (a codex
 approval) that the text could answer, so the R27 hold still applies and the
 directive waits until the pane is released, which is when it turns idle, done
 or working again (the held directive's wait also ends on `working`, and only the
 directive is typed then, except on a `workingUnprovable` harness, whose wait
-ends on idle or done only; a row on the idle policy keeps waiting). A directive
+ends on idle or done only, save a blocked omp pane's, which also ends on
+`working`; a row on the idle policy keeps waiting). A directive
 is also never filed as inbox or kept for a digest by a lane policy, and it never
 shares a send with an ordinary held row. A worker directive is a `lane.event` of type `findings`, `decision`
 (an ESC answer) or `order` sent to a lane whose route names a parent, the
-design lane it reports to. The hub gives it `deliver: directive` (typed at once, held while `blocked`, and for a `workingUnprovable` harness while `working`)
+design lane it reports to. The hub gives it `deliver: directive` (typed at once, held while `blocked`, and for a `workingUnprovable` harness while `working`, with omp's exception below)
 unless the event or the route already names a policy. An explicit `deliver: now`
 still skips the hold entirely. A lane with no parent (the desk) and every
 other type keep their delivery policy, and so still wait for an idle pane
@@ -52,6 +53,16 @@ not refused, no transition is required, and the prompt is judged on its
 submission evidence alone (delivery record `uptake_result`
 `submission_only_working`). Without the flag nothing changes.
 
+A `--directive` to an omp pane that herdr reports `working` or `blocked` is
+typed only if it meets the relay's rule for omp (below). Otherwise it exits 6,
+`target_not_ready: <why>: ...`, and nothing is sent, so the same command may be
+run again. A working pane's send has no nonce: its proof is the first 24 runes
+of the text heading one more line of the `Steering` list than before the send
+(`steering_list`), or a new echo in the transcript with that list cut away
+(`marker_echo`, `marker_echo_tail`). A send that is not proven is
+`submission evidence unproven`, and the same command does not type it again. No
+return is pressed, as for the relay.
+
 ## Adapter table
 
 One entry per harness lives in `relayHarnessAdapters`
@@ -64,14 +75,15 @@ report, has no adapter and no delivery proof.
 | codex | same as claude; the working case is `queued_banner` ("Messages to be submitted after next tool call") | observed 8 s |
 | devin | nonce in the transcript, or devin's own queue banner (`nonce_echo`, `devin_queue_banner`) | no |
 | grok | nonce on screen and herdr reports idle/done before the send and `working` after it (`nonce_echo+status_working`) | observed 8 s |
-| omp | nonce echo above its one-row composer, which must be empty after the send (`nonce_echo`); `workingUnprovable`: a directive waits for idle or done. Captures in `testdata/relay_omp` (hk 5413) | observed 8 s |
+| omp | nonce echo above its one-row composer, which must be empty after the send (`nonce_echo`), or in a working pane the nonce heading a `Steering` list line (`steering_list`); `workingUnprovable`: a row waits for idle or done, except a directive whose working pane shows a screen it can be proven on (below). Captures in `testdata/relay_omp` (hk 5413) | observed 8 s |
 | cmd | same as grok, typed through `pane send-text` plus `pane send-keys return`; the composer is found with claude's rule (below); `workingUnprovable`: a directive waits for idle or done; nothing is typed into it while working, and a held row waits for idle while the job is live, unless its pane is proven stuck at working (below); one row per inject | observed 8 s |
 | anything else | none | n/a |
 
-`workingUnprovable` marks a harness that cannot prove a directive typed into a
-working pane. cmd sets it: its proof needs the composer of an idle or done pane,
+`workingUnprovable` marks a harness whose working pane is not typed into blind.
+cmd and omp set it. cmd's proof needs the composer of an idle or done pane,
 so a send into a working one stays unproven and the retry-once rule would type
-the directive a second time (hk 3370). For such a harness the directive policy
+the directive a second time (hk 3370). omp has one exception, for a directive
+(below); the rest of this section holds for its other rows. For such a harness the directive policy
 holds while the pane is `working` as well as `blocked`, through the same R27
 hold, and types when the pane turns idle or done. The wait ends on idle or done
 only. A pane that is still working is never typed into, whatever the row's
@@ -204,8 +216,49 @@ transcript. Presend refuses to type into any composer that is not empty
 (`presend:composer_pending`, `presend:composer_unlocated`). After a send, only
 an unproven verdict with an empty composer (`unproven:composer_empty`) is
 retried once; any other unproven omp verdict may already hold the message, and
-is not retyped. A directive is held while the omp pane is working: a message
-typed then waits in omp's queue, which draws it as one cut line.
+is not retyped.
+
+**A directive into a running omp turn** (hk 12408). It is typed into a pane
+herdr reports `working` only when the visible read before the send shows all of:
+
+- a located and empty composer;
+- a running turn: the spinner and elapsed time in the status row above it;
+- no open dialog. An ask dialog draws `❓` in place of the spinner. An approval
+  box keeps the spinner and an empty composer, so the row right above the
+  status row, past omp's background-job rows, must be the working row
+  (`⎋ Working…`, or the running tool's intent).
+
+If any of these is missing or the screen cannot be read, nothing is typed and no
+return is pressed. The row stays held for the next wake or re-check, with no
+attempt used and no uncertain verdict (`presend:working_hold:<why>`, which never
+leaves the node). So a row refused for a passing state, such as a draft, waits
+until the pane turns idle or done or its `max_wait` runs out. The same holds
+for a screen of another omp version that does not draw these rows: omp 18.14.2
+has no capture of the list.
+
+Each row is typed on its own, and the screen is checked again before the next.
+Its proof is its own nonce, at the head of a numbered line of the `Steering`
+list (`steering_list`), where omp cuts each message to one line, or echoed in
+the transcript above the composer once omp has taken it (`nonce_echo`). Every
+re-read looks in both places, and a nonce seen once stays proven. A nonce
+elsewhere in a list line, or in the composer, is not proof. A send that is not
+proven is `delivery_uncertain_check_pane` or `unproven` and is not typed again,
+an empty composer included.
+
+No return is pressed into a running omp turn. omp 19.9.1 aborts the turn on a
+return into an empty composer while a message is queued, and for a moment after
+a send it still draws the text it has already taken. So after a send into a
+working pane, and on any omp screen that shows a running turn whatever herdr
+says of the pane, the relay only watches: a text that stays in the composer is
+`unproven:composer_pending`.
+
+omp 19.9.1 reads a steered message in the same turn: after the response in
+progress or, while a tool runs, at once, moving the tool's command to the
+background (`interruptMode: immediate`, its default). The command is not killed.
+
+Only the directive policy does this. A row on the idle or `max_wait=N` policy
+waits as on cmd. A directive held while the pane is `blocked` is released when
+it turns `working`, and then meets the same rule.
 
 Three omp 19.9.1 behaviours have their own rules (hk 12359):
 
@@ -704,6 +757,10 @@ drops for a gone pane, an ended job and the ceiling, the unchanged claude pane,
 and the idle re-delivery of a `working_wait_expired` row; `prompt_cmd_t3330_test.go` covers the direct prompt's pane
 transport; `relay_cmd_wrapped_return_t3419_test.go` pins the return gate on a
 wrapped composer, a draft or second nonce beside it, and a late-drawn text.
+`relay_omp_steer_t12408_test.go` and `prompt_omp_steer_t12408_test.go` pin the
+directive into a running omp turn, on captured screens: its two proofs, every
+screen it is held or refused on, and the unproven sends that are never typed
+again.
 `relay_unconfirmed_quiet_t3431_test.go` pins the quiet escalation for an ended
 job or task, the fail-open reads, the 30-minute window, the notices that are
 never stored and concurrent drops; `delivery_incident_t6821_test.go` pins the

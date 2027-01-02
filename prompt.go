@@ -24,7 +24,9 @@ type PromptRequest struct {
 	StorePromptBody              bool
 	// Directive marks a message a session sends a job's worker because the
 	// worker needs it (findings, an ESC answer, an order). A working target is
-	// then neither refused nor waited for; see uptakeFor.
+	// then neither refused nor waited for; see uptakeFor. A working omp target
+	// still has to show a screen the message can be typed into and proven on
+	// (promptSteerRefusal).
 	Directive bool
 }
 
@@ -203,6 +205,19 @@ func Prompt(ctx context.Context, store *Store, client *HerdrClient, req PromptRe
 	} else if shown {
 		return recordFailureForRequestWithPane(ctx, store, id, req, promptHash, body, req.StorePromptBody, sendPane, pre.Revision, digest(pre.Text), "passed", &codedError{ExitDeliveryFailure, errors.New("target_not_ready: agy_quota_dialog: the pane waits at agy's plan-limit dialog and nothing was sent; close the dialog with Esc, then send again")})
 	}
+	// hk 12408: nor is a directive typed into an omp pane in a turn unless its
+	// screen meets the relay's rule.
+	classify := classifyPromptSubmission
+	if req.Directive && relayHarnessSteers(sendPane.Harness) && (sendPane.Status == "working" || sendPane.Status == "blocked") {
+		why, err := promptSteerRefusal(ctx, client, sendPane, pre.Text)
+		if err != nil {
+			return recordFailureForRequestWithPane(ctx, store, id, req, promptHash, body, req.StorePromptBody, sendPane, pre.Revision, digest(pre.Text), "ambiguous", err)
+		}
+		if why != "" {
+			return recordFailureForRequestWithPane(ctx, store, id, req, promptHash, body, req.StorePromptBody, sendPane, pre.Revision, digest(pre.Text), "passed", &codedError{ExitDeliveryFailure, fmt.Errorf("target_not_ready: %s: the omp pane cannot take a directive now and nothing was sent; send again when its turn runs with an empty composer and no dialog, or when it is idle", why)})
+		}
+		classify = classifySteeredPrompt
+	}
 	d := Delivery{DeliveryID: id, Sender: req.Sender, TargetInput: req.Target, ResolvedPaneID: pane.PaneID, ResolvedWorkspaceID: pane.WorkspaceID,
 		SourcePath: req.Path, PromptSHA256: promptHash, BodyStored: req.StorePromptBody, RequestedAtMS: time.Now().UnixMilli(),
 		PreflightRevision: pre.Revision, SendRevision: sendPane.Revision, PreflightReadSHA256: digest(pre.Text), PreflightResult: "passed",
@@ -247,7 +262,7 @@ func Prompt(ctx context.Context, store *Store, client *HerdrClient, req PromptRe
 		return finishPrompt(ctx, store, d, &codedError{code, fmt.Errorf("herdr prompt rejected: %w", err)})
 	}
 
-	post, submission, postErr := pollSubmission(ctx, client, pane, body, pre)
+	post, submission, postErr := pollSubmission(ctx, client, pane, body, pre, classify)
 	if postErr != nil {
 		d.SubmissionResult = "unproven"
 		code := ExitDeliveryFailure
@@ -680,7 +695,7 @@ const promptReturnRecheck = 500 * time.Millisecond
 // since then (see promptFreshEcho). Residue of this call's own text gets one
 // return keypress, and only when the composer holds nothing but that text
 // (#646, the #626 part B rule).
-func pollSubmission(ctx context.Context, c *HerdrClient, p paneIdentity, body string, pre readEvidence) (readEvidence, string, error) {
+func pollSubmission(ctx context.Context, c *HerdrClient, p paneIdentity, body string, pre readEvidence, classify func(harness, pre, screen, body string) (string, string)) (readEvidence, string, error) {
 	var last readEvidence
 	lastResult := "unproven"
 	first, second := "recent_unwrapped", "visible"
@@ -702,7 +717,7 @@ func pollSubmission(ctx context.Context, c *HerdrClient, p paneIdentity, body st
 			}
 			return last, "unproven", err
 		}
-		result, rule := classifyPromptSubmission(p.Harness, pre.Text, post.Text, body)
+		result, rule := classify(p.Harness, pre.Text, post.Text, body)
 		if result == "marker_observed" && source != pre.Source {
 			// The two reads cover different windows, so a marker that is
 			// only above the preflight window would read as new.
@@ -1018,11 +1033,15 @@ func promptTranscript(harness, screen string) string {
 // spinner line that has since changed. Whitespace is ignored because claude
 // indents and hard-wraps the lines it echoes.
 func promptFreshEcho(harness, pre, transcript, marker string) bool {
+	return freshEcho(promptTranscript(harness, pre), transcript, marker)
+}
+
+// freshEcho is promptFreshEcho over the two transcripts.
+func freshEcho(before, transcript, marker string) bool {
 	m := compactWhitespace(marker)
 	if m == "" {
 		return false
 	}
-	before := promptTranscript(harness, pre)
 	after := compactWhitespace(transcript)
 	if strings.Count(after, m) > strings.Count(compactWhitespace(before), m) {
 		return true

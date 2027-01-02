@@ -979,14 +979,17 @@ type relayInjectResult struct {
 	// outcome to the whole group (fixture stubs and the
 	// no-submission-evidence carve-out).
 	Proven []string
+	// Steered says the text was typed into a working pane under the screen rule
+	// (hk 12408): an unproven send of it is never typed again.
+	Steered bool
 }
 
 // defaultHubRelayInjectVerdict injects text into pane. members are the texts
 // of the held items batched into text (nil for a direct inject); the devin
 // path checks each one before typing.
 func defaultHubRelayInjectVerdict(ctx context.Context, pane, text string, members []string) relayInjectResult {
-	harness := relayInjectHarness(ctx, pane)
-	result := relayInjectForHarness(ctx, pane, harness, text, members)
+	harness, status := relayInjectAgent(ctx, pane)
+	result := relayInjectForHarness(withRelaySteer(ctx, harness, status), pane, harness, text, members)
 	if result.Outcome == relayInjectMaybeInPane {
 		return result
 	}
@@ -1018,6 +1021,17 @@ func relayInjectForHarnessGuarded(ctx context.Context, pane, harness, text strin
 	// proven by the postsend nonce; what presend still checks is only the
 	// composer, where a pending paste would be mangled by a second one.
 	presend := relayReadPane(ctx, pane, harness)
+	// hk 12408: a directive is typed into a working pane only when this read
+	// shows it can be proven there. Otherwise nothing is typed and the row
+	// stays held, ahead of every verdict below, all of which end it.
+	steering := false
+	if status, marked := relaySteerFrom(ctx); marked {
+		if why := relaySteerRefusal(harness, status, presend); why != "" {
+			return relayInjectResult{Outcome: relayInjectMaybeInPane, Harness: harness, Evidence: relaySteerHoldEvidence + why}
+		}
+		steering = true
+	}
+	defer func() { final.Steered = steering }()
 	if !presend.visibleOK {
 		// The composer is located only in the visible read, so without it
 		// the one presend check cannot run -- and typing blind is exactly
@@ -1257,11 +1271,19 @@ func relaySendReturn(ctx context.Context, pane, harness string) error {
 }
 
 func relayInjectHarness(ctx context.Context, pane string) string {
+	harness, _ := relayInjectAgent(ctx, pane)
+	return harness
+}
+
+// relayInjectAgent reads the harness and the status of the agent in pane, both
+// "" when herdr cannot say.
+func relayInjectAgent(ctx context.Context, pane string) (harness, status string) {
 	out, err := herdrCommandOutput(ctx, pane, "agent", "get", pane)
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	return parseRelayAgentHarness(out)
+	status, _ = parseRelayAgentStatus(out)
+	return parseRelayAgentHarness(out), status
 }
 
 // parseRelayAgentHarness names the harness a herdr agent get reply reports:
@@ -1375,6 +1397,14 @@ func relayComposer(harness, screen string) (string, bool) {
 // Anything else, including a composer that cannot be located, withholds the
 // return. The rule names are the evidence recorded with the outcome.
 func relayComposerReturnSafe(harness, screen, text, before string) (bool, string) {
+	// hk 12408: beside an open dialog a return answers the dialog, and into a
+	// running omp turn it can end the turn.
+	if relayHarnessDialogOpen(harness, screen) {
+		return false, "dialog_open"
+	}
+	if relayReturnAbortsTurn(harness, screen) {
+		return false, "turn_running"
+	}
 	content, ok := relayComposer(harness, screen)
 	if !ok {
 		return false, "composer_unlocated"
@@ -1763,23 +1793,34 @@ func relayNonceUnion(dst, src []string) []string {
 // relayTranscriptNonces collects the nonces proven by transcript echo: the
 // read with the live composer region cut away, because recent-unwrapped can
 // carry the composer rows and a pending paste is not an echo (#683 S3).
-// Both sources are searched and the proven sets unioned.
-func relayTranscriptNonces(harness string, reads relayPaneReads, nonces []string) (string, []string) {
-	var proven []string
-	source := ""
-	if p := relayNonceProvenIn(promptTranscript(harness, reads.visible), nonces); len(p) > 0 {
-		proven = relayNonceUnion(proven, p)
-		source = "visible"
-	}
-	if p := relayNonceProvenIn(promptTranscript(harness, reads.unwrapped), nonces); len(p) > 0 {
-		proven = relayNonceUnion(proven, p)
+// Both sources are searched and the proven sets unioned. A harness that lists
+// queued messages (omp) proves a listed one by the nonce heading its line, and
+// rule says steering_list when nothing but such a line proved any.
+func relayTranscriptNonces(harness string, reads relayPaneReads, nonces []string) (source, rule string, proven []string) {
+	adapter, _ := relayAdapterFor(harness)
+	rule = "steering_list"
+	for _, read := range []struct{ name, screen string }{{"visible", reads.visible}, {"recent-unwrapped", reads.unwrapped}} {
+		echo := promptTranscript(harness, read.screen)
+		var items []string
+		if adapter.splitList != nil {
+			echo, items = adapter.splitList(echo)
+		}
+		echoed := relayNonceProvenIn(echo, nonces)
+		if len(echoed) > 0 {
+			rule = "nonce_echo"
+		}
+		seen := relayNonceUnion(echoed, relayListedNonces(items, nonces))
+		if len(seen) == 0 {
+			continue
+		}
+		proven = relayNonceUnion(proven, seen)
 		if source == "" {
-			source = "recent-unwrapped"
+			source = read.name
 		} else {
-			source += "+recent-unwrapped"
+			source += "+" + read.name
 		}
 	}
-	return source, proven
+	return source, rule, proven
 }
 
 // relayClassifyReads folds the two read sources into one submission
@@ -1818,7 +1859,7 @@ func relayClassifyReads(harness string, reads relayPaneReads, text string, postS
 	} else if pasteChipRE.MatchString(reads.visible) {
 		return "composer_residue", "paste_chip", nil
 	}
-	source, proven := relayTranscriptNonces(harness, reads, nonces)
+	source, echoRule, proven := relayTranscriptNonces(harness, reads, nonces)
 	adapter, known := relayAdapterFor(harness)
 	if !known || adapter.proof == relayProofNone {
 		// hk 3276: no adapter, no proof. What the pane shows of an unknown
@@ -1848,7 +1889,7 @@ func relayClassifyReads(harness string, reads relayPaneReads, text string, postS
 		return "queued", "queued_banner", proven
 	}
 	if len(proven) > 0 {
-		return "marker_observed", source + ":nonce_echo", proven
+		return "marker_observed", source + ":" + echoRule, proven
 	}
 	return "unproven", "none", nil
 }
@@ -1957,6 +1998,8 @@ func relayVerifyOutcome(ctx context.Context, pane, harness, text, before, prefix
 		return result != "queued" && (result != "marker_observed" || len(proven) < len(relayNoncesIn(text)))
 	}
 	result, rule, proven := classify(reads)
+	// hk 12408: a send into a working pane earns no return, only a wait.
+	_, steered := relaySteerFrom(ctx)
 	// hk 12359: a send just made may not be drawn yet. Wait for it before the
 	// composer earns or is refused a return.
 	seenInComposer := false
@@ -1965,7 +2008,7 @@ func relayVerifyOutcome(ctx context.Context, pane, harness, text, before, prefix
 		seenInComposer = true
 		drawDeadline = time.Now().Add(relayLateDrawWindow)
 		reads = relayAwaitDraw(ctx, pane, harness, drawDeadline, reads, func(next relayPaneReads) bool {
-			return unsettled(next) && relaySendStillDrawing(harness, next, text)
+			return unsettled(next) && (steered || relaySendStillDrawing(harness, next, text))
 		})
 		result, rule, proven = classify(reads)
 	}
@@ -1979,6 +2022,10 @@ func relayVerifyOutcome(ctx context.Context, pane, harness, text, before, prefix
 		// withheld return is may-be-in-pane, never a re-inject.
 		if accountPromptShown(harness, reads.visible) {
 			return maybe("return_withheld:account_prompt")
+		}
+		// hk 12408: unproven, so the observation window still watches for it.
+		if steered || relayReturnAbortsTurn(harness, reads.visible) {
+			return relayUnproven(harness, reads, prefix)
 		}
 		if safe, why := relayComposerReturnSafe(harness, reads.visible, text, before); !safe {
 			return maybe("return_withheld:" + why)

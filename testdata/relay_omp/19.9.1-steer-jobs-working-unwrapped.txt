@@ -1,0 +1,49 @@
+
+                                            ████████████
+                                               ██  ██       ▄▀▀▄ █▀▄▀▄ █▀▀▄
+                                               ██  ██       ▀▄▄▀ █ █ █ █▄▄▀
+                                               ▒▒  ██                  █
+                                                   ██       v19.9.1
+
+                       Tip: Turn on `/advisor` to attach a second model that reviews every turn
+                                              and quietly injects advice
+
+
+
+ [r12408h4] use the todo tool
+
+
+ ok.
+
+╭─── ☑ Todo 3 tasks ──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ├─ ☐ read the findings                                                                                              │
+│ ├─ ☐ fix the first finding                                                                                          │
+│ └─ ☐ post the dispositions                                                                                          │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ ok.
+
+╭─── Watching the CI run until every check has finished ──────────────────────────────────────────────────────────────╮
+│ sleep 60  ▶                                                                                                         │
+│ print("ci-done")                                                                                                    │
+├─── Output ──────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+╰─── ⚙ sleep-1 · ⏳ 5m ───────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+ [r12408t1] (같은 내용이 두 번 보이면 재실행 금지) [event] demo-lane :: [mergewake] OUT-OF-SCOPE example/project#4
+ head 0123456789ab | 1 finding | see the review thread
+
+
+ ok.
+
+ TODO
+  ├─ Implement · 0/3
+  │  ├─ ☐ read the findings
+  │  ├─ ☐ fix the first finding
+  │  └─ ☐ post the dispositions
+  └─────
+
+  ⎋ Watching the CI run until every check has finished                                                  capture session
+  └─ ⟳ Watching the CI run until every check has finished                                                        12.0s
+ ⠙ 20s > ◒ stub > 🗑 <PATH> ▶────8%────────────────────────────╎────┃──────128K─◀ ⚙ 1
+╰─

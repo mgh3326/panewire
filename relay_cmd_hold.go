@@ -7,8 +7,9 @@ package panewire
 // release used to drop such a row as working_wait_expired once max_wait ran
 // out, and a cmd worker that works for an hour never got its findings. The row
 // now stays held and the existing wake types it when the pane turns idle or
-// done. It is dropped when the pane is gone or reassigned (the lease gate),
-// when the job has ended without completing, or when the relay.cmd_hold_max
+// done (an omp directive also when a re-check finds a screen it can be typed
+// into, hk 12408, relay_omp_steer.go). It is dropped when the pane is gone or
+// reassigned (the lease gate), when the job has ended without completing, or when the relay.cmd_hold_max
 // ceiling passes. hk 9402: a completed job (job.completed, a worker's READY or
 // done) keeps its held rows until the pane is gone, the ceiling passes, or the
 // row is delivered; every other end kind (job.lost, job.revoked, a standalone

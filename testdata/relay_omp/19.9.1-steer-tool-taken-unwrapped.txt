@@ -1,0 +1,33 @@
+
+                                            ████████████
+                                               ██  ██       ▄▀▀▄ █▀▄▀▄ █▀▀▄
+                                               ██  ██       ▀▄▄▀ █ █ █ █▄▄▀
+                                               ▒▒  ██                  █
+                                                   ██       v19.9.1
+
+                        Tip: Type `#` anywhere in your prompt for quick actions — copy the line
+                                      or the whole prompt, undo, jump the cursor
+
+
+ [r12408h1] hold this turn open
+
+
+ ok.
+
+╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ sleep 20  ▶                                                                                                         │
+│ print("tool-one-finished")                                                                                          │
+├─── Output ──────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+╰─── ⚙ sleep-1 · ⏳ 5m ───────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+ [r12408s1] (같은 내용이 두 번 보이면 재실행 금지) [event] demo-lane :: [mergewake] OUT-OF-SCOPE example/project#4
+ head 0123456789ab | 1 finding | see the review thread
+
+
+ ok.
+
+  ⎋ Working…                                                                                            capture session
+  └─ ⟳ sleep 20; echo tool-one-finished                                                                           5.4s
+ ⠇ 12s > ◒ stub > 🗑 <PATH> ▶────8%────────────────────────────╎────┃──────128K─◀ ⚙ 1
+╰─

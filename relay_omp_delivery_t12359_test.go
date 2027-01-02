@@ -463,27 +463,51 @@ func TestOmpEchoSeenOnceStaysProven_12359(t *testing.T) {
 // typed into it.
 func TestOmpSplitRowsPassTheReleaseGate_12359(t *testing.T) {
 	singles := []string{"working-steering-first", "working-steering-second"}
+	// hk 12408: a pane that turned working takes the second row when its screen
+	// allows it, and holds it when the screen does not.
 	for name, test := range map[string]struct {
 		hook, kind string
 	}{
-		"replaced":   {`echo t2 > "$d/terminal"`, "relay.dropped"},
-		"unreadable": {`: > "$d/getfail"`, "relay.held"},
-		"working":    {`echo working > "$d/status"`, ""},
+		"replaced":               {`echo t2 > "$d/terminal"`, "relay.dropped"},
+		"unreadable":             {`: > "$d/getfail"`, "relay.held"},
+		"working":                {`echo working > "$d/status"`, "relay.delivered"},
+		"working behind a draft": {`echo working > "$d/status"; cp "$d/draft" "$d/single1.visible"`, "relay.held"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			typed, kinds, reasons := t12359Batch(t, "working-empty", "working-steering-batch", singles, t12359Opts{onSingle: test.hook})
-			if len(typed) != 1 || !strings.Contains(typed[0], "progress a") {
-				t.Fatalf("typed = %q, want only the first row", typed)
+			rig, held, dir := t12359Rig(t, "working-empty", "working-steering-batch", singles, t12359Opts{onSingle: test.hook})
+			// The screen after the first row with a draft in the composer.
+			first, _ := omp1991(t, singles[0])
+			first = strings.Replace(first, "[r12359b1]", relayNonce(held[0]), 1)
+			if err := os.WriteFile(filepath.Join(dir, "draft"), []byte(strings.Replace(first, "\n╰─", "\n╰─ half a line", 1)), 0o600); err != nil {
+				t.Fatal(err)
 			}
-			if t3276Count(kinds, "relay.delivered") != 1 || len(reasons) != 0 {
-				t.Fatalf("kinds=%v unconfirmed=%v, want the first row delivered", kinds, reasons)
+			rig.node.relayBusyManager().deliver(t.Context(), held, false)
+			kinds, reasons := t12359Events(rig)
+			typed := t12359Lines(t, filepath.Join(dir, "typed"))
+			rows := 1
+			if test.kind == "relay.delivered" {
+				rows = 2
+			}
+			if len(typed) != rows || !strings.Contains(typed[0], "progress a") {
+				t.Fatalf("typed = %q, want %d rows, first row first", typed, rows)
+			}
+			if t3276Count(kinds, "relay.delivered") != rows || len(reasons) != 0 {
+				t.Fatalf("kinds=%v unconfirmed=%v, want %d delivered", kinds, reasons, rows)
 			}
 			dropped := 0
 			if test.kind == "relay.dropped" {
 				dropped = 1
 			}
-			if t3276Count(kinds, "relay.dropped") != dropped || (test.kind != "" && t3276Count(kinds, test.kind) != 1) {
+			if t3276Count(kinds, "relay.dropped") != dropped || (test.kind == "relay.held" && t3276Count(kinds, test.kind) != 1) {
 				t.Fatalf("kinds = %v, want %q for the second row", kinds, test.kind)
+			}
+			if name != "working behind a draft" {
+				return
+			}
+			// Held with nothing typed and no attempt used.
+			row, stored, err := rig.node.relayHeldByKey(t.Context(), held[1].Lane, held[1].EventID)
+			if err != nil || !stored || row.Attempts != 0 {
+				t.Fatalf("second row stored=%v attempts=%d err=%v, want it held with no attempt used", stored, row.Attempts, err)
 			}
 		})
 	}
