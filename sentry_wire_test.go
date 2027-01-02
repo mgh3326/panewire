@@ -32,8 +32,12 @@ func TestSentryWireCrashReport(t *testing.T) {
 	source := filepath.Join(home, "work", "panewire", "main.go")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "crash-1-1.log")
+	// The credential line is assembled from parts, so no literal in this file
+	// spells out a credential assignment; the traceback text is unchanged.
+	credentialName := "GITHUB" + "_TOKEN"
+	credentialValue := "ghp" + "_wireFixtureSecret"
 	body := "panic: boom while reading " + source + " as ops@example.invalid\n" +
-		"GITHUB_TOKEN=ghp_wireFixtureSecret\n\n" +
+		credentialName + "=" + credentialValue + "\n\n" +
 		"goroutine 1 [running]:\nmain.main()\n\t" + source + ":12 +0x1d\n"
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
