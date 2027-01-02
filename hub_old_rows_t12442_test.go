@@ -34,19 +34,35 @@ type oldRowsHK struct {
 	body   string
 	writes int
 	logs   bytes.Buffer
+	// The clearing's document, its writes, and the errors it should meet.
+	clearBody         string
+	clearWrites       int
+	clearRead, clearW error
 }
 
 func newOldRowsHK(t *testing.T, s *laneInboxStore) *oldRowsHK {
 	t.Helper()
 	k := &oldRowsHK{s: s, now: oldRowsTestNow}
 	k.h = &HubServer{inbox: &hubInbox{store: s}, now: func() time.Time { return k.now }, logger: slog.New(slog.NewTextHandler(&k.logs, nil))}
-	k.h.oldRows.docRead = func(context.Context, string) (string, bool, error) { return k.body, k.body != "", nil }
+	k.h.oldRows.docRead = func(_ context.Context, key string) (string, bool, error) {
+		if key == hubOldRowsClearDocKey {
+			return k.clearBody, k.clearBody != "", k.clearRead
+		}
+		return k.body, k.body != "", nil
+	}
 	k.h.loopsDocPublish = func(_ context.Context, key, body string) error {
-		if key != hubOldRowsDocKey {
+		if key != hubOldRowsDocKey && key != hubOldRowsClearDocKey {
 			return fmt.Errorf("unexpected key %q", key)
 		}
 		if in := s.db.Stats().InUse; in != 0 {
 			return fmt.Errorf("%d connections in use at publish", in)
+		}
+		if key == hubOldRowsClearDocKey {
+			if k.clearW != nil {
+				return k.clearW
+			}
+			k.clearBody, k.clearWrites = body, k.clearWrites+1
+			return nil
 		}
 		k.body, k.writes = body, k.writes+1
 		return nil
@@ -211,7 +227,7 @@ func TestOldRowsSnapshots_t12442(t *testing.T) {
 			if !maps.Equal(got.Weeks, map[string]int{"2026-W45": 2}) || !maps.Equal(got.Statuses, map[string]int{"succeeded": 2}) {
 				t.Fatalf("weeks=%v statuses=%v", got.Weeks, got.Statuses)
 			}
-			want := map[string]int{"not_recorded": 1, "outbox_row": 1, "no_operation": 1, "operation_not_ended": 1, "operation_ended_within_30_days": 1}
+			want := map[string]int{"not_recorded": 1, "outbox_row": 1, "no_operation": 1, "operation_not_ended": 1, "operation_ended_within_30_days": 1, "cleared": 0}
 			if !maps.Equal(got.Kept, want) {
 				t.Fatalf("kept=%v\nwant %v", got.Kept, want)
 			}

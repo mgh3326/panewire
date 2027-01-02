@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/mgh3326/panewire/internal/durable"
-	"github.com/mgh3326/panewire/internal/fleet"
 )
 
 // quotaPredecessorRevoked is the reason a quota-stop successor is withdrawn
@@ -393,7 +392,7 @@ func (h *HubServer) closeWorkingQuotaSuccessor(ctx context.Context, app hubLostJ
 		warn("job_close_unconfirmed", "failure", result.Failure, "refusal", result.Refusal)
 		return "", false
 	}
-	if spawn, err := fleet.ValidateSubmission(successor.Request); err != nil || spawn.Role != reviewerRole {
+	if spawn, err := storedSpawn(successor.Request); err != nil || spawn.Role != reviewerRole {
 		if receipt { // an earlier pass's close says nothing again.
 			withdrawn()
 		}

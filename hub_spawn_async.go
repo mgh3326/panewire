@@ -1,7 +1,6 @@
 package panewire
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -177,9 +176,12 @@ func (h *HubServer) handleSpawnSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	// A replay does not need placement, quota or hk to be available again.
 	if old, err := h.inbox.store.spawnTask(r.Context(), request.RequestID); err == nil {
-		a, _ := json.Marshal(old.Request)
-		b, _ := json.Marshal(request)
-		if old.Owner != owner || !bytes.Equal(a, b) {
+		same, err := h.replaysStoredSpawn(r.Context(), old, request)
+		if err != nil {
+			writeJSON(w, 503, map[string]string{"error": "store_unavailable"})
+			return
+		}
+		if old.Owner != owner || !same {
 			writeJSON(w, 409, map[string]string{"error": "idempotency_payload_conflict", "fix": "replay the original request unchanged or use a new job id"})
 			return
 		}
@@ -191,6 +193,10 @@ func (h *HubServer) handleSpawnSubmit(w http.ResponseWriter, r *http.Request) {
 			}
 			old, err = h.inbox.store.resumeCleanedSpawn(r.Context(), old, h.now().UTC())
 			release()
+			if errors.Is(err, errBriefCleared) {
+				writeJSON(w, 409, map[string]string{"error": oldRowsBriefCleared, "fix": "use a new job id"})
+				return
+			}
 			if err != nil {
 				writeJSON(w, 409, map[string]string{"error": "job_already_claimed"})
 				return
@@ -816,6 +822,11 @@ func (h *HubServer) executeSpawnTask(parent context.Context, task hubSpawnTask) 
 	transport := &directSpawnTransport{h: h, task: task, started: time.Now(), probeWait: spawnNotStartedProbe, requireSnapshot: task.Node == nil}
 	if task.Node != nil {
 		_, _ = transport.dispatch(ctx, *task.Node)
+		return
+	}
+	if briefCleared(task.Request) {
+		// A placement sends the brief; there is none to send.
+		h.finishSpawnOutcome(task, hubSpawnOutcome{RC: 1, Stage: "placement", Reason: oldRowsBriefCleared})
 		return
 	}
 	app, err := h.newSpawnApp(io.Discard, io.Discard)
@@ -2066,17 +2077,22 @@ func (t *directSpawnTransport) settleNodeResult(ctx context.Context, node hubSpa
 		outcome.Retryable = false
 		if launchFaultSuccessorEligible(t.task) {
 			next, newJob, buildErr := launchFaultSuccessorRequest(t.task, node.Machine)
-			if buildErr != nil {
+			if errors.Is(buildErr, errBriefCleared) {
+				// No successor can be built: the attempt ends with that reason.
+				outcome.Reason = oldRowsBriefCleared
+			} else {
+				if buildErr != nil {
+					return fleet.HubSpawnReply{}, &fleet.HubError{Kind: "hub_spawn_pending"}
+				}
+				successor, _, replaceErr := h.inbox.store.replaceSpawnLaunchFaultWithSuccessor(ctx, t.task, next, newJob, outcome, h.now().UTC())
+				if replaceErr != nil {
+					return fleet.HubSpawnReply{}, &fleet.HubError{Kind: "hub_spawn_pending"}
+				}
+				h.releasePlacementCount(t.task.Job)
+				h.logger.Warn("hub spawn launch fault replaced by successor", "request_id", t.task.Request.RequestID, "successor_request_id", successor.Request.RequestID, "job", t.task.Job, "successor", successor.Job, "host", node.Machine, "reason", launchFaultReason)
+				h.kickSpawnPlacement()
 				return fleet.HubSpawnReply{}, &fleet.HubError{Kind: "hub_spawn_pending"}
 			}
-			successor, _, replaceErr := h.inbox.store.replaceSpawnLaunchFaultWithSuccessor(ctx, t.task, next, newJob, outcome, h.now().UTC())
-			if replaceErr != nil {
-				return fleet.HubSpawnReply{}, &fleet.HubError{Kind: "hub_spawn_pending"}
-			}
-			h.releasePlacementCount(t.task.Job)
-			h.logger.Warn("hub spawn launch fault replaced by successor", "request_id", t.task.Request.RequestID, "successor_request_id", successor.Request.RequestID, "job", t.task.Job, "successor", successor.Job, "host", node.Machine, "reason", launchFaultReason)
-			h.kickSpawnPlacement()
-			return fleet.HubSpawnReply{}, &fleet.HubError{Kind: "hub_spawn_pending"}
 		}
 	}
 	if successorLimitReached {

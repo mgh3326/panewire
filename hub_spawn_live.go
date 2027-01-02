@@ -7,8 +7,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/mgh3326/panewire/internal/fleet"
 )
 
 // Live spawns by placed profile, for the `[quota].pool_max_concurrent` cap
@@ -288,7 +286,7 @@ func livePlacedProfile(task hubSpawnTask) string {
 	}
 	// An accepted retry still carries the prior attempt's outcome for retry
 	// policy, but that profile is not the new attempt's placement.
-	if spawn, err := fleet.ValidateSubmission(task.Request); err == nil && spawn.Profile != "auto" {
+	if spawn, err := storedSpawn(task.Request); err == nil && spawn.Profile != "auto" {
 		return spawn.Profile
 	}
 	return ""

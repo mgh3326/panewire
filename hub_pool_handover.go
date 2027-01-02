@@ -601,6 +601,8 @@ func handoverExplanation(reason string) string {
 		return "The job has no branch to continue"
 	case "branch_in_use":
 		return "No other host could check out the branch"
+	case oldRowsBriefCleared:
+		return "The job’s stored brief was cleared with its old rows"
 	case "not_replaceable":
 		return "The job has no task or parent to carry forward"
 	case "successor_name_collision":
@@ -955,6 +957,10 @@ func (h *HubServer) prepareHandover(ctx context.Context, exhaustion *poolExhaust
 		return nil, handoverSuccessorUnavailable, true
 	}
 	old := task.Request
+	if briefCleared(old) {
+		// Refused before the node is asked anything: a hand-over sends the brief.
+		return nil, oldRowsBriefCleared, false
+	}
 	if prior.Task == "" && prior.ParentJob == "" {
 		return nil, "not_replaceable", false
 	}

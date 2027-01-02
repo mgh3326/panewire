@@ -194,7 +194,7 @@ func (h *HubServer) endPostedReviewerJobs(ctx context.Context) {
 				h.skipReviewerEnd(request)
 				continue
 			}
-			spawn, err := fleet.ValidateSubmission(holder.Request)
+			spawn, err := storedSpawn(holder.Request)
 			if err != nil || spawn.Role != reviewerRole {
 				h.skipReviewerEnd(request)
 				continue

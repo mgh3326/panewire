@@ -170,6 +170,9 @@ type HubServerConfig struct {
 	// old rows that could be cleared (docs/hub-spawn-operations.md, "Old rows").
 	// Zero keeps the list off, so a config built for a test never writes.
 	OldRowsInterval time.Duration
+	// OldRowsClearPath is the setting file that turns the clearing of old rows
+	// on; empty keeps it off.
+	OldRowsClearPath string
 	// FleetStatusPublish replaces the hk document write in tests; nil writes
 	// with fleet.PutHKDocument under the hub's hk credential.
 	FleetStatusPublish func(context.Context, string) error
@@ -1251,6 +1254,7 @@ func NewHubServer(config HubServerConfig) (*HubServer, error) {
 	hub.fleetStatusInterval = config.FleetStatusInterval
 	hub.fleetStatusPublish = config.FleetStatusPublish
 	hub.oldRows.every = config.OldRowsInterval
+	hub.oldRows.clearPath = config.OldRowsClearPath
 	hub.fleetStatusPlanFn = config.FleetStatusPlans
 	hub.quotaHistoryOn = config.QuotaHistory
 	hub.loops = newLoopLedgerState()

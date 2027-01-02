@@ -429,7 +429,7 @@ func poolExhaustionText(exhaustion poolExhaustion, job string) string {
 
 // sweepPoolJob records one notice asking the owner to act on a live job.
 func (h *HubServer) sweepPoolJob(ctx context.Context, exhaustion poolExhaustion, task hubSpawnTask) poolJobResult {
-	prior, err := fleet.ValidateSubmission(task.Request)
+	prior, err := storedSpawn(task.Request)
 	if err != nil {
 		return poolJobSkip("", "unreadable_request")
 	}

@@ -361,6 +361,11 @@ func (h *HubServer) escalateAuthorStep(ctx context.Context, request hubEscalateA
 	if !resume && !committed && (escalateAuthorStr(record, "profile") != "" && escalateAuthorStr(record, "profile") != request.FromProfile || escalateAuthorStr(record, "effort") != "" && request.FromEffort != "" && escalateAuthorStr(record, "effort") != request.FromEffort) {
 		return h.escalateAuthorRefusal(ctx, request, owner, "job_changed", "the author rung changed", false)
 	}
+	// A staged successor already holds its own brief; a new one is built from
+	// the author's.
+	if !staged && !resume && briefCleared(submission) {
+		return h.escalateAuthorRefusal(ctx, request, owner, oldRowsBriefCleared, "the author's stored brief was cleared with its old rows", false)
+	}
 	var next fleet.Submission
 	if !resume && !committed {
 		if !probed {
@@ -1275,7 +1280,7 @@ func escalateAuthorWithoutStartConditions(request fleet.Submission) fleet.Submis
 // from the task or job record. The original identity still has to validate.
 func validateLadderHolder(stored fleet.Submission, grade, owner string) (fleet.Submission, fleet.Spawn, []string, error) {
 	submission := escalateAuthorWithoutStartConditions(stored)
-	spawn, err := fleet.ValidateSubmission(submission)
+	spawn, err := storedSpawn(submission)
 	if err == nil {
 		return submission, spawn, nil, nil
 	}
@@ -1303,7 +1308,7 @@ func validateLadderHolder(stored fleet.Submission, grade, owner string) (fleet.S
 		submission.E6Arm = ""
 		rebuilt = append(rebuilt, "e6_arm")
 	}
-	spawn, err = fleet.ValidateSubmission(submission)
+	spawn, err = storedSpawn(submission)
 	return submission, spawn, rebuilt, err
 }
 
@@ -1314,6 +1319,9 @@ func validateLadderHolder(stored fleet.Submission, grade, owner string) (fleet.S
 // the same worktree and branch. The hub pins the currently inspected HEAD
 // before staging the successor.
 func escalateAuthorSubmission(old fleet.Submission, request hubEscalateAuthorRequest, newJob string) (fleet.Submission, error) {
+	if briefCleared(old) {
+		return fleet.Submission{}, errBriefCleared
+	}
 	id, err := fleet.NewRequestID()
 	if err != nil {
 		return fleet.Submission{}, err

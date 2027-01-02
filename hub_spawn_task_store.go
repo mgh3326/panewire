@@ -476,6 +476,10 @@ func (s *laneInboxStore) claimSpawnFrom(parent context.Context, request fleet.Su
 // no previousID but a roleKey it claims that role fresh, for a predecessor
 // whose own hold is already released.
 func (s *laneInboxStore) claimSpawnReplacing(parent context.Context, request fleet.Submission, job, owner string, now time.Time, previousID, roleKey, status, replacedFrom string) (hubSpawnTask, bool, error) {
+	// A batch of the old-rows clearing reads the live operations and commits
+	// with no claim in between. The wait is not part of the claim's own limit.
+	s.claimGate.RLock()
+	defer s.claimGate.RUnlock()
 	ctx, done := s.op(parent)
 	defer done()
 	spawn, err := fleet.ValidateSubmission(request)
@@ -1605,6 +1609,9 @@ func (s *laneInboxStore) resumeCleanedSpawn(parent context.Context, task hubSpaw
 	defer tx.Rollback()
 	if err = s.freezeSpawnPlacementForRetry(ctx, tx, task); err != nil {
 		return task, err
+	}
+	if briefCleared(task.Request) {
+		return task, errBriefCleared
 	}
 	spawn, err := fleet.ValidateSubmission(task.Request)
 	if err != nil {
