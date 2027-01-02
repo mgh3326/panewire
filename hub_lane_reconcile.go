@@ -22,30 +22,52 @@ import (
 const laneReconcileInterval = 5 * time.Minute
 const laneReconcileBackoff = 30 * time.Minute
 
+// laneNoticePasses is how many failed passes in a row a job's lane gets before
+// the node sends its LANE_UNREGISTERED notice (one failed pass can be a hub blip).
+const laneNoticePasses = 2
+
 type laneRetry struct {
-	failures int
+	failures int // failed registrations; three in a row start the back-off
 	next     time.Time
+	passes   int   // failed passes in a row, counted for the notice
+	cause    error // the last failure of those passes
 }
 
 type laneReconciler struct {
 	retries  map[string]laneRetry
+	noticed  map[string]bool // jobs whose LANE_UNREGISTERED notice was delivered
 	list     func(context.Context) (map[string]hubLaneProjection, error)
 	register func(context.Context, HubActiveJob) error
 	pending  func(HubActiveJob) bool
+	notify   func(context.Context, HubActiveJob, int, error) error
 }
 
+// isPending reports whether the job's receipt still says its lane is unregistered.
+func (r *laneReconciler) isPending(job HubActiveJob) bool {
+	return r.pending != nil && r.pending(job)
+}
+
+// pass reconciles every job that has a pane. A pass is failed for a job when
+// the lane list could not be read and no registration was made, or when the
+// registration was refused or failed; a pass that finds the lane, or a
+// registration that works, starts the count again. The notice goes out when a
+// job's passes fail in a row and its receipt is still unregistered; a failed
+// notice is tried again on the next failed pass.
 func (r *laneReconciler) pass(ctx context.Context, jobs []HubActiveJob, now time.Time) {
-	lanes, err := r.list(ctx)
-	if err != nil {
+	lanes, listErr := r.list(ctx)
+	if listErr != nil {
 		lanes = nil
 	}
 	if r.retries == nil {
 		r.retries = make(map[string]laneRetry)
 	}
+	if r.noticed == nil {
+		r.noticed = make(map[string]bool)
+	}
 	live := make(map[string]bool, len(jobs))
 	for _, job := range jobs {
 		live[job.JobID] = true
-		if job.Pane == "" || (lanes == nil && (r.pending == nil || !r.pending(job))) {
+		if job.Pane == "" {
 			continue
 		}
 		lane := job.AgentLabel
@@ -57,22 +79,51 @@ func (r *laneReconciler) pass(ctx context.Context, jobs []HubActiveJob, now time
 			continue
 		}
 		retry := r.retries[job.JobID]
-		if now.Before(retry.next) {
-			continue
-		}
-		if err := r.register(ctx, job); err != nil {
-			retry.failures++
-			if retry.failures >= 3 {
-				retry.next = now.Add(laneReconcileBackoff)
+		failed := false
+		switch {
+		case lanes == nil && !r.isPending(job):
+			// Nothing in the job's ledger asks for a registration, and the list is
+			// unreadable: no registration is made.
+			failed, retry.cause = true, listErr
+		case now.Before(retry.next):
+			// Back-off after three failed registrations: no attempt this pass.
+			if lanes == nil {
+				failed, retry.cause = true, listErr
 			}
-			r.retries[job.JobID] = retry
-		} else {
-			delete(r.retries, job.JobID)
+		default:
+			if err := r.register(ctx, job); err != nil {
+				retry.failures++
+				if retry.failures >= 3 {
+					retry.next = now.Add(laneReconcileBackoff)
+				}
+				failed, retry.cause = true, err
+			} else {
+				delete(r.retries, job.JobID)
+				continue
+			}
+		}
+		if failed {
+			retry.passes++
+		}
+		r.retries[job.JobID] = retry
+		// Any pass that ends with the lane still missing and no registration
+		// made retries a notice that has not gone out yet.
+		if retry.passes >= laneNoticePasses && !r.noticed[job.JobID] && r.notify != nil && r.isPending(job) {
+			if err := r.notify(ctx, job, retry.passes, retry.cause); err != nil {
+				slog.Warn("lane notice not delivered; the next pass tries again", "job", job.JobID)
+			} else {
+				r.noticed[job.JobID] = true
+			}
 		}
 	}
 	for id := range r.retries {
 		if !live[id] {
 			delete(r.retries, id)
+		}
+	}
+	for id := range r.noticed {
+		if !live[id] {
+			delete(r.noticed, id)
 		}
 	}
 }
@@ -138,6 +189,12 @@ func (client *HubClient) runLaneReconcile(ctx context.Context) {
 			slog.Warn("job lane registration failed", "job", job.JobID)
 		}
 		return err
+	}, notify: func(ctx context.Context, job HubActiveJob, passes int, cause error) error {
+		config, _, err := client.resolveHubSpawnConfig()
+		if err != nil {
+			return err
+		}
+		return fleet.NoticeNodeLaneUnregistered(ctx, filepath.Join(client.jobsInboxRoot, "jobs"), config.HERDRSession, job.JobID, client.machineID, passes, cause)
 	}}
 	// A failed registration stays in the pass's retry set; it counts in the
 	// day's errors so a stuck lane still shows.
