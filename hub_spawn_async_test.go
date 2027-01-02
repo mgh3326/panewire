@@ -227,6 +227,13 @@ func (t *spawnSentryTransport) Flush(timeout time.Duration) bool {
 	}
 	return true
 }
+func (t *spawnSentryTransport) FlushWithContext(ctx context.Context) bool {
+	timeout := time.Duration(0)
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = time.Until(deadline)
+	}
+	return t.Flush(timeout)
+}
 func (*spawnSentryTransport) Close() {}
 func TestSpawnSentryOnlySpawnAlwaysSampledAndNormalized(t *testing.T) {
 	h := asyncSpawnHub(t)

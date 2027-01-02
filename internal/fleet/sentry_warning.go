@@ -59,6 +59,9 @@ func (a *App) captureSentryWarning(fingerprint []string, message string, tags ma
 		ServerName:     "panewire-node",
 		SendDefaultPII: false,
 		BeforeSend:     sentrybound.ScrubEvent,
+		// The legacy transport: the telemetry buffer is the default since
+		// sentry-go 0.46.
+		DisableTelemetryBuffer: true,
 	})
 	if err != nil {
 		return
@@ -66,6 +69,9 @@ func (a *App) captureSentryWarning(fingerprint []string, message string, tags ma
 	hub := sentry.NewHub(client, sentry.NewScope())
 	hub.CaptureEvent(&sentry.Event{Level: sentry.LevelWarning, Message: message, Fingerprint: fingerprint, Tags: tags})
 	client.Flush(sentryWarningFlush)
+	// Close after Flush, as the SDK documents: each client starts background
+	// workers that only Close stops.
+	client.Close()
 }
 
 // sentryWarningBoundWrite publishes the state file; tests substitute a failing

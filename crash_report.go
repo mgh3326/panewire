@@ -237,6 +237,9 @@ func uploadCrashReports(dsn, tool, version string, paths []string) (sent int, er
 		ServerName:       fleetEventCode(fleetEventHost()),
 		HTTPTransport:    delivery,
 		BeforeSend:       sentrybound.ScrubEvent,
+		// The legacy transport: the telemetry buffer is the default since
+		// sentry-go 0.46, and the answer count below was built on this one.
+		DisableTelemetryBuffer: true,
 	})
 	if err != nil {
 		return 0, err
@@ -294,7 +297,7 @@ func (d *crashDelivery) take() (accepted, rejected int) {
 }
 
 // crashReportEvent builds the event for one crash file: the panic line as the
-// exception value and the redacted, bounded traceback as extra data.
+// exception value and the redacted, bounded traceback as a context.
 func crashReportEvent(tool, path string) *sentry.Event {
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) == 0 {
@@ -307,7 +310,7 @@ func crashReportEvent(tool, path string) *sentry.Event {
 	event.Message = utf8PrefixWithin(first, 200)
 	event.Exception = []sentry.Exception{{Type: "fatal", Value: event.Message}}
 	event.Tags = map[string]string{"tool": tool}
-	event.Extra = map[string]any{"traceback": utf8PrefixWithin(text, crashReportMaxBytes)}
+	event.Contexts = map[string]sentry.Context{"crash": {"traceback": utf8PrefixWithin(text, crashReportMaxBytes)}}
 	if info, err := os.Stat(path); err == nil {
 		event.Timestamp = info.ModTime().UTC()
 	}

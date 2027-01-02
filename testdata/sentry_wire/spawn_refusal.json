@@ -58,7 +58,6 @@
       "release": "panewire@dev",
       "sdk": {
         "integrations": [
-          "ContextifyFrames",
           "Environment",
           "GlobalTags",
           "IgnoreErrors",
@@ -144,7 +143,6 @@
       "release": "panewire@dev",
       "sdk": {
         "integrations": [
-          "ContextifyFrames",
           "Environment",
           "GlobalTags",
           "IgnoreErrors",

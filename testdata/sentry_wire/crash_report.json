@@ -3,6 +3,9 @@
     "item": "event",
     "payload": {
       "contexts": {
+        "crash": {
+          "traceback": "panic: boom while reading ~/work/panewire/main.go as [redacted]\n[redacted]\n\ngoroutine 1 [running]:\nmain.main()\n\t~/work/panewire/main.go:12 +0x1d\n"
+        },
         "device": {
           "arch": "<value>",
           "num_cpu": "<value>"
@@ -30,9 +33,6 @@
           "value": "panic: boom while reading ~/work/panewire/main.go as [redacted]"
         }
       ],
-      "extra": {
-        "traceback": "panic: boom while reading ~/work/panewire/main.go as [redacted]\n[redacted]\n\ngoroutine 1 [running]:\nmain.main()\n\t~/work/panewire/main.go:12 +0x1d\n"
-      },
       "level": "fatal",
       "message": "panic: boom while reading ~/work/panewire/main.go as [redacted]",
       "modules": {
@@ -62,7 +62,6 @@
       "release": "panewire@wire-test",
       "sdk": {
         "integrations": [
-          "ContextifyFrames",
           "Environment",
           "GlobalTags",
           "IgnoreErrors",
