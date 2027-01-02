@@ -1010,6 +1010,52 @@ fleet configuration (`local` and `hosts`), the same hosts placement ranks, so a
 request no host can take is refused before it reserves a job id. A refused
 request leaves no operation behind.
 
+### A job id an earlier job holds
+
+A job id that an earlier job holds is refused before placement, by the dry run
+(`POST /v1/spawns/plan`) and by the submit (`POST /v1/spawns`) alike (hk 12606).
+The job is held when its hk record exists and the record is not a retryable
+claim, or when a hub reservation holds the id (a request that ended before its
+hk claim). A retryable claim still passes both routes, and a replay of a stored
+request id still gets its stored answer before any of this.
+
+The 409 body keeps `error: job_already_claimed` and `fix`, and adds:
+
+| Field | Meaning |
+| --- | --- |
+| `job` | the job id refused |
+| `used_by_task` | the earlier job's task: the hk record's `task_id`, or the holding operation's task |
+| `used_state` | the hk record's `state`, or the holding operation's public status |
+| `used_at` | the hk record's `claimed_at` (else `created_at`), or the operation's creation time; RFC 3339, UTC |
+| `free_job` | a name the request can use instead (below) |
+
+A field the hub does not know is left out; nothing is invented. An older hub sends
+none of them, and the CLI then prints the text it always printed.
+
+`free_job` is offered only when the earlier job's task is known, differs from the
+request's task, and the request has a task. For the same task the live job may be
+the earlier one, so no name is offered and the fix stays "inspect the existing job".
+The name is `<job>-<task>`; when that is longer than 32 characters the job part is
+cut so the whole name fits, without a trailing `-` or `_`. It must be a valid agent
+name and free both in hk and in the hub's reservations; `<that>-2` and then
+`<that>-3` are tried the same way. If none is free, or a read fails, `free_job`
+is left out. No name is changed by itself: the brief key, report path and branch
+are made from the name, so a submitter that takes `free_job` renames them too.
+
+The CLI prints the refusal as one line, exit 74 (`exitDuplicate`), in both
+routes, for example `hub refused spawn: job J is used by task 7 (state completed,
+since 2027-01-01T01:00:00Z); use -l J-42 for the new work; ...`. That line names
+no replay and no preflight hint.
+
+A branch is refused in the same place, `PrepareSubmission`, for a writing role
+(not a reviewer or consult, and not a pinned checkout) when
+`refs/remotes/origin/<branch>` and HEAD have diverged: neither contains the other.
+The refusal exits `exitPlacement`, names the branch and the short sha of the
+remote tip, and advises a worktree on a new branch name. HEAD equal to,
+ahead of, or behind the tip keeps today's behaviour. Only the local remote-tracking
+ref is read; nothing is fetched. A `merge-base` that fails with an exit code above
+1 is not a refusal.
+
 ## State and recovery
 
 The hub stores the logical operation, attempt, absolute deadline, node

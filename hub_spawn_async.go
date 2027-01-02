@@ -244,7 +244,7 @@ func (h *HubServer) handleSpawnSubmit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if existing["state"] != "claimed" || latestErr != nil || latest.Status != "retryable" {
-			writeJSON(w, 409, map[string]string{"error": "job_already_claimed", "fix": "inspect the existing job; use a new job id for independent work"})
+			writeJSON(w, 409, h.jobUsedBody(ctx, app, spawn, usedFromRecord(existing)))
 			return
 		}
 		// HK claims are immutable host/task bindings. Safe retries stay on that host.
@@ -257,6 +257,8 @@ func (h *HubServer) handleSpawnSubmit(w http.ResponseWriter, r *http.Request) {
 	held := map[string]string{"error": "job_already_claimed", "fix": "inspect the existing operation; do not submit a new request while ownership is live"}
 	if errors.Is(err, errSpawnClaimed) && spawn.ParentJob == "" {
 		task, held, err = h.reclaimSpawnRole(r.Context(), app, request, spawn, owner)
+	} else if errors.Is(err, errSpawnClaimed) {
+		held = h.withJobHolder(ctx, app, spawn, held)
 	}
 	if errors.Is(err, errSpawnClaimed) {
 		writeJSON(w, http.StatusConflict, held)

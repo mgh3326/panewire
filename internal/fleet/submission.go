@@ -3,6 +3,7 @@ package fleet
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -180,6 +181,9 @@ func (c *hubHTTP) Submit(ctx context.Context, request Submission) (Accepted, err
 		return Accepted{}, err
 	}
 	if status == http.StatusConflict {
+		if line, ok := jobUsedLine(raw); ok {
+			return Accepted{}, jobUsedError{fail(exitDuplicate, "%s", line)}
+		}
 		return Accepted{}, fail(exitDuplicate, "%s", conflictMessage(raw))
 	}
 	var response struct {
@@ -251,9 +255,30 @@ func (a *App) SubmitSpawn(ctx context.Context, s Spawn) error {
 	a.recordSplitReason(ctx, s, request.RequestID, split)
 	accepted, err := submitter.Submit(ctx, request)
 	if err != nil {
+		var used jobUsedError
+		if errors.As(err, &used) {
+			return err
+		}
 		return fail(ErrorCode(err), "spawn response is uncertain or refused; replay this same command and receipt request=%s: %v", request.RequestID, err)
 	}
 	return a.reportAccepted(ctx, hub, accepted)
+}
+
+// branchDiverged reports whether HEAD and the remote tip each hold commits the
+// other lacks: neither contains the other, so the merge base is neither. Only a
+// merge-base that prints a sha other than both, or that finds no base (exit 1),
+// proves it. Any other failure, or output that names no sha, proves nothing and
+// is not a refusal.
+func (a *App) branchDiverged(ctx context.Context, cwd, head, tip string) bool {
+	base := a.call(ctx, "git", "-C", cwd, "merge-base", head, tip)
+	switch base.Code {
+	case 0:
+		sha := strings.TrimSpace(base.Out)
+		return sha != "" && sha != head && sha != tip
+	case 1:
+		return true
+	}
+	return false
 }
 
 // reportAccepted prints the hub's answer to a submit. A replay of a request
@@ -422,6 +447,9 @@ func (a *App) PrepareSubmission(ctx context.Context, s Spawn) (Submission, error
 		}
 		if strings.TrimSpace(tip.Out) != repo.head && a.call(ctx, "git", "-C", cwd, "merge-base", "--is-ancestor", repo.head, originRef).Code == 0 {
 			return Submission{}, fail(exitPlacement, "worktree is behind origin/%s; run: git -C %s fetch && git -C %s merge --ff-only origin/%s", repo.branch, cwd, cwd, repo.branch)
+		}
+		if tipSha := strings.TrimSpace(tip.Out); a.branchDiverged(ctx, cwd, repo.head, tipSha) {
+			return Submission{}, fail(exitPlacement, "branch %s has diverged from origin/%s (remote tip %s): make a worktree on a new branch name (git worktree add -b wk/<slug> ...) and pass it as -c", repo.branch, repo.branch, short(tipSha))
 		}
 	}
 	var checkout *HubCheckout

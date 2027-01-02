@@ -145,6 +145,10 @@ func (c *hubHTTP) Plan(ctx context.Context, request Submission) (SpawnPlan, erro
 		return plan, nil
 	case http.StatusNotFound, http.StatusMethodNotAllowed:
 		return SpawnPlan{}, errHubPlanUnsupported
+	case http.StatusConflict:
+		if line, ok := jobUsedLine(raw); ok {
+			return SpawnPlan{}, fail(exitDuplicate, "%s", line)
+		}
 	}
 	var refusal struct {
 		Reason string `json:"reason"`

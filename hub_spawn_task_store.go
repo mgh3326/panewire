@@ -1684,6 +1684,27 @@ func (s *laneInboxStore) spawnJobReserved(parent context.Context, job string) (b
 	return err == nil, err
 }
 
+// spawnJobHolder reads the operation whose reservation holds the job id. held is
+// false when no reservation does. op is zero when the reservation names an
+// operation row that is gone, so the holder is known but its facts are not.
+func (s *laneInboxStore) spawnJobHolder(parent context.Context, job string) (op hubSpawnTask, held bool, err error) {
+	ctx, done := s.op(parent)
+	defer done()
+	var id string
+	err = s.db.QueryRowContext(ctx, s.q(`SELECT request_id FROM spawn_reservations WHERE job=?`), job).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return hubSpawnTask{}, false, nil
+	}
+	if err != nil {
+		return hubSpawnTask{}, false, err
+	}
+	op, err = scanSpawnTask(s.db.QueryRowContext(ctx, s.q(`SELECT `+spawnTaskColumns+` FROM spawn_operations WHERE request_id=?`), id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return hubSpawnTask{}, true, nil
+	}
+	return op, true, err
+}
+
 func (s *laneInboxStore) expiredStagedSpawns(parent context.Context, now time.Time) ([]hubSpawnTask, error) {
 	ctx, done := s.op(parent)
 	defer done()
