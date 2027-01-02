@@ -1811,6 +1811,21 @@ host. The terminal checkout refusals that remain retryable (`dirty`,
 `sha-missing`, `work_root_unset`, `git_too_old`) name a fix that ends in replay;
 `spawnRefusalReplayable` holds that classification.
 
+### A checkout that ended in a git failure
+
+`checkout_refused:git-failed` names the git command that failed and what git
+said. The node puts one line in the answer's `stdout_tail`, `git <subcommand>
+exit <status>: <text>`, where the text is git's stderr with credentials removed,
+cut to its last 512 bytes; a longer text is first reduced to its `error:` and
+`fatal:` lines. A step of the node itself (taking the clone's lock)
+reads `<step>: <text>`. The hub appends the line to the reason, so the
+`SPAWN_FAILED` notice and `panewire spawn status` (text and `--json`) read, for
+example, `checkout_refused:git-failed: git fetch exit 128: fatal: …`. The
+answer's `error` stays the bare code, and code that compares a reason compares
+the part before the first `: `. A node from before this line leaves the bare
+code. Lost races for a ref are retried on the node first
+([worktree.prepare](node-commands.md)).
+
 ## Owner notices by cause
 
 hk 5360 (operator decision 433; split agreed with mergewake-design). A

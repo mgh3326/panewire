@@ -1638,8 +1638,21 @@ refused. A missing clone is created with `git clone <origin>`.
 | `origin-mismatch` | The existing clone tracks a different owner/repo. |
 | `dirty` | The existing worktree at `dir` has uncommitted or untracked files. |
 | `locked` | The existing worktree at `dir` is locked (`git worktree lock`); it is never reused. |
-| `git-failed` | A git step failed. |
+| `git-failed` | A git step failed. A fetch that lost a race for a ref is run again first; see below. |
 | `git_too_old` | The node's git is older than 2.31, the floor `worktree.inspect` documents. |
+
+When another git process fetches the same clone at the same moment, git can
+refuse a fetch of a prepare with `cannot lock ref`. The node runs that fetch
+again, at most three runs in all, waiting 1 s and then 2 s between them inside
+the caller's deadline. Any other fetch failure ends at once. The node never
+removes a lock file a dead git left behind: a ref that stays locked ends as
+`git-failed`.
+
+A `git-failed` prepare logs one warning, `node checkout git failed`, with `dir`
+(the request's checkout directory), `step`, `subcommand`, `exit` and the
+redacted, bounded `stderr`. A spawn's answer carries the same facts to the hub
+([spawn operations](hub-spawn-operations.md#a-checkout-that-ended-in-a-git-failure)); the
+`worktree.prepare` answer itself holds the outcome alone.
 
 When a branch is fast-forwarded, the result includes `fast_forwarded: true`.
 A tip mismatch that cannot be fast-forwarded includes `reason` with

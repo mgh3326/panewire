@@ -24,6 +24,7 @@ import (
 	"github.com/creack/pty"
 	"golang.org/x/sys/unix"
 
+	"github.com/mgh3326/panewire/internal/ctxwait"
 	"github.com/mgh3326/panewire/internal/durable"
 	"github.com/mgh3326/panewire/internal/fleet"
 	"github.com/mgh3326/panewire/internal/harnessstate"
@@ -143,6 +144,10 @@ type nodeWorktreePrepareResult struct {
 	// hk 5118). Empty for the branch mode a -c spawn uses, which never asks
 	// for a sparse checkout.
 	CheckoutMode string `json:"checkout_mode,omitempty"`
+	// detail says which git command a git-failed prepare stopped at and what
+	// git said. The spawn answer carries it (runSpawnTarget); the
+	// worktree.prepare answer does not.
+	detail string
 }
 
 type nodeWorktreeRemoveResult struct {
@@ -839,6 +844,7 @@ func (client *HubClient) prepareTarget(ctx context.Context, args nodeWorktreePre
 		target.admission.finishRootPin(pin)
 	}
 	tracker := newNodeGitTracker(client.nodeGitRunner())
+	tracker.dir = args.Dir
 	if ctx.Err() != nil {
 		return tracker.decide(ctx, nodeWorktreePrepareResult{Outcome: nodeOutcomeGitFailed})
 	}
@@ -1054,8 +1060,11 @@ func (client *HubClient) nodeWorktreePrepareRun(ctx context.Context, tracker *no
 	return result, ""
 }
 
+// nodeGitTracker remembers the last git command of one prepare. exit and
+// stderr belong to subcmd and are empty once that command succeeded.
 type nodeGitTracker struct {
 	runner relayCommandRunner
+	dir    string // the request's checkout directory
 	step   string
 	subcmd string
 	exit   int
@@ -1079,9 +1088,7 @@ func (tracker *nodeGitTracker) git(ctx context.Context, args ...string) ([]byte,
 	if subcmd == "fetch" {
 		addCheckoutStage(ctx, checkoutStageFetch, time.Since(started))
 	}
-	if err != nil {
-		tracker.exit, tracker.stderr = extractGitExitAndStderr(err)
-	}
+	tracker.exit, tracker.stderr = extractGitExitAndStderr(err)
 	return out, err
 }
 
@@ -1092,9 +1099,7 @@ func (tracker *nodeGitTracker) gitStdin(ctx context.Context, stdin nodeGitStdinR
 	tracker.step = subcmd
 	tracker.subcmd = subcmd
 	out, err := stdin(ctx, input, args...)
-	if err != nil {
-		tracker.exit, tracker.stderr = extractGitExitAndStderr(err)
-	}
+	tracker.exit, tracker.stderr = extractGitExitAndStderr(err)
 	return out, err
 }
 
@@ -1106,9 +1111,7 @@ func (tracker *nodeGitTracker) add(ctx context.Context, add nodeAddRunner, clone
 	started := time.Now()
 	err := nodeAddWorktree(ctx, tracker.runner, add, clone, dir, intent, args...)
 	addCheckoutStage(ctx, checkoutStageWorktreeAdd, time.Since(started))
-	if err != nil {
-		tracker.exit, tracker.stderr = extractGitExitAndStderr(err)
-	}
+	tracker.exit, tracker.stderr = extractGitExitAndStderr(err)
 	return err
 }
 
@@ -1118,7 +1121,8 @@ func (tracker *nodeGitTracker) decide(ctx context.Context, result nodeWorktreePr
 			result.Outcome = nodeOutcomeCancelled
 			logNodeCheckoutCancelled(ctx, tracker.step, tracker.subcmd)
 		} else {
-			logNodeCheckoutGitFailed(tracker.step, tracker.subcmd, tracker.exit, tracker.stderr)
+			logNodeCheckoutGitFailed(tracker.dir, tracker.step, tracker.subcmd, tracker.exit, tracker.stderr)
+			result.detail = tracker.failureDetail()
 		}
 	} else if result.Outcome == nodeOutcomeCancelled {
 		logNodeCheckoutCancelled(ctx, tracker.step, tracker.subcmd)
@@ -1126,7 +1130,43 @@ func (tracker *nodeGitTracker) decide(ctx context.Context, result nodeWorktreePr
 	return result, ""
 }
 
-func logNodeCheckoutGitFailed(step, subcmd string, exit int, stderr string) {
+// nodeCheckoutDetailStderr bounds git's text in a refusal detail, so that the
+// reason code and the command in front of it stay whole inside the
+// SPAWN_FAILED reason (spawnRefusalLine cuts from the front).
+const nodeCheckoutDetailStderr = 512
+
+// failureDetail is the one line that tells the submitter which command failed,
+// its exit status and git's own text, redacted and bounded.
+func (tracker *nodeGitTracker) failureDetail() string {
+	stderr := tracker.stderr
+	if len(stderr) > nodeCheckoutDetailStderr {
+		// A fetch prints its errors first and then one line per ref, which
+		// would push the errors out of the bounded tail.
+		stderr = firstNonempty(gitErrorLines(stderr), stderr)
+	}
+	said := utf8SuffixWithin(spawnRefusalText(nodeCheckoutBoundedStderr(stderr)), nodeCheckoutDetailStderr)
+	switch {
+	case tracker.step != tracker.subcmd:
+		// A step of the node itself (lock, stat), not a git command.
+		return tracker.step + ": " + said
+	case said == "":
+		return "git " + tracker.subcmd + ": the node could not use its answer"
+	}
+	return fmt.Sprintf("git %s exit %d: %s", tracker.subcmd, max(tracker.exit, 1), said)
+}
+
+// gitErrorLines keeps the lines of git's stderr that state an error.
+func gitErrorLines(stderr string) string {
+	var kept []string
+	for line := range strings.Lines(stderr) {
+		if strings.HasPrefix(line, "error: ") || strings.HasPrefix(line, "fatal: ") {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "")
+}
+
+func logNodeCheckoutGitFailed(dir, step, subcmd string, exit int, stderr string) {
 	sub := subcmd
 	if sub == "" {
 		sub = step
@@ -1136,6 +1176,7 @@ func logNodeCheckoutGitFailed(step, subcmd string, exit int, stderr string) {
 	}
 	stderrTail := nodeCheckoutBoundedStderr(stderr)
 	slog.Warn("node checkout git failed",
+		"dir", dir,
 		"step", step,
 		"subcommand", sub,
 		"exit", exit,
@@ -1239,9 +1280,36 @@ func nodeGitSubcommand(args []string) string {
 	return "git"
 }
 
+// nodePrepareFetchWaits are the waits between the runs of one prepare fetch
+// that lost a race for a ref, so a fetch runs at most three times.
+var nodePrepareFetchWaits = [...]time.Duration{time.Second, 2 * time.Second}
+
+// nodePrepareFetch runs one fetch of a prepare. Another git process fetching
+// the same clone makes git refuse a ref whose value moved between the read and
+// the write ("cannot lock ref ... is at <a> but expected <b>"); the other fetch
+// has written the newer value by then, so the same fetch is run again. Every
+// other failure ends at once. A lock file is never removed: its owner may be
+// alive. Every node git call runs in the C locale, so the text is git's own.
+func (client *HubClient) nodePrepareFetch(ctx context.Context, tracker *nodeGitTracker, clone string, args ...string) error {
+	wait := client.nodeFetchWait
+	if wait == nil {
+		wait = ctxwait.Sleep
+	}
+	command := append([]string{"-C", clone, "fetch"}, args...)
+	for run := 0; ; run++ {
+		_, err := tracker.git(ctx, command...)
+		if err == nil || run == len(nodePrepareFetchWaits) || !strings.Contains(tracker.stderr, "cannot lock ref") {
+			return err
+		}
+		if waitErr := wait(ctx, nodePrepareFetchWaits[run]); waitErr != nil {
+			return waitErr
+		}
+	}
+}
+
 func (client *HubClient) nodePrepareBranch(ctx context.Context, tracker *nodeGitTracker, clone, dir string, jobDir nodeJobDirID, args nodeWorktreePrepareArgs, result *nodeWorktreePrepareResult) string {
 	git := tracker.git
-	if _, err := git(ctx, "-C", clone, "fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+	if err := client.nodePrepareFetch(ctx, tracker, clone, "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"); err != nil {
 		return nodeOutcomeGitFailed
 	}
 	if args.Sha != "" {
@@ -1401,13 +1469,13 @@ func (client *HubClient) nodePrepareBranch(ctx context.Context, tracker *nodeGit
 func (client *HubClient) nodePrepareSuccessor(ctx context.Context, tracker *nodeGitTracker, clone, dir string, jobDir nodeJobDirID, args nodeWorktreePrepareArgs, result *nodeWorktreePrepareResult) string {
 	git := tracker.git
 	result.CheckoutMode = nodeCheckoutBranch
-	if _, err := git(ctx, "-C", clone, "fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+	if err := client.nodePrepareFetch(ctx, tracker, clone, "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"); err != nil {
 		return nodeOutcomeGitFailed
 	}
 	if args.Fetch != "" {
 		// The snapshot commit sits under refs/panewire/handover/, which the
 		// full fetch above does not carry.
-		if _, err := git(ctx, "-C", clone, "fetch", "origin", args.Fetch); err != nil {
+		if err := client.nodePrepareFetch(ctx, tracker, clone, "origin", args.Fetch); err != nil {
 			return nodeOutcomeGitFailed
 		}
 	}
@@ -1563,7 +1631,7 @@ func (client *HubClient) nodePrepareSuccessor(ctx context.Context, tracker *node
 		if err := nodeSetSuccessorUpstream(ctx, git, dir, args.Branch); err != nil {
 			// The add itself succeeded, so the failed prepare leaves no
 			// worktree.
-			nodeDiscardPreparedWorktree(git, clone, dir)
+			nodeDiscardPreparedWorktree(tracker.runner, clone, dir)
 			return nodeOutcomeGitFailed
 		}
 	}
@@ -1833,7 +1901,7 @@ func nodeBranchRelationReason(local, expected, relation string) string {
 func (client *HubClient) nodePrepareDetached(ctx context.Context, tracker *nodeGitTracker, clone, dir string, jobDir nodeJobDirID, args nodeWorktreePrepareArgs, result *nodeWorktreePrepareResult) string {
 	git := tracker.git
 	result.CheckoutMode = nodeCheckoutFull
-	if _, err := git(ctx, "-C", clone, "fetch", "origin", args.Fetch); err != nil {
+	if err := client.nodePrepareFetch(ctx, tracker, clone, "origin", args.Fetch); err != nil {
 		return nodeOutcomeGitFailed
 	}
 	fetched, err := git(ctx, "-C", clone, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
@@ -1919,7 +1987,7 @@ func (client *HubClient) nodePrepareDetached(ctx context.Context, tracker *nodeG
 		if err := nodeApplySparseCheckout(ctx, tracker, client.nodeGitStdinRunner(), dir, args); err != nil {
 			// The add itself succeeded, so the interrupted-add path is over:
 			// remove the half-made worktree the same forced way it does.
-			nodeDiscardPreparedWorktree(git, clone, dir)
+			nodeDiscardPreparedWorktree(tracker.runner, clone, dir)
 			return nodeOutcomeGitFailed
 		}
 		result.CheckoutMode = nodeCheckoutSparse
@@ -1967,7 +2035,8 @@ func nodeApplySparseCheckout(ctx context.Context, tracker *nodeGitTracker, stdin
 }
 
 // nodeDiscardPreparedWorktree removes a worktree this prepare added when a
-// later step fails, through the same forced removal the interrupted-add
+// later step fails (run outside the tracker, which keeps that step's error),
+// through the same forced removal the interrupted-add
 // cleanup uses, so a failed spawn leaves no worktree behind (hk 5098).
 func nodeDiscardPreparedWorktree(git relayCommandRunner, clone, dir string) {
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

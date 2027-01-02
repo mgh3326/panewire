@@ -151,7 +151,7 @@ func TestCheckoutRefusalDetailDoesNotCountTowardLaunchBackoff(t *testing.T) {
 		t.Fatal("sonnet profile has no harness kind for backoff accounting")
 	}
 	h := asyncSpawnHub(t)
-	for _, code := range []string{"dirty", "sha-missing", "branch-elsewhere"} {
+	for _, code := range []string{"dirty", "sha-missing", "branch-elsewhere", "git-failed"} {
 		reason := "checkout_refused:" + code + ": local checkout state refused"
 		h.observeLaunchOutcome("machine-a", "sonnet", 81, reason, time.Now().UTC())
 		h.mu.Lock()
