@@ -303,7 +303,10 @@ event that releases it before its deadline. A screen hold's recheck that times o
 before the row's deadline is not an expiry: it looks at the screen again and types
 the row with no expiry label if the screen is clear. A row with no durable identity
 (no event id, or no lane, such as an inbox wake line) is never held, so no later
-release can type it again; the screen refusal does not type it either.
+release can type it again; the screen refusal does not type it either. The node
+logs one warning for it, with the pane, the job when there is one, and the evidence
+of the refusal, never the text (hk 12552). The recheck does not judge a row that
+another release is typing.
 
 A held row on a pane that its screen refused waits for a status event, not for
 the idle the pane is already in, so it is not looked at in a loop. An arrival
