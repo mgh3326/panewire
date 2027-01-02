@@ -59,7 +59,7 @@ func classifyObligationFault(fault string) obligationClass {
 	switch fault {
 	case obligationAckTimeout, obligationFaultUnrouted, relayDroppedPaneReadFailed, relayDroppedRetriesExhausted:
 		return obligationSafe
-	case relayDroppedWorkingExpired, relayDroppedAccountPrompt, relayDroppedAgyQuotaDialog:
+	case relayDroppedWorkingExpired, relayDroppedAccountPrompt, relayDroppedAgyQuotaDialog, relayDroppedOmpDialog:
 		return obligationWorkingExpired
 	case relayDroppedJobEnded:
 		return obligationNeverRetry
@@ -71,7 +71,7 @@ func classifyObligationFault(fault string) obligationClass {
 func obligationFaultFor(reason string) string {
 	switch reason {
 	case obligationAckTimeout, relayDroppedPaneReadFailed, relayDroppedRetriesExhausted, relayDroppedWorkingExpired,
-		relayDroppedCheckPane, relayDroppedJobEnded, relayDroppedAccountPrompt, relayDroppedAgyQuotaDialog:
+		relayDroppedCheckPane, relayDroppedJobEnded, relayDroppedAccountPrompt, relayDroppedAgyQuotaDialog, relayDroppedOmpDialog:
 		return reason
 	case relayUnconfirmedPromptFailed:
 		return obligationFaultPromptUnproven
@@ -145,7 +145,7 @@ func obligationFaultReplaces(fault string) (condition string, args []any) {
 	}
 	replaced := []string{"", obligationAckTimeout, obligationFaultUnrouted}
 	if fault != obligationAckTimeout && fault != obligationFaultUnrouted && fault != obligationFaultUnconfirmed {
-		replaced = append(replaced, relayDroppedPaneReadFailed, relayDroppedRetriesExhausted, relayDroppedWorkingExpired, relayDroppedAccountPrompt, relayDroppedAgyQuotaDialog)
+		replaced = append(replaced, relayDroppedPaneReadFailed, relayDroppedRetriesExhausted, relayDroppedWorkingExpired, relayDroppedAccountPrompt, relayDroppedAgyQuotaDialog, relayDroppedOmpDialog)
 	}
 	if fault == relayDroppedPaneReadFailed || fault == relayDroppedCheckPane {
 		replaced = append(replaced, obligationFaultReadUnproven)

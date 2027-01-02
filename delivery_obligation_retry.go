@@ -306,6 +306,8 @@ func (h *HubServer) retryObligation(ctx context.Context, o openObligation, recor
 				label = relayAccountChoiceLabel(record)
 			case relayDroppedAgyQuotaDialog:
 				label = relayAgyQuotaDialogLabel(record)
+			case relayDroppedOmpDialog:
+				label = relayOmpDialogLabel(record)
 			}
 		}
 		directive.Text = label + directive.Text

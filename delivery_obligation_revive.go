@@ -11,7 +11,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 )
@@ -62,24 +61,25 @@ func (s *laneInboxStore) requestObligationRevive(parent context.Context, lanes [
 		}
 		return `IN (` + strings.TrimSuffix(strings.Repeat("?,", len(values)), ",") + `)`
 	}
-	untyped := []any{relayDroppedWorkingExpired, relayDroppedAccountPrompt, relayDroppedAgyQuotaDialog}
+	// untyped holds the faults of a row that typed nothing; dialogs are those
+	// that are a dialog refusal. Every IN list below is sized by its own values,
+	// so a new dialog fault is one entry here (hk 12534).
+	untyped := []string{relayDroppedWorkingExpired, relayDroppedAccountPrompt, relayDroppedAgyQuotaDialog, relayDroppedOmpDialog}
 	dialogs := untyped[1:]
-	args = append(args, untyped...)
-	rows := `(kind='lane.event' AND fault IN (?,?,?) AND lane ` + in(lanes) + `)`
-	args = append(args, dialogs...)
-	rows += ` OR (fault IN (?,?) AND kind<>'lane.event' AND kind NOT ` + in(parentRoutedKinds) + ` AND lane ` + in(lanes) + `)`
+	rows := `(kind='lane.event' AND fault ` + in(untyped) + ` AND lane ` + in(lanes) + `)`
+	rows += ` OR (fault ` + in(dialogs) + ` AND kind<>'lane.event' AND kind NOT ` + in(parentRoutedKinds) + ` AND lane ` + in(lanes) + `)`
 	if len(childLanes) > 0 {
-		args = append(args, dialogs...)
-		rows += ` OR (fault IN (?,?) AND kind ` + in(parentRoutedKinds) + ` AND lane ` + in(childLanes) + `)`
+		rows += ` OR (fault ` + in(dialogs) + ` AND kind ` + in(parentRoutedKinds) + ` AND lane ` + in(childLanes) + `)`
 	}
+	dialogMarks := strings.TrimSuffix(strings.Repeat("?,", len(dialogs)), ",")
 	// A revived copy refused at a dialog typed nothing, so its row gets the
 	// revive back (hk 11019, hk 11940). The refusal is read from the row, whose
 	// fault was recorded after the copy was taken (hk 11028): a failed write
 	// here is made again at the next wake, which no report or drop has to repeat.
 	if _, err := s.db.ExecContext(ctx, s.q(`UPDATE delivery_obligations
 		SET revived=0,revive_requested=0,labelled=CASE WHEN labelled>0 THEN labelled-1 ELSE 0 END
-		WHERE revived=1 AND fault IN (?,?) AND revive_requested>0 AND last_fault_at>revive_requested AND `+obligationOpen+` AND (`+rows+`)`),
-		append(slices.Clone(dialogs), args...)...); err != nil {
+		WHERE revived=1 AND fault IN (`+dialogMarks+`) AND revive_requested>0 AND last_fault_at>revive_requested AND `+obligationOpen+` AND (`+rows+`)`),
+		append(anyStrings(dialogs), args...)...); err != nil {
 		return false, err
 	}
 	eligible := obligationOpen + ` AND revived=0 AND (` + rows + `)`
@@ -99,8 +99,8 @@ func (s *laneInboxStore) requestObligationRevive(parent context.Context, lanes [
 	}
 	// next_at=0 puts the row at the head of the next pass.
 	result, err := s.db.ExecContext(ctx, s.q(`UPDATE delivery_obligations SET revive_requested=?,next_at=0,updated_at=?
-		WHERE id=? AND fault IN (?,?,?) AND revived=0 AND revive_requested=0 AND `+obligationOpen),
-		append([]any{now.UnixMilli(), now.UnixMilli(), id}, untyped...)...)
+		WHERE id=? AND fault IN (`+strings.TrimSuffix(strings.Repeat("?,", len(untyped)), ",")+`) AND revived=0 AND revive_requested=0 AND `+obligationOpen),
+		append([]any{now.UnixMilli(), now.UnixMilli(), id}, anyStrings(untyped)...)...)
 	if err != nil {
 		return false, err
 	}
@@ -141,4 +141,13 @@ func (s *laneInboxStore) releaseObligationRevive(parent context.Context, o openO
 		WHERE id=? AND state='`+obligationOwed+`' AND revived=1 AND labelled=? AND next_at=?`),
 		o.reviveRequested, due.UnixMilli(), o.id, o.labelled+1, next.UnixMilli())
 	return err
+}
+
+// anyStrings widens values for a query's argument list.
+func anyStrings(values []string) []any {
+	out := make([]any, len(values))
+	for index, value := range values {
+		out[index] = value
+	}
+	return out
 }
