@@ -108,3 +108,29 @@ func TestSubmitSpawnReturnsTheJobUsedLineWithoutReplayAdvice(t *testing.T) {
 	err := a.SubmitSpawn(t.Context(), s)
 	assertUsedRefusal(t, "submit spawn", err, usedWithFreeNameLine)
 }
+
+// The CLI prints the refusal table's hint under the line. Both the line's own
+// words ("the brief key") and a job name can match a broader row, whose hint
+// would name a repair that does not apply.
+func TestJobUsedRefusalHasItsOwnFixHint(t *testing.T) {
+	for name, body := range map[string]string{
+		"free name offered":       usedWithFreeName,
+		"no free name":            `{"error":"job_already_claimed","job":"test-job","used_state":"completed"}`,
+		"name holds a row's word": `{"error":"job_already_claimed","job":"trust-workspace-brief","used_state":"completed"}`,
+		"no job in the body":      `{"error":"job_already_claimed","used_state":"completed"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			plan := planClientFor(t, http.StatusConflict, json.RawMessage(body))
+			_, err := plan.Plan(t.Context(), Submission{})
+			if err == nil {
+				t.Fatal("no refusal")
+			}
+			if fix := spawnRefusalFix(err); !strings.Contains(fix, "free name") || !strings.Contains(fix, "--job") || strings.Contains(fix, "brief file") {
+				t.Fatalf("fix=%q for %q", fix, err)
+			}
+			if code := SpawnRefusalCode(err.Error(), exitDuplicate); code != "duplicate" {
+				t.Fatalf("code=%q, want duplicate", code)
+			}
+		})
+	}
+}
