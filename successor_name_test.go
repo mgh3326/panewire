@@ -48,7 +48,7 @@ func TestSuccessorLabelRefusesNamesOutsideHerdrCharset(t *testing.T) {
 		t.Fatalf("job pw.job_2 -> %q ok=%v, want pw.job_2-q1", job, ok)
 	}
 	for _, label := range []string{"Mwr-1-p1", "1mwr-p1", "mwr.p1"} {
-		old := fleet.Submission{Args: []string{"--job", label, "-l", label}}
+		old := fleet.Submission{Brief: "the task", Args: []string{"--job", label, "-l", label}}
 		if _, err := quotaReplacementRequest(old, label, label+"-q1", "claude", "reviewer"); err == nil {
 			t.Fatalf("a successor with label %q was built", label)
 		}
@@ -60,7 +60,7 @@ func TestQuotaReplaceSuccessorLabelFitsHerdr(t *testing.T) {
 	if !ok || n != 1 || len(job) > successorNameMax {
 		t.Fatalf("q1 job %q n=%d ok=%v", job, n, ok)
 	}
-	old := fleet.Submission{Args: []string{"--job", mergewakeReviewerLabel, "-l", mergewakeReviewerLabel, "--report-relative", mergewakeReviewerLabel + "/report.md"}}
+	old := fleet.Submission{Brief: "the task", Args: []string{"--job", mergewakeReviewerLabel, "-l", mergewakeReviewerLabel, "--report-relative", mergewakeReviewerLabel + "/report.md"}}
 	next, err := quotaReplacementRequest(old, mergewakeReviewerLabel, job, "claude", "reviewer")
 	if err != nil {
 		t.Fatalf("quotaReplacementRequest: %v", err)
@@ -93,7 +93,7 @@ func TestQuotaReplaceSuccessorLabelFitsHerdr(t *testing.T) {
 }
 
 func TestQuotaReplaceRequestRefusesAMismatchedJob(t *testing.T) {
-	old := fleet.Submission{Args: []string{"--job", "mwr-9-p1", "-l", "mwr-9-p1"}}
+	old := fleet.Submission{Brief: "the task", Args: []string{"--job", "mwr-9-p1", "-l", "mwr-9-p1"}}
 	if _, err := quotaReplacementRequest(old, "mwr-9-p1", "mwr-9-p1-q2", "claude", "reviewer"); err == nil {
 		t.Fatal("a successor that is not the next quota replacement was built")
 	}
@@ -137,7 +137,7 @@ func TestEscalateAuthorShortenedLadderKeepsItsStep(t *testing.T) {
 }
 
 func TestHandoverSuccessorUsesTheSharedLabelHelper(t *testing.T) {
-	old := fleet.Submission{Args: []string{"--job", mergewakeReviewerLabel, "-l", mergewakeReviewerLabel, "--report-relative", mergewakeReviewerLabel + "/report.md"}, Repository: fleet.Repository{Name: "panewire", Checkout: &fleet.HubCheckout{Origin: "https://example.test/panewire.git"}}}
+	old := fleet.Submission{Brief: "the task", Args: []string{"--job", mergewakeReviewerLabel, "-l", mergewakeReviewerLabel, "--report-relative", mergewakeReviewerLabel + "/report.md"}, Repository: fleet.Repository{Name: "panewire", Checkout: &fleet.HubCheckout{Origin: "https://example.test/panewire.git"}}}
 	job, _, ok := quotaReplacementJob(mergewakeReviewerLabel)
 	if !ok {
 		t.Fatalf("no q1 job for %q", mergewakeReviewerLabel)

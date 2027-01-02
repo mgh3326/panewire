@@ -742,7 +742,7 @@ func (h *HubServer) releaseEndedJobRole(ctx context.Context, job string) {
 	if err != nil {
 		return
 	}
-	submission, err := fleet.ValidateSubmission(holder.Request)
+	submission, err := storedSpawn(holder.Request)
 	if err != nil || !submission.HoldsTaskRole() {
 		return
 	}

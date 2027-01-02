@@ -30,6 +30,11 @@ func (h *HubServer) recoverDeferredPlacementSnapshot(parent context.Context, d p
 	if err != nil {
 		return false, nil, err
 	}
+	// Recorded with no body is a cleared one: nothing is left to merge into, and
+	// the deferred copy is dropped.
+	if recorded && len(payload) == 0 {
+		return true, nil, nil
+	}
 	base := &placementDeferredBase{Exists: len(payload) != 0, Payload: payload, Delivery: delivery}
 	previousDelivery := delivery
 	if d.Delivery != "" {

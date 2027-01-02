@@ -11,8 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/mgh3326/panewire/internal/fleet"
 )
 
 // A request bound to a node stays reconciling or deadline_exceeded until its
@@ -206,7 +204,7 @@ func (h *HubServer) finishUnownedSpawn(ctx context.Context, task hubSpawnTask, o
 // at most the one slot its request id reserved, so it is freed by that id alone
 // and never stays stuck behind a role it no longer names.
 func (h *HubServer) releaseSpawnRole(ctx context.Context, task hubSpawnTask) error {
-	spawn, err := fleet.ValidateSubmission(task.Request)
+	spawn, err := storedSpawn(task.Request)
 	if err != nil {
 		return h.inbox.store.releaseCompletedSpawnRoleOf(ctx, task.Request.RequestID)
 	}

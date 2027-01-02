@@ -67,7 +67,7 @@ func (s *laneInboxStore) saveSpawnPlacementSnapshot(parent context.Context, requ
 // spawnPlacementSnapshot reads the persisted placement trace of one attempt,
 // its placing App's delivery settings, and whether its record was already
 // produced. The dispatch scheduler (hk 4581) looks attempts up by request id
-// and attempt through this method.
+// and attempt through this method. A cleared body is no snapshot.
 func (s *laneInboxStore) spawnPlacementSnapshot(parent context.Context, requestID string, attempt int) (payload []byte, delivery string, recorded bool, err error) {
 	ctx, done := s.op(parent)
 	defer done()
@@ -76,6 +76,9 @@ func (s *laneInboxStore) spawnPlacementSnapshot(parent context.Context, requestI
 	err = s.db.QueryRowContext(ctx, s.q(`SELECT payload,delivery,recorded FROM spawn_placement_snapshots WHERE request_id=? AND attempt=?`), requestID, attempt).Scan(&raw, &delivery, &marked)
 	if err == sql.ErrNoRows {
 		return nil, "", false, nil
+	}
+	if raw == oldRowsClearedSnapshot {
+		return nil, delivery, marked == 1, err
 	}
 	return []byte(raw), delivery, marked == 1, err
 }
@@ -202,6 +205,9 @@ func (s *laneInboxStore) freezeSpawnPlacementForRetry(ctx context.Context, tx *s
 	if err != nil {
 		return err
 	}
+	if raw == oldRowsClearedSnapshot {
+		return nil
+	}
 	var trace fleet.PlacementTrace
 	if err := json.Unmarshal([]byte(raw), &trace); err != nil {
 		return err
@@ -243,6 +249,9 @@ func (s *laneInboxStore) pendingPlacementSnapshots(parent context.Context) ([]pe
 		var row pendingPlacementSnapshot
 		if err := rows.Scan(&row.RequestID, &row.Attempt, &row.Job, &row.Status, &row.CurrentAttempt, &row.Payload, &row.Delivery); err != nil {
 			return nil, err
+		}
+		if string(row.Payload) == oldRowsClearedSnapshot {
+			continue
 		}
 		row.Status = spawnLogicalStatus(row.Status)
 		out = append(out, row)
@@ -780,6 +789,11 @@ func (s *laneInboxStore) saveDeferredPlacementSnapshot(parent context.Context, d
 	}
 	if err != nil {
 		return false, nil, err
+	}
+	// The attempt's record was sealed long ago and its body cleared: the
+	// deferred copy is dropped.
+	if payload == oldRowsClearedSnapshot && recorded == 1 {
+		return true, nil, nil
 	}
 	observed := &placementDeferredBase{Exists: true, Payload: []byte(payload), Delivery: delivery}
 	if payload == string(d.Payload) && delivery == d.Delivery {

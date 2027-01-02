@@ -127,7 +127,7 @@ func (h *HubServer) releaseLadderStage(ctx context.Context, id, reason string) (
 	}
 	// The role key and the restore target are read as the expiry pass reads
 	// them: the holder's submission names the role, the record the task.
-	spawn, err := fleet.ValidateSubmission(holder.Request)
+	spawn, err := storedSpawn(holder.Request)
 	if err != nil {
 		return hubLadderReleaseBody{RequestID: id, Job: step.Parent, Error: "job_unreadable"}, http.StatusConflict
 	}

@@ -32,6 +32,9 @@ type laneInboxStore struct {
 	life  context.Context
 	abort context.CancelFunc
 	mu    sync.Mutex
+	// claimGate holds spawn claims off while the old-rows clearing empties a
+	// batch of briefs (hub_old_rows_prune.go).
+	claimGate sync.RWMutex
 	// notify is closed and replaced when a new unread item lands (an
 	// inbox-class item or a must-ack one), waking every long-poll waiter so
 	// they re-check for unread work.

@@ -203,6 +203,10 @@ func quotaReplacementExcludePool(pool, stopPool, reason, profile string, account
 // stop spent (the stop's own pool through fleet.BandKey, not always the record
 // pool). Callers that build a guarded hand-over add its continuation note.
 func quotaReplacementRequest(old fleet.Submission, oldJob, newJob, exclude string, role string) (fleet.Submission, error) {
+	// Its callers add notes to the brief, and notes alone are not a brief.
+	if briefCleared(old) {
+		return fleet.Submission{}, errBriefCleared
+	}
 	wantJob, n, ok := quotaReplacementJob(oldJob)
 	if !ok || wantJob != newJob {
 		return fleet.Submission{}, fmt.Errorf("%q is not the quota replacement of %q", newJob, oldJob)
@@ -379,7 +383,7 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 		// node sends the stop again, not on a guess.
 		return retryLater("holder_unavailable", "error", err.Error())
 	}
-	prior, err := fleet.ValidateSubmission(holder.Request)
+	prior, err := storedSpawn(holder.Request)
 	if err != nil {
 		fileLoss()
 		return skip("unreadable_request")
@@ -507,6 +511,9 @@ func (h *HubServer) replaceQuotaStoppedAck(ctx context.Context, machine string, 
 			return retryLater("give_up_"+reason+"_retry", kv...)
 		}
 		return skip(reason, kv...)
+	}
+	if briefCleared(holder.Request) {
+		return giveUp(oldRowsBriefCleared)
 	}
 	newJob, n, ok := quotaReplacementJob(event.JobID)
 	if !ok {
@@ -1028,7 +1035,7 @@ func (h *HubServer) quotaSuccessorPending(ctx context.Context, app *fleet.App, s
 	if holder.Status != "succeeded" || !quotaLineageHolds(successor, holder, successor.ReplacedFrom) {
 		return quotaSuccessorImpossibleState, []string{"hub_quota_replace.go:latestSpawnForJob"}, "", nil
 	}
-	prior, err := fleet.ValidateSubmission(holder.Request)
+	prior, err := storedSpawn(holder.Request)
 	if err != nil || prior.Role != "reviewer" {
 		return quotaSuccessorImpossibleState, []string{"hub_quota_replace.go:latestSpawnForJob"}, "", nil
 	}
@@ -1235,7 +1242,7 @@ func (h *HubServer) finishQuotaReplacement(ctx context.Context, app *fleet.App, 
 	if err != nil || holder.Status != "succeeded" || !quotaLineageHolds(successor, holder, old) {
 		return quotaPointerPending
 	}
-	prior, err := fleet.ValidateSubmission(holder.Request)
+	prior, err := storedSpawn(holder.Request)
 	if err != nil || prior.Role != "reviewer" {
 		return quotaPointerPending
 	}

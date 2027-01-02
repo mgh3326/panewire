@@ -579,7 +579,7 @@ func TestEscalateAuthorLateStaleCheckoutReleasesReservationAndKeepsOperation(t *
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := store.saveSpawnPlacementSnapshot(t.Context(), active.Request.RequestID, active.Attempt, []byte("{}"), ""); err != nil {
+			if err := store.saveSpawnPlacementSnapshot(t.Context(), active.Request.RequestID, active.Attempt, []byte(`{"chosen":""}`), ""); err != nil {
 				t.Fatal(err)
 			}
 			if mode == "role_already_cleared" {

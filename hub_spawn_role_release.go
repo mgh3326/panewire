@@ -416,7 +416,7 @@ func (h *HubServer) supersedeRetryableHolders(ctx context.Context, app *fleet.Ap
 		return
 	}
 	for _, holder := range holders {
-		prior, err := fleet.ValidateSubmission(holder.Request)
+		prior, err := storedSpawn(holder.Request)
 		if err != nil || prior.RoleKey() != spawn.RoleKey() || holder.Request.RequestID == request.RequestID || holder.Job == spawn.Job {
 			continue
 		}

@@ -18,9 +18,10 @@ import (
 
 // The old-rows list (docs/hub-spawn-operations.md, "Old rows"). Once a UTC day
 // the hub writes one hk document that counts the brief texts of ended spawn
-// requests, and their placement snapshot bodies, that could be cleared. It
-// clears nothing: every statement here is a SELECT outside any transaction. The
-// document holds counts and one hash per set, never an id, a job or a text.
+// requests, and their placement snapshot bodies, that could be cleared. The
+// list clears nothing: every statement here is a SELECT. The clearing is
+// hub_old_rows_prune.go and tests each row with the functions here. The document
+// holds counts and one hash per set, never an id, a job or a text.
 
 const (
 	hubOldRowsDocKey  = "ops/hub-old-rows"
@@ -45,6 +46,7 @@ const (
 	oldSnapshotNoOperation   = "no_operation"
 	oldSnapshotNotEnded      = "operation_not_ended"
 	oldSnapshotEndedRecently = "operation_ended_within_30_days"
+	oldSnapshotCleared       = "cleared"
 )
 
 // oldRowsHolds is what keeps an ended operation's brief, as SQL: everything
@@ -126,9 +128,12 @@ func (t *oldRowsTally) done() oldRowsSet {
 // itself is measured and dropped.
 type oldOperation struct {
 	id, job, status string
+	attempt         int
 	endedMS         int64
 	briefBytes      int
 	briefHKDoc      bool
+	// sum is over the whole payload.
+	sum [sha256.Size]byte
 	// replaces is the job this operation takes over from, by each place that
 	// can name one.
 	replaces []string
@@ -140,43 +145,72 @@ type oldSnapshot struct {
 	requestID         string
 	attempt, recorded int
 	bytes             int
-	outbox            bool
-	// status and endedMS are the operation's; status is empty without one.
-	status  string
-	endedMS int64
+	outbox, cleared   bool
+	sum               [sha256.Size]byte
+	// status, opAttempt and endedMS are the operation's; status is empty
+	// without one.
+	status    string
+	opAttempt int
+	endedMS   int64
+}
+
+// oldOperationSelect is the columns scanOldOperation reads.
+const oldOperationSelect = `SELECT request_id,job,status,attempt,terminal_ms,replaced_from,payload FROM spawn_operations`
+
+// scanOldOperation reads one oldOperationSelect row, and returns the payload
+// beside it so that a page does not keep every brief.
+func scanOldOperation(rows *sql.Rows) (oldOperation, string, error) {
+	var row oldOperation
+	var replacedFrom sql.NullString
+	var payload string
+	if err := rows.Scan(&row.id, &row.job, &row.status, &row.attempt, &row.endedMS, &replacedFrom, &payload); err != nil {
+		return oldOperation{}, "", err
+	}
+	row.sum = sha256.Sum256([]byte(payload))
+	if replacedFrom.String != "" {
+		row.replaces = append(row.replaces, replacedFrom.String)
+	}
+	// A payload that does not decode has no brief to clear.
+	var request fleet.Submission
+	if json.Unmarshal([]byte(payload), &request) == nil {
+		row.briefBytes = len(request.Brief)
+		row.briefHKDoc = strings.HasPrefix(hubSpawnFlagArg(request.Args, "-p"), "hk:doc/")
+		if step := request.LadderStep; step != nil {
+			row.replaces = append(row.replaces, step.Parent)
+		}
+		// A reviewer or consult child names its parent and replaces nothing.
+		if parent := hubSpawnFlagArg(request.Args, "--parent-job"); parent != "" && firstNonEmptyString(hubSpawnFlagArg(request.Args, "--role"), "implementer") == "implementer" {
+			row.replaces = append(row.replaces, parent)
+		}
+	}
+	return row, payload, nil
+}
+
+// oldRowsEndKeep is why an operation's end keeps its rows, or "" when it ended
+// before cutMS.
+func oldRowsEndKeep(status string, endedMS, cutMS int64) string {
+	switch {
+	case !spawnTerminalStatus(status) || endedMS <= 0:
+		return oldRowNotEnded
+	case endedMS >= cutMS:
+		return oldRowEndedRecently
+	}
+	return ""
 }
 
 // oldOperationsPage reads the operations after the request id `after`, in
 // primary key order, and names the holds of those that ended before cutMS.
 func (s *laneInboxStore) oldOperationsPage(ctx context.Context, after string, limit int, cutMS int64) ([]oldOperation, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT request_id,job,status,terminal_ms,replaced_from,payload FROM spawn_operations WHERE request_id>? ORDER BY request_id LIMIT ?`), after, limit)
+	rows, err := s.db.QueryContext(ctx, s.q(oldOperationSelect+` WHERE request_id>? ORDER BY request_id LIMIT ?`), after, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var page []oldOperation
 	for rows.Next() {
-		var row oldOperation
-		var replacedFrom sql.NullString
-		var payload string
-		if err := rows.Scan(&row.id, &row.job, &row.status, &row.endedMS, &replacedFrom, &payload); err != nil {
+		row, _, err := scanOldOperation(rows)
+		if err != nil {
 			return nil, err
-		}
-		if replacedFrom.String != "" {
-			row.replaces = append(row.replaces, replacedFrom.String)
-		}
-		// A payload that does not decode has no brief to clear.
-		var request fleet.Submission
-		if json.Unmarshal([]byte(payload), &request) == nil {
-			row.briefBytes = len(request.Brief)
-			row.briefHKDoc = strings.HasPrefix(hubSpawnFlagArg(request.Args, "-p"), "hk:doc/")
-			if step := request.LadderStep; step != nil {
-				row.replaces = append(row.replaces, step.Parent)
-			}
-			// A reviewer or consult child names its parent and replaces nothing.
-			if parent := hubSpawnFlagArg(request.Args, "--parent-job"); parent != "" && firstNonEmptyString(hubSpawnFlagArg(request.Args, "--role"), "implementer") == "implementer" {
-				row.replaces = append(row.replaces, parent)
-			}
 		}
 		page = append(page, row)
 	}
@@ -186,58 +220,107 @@ func (s *laneInboxStore) oldOperationsPage(ctx context.Context, after string, li
 	if err := rows.Close(); err != nil || len(page) == 0 {
 		return page, err
 	}
-	return page, s.oldOperationHolds(ctx, page, after, cutMS)
+	// One statement over the page's key range.
+	held, err := s.oldOperationHolds(ctx, s.db, `so.request_id>? AND so.request_id<=?`, []any{after, page[len(page)-1].id}, cutMS)
+	if err != nil {
+		return nil, err
+	}
+	for i := range page {
+		page[i].holds = held[page[i].id]
+	}
+	return page, nil
 }
 
-// oldOperationHolds fills each page row's holds, in one statement over the
-// page's key range.
-func (s *laneInboxStore) oldOperationHolds(ctx context.Context, page []oldOperation, after string, cutMS int64) error {
-	last := page[len(page)-1].id
+// oldRowsQuerier is the read side of a database or a transaction.
+type oldRowsQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// oldOperationHolds names, by request id, the holds of the operations that keys
+// selects and that ended before cutMS.
+func (s *laneInboxStore) oldOperationHolds(ctx context.Context, q oldRowsQuerier, keys string, keyArgs []any, cutMS int64) (map[string][]string, error) {
 	var parts []string
 	var args []any
 	for _, hold := range oldRowsHolds {
-		parts = append(parts, `SELECT '`+hold.reason+`',so.request_id FROM spawn_operations so WHERE so.request_id>? AND so.request_id<=? AND `+spawnEndedBefore+` AND `+hold.when)
-		args = append(args, after, last, cutMS)
+		parts = append(parts, `SELECT '`+hold.reason+`',so.request_id FROM spawn_operations so WHERE `+keys+` AND `+spawnEndedBefore+` AND `+hold.when)
+		args = append(append(args, keyArgs...), cutMS)
 	}
-	rows, err := s.db.QueryContext(ctx, s.q(strings.Join(parts, " UNION ALL ")), args...)
+	rows, err := q.QueryContext(ctx, s.q(strings.Join(parts, " UNION ALL ")), args...)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
 	held := map[string][]string{}
 	for rows.Next() {
 		var reason, id string
 		if err := rows.Scan(&reason, &id); err != nil {
-			return err
+			return nil, err
 		}
 		held[id] = append(held[id], reason)
 	}
-	for i := range page {
-		page[i].holds = held[page[i].id]
+	return held, rows.Err()
+}
+
+// oldSnapshotSelect is the columns scanOldSnapshot reads.
+const oldSnapshotSelect = `SELECT p.request_id,p.attempt,p.recorded,p.payload,CASE WHEN EXISTS (SELECT 1 FROM placement_record_outbox x WHERE x.request_id=p.request_id AND x.attempt=p.attempt) THEN 1 ELSE 0 END,o.status,o.attempt,o.terminal_ms FROM spawn_placement_snapshots p LEFT JOIN spawn_operations o ON o.request_id=p.request_id`
+
+// scanOldSnapshot reads one oldSnapshotSelect row, and returns the payload
+// beside it.
+func scanOldSnapshot(rows *sql.Rows) (oldSnapshot, string, error) {
+	var row oldSnapshot
+	var payload string
+	var outbox int
+	var status sql.NullString
+	var opAttempt, ended sql.NullInt64
+	if err := rows.Scan(&row.requestID, &row.attempt, &row.recorded, &payload, &outbox, &status, &opAttempt, &ended); err != nil {
+		return oldSnapshot{}, "", err
 	}
-	return rows.Err()
+	row.bytes, row.outbox, row.cleared = len(payload), outbox != 0, payload == oldRowsClearedSnapshot
+	row.sum = sha256.Sum256([]byte(payload))
+	row.status, row.opAttempt, row.endedMS = status.String, int(opAttempt.Int64), ended.Int64
+	return row, payload, nil
+}
+
+// oldSnapshotKeeps is every reason that keeps a snapshot body; none means it can
+// be cleared.
+func oldSnapshotKeeps(row oldSnapshot, cutMS int64) []string {
+	var kept []string
+	if row.recorded != 1 {
+		kept = append(kept, oldSnapshotNotRecorded)
+	}
+	if row.outbox {
+		kept = append(kept, oldSnapshotOutbox)
+	}
+	if row.status == "" {
+		kept = append(kept, oldSnapshotNoOperation)
+	} else {
+		switch oldRowsEndKeep(row.status, row.endedMS, cutMS) {
+		case oldRowNotEnded:
+			kept = append(kept, oldSnapshotNotEnded)
+		case oldRowEndedRecently:
+			kept = append(kept, oldSnapshotEndedRecently)
+		}
+	}
+	if len(kept) == 0 && row.cleared {
+		kept = append(kept, oldSnapshotCleared)
+	}
+	return kept
 }
 
 // oldSnapshotsPage reads the snapshots after (requestID, attempt), in primary
 // key order.
 func (s *laneInboxStore) oldSnapshotsPage(ctx context.Context, requestID string, attempt, limit int) ([]oldSnapshot, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT p.request_id,p.attempt,p.recorded,p.payload,CASE WHEN EXISTS (SELECT 1 FROM placement_record_outbox x WHERE x.request_id=p.request_id AND x.attempt=p.attempt) THEN 1 ELSE 0 END,o.status,o.terminal_ms FROM spawn_placement_snapshots p LEFT JOIN spawn_operations o ON o.request_id=p.request_id WHERE p.request_id>? OR (p.request_id=? AND p.attempt>?) ORDER BY p.request_id,p.attempt LIMIT ?`), requestID, requestID, attempt, limit)
+	rows, err := s.db.QueryContext(ctx, s.q(oldSnapshotSelect+` WHERE p.request_id>? OR (p.request_id=? AND p.attempt>?) ORDER BY p.request_id,p.attempt LIMIT ?`), requestID, requestID, attempt, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var page []oldSnapshot
 	for rows.Next() {
-		var row oldSnapshot
-		var payload string
-		var outbox int
-		var status sql.NullString
-		var ended sql.NullInt64
-		if err := rows.Scan(&row.requestID, &row.attempt, &row.recorded, &payload, &outbox, &status, &ended); err != nil {
+		row, _, err := scanOldSnapshot(rows)
+		if err != nil {
 			return nil, err
 		}
-		row.bytes, row.outbox = len(payload), outbox != 0
-		row.status, row.endedMS = status.String, ended.Int64
 		page = append(page, row)
 	}
 	return page, rows.Err()
@@ -256,6 +339,15 @@ type hubOldRows struct {
 	docRead func(context.Context, string) (string, bool, error)
 	// date is the UTC date of the last pass; only the loop touches it.
 	date string
+	// clearPath is the setting file of the clearing; empty keeps it off.
+	clearPath string
+	// clearWarned is the UTC date of the last warning about a broken setting.
+	clearWarned string
+	// beforeClearBatch runs before each batch of the clearing reads the
+	// setting, and beforeClearWrite inside the batch's transaction ahead of a
+	// row's update.
+	beforeClearBatch func(set string, batch int)
+	beforeClearWrite func(ctx context.Context, tx *sql.Tx, set, id string)
 }
 
 // oldRowsPages calls read for one page after another until a page comes short.
@@ -287,6 +379,19 @@ func (h *HubServer) oldRowsPages(ctx context.Context, set string, read func(ctx 
 // oldRowsList reads both sets and builds the document as of now. A failed page
 // fails the whole list.
 func (h *HubServer) oldRowsList(ctx context.Context, now time.Time) (oldRowsDoc, error) {
+	scan, err := h.oldRowsScan(ctx, now)
+	return scan.doc, err
+}
+
+// oldRowsScanned is the list and, for the clearing, the rows it may clear: the
+// listed snapshots, and the listed operations whose brief names an hk document.
+type oldRowsScanned struct {
+	doc                   oldRowsDoc
+	operations, snapshots []oldRowsCandidate
+}
+
+func (h *HubServer) oldRowsScan(ctx context.Context, now time.Time) (oldRowsScanned, error) {
+	var scan oldRowsScanned
 	store := h.inbox.store
 	cutoff := now.Add(-spawnOperationRetention)
 	cutMS := cutoff.UnixMilli()
@@ -314,11 +419,9 @@ func (h *HubServer) oldRowsList(ctx context.Context, now time.Time) (oldRowsDoc,
 					replaced[job] = true
 				}
 			}
-			switch {
-			case live || row.endedMS <= 0:
-				operations.keep(oldRowNotEnded)
-			case row.endedMS >= cutMS:
-				operations.keep(oldRowEndedRecently)
+			switch why := oldRowsEndKeep(row.status, row.endedMS, cutMS); {
+			case why != "":
+				operations.keep(why)
 			case row.briefBytes == 0:
 				operations.keep(oldRowNoBrief)
 			default:
@@ -329,7 +432,7 @@ func (h *HubServer) oldRowsList(ctx context.Context, now time.Time) (oldRowsDoc,
 		return len(page), nil
 	})
 	if err != nil {
-		return oldRowsDoc{}, err
+		return scan, err
 	}
 	hkDoc, noHKDoc := 0, 0
 	for _, row := range ended {
@@ -343,12 +446,13 @@ func (h *HubServer) oldRowsList(ctx context.Context, now time.Time) (oldRowsDoc,
 		operations.list(row.id, row.status, row.endedMS, row.briefBytes)
 		if row.briefHKDoc {
 			hkDoc++
+			scan.operations = append(scan.operations, oldRowsCandidate{id: row.id, status: row.status, attempt: row.attempt, endedMS: row.endedMS, size: row.briefBytes, sum: row.sum})
 		} else {
 			noHKDoc++
 		}
 	}
 
-	snapshots := newOldRowsTally(oldSnapshotNotRecorded, oldSnapshotOutbox, oldSnapshotNoOperation, oldSnapshotNotEnded, oldSnapshotEndedRecently)
+	snapshots := newOldRowsTally(oldSnapshotNotRecorded, oldSnapshotOutbox, oldSnapshotNoOperation, oldSnapshotNotEnded, oldSnapshotEndedRecently, oldSnapshotCleared)
 	requestID, attempt := "", 0
 	err = h.oldRowsPages(ctx, "snapshots", func(ctx context.Context, limit int) (int, error) {
 		page, err := store.oldSnapshotsPage(ctx, requestID, attempt, limit)
@@ -357,35 +461,24 @@ func (h *HubServer) oldRowsList(ctx context.Context, now time.Time) (oldRowsDoc,
 		}
 		for _, row := range page {
 			requestID, attempt = row.requestID, row.attempt
-			var kept []string
-			if row.recorded != 1 {
-				kept = append(kept, oldSnapshotNotRecorded)
-			}
-			if row.outbox {
-				kept = append(kept, oldSnapshotOutbox)
-			}
-			switch {
-			case row.status == "":
-				kept = append(kept, oldSnapshotNoOperation)
-			case !spawnTerminalStatus(row.status) || row.endedMS <= 0:
-				kept = append(kept, oldSnapshotNotEnded)
-			case row.endedMS >= cutMS:
-				kept = append(kept, oldSnapshotEndedRecently)
-			}
+			kept := oldSnapshotKeeps(row, cutMS)
 			if len(kept) != 0 {
 				snapshots.keep(kept...)
 				continue
 			}
-			snapshots.list(fmt.Sprintf("%s/%d", row.requestID, row.attempt), row.status, row.endedMS, row.bytes)
+			candidate := oldRowsCandidate{id: row.requestID, snapshot: row.attempt, status: row.status, attempt: row.opAttempt, endedMS: row.endedMS, size: row.bytes, sum: row.sum}
+			snapshots.list(candidate.listID(), row.status, row.endedMS, row.bytes)
+			scan.snapshots = append(scan.snapshots, candidate)
 		}
 		return len(page), nil
 	})
 	if err != nil {
-		return oldRowsDoc{}, err
+		return scan, err
 	}
-	return oldRowsDoc{V: hubOldRowsVersion, At: now, Cutoff: cutoff,
+	scan.doc = oldRowsDoc{V: hubOldRowsVersion, At: now, Cutoff: cutoff,
 		Operations: oldRowsOperations{oldRowsSet: operations.done(), BriefHKDoc: hkDoc, BriefNoHKDoc: noHKDoc},
-		Snapshots:  snapshots.done()}, nil
+		Snapshots:  snapshots.done()}
+	return scan, nil
 }
 
 // writeOldRows writes the day's document. One already written today stands, and
@@ -427,7 +520,8 @@ func (h *HubServer) writeOldRows(ctx context.Context) error {
 	return h.loopsPublish(writeCtx, hubOldRowsDocKey, string(raw))
 }
 
-// stepOldRows runs the pass at the first turn of each UTC date.
+// stepOldRows runs the list and then the clearing at the first turn of each UTC
+// date.
 func (h *HubServer) stepOldRows(ctx context.Context) {
 	h.loopTick(loopOldRows)
 	date := loopDateOf(h.now())
@@ -438,6 +532,12 @@ func (h *HubServer) stepOldRows(ctx context.Context) {
 	if err := h.writeOldRows(ctx); err != nil && ctx.Err() == nil {
 		h.loopNoteError(loopOldRows)
 		h.logger.Warn("hub old rows list not written; the next UTC date tries again", "key", hubOldRowsDocKey, "error", err)
+	}
+	// The clearing tests every row itself, so it does not wait on the list's
+	// document.
+	if err := h.clearOldRows(ctx); err != nil && ctx.Err() == nil {
+		h.loopNoteError(loopOldRows)
+		h.logger.Warn("hub old rows clearing did not complete", "key", hubOldRowsClearDocKey, "error", err)
 	}
 }
 
