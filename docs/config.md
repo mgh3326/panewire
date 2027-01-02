@@ -3296,8 +3296,8 @@ configuration refusal (exit 70) is not retried. If the second attempt fails
 too, the pane is already running, so the spawn still commits, but it says so:
 
 - `job.spawned` carries `lane_unregistered: true` and no `hub_lane`.
-- A spawn the hub's node executes sends no notice at the spawn. The node's
-  lane reconcile pass (every five minutes; see
+- A spawn the hub's node executes, in a daemon that has a jobs root, sends no
+  notice at the spawn. The node's lane reconcile pass (every five minutes; see
   [r19-lanes.md](r19-lanes.md)) registers the lane again. When the lane is still
   missing after two failed passes in a row, and the job is still live with its
   pane and its receipt still says unregistered, the `LANE_UNREGISTERED` event
@@ -3306,8 +3306,10 @@ too, the pane is already running, so the spawn still commits, but it says so:
   restart starts it again; the stable event id makes a repeat harmless. A
   notice that the lane does not take is tried again on the next pass. A job
   that ends, or whose pane is gone, gets none.
-- A spawn that no node loop stands behind (a local command) sends the event at
-  the spawn itself, after its one retry.
+- A spawn that no node loop stands behind (a local command, or a node daemon
+  without a jobs root) sends the event at the spawn itself, after its one retry.
+  A lane whose name another pane holds is not this job's route: nothing is
+  overwritten, and the job counts as a failed pass.
 - A `LANE_UNREGISTERED` lane event (type `blocked`, event id
   `<job>-lane-unregistered`) goes to the parent lane: the owner of the job. Its
   text names the job, the lane, the pane and the fix command, and, from the

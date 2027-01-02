@@ -11,7 +11,21 @@ import (
 // nodeSpawnContext is the context a spawn the hub's node executes runs under
 // (hub_spawn_node.go); the receipt carries its node request id.
 func nodeSpawnContext() context.Context {
-	return WithSpawnNodeRequestID(context.Background(), "node-request-1")
+	return WithNodeLaneReconcile(WithSpawnNodeRequestID(context.Background(), "node-request-1"))
+}
+
+// A node spawn in a daemon without a jobs root has no reconcile loop behind
+// it, so its lane notice goes out at the spawn.
+func TestNodeSpawnWithoutLaneReconcileAnnouncesAtSpawn(t *testing.T) {
+	a, s, _, emitted, _ := laneRegisterFixture(t, Result{Code: 6, Err: "lanes rejected"})
+	t.Setenv("PANEWIRE_LANE_STRICT", "")
+	ctx := WithSpawnNodeRequestID(context.Background(), "node-request-4")
+	if err := a.Spawn(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if len(*emitted) != 1 || !strings.Contains(flagValue((*emitted)[0].Args, "--text"), "LANE_UNREGISTERED") {
+		t.Fatalf("no loop behind the spawn, notices=%v: the lane's failure would go unreported", *emitted)
+	}
 }
 
 // A spawn the node executes whose registration fails sends no notice at the

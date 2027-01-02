@@ -1,9 +1,6 @@
 package fleet
 
-import (
-	"context"
-	"testing"
-)
+import "testing"
 
 // A takeover spawn a node executes registers its lane after job.spawned. When
 // both the takeover write and the own-label fallback fail, the spawn sends no
@@ -20,7 +17,7 @@ func TestNodeTakeoverLaneFailureLeavesNoticeToPass(t *testing.T) {
 		}
 		return original(c)
 	}
-	ctx := WithSpawnNodeRequestID(context.Background(), "node-request-3")
+	ctx := nodeSpawnContext()
 	if err := fx.a.Spawn(ctx, fx.s); err != nil {
 		t.Fatal(err)
 	}

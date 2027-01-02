@@ -216,3 +216,19 @@ func TestLaneNoticePendingFromTakeoverLaneFailure(t *testing.T) {
 		t.Fatal("a later registration did not retire the failure")
 	}
 }
+
+// A same-name row that another pane holds is not this job's route: the pass
+// registers nothing over it, and the job's notice goes out after the usual two
+// passes, with the cause saying so.
+func TestLaneNoticeSameNameRowOnOtherPaneIsNotRegistered(t *testing.T) {
+	s := &laneNoticeState{pending: true, lanes: map[string]hubLaneProjection{"lane": {Pane: "old-pane"}}}
+	r := newLaneNoticeReconciler(s)
+	r.pass(context.Background(), laneNoticeJob, laneNoticeAt(0))
+	r.pass(context.Background(), laneNoticeJob, laneNoticeAt(1))
+	if s.registers != 0 {
+		t.Fatalf("registrations over another pane's route = %d, want none", s.registers)
+	}
+	if len(s.notices) != 1 || s.notices[0].passes != 2 || !errors.Is(s.notices[0].cause, errLaneHeldByOtherPane) {
+		t.Fatalf("notices=%+v, want one after two passes naming the other pane", s.notices)
+	}
+}

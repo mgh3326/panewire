@@ -22,6 +22,10 @@ import (
 const laneReconcileInterval = 5 * time.Minute
 const laneReconcileBackoff = 30 * time.Minute
 
+// errLaneHeldByOtherPane is the cause of a pass that finds the job's lane name
+// routed to another pane.
+var errLaneHeldByOtherPane = errors.New("lane row targets another pane")
+
 // laneNoticePasses is how many failed passes in a row a job's lane gets before
 // the node sends its LANE_UNREGISTERED notice (one failed pass can be a hub blip).
 const laneNoticePasses = 2
@@ -74,13 +78,19 @@ func (r *laneReconciler) pass(ctx context.Context, jobs []HubActiveJob, now time
 		if job.Role == "builder" {
 			lane = job.OwnerLane
 		}
-		if _, ok := lanes[lane]; ok {
+		row, listed := lanes[lane]
+		if listed && row.Pane == job.Pane {
 			delete(r.retries, job.JobID)
 			continue
 		}
 		retry := r.retries[job.JobID]
 		failed := false
 		switch {
+		case listed:
+			// The lane name is another pane's route. It is left as it is (a
+			// registration never overwrites it), so this job's registration stays
+			// unresolved and counts as a failed pass.
+			failed, retry.cause = true, errLaneHeldByOtherPane
 		case lanes == nil && !r.isPending(job):
 			// Nothing in the job's ledger asks for a registration, and the list is
 			// unreadable: no registration is made.
