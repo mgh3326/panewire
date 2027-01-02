@@ -1,0 +1,50 @@
+[
+  {
+    "item": "event",
+    "payload": {
+      "contexts": {
+        "device": "<machine>",
+        "os": "<machine>",
+        "runtime": "<machine>",
+        "trace": {
+          "span_id": "<span_id>",
+          "trace_id": "<trace_id>"
+        }
+      },
+      "environment": "fleet",
+      "event_id": "<event_id>",
+      "fingerprint": [
+        "relay-dropped",
+        "cmd"
+      ],
+      "level": "warning",
+      "message": "RELAY_DROPPED cmd",
+      "modules": "<machine>",
+      "platform": "go",
+      "release": "panewire@dev",
+      "sdk": {
+        "integrations": [
+          "Environment",
+          "GlobalTags",
+          "IgnoreErrors",
+          "IgnoreTransactions",
+          "Modules"
+        ],
+        "name": "sentry.go",
+        "packages": [
+          {
+            "name": "sentry-go",
+            "version": "<sdk-version>"
+          }
+        ],
+        "version": "<sdk-version>"
+      },
+      "server_name": "<server_name>",
+      "tags": {
+        "lane": "lane-a"
+      },
+      "timestamp": "<time>",
+      "user": {}
+    }
+  }
+]

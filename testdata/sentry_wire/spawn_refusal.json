@@ -1,0 +1,133 @@
+[
+  {
+    "item": "event",
+    "payload": {
+      "contexts": {
+        "device": "<machine>",
+        "os": "<machine>",
+        "runtime": "<machine>",
+        "trace": {
+          "span_id": "<span_id>",
+          "trace_id": "<trace_id>"
+        }
+      },
+      "environment": "fleet",
+      "event_id": "<event_id>",
+      "fingerprint": [
+        "spawn",
+        "launch",
+        "spawn_failed:foreground_missing"
+      ],
+      "level": "error",
+      "message": "SPAWN_FAILED launch/spawn_failed:foreground_missing",
+      "modules": "<machine>",
+      "platform": "go",
+      "release": "panewire@dev",
+      "sdk": {
+        "integrations": [
+          "Environment",
+          "GlobalTags",
+          "IgnoreErrors",
+          "IgnoreTransactions",
+          "Modules"
+        ],
+        "name": "sentry.go",
+        "packages": [
+          {
+            "name": "sentry-go",
+            "version": "<sdk-version>"
+          }
+        ],
+        "version": "<sdk-version>"
+      },
+      "server_name": "<server_name>",
+      "tags": {
+        "attempt": "1",
+        "host": "machine-a",
+        "job": "test-job",
+        "profile": "auto",
+        "rc": "70",
+        "reason": "spawn_failed:foreground_missing",
+        "request": "d676220b-e763-4af1-aefd-000000000001",
+        "role": "implementer",
+        "stage": "launch"
+      },
+      "timestamp": "<time>",
+      "user": {}
+    }
+  },
+  {
+    "item": "transaction",
+    "payload": {
+      "contexts": {
+        "device": "<machine>",
+        "os": "<machine>",
+        "runtime": "<machine>",
+        "trace": {
+          "op": "spawn",
+          "span_id": "<span_id>",
+          "trace_id": "<trace_id>"
+        }
+      },
+      "environment": "fleet",
+      "event_id": "<event_id>",
+      "level": "info",
+      "modules": "<machine>",
+      "platform": "go",
+      "release": "panewire@dev",
+      "sdk": {
+        "integrations": [
+          "Environment",
+          "GlobalTags",
+          "IgnoreErrors",
+          "IgnoreTransactions",
+          "Modules"
+        ],
+        "name": "sentry.go",
+        "packages": [
+          {
+            "name": "sentry-go",
+            "version": "<sdk-version>"
+          }
+        ],
+        "version": "<sdk-version>"
+      },
+      "server_name": "<server_name>",
+      "spans": [
+        {
+          "op": "queue",
+          "origin": "manual",
+          "parent_span_id": "<span_id>",
+          "span_id": "<span_id>",
+          "start_timestamp": "<time>",
+          "timestamp": "<time>",
+          "trace_id": "<trace_id>"
+        },
+        {
+          "op": "placement",
+          "origin": "manual",
+          "parent_span_id": "<span_id>",
+          "span_id": "<span_id>",
+          "start_timestamp": "<time>",
+          "timestamp": "<time>",
+          "trace_id": "<trace_id>"
+        }
+      ],
+      "start_timestamp": "<time>",
+      "tags": {
+        "host": "machine-a",
+        "job": "test-job",
+        "profile": "auto",
+        "rc": "70",
+        "role": "implementer"
+      },
+      "timestamp": "<time>",
+      "transaction": "runtug.spawn",
+      "transaction_info": {
+        "source": "custom"
+      },
+      "type": "transaction",
+      "user": {}
+    }
+  }
+]

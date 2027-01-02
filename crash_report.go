@@ -1,6 +1,7 @@
 package panewire
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/getsentry/sentry-go"
 	"github.com/mgh3326/panewire/internal/sentrybound"
@@ -37,6 +39,10 @@ const (
 	crashReportDailyBudget = 3
 	crashReportMaxBytes    = 16 << 10
 	crashReportFlush       = 10 * time.Second
+	// crashContextMaxJSON bounds the JSON of one context. Relay cuts a custom
+	// context at 8 KiB; the local file is deleted after Sentry's 2xx, so a cut
+	// tail is lost for good. The margin covers the context name and framing.
+	crashContextMaxJSON = 7 << 10
 )
 
 // runWithCrashReporting runs main with this process's crash output armed. It
@@ -237,6 +243,12 @@ func uploadCrashReports(dsn, tool, version string, paths []string) (sent int, er
 		ServerName:       fleetEventCode(fleetEventHost()),
 		HTTPTransport:    delivery,
 		BeforeSend:       sentrybound.ScrubEvent,
+		// The legacy transport: the telemetry buffer is the default since
+		// sentry-go 0.46, and the answer count below was built on this one.
+		DisableTelemetryBuffer: true,
+		// Client reports would add client_report items the crash path never
+		// sent before sentry-go 0.50.
+		DisableClientReports: true,
 	})
 	if err != nil {
 		return 0, err
@@ -294,7 +306,8 @@ func (d *crashDelivery) take() (accepted, rejected int) {
 }
 
 // crashReportEvent builds the event for one crash file: the panic line as the
-// exception value and the redacted, bounded traceback as extra data.
+// exception value and the redacted, bounded traceback as contexts, one
+// context per part (crashTracebackParts).
 func crashReportEvent(tool, path string) *sentry.Event {
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) == 0 {
@@ -307,11 +320,46 @@ func crashReportEvent(tool, path string) *sentry.Event {
 	event.Message = utf8PrefixWithin(first, 200)
 	event.Exception = []sentry.Exception{{Type: "fatal", Value: event.Message}}
 	event.Tags = map[string]string{"tool": tool}
-	event.Extra = map[string]any{"traceback": utf8PrefixWithin(text, crashReportMaxBytes)}
+	event.Contexts = map[string]sentry.Context{}
+	for i, part := range crashTracebackParts(utf8PrefixWithin(text, crashReportMaxBytes)) {
+		event.Contexts[crashContextName(i)] = sentry.Context{"traceback": part}
+	}
 	if info, err := os.Stat(path); err == nil {
 		event.Timestamp = info.ModTime().UTC()
 	}
 	return event
+}
+
+// crashTracebackParts cuts text into parts whose JSON strings each fit in
+// crashContextMaxJSON, on UTF-8 boundaries, so that the parts concatenate to
+// text. A quote or a control byte takes more JSON bytes than it has, and the
+// cut counts JSON bytes, not text bytes.
+func crashTracebackParts(text string) []string {
+	var parts []string
+	for text != "" {
+		size, taken := 2, 0 // the JSON quotes
+		for taken < len(text) {
+			r, width := utf8.DecodeRuneInString(text[taken:])
+			encoded, err := json.Marshal(string(r))
+			if err != nil || size+len(encoded)-2 > crashContextMaxJSON {
+				break
+			}
+			size += len(encoded) - 2
+			taken += width
+		}
+		parts = append(parts, utf8PrefixWithin(text, taken))
+		text = utf8SuffixWithin(text, len(text)-taken)
+	}
+	return parts
+}
+
+// crashContextName is the context that holds part i of the traceback: the
+// first is "crash", as in a single-context report, and the rest crash_2, ...
+func crashContextName(i int) string {
+	if i == 0 {
+		return "crash"
+	}
+	return "crash_" + strconv.Itoa(i+1)
 }
 
 // crashReportScrub redacts credentials and replaces the home directory, which

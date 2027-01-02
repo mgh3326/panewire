@@ -1,0 +1,51 @@
+[
+  {
+    "item": "event",
+    "payload": {
+      "contexts": {
+        "device": "<machine>",
+        "os": "<machine>",
+        "runtime": "<machine>",
+        "trace": {
+          "span_id": "<span_id>",
+          "trace_id": "<trace_id>"
+        }
+      },
+      "environment": "fleet",
+      "event_id": "<event_id>",
+      "fingerprint": [
+        "spawn-held-loop",
+        "main"
+      ],
+      "level": "warning",
+      "message": "SPAWN_HELD_LOOP main held 3 times in 10m0s",
+      "modules": "<machine>",
+      "platform": "go",
+      "release": "panewire@dev",
+      "sdk": {
+        "integrations": [
+          "Environment",
+          "GlobalTags",
+          "IgnoreErrors",
+          "IgnoreTransactions",
+          "Modules"
+        ],
+        "name": "sentry.go",
+        "packages": [
+          {
+            "name": "sentry-go",
+            "version": "<sdk-version>"
+          }
+        ],
+        "version": "<sdk-version>"
+      },
+      "server_name": "<server_name>",
+      "tags": {
+        "branch": "main",
+        "role_key": "implementer"
+      },
+      "timestamp": "<time>",
+      "user": {}
+    }
+  }
+]

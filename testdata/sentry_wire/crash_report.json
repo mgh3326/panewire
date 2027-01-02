@@ -1,0 +1,55 @@
+[
+  {
+    "item": "event",
+    "payload": {
+      "contexts": {
+        "crash": {
+          "traceback": "panic: boom while reading ~/work/panewire/main.go as [redacted]\n[redacted]\n\ngoroutine 1 [running]:\nmain.main()\n\t~/work/panewire/main.go:12 +0x1d\n"
+        },
+        "device": "<machine>",
+        "os": "<machine>",
+        "runtime": "<machine>",
+        "trace": {
+          "span_id": "<span_id>",
+          "trace_id": "<trace_id>"
+        }
+      },
+      "environment": "fleet",
+      "event_id": "<event_id>",
+      "exception": [
+        {
+          "type": "fatal",
+          "value": "panic: boom while reading ~/work/panewire/main.go as [redacted]"
+        }
+      ],
+      "level": "fatal",
+      "message": "panic: boom while reading ~/work/panewire/main.go as [redacted]",
+      "modules": "<machine>",
+      "platform": "go",
+      "release": "panewire@wire-test",
+      "sdk": {
+        "integrations": [
+          "Environment",
+          "GlobalTags",
+          "IgnoreErrors",
+          "IgnoreTransactions",
+          "Modules"
+        ],
+        "name": "sentry.go",
+        "packages": [
+          {
+            "name": "sentry-go",
+            "version": "<sdk-version>"
+          }
+        ],
+        "version": "<sdk-version>"
+      },
+      "server_name": "<server_name>",
+      "tags": {
+        "tool": "panewire"
+      },
+      "timestamp": "<time>",
+      "user": {}
+    }
+  }
+]
