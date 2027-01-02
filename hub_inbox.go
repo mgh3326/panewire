@@ -245,15 +245,25 @@ func (h *HubServer) receiveInbox(kind string, event *hubJobEventPayload, sender 
 	// names that job or that machine and pane (sinks included), the job's own
 	// route if any is not a sink and points at that machine and pane under an
 	// empty or same-job binding, and the newest order in the job-id lane is
-	// acknowledged. Any doubt leaves the notice blocked and its delivery alone.
+	// acknowledged. A finished job whose record a restart rebuilt without a
+	// pane is decided by its own route, bound to the job (see
+	// stallNoticePlainCase and docs/config.md, hk 12521). Any doubt leaves the
+	// notice blocked and its delivery alone.
 	if kind == "lane.event" && event.NotifyType == "blocked" && strings.HasPrefix(event.EventID, stallNoticeEventIDPrefix) {
-		if job, pane, ok := stallNoticeJobPane(event.EventID, event.Text); ok && h.stallNoticePlainCase(lane, job, pane, senderID) {
-			acked, err := h.inbox.store.newestOrderAcked(job)
-			if err != nil {
-				h.logger.Warn("stall notice acknowledgement read failed", "job", job, "error", h.inbox.store.loggable("stall notice acknowledgement", err))
-			} else if acked {
-				event.NotifyType = "info"
-				h.logger.Info("stall notice filed as info: newest order acknowledged", "job", job, "event_id", event.EventID)
+		if job, pane, ok := stallNoticeJobPane(event.EventID, event.Text); ok {
+			condition := h.stallNoticePlainCase(lane, job, pane, senderID)
+			if condition == "" {
+				acked, err := h.inbox.store.newestOrderAcked(job)
+				if err != nil {
+					h.logger.Warn("stall notice acknowledgement read failed", "job", job, "error", h.inbox.store.loggable("stall notice acknowledgement", err))
+				} else if acked {
+					event.NotifyType = "info"
+					h.logger.Info("stall notice filed as info: newest order acknowledged", "job", job, "event_id", event.EventID)
+				}
+			} else if acked, err := h.inbox.store.newestOrderAcked(job); err == nil && acked {
+				// The notice stays blocked; the log names the condition so the
+				// next silent miss can be read back (hk 12521). No notice text.
+				h.logger.Info("stall notice kept blocked: plain case failed", "job", job, "condition", condition, "event_id", event.EventID)
 			}
 		}
 	}
@@ -491,28 +501,59 @@ func (h *HubServer) jobTaskID(ctx context.Context, jobID string) (string, *fleet
 	return "", app, nil
 }
 
-// stallNoticePlainCase reports whether every condition other than the store
-// read holds for converting a stall notice: inbox-only destination lane, a
-// matching job record on the sender node at the notice pane whose agent label
-// is the job id, no other route naming the job or this machine and pane (sinks
-// included), and a valid own route if present. It reads one route snapshot.
-func (h *HubServer) stallNoticePlainCase(lane, job, pane, senderID string) bool {
-	if h.inbox.policy.inboxOnlyClass(lane, h.now()) == "" || senderID == "" {
-		return false
+// stallNoticePlainCase returns "" when every condition other than the store
+// read holds for converting a stall notice to info, and otherwise the name of
+// the first condition that fails. The conditions: an inbox-only destination
+// lane; a job record on the sender node with the job id as its agent label
+// whose pane is the notice's pane, or, for a finished job whose pane the hub
+// lost at a restart, no pane at all, which hands the decision to the job's own
+// route; no other route naming the job or this machine and pane (sinks
+// included). A record that names another node, label or pane fails, and so
+// does a record with no pane that is not finished. The route-decided rows need
+// a job route bound to the job (an empty binding does not count). It reads one
+// route snapshot. The rows are the paragraph on stall notices in docs/config.md
+// (hk 12521).
+func (h *HubServer) stallNoticePlainCase(lane, job, pane, senderID string) string {
+	if h.inbox.policy.inboxOnlyClass(lane, h.now()) == "" {
+		return "receiver not inbox-only"
+	}
+	if senderID == "" {
+		return "sender machine unknown"
 	}
 	h.mu.Lock()
 	record := h.jobs[job]
-	ok := record != nil && record.Node == senderID && record.AgentLabel == job && record.Pane == pane
+	routeDecides := false
+	condition := ""
+	switch {
+	case record == nil:
+		routeDecides = true
+	case record.Node != senderID || record.AgentLabel != job:
+		condition = "job record names another node or label"
+	case record.Pane == pane:
+		// The record agrees with the notice on node, label and pane.
+	case record.Pane != "":
+		condition = "job record names another pane"
+	case !record.Completed:
+		condition = "job record has no pane and is not finished"
+	default:
+		routeDecides = true
+	}
 	h.mu.Unlock()
-	if !ok {
-		return false
+	if condition != "" {
+		return condition
 	}
 	routes, raw := loadReportRelayRouteSnapshot(h.reportRelayPath)
+	own, hasOwn := routes[job]
+	switch {
+	case routeDecides && !hasOwn:
+		return "job route missing"
+	case routeDecides && own.Job != job:
+		return "job route not bound to the job"
+	case hasOwn && (own.Sink || own.Machine != senderID || own.Pane != pane || (own.Job != "" && own.Job != job)):
+		return "job route names another machine, pane or job, or is a sink"
+	}
 	for key, route := range routes {
 		if key == job {
-			if route.Sink || route.Machine != senderID || route.Pane != pane || (route.Job != "" && route.Job != job) {
-				return false
-			}
 			continue
 		}
 		machine, routePane := route.Machine, route.Pane
@@ -520,10 +561,10 @@ func (h *HubServer) stallNoticePlainCase(lane, job, pane, senderID string) bool 
 			machine, routePane = rawRoute.Machine, rawRoute.Pane
 		}
 		if route.Job == job || (machine == senderID && routePane == pane) {
-			return false
+			return "another route names the job or this machine and pane"
 		}
 	}
-	return true
+	return ""
 }
 
 // stallNoticeJobPane extracts <job> and <pane> from a stall notice whose text
