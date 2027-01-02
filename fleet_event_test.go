@@ -24,6 +24,11 @@ import (
 // directory, so a test that reaches the node's native quota measurement
 // without a fixture finds no credential instead of the developer's own login.
 func TestMain(m *testing.M) {
+	// The real-child watchdog tests run this binary as the child and as the
+	// daemon side (daemon_watchdog_process_test.go).
+	if rc, handled := daemonWatchdogTestProcess(os.Args); handled {
+		os.Exit(rc)
+	}
 	if rc, handled := artifactHookSupervisor(os.Args[1:], os.Stdout); handled {
 		os.Exit(rc)
 	}

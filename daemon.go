@@ -93,6 +93,10 @@ type Daemon struct {
 	startMu               sync.Mutex
 	started               bool
 	mu                    sync.Mutex
+	// watchdog starts the daemon watchdog with the state directory and returns
+	// its stop (daemon_watchdog.go). nil: no watchdog.
+	watchdog     func(stateDir string) (stop func())
+	watchdogStop func()
 	// socketLock and dbLock are the daemon's single-instance flocks. Their fds
 	// hold the locks for the daemon's life; Stop closes them and the kernel
 	// also drops them on process exit. The lock files themselves stay on disk.
@@ -234,6 +238,7 @@ func (d *Daemon) Start(ctx context.Context) (startErr error) {
 			_ = d.store.Close()
 			d.store = nil
 		}
+		d.stopWatchdog()
 		d.releaseDaemonLocks()
 	}()
 	// A second daemon must not reach the live socket or database: it would
@@ -279,6 +284,15 @@ func (d *Daemon) Start(ctx context.Context) (startErr error) {
 		}
 		d.store = s
 		openedStore = true
+	}
+	// Before the first child process of this start: a fork is what stood a
+	// daemon still.
+	if d.watchdog != nil {
+		if stateDB, err := resolvedSQLitePath(d.stateDBPath()); err != nil {
+			d.cfg.Logger.Warn("daemon watchdog not started; the daemon runs without it", "error", err)
+		} else {
+			d.watchdogStop = d.watchdog(filepath.Dir(stateDB))
+		}
 	}
 	guard := d.runGuard(ctx, "startup")
 	d.setCapabilities(guard)
@@ -1118,8 +1132,29 @@ func (d *Daemon) Stop() error {
 	if d.store != nil {
 		storeErr = d.store.Close()
 	}
+	// Last, so a stop that stands still is still watched.
+	d.stopWatchdog()
 	d.releaseDaemonLocks()
 	return storeErr
+}
+
+func (d *Daemon) stopWatchdog() {
+	if d.watchdogStop != nil {
+		d.watchdogStop()
+		d.watchdogStop = nil
+	}
+}
+
+// stateDBPath is the database path whose directory holds the daemon's own
+// diagnostic files.
+func (d *Daemon) stateDBPath() string {
+	if d.store != nil && d.store.Path() != "" {
+		return d.store.Path()
+	}
+	if d.cfg.DBPath != "" {
+		return d.cfg.DBPath
+	}
+	return defaultDBPath()
 }
 
 // stallInboxRoot is the inbox root the stall detector scans: the hub jobs
