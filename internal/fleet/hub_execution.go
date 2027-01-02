@@ -60,7 +60,13 @@ func (a *App) hubSpawn(request Submission) (Spawn, func(), error) {
 			a.Config.HostOrder = append(a.Config.HostOrder, localID)
 		}
 	}
-	a.Config.Local = map[string]any{"machine_id": "hub-coordinator", "spawn": false}
+	// The coordinator is not a place to run, so only the pool order of the
+	// replaced table stays: it says how this hub chooses, not what it offers.
+	local := map[string]any{"machine_id": "hub-coordinator", "spawn": false}
+	if path := str(a.Config.Local, "pool_policy"); path != "" {
+		local["pool_policy"] = path
+	}
+	a.Config.Local = local
 	for _, host := range a.Config.Hosts {
 		host["via"] = "hub"
 	}

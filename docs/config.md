@@ -95,7 +95,7 @@ local_delete_at = "drive_confirmed"
 | `presence_id` | `machine_id` | Identity this host uses in pacelever host-presence records. |
 | `brief_policy` | embedded policy | Path to the versioned brief-policy JSON; leading `~/` expands. |
 | `brief_preamble` | selected policy block | Explicit named preamble block for this host. |
-| `pool_policy` | embedded pool-order policy | Path to the versioned pool-order JSON used by automatic model selection. A file that differs from the built-in order is reported in `selection.pool_policy` and warned once. |
+| `pool_policy` | embedded pool-order policy | Path to the versioned pool-order JSON used by automatic model selection. A file that differs from the built-in order is reported in `selection.pool_policy` and warned once. A placement the hub makes uses the `[local].pool_policy` of the hub's own config; it is the one `[local]` key a hub placement keeps. See [the hub's pool order](#the-hubs-pool-order). |
 | `fleet_usage_alert_gb` | legacy/read-only | Retained config key; standalone disk alerts are not emitted in v0.1. |
 
 ### Go build cache across worktrees
@@ -1891,6 +1891,21 @@ and on `chosen` its `tier`, `grade`, `waste_risk`, `waste_group`,
 `--dry-run` prints `urgency=<v> source=<s> tiers=<a>><b>...` before the full
 record.
 
+### The hub's pool order
+
+For a hub-submitted spawn, the hub's own config names the pool-order file:
+`[local].pool_policy`, then `PANEWIRE_POOL_POLICY`, then the built-in order, as
+`panewire plan` on that host reads it. A named file that cannot be read refuses
+the placement. To check which order a hub uses, read the line it logs at start:
+
+| Line | Meaning |
+|---|---|
+| `hub pool order`, `source`, `differs_from_builtin` | The file's path, or `built-in pool order`, and the top-level keys whose values differ from the built-in order. |
+| `hub pool order unusable; placements are refused until it is fixed`, `source`, `error` | The file is unreadable or invalid. The hub still starts. |
+
+The hub reads the file again for every placement, so an edit applies without a
+restart; the line shows the order as it was at start.
+
 ### Unused raise
 
 When much of a weekly window is about to be lost, a stronger row of the same
@@ -1920,7 +1935,8 @@ selection. The placement record of a placed job carries it as its `reason`,
 reason when there is one (`<state reason>; raised from ...`).
 
 To turn it on, add the key to the pool-order policy file of the host that makes
-the choice (the hub, for a hub-submitted spawn); to turn it off, remove the key
+the choice (the hub, for a hub-submitted spawn: [the hub's pool
+order](#the-hubs-pool-order)); to turn it off, remove the key
 or set it to `[]`. Try an entry first with
 `panewire simulate --selection FILE --policy FILE`. A panewire without this key
 warns about it and ignores it. `panewire reps compare` sets raised seats beside

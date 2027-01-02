@@ -126,7 +126,7 @@ func loadPoolPolicyNamedBy(path, setBy string) (PoolPolicy, error) {
 			// from the one the operator set (hk 5521: two consults refused on
 			// a host whose config named /etc/panewire/pool-order.json). Say
 			// which setting names it.
-			return PoolPolicy{}, fmt.Errorf("pool order policy file named by %s is unreadable (create it, or unset the setting to use the built-in order): %w", setBy, e)
+			return PoolPolicy{Source: path}, fmt.Errorf("pool order policy file named by %s is unreadable (create it, or unset the setting to use the built-in order): %w", setBy, e)
 		}
 	}
 	var p PoolPolicy
@@ -135,13 +135,13 @@ func loadPoolPolicyNamedBy(path, setBy string) (PoolPolicy, error) {
 		source = "built-in pool order"
 	}
 	ignored, decErr := decodeConfig(b, &p)
+	p.Source = source
 	if decErr != nil {
 		return p, decErr
 	}
 	configkeys.Warn(nil, source, ignored)
 	// validate fills defaults in place; call it before p is copied out.
 	e := p.validate()
-	p.Source = source
 	if e != nil || path == "" {
 		return p, e
 	}
