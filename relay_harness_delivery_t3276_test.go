@@ -269,7 +269,8 @@ func t3276StartOn(t *testing.T, newHub func(lanes string, client *handoffkeepRel
 // each has returned (hk 12591). A wait re-armed with a context nothing cancels
 // would otherwise call the fake herdr after the test ended, while its temp
 // directory is being removed. t12408Install registers it after that directory,
-// so it runs before the removal.
+// so it runs before the removal. A test also calls it before it writes
+// rig.node.relayCommand, which a wait reads when it starts (hk 12591).
 func (rig *t3276Rig) endPaneWaits(t *testing.T) {
 	t.Helper()
 	manager := rig.node.relayBusyManager()

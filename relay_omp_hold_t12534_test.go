@@ -364,6 +364,9 @@ func TestOmpScreenRecheckWithTheScreenClearedIsNotAnExpiry_12534(t *testing.T) {
 	pane.write("stage", "before")
 	pane.screen("before", t12408Capture(t, "idle-empty"))
 	pane.screen("after1", t12408Capture(t, "steer-one-taken", "[r12408a1]", nonce))
+	// The wait release armed above reads rig.node.relayCommand when it starts:
+	// end it and wait for it to return before the override is written (hk 12591).
+	rig.endPaneWaits(t)
 	base := rig.node.relayCommand
 	var timedOut atomic.Bool
 	rig.node.relayCommand = func(ctx context.Context, args ...string) ([]byte, error) {
