@@ -18,6 +18,10 @@ type jobUsedError struct{ err error }
 func (e jobUsedError) Error() string { return e.err.Error() }
 func (e jobUsedError) Unwrap() error { return e.err }
 
+// jobUsedPrefix starts every line jobUsedLine returns; the
+// refusal table matches on it (refusal.go).
+const jobUsedPrefix = "hub refused spawn: job "
+
 // jobUsedLine reads a 409 body and returns the line the CLI prints for a job id
 // an earlier job holds. ok is false for any other body, and for a hub that
 // sends none of the facts; that body keeps its generic text.
@@ -36,11 +40,11 @@ func jobUsedLine(raw []byte) (line string, ok bool) {
 	if used.Task == "" && used.State == "" && used.At == "" && used.FreeJob == "" {
 		return "", false
 	}
-	subject := "the job id"
+	subject := "id"
 	if used.Job != "" {
-		subject = "job " + used.Job
+		subject = used.Job
 	}
-	line = "hub refused spawn: " + subject + " is used"
+	line = jobUsedPrefix + subject + " is used"
 	if used.Task != "" {
 		line += " by task " + used.Task
 	}

@@ -111,6 +111,7 @@ const (
 	spawnWorkspaceHint = "Run herdr workspace list on the executing host; configure the workspace label (workspace = \"workers\") so spawn can recreate it when herdr has deleted it, or pass the exact -w WORKSPACE_ID for an ambiguous label."
 	spawnBriefHint     = "Pass -p with a readable nonempty brief file; for presets, save it under jobs/JOB/brief.md or override -p."
 	quotaFullHint      = "The chosen seat's quota is full. An automatic request moves on to the next candidate by itself and reaches here only when none is left: read the tried list for each candidate's reason, wait for the earliest reset it names (or panewire quota refresh POOL after a reset), then replay the saved request. A pinned profile is not moved; pick another seat."
+	jobUsedHint        = "For new work, use the free name the refusal offers, or another unused name, for -l and for --job if you pass it. See the earlier job with panewire find JOB; never start the same work twice."
 	spawnPreflightHint = "Run panewire preflight --json to identify the failing host check; fix that check or pass an eligible --host with --override-reason."
 )
 
@@ -140,6 +141,10 @@ var spawnRefusals = []spawnRefusal{
 	// brief was sent. The text quotes the screen tail, so the row sits above the
 	// substring rows below, as the shell-start row does.
 	{match: harnessNotStartedCode, code: "harness_not_started", hint: "The pane's shell could not start the harness: the command was not found, or the host could not fork it. Read the screen tail the refusal names; on the executing host, put the harness on the shell's PATH (or reinstall it) and free the process limit if forks fail, then replay the same command. No brief was sent; the pane is closed when panewire can prove it is the launch's own, otherwise it is kept for panewire find."},
+	// hk 12617: a job id an earlier job holds (jobUsedLine). Its text says "the
+	// brief key" and quotes a job name, which may hold the words of any row
+	// below, so it sits above them.
+	{match: jobUsedPrefix, code: "duplicate", hint: jobUsedHint},
 	// A full quota at the node's gate (hk 5358). The hub moves an automatic
 	// request on to its next candidate; the refusal reaches the requester only
 	// when none is left, or for a pinned profile. The text names the gate's own
