@@ -383,6 +383,11 @@ ON CONFLICT(pane) DO UPDATE SET delivered_at=MAX(relay_pane_first_delivery.deliv
 		db.Close()
 		return nil, err
 	}
+	// It holds only the wakes that wait for delivery; see assignedIdleWakesSQL.
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idle_wake_candidates_undelivered ON idle_wake_candidates(settled_at,pane_id,state_change_seq) WHERE decision='assigned' AND materialized_at IS NULL`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := stallDetectMigrate(db); err != nil {
 		db.Close()
 		return nil, err
