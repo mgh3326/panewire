@@ -315,8 +315,10 @@ func errHubLanesUnavailable(causes []string) error {
 	return errors.New(boundHubLanesUnavailableText(message))
 }
 
-// pendingLaneRegistration finds an unresolved landing failure if the hub's
-// lane listing is unavailable. A later success retires the receipt flag.
+// pendingLaneRegistration reports whether the job's lane is still unregistered
+// by its ledger: job.spawned's flag, or a job.lane_registration_failed that a
+// later job.lane_registered has not retired. A takeover registers after
+// job.spawned, so its failure is recorded only by that event.
 func pendingLaneRegistration(dir string) bool {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -344,6 +346,8 @@ func pendingLaneRegistration(dir string) bool {
 		switch event.Kind {
 		case "job.spawned":
 			pending = event.Payload.Unregistered
+		case "job.lane_registration_failed":
+			pending = true
 		case "job.lane_registered":
 			pending = false
 		}

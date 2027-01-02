@@ -3,6 +3,8 @@ package panewire
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -187,5 +189,30 @@ func TestLaneNoticeCarriesLastPassCause(t *testing.T) {
 	r.pass(context.Background(), laneNoticeJob, laneNoticeAt(1))
 	if len(s.notices) != 1 || !errors.Is(s.notices[0].cause, last) {
 		t.Fatalf("notice cause=%+v, want the last failure", s.notices)
+	}
+}
+
+// A takeover's own-lane registration runs after job.spawned, so the receipt
+// keeps no flag; its failure is the ledger's job.lane_registration_failed. The
+// notice gate reads that failure as pending until job.lane_registered retires it.
+func TestLaneNoticePendingFromTakeoverLaneFailure(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("000001.json", `{"kind":"job.spawned","payload":{"pane_id":"w:p1"}}`)
+	if pendingLaneRegistration(dir) {
+		t.Fatal("a spawn that registered nothing after job.spawned is pending: no failure is recorded yet")
+	}
+	write("000002.json", `{"kind":"job.lane_registration_failed","payload":{"lane":"worker-a","lane_error":"refused"}}`)
+	if !pendingLaneRegistration(dir) {
+		t.Fatal("a recorded takeover lane failure is not pending: the notice could never go out")
+	}
+	write("000003.json", `{"kind":"job.lane_registered","payload":{"hub_lane":"worker-a"}}`)
+	if pendingLaneRegistration(dir) {
+		t.Fatal("a later registration did not retire the failure")
 	}
 }
