@@ -2245,7 +2245,7 @@ func spawnNotificationType(result hubSpawnOutcome) string {
 	if _, ok := spawnHandoverWithdrawCause(result.Reason); ok {
 		return "info"
 	}
-	if result.RC != 0 || result.LaneUnregistered {
+	if result.RC != 0 {
 		return "automation-failed"
 	}
 	return "report"
@@ -2262,7 +2262,7 @@ func spawnNotificationText(job, request string, result hubSpawnOutcome) string {
 			text += " request=" + request + " (after an earlier unresolved notice)"
 		}
 		if result.LaneUnregistered {
-			text += " LANE_UNREGISTERED: hub lane registration failed after one retry; this pane's findings are not routed"
+			text += fmt.Sprintf(" LANE_UNREGISTERED: the hub lane is not registered yet; the node tries again every %d minutes, and this pane's findings are not routed until it does", int(laneReconcileInterval/time.Minute))
 		}
 		return text
 	}

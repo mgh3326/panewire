@@ -1667,17 +1667,38 @@ func laneRefused(e error) bool {
 	return strings.Contains(text, "lanes rejected by hub") || strings.Contains(text, "lanes rejected: ")
 }
 
+// laneUnregisteredAtSpawn is the failure line of a LANE_UNREGISTERED notice
+// sent at the spawn, after the one retry (announceLaneUnregistered).
+const laneUnregisteredAtSpawn = "hub lane registration failed after one retry; this pane's findings are not routed"
+
+// laneUnregisteredText is the LANE_UNREGISTERED notice both senders write: the
+// spawn itself (announceLaneUnregistered) and the node's reconcile pass
+// (noticeNodeLaneUnregistered). failure says how the registration failed and
+// reason is the redacted last cause, or "". The text carries neither the word
+// READY nor ESC, which the wait loop reads as job outcomes.
+func laneUnregisteredText(job, lane, machine, pane, parent, failure, reason string) string {
+	text := fmt.Sprintf("[%s] LANE_UNREGISTERED | lane=%s machine=%s pane=%s | %s | fix: panewire lanes add %s --machine %s --pane %s --parent %s", job, lane, machine, pane, failure, lane, machine, pane, parent)
+	if reason != "" {
+		text += " | reason=" + reason
+	}
+	return text
+}
+
+// emitLaneUnregistered sends the notice to the parent lane under the job's
+// stable event id, and returns the emit's result.
+func (a *App) emitLaneUnregistered(ctx context.Context, job, label, parent, pane, machine, text string) Result {
+	args := []string{"emit", "--kind", "lane.event", "--lane", parent, "--type", "blocked", "--event-id", job + "-lane-unregistered", "--label", label, "--host", machine, "--pane", pane, "--inbox-root", filepath.Dir(a.Jobs), "--text", text}
+	return a.call(ctx, "panewire", args...)
+}
+
 // announceLaneUnregistered tells the lane that owns the spawn that this pane's
 // findings and escalations have no hub route: a lane.event to the parent lane
-// (the owner for a worker, the parent for a builder). The text carries neither
-// the word READY nor ESC, which the wait loop reads as job outcomes.
+// (the owner for a worker, the parent for a builder). It runs for a spawn no
+// node loop stands behind; a spawn the node executes leaves the notice to the
+// node's reconcile pass (spawn).
 func (a *App) announceLaneUnregistered(ctx context.Context, s Spawn, lane, parent, pane, machine string) {
-	text := fmt.Sprintf("[%s] LANE_UNREGISTERED | lane=%s machine=%s pane=%s | hub lane registration failed after one retry; this pane's findings are not routed | fix: panewire lanes add %s --machine %s --pane %s --parent %s", s.Job, lane, machine, pane, lane, machine, pane, parent)
-	if s.laneError != "" {
-		text += " | reason=" + s.laneError
-	}
-	args := []string{"emit", "--kind", "lane.event", "--lane", parent, "--type", "blocked", "--event-id", s.Job + "-lane-unregistered", "--label", s.Label, "--host", machine, "--pane", pane, "--inbox-root", filepath.Dir(a.Jobs), "--text", text}
-	if r := a.call(ctx, "panewire", args...); r.Code != 0 {
+	text := laneUnregisteredText(s.Job, lane, machine, pane, parent, laneUnregisteredAtSpawn, s.laneError)
+	if r := a.emitLaneUnregistered(ctx, s.Job, s.Label, parent, pane, machine, text); r.Code != 0 {
 		a.warn("LANE_UNREGISTERED event to %s not delivered (rc=%d): %s", parent, r.Code, strings.TrimSpace(r.Err))
 		_ = a.event(ctx, s.Job, "job.relay_failed", map[string]any{"kind": "lane.event", "exit": r.Code})
 	}

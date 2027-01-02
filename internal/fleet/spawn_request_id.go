@@ -18,3 +18,18 @@ func spawnNodeRequestID(ctx context.Context) string {
 	id, _ := ctx.Value(spawnNodeRequestIDKey{}).(string)
 	return id
 }
+
+type nodeLaneReconcileKey struct{}
+
+// WithNodeLaneReconcile marks a node spawn whose daemon runs the node's lane
+// reconcile loop (it has a jobs root). That loop registers a failed lane again
+// and sends its LANE_UNREGISTERED notice, so the spawn itself stays silent.
+func WithNodeLaneReconcile(ctx context.Context) context.Context {
+	return context.WithValue(ctx, nodeLaneReconcileKey{}, true)
+}
+
+// nodeLaneReconcileRuns reports whether WithNodeLaneReconcile marked ctx.
+func nodeLaneReconcileRuns(ctx context.Context) bool {
+	on, _ := ctx.Value(nodeLaneReconcileKey{}).(bool)
+	return on
+}

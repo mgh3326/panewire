@@ -26,7 +26,10 @@ contains only that node’s lanes; a lane owned by another node appears missing,
 and the hub refuses an attempted overwrite. A removed lane is recreated while
 the job remains live unless its registration is deferred. Success records
 `job.lane_registered`; failure records a bounded, redacted reason. After
-three consecutive failures that job waits 30 minutes between attempts.
+three consecutive failures that job waits 30 minutes between attempts. Two
+failed passes in a row, with the job's receipt still unregistered, send its
+`LANE_UNREGISTERED` notice once; see
+[config.md](config.md#lane-registration-failure).
 A deliberately deferred lane is left to its designated owner.
 
 For direct lane events, a unique live job can supply a missing route; see

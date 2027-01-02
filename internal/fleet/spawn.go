@@ -1894,7 +1894,11 @@ func (a *App) Spawn(ctx context.Context, s Spawn) (err error) {
 	if e = a.startWatch(s.Job); e != nil {
 		a.warn("completion watcher failed: %v", e)
 	}
-	if s.laneUnregistered {
+	// A spawn the hub's node executes, in a daemon that runs the node's lane
+	// reconcile loop, leaves the notice to that pass: it registers the lane
+	// again every few minutes, and a lane it registers needs no notice. Any
+	// other spawn announces at once.
+	if s.laneUnregistered && (spawnNodeRequestID(ctx) == "" || !nodeLaneReconcileRuns(ctx)) {
 		a.announceLaneUnregistered(ctx, s, lane, parent, pane, machine)
 	}
 	laneStatus := ""

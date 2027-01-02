@@ -329,7 +329,13 @@ func (client *HubClient) handleHubSpawn(ctx context.Context, peer *hubClientConn
 	message.checkoutBranchReply = peer.acceptsCheckoutBranch.Load()
 	// WithSpawnNodeRequestID binds the job.spawned record to this request, so
 	// a restart settle accepts only this attempt's landing (hk 5829).
-	result := client.runClaimedHubSpawn(fleet.WithSpawnNodeRequestID(fleet.WithSpawnLanded(admissionCtx, func() { client.sendSpawnStarted(ctx, peer, message.RequestID) }), message.RequestID), message, target, journal)
+	spawnCtx := fleet.WithSpawnNodeRequestID(fleet.WithSpawnLanded(admissionCtx, func() { client.sendSpawnStarted(ctx, peer, message.RequestID) }), message.RequestID)
+	if client.jobsInboxRoot != "" {
+		// The lane reconcile loop runs in this daemon and sends a failed lane's
+		// notice (hub_lane_reconcile.go); without a jobs root it never runs.
+		spawnCtx = fleet.WithNodeLaneReconcile(spawnCtx)
+	}
+	result := client.runClaimedHubSpawn(spawnCtx, message, target, journal)
 	// Disconnect is not cancellation of this daemon-owned execution. Its result
 	// remains available to the next authenticated replay even if this socket died.
 	if ctx.Err() != nil && result.RC != 0 {

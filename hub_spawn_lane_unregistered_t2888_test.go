@@ -15,7 +15,17 @@ func TestSpawnedNoticeNamesUnregisteredLane(t *testing.T) {
 	if !strings.HasPrefix(text, "[panewire] SPAWNED job ") || !strings.Contains(text, "LANE_UNREGISTERED") {
 		t.Fatalf("SPAWNED notice does not name the problem: %q", text)
 	}
-	if spawnNotificationType(ok) != "automation-failed" {
-		t.Fatalf("unregistered lane notice type=%s, want the loud type", spawnNotificationType(ok))
+	// The node's reconcile pass, not the spawn, sends the notice that needs a
+	// person; until then the SPAWNED notice is a report, not a failure.
+	if spawnNotificationType(ok) != "report" {
+		t.Fatalf("unregistered lane notice type=%s, want report", spawnNotificationType(ok))
+	}
+	if !strings.Contains(text, "not registered yet") || !strings.Contains(text, "tries again every 5 minutes") {
+		t.Fatalf("SPAWNED notice does not say the lane is pending: %q", text)
+	}
+	failed := ok
+	failed.RC, failed.Stage, failed.Reason = 1, "landing", "spawn_failed:timeout"
+	if spawnNotificationType(failed) != "automation-failed" {
+		t.Fatalf("failed spawn type=%s, want automation-failed", spawnNotificationType(failed))
 	}
 }
