@@ -437,6 +437,13 @@ type relayBusyManager struct {
 	dedupeWouldSuppress  atomic.Uint64
 	dedupeMismatch       atomic.Uint64
 	dedupeUnknown        atomic.Uint64
+	// paneWaitCancels holds the cancel of every waitForPane arm started and not
+	// yet returned, by arm sequence (hk 12591). waits keeps one cancel per pane
+	// and release drops a pane's entry while its wait still runs, so a test rig
+	// cancels through this map and waits on paneWaitsDone for the returns.
+	paneWaitCancels map[uint64]context.CancelFunc
+	paneWaitSeq     uint64
+	paneWaitsDone   sync.WaitGroup
 }
 
 func (client *HubClient) relayBusyManager() *relayBusyManager {
@@ -893,8 +900,26 @@ func (manager *relayBusyManager) arm(parent context.Context, pane string) {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	manager.waits[pane] = cancel
+	manager.paneWaitSeq++
+	seq := manager.paneWaitSeq
+	if manager.paneWaitCancels == nil {
+		manager.paneWaitCancels = make(map[uint64]context.CancelFunc)
+	}
+	manager.paneWaitCancels[seq] = cancel
+	manager.paneWaitsDone.Add(1)
 	manager.mu.Unlock()
-	go manager.waitForPane(ctx, pane, waitFor, directiveHeld)
+	go func() {
+		defer manager.paneWaitsDone.Done()
+		defer manager.forgetPaneWait(seq)
+		manager.waitForPane(ctx, pane, waitFor, directiveHeld)
+	}()
+}
+
+// forgetPaneWait drops the cancel of a wait that has returned.
+func (manager *relayBusyManager) forgetPaneWait(seq uint64) {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	delete(manager.paneWaitCancels, seq)
 }
 
 // heldDeadlineLocked is when item's wait runs out: its policy deadline, or

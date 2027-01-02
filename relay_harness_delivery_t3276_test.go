@@ -265,6 +265,33 @@ func t3276StartOn(t *testing.T, newHub func(lanes string, client *handoffkeepRel
 	return rig
 }
 
+// endPaneWaits cancels every pane wait the rig's node started and waits until
+// each has returned (hk 12591). A wait re-armed with a context nothing cancels
+// would otherwise call the fake herdr after the test ended, while its temp
+// directory is being removed. t12408Install registers it after that directory,
+// so it runs before the removal.
+func (rig *t3276Rig) endPaneWaits(t *testing.T) {
+	t.Helper()
+	manager := rig.node.relayBusyManager()
+	manager.mu.Lock()
+	for _, cancel := range manager.paneWaitCancels {
+		cancel()
+	}
+	manager.mu.Unlock()
+	returned := make(chan struct{})
+	go func() {
+		manager.paneWaitsDone.Wait()
+		close(returned)
+	}()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
+	defer cancel()
+	select {
+	case <-returned:
+	case <-ctx.Done():
+		t.Fatalf("the rig's pane waits did not return within 10s: %v", ctx.Err())
+	}
+}
+
 // send hands the hub one lane.event for the worker lane and returns the
 // directive it queued for the node.
 func (rig *t3276Rig) send(eventID, notifyType, text string) hubRelayInjectEvent {

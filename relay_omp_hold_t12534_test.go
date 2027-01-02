@@ -113,7 +113,7 @@ func TestOmpHoldAtTheEndOfMaxWait_12534(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			rig := t3276Start(t)
 			message, nonce := t12534Offer(t, rig, row.policy)
-			pane := t12408Install(t, "working")
+			pane := t12408Install(t, rig, "working")
 			pane.screen("before", t12408Capture(t, "working-empty"))
 			if row.arrival != nil {
 				if screen := row.arrival(t); screen != nil {
@@ -159,7 +159,7 @@ func TestOmpHoldAtTheEndOfMaxWait_12534(t *testing.T) {
 func TestOmpHoldTypedOnceAfterTheDialogCloses_12534(t *testing.T) {
 	rig := t3276Start(t)
 	message, nonce := t12534Offer(t, rig, "idle")
-	pane := t12408Install(t, "working")
+	pane := t12408Install(t, rig, "working")
 	pane.screen("before", t12408Capture(t, "working-empty"))
 	pane.screen("after1", t12408Capture(t, "steer-one-taken", "[r12408a1]", nonce))
 	manager := rig.node.relayBusyManager()
@@ -195,7 +195,7 @@ func TestOmpHoldTypedOnceAfterTheDialogCloses_12534(t *testing.T) {
 func TestOmpHoldDroppedAtTheCeilingIsNeverMaybeTyped_12534(t *testing.T) {
 	rig := t3276Start(t)
 	message, _ := t12534Offer(t, rig, "idle")
-	pane := t12408Install(t, "working")
+	pane := t12408Install(t, rig, "working")
 	pane.screen("before", t12408Capture(t, "working-empty"))
 	manager := rig.node.relayBusyManager()
 	t12534Arrive(t, rig, message, pane)
@@ -227,7 +227,7 @@ func TestOmpArrivalWithBothReadsFailingIsHeld_12534(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			rig := t3276Start(t)
 			message, nonce := t12534Offer(t, rig, policy)
-			pane := t12408Install(t, "idle")
+			pane := t12408Install(t, rig, "idle")
 			pane.getsFail(0, 1000, "exit 1")
 			pane.write("stage", "missing")
 			manager := rig.node.relayBusyManager()
@@ -264,7 +264,7 @@ func TestOmpArrivalWithBothReadsFailingIsHeld_12534(t *testing.T) {
 func TestOmpNowSendOnAnOpenDialogIsRefused_12534(t *testing.T) {
 	rig := t3276Start(t)
 	message, _ := t12534Offer(t, rig, "now")
-	pane := t12408Install(t, "working")
+	pane := t12408Install(t, rig, "working")
 	pane.screen("before", t12408Capture(t, "approval-open"))
 	pane.screen("after1", t12408Capture(t, "steer-one-taken", "[r12408a1]", ""))
 
@@ -289,7 +289,7 @@ func TestOmpNowSendOnAnOpenDialogIsRefused_12534(t *testing.T) {
 func TestOmpScreenHeldIdlePaneWaitsForWorking_12534(t *testing.T) {
 	rig := t3276Start(t)
 	message, _ := t12534Offer(t, rig, "idle")
-	pane := t12408Install(t, "working")
+	pane := t12408Install(t, rig, "working")
 	pane.screen("before", t12408Capture(t, "working-empty"))
 	manager := rig.node.relayBusyManager()
 	t12534Arrive(t, rig, message, pane)
@@ -323,7 +323,7 @@ func TestOmpRowWithoutIdentityIsNeverHeld_12534(t *testing.T) {
 	message, _ := t12408Send(rig, "ev-12534-anonymous")
 	message.EventID = 0
 	message.Lane = ""
-	pane := t12408Install(t, "working")
+	pane := t12408Install(t, rig, "working")
 	pane.screen("before", t12408Capture(t, "approval-open"))
 	pane.screen("after1", t12408Capture(t, "steer-one-taken", "[r12408a1]", ""))
 
@@ -346,7 +346,7 @@ func TestOmpRowWithoutIdentityIsNeverHeld_12534(t *testing.T) {
 func TestOmpScreenRecheckWithTheScreenClearedIsNotAnExpiry_12534(t *testing.T) {
 	rig := t3276Start(t)
 	message, nonce := t12534Offer(t, rig, "idle")
-	pane := t12408Install(t, "working")
+	pane := t12408Install(t, rig, "working")
 	pane.screen("before", t12408Capture(t, "working-empty"))
 	manager := rig.node.relayBusyManager()
 	t12534Arrive(t, rig, message, pane)
@@ -391,7 +391,7 @@ func TestOmpScreenRecheckWithTheScreenClearedIsNotAnExpiry_12534(t *testing.T) {
 func TestOmpReadFailPastTheRowsWaitIsHeldNotDropped_12534(t *testing.T) {
 	rig := t3276Start(t)
 	message, _ := t12534Offer(t, rig, "idle")
-	pane := t12408Install(t, "working")
+	pane := t12408Install(t, rig, "working")
 	pane.screen("before", t12408Capture(t, "working-empty"))
 	manager := rig.node.relayBusyManager()
 	t12534Arrive(t, rig, message, pane)

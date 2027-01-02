@@ -78,7 +78,7 @@ func TestOmpRefusalWarnsOnlyWithoutAnIdentity_12552(t *testing.T) {
 					message.Lane = ""
 				}
 				warnings := t12552Warnings(rig)
-				pane := t12408Install(t, refusal.status)
+				pane := t12408Install(t, rig, refusal.status)
 				if refusal.unreadable {
 					pane.getsFail(0, 1000, "exit 1")
 					pane.write("stage", "missing")
@@ -127,7 +127,7 @@ func t12552ScreenHeld(t *testing.T) (*t3276Rig, hubOutboundMessage, t12408Fake) 
 	t.Helper()
 	rig := t3276Start(t)
 	message, nonce := t12534Offer(t, rig, "idle")
-	pane := t12408Install(t, "working")
+	pane := t12408Install(t, rig, "working")
 	pane.screen("before", t12408Capture(t, "working-empty"))
 	t12534Arrive(t, rig, message, pane)
 	pane.status("idle")
