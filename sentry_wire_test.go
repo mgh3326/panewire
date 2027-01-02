@@ -53,7 +53,19 @@ func TestSentryWireCrashReport(t *testing.T) {
 	sink.AssertGolden(t, filepath.Join("testdata", "sentry_wire", "crash_report.json"), *writeSentryWireGolden)
 }
 
+// pinSentryWireRelease sets the build version the goldens were recorded with
+// ("dev") and restores the previous value afterward. MainWithVersion, which another
+// test in this process calls, leaves fleet.BuildVersion set to that test's
+// version, so without the pin the release in a golden depends on test order.
+func pinSentryWireRelease(t *testing.T) {
+	t.Helper()
+	previous := fleet.BuildVersion
+	fleet.BuildVersion = "dev"
+	t.Cleanup(func() { fleet.BuildVersion = previous })
+}
+
 func TestSentryWireSpawnRefusal(t *testing.T) {
+	pinSentryWireRelease(t)
 	sink := sentrywire.NewSink(t)
 	h, _, _ := spawnNotifyHub(t, "")
 	server := httptest.NewServer(h.Handler())
@@ -69,6 +81,7 @@ func TestSentryWireSpawnRefusal(t *testing.T) {
 }
 
 func TestSentryWireSpawnWarning(t *testing.T) {
+	pinSentryWireRelease(t)
 	sink := sentrywire.NewSink(t)
 	h := asyncSpawnHub(t)
 	client, err := h.newSpawnSentryClient(sink.DSN, nil)
@@ -82,6 +95,7 @@ func TestSentryWireSpawnWarning(t *testing.T) {
 }
 
 func TestSentryWireOneTimeAction(t *testing.T) {
+	pinSentryWireRelease(t)
 	sink := sentrywire.NewSink(t)
 	sender := &oneTimeSender{dsn: sink.DSN, base: context.Background()}
 	defer sender.release()
@@ -102,6 +116,7 @@ func TestSentryWireOneTimeAction(t *testing.T) {
 // The third event, with another key, carries whatever client report the
 // client would attach to its envelope, so the wire must hold no client_report.
 func TestSentryWireHeldEventSendsNoClientReport(t *testing.T) {
+	pinSentryWireRelease(t)
 	sink := sentrywire.NewSink(t)
 	h := asyncSpawnHub(t)
 	client, err := h.newSpawnSentryClient(sink.DSN, nil)
