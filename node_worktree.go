@@ -1284,10 +1284,32 @@ func nodeGitSubcommand(args []string) string {
 // that lost a race for a ref, so a fetch runs at most three times.
 var nodePrepareFetchWaits = [...]time.Duration{time.Second, 2 * time.Second}
 
+// gitLostRefRace reports whether a fetch's stderr says that a ref was not in
+// the state the fetch had read. Git words it "cannot lock ref '<ref>': is at
+// <a> but expected <b>"; git 2.51 to 2.53 update refs in a batch and say only
+// "error: fetching ref <ref> failed: <reason>", where the reasons below are the
+// ones another process's write causes.
+func gitLostRefRace(stderr string) bool {
+	if strings.Contains(stderr, "cannot lock ref") {
+		return true
+	}
+	for line := range strings.Lines(stderr) {
+		ref, reason, found := strings.Cut(strings.TrimSpace(line), " failed: ")
+		if !found || !strings.HasPrefix(ref, "error: fetching ref ") {
+			continue
+		}
+		switch reason {
+		case "incorrect old value provided", "reference already exists", "reference does not exist":
+			return true
+		}
+	}
+	return false
+}
+
 // nodePrepareFetch runs one fetch of a prepare. Another git process fetching
 // the same clone makes git refuse a ref whose value moved between the read and
-// the write ("cannot lock ref ... is at <a> but expected <b>"); the other fetch
-// has written the newer value by then, so the same fetch is run again. Every
+// the write (gitLostRefRace); the other fetch has written the newer value by
+// then, so the same fetch is run again. Every
 // other failure ends at once. A lock file is never removed: its owner may be
 // alive. Every node git call runs in the C locale, so the text is git's own.
 func (client *HubClient) nodePrepareFetch(ctx context.Context, tracker *nodeGitTracker, clone string, args ...string) error {
@@ -1298,7 +1320,7 @@ func (client *HubClient) nodePrepareFetch(ctx context.Context, tracker *nodeGitT
 	command := append([]string{"-C", clone, "fetch"}, args...)
 	for run := 0; ; run++ {
 		_, err := tracker.git(ctx, command...)
-		if err == nil || run == len(nodePrepareFetchWaits) || !strings.Contains(tracker.stderr, "cannot lock ref") {
+		if err == nil || run == len(nodePrepareFetchWaits) || !gitLostRefRace(tracker.stderr) {
 			return err
 		}
 		if waitErr := wait(ctx, nodePrepareFetchWaits[run]); waitErr != nil {

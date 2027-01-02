@@ -1642,7 +1642,9 @@ refused. A missing clone is created with `git clone <origin>`.
 | `git_too_old` | The node's git is older than 2.31, the floor `worktree.inspect` documents. |
 
 When another git process fetches the same clone at the same moment, git can
-refuse a fetch of a prepare with `cannot lock ref`. The node runs that fetch
+refuse a fetch of a prepare with `cannot lock ref` (git 2.51 to 2.53: `fetching
+ref <ref> failed: incorrect old value provided`, `reference already exists` or
+`reference does not exist`). The node runs that fetch
 again, at most three runs in all, waiting 1 s and then 2 s between them inside
 the caller's deadline. Any other fetch failure ends at once. The node never
 removes a lock file a dead git left behind: a ref that stays locked ends as

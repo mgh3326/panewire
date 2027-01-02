@@ -22,6 +22,9 @@ import (
 
 const lockRefStderr = "error: cannot lock ref 'refs/remotes/origin/main': is at 1111111111111111111111111111111111111111 but expected 2222222222222222222222222222222222222222\n"
 
+// batchedRefStderr is the same lost race as git 2.51 to 2.53 print it.
+const batchedRefStderr = "From https://example.invalid/owner/repo\n   2222222..1111111  main -> origin/main\nerror: fetching ref refs/remotes/origin/main failed: incorrect old value provided\n"
+
 // fetchScript is a node git whose first fetches fail with the scripted stderr
 // texts; every other command, and every later fetch, runs real git.
 type fetchScript struct {
@@ -102,6 +105,10 @@ func TestNodeCheckoutFetchRunCounts(t *testing.T) {
 		waits        []time.Duration
 	}{
 		{"ref race every time", lockRefStderr, 3, []time.Duration{time.Second, 2 * time.Second}},
+		{"ref race, batched update", batchedRefStderr, 3, []time.Duration{time.Second, 2 * time.Second}},
+		{"ref created by the other fetch", "error: fetching ref refs/remotes/origin/new failed: reference already exists\n", 3, []time.Duration{time.Second, 2 * time.Second}},
+		{"ref pruned by the other fetch", "error: fetching ref refs/remotes/origin/old failed: reference does not exist\n", 3, []time.Duration{time.Second, 2 * time.Second}},
+		{"ref refused for its value", "error: fetching ref refs/remotes/origin/main failed: invalid new value provided\n", 1, nil},
 		{"no such remote", "fatal: 'origin' does not appear to be a git repository\n", 1, nil},
 		{"authentication", "fatal: Authentication failed for 'https://example.invalid/owner/repo.git/'\n", 1, nil},
 	} {
@@ -177,7 +184,10 @@ exec "$@"
 	}
 	client.nodeFetchWait = func(context.Context, time.Duration) error { return nil }
 	result, code := nodeRun(t, client, nodeCommandWorktreePrepare, fixture.prepareArgs("branch", "feat", tip, "", "repo.job"))
-	if runs != 2 || len(failures) != 1 || !strings.Contains(failures[0], "cannot lock ref 'refs/remotes/origin/feat'") {
+	// Git 2.51 to 2.53 word the same refusal differently.
+	lost := len(failures) == 1 && (strings.Contains(failures[0], "cannot lock ref 'refs/remotes/origin/feat'") ||
+		strings.Contains(failures[0], "fetching ref refs/remotes/origin/feat failed: incorrect old value provided"))
+	if runs != 2 || !lost {
 		t.Fatalf("the fetch did not lose the race once: runs=%d failures=%q result=%v code=%q", runs, failures, result, code)
 	}
 	t.Logf("git said: %s", failures[0])
