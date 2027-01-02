@@ -229,14 +229,19 @@ herdr reports `working` only when the visible read before the send shows all of:
   (`⎋ Working…`, or the running tool's intent).
 
 If any of these is missing or the screen cannot be read, nothing is typed and no
-return is pressed. The row stays held for the next wake or re-check, with no
-attempt used and no uncertain verdict (`presend:working_hold:<why>`, which never
-leaves the node). So a row refused for a passing state, such as a draft, waits
-until the pane turns idle or done or its `max_wait` runs out. The same holds
+return is pressed. The same holds when the inject cannot read the pane's agent or
+status after the relay saw it `working`. The row stays held for the next wake or
+re-check, with no attempt used and no uncertain verdict
+(`presend:working_hold:<why>`, which never leaves the node). So a row refused for
+a passing state, such as a draft, waits until the pane turns idle or done, its
+`max_wait` runs out or the next directive for the pane arrives. The same holds
 for a screen of another omp version that does not draw these rows: omp 18.14.2
 has no capture of the list.
 
 Each row is typed on its own, and the screen is checked again before the next.
+Arrivals for one pane type one at a time, and a row is not typed past an older
+directive still held for the pane: it joins the queue, and the held directives
+are released in arrival order.
 Its proof is its own nonce, at the head of a numbered line of the `Steering`
 list (`steering_list`), where omp cuts each message to one line, or echoed in
 the transcript above the composer once omp has taken it (`nonce_echo`). Every

@@ -989,6 +989,9 @@ type relayInjectResult struct {
 // path checks each one before typing.
 func defaultHubRelayInjectVerdict(ctx context.Context, pane, text string, members []string) relayInjectResult {
 	harness, status := relayInjectAgent(ctx, pane)
+	if refusal, unreadable := relayUnreadableRefusal(ctx, harness, status); unreadable {
+		return refusal
+	}
 	result := relayInjectForHarness(withRelaySteer(ctx, harness, status), pane, harness, text, members)
 	if result.Outcome == relayInjectMaybeInPane {
 		return result

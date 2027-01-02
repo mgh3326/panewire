@@ -150,10 +150,26 @@ type relaySteerKey struct{}
 
 // relayDirectiveSend marks a context whose inject carries worker directives.
 // expired says their hold already ran out.
-type relayDirectiveSend struct{ expired bool }
+type relayDirectiveSend struct {
+	expired bool
+	// seen is the harness the caller read on a working pane that can be
+	// steered, or "".
+	seen string
+}
 
-func withRelayDirective(ctx context.Context, expired bool) context.Context {
-	return context.WithValue(ctx, relayDirectiveKey{}, relayDirectiveSend{expired: expired})
+func withRelayDirective(ctx context.Context, expired bool, seen string) context.Context {
+	return context.WithValue(ctx, relayDirectiveKey{}, relayDirectiveSend{expired: expired, seen: seen})
+}
+
+// relayUnreadableRefusal refuses a send whose caller saw a working pane that
+// can be steered, when the inject cannot read that pane's agent: nothing then
+// says which screen rule applies.
+func relayUnreadableRefusal(ctx context.Context, harness, status string) (relayInjectResult, bool) {
+	send, _ := ctx.Value(relayDirectiveKey{}).(relayDirectiveSend)
+	if send.seen == "" || (harness != "" && status != "" && status != "unknown") {
+		return relayInjectResult{}, false
+	}
+	return relayInjectResult{Outcome: relayInjectMaybeInPane, Harness: send.seen, Evidence: relaySteerHoldEvidence + "agent_unreadable"}, true
 }
 
 // withRelaySteer marks the inject as one that meets the screen rule before it
@@ -250,6 +266,27 @@ func classifySteeredPrompt(harness, pre, screen, body string) (string, string) {
 	}
 	return "unproven", "none"
 }
+
+// olderDirectiveHeld reports a directive for item's pane that arrived before
+// item and is still in the store, one a release holds in flight included. Typed
+// past it, item would reach the worker first and the older order would read as
+// the newer one. A store that cannot be read counts as one: the row waits.
+func (manager *relayBusyManager) olderDirectiveHeld(parent context.Context, item relayHeld) bool {
+	store := manager.client.relayStore()
+	if store == nil {
+		return false
+	}
+	rows, err := store.RelayHeldForPane(parent, item.Pane)
+	if err != nil {
+		return true
+	}
+	return slices.ContainsFunc(rows, func(row relayHeld) bool {
+		return row.DeliverPolicy == relayDeliverDirective && row.EventID != item.EventID && row.RecvSeq < item.RecvSeq
+	})
+}
+
+// relayArrivalReleaseKey marks a release that an arrival asked for, not a wait.
+type relayArrivalReleaseKey struct{}
 
 // holdUnsteered keeps a directive row held after its inject typed nothing. No
 // attempt is spent and nothing is reported as uncertain. A released row is

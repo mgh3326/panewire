@@ -396,6 +396,9 @@ type relayBusyManager struct {
 	// in the store until its inject and proof are done, so another wake's
 	// snapshot would otherwise find it again and type it a second time.
 	inflight map[int64]struct{}
+	// steering holds a *sync.Mutex per pane: the turn an arrival takes to type
+	// into that pane's running turn.
+	steering sync.Map
 	// lanePane is the newest route observation each inject directive carries:
 	// the hub re-resolves lanes.json for every relay, so the (lane, pane) an
 	// inject names is authoritative for its arrival instant. A held row whose
@@ -636,6 +639,20 @@ func (manager *relayBusyManager) offer(parent context.Context, message hubOutbou
 	// release drops.
 	if err == nil && status == "working" && policy.Name == relayDeliverDirective && relayHarnessSteers(parseRelayAgentHarness(output)) &&
 		manager.client.relayStore() != nil && !relayLaneJobEndedForHold(manager.client.jobsInboxRoot, message.Lane) {
+		// Arrivals run side by side: one at a time types into a pane's running
+		// turn, so the next one sees whether this one was held.
+		turn, _ := manager.steering.LoadOrStore(held.Pane, new(sync.Mutex))
+		turn.(*sync.Mutex).Lock()
+		defer turn.(*sync.Mutex).Unlock()
+		held.steerSeen = parseRelayAgentHarness(output)
+		if manager.olderDirectiveHeld(parent, held) {
+			// It joins the queue, and the release types the pane's held
+			// directives in arrival order, each past the screen check.
+			manager.hold(parent, held, status)
+			manager.stopWait(held.Pane)
+			manager.releaseWorking(context.WithValue(parent, relayArrivalReleaseKey{}, true), held.Pane, false)
+			return
+		}
 		manager.deliver(parent, []relayHeld{held}, false)
 		return
 	}
@@ -941,6 +958,17 @@ func (manager *relayBusyManager) paneWorkingUnprovable(ctx context.Context, runn
 	return relayHarnessWorkingUnprovable(harness)
 }
 
+// stopWait cancels the wait registered for pane, for a caller that releases the
+// pane's rows itself and so leaves a wait of its own.
+func (manager *relayBusyManager) stopWait(pane string) {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if cancel := manager.waits[pane]; cancel != nil {
+		cancel()
+		delete(manager.waits, pane)
+	}
+}
+
 // releaseWorking is the wake-up when a blocked pane turned working: only the
 // directives held on it are delivered. A row on the idle policy keeps waiting
 // for the pane to finish its turn. It runs on the wait's own context, which arm
@@ -1208,7 +1236,11 @@ func (manager *relayBusyManager) filterDeliverableHeld(parent context.Context, i
 	staleDigest, staleChecked := "", false
 	for _, item := range survivors {
 		if unverifiable {
-			manager.retryOrDrop(item, harness)
+			// hk 12408: a release an arrival asked for is one more than the
+			// rows' waits make, so a pane it cannot read costs no attempt.
+			if parent.Value(relayArrivalReleaseKey{}) == nil {
+				manager.retryOrDrop(item, harness)
+			}
 			continue
 		}
 		if stale, reason := relayHeldLeaseStale(item, occupant, occupantKnown); stale {
@@ -1264,6 +1296,10 @@ func (manager *relayBusyManager) filterDeliverableHeld(parent context.Context, i
 			manager.emit("relay.unconfirmed", relayAckPayload{JobID: item.JobID, Pane: item.Pane, Reason: relayDroppedWorkingExpired, OriginalEventID: item.EventID})
 			manager.expireHeldLease(parent, item, relayDroppedWorkingExpired, harness)
 			continue
+		}
+		item.steerSeen = ""
+		if paneWorkingUnprovable && relayHarnessSteers(harness) {
+			item.steerSeen = harness
 		}
 		keep = append(keep, item)
 	}
@@ -1429,6 +1465,14 @@ func (manager *relayBusyManager) deliverRows(parent context.Context, items []rel
 			continue
 		}
 		group = live
+		// hk 12408: nothing is typed into a running turn past an older
+		// directive still held for the pane.
+		if group[0].steerSeen != "" && manager.olderDirectiveHeld(parent, group[0]) {
+			for _, item := range group {
+				manager.holdUnsteered(parent, item, expired)
+			}
+			continue
+		}
 		text := relayBatchText(group, expired, now)
 		session := ""
 		if manager.client != nil {
@@ -1450,7 +1494,7 @@ func (manager *relayBusyManager) deliverRows(parent context.Context, items []rel
 		immediate := relayGroupImmediate(group)
 		directive := immediate && manager.client.relayStore() != nil
 		if directive {
-			ctx = withRelayDirective(ctx, expired)
+			ctx = withRelayDirective(ctx, expired, group[0].steerSeen)
 		}
 		sends := manager.client.beginPaneSend(parent, group[0].Pane, nil)
 		result := manager.inject(ctx, group, text)
@@ -1484,7 +1528,7 @@ func (manager *relayBusyManager) deliverRows(parent context.Context, items []rel
 				retryContext = withRelaySession(retryContext, session)
 			}
 			if directive {
-				retryContext = withRelayDirective(retryContext, expired)
+				retryContext = withRelayDirective(retryContext, expired, group[0].steerSeen)
 			}
 			sends = manager.client.beginPaneSend(parent, group[0].Pane, sends)
 			result = manager.inject(retryContext, group, text)

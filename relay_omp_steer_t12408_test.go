@@ -1,10 +1,13 @@
 package panewire
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -40,13 +43,20 @@ func t12408Install(t *testing.T, status string) t12408Fake {
 d=`+shellQuote(fake.dir)+`
 case "$1 $2" in
 "agent get")
+  n=$(($(cat "$d/gets" 2>/dev/null || echo 0)+1)); echo $n > "$d/gets"
+  if [ -e "$d/gets_ok" ] && [ $n -gt $(cat "$d/gets_ok") ] && [ $n -le $(cat "$d/gets_bad") ]; then
+    eval "$(cat "$d/get_then")"; exit
+  fi
   printf '{"result":{"type":"agent_info","agent":{"agent":"omp","agent_status":"%s","name":"`+t3276Worker+`","pane_id":"`+t12408Pane+`","terminal_id":"t1"}}}\n' "$(cat "$d/status")" ;;
 "agent read")
   src=visible; prev=
   for a in "$@"; do [ "$prev" = "--source" ] && src=$a; prev=$a; done
   stage=$(cat "$d/stage" 2>/dev/null || echo before)
   if [ -e "$d/$stage.late.$src" ]; then cat "$d/$stage.late.$src"; rm "$d/$stage.late.$src"
-  else cat "$d/$stage.$src"; fi ;;
+  else
+    cat "$d/$stage.$src"
+    if [ -e "$d/$stage.next.$src" ]; then mv "$d/$stage.next.$src" "$d/$stage.late.$src"; fi
+  fi ;;
 "agent prompt")
   printf '%s\n' "$4" >> "$d/typed"
   echo "after$(($(wc -l < "$d/typed")))" > "$d/stage" ;;
@@ -64,6 +74,15 @@ func (fake t12408Fake) write(name, body string) {
 }
 
 func (fake t12408Fake) status(status string) { fake.write("status", status) }
+
+// getsFail runs answer instead for the count `agent get` calls that follow the
+// next ok ones.
+func (fake t12408Fake) getsFail(ok, count int, answer string) {
+	fake.write("gets", "0")
+	fake.write("gets_ok", strconv.Itoa(ok))
+	fake.write("gets_bad", strconv.Itoa(ok+count))
+	fake.write("get_then", answer)
+}
 
 func (fake t12408Fake) screen(stage string, screen t12408Screen) {
 	fake.write(stage+".visible", screen.visible)
@@ -210,6 +229,169 @@ func TestOmpRowsHeldWhileBlockedReachTheRunningTurn_12408(t *testing.T) {
 	t12408Kinds(rig, "relay.delivered", "relay.delivered")
 }
 
+// A newer directive typed past an older held one would reach the worker first.
+// It queues behind it instead, and they are typed in the order they arrived.
+func TestOmpNewerDirectiveWaitsBehindAHeldOne_12408(t *testing.T) {
+	type queue struct {
+		t                       *testing.T
+		rig                     *t3276Rig
+		pane                    t12408Fake
+		manager                 *relayBusyManager
+		first, second           hubOutboundMessage
+		firstNonce, secondNonce string
+	}
+	// start holds the first directive over a draft.
+	start := func(t *testing.T) queue {
+		q := queue{t: t, rig: t3276Start(t), pane: t12408Install(t, "working")}
+		q.manager = q.rig.node.relayBusyManager()
+		q.first, q.firstNonce = t12408Send(q.rig, "ev-12408-a")
+		q.second, q.secondNonce = t12408Send(q.rig, "ev-12408-b")
+		// The hub read loop numbers each arrival.
+		q.first.RecvSeq, q.second.RecvSeq = 1, 2
+		q.pane.screen("before", t12408Capture(t, "steer-typed-unsent"))
+		q.pane.screen("after1", t12408Capture(t, "steer-one-listed", "[r12408a1]", q.firstNonce))
+		q.pane.screen("after2", t12408Capture(t, "steer-two-listed", "[r12408a3]", q.firstNonce, "[r12408a4]", q.secondNonce))
+		q.manager.offer(t.Context(), q.first)
+		t12408Kinds(q.rig, "relay.held")
+		return q
+	}
+	held := func(q queue, message hubOutboundMessage) {
+		q.t.Helper()
+		if row, stored := t12408Stored(q.rig, message); !stored || row.Attempts != 0 {
+			q.t.Fatalf("row stored=%v attempts=%d, want it held with no attempt used", stored, row.Attempts)
+		}
+	}
+	inOrder := func(q queue) {
+		q.t.Helper()
+		typed := q.pane.typed()
+		if len(typed) != 2 || !strings.HasPrefix(typed[0], q.firstNonce+" ") || !strings.HasPrefix(typed[1], q.secondNonce+" ") {
+			q.t.Fatalf("typed = %q, want the two rows in arrival order", typed)
+		}
+	}
+
+	t.Run("the screen has cleared when it arrives", func(t *testing.T) {
+		q := start(t)
+		q.pane.screen("before", t12408Capture(t, "working-empty"))
+		q.manager.offer(t.Context(), q.second)
+		inOrder(q)
+		t12408Kinds(q.rig, "relay.held", "relay.delivered", "relay.delivered")
+	})
+	t.Run("the release it asks for cannot read the pane", func(t *testing.T) {
+		q := start(t)
+		// A held row's waiter probes the pane once before it waits.
+		eventually(t, 10*time.Second, "the held row's wait", func() bool {
+			q.rig.waitMu.Lock()
+			defer q.rig.waitMu.Unlock()
+			return len(q.rig.waits) > 0
+		})
+		// The arrival's own read answers and no later one does.
+		q.pane.getsFail(1, 1000, "exit 1")
+		q.manager.offer(t.Context(), q.second)
+		if typed := q.pane.typed(); len(typed) != 0 {
+			t.Fatalf("typed = %q, want nothing", typed)
+		}
+		t12408Kinds(q.rig, "relay.held")
+		held(q, q.first)
+		held(q, q.second)
+		q.pane.getsFail(0, 0, "exit 1")
+		q.pane.screen("before", t12408Capture(t, "working-empty"))
+		q.manager.releaseWorking(t.Context(), t12408Pane, false)
+		inOrder(q)
+	})
+	t.Run("the screen still refuses", func(t *testing.T) {
+		q := start(t)
+		q.manager.offer(t.Context(), q.second)
+		if typed := q.pane.typed(); len(typed) != 0 {
+			t.Fatalf("typed = %q, want nothing", typed)
+		}
+		t12408Kinds(q.rig, "relay.held")
+		held(q, q.first)
+		held(q, q.second)
+		q.pane.screen("before", t12408Capture(t, "working-empty"))
+		q.manager.releaseWorking(t.Context(), t12408Pane, false)
+		inOrder(q)
+	})
+	t.Run("the older row alone is refused on release", func(t *testing.T) {
+		q := start(t)
+		q.manager.offer(t.Context(), q.second)
+		t12408Kinds(q.rig, "relay.held")
+		// The batch's read is clear, the older row's own shows a draft, and the
+		// reads after it are clear again.
+		q.pane.screen("before", t12408Capture(t, "working-empty"))
+		q.pane.screen("before.next", t12408Capture(t, "steer-typed-unsent"))
+		q.manager.releaseWorking(t.Context(), t12408Pane, false)
+		if typed := q.pane.typed(); len(typed) != 0 {
+			t.Fatalf("typed = %q, want the newer row to wait behind the older", typed)
+		}
+		held(q, q.first)
+		held(q, q.second)
+		q.manager.releaseWorking(t.Context(), t12408Pane, false)
+		inOrder(q)
+	})
+	t.Run("the older row is being released", func(t *testing.T) {
+		q := start(t)
+		q.pane.screen("before", t12408Capture(t, "working-empty"))
+		arrived := false
+		relayWorkingReleaseGap = func() {
+			if !arrived {
+				arrived = true
+				q.manager.offer(t.Context(), q.second)
+			}
+		}
+		t.Cleanup(func() { relayWorkingReleaseGap = nil })
+		q.manager.releaseWorking(t.Context(), t12408Pane, false)
+		q.manager.releaseWorking(t.Context(), t12408Pane, false)
+		inOrder(q)
+	})
+}
+
+// Arrivals are handled side by side. The second waits for the first one's
+// verdict, so it is not typed while the first is still reading the screen.
+func TestOmpArrivalWaitsForTheOneBeingTyped_12408(t *testing.T) {
+	rig := t3276Start(t)
+	first, firstNonce := t12408Send(rig, "ev-12408-a")
+	second, secondNonce := t12408Send(rig, "ev-12408-b")
+	first.RecvSeq, second.RecvSeq = 1, 2
+	pane := t12408Install(t, "working")
+	pane.screen("before", t12408Capture(t, "working-empty"))
+	pane.screen("after1", t12408Capture(t, "steer-one-listed", "[r12408a1]", firstNonce))
+	pane.screen("after2", t12408Capture(t, "steer-two-listed", "[r12408a3]", firstNonce, "[r12408a4]", secondNonce))
+
+	// The first inject stops before its read, then finds a draft.
+	reading, answer := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	rig.node.relayInjectVerdict = func(ctx context.Context, paneID, text string, members []string) relayInjectResult {
+		refused := false
+		once.Do(func() {
+			close(reading)
+			<-answer
+			refused = true
+		})
+		if refused {
+			return relayInjectResult{Outcome: relayInjectMaybeInPane, Harness: "omp", Evidence: relaySteerHoldEvidence + "composer_pending"}
+		}
+		return defaultHubRelayInjectVerdict(ctx, paneID, text, members)
+	}
+	manager := rig.node.relayBusyManager()
+	var offers sync.WaitGroup
+	offers.Go(func() { manager.offer(t.Context(), first) })
+	<-reading
+	offers.Go(func() { manager.offer(t.Context(), second) })
+	// A window in which nothing more is to happen.
+	time.Sleep(500 * time.Millisecond)
+	early := pane.typed()
+	close(answer)
+	offers.Wait()
+
+	if len(early) != 0 {
+		t.Fatalf("typed = %q while the first row was being read, want nothing", early)
+	}
+	typed := pane.typed()
+	if len(typed) != 2 || !strings.HasPrefix(typed[0], firstNonce+" ") || !strings.HasPrefix(typed[1], secondNonce+" ") {
+		t.Fatalf("typed = %q, want the two rows in arrival order", typed)
+	}
+}
+
 // Acceptance 3: nothing is typed and the row stays held with no attempt used.
 // A directive held so is typed once the screen allows it.
 func TestOmpDirectiveStaysHeldUntilTheScreenAllows_12408(t *testing.T) {
@@ -278,6 +460,69 @@ func TestOmpDirectiveStaysHeldUntilTheScreenAllows_12408(t *testing.T) {
 				t.Fatalf("typed = %q, want the held row once", typed)
 			}
 			t12408Kinds(rig, "relay.delivered")
+		})
+	}
+}
+
+// The screen is judged for the harness and status the inject reads itself. When
+// that read fails after the caller saw omp working, nothing says which screen
+// rule applies, so nothing is typed; the next wake types the row.
+func TestOmpDirectiveNeedsAReadableAgentToBeTyped_12408(t *testing.T) {
+	for name, answer := range map[string]string{
+		"the read fails":      "exit 1",
+		"no agent answers":    "echo '{}'",
+		"the status is unset": `echo '{"result":{"type":"agent_info","agent":{"agent":"omp","name":"` + t3276Worker + `","pane_id":"` + t12408Pane + `","terminal_id":"t1"}}}'`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			for path, released := range map[string]bool{"as it arrives": false, "as a held row is released": true} {
+				t.Run(path, func(t *testing.T) {
+					rig := t3276Start(t)
+					message, nonce := t12408Send(rig, "ev-12408")
+					pane := t12408Install(t, "working")
+					manager := rig.node.relayBusyManager()
+					// A held row's waiter probes the pane once before it waits.
+					waiting := func() {
+						eventually(t, 10*time.Second, "the held row's wait", func() bool {
+							rig.waitMu.Lock()
+							defer rig.waitMu.Unlock()
+							return len(rig.waits) > 0
+						})
+					}
+					// A draft: typed blind, the send would submit it.
+					pane.screen("before", t12408Capture(t, "steer-typed-unsent"))
+					pane.screen("after1", t12408Capture(t, "steer-one-listed", "[r12408a1]", nonce))
+					if released {
+						manager.offer(t.Context(), message)
+						t12408Kinds(rig, "relay.held")
+						waiting()
+					}
+					// The caller's read answers; the inject's own does not.
+					pane.getsFail(1, 1, answer)
+
+					if released {
+						manager.releaseWorking(t.Context(), t12408Pane, false)
+						t12408Kinds(rig)
+					} else {
+						manager.offer(t.Context(), message)
+						t12408Kinds(rig, "relay.held")
+						waiting()
+					}
+
+					if typed := pane.typed(); len(typed) != 0 || pane.returns() != 0 {
+						t.Fatalf("typed = %q returns = %d, want nothing", typed, pane.returns())
+					}
+					if row, stored := t12408Stored(rig, message); !stored || row.Attempts != 0 {
+						t.Fatalf("row stored=%v attempts=%d, want it held with no attempt used", stored, row.Attempts)
+					}
+
+					pane.screen("before", t12408Capture(t, "working-empty"))
+					manager.releaseWorking(t.Context(), t12408Pane, false)
+					if typed := pane.typed(); len(typed) != 1 {
+						t.Fatalf("typed = %q, want the held row once", typed)
+					}
+					t12408Kinds(rig, "relay.delivered")
+				})
+			}
 		})
 	}
 }
