@@ -46,7 +46,14 @@ func t12408Install(t *testing.T, rig *t3276Rig, status string) t12408Fake {
 d=`+shellQuote(fake.dir)+`
 case "$1 $2" in
 "agent get")
-  n=$(($(cat "$d/gets" 2>/dev/null || echo 0)+1)); echo $n > "$d/gets"
+  # Each call claims the lowest unused get.<n> name, so calls that overlap (a
+  # wait re-armed after a release probes the pane while the next release runs)
+  # take distinct counts in arrival order. A count kept in one file and read
+  # then rewritten lost updates when calls overlapped, and moved the counted
+  # failure onto a later caller (hk 12632). A call killed after its claim still
+  # counts as made, as it did when the count was taken first.
+  k=0; set -C; until true 2>/dev/null > "$d/get.$((k+1))"; do k=$((k+1)); done; set +C
+  n=$((k+1))
   if [ -e "$d/gets_ok" ] && [ $n -gt $(cat "$d/gets_ok") ] && [ $n -le $(cat "$d/gets_bad") ]; then
     eval "$(cat "$d/get_then")"; exit
   fi
@@ -81,10 +88,23 @@ func (fake t12408Fake) status(status string) { fake.write("status", status) }
 // getsFail runs answer instead for the count `agent get` calls that follow the
 // next ok ones.
 func (fake t12408Fake) getsFail(ok, count int, answer string) {
-	fake.write("gets", "0")
+	fake.resetGets()
 	fake.write("gets_ok", strconv.Itoa(ok))
 	fake.write("gets_bad", strconv.Itoa(ok+count))
 	fake.write("get_then", answer)
+}
+
+// resetGets forgets the `agent get` calls counted so far.
+func (fake t12408Fake) resetGets() {
+	claims, err := filepath.Glob(filepath.Join(fake.dir, "get.*"))
+	if err != nil {
+		fake.t.Fatal(err)
+	}
+	for _, claim := range claims {
+		if err := os.Remove(claim); err != nil {
+			fake.t.Fatal(err)
+		}
+	}
 }
 
 func (fake t12408Fake) screen(stage string, screen t12408Screen) {
