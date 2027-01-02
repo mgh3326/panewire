@@ -35,9 +35,12 @@ type t12408Fake struct {
 	dir string
 }
 
-func t12408Install(t *testing.T, status string) t12408Fake {
+// t12408Install registers the rig's cleanup after the fake's temp directory, so
+// that the cleanup runs before the directory is removed (hk 12591).
+func t12408Install(t *testing.T, rig *t3276Rig, status string) t12408Fake {
 	t.Helper()
 	fake := t12408Fake{t: t, dir: t.TempDir()}
+	t.Cleanup(func() { rig.endPaneWaits(t) })
 	fake.status(status)
 	installFakeHerdr(t, fake.dir, `#!/bin/sh
 d=`+shellQuote(fake.dir)+`
@@ -144,7 +147,7 @@ func TestOmpDirectiveTypedIntoRunningTurnIsProven_12408(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			rig := t3276Start(t)
 			message, nonce := t12408Send(rig, "ev-12408")
-			pane := t12408Install(t, "working")
+			pane := t12408Install(t, rig, "working")
 			pane.screen("before", t12408Capture(t, "working-empty"))
 			pane.screen("after1", t12408Capture(t, capture.name, capture.nonce, nonce))
 
@@ -183,7 +186,7 @@ func TestOmpRunningTurnTakesRowsOneByOne_12408(t *testing.T) {
 	rig := t3276Start(t)
 	first, firstNonce := t12408Send(rig, "ev-12408-a")
 	second, secondNonce := t12408Send(rig, "ev-12408-b")
-	pane := t12408Install(t, "working")
+	pane := t12408Install(t, rig, "working")
 	pane.screen("before", t12408Capture(t, "working-empty"))
 	pane.screen("after1", t12408Capture(t, "steer-one-listed", "[r12408a1]", firstNonce))
 	pane.screen("after2", t12408Capture(t, "steer-two-listed", "[r12408a3]", firstNonce, "[r12408a4]", secondNonce))
@@ -204,7 +207,7 @@ func TestOmpRowsHeldWhileBlockedReachTheRunningTurn_12408(t *testing.T) {
 	rig := t3276Start(t)
 	first, firstNonce := t12408Send(rig, "ev-12408-a")
 	second, secondNonce := t12408Send(rig, "ev-12408-b")
-	pane := t12408Install(t, "blocked")
+	pane := t12408Install(t, rig, "blocked")
 	pane.screen("before", t12408Capture(t, "working-empty"))
 	pane.screen("after1", t12408Capture(t, "steer-one-listed", "[r12408a1]", firstNonce))
 	pane.screen("after2", t12408Capture(t, "steer-two-listed", "[r12408a3]", firstNonce, "[r12408a4]", secondNonce))
@@ -242,7 +245,8 @@ func TestOmpNewerDirectiveWaitsBehindAHeldOne_12408(t *testing.T) {
 	}
 	// start holds the first directive over a draft.
 	start := func(t *testing.T) queue {
-		q := queue{t: t, rig: t3276Start(t), pane: t12408Install(t, "working")}
+		rig := t3276Start(t)
+		q := queue{t: t, rig: rig, pane: t12408Install(t, rig, "working")}
 		q.manager = q.rig.node.relayBusyManager()
 		q.first, q.firstNonce = t12408Send(q.rig, "ev-12408-a")
 		q.second, q.secondNonce = t12408Send(q.rig, "ev-12408-b")
@@ -352,7 +356,7 @@ func TestOmpArrivalWaitsForTheOneBeingTyped_12408(t *testing.T) {
 	first, firstNonce := t12408Send(rig, "ev-12408-a")
 	second, secondNonce := t12408Send(rig, "ev-12408-b")
 	first.RecvSeq, second.RecvSeq = 1, 2
-	pane := t12408Install(t, "working")
+	pane := t12408Install(t, rig, "working")
 	pane.screen("before", t12408Capture(t, "working-empty"))
 	pane.screen("after1", t12408Capture(t, "steer-one-listed", "[r12408a1]", firstNonce))
 	pane.screen("after2", t12408Capture(t, "steer-two-listed", "[r12408a3]", firstNonce, "[r12408a4]", secondNonce))
@@ -424,7 +428,7 @@ func TestOmpDirectiveStaysHeldUntilTheScreenAllows_12408(t *testing.T) {
 			if test.policy != "" {
 				message.DeliverPolicy = test.policy
 			}
-			pane := t12408Install(t, test.status)
+			pane := t12408Install(t, rig, test.status)
 			if screen := test.before(t); screen != nil {
 				pane.screen("before", *screen)
 			}
@@ -478,7 +482,7 @@ func TestOmpDirectiveNeedsAReadableAgentToBeTyped_12408(t *testing.T) {
 				t.Run(path, func(t *testing.T) {
 					rig := t3276Start(t)
 					message, nonce := t12408Send(rig, "ev-12408")
-					pane := t12408Install(t, "working")
+					pane := t12408Install(t, rig, "working")
 					manager := rig.node.relayBusyManager()
 					// A held row's waiter probes the pane once before it waits.
 					waiting := func() {
@@ -539,7 +543,7 @@ func t12408Before(name string) func(*testing.T) *t12408Screen {
 func TestOmpExpiredHoldIsKeptUntilTheCeiling_12408(t *testing.T) {
 	rig := t3276Start(t)
 	message, _ := t12408Send(rig, "ev-12408")
-	pane := t12408Install(t, "working")
+	pane := t12408Install(t, rig, "working")
 	pane.screen("before", t12408Capture(t, "steer-typed-unsent"))
 	manager := rig.node.relayBusyManager()
 	manager.offer(t.Context(), message)
@@ -583,7 +587,7 @@ func TestOmpUnprovenSteerIsNeverRetyped_12408(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			rig := t3276Start(t)
 			message, nonce := t12408Send(rig, "ev-12408")
-			pane := t12408Install(t, "working")
+			pane := t12408Install(t, rig, "working")
 			pane.screen("before", t12408Capture(t, "working-empty"))
 			pane.screen("after1", after(t, nonce))
 			manager := rig.node.relayBusyManager()
@@ -623,7 +627,7 @@ func TestOmpNoReturnIntoARunningTurn_12408(t *testing.T) {
 			message, nonce := t12408Send(rig, "ev-12408")
 			typedText := relayBatchText([]relayHeld{{Pane: message.Pane, Lane: message.Lane, EventID: message.EventID, JobID: message.JobID, Text: message.Text}}, false, time.Now())
 			residue := t12408Capture(t, "working-empty", "\n╰─", "\n╰─ "+typedText)
-			pane := t12408Install(t, test.status)
+			pane := t12408Install(t, rig, test.status)
 			pane.screen("before", t12408Capture(t, "working-empty"))
 			if test.drawsLate {
 				pane.screen("after1.late", residue)
