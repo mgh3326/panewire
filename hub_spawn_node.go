@@ -888,6 +888,12 @@ func (client *HubClient) runSpawnTarget(parent context.Context, message hubOutbo
 				if message.checkoutBranchReply && (outcome.Outcome == nodePrepareSuccessorStale || outcome.Outcome == nodePrepareBranchInUse) {
 					name += hubCheckoutRefusalDetail(outcome.Outcome, outcome.Reason)
 				}
+				// The error stays the bare outcome; the failed git command and
+				// its text go in the tail, where the hub reads a refusal's text.
+				if outcome.Outcome == nodeOutcomeGitFailed && outcome.detail != "" {
+					detail = outcome.detail
+					result.StdoutTail = detail
+				}
 			}
 			result.RC, result.Error = 81, "checkout_refused:"+name
 			return result

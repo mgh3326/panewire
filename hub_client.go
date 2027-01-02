@@ -298,6 +298,7 @@ type HubClient struct {
 	nodeHerdr         relayCommandRunner                         // fixture seam for node commands; nil runs herdr.
 	spawnSettleSleep  func(context.Context, time.Duration) error // fixture seam for the restart settle's own-pane proof wait; nil sleeps on the wall clock.
 	nodeGit           relayCommandRunner                         // fixture seam for node commands; nil runs git.
+	nodeFetchWait     func(context.Context, time.Duration) error // fixture seam for the wait between the runs of a prepare fetch; nil sleeps on the wall clock.
 	nodeGitStdin      nodeGitStdinRunner                         // fixture seam for a git command fed on stdin; nil runs git.
 	nodeAdd           nodeAddRunner                              // fixture seam for the worktree add child; nil runs git and records it.
 	nodeCheckouts     map[string]string                          // fixture seam for the checkout.pull allow-list; nil reads spawn.json checkouts.
