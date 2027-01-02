@@ -992,6 +992,9 @@ func defaultHubRelayInjectVerdict(ctx context.Context, pane, text string, member
 	if refusal, unreadable := relayUnreadableRefusal(ctx, harness, status); unreadable {
 		return refusal
 	}
+	if why := relayOmpBlockedRefusal(ctx, harness, status); why != "" {
+		return relayInjectResult{Outcome: relayInjectMaybeInPane, Harness: harness, Evidence: why}
+	}
 	result := relayInjectForHarness(withRelaySteer(ctx, harness, status), pane, harness, text, members)
 	if result.Outcome == relayInjectMaybeInPane {
 		return result
@@ -1035,6 +1038,12 @@ func relayInjectForHarnessGuarded(ctx context.Context, pane, harness, text strin
 		steering = true
 	}
 	defer func() { final.Steered = steering }()
+	// hk 12534: a row no steer mark covers is typed into an omp pane only when
+	// its screen shows neither an open dialog nor an unlocated composer, and
+	// the pane can be read.
+	if refusal := relayOmpScreenRefusal(ctx, harness, presend); refusal != "" {
+		return relayInjectResult{Outcome: relayInjectMaybeInPane, Harness: harness, Evidence: refusal}
+	}
 	if !presend.visibleOK {
 		// The composer is located only in the visible read, so without it
 		// the one presend check cannot run -- and typing blind is exactly

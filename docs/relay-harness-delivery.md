@@ -282,8 +282,29 @@ Three omp 19.9.1 behaviours have their own rules (hk 12359):
   each passes the release gate again before it is typed.
 
 A released omp row also stays held while its pane is blocked, because an open
-dialog leaves a composer that reads as empty. A wait that has run out releases
-it as before.
+dialog leaves a composer that reads as empty. A wait that has run out is judged
+by the table below instead (hk 12534).
+
+**A held omp row whose wait ran out** (hk 12534). Nothing is typed into an omp
+pane that shows an open dialog, or whose state cannot be read. When a held row's
+wait runs out, the fresh visible read decides:
+
+| At the end of `max_wait`, the fresh read shows | Then |
+|---|---|
+| no dialog, an empty composer, pane idle or done | typed as before |
+| a running turn that meets the directive rule above, and the row is a directive | typed by that rule |
+| an open dialog, an unlocated composer, or herdr says `blocked` | stays held; looked at again at the recheck (`relayCmdHoldRecheck`, five minutes) and at each status event |
+| the read fails | stays held, the same way |
+| held longer than `relay.cmd_hold_max` | dropped as `working_wait_expired`, never typed; the next idle wake revives it |
+| pane gone, reassigned, or the job ended without completing | the existing rules |
+
+A held row on a pane that its screen refused waits for a status event, not for
+the idle the pane is already in, so it is not looked at in a loop. An arrival
+whose `agent get` failed, and whose read before the send fails too, is held the
+same way and not typed; the one retry a directive gets is spent first, and the
+second failure counts no attempt. A `deliver: now` send is refused at an open
+dialog with the reason `pane_omp_dialog`, and nothing is typed. A `now` send
+whose read fails keeps its existing refusal.
 
 cmd uses the same proof, and its transport is different: herdr answers
 `agent get` and `agent read` for a cmd pane but refuses `agent prompt` and

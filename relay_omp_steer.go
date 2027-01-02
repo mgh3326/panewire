@@ -144,9 +144,80 @@ func relayReturnAbortsTurn(harness, visible string) bool {
 // because its working pane could not take a directive. The row stays held.
 const relaySteerHoldEvidence = "presend:working_hold:"
 
+// relayOmpDialogEvidence is the evidence of a "now" send refused because the
+// omp pane shows an open dialog: nothing is typed, and the sender is told why
+// (hk 12534).
+const relayOmpDialogEvidence = "presend:omp_dialog_open"
+
 type relayDirectiveKey struct{}
 
 type relaySteerKey struct{}
+
+type relayNowKey struct{}
+
+// withRelayNow marks an inject that carries a "now" row. It skips the holds, but
+// an omp pane's screen still decides (hk 12534).
+func withRelayNow(ctx context.Context) context.Context {
+	return context.WithValue(ctx, relayNowKey{}, true)
+}
+
+func relayNowSend(ctx context.Context) bool {
+	now, _ := ctx.Value(relayNowKey{}).(bool)
+	return now
+}
+
+// relayOmpScreenRefusal is the screen rule of an inject no steer mark covers
+// (hk 12534), judged on its own presend read. It returns the evidence that
+// refuses the send, or "". Hold evidence opens with relaySteerHoldEvidence, so
+// the row stays held and its wait goes on: an omp pane shows an open dialog, or
+// an omp composer cannot be located. A "now" send is refused at an open dialog
+// instead, with a reason the sender sees. A read that failed is not judged here:
+// it is the presend verdict, and deliverRows holds the row once it has failed
+// (relayOmpReadHeld). Every other harness is not judged here either, and a pane
+// whose harness could not be read (harness "") is judged by its read alone.
+func relayOmpScreenRefusal(ctx context.Context, harness string, presend relayPaneReads) string {
+	omp := relayHarnessSteers(harness)
+	if !presend.visibleOK || (harness != "" && !omp) {
+		return ""
+	}
+	now := relayNowSend(ctx)
+	switch {
+	case !omp:
+		return ""
+	case relayOmpDialogOpen(presend.visible):
+		if now {
+			return relayOmpDialogEvidence
+		}
+		return relaySteerHoldEvidence + "dialog_open"
+	case relayComposerState(harness, presend.visible) == "composer_unlocated" && !now:
+		return relaySteerHoldEvidence + "composer_unlocated"
+	}
+	return ""
+}
+
+// relayOmpReadHeld reports a send whose presend read failed and which is held,
+// not dropped (hk 12534): its harness could not be read (an arrival whose agent
+// get failed), or it is a held omp row whose wait ran out (the end of max_wait,
+// where the fresh read decides). Any other omp send keeps its drop. A "now" send
+// keeps its refusal. The caller has spent the one retry an immediate row gets,
+// so a failure here is the second, and it counts no attempt.
+func relayOmpReadHeld(result relayInjectResult, now, expired bool) bool {
+	if now || result.Evidence != "presend:unproven:read_failed" {
+		return false
+	}
+	return result.Harness == "" || (expired && relayHarnessSteers(result.Harness))
+}
+
+// relayOmpBlockedRefusal is the hold of an omp row whose pane herdr reports as
+// blocked, for an inject that is not a "now" send (hk 12534). A blocked pane is
+// waiting on a prompt, so what a row would answer is not known until the pane
+// turns. Such a row reaches the inject only once its wait ran out.
+func relayOmpBlockedRefusal(ctx context.Context, harness, status string) string {
+	if status != "blocked" || !relayHarnessSteers(harness) || relayNowSend(ctx) {
+		return ""
+	}
+	return relaySteerHoldEvidence + "blocked"
+}
 
 // relayDirectiveSend marks a context whose inject carries worker directives.
 // expired says their hold already ran out.
@@ -293,6 +364,9 @@ type relayArrivalReleaseKey struct{}
 // still in the store and the release waits for it again; a row that was being
 // typed as it arrived is held now.
 func (manager *relayBusyManager) holdUnsteered(parent context.Context, item relayHeld, expired bool) {
+	manager.mu.Lock()
+	manager.screenHeld[item.Pane] = true
+	manager.mu.Unlock()
 	// A lookup that fails falls through to the insert, which keeps an existing
 	// row as it is and is warned about if it fails too.
 	if _, held, err := manager.client.relayHeldByKey(parent, item.Lane, item.EventID); err == nil && held {
@@ -320,4 +394,29 @@ func (manager *relayBusyManager) holdUnsteered(parent context.Context, item rela
 	if store := manager.client.relayStore(); store == nil || !manager.holdRow(parent, store, item, "working") {
 		manager.client.warnMessage(fmt.Sprintf("relay directive was not typed and could not be held: lane=%s event_id=%d", item.Lane, item.EventID))
 	}
+}
+
+// screenHeldStatus reports whether the rows held on pane were refused by a
+// screen while it was not working (holdUnsteered, hk 12534), and the status
+// the pane shows now. A working pane clears the mark: its rows wait as before.
+func (manager *relayBusyManager) screenHeldStatus(ctx context.Context, runner relayCommandRunner, pane string) (string, bool) {
+	manager.mu.Lock()
+	marked := manager.screenHeld[pane]
+	manager.mu.Unlock()
+	if !marked {
+		return "", false
+	}
+	getContext, cancel := context.WithTimeout(ctx, manager.client.relayInjectTimeout())
+	defer cancel()
+	status := "unknown"
+	if output, err := runner(getContext, "agent", "get", pane); err == nil {
+		status, _ = parseRelayAgentStatus(output)
+	}
+	if status == "working" {
+		manager.mu.Lock()
+		delete(manager.screenHeld, pane)
+		manager.mu.Unlock()
+		return "", false
+	}
+	return status, true
 }

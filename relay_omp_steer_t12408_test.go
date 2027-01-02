@@ -54,7 +54,7 @@ case "$1 $2" in
   stage=$(cat "$d/stage" 2>/dev/null || echo before)
   if [ -e "$d/$stage.late.$src" ]; then cat "$d/$stage.late.$src"; rm "$d/$stage.late.$src"
   else
-    cat "$d/$stage.$src"
+    cat "$d/$stage.$src" || exit 1
     if [ -e "$d/$stage.next.$src" ]; then mv "$d/$stage.next.$src" "$d/$stage.late.$src"; fi
   fi ;;
 "agent prompt")
