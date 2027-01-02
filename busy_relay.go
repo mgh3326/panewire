@@ -913,7 +913,9 @@ func (manager *relayBusyManager) waitForPane(ctx context.Context, pane string, w
 		return
 	}
 	args := []string{"agent", "wait", pane, "--until", "idle", "--until", "done"}
-	if status, screened := manager.screenHeldStatus(ctx, runner, pane); screened {
+	screened := false
+	if status, held := manager.screenHeldStatus(ctx, runner, pane); held {
+		screened = true
 		// hk 12534: a row an omp screen refused while its pane was not working
 		// waits for a status event, not for the idle the pane is already in, and
 		// is looked at again at the recheck. A blocked pane can also turn idle
@@ -943,6 +945,13 @@ func (manager *relayBusyManager) waitForPane(ctx context.Context, pane string, w
 	// A malformed wait reply cannot safely leave an item held forever. Its
 	// status lookup was already conservative; delivery here is fail-open.
 	if err == nil && !parsed {
+		timedOut = false
+	}
+	// hk 12534: the recheck of a screen hold is not the row's wait ending. Its
+	// ceiling is checked, and the release that follows is no expiry, so no row
+	// is typed with an expiry label it did not earn.
+	if screened && timedOut && !manager.screenWaitDue(pane, manager.client.nowUTC()) {
+		manager.screenRecheck(ctx, pane)
 		timedOut = false
 	}
 	if status == "working" {
@@ -1572,10 +1581,12 @@ func (manager *relayBusyManager) deliverRows(parent context.Context, items []rel
 		// attempt sent anything: they stay held. hk 12534: so does an omp row at
 		// the end of its wait, or one whose harness is unread, whose presend read
 		// failed again.
-		if (strings.HasPrefix(result.Evidence, relaySteerHoldEvidence) || relayOmpReadHeld(result, group[0].DeliverPolicy == "now", expired)) && !earlierMaySent {
+		// A row whose own wait ran out counts as expired, whatever woke the release.
+		rowExpired := expired || relayRowsPastWait(group, now)
+		if (strings.HasPrefix(result.Evidence, relaySteerHoldEvidence) || relayOmpReadHeld(result, group[0].DeliverPolicy == "now", rowExpired)) && !earlierMaySent {
 			manager.client.endPaneSends(parent, group[0].Pane, sends)
 			for _, item := range group {
-				manager.holdUnsteered(parent, item, expired)
+				manager.holdUnsteered(parent, item, rowExpired)
 			}
 			continue
 		}

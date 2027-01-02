@@ -298,6 +298,13 @@ wait runs out, the fresh visible read decides:
 | held longer than `relay.cmd_hold_max` | dropped as `working_wait_expired`, never typed; the next idle wake revives it |
 | pane gone, reassigned, or the job ended without completing | the existing rules |
 
+A row past its own `max_wait` counts as expired at every wake, including a status
+event that releases it before its deadline. A screen hold's recheck that times out
+before the row's deadline is not an expiry: it looks at the screen again and types
+the row with no expiry label if the screen is clear. A row with no durable identity
+(no event id, or no lane, such as an inbox wake line) is never held, so no later
+release can type it again; the screen refusal does not type it either.
+
 A held row on a pane that its screen refused waits for a status event, not for
 the idle the pane is already in, so it is not looked at in a loop. An arrival
 whose `agent get` failed, and whose read before the send fails too, is held the

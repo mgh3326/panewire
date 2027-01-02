@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 var (
@@ -364,6 +365,13 @@ type relayArrivalReleaseKey struct{}
 // still in the store and the release waits for it again; a row that was being
 // typed as it arrived is held now.
 func (manager *relayBusyManager) holdUnsteered(parent context.Context, item relayHeld, expired bool) {
+	// hk 12534: a row with no durable identity (an inbox wake line, an inject
+	// without an event id) is never held. Nothing marks it delivered, so a later
+	// release would type it again, and a second one would collide on the
+	// (lane, event_id) key. It ends untyped, as a refused row without a hold does.
+	if item.EventID == 0 || item.Lane == "" {
+		return
+	}
 	manager.mu.Lock()
 	manager.screenHeld[item.Pane] = true
 	manager.mu.Unlock()
@@ -419,4 +427,50 @@ func (manager *relayBusyManager) screenHeldStatus(ctx context.Context, runner re
 		return "", false
 	}
 	return status, true
+}
+
+// relayRowsPastWait reports whether one of items has run out the wait it was
+// held for: its own max_wait from when it was held. A row held by an omp screen
+// keeps a later recheck deadline (cmdHoldUntil), which is not that wait, so
+// expiry is judged from the policy wait alone (hk 12534). A row without a wait
+// (max_wait 0, a "now" row) never is.
+func relayRowsPastWait(items []relayHeld, now time.Time) bool {
+	for _, item := range items {
+		if item.MaxWait > 0 && !now.Before(item.HeldSince.Add(item.MaxWait)) {
+			return true
+		}
+	}
+	return false
+}
+
+// screenWaitDue reports whether a wait that ended on pane ends a held row's own
+// wait: a row on pane has run out its max_wait, or nothing is held. A wait on a
+// screen hold ends at the recheck first, which is not an expiry (hk 12534).
+func (manager *relayBusyManager) screenWaitDue(pane string, now time.Time) bool {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	rows := manager.held[pane]
+	return len(rows) == 0 || relayRowsPastWait(rows, now)
+}
+
+// screenRecheck is the ceiling check of a recheck that ends a screen hold, with
+// no wait of a row having run out (hk 12534). Each row still held on pane keeps
+// its hold up to relay.cmd_hold_max, and past it is dropped as
+// working_wait_expired, as an expired hold is.
+func (manager *relayBusyManager) screenRecheck(parent context.Context, pane string) {
+	store := manager.client.relayStore()
+	if store == nil {
+		return
+	}
+	rows, err := store.RelayHeldForPane(parent, pane)
+	if err != nil {
+		return
+	}
+	for _, item := range rows {
+		if manager.keepWorkingCmdHold(parent, item) {
+			continue
+		}
+		manager.emit("relay.unconfirmed", relayAckPayload{JobID: item.JobID, Pane: item.Pane, Reason: relayDroppedWorkingExpired, OriginalEventID: item.EventID})
+		manager.expireHeldLease(parent, item, relayDroppedWorkingExpired, "omp")
+	}
 }
