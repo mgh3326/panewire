@@ -25,13 +25,7 @@ const goroutineDumpKeep = 5
 // has to exist while the process is still alive, so SIGUSR1 can take one and
 // the daemon keeps running (hk 8778).
 func (d *Daemon) writeGoroutineDump(now time.Time) (string, error) {
-	dbPath := d.cfg.DBPath
-	if d.store != nil && d.store.Path() != "" {
-		dbPath = d.store.Path()
-	} else if dbPath == "" {
-		dbPath = defaultDBPath()
-	}
-	dir := filepath.Join(filepath.Dir(dbPath), "goroutine-dumps")
+	dir := filepath.Join(filepath.Dir(d.stateDBPath()), "goroutine-dumps")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}

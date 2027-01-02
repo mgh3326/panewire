@@ -3252,6 +3252,20 @@ The daemon logs `store lock held` with the holder and `held_for` for any Store l
 
 A Store lock held past `--stall-exit-after` (default `10m`) makes the daemon write a goroutine dump and exit with status 70 so launchd or systemd restarts it.
 
+## Node daemon watchdog
+
+macOS only. A daemon that stands still, with no goroutine running, cannot notice it: on 2027-01-02 one thread hung inside `fork`, a second waited for the lock it held and the garbage collector waited for both. So at start `panewire daemon` runs one child of its own binary, shown by `ps` as `panewire _daemon-watchdog <daemon pid> <directory>`, and writes it one byte every 10 s over a pipe. The child opens no store, socket or hub connection and reads no configuration or credential.
+
+- The child counts its own 30 s ticks with no byte. A byte sets the count back to zero. It counts ticks and not the clock, so after sleep, or while daemon and child are both stopped, no time has passed for it.
+- At 20 silent ticks (ten minutes) it writes one line to the daemon's error log with the process id and the count, runs `/usr/bin/sample <pid> 3` (60 s limit) and ends the daemon with `SIGKILL`; launchd's `KeepAlive` starts it again. A failed or late sample does not stop the kill. A byte that arrives during the sample does: that daemon was slow, not stuck.
+- It signals only its own parent, and exits without acting once that parent is gone. It also exits when the pipe closes, so a stop, a restart or a rollout leaves no child behind.
+- A child that cannot start at daemon start is one warning and no watchdog until the next start. A child that ends while the daemon lives is started again after 1 minute, at most once per 10 minutes.
+- A daemon paused on purpose for ten minutes (`kill -STOP`, a debugger) is ended too, unless the child is stopped with it.
+
+Files are in `<db dir>/daemon-watchdog/`: the newest three `sample-<UTC timestamp>-<pid>.txt` and `last-start`. A start that finds a sample newer than the previous start logs one warning with its name.
+
+Turn it off with `PANEWIRE_DAEMON_WATCHDOG=off` in the daemon's environment (on macOS, `EnvironmentVariables` in the LaunchAgent plist) and restart the daemon. Linux has no child and no pipe.
+
 ## Task pane sweep
 
 `panewire daemon` closes the pane of a job that ended — a reviewer or

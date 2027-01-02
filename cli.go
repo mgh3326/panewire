@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -331,6 +332,11 @@ func Main(args []string) int {
 // MainWithVersion is called by the command package so release builds can pass
 // their ldflags-injected version into both `panewire version` and node hello.
 func MainWithVersion(args []string, version string) int {
+	// The hidden watchdog child comes first: it reads no configuration and
+	// arms nothing else (daemon_watchdog_child.go).
+	if len(args) > 0 && args[0] == daemonWatchdogCommand {
+		return runDaemonWatchdogChild(args[1:])
+	}
 	if rc, handled := artifactHookSupervisor(args, os.Stdout); handled {
 		return rc
 	}
@@ -377,6 +383,9 @@ func runDaemonCLIWithDeps(args []string, deps daemonCLIDeps) int {
 		fmt.Fprintln(os.Stderr, "daemon configuration rejected:", err)
 		return code
 	}
+	// Set here and nowhere else: a Daemon a test starts must not run the test
+	// binary as its watchdog.
+	d.watchdog = daemonWatchdogStarter(runtime.GOOS, os.Getenv(daemonWatchdogEnv), newDaemonWatchdogDeps(d.cfg.Logger))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if err := d.Start(ctx); err != nil {
