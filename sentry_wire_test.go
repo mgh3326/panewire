@@ -1,0 +1,93 @@
+package panewire
+
+import (
+	"context"
+	"flag"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/getsentry/sentry-go"
+	"github.com/mgh3326/panewire/internal/fleet"
+	"github.com/mgh3326/panewire/internal/sentrywire"
+)
+
+// writeSentryWireGolden rewrites testdata/sentry_wire from the JSON this build
+// sends. Run it only for a reviewed change of the wire.
+var writeSentryWireGolden = flag.Bool("write-sentry-wire-golden", false, "rewrite testdata/sentry_wire golden files")
+
+// Each test sends one kind of event the hub or the crash reporter sends, to a
+// local sink, and compares the JSON that leaves the program with the golden
+// file for that kind. The golden is the contract across SDK upgrades.
+
+func TestSentryWireCrashReport(t *testing.T) {
+	sink := sentrywire.NewSink(t)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(home, "work", "panewire", "main.go")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "crash-1-1.log")
+	body := "panic: boom while reading " + source + " as ops@example.invalid\n" +
+		"GITHUB_TOKEN=ghp_wireFixtureSecret\n\n" +
+		"goroutine 1 [running]:\nmain.main()\n\t" + source + ":12 +0x1d\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	modified := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(path, modified, modified); err != nil {
+		t.Fatal(err)
+	}
+	sent, err := uploadCrashReports(sink.DSN, "panewire", "wire-test", []string{path})
+	if err != nil || sent != 1 {
+		t.Fatalf("sent=%d err=%v", sent, err)
+	}
+	sink.AssertGolden(t, filepath.Join("testdata", "sentry_wire", "crash_report.json"), *writeSentryWireGolden)
+}
+
+func TestSentryWireSpawnRefusal(t *testing.T) {
+	sink := sentrywire.NewSink(t)
+	h, _, _ := spawnNotifyHub(t, "")
+	server := httptest.NewServer(h.Handler())
+	t.Cleanup(server.Close)
+	client, err := h.newSpawnSentryClient(sink.DSN, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.spawnSentry = client
+	failSpawnThroughNode(t, h, server, spawnReasonForeground, 70, false)
+	h.flushSpawnTrace()
+	sink.AssertGolden(t, filepath.Join("testdata", "sentry_wire", "spawn_refusal.json"), *writeSentryWireGolden)
+}
+
+func TestSentryWireSpawnWarning(t *testing.T) {
+	sink := sentrywire.NewSink(t)
+	h := asyncSpawnHub(t)
+	client, err := h.newSpawnSentryClient(sink.DSN, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.spawnSentry = client
+	h.captureWarning([]string{"spawn-held-loop", "main"}, "SPAWN_HELD_LOOP main held 3 times in 10m0s", map[string]string{"role_key": "implementer", "branch": "main"})
+	h.flushSpawnTrace()
+	sink.AssertGolden(t, filepath.Join("testdata", "sentry_wire", "spawn_warning.json"), *writeSentryWireGolden)
+}
+
+func TestSentryWireOneTimeAction(t *testing.T) {
+	sink := sentrywire.NewSink(t)
+	sender := &oneTimeSender{dsn: sink.DSN, base: context.Background()}
+	defer sender.release()
+	event := &sentry.Event{
+		Level:       sentry.LevelWarning,
+		Message:     "ACTION NEEDED: machine-a codex — Review the hooks",
+		Fingerprint: []string{"action-needed", "machine-a", "codex", "Review the hooks"},
+		Tags:        map[string]string{"host": "machine-a", "kind": "codex", "need": fleet.DialogCodexHooksReview},
+	}
+	if accepted, err := sender.notify(event); err != nil || !accepted {
+		t.Fatalf("accepted=%v err=%v", accepted, err)
+	}
+	sink.AssertGolden(t, filepath.Join("testdata", "sentry_wire", "one_time_action.json"), *writeSentryWireGolden)
+}
