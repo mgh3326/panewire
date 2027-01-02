@@ -6,7 +6,7 @@ require (
 	github.com/coder/websocket v1.8.17
 	github.com/creack/pty v1.1.25
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/getsentry/sentry-go v0.31.1
+	github.com/getsentry/sentry-go v0.50.1
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/google/uuid v1.6.0
