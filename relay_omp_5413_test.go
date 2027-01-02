@@ -183,13 +183,36 @@ func TestOmpRetryPolicyNeverRetriesWhenTextMayBeInPane_5413(t *testing.T) {
 	}
 }
 
-// omp is held while its pane is working: nothing shows a message typed into a
-// working omp pane, so a directive waits for an idle or done pane.
-func TestOmpDirectiveHeldWhileWorking_5413(t *testing.T) {
-	if !relayHarnessWorkingUnprovable("omp") || !relayPaneWorkingUnprovable("working", "omp") {
-		t.Fatal("omp must be workingUnprovable: a directive is held while its pane is working")
+// hk 12408: a directive is typed into a working omp pane only when the read
+// before the send shows a running turn, an empty composer and no open dialog.
+// Every other row still waits for an idle or done pane, and cmd has no such
+// exception.
+func TestOmpDirectiveNeedsAClearRunningTurn_5413(t *testing.T) {
+	if !relayHarnessSteers("omp") || relayHarnessSteers("cmd") || !relayPaneWorkingUnprovable("working", "omp") {
+		t.Fatal("only omp takes a directive into a working pane, and never blind")
 	}
-	if relayPaneWorkingUnprovable("idle", "omp") {
-		t.Fatal("an idle omp pane takes the directive at once")
+	for name, want := range map[string]string{
+		"working-empty":      "",
+		"steer-one-listed":   "",
+		"steer-forty-listed": "",
+		"steer-todo-working": "",
+		"steer-jobs-working": "",
+		"steer-tool-taken":   "",
+		"idle-empty":         "no_running_turn",
+		"ask-open":           "dialog_open",
+		"approval-open":      "dialog_open",
+		"steer-typed-unsent": "composer_pending",
+	} {
+		screen := ompFixture(t, "19.9.1-"+name+"-visible.txt")
+		if got := relaySteerRefusal("omp", "working", ompReads(screen, screen)); got != want {
+			t.Errorf("%s: refusal %q, want %q", name, got, want)
+		}
+	}
+	working := ompFixture(t, "19.9.1-working-empty-visible.txt")
+	if got := relaySteerRefusal("omp", "blocked", ompReads(working, working)); got != "blocked" {
+		t.Errorf("blocked pane: refusal %q", got)
+	}
+	if got := relaySteerRefusal("omp", "working", relayPaneReads{}); got != "read_failed" {
+		t.Errorf("unreadable screen: refusal %q", got)
 	}
 }

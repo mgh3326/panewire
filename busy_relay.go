@@ -59,7 +59,8 @@ func parseRelayDeliveryPolicy(value string) (relayDeliveryPolicy, bool) {
 		// A worker directive (hk 3276): typed at once while the pane is idle,
 		// done or working, and held while it is blocked on a prompt. A harness
 		// that cannot prove a directive typed into a working pane also holds
-		// it while working (hk 3370; relayHarnessAdapter.workingUnprovable).
+		// it while working (hk 3370; relayHarnessAdapter.workingUnprovable),
+		// except omp on a screen it can be proven on (hk 12408; steerBlocker).
 		return relayDeliveryPolicy{Name: relayDeliverDirective, MaxWait: defaultRelayMaxWait}, true
 	}
 	seconds, found := strings.CutPrefix(value, "max_wait=")
@@ -395,6 +396,9 @@ type relayBusyManager struct {
 	// in the store until its inject and proof are done, so another wake's
 	// snapshot would otherwise find it again and type it a second time.
 	inflight map[int64]struct{}
+	// steering holds a *sync.Mutex per pane: the turn an arrival takes to type
+	// into that pane's running turn.
+	steering sync.Map
 	// lanePane is the newest route observation each inject directive carries:
 	// the hub re-resolves lanes.json for every relay, so the (lane, pane) an
 	// inject names is authoritative for its arrival instant. A held row whose
@@ -611,9 +615,9 @@ func (manager *relayBusyManager) offer(parent context.Context, message hubOutbou
 	output, err := runner(getContext, "agent", "get", message.Pane)
 	cancel()
 	status, parsed := parseRelayAgentStatus(output)
-	// A working pane is typed into only for a directive, and never for a harness
-	// that cannot prove text typed into a working pane (hk 3370, hk 3384): every
-	// other policy holds it.
+	// A working pane is typed into only for a directive, and never blind for a
+	// harness that cannot prove text typed into a working pane (hk 3370,
+	// hk 3384): every other policy holds it.
 	if err != nil || !parsed || status == "unknown" || status == "idle" || status == "done" || (policy.Name == relayDeliverDirective && status != "blocked" && !relayPaneWorkingUnprovable(status, parseRelayAgentHarness(output))) {
 		manager.deliver(parent, []relayHeld{{Pane: message.Pane, Lane: message.Lane, EventID: message.EventID, JobID: message.JobID, Text: message.Text, NotifyType: message.NotifyType, HeldSince: manager.client.nowUTC(), DeliverPolicy: policy.Name, RecvSeq: message.RecvSeq}}, false)
 		return
@@ -629,6 +633,29 @@ func (manager *relayBusyManager) offer(parent context.Context, message hubOutbou
 	if occupant, ok := parseRelayAgentOccupant(output); ok && occupant.Pane == message.Pane {
 		held.Lease = occupant.key()
 	}
+	// hk 12408: a directive for a working pane that can be steered is typed now,
+	// if the inject's own read of the screen allows it; if not, that inject
+	// holds it. A job that ended without completing keeps its hold, which the
+	// release drops.
+	if err == nil && status == "working" && policy.Name == relayDeliverDirective && relayHarnessSteers(parseRelayAgentHarness(output)) &&
+		manager.client.relayStore() != nil && !relayLaneJobEndedForHold(manager.client.jobsInboxRoot, message.Lane) {
+		// Arrivals run side by side: one at a time types into a pane's running
+		// turn, so the next one sees whether this one was held.
+		turn, _ := manager.steering.LoadOrStore(held.Pane, new(sync.Mutex))
+		turn.(*sync.Mutex).Lock()
+		defer turn.(*sync.Mutex).Unlock()
+		held.steerSeen = parseRelayAgentHarness(output)
+		if manager.olderDirectiveHeld(parent, held) {
+			// It joins the queue, and the release types the pane's held
+			// directives in arrival order, each past the screen check.
+			manager.hold(parent, held, status)
+			manager.stopWait(held.Pane)
+			manager.releaseWorking(context.WithValue(parent, relayArrivalReleaseKey{}, true), held.Pane, false)
+			return
+		}
+		manager.deliver(parent, []relayHeld{held}, false)
+		return
+	}
 	manager.hold(parent, held, status)
 }
 
@@ -637,10 +664,14 @@ func (manager *relayBusyManager) hold(parent context.Context, item relayHeld, re
 		return
 	}
 	store := manager.client.relayStore()
-	if store == nil {
+	if store == nil || !manager.holdRow(parent, store, item, reason) {
 		manager.deliver(parent, []relayHeld{item}, false)
-		return
 	}
+}
+
+// holdRow stores item and waits for its pane. It reports false when the row
+// could not be stored.
+func (manager *relayBusyManager) holdRow(parent context.Context, store *Store, item relayHeld, reason string) bool {
 	// The insert, the snapshot and the in-memory update are one step under the
 	// manager lock, the same lock a release takes around its own snapshot: a
 	// release can never interleave between this row's snapshot and its
@@ -649,8 +680,7 @@ func (manager *relayBusyManager) hold(parent context.Context, item relayHeld, re
 	inserted, err := store.InsertRelayHeld(parent, item)
 	if err != nil {
 		manager.mu.Unlock()
-		manager.deliver(parent, []relayHeld{item}, false)
-		return
+		return false
 	}
 	rows, rowsErr := store.RelayHeldForPane(parent, item.Pane)
 	if rowsErr == nil {
@@ -675,13 +705,14 @@ func (manager *relayBusyManager) hold(parent context.Context, item relayHeld, re
 			manager.arm(parent, item.Pane)
 		}
 		manager.reportHeld(item, reason)
-		return
+		return true
 	}
 	if rowsErr != nil {
-		return
+		return true
 	}
 	manager.reportHeld(item, reason)
 	manager.arm(parent, item.Pane)
+	return true
 }
 
 // retryOrDrop is #264 D1's fix: deliver() used to leave a failed inject's
@@ -882,6 +913,7 @@ func (manager *relayBusyManager) waitForPane(ctx context.Context, pane string, w
 		// to keep it waiting for the end of the turn. A harness that cannot
 		// prove a directive typed into a working pane (hk 3370) keeps waiting
 		// for idle or done: a wait that ended on working would end at once.
+		// A blocked omp pane also watches for working (hk 12408).
 		args = append(args, "--until", "working")
 	}
 	output, err := runner(ctx, append(args, "--timeout", strconv.FormatInt(waitFor.Milliseconds(), 10))...)
@@ -914,7 +946,27 @@ func (manager *relayBusyManager) paneWorkingUnprovable(ctx context.Context, runn
 	getContext, cancel := context.WithTimeout(ctx, manager.client.relayInjectTimeout())
 	defer cancel()
 	output, err := runner(getContext, "agent", "get", pane)
-	return err != nil || relayHarnessWorkingUnprovable(parseRelayAgentHarness(output))
+	if err != nil {
+		return true
+	}
+	harness := parseRelayAgentHarness(output)
+	// hk 12408: a blocked pane that can be steered takes its directive when it
+	// turns working again. One that is working already does not wait for that.
+	if status, _ := parseRelayAgentStatus(output); status == "blocked" && relayHarnessSteers(harness) {
+		return false
+	}
+	return relayHarnessWorkingUnprovable(harness)
+}
+
+// stopWait cancels the wait registered for pane, for a caller that releases the
+// pane's rows itself and so leaves a wait of its own.
+func (manager *relayBusyManager) stopWait(pane string) {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if cancel := manager.waits[pane]; cancel != nil {
+		cancel()
+		delete(manager.waits, pane)
+	}
 }
 
 // releaseWorking is the wake-up when a blocked pane turned working: only the
@@ -1126,8 +1178,9 @@ func (manager *relayBusyManager) release(parent context.Context, pane string, ex
 // The same read names the harness, which the caller needs to decide how the
 // kept rows are typed (deliverReleased). A harness that cannot prove text typed
 // into a working pane (cmd) gets nothing typed while that pane is working, on
-// any policy (hk 3370, hk 3384). Before the wait runs out the row simply stays
-// held; past it the row keeps waiting while its job is live (hk 3411,
+// any policy (hk 3370, hk 3384); a directive for omp is the exception, kept
+// for the inject, whose read of the screen decides (hk 12408). Before the wait
+// runs out the row simply stays held; past it the row keeps waiting while its job is live (hk 3411,
 // keepWorkingCmdHold) and is dropped and told as working_wait_expired only
 // past the relay.cmd_hold_max ceiling. The exception is a pane proven stuck at
 // working from herdr's own reads (hk 3517, cmdStaleWorkingDigest): its rows are
@@ -1183,7 +1236,11 @@ func (manager *relayBusyManager) filterDeliverableHeld(parent context.Context, i
 	staleDigest, staleChecked := "", false
 	for _, item := range survivors {
 		if unverifiable {
-			manager.retryOrDrop(item, harness)
+			// hk 12408: a release an arrival asked for is one more than the
+			// rows' waits make, so a pane it cannot read costs no attempt.
+			if parent.Value(relayArrivalReleaseKey{}) == nil {
+				manager.retryOrDrop(item, harness)
+			}
 			continue
 		}
 		if stale, reason := relayHeldLeaseStale(item, occupant, occupantKnown); stale {
@@ -1205,7 +1262,9 @@ func (manager *relayBusyManager) filterDeliverableHeld(parent context.Context, i
 			// still in the store; the release re-arms its wait.
 			continue
 		}
-		if paneWorkingUnprovable {
+		// hk 12408: a directive for a pane that can be steered goes on to the
+		// inject, whose read of the screen decides.
+		if paneWorkingUnprovable && !(item.DeliverPolicy == relayDeliverDirective && relayHarnessSteers(harness)) {
 			if !expired {
 				// The pane turned working again before this release read it.
 				// The row is still in the store; the release re-arms its wait.
@@ -1237,6 +1296,10 @@ func (manager *relayBusyManager) filterDeliverableHeld(parent context.Context, i
 			manager.emit("relay.unconfirmed", relayAckPayload{JobID: item.JobID, Pane: item.Pane, Reason: relayDroppedWorkingExpired, OriginalEventID: item.EventID})
 			manager.expireHeldLease(parent, item, relayDroppedWorkingExpired, harness)
 			continue
+		}
+		item.steerSeen = ""
+		if paneWorkingUnprovable && relayHarnessSteers(harness) {
+			item.steerSeen = harness
 		}
 		keep = append(keep, item)
 	}
@@ -1402,6 +1465,14 @@ func (manager *relayBusyManager) deliverRows(parent context.Context, items []rel
 			continue
 		}
 		group = live
+		// hk 12408: nothing is typed into a running turn past an older
+		// directive still held for the pane.
+		if group[0].steerSeen != "" && manager.olderDirectiveHeld(parent, group[0]) {
+			for _, item := range group {
+				manager.holdUnsteered(parent, item, expired)
+			}
+			continue
+		}
 		text := relayBatchText(group, expired, now)
 		session := ""
 		if manager.client != nil {
@@ -1417,6 +1488,13 @@ func (manager *relayBusyManager) deliverRows(parent context.Context, items []rel
 		staleScreen := group[0].staleScreen
 		if staleScreen != "" {
 			ctx = withRelayStaleScreen(ctx, staleScreen)
+		}
+		// hk 12408: only a directive is ever typed into a working pane, and only
+		// where the row can be held when the screen refuses it.
+		immediate := relayGroupImmediate(group)
+		directive := immediate && manager.client.relayStore() != nil
+		if directive {
+			ctx = withRelayDirective(ctx, expired, group[0].steerSeen)
 		}
 		sends := manager.client.beginPaneSend(parent, group[0].Pane, nil)
 		result := manager.inject(ctx, group, text)
@@ -1437,7 +1515,6 @@ func (manager *relayBusyManager) deliverRows(parent context.Context, items []rel
 			splitRows(retrySpent)
 			continue
 		}
-		immediate := relayGroupImmediate(group)
 		previousUncertain, earlierMaySent := false, false
 		if immediate && !retrySpent && staleScreen == "" && relayRetriesOnce(result) {
 			earlierMaySent = !relayProvesUntyped(result)
@@ -1450,6 +1527,9 @@ func (manager *relayBusyManager) deliverRows(parent context.Context, items []rel
 			if session != "" {
 				retryContext = withRelaySession(retryContext, session)
 			}
+			if directive {
+				retryContext = withRelayDirective(retryContext, expired, group[0].steerSeen)
+			}
 			sends = manager.client.beginPaneSend(parent, group[0].Pane, sends)
 			result = manager.inject(retryContext, group, text)
 			retryCancel()
@@ -1459,6 +1539,15 @@ func (manager *relayBusyManager) deliverRows(parent context.Context, items []rel
 				splitRows(true)
 				continue
 			}
+		}
+		// hk 12408: the working pane could not take the rows, and no earlier
+		// attempt sent anything: they stay held.
+		if strings.HasPrefix(result.Evidence, relaySteerHoldEvidence) && !earlierMaySent {
+			manager.client.endPaneSends(parent, group[0].Pane, sends)
+			for _, item := range group {
+				manager.holdUnsteered(parent, item, expired)
+			}
+			continue
 		}
 		// hk 11019, hk 11940: the pane shows Claude's account choice or agy's
 		// plan-limit dialog. Only when no earlier attempt can have sent input
@@ -1627,6 +1716,10 @@ func relayRetriesOnce(result relayInjectResult) bool {
 	case relayInjectRetryable:
 		return true
 	case relayInjectMaybeInPane:
+		// hk 12408: a send into a working pane is never typed again.
+		if result.Steered {
+			return false
+		}
 		// hk 5413: omp retries only two verdicts, both proving nothing is in
 		// the pane: an empty composer with no echo after a send (no return was
 		// spent), and a presend read that failed before anything was typed.

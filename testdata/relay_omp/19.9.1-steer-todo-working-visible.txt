@@ -1,0 +1,40 @@
+
+                                            ████████████
+                                               ██  ██       ▄▀▀▄ █▀▄▀▄ █▀▀▄
+                                               ██  ██       ▀▄▄▀ █ █ █ █▄▄▀
+                                               ▒▒  ██                  █
+                                                   ██       v19.9.1
+
+                       Tip: Turn on `/advisor` to attach a second model that reviews every turn
+                                              and quietly injects advice
+
+
+ [r12408h4] use the todo tool
+
+
+ ok.
+
+╭─── ☑ Todo 3 tasks ──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ├─ ☐ read the findings                                                                                              │
+│ ├─ ☐ fix the first finding                                                                                          │
+│ └─ ☐ post the dispositions                                                                                          │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ ok.
+
+╭─── Watching the CI run until every check has finished ──────────────────────────────────────────────────────────────╮
+│ sleep 60  ▶                                                                                                         │
+│ print("ci-done")                                                                                                    │
+├─── Output ──────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+╰─── ⏱ 3.0s ──────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ TODO
+  ├─ Implement · 0/3
+  │  ├─ ☐ read the findings
+  │  ├─ ☐ fix the first finding
+  │  └─ ☐ post the dispositions
+  └─────
+
+  ⎋ Watching the CI run until every check has finished                                                  capture session
+ ⠸ 11s > ◒ stub > 🗑 <PATH> ▶────8%─────────────────────────────────╎────┃───────128K─
+╰─

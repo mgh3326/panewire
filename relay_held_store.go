@@ -29,6 +29,10 @@ type relayHeld struct {
 	// (hk 3517) and is set on a row only for the one inject that follows. It is
 	// never persisted.
 	staleScreen string
+	// steerSeen is the harness of a pane that can be steered and that this
+	// send's caller read as working, or "". It is not stored: every release
+	// reads the pane again.
+	steerSeen string
 }
 
 func (s *Store) InsertRelayHeld(ctx context.Context, held relayHeld) (bool, error) {
