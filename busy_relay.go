@@ -1501,7 +1501,7 @@ func (manager *relayBusyManager) deliverRows(parent context.Context, items []rel
 		// directive still held for the pane.
 		if group[0].steerSeen != "" && manager.olderDirectiveHeld(parent, group[0]) {
 			for _, item := range group {
-				manager.holdUnsteered(parent, item, expired)
+				manager.holdUnsteered(parent, item, expired, relaySteerHoldEvidence+"older_directive_held")
 			}
 			continue
 		}
@@ -1586,7 +1586,7 @@ func (manager *relayBusyManager) deliverRows(parent context.Context, items []rel
 		if (strings.HasPrefix(result.Evidence, relaySteerHoldEvidence) || relayOmpReadHeld(result, group[0].DeliverPolicy == "now", rowExpired)) && !earlierMaySent {
 			manager.client.endPaneSends(parent, group[0].Pane, sends)
 			for _, item := range group {
-				manager.holdUnsteered(parent, item, rowExpired)
+				manager.holdUnsteered(parent, item, rowExpired, result.Evidence)
 			}
 			continue
 		}

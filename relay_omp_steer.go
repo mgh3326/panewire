@@ -363,13 +363,19 @@ type relayArrivalReleaseKey struct{}
 // holdUnsteered keeps a directive row held after its inject typed nothing. No
 // attempt is spent and nothing is reported as uncertain. A released row is
 // still in the store and the release waits for it again; a row that was being
-// typed as it arrived is held now.
-func (manager *relayBusyManager) holdUnsteered(parent context.Context, item relayHeld, expired bool) {
+// typed as it arrived is held now. evidence is why nothing was typed.
+func (manager *relayBusyManager) holdUnsteered(parent context.Context, item relayHeld, expired bool, evidence string) {
 	// hk 12534: a row with no durable identity (an inbox wake line, an inject
 	// without an event id) is never held. Nothing marks it delivered, so a later
 	// release would type it again, and a second one would collide on the
-	// (lane, event_id) key. It ends untyped, as a refused row without a hold does.
+	// (lane, event_id) key. It ends untyped, as a refused row without a hold does,
+	// and this warning is its only trace (hk 12552).
 	if item.EventID == 0 || item.Lane == "" {
+		job := ""
+		if item.JobID != "" {
+			job = " job=" + item.JobID
+		}
+		manager.client.warnMessage(fmt.Sprintf("relay row without an identity was refused and not held: pane=%s%s evidence=%s", item.Pane, job, evidence))
 		return
 	}
 	manager.mu.Lock()
@@ -456,21 +462,34 @@ func (manager *relayBusyManager) screenWaitDue(pane string, now time.Time) bool 
 // screenRecheck is the ceiling check of a recheck that ends a screen hold, with
 // no wait of a row having run out (hk 12534). Each row still held on pane keeps
 // its hold up to relay.cmd_hold_max, and past it is dropped as
-// working_wait_expired, as an expired hold is.
+// working_wait_expired, as an expired hold is. A row another release is typing
+// is not judged, and the rows judged here are marked in flight meanwhile, so no
+// release starts to type one of them (hk 12552).
 func (manager *relayBusyManager) screenRecheck(parent context.Context, pane string) {
 	store := manager.client.relayStore()
 	if store == nil {
 		return
 	}
-	rows, err := store.RelayHeldForPane(parent, pane)
+	manager.mu.Lock()
+	rows, err := manager.heldSnapshot(parent, store, pane)
 	if err != nil {
+		manager.mu.Unlock()
 		return
 	}
+	manager.markInflight(rows)
+	manager.mu.Unlock()
 	for _, item := range rows {
 		if manager.keepWorkingCmdHold(parent, item) {
 			continue
 		}
 		manager.emit("relay.unconfirmed", relayAckPayload{JobID: item.JobID, Pane: item.Pane, Reason: relayDroppedWorkingExpired, OriginalEventID: item.EventID})
 		manager.expireHeldLease(parent, item, relayDroppedWorkingExpired, "omp")
+	}
+	manager.finishInflight(rows)
+	// A wake that canceled this wait may have skipped the marked rows, and the
+	// release that follows this check cannot run: wait for them again.
+	if len(rows) > 0 && parent.Err() != nil {
+		manager.reconcileHeld(context.Background(), pane)
+		manager.arm(context.Background(), pane)
 	}
 }
