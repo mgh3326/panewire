@@ -1767,8 +1767,14 @@ anything.
   `quota_reset` or `launch_backoff`): it ends `cancelled` at once with reason
   `requester_withdrawn: <TEXT>`. There is no pane probe, and the owner lane and
   the submitter each get one notice.
-- **Refused, unbound:** a `waiting` start-condition request is not pending and
-  answers 409 `spawn_not_pending`. An accepted request that still holds an hk job
+- **Waiting on a start condition** (`waiting`, submitted with `--after`, hk
+  12551): it ends `cancelled` at once with the same reason and notices, its
+  reservation is freed in the same transaction, and nothing is started. If the
+  [start-condition check](#start-conditions) moved the request first, the
+  withdrawal continues with its new status: an accepted request is withdrawn as
+  above, an ended one answers 409 `spawn_not_pending`. `abandon` still refuses a
+  waiting request.
+- **Refused, unbound:** a waiting or accepted request that still holds an hk job
   claim on a host answers 409 `spawn_abandon_refused` with `reason: claimed_host`
   and stays with that host.
 - **Bound (not sent):** the request has not crossed the send boundary, so it ends
