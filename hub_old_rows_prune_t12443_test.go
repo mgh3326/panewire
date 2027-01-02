@@ -323,7 +323,7 @@ func oldRowsBriefKeepCases() map[string]oldRowsKeepCase {
 func TestOldRowsClearKeepsBrief_t12443(t *testing.T) {
 	for _, backend := range laneInboxBackends() {
 		for _, when := range []string{"before the read", "between read and write"} {
-			t.Run(backend.name+"/"+when, func(t *testing.T) {
+			t.Run(when+"/"+backend.name, func(t *testing.T) {
 				s := retentionStore(t, backend)
 				between := when == "between read and write"
 				cases := oldRowsBriefKeepCases()
@@ -408,7 +408,7 @@ func TestOldRowsClearKeepsSnapshot_t12443(t *testing.T) {
 	}
 	for _, backend := range laneInboxBackends() {
 		for _, when := range []string{"before the read", "between read and write"} {
-			t.Run(backend.name+"/"+when, func(t *testing.T) {
+			t.Run(when+"/"+backend.name, func(t *testing.T) {
 				s := retentionStore(t, backend)
 				between := when == "between read and write"
 				var ids []string
@@ -586,7 +586,7 @@ func TestOldRowsClearBoundAndOncePerDay_t12443(t *testing.T) {
 func TestOldRowsClearStopsWhenTheSettingIsGone_t12443(t *testing.T) {
 	for _, backend := range laneInboxBackends() {
 		for name, body := range map[string]string{"zero": `{"max_rows_per_day":0}`, "broken": `{`} {
-			t.Run(backend.name+"/"+name, func(t *testing.T) {
+			t.Run(name+"/"+backend.name, func(t *testing.T) {
 				s := retentionStore(t, backend)
 				oldRowsSeedClear(t, s, 120)
 				k := newOldRowsHK(t, s)
@@ -612,7 +612,7 @@ func TestOldRowsClearStopsWhenTheSettingIsGone_t12443(t *testing.T) {
 				}
 			})
 		}
-		t.Run(backend.name+"/lower bound", func(t *testing.T) {
+		t.Run("lower bound/"+backend.name, func(t *testing.T) {
 			s := retentionStore(t, backend)
 			oldRowsSeedClear(t, s, 120)
 			k := newOldRowsHK(t, s)
